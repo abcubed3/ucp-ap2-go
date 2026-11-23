@@ -1,0 +1,1226 @@
+// Package ucpcheck provides an in-process conformant UCP 2026-08-25 mock
+// merchant server (serving /.well-known/ucp, REST, and MCP bindings) and a
+// reusable transport conformance test suite.
+package ucpcheck
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
+)
+
+const (
+	// DefaultBaseURL is the default HTTPS base URL advertised in /.well-known/ucp.
+	DefaultBaseURL = "https://merchant.example"
+
+	// DefaultLoyaltyProgramID is the seeded loyalty program identifier.
+	DefaultLoyaltyProgramID = "prog_gold"
+	// DefaultLoyaltyMemberID is the seeded loyalty member identifier.
+	DefaultLoyaltyMemberID = "mem_42"
+
+	// TokenDeclineRecoverable triggers a PII-free recoverable decline response.
+	TokenDeclineRecoverable = "tok_decline_recoverable" // #nosec G101 -- conformance test payment token trigger
+	// TokenDeclineWithPII triggers a recoverable decline containing PII that ServiceWrapper must scrub.
+	TokenDeclineWithPII = "tok_decline_pii" // #nosec G101 -- conformance test payment token trigger
+	// Token3DSChallenge triggers a recoverable challenge_required response with continue_url.
+	Token3DSChallenge = "tok_3ds_challenge" // #nosec G101 -- conformance test payment token trigger
+	// TokenRequiresEscalation triggers a checkout requires_escalation state with continue_url.
+	TokenRequiresEscalation = "tok_requires_escalation" // #nosec G101 -- conformance test payment token trigger
+	// InstrumentEmbedded selects the embedded checkout handoff flow on Create/UpdateCheckout.
+	InstrumentEmbedded = "inst_embedded" // #nosec G101 -- conformance test payment instrument trigger
+)
+
+// Option configures a [Server].
+type Option func(*serverOptions)
+
+type serverOptions struct {
+	baseURL           string
+	hook              telemetry.Hook
+	fetcher           *discovery.Fetcher
+	agentResolver     transport.AgentProfileResolver
+	signingKeyID      string
+	signingKey        *ecdsa.PrivateKey
+	requireSignatures bool
+	requireUCPAgent   bool
+	clock             func() time.Time
+}
+
+// WithBaseURL overrides the merchant base URL advertised in /.well-known/ucp
+// and embedded continue_url handoffs.
+func WithBaseURL(baseURL string) Option {
+	return func(o *serverOptions) { o.baseURL = strings.TrimSuffix(baseURL, "/") }
+}
+
+// WithTelemetryHook attaches a [telemetry.Hook] to receive negotiation and transport events.
+func WithTelemetryHook(hook telemetry.Hook) Option {
+	return func(o *serverOptions) { o.hook = hook }
+}
+
+// WithProfileFetcher sets the [*discovery.Fetcher] used to resolve UCP-Agent profiles.
+func WithProfileFetcher(f *discovery.Fetcher) Option {
+	return func(o *serverOptions) { o.fetcher = f }
+}
+
+// WithAgentProfileResolver overrides UCP-Agent profile resolution.
+func WithAgentProfileResolver(r transport.AgentProfileResolver) Option {
+	return func(o *serverOptions) { o.agentResolver = r }
+}
+
+// WithSigningKey sets the P-256 signing key advertised in signing_keys.
+func WithSigningKey(keyID string, priv *ecdsa.PrivateKey) Option {
+	return func(o *serverOptions) {
+		o.signingKeyID = keyID
+		o.signingKey = priv
+	}
+}
+
+// WithRequireSignatures enforces RFC 9421 request signature verification on REST and MCP handlers.
+func WithRequireSignatures(required bool) Option {
+	return func(o *serverOptions) { o.requireSignatures = required }
+}
+
+// WithRequireUCPAgent configures whether UCP-Agent resolution is required (default true).
+func WithRequireUCPAgent(required bool) Option {
+	return func(o *serverOptions) { o.requireUCPAgent = required }
+}
+
+// WithClock overrides the clock used for timestamps and telemetry.
+func WithClock(clock func() time.Time) Option {
+	return func(o *serverOptions) {
+		if clock != nil {
+			o.clock = clock
+		}
+	}
+}
+
+// Server hosts a seeded in-process UCP merchant exposing /.well-known/ucp,
+// REST (/ucp/...), and MCP Streamable HTTP (/mcp) handlers sharing a single
+// [transport.ServiceWrapper].
+type Server struct {
+	baseURL      string
+	profile      *discovery.Profile
+	etag         string
+	signingKeyID string
+	signingKey   *ecdsa.PrivateKey
+	merchant     *Merchant
+	wrapper      *transport.ServiceWrapper
+	restHandler  http.Handler
+	mcpHandler   http.Handler
+	mux          *http.ServeMux
+}
+
+// NewServer constructs a conformant in-process mock UCP merchant [Server].
+func NewServer(opts ...Option) (*Server, error) {
+	cfg := serverOptions{
+		baseURL:         DefaultBaseURL,
+		hook:            telemetry.Nop(),
+		requireUCPAgent: true,
+		clock:           time.Now,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	u, err := discovery.ValidateEndpointURL(cfg.baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("ucpcheck: invalid baseURL %q: %w", cfg.baseURL, err)
+	}
+	cfg.baseURL = u.String()
+
+	if cfg.signingKey == nil {
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, fmt.Errorf("ucpcheck: generating merchant signing key: %w", err)
+		}
+		cfg.signingKey = priv
+	}
+	if cfg.signingKeyID == "" {
+		cfg.signingKeyID = "ucpcheck-merchant-k1"
+	}
+
+	jwk, err := signing.ECDSAPublicKeyToJWK(cfg.signingKeyID, &cfg.signingKey.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+
+	profile := buildMerchantProfile(cfg.baseURL, jwk)
+	if err := discovery.VerifyProfileAuthorities(profile); err != nil {
+		return nil, fmt.Errorf("ucpcheck: internal profile authority check failed: %w", err)
+	}
+
+	merchant := NewMerchant(cfg.baseURL, cfg.clock)
+
+	wrapperOpts := []transport.WrapperOption{
+		transport.WithMerchantProfile(profile),
+		transport.WithMerchantURL(cfg.baseURL),
+		transport.WithTelemetryHook(cfg.hook),
+		transport.WithClock(cfg.clock),
+		transport.WithRequireUCPAgent(cfg.requireUCPAgent),
+		transport.WithAllowedOrigins([]string{"https://agent.example"}),
+	}
+	if cfg.fetcher != nil {
+		wrapperOpts = append(wrapperOpts, transport.WithProfileFetcher(cfg.fetcher))
+	}
+	if cfg.agentResolver != nil {
+		wrapperOpts = append(wrapperOpts, transport.WithAgentProfileResolver(cfg.agentResolver))
+	}
+
+	wrapper := transport.NewServiceWrapper(merchant, wrapperOpts...)
+	restHandler := rest.NewHandlerFromWrapper(
+		wrapper,
+		rest.WithBasePath("/ucp"),
+		rest.WithRequireSignatures(cfg.requireSignatures),
+	)
+	mcpHandler := mcp.NewHandlerFromWrapper(
+		wrapper,
+		mcp.WithRequireSignatures(cfg.requireSignatures),
+		mcp.WithRequireSession(true),
+	)
+
+	s := &Server{
+		baseURL:      cfg.baseURL,
+		profile:      profile,
+		etag:         `"ucpcheck-2026-08-25-v1"`,
+		signingKeyID: cfg.signingKeyID,
+		signingKey:   cfg.signingKey,
+		merchant:     merchant,
+		wrapper:      wrapper,
+		restHandler:  restHandler,
+		mcpHandler:   mcpHandler,
+		mux:          http.NewServeMux(),
+	}
+	s.mux.HandleFunc("GET /.well-known/ucp", s.handleWellKnown)
+	s.mux.Handle("/ucp/", restHandler)
+	s.mux.Handle("/mcp", mcpHandler)
+	return s, nil
+}
+
+// ServeHTTP implements [http.Handler].
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+// Merchant returns the seeded in-memory [Merchant] backing s.
+func (s *Server) Merchant() *Merchant { return s.merchant }
+
+// Wrapper returns the shared [*transport.ServiceWrapper].
+func (s *Server) Wrapper() *transport.ServiceWrapper { return s.wrapper }
+
+// RESTHandler returns the mounted REST [http.Handler].
+func (s *Server) RESTHandler() http.Handler { return s.restHandler }
+
+// MCPHandler returns the mounted MCP [http.Handler].
+func (s *Server) MCPHandler() http.Handler { return s.mcpHandler }
+
+// Profile returns a deep copy of the advertised merchant discovery profile.
+func (s *Server) Profile() *discovery.Profile { return discovery.CloneProfile(s.profile) }
+
+// RESTEndpoint returns the merchant's REST base URL.
+func (s *Server) RESTEndpoint() string { return s.baseURL + "/ucp" }
+
+// MCPEndpoint returns the merchant's MCP endpoint URL.
+func (s *Server) MCPEndpoint() string { return s.baseURL + "/mcp" }
+
+// SigningKeyID returns the merchant's advertised signing key ID.
+func (s *Server) SigningKeyID() string { return s.signingKeyID }
+
+// SigningKey returns the merchant's P-256 private signing key.
+func (s *Server) SigningKey() *ecdsa.PrivateKey { return s.signingKey }
+
+func (s *Server) handleWellKnown(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "max-age=60")
+	w.Header().Set("ETag", s.etag)
+	if r.Header.Get("If-None-Match") == s.etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(s.profile)
+}
+
+func buildMerchantProfile(baseURL string, jwk discovery.SigningKey) *discovery.Profile {
+	return &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Services: map[string]discovery.ServiceEntry{
+				transport.DefaultShoppingService: {
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/overview",
+					REST: &schema.TransportBinding{
+						Schema:   "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+						Endpoint: baseURL + "/ucp",
+					},
+					MCP: &schema.TransportBinding{
+						Schema:   "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
+						Endpoint: baseURL + "/mcp",
+					},
+					A2A: &schema.TransportBinding{
+						Schema:   "https://ucp.dev/2026-08-25/services/shopping/a2a.agent.json",
+						Endpoint: baseURL + "/a2a",
+					},
+					Embedded: &schema.TransportBinding{
+						Schema:         "https://ucp.dev/2026-08-25/services/shopping/embedded.json",
+						ContinueURL:    baseURL + "/embedded/checkout",
+						AllowedOrigins: []string{"https://agent.example"},
+					},
+				},
+			},
+			Capabilities: []discovery.Capability{
+				{
+					Name:    schema.CapabilityCheckoutID,
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/checkout.schema.json",
+				},
+				{
+					Name:    schema.CapabilityCartID,
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/cart",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/cart.schema.json",
+				},
+				{
+					Name:    schema.CapabilityCatalogID,
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/catalog.schema.json",
+				},
+				{
+					Name:    schema.CapabilityLocationID,
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/location",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/location.schema.json",
+				},
+				{
+					Name:    schema.CapabilityOrderID,
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/order",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/order.schema.json",
+				},
+				{
+					Name:    schema.DiscountExtensionID,
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/discount",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/discount.schema.json",
+					Extends: []string{schema.CapabilityCheckoutID},
+				},
+				{
+					Name:    schema.LoyaltyExtensionID,
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/loyalty",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/loyalty.schema.json",
+					Extends: []string{schema.CapabilityCheckoutID},
+				},
+				{
+					Name:    schema.AP2MandateExtensionID,
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
+					Extends: []string{schema.CapabilityCheckoutID},
+				},
+			},
+		},
+		SigningKeys: []discovery.SigningKey{jwk},
+		Payment: &discovery.PaymentConfig{
+			Handlers: []discovery.PaymentHandlerRef{
+				{ID: "card", Name: "com.example.card", Version: "1.0"},
+				{ID: "ap2_mandate", Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion},
+			},
+		},
+	}
+}
+
+type promoRule struct {
+	code        string
+	title       string
+	percentOff  int64
+	fixedAmount int64
+}
+
+// Merchant implements [transport.MerchantService] with seeded catalog, store
+// locations, promo discounts, loyalty balances/redemptions, and checkout flows.
+type Merchant struct {
+	baseURL string
+	clock   func() time.Time
+
+	mu        sync.Mutex
+	seq       int64
+	catalog   []schema.CatalogItem
+	locations []schema.Location
+	promos    map[string]promoRule
+	loyalty   map[string]int64
+	carts     map[string]schema.Cart
+	checkouts map[string]schema.Checkout
+	orders    map[string]schema.Order
+}
+
+var _ transport.MerchantService = (*Merchant)(nil)
+
+// NewMerchant initializes a seeded in-memory UCP merchant.
+func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
+	if clock == nil {
+		clock = time.Now
+	}
+	return &Merchant{
+		baseURL: strings.TrimSuffix(baseURL, "/"),
+		clock:   clock,
+		catalog: []schema.CatalogItem{
+			{
+				ID:                "sku_espresso",
+				SKU:               "COF-ESP-001",
+				Title:             "Single Origin Espresso",
+				Description:       "Whole-bean Ethiopian single origin roast.",
+				Category:          "beverages",
+				Price:             schema.Money{Amount: 1850, Currency: "USD"},
+				InStock:           true,
+				QuantityAvailable: 25,
+				LocationIDs:       []string{"loc_nyc", "loc_sf"},
+			},
+			{
+				ID:                "sku_matcha",
+				SKU:               "TEA-MAT-002",
+				Title:             "Ceremonial Matcha Tin",
+				Description:       "First-harvest Uji matcha powder (30g).",
+				Category:          "beverages",
+				Price:             schema.Money{Amount: 2400, Currency: "USD"},
+				InStock:           true,
+				QuantityAvailable: 15,
+				LocationIDs:       []string{"loc_nyc", "loc_la"},
+			},
+			{
+				ID:                "sku_mug",
+				SKU:               "KIT-MUG-003",
+				Title:             "Ceramic Pour-Over Mug",
+				Description:       "Double-walled stoneware mug (12oz).",
+				Category:          "kitchen",
+				Price:             schema.Money{Amount: 3200, Currency: "USD"},
+				InStock:           true,
+				QuantityAvailable: 40,
+				LocationIDs:       []string{"loc_nyc", "loc_sf", "loc_la"},
+			},
+			{
+				ID:                "sku_grinder",
+				SKU:               "EQP-GRN-004",
+				Title:             "Precision Burr Grinder",
+				Description:       "Conical steel burr grinder with 40 settings.",
+				Category:          "equipment",
+				Price:             schema.Money{Amount: 12000, Currency: "USD"},
+				InStock:           true,
+				QuantityAvailable: 8,
+				LocationIDs:       []string{"loc_sf"},
+			},
+			{
+				ID:                "sku_filters",
+				SKU:               "KIT-FLT-005",
+				Title:             "Unbleached Paper Filters",
+				Description:       "100-pack cone paper coffee filters.",
+				Category:          "kitchen",
+				Price:             schema.Money{Amount: 850, Currency: "USD"},
+				InStock:           true,
+				QuantityAvailable: 100,
+				LocationIDs:       []string{"loc_nyc", "loc_sf", "loc_la", "loc_chi"},
+			},
+		},
+		locations: []schema.Location{
+			{
+				ID:   "loc_nyc",
+				Name: "Manhattan SoHo Flagship",
+				Address: schema.PostalAddress{
+					StreetAddress: "100 Mercer St",
+					Locality:      "New York",
+					Region:        "NY",
+					PostalCode:    "10012",
+					Country:       "US",
+				},
+				PickupEnabled:   true,
+				DeliveryEnabled: true,
+				Hours:           "Mon-Sun 08:00-20:00",
+			},
+			{
+				ID:   "loc_sf",
+				Name: "San Francisco Mission Roastery",
+				Address: schema.PostalAddress{
+					StreetAddress: "742 Valencia St",
+					Locality:      "San Francisco",
+					Region:        "CA",
+					PostalCode:    "94110",
+					Country:       "US",
+				},
+				PickupEnabled:   true,
+				DeliveryEnabled: true,
+				Hours:           "Mon-Sun 07:30-19:00",
+			},
+			{
+				ID:   "loc_la",
+				Name: "Los Angeles Arts District",
+				Address: schema.PostalAddress{
+					StreetAddress: "620 Mateo St",
+					Locality:      "Los Angeles",
+					Region:        "CA",
+					PostalCode:    "90021",
+					Country:       "US",
+				},
+				PickupEnabled:   true,
+				DeliveryEnabled: false,
+				Hours:           "Tue-Sun 08:00-18:00",
+			},
+			{
+				ID:   "loc_chi",
+				Name: "Chicago Fulton Market",
+				Address: schema.PostalAddress{
+					StreetAddress: "910 W Fulton Market",
+					Locality:      "Chicago",
+					Region:        "IL",
+					PostalCode:    "60607",
+					Country:       "US",
+				},
+				PickupEnabled:   false,
+				DeliveryEnabled: true,
+				Hours:           "Mon-Sat 08:00-19:00",
+			},
+		},
+		promos: map[string]promoRule{
+			"SAVE10":   {code: "SAVE10", title: "10% Off Order", percentOff: 10},
+			"SAVE500":  {code: "SAVE500", title: "$5.00 Off Order", fixedAmount: 500},
+			"COFFEE20": {code: "COFFEE20", title: "20% Coffee Club", percentOff: 20},
+		},
+		loyalty: map[string]int64{
+			loyaltyKey(DefaultLoyaltyProgramID, DefaultLoyaltyMemberID): 5000,
+		},
+		carts:     make(map[string]schema.Cart),
+		checkouts: make(map[string]schema.Checkout),
+		orders:    make(map[string]schema.Order),
+	}
+}
+
+func loyaltyKey(programID, memberID string) string {
+	return programID + ":" + memberID
+}
+
+func (m *Merchant) nextID(prefix string) string {
+	m.seq++
+	return fmt.Sprintf("%s_%d", prefix, m.seq)
+}
+
+// SearchCatalog implements [transport.MerchantService].
+func (m *Merchant) SearchCatalog(_ context.Context, req *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var matched []schema.CatalogItem
+	q := strings.ToLower(strings.TrimSpace(req.Query))
+	cat := strings.ToLower(strings.TrimSpace(req.Category))
+	for _, it := range m.catalog {
+		if q != "" && !strings.Contains(strings.ToLower(it.Title+" "+it.Description+" "+it.SKU), q) {
+			continue
+		}
+		if cat != "" && strings.ToLower(it.Category) != cat {
+			continue
+		}
+		if req.LocationID != "" && !slices.Contains(it.LocationIDs, req.LocationID) {
+			continue
+		}
+		matched = append(matched, it)
+	}
+
+	page, next := paginateSlice(matched, req.Cursor, int(req.Limit))
+	return &schema.CatalogSearchResponse{
+		Items:      page,
+		NextCursor: next,
+		Total:      int64(len(matched)),
+	}, nil
+}
+
+// LookupCatalogItem implements [transport.MerchantService].
+func (m *Merchant) LookupCatalogItem(_ context.Context, id string) (*schema.CatalogItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.catalog {
+		if m.catalog[i].ID == id {
+			cp := m.catalog[i]
+			return &cp, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: catalog item %q", transport.ErrNotFound, id)
+}
+
+// SearchLocations implements [transport.MerchantService].
+func (m *Merchant) SearchLocations(_ context.Context, req *schema.LocationSearchRequest) (*schema.LocationSearchResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var matched []schema.Location
+	q := strings.ToLower(strings.TrimSpace(req.Query))
+	for _, loc := range m.locations {
+		if q != "" && !strings.Contains(strings.ToLower(loc.Name+" "+loc.Address.Locality), q) {
+			continue
+		}
+		if req.PostalCode != "" && loc.Address.PostalCode != req.PostalCode {
+			continue
+		}
+		if req.Country != "" && loc.Address.Country != req.Country {
+			continue
+		}
+		matched = append(matched, loc)
+	}
+
+	page, next := paginateSlice(matched, req.Cursor, int(req.Limit))
+	return &schema.LocationSearchResponse{
+		Locations:  page,
+		NextCursor: next,
+	}, nil
+}
+
+// LookupLocation implements [transport.MerchantService].
+func (m *Merchant) LookupLocation(_ context.Context, id string) (*schema.Location, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.locations {
+		if m.locations[i].ID == id {
+			cp := m.locations[i]
+			return &cp, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: location %q", transport.ErrNotFound, id)
+}
+
+// CreateCart implements [transport.MerchantService].
+func (m *Merchant) CreateCart(_ context.Context, req *schema.CreateCartRequest) (*schema.Cart, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	lineItems, subtotal, err := m.buildLineItems(req.Currency, req.LineItems)
+	if err != nil {
+		return nil, err
+	}
+	discIn := req.Discounts
+	if len(req.DiscountCodes) > 0 {
+		if discIn == nil {
+			discIn = &schema.DiscountsExtension{}
+		}
+		discIn.Codes = append(slices.Clone(discIn.Codes), req.DiscountCodes...)
+	}
+	discounts, discountAmt := m.applyDiscounts(discIn, subtotal, lineItems)
+	loyalty, loyaltyDiscount := m.applyLoyalty(req.Loyalty, req.Currency, subtotal-discountAmt)
+	totals := computeTotals(subtotal, discountAmt+loyaltyDiscount, 0)
+
+	cart := schema.Cart{
+		ID:         m.nextID("cart"),
+		Status:     "active",
+		Currency:   req.Currency,
+		LineItems:  lineItems,
+		Totals:     totals,
+		LocationID: req.LocationID,
+		Discounts:  discounts,
+		Loyalty:    loyalty,
+		ExpiresAt:  m.clock().UTC().Add(24 * time.Hour).Format(time.RFC3339),
+	}
+	m.carts[cart.ID] = cart
+	return &cart, nil
+}
+
+// GetCart implements [transport.MerchantService].
+func (m *Merchant) GetCart(_ context.Context, id string) (*schema.Cart, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.carts[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: cart %q", transport.ErrNotFound, id)
+	}
+	return &c, nil
+}
+
+// UpdateCart implements [transport.MerchantService].
+func (m *Merchant) UpdateCart(_ context.Context, id string, req *schema.UpdateCartRequest) (*schema.Cart, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.carts[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: cart %q", transport.ErrNotFound, id)
+	}
+	if c.Status != "active" {
+		return nil, fmt.Errorf("%w: cart %q is %s", transport.ErrConflict, id, c.Status)
+	}
+	if len(req.LineItems) > 0 {
+		items, _, err := m.buildLineItems(c.Currency, req.LineItems)
+		if err != nil {
+			return nil, err
+		}
+		c.LineItems = items
+	}
+	if req.LocationID != "" {
+		c.LocationID = req.LocationID
+	}
+	subtotal := sumLineItems(c.LineItems)
+	discIn := c.Discounts
+	if req.Discounts != nil {
+		discIn = req.Discounts
+	}
+	if len(req.DiscountCodes) > 0 {
+		if discIn == nil {
+			discIn = &schema.DiscountsExtension{}
+		}
+		discIn.Codes = slices.Clone(req.DiscountCodes)
+	}
+	discounts, discountAmt := m.applyDiscounts(discIn, subtotal, c.LineItems)
+	loyIn := c.Loyalty
+	if req.Loyalty != nil {
+		loyIn = req.Loyalty
+	}
+	loyalty, loyaltyDiscount := m.applyLoyalty(loyIn, c.Currency, subtotal-discountAmt)
+	c.Discounts = discounts
+	c.Loyalty = loyalty
+	c.Totals = computeTotals(subtotal, discountAmt+loyaltyDiscount, 0)
+	m.carts[id] = c
+	return &c, nil
+}
+
+// CancelCart implements [transport.MerchantService].
+func (m *Merchant) CancelCart(_ context.Context, id string) (*schema.Cart, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.carts[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: cart %q", transport.ErrNotFound, id)
+	}
+	c.Status = "canceled"
+	m.carts[id] = c
+	return &c, nil
+}
+
+// CreateCheckout implements [transport.MerchantService].
+func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	currency := req.Currency
+	var lineItems []schema.LineItem
+	var discIn *schema.DiscountsExtension
+	var loyIn *schema.LoyaltyExtension
+
+	if req.CartID != "" {
+		cart, ok := m.carts[req.CartID]
+		if !ok {
+			return nil, fmt.Errorf("%w: cart %q", transport.ErrNotFound, req.CartID)
+		}
+		if cart.Status == "canceled" || cart.Status == "expired" {
+			return nil, fmt.Errorf("%w: cart %q is %s", transport.ErrConflict, req.CartID, cart.Status)
+		}
+		currency = cart.Currency
+		lineItems = slices.Clone(cart.LineItems)
+		discIn = cart.Discounts
+		loyIn = cart.Loyalty
+		cart.Status = "converted"
+		m.carts[req.CartID] = cart
+	}
+
+	if len(req.LineItems) > 0 {
+		built, _, err := m.buildLineItems(currency, req.LineItems)
+		if err != nil {
+			return nil, err
+		}
+		lineItems = built
+	}
+	if len(lineItems) == 0 {
+		return nil, fmt.Errorf("%w: line_items or valid cart_id required", transport.ErrInvalidRequest)
+	}
+	if reqDisc, ok, err := req.DiscountsExtension(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	} else if ok {
+		discIn = reqDisc
+	}
+	if reqLoy, ok, err := req.LoyaltyExtension(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	} else if ok {
+		loyIn = reqLoy
+	}
+
+	fulfillment := m.normalizeFulfillment(req.Fulfillment, currency)
+	fulfillmentCost := selectedFulfillmentCost(fulfillment)
+	subtotal := sumLineItems(lineItems)
+	discounts, discountAmt := m.applyDiscounts(discIn, subtotal, lineItems)
+	loyalty, loyaltyDiscount := m.applyLoyalty(loyIn, currency, subtotal-discountAmt)
+	totals := computeTotals(subtotal, discountAmt+loyaltyDiscount, fulfillmentCost)
+
+	chkID := m.nextID("chk")
+	var ucpMeta *schema.UCPMeta
+	if call, ok := transport.CallFromContext(ctx); ok && call.Session != nil {
+		ucpMeta = call.Session.ToUCPMeta(chkID)
+	}
+
+	chk := schema.Checkout{
+		UCP:         ucpMeta,
+		ID:          chkID,
+		Status:      "ready_for_complete",
+		Currency:    currency,
+		LineItems:   lineItems,
+		Totals:      totals,
+		Buyer:       req.Buyer,
+		Fulfillment: fulfillment,
+		Payment:     m.normalizePayment(req.Payment),
+		Discounts:   discounts,
+		Loyalty:     loyalty,
+		ExpiresAt:   m.clock().UTC().Add(30 * time.Minute).Format(time.RFC3339),
+	}
+
+	if chk.Payment != nil && chk.Payment.SelectedInstrumentID == InstrumentEmbedded {
+		m.markRequiresEscalation(&chk)
+	}
+
+	m.checkouts[chk.ID] = chk
+	return &chk, nil
+}
+
+// GetCheckout implements [transport.MerchantService].
+func (m *Merchant) GetCheckout(_ context.Context, id string) (*schema.Checkout, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	chk, ok := m.checkouts[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
+	}
+	return &chk, nil
+}
+
+// UpdateCheckout implements [transport.MerchantService].
+func (m *Merchant) UpdateCheckout(_ context.Context, id string, req *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	chk, ok := m.checkouts[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
+	}
+	if chk.Status == "completed" || chk.Status == "canceled" {
+		return nil, fmt.Errorf("%w: checkout %q is %s", transport.ErrConflict, id, chk.Status)
+	}
+
+	if len(req.LineItems) > 0 {
+		items, _, err := m.buildLineItems(chk.Currency, req.LineItems)
+		if err != nil {
+			return nil, err
+		}
+		chk.LineItems = items
+	}
+	if req.Buyer != nil {
+		chk.Buyer = req.Buyer
+	}
+	if req.Fulfillment != nil {
+		chk.Fulfillment = m.normalizeFulfillment(req.Fulfillment, chk.Currency)
+	}
+	if req.Payment != nil {
+		chk.Payment = m.normalizePayment(req.Payment)
+	}
+	discIn := chk.Discounts
+	if req.Discounts != nil {
+		discIn = req.Discounts
+	}
+	loyIn := chk.Loyalty
+	if req.Loyalty != nil {
+		loyIn = req.Loyalty
+	}
+
+	fulfillmentCost := selectedFulfillmentCost(chk.Fulfillment)
+	subtotal := sumLineItems(chk.LineItems)
+	discounts, discountAmt := m.applyDiscounts(discIn, subtotal, chk.LineItems)
+	loyalty, loyaltyDiscount := m.applyLoyalty(loyIn, chk.Currency, subtotal-discountAmt)
+	chk.Discounts = discounts
+	chk.Loyalty = loyalty
+	chk.Totals = computeTotals(subtotal, discountAmt+loyaltyDiscount, fulfillmentCost)
+
+	if chk.Payment != nil && chk.Payment.SelectedInstrumentID == InstrumentEmbedded {
+		m.markRequiresEscalation(&chk)
+	} else {
+		chk.Status = "ready_for_complete"
+		chk.ContinueURL = ""
+	}
+
+	m.checkouts[id] = chk
+	return &chk, nil
+}
+
+// CompleteCheckout implements [transport.MerchantService].
+func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	chk, ok := m.checkouts[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
+	}
+	if chk.Status == "canceled" {
+		return nil, fmt.Errorf("%w: checkout %q is canceled", transport.ErrConflict, id)
+	}
+
+	if req != nil && req.PaymentData != nil {
+		switch req.PaymentData.Token {
+		case TokenDeclineRecoverable:
+			return nil, &schema.RecoverableError{
+				Code:      "payment_declined",
+				Severity:  "recoverable",
+				Message:   "Card authorization declined by issuer; retry with another instrument.",
+				Path:      "$.payment_data",
+				Retryable: true,
+			}
+		case TokenDeclineWithPII:
+			return nil, &schema.RecoverableError{
+				Code:      "payment_declined",
+				Severity:  "recoverable",
+				Message:   "Declined card 4111-1111-1111-1234 for alice@example.com phone 555-867-5309",
+				Path:      "$.payment_data",
+				Retryable: true,
+			}
+		case Token3DSChallenge:
+			return nil, &schema.RecoverableError{
+				Code:        "challenge_required",
+				Severity:    "requires_buyer_review",
+				Message:     "3DS verification required before completing checkout.",
+				Path:        "$.payment_data",
+				Retryable:   true,
+				ContinueURL: m.baseURL + "/embedded/checkout?session=" + chk.ID,
+			}
+		case TokenRequiresEscalation:
+			m.markRequiresEscalation(&chk)
+			m.checkouts[id] = chk
+			return &chk, nil
+		}
+	}
+
+	if chk.Loyalty != nil && chk.Loyalty.Account != nil {
+		key := loyaltyKey(chk.Loyalty.Account.ProgramID, chk.Loyalty.Account.MemberID)
+		bal := m.loyalty[key]
+		for _, r := range chk.Loyalty.Redemptions {
+			if r.Status == "applied" && bal >= r.PointsToRedeem {
+				bal -= r.PointsToRedeem
+			}
+		}
+		finalTotal := findTotalAmount(chk.Totals, "total")
+		earned := max(int64(0), finalTotal/100)
+		chk.Loyalty.PointsEarned = earned
+		chk.Loyalty.Account.PointsBalance = bal + earned
+		chk.Loyalty.Account.CurrencyValue = &schema.Money{Amount: bal + earned, Currency: chk.Currency}
+		m.loyalty[key] = bal + earned
+	}
+
+	nowStr := m.clock().UTC().Format(time.RFC3339)
+	ordID := m.nextID("ord")
+	var ucpMeta *schema.UCPMeta
+	if call, ok := transport.CallFromContext(ctx); ok && call.Session != nil {
+		ucpMeta = call.Session.ToUCPMeta(chk.ID)
+	}
+	if ucpMeta == nil {
+		ucpMeta = chk.UCP
+	}
+
+	ord := schema.Order{
+		UCP:          ucpMeta,
+		ID:           ordID,
+		CheckoutID:   chk.ID,
+		PermalinkURL: m.baseURL + "/orders/" + ordID,
+		Status:       "confirmed",
+		Currency:     chk.Currency,
+		LineItems:    slices.Clone(chk.LineItems),
+		Totals:       slices.Clone(chk.Totals),
+		Fulfillment:  chk.Fulfillment,
+		Discounts:    chk.Discounts,
+		Loyalty:      chk.Loyalty,
+		CreatedAt:    nowStr,
+		UpdatedAt:    nowStr,
+	}
+	m.orders[ordID] = ord
+
+	chk.Status = "completed"
+	chk.ContinueURL = ""
+	chk.OrderID = ordID
+	chk.Order = &ord
+	m.checkouts[id] = chk
+	return &chk, nil
+}
+
+// CancelCheckout implements [transport.MerchantService].
+func (m *Merchant) CancelCheckout(_ context.Context, id string) (*schema.Checkout, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	chk, ok := m.checkouts[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
+	}
+	chk.Status = "canceled"
+	chk.ContinueURL = ""
+	m.checkouts[id] = chk
+	return &chk, nil
+}
+
+func (m *Merchant) markRequiresEscalation(chk *schema.Checkout) {
+	chk.Status = "requires_escalation"
+	chk.ContinueURL = m.baseURL + "/embedded/checkout?session=" + chk.ID
+	chk.Messages = []schema.CheckoutMessage{{
+		Type:        "info",
+		Code:        "embedded_handoff_required",
+		Severity:    "requires_buyer_review",
+		Message:     "Complete buyer confirmation in merchant embedded checkout.",
+		ContinueURL: chk.ContinueURL,
+	}}
+}
+
+func (m *Merchant) buildLineItems(currency string, inputs []schema.LineItemInput) ([]schema.LineItem, int64, error) {
+	out := make([]schema.LineItem, 0, len(inputs))
+	var subtotal int64
+	for i, in := range inputs {
+		var unitPrice schema.Money
+		title := in.Title
+		found := false
+		for _, cat := range m.catalog {
+			if cat.ID == in.ItemID {
+				unitPrice = cat.Price
+				if title == "" {
+					title = cat.Title
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			if in.UnitPrice == nil {
+				return nil, 0, fmt.Errorf("%w: unknown catalog item %q", transport.ErrNotFound, in.ItemID)
+			}
+			unitPrice = *in.UnitPrice
+			if title == "" {
+				title = in.ItemID
+			}
+		}
+		if currency != "" && unitPrice.Currency != currency {
+			unitPrice.Currency = currency
+		}
+		total := unitPrice.Amount * in.Quantity
+		subtotal += total
+		out = append(out, schema.LineItem{
+			ID:         fmt.Sprintf("li_%d", i+1),
+			ItemID:     in.ItemID,
+			Title:      title,
+			Quantity:   in.Quantity,
+			UnitPrice:  unitPrice,
+			TotalPrice: schema.Money{Amount: total, Currency: unitPrice.Currency},
+		})
+	}
+	return out, subtotal, nil
+}
+
+func (m *Merchant) applyDiscounts(in *schema.DiscountsExtension, subtotal int64, items []schema.LineItem) (*schema.DiscountsExtension, int64) {
+	if in == nil || len(in.Codes) == 0 {
+		return nil, 0
+	}
+	out := &schema.DiscountsExtension{
+		Codes: slices.Clone(in.Codes),
+	}
+	remaining := subtotal
+	var totalDiscount int64
+	for _, rawCode := range in.Codes {
+		code := strings.ToUpper(strings.TrimSpace(rawCode))
+		rule, ok := m.promos[code]
+		if !ok || remaining <= 0 {
+			continue
+		}
+		var amt int64
+		if rule.percentOff > 0 {
+			amt = (remaining * rule.percentOff) / 100
+		} else {
+			amt = rule.fixedAmount
+		}
+		amt = min(amt, remaining)
+		if amt <= 0 {
+			continue
+		}
+		remaining -= amt
+		totalDiscount += amt
+		alloc := schema.DiscountAllocation{
+			Target: "subtotal",
+			Amount: amt,
+		}
+		if len(items) == 1 {
+			alloc.Target = "line_item"
+			alloc.LineItemID = items[0].ID
+		}
+		out.Applied = append(out.Applied, schema.AppliedDiscount{
+			Code:        rule.code,
+			Title:       rule.title,
+			Amount:      amt,
+			Method:      "across",
+			Allocations: []schema.DiscountAllocation{alloc},
+		})
+	}
+	return out, totalDiscount
+}
+
+func (m *Merchant) applyLoyalty(in *schema.LoyaltyExtension, currency string, remaining int64) (*schema.LoyaltyExtension, int64) {
+	if in == nil {
+		return nil, 0
+	}
+	out := &schema.LoyaltyExtension{}
+	progID := DefaultLoyaltyProgramID
+	memberID := DefaultLoyaltyMemberID
+	if in.Account != nil {
+		progID = in.Account.ProgramID
+		memberID = in.Account.MemberID
+	}
+	key := loyaltyKey(progID, memberID)
+	bal, ok := m.loyalty[key]
+	if !ok && in.Account != nil {
+		bal = in.Account.PointsBalance
+		m.loyalty[key] = bal
+	}
+	out.Account = &schema.LoyaltyAccount{
+		ProgramID:     progID,
+		MemberID:      memberID,
+		Tier:          "gold",
+		PointsBalance: bal,
+		CurrencyValue: &schema.Money{Amount: bal, Currency: currency},
+	}
+
+	var totalLoyaltyDiscount int64
+	avail := bal
+	rem := max(int64(0), remaining)
+	for _, red := range in.Redemptions {
+		rCopy := red
+		if red.ProgramID == progID && red.PointsToRedeem > 0 && avail >= red.PointsToRedeem && rem > 0 {
+			amt := min(red.PointsToRedeem, rem)
+			avail -= red.PointsToRedeem
+			rem -= amt
+			totalLoyaltyDiscount += amt
+			rCopy.Status = "applied"
+			rCopy.DiscountAmount = &schema.Money{Amount: amt, Currency: currency}
+		} else {
+			rCopy.Status = "rejected"
+			rCopy.DiscountAmount = &schema.Money{Amount: 0, Currency: currency}
+		}
+		out.Redemptions = append(out.Redemptions, rCopy)
+	}
+	return out, totalLoyaltyDiscount
+}
+
+func (m *Merchant) normalizeFulfillment(in *schema.Fulfillment, currency string) *schema.Fulfillment {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if len(cp.Options) == 0 {
+		cp.Options = []schema.FulfillmentOption{
+			{
+				ID:                "ship_std",
+				Title:             "Standard Ground",
+				Cost:              schema.Money{Amount: 500, Currency: currency},
+				EstimatedDelivery: "3-5 business days",
+			},
+			{
+				ID:                "pickup_store",
+				Title:             "Store Pickup",
+				Cost:              schema.Money{Amount: 0, Currency: currency},
+				EstimatedDelivery: "Ready in 2 hours",
+			},
+		}
+	}
+	if cp.SelectedOptionID == "" && len(cp.Options) > 0 {
+		cp.SelectedOptionID = cp.Options[0].ID
+	}
+	return &cp
+}
+
+func (m *Merchant) normalizePayment(in *schema.PaymentBlock) *schema.PaymentBlock {
+	if in != nil {
+		cp := *in
+		if len(cp.Handlers) == 0 {
+			cp.Handlers = []schema.PaymentHandlerRef{
+				{ID: "card", Name: "com.example.card", Version: "1.0"},
+				{ID: "ap2_mandate", Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion},
+			}
+		}
+		return &cp
+	}
+	return &schema.PaymentBlock{
+		Handlers: []schema.PaymentHandlerRef{
+			{ID: "card", Name: "com.example.card", Version: "1.0"},
+			{ID: "ap2_mandate", Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion},
+		},
+	}
+}
+
+func selectedFulfillmentCost(f *schema.Fulfillment) int64 {
+	if f == nil || f.SelectedOptionID == "" {
+		return 0
+	}
+	for _, opt := range f.Options {
+		if opt.ID == f.SelectedOptionID {
+			return opt.Cost.Amount
+		}
+	}
+	return 0
+}
+
+func sumLineItems(items []schema.LineItem) int64 {
+	var total int64
+	for _, it := range items {
+		total += it.TotalPrice.Amount
+	}
+	return total
+}
+
+func computeTotals(subtotal, discount, fulfillment int64) []schema.Total {
+	totals := []schema.Total{
+		{Type: "subtotal", DisplayText: "Subtotal", Amount: subtotal},
+	}
+	if discount > 0 {
+		totals = append(totals, schema.Total{Type: "discount", DisplayText: "Discounts & Loyalty", Amount: -discount})
+	}
+	if fulfillment > 0 {
+		totals = append(totals, schema.Total{Type: "fulfillment", DisplayText: "Shipping", Amount: fulfillment})
+	}
+	grand := max(int64(0), subtotal-discount+fulfillment)
+	totals = append(totals, schema.Total{Type: "total", DisplayText: "Total", Amount: grand})
+	return totals
+}
+
+func findTotalAmount(totals []schema.Total, typ string) int64 {
+	for _, t := range totals {
+		if t.Type == typ {
+			return t.Amount
+		}
+	}
+	return 0
+}
+
+func paginateSlice[T any](items []T, cursor string, limit int) ([]T, string) {
+	offset := 0
+	if cursor != "" {
+		_, _ = fmt.Sscanf(cursor, "cur_%d", &offset)
+		if offset < 0 {
+			offset = 0
+		}
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	if offset >= len(items) {
+		return nil, ""
+	}
+	end := min(offset+limit, len(items))
+	page := slices.Clone(items[offset:end])
+	var next string
+	if end < len(items) {
+		next = fmt.Sprintf("cur_%d", end)
+	}
+	return page, next
+}

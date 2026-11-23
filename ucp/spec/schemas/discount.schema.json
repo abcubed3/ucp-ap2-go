@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ucp.dev/2026-08-25/schemas/discount.schema.json",
+  "title": "DiscountsExtension",
+  "description": "UCP 2026-08-25 dev.ucp.shopping.discount schema snapshot.",
+  "$ref": "#/$defs/DiscountsExtension",
+  "$defs": {
+    "DiscountAllocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "amount"],
+      "properties": {
+        "target": { "type": "string", "enum": ["line_item", "subtotal", "fulfillment", "order"] },
+        "line_item_id": { "type": "string" },
+        "amount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "AppliedDiscount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "amount"],
+      "properties": {
+        "code": { "type": "string" },
+        "title": { "type": "string", "minLength": 1 },
+        "amount": { "type": "integer", "minimum": 0 },
+        "automatic": { "type": "boolean" },
+        "method": { "type": "string", "enum": ["each", "across"] },
+        "allocations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DiscountAllocation" }
+        }
+      }
+    },
+    "DiscountsExtension": {
+      "type": "object",
+      "additionalProperties": true,
+      "x-ucp-extensible": true,
+      "properties": {
+        "codes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "applied": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AppliedDiscount" }
+        }
+      }
+    }
+  }
+}

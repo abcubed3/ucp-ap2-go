@@ -1,0 +1,573 @@
+package mcp_test
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
+)
+
+type stubMCPMerchant struct {
+	mu           sync.Mutex
+	items        []schema.CatalogItem
+	locs         []schema.Location
+	carts        map[string]schema.Cart
+	chks         map[string]schema.Checkout
+	lastCallMeta *transport.CallContext
+}
+
+func (m *stubMCPMerchant) SearchCatalog(ctx context.Context, req *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error) {
+	if call, ok := transport.CallFromContext(ctx); ok {
+		m.mu.Lock()
+		m.lastCallMeta = call
+		m.mu.Unlock()
+	}
+	offset := 0
+	if req.Cursor == "c2" {
+		offset = 2
+	}
+	end := min(offset+2, len(m.items))
+	var next string
+	if end < len(m.items) {
+		next = "c2"
+	}
+	return &schema.CatalogSearchResponse{Items: m.items[offset:end], NextCursor: next, Total: int64(len(m.items))}, nil
+}
+
+func (m *stubMCPMerchant) LookupCatalogItem(_ context.Context, id string) (*schema.CatalogItem, error) {
+	for i := range m.items {
+		if m.items[i].ID == id {
+			cp := m.items[i]
+			return &cp, nil
+		}
+	}
+	return nil, transport.ErrNotFound
+}
+
+func (m *stubMCPMerchant) SearchLocations(_ context.Context, _ *schema.LocationSearchRequest) (*schema.LocationSearchResponse, error) {
+	return &schema.LocationSearchResponse{Locations: m.locs}, nil
+}
+
+func (m *stubMCPMerchant) LookupLocation(_ context.Context, id string) (*schema.Location, error) {
+	for i := range m.locs {
+		if m.locs[i].ID == id {
+			cp := m.locs[i]
+			return &cp, nil
+		}
+	}
+	return nil, transport.ErrNotFound
+}
+
+func (m *stubMCPMerchant) CreateCart(ctx context.Context, req *schema.CreateCartRequest) (*schema.Cart, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if call, ok := transport.CallFromContext(ctx); ok {
+		m.lastCallMeta = call
+	}
+	c := schema.Cart{
+		ID:       "cart_mcp_1",
+		Status:   "active",
+		Currency: req.Currency,
+		LineItems: []schema.LineItem{{
+			ID: "li_1", ItemID: req.LineItems[0].ItemID, Title: "Beans", Quantity: req.LineItems[0].Quantity,
+			UnitPrice: schema.Money{Amount: 1850, Currency: req.Currency}, TotalPrice: schema.Money{Amount: 1850 * req.LineItems[0].Quantity, Currency: req.Currency},
+		}},
+		Totals: []schema.Total{{Type: "total", Amount: 1850 * req.LineItems[0].Quantity}},
+	}
+	m.carts[c.ID] = c
+	return &c, nil
+}
+
+func (m *stubMCPMerchant) GetCart(_ context.Context, id string) (*schema.Cart, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.carts[id]
+	if !ok {
+		return nil, transport.ErrNotFound
+	}
+	return &c, nil
+}
+
+func (m *stubMCPMerchant) UpdateCart(_ context.Context, id string, req *schema.UpdateCartRequest) (*schema.Cart, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.carts[id]
+	if !ok {
+		return nil, transport.ErrNotFound
+	}
+	if len(req.LineItems) > 0 {
+		c.LineItems[0].Quantity = req.LineItems[0].Quantity
+	}
+	m.carts[id] = c
+	return &c, nil
+}
+
+func (m *stubMCPMerchant) CancelCart(_ context.Context, id string) (*schema.Cart, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.carts[id]
+	if !ok {
+		return nil, transport.ErrNotFound
+	}
+	c.Status = "canceled"
+	m.carts[id] = c
+	return &c, nil
+}
+
+func (m *stubMCPMerchant) CreateCheckout(_ context.Context, req *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	chk := schema.Checkout{
+		ID:       "chk_mcp_1",
+		Status:   "ready_for_complete",
+		Currency: req.Currency,
+		LineItems: []schema.LineItem{{
+			ID: "li_1", ItemID: "sku_1", Title: "Beans", Quantity: 1,
+			UnitPrice: schema.Money{Amount: 1850, Currency: req.Currency}, TotalPrice: schema.Money{Amount: 1850, Currency: req.Currency},
+		}},
+		Totals: []schema.Total{{Type: "total", Amount: 1850}},
+	}
+	m.chks[chk.ID] = chk
+	return &chk, nil
+}
+
+func (m *stubMCPMerchant) GetCheckout(_ context.Context, id string) (*schema.Checkout, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	chk, ok := m.chks[id]
+	if !ok {
+		return nil, transport.ErrNotFound
+	}
+	return &chk, nil
+}
+
+func (m *stubMCPMerchant) UpdateCheckout(_ context.Context, id string, req *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	chk, ok := m.chks[id]
+	if !ok {
+		return nil, transport.ErrNotFound
+	}
+	chk.Discounts = req.Discounts
+	m.chks[id] = chk
+	return &chk, nil
+}
+
+func (m *stubMCPMerchant) CompleteCheckout(_ context.Context, id string, req *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if req.PaymentData != nil && req.PaymentData.Token == "tok_decline" {
+		return nil, &schema.RecoverableError{
+			Code:      "payment_declined",
+			Severity:  "recoverable",
+			Message:   "Declined for user@example.com; retry another card",
+			Retryable: true,
+		}
+	}
+	chk, ok := m.chks[id]
+	if !ok {
+		return nil, transport.ErrNotFound
+	}
+	chk.Status = "completed"
+	chk.OrderID = "ord_mcp_1"
+	if ap2Raw, ok := req.Extensions["ap2"]; ok {
+		_ = schema.EncodeExtension(&chk.Extensions, "ap2", json.RawMessage(ap2Raw))
+	}
+	m.chks[id] = chk
+	return &chk, nil
+}
+
+func (m *stubMCPMerchant) CancelCheckout(_ context.Context, id string) (*schema.Checkout, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	chk, ok := m.chks[id]
+	if !ok {
+		return nil, transport.ErrNotFound
+	}
+	chk.Status = "canceled"
+	m.chks[id] = chk
+	return &chk, nil
+}
+
+type hookRecorder struct {
+	telemetry.NopHook
+	mu     sync.Mutex
+	events []telemetry.TransportEvent
+}
+
+func (h *hookRecorder) OnTransportCall(_ context.Context, ev telemetry.TransportEvent) {
+	h.mu.Lock()
+	h.events = append(h.events, ev)
+	h.mu.Unlock()
+}
+
+func TestMCPStreamableHTTPAllOperationsAndSessionLock(t *testing.T) {
+	merchantProf := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+				{Name: schema.CapabilityLocationID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/location"},
+				{Name: schema.CapabilityCartID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/cart"},
+				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
+				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"},
+			},
+		},
+	}
+	agentAP2 := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version:      schema.SpecVersion,
+			Capabilities: merchantProf.UCP.Capabilities,
+		},
+	}
+	agentNoAP2 := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
+			},
+		},
+	}
+
+	svc := &stubMCPMerchant{
+		items: []schema.CatalogItem{
+			{ID: "sku_1", Title: "Beans 1", Price: schema.Money{Amount: 1850, Currency: "USD"}},
+			{ID: "sku_2", Title: "Beans 2", Price: schema.Money{Amount: 2100, Currency: "USD"}},
+			{ID: "sku_3", Title: "Beans 3", Price: schema.Money{Amount: 2500, Currency: "USD"}},
+		},
+		locs:  []schema.Location{{ID: "loc_1", Name: "Downtown", Address: schema.PostalAddress{Country: "US"}}},
+		carts: make(map[string]schema.Cart),
+		chks:  make(map[string]schema.Checkout),
+	}
+
+	handler := mcp.NewHandler(
+		svc,
+		mcp.WithRequireSession(true),
+		mcp.WithWrapperOptions(
+			transport.WithMerchantProfile(merchantProf),
+			transport.WithAgentProfileResolver(func(_ context.Context, profileURL string) (*discovery.Profile, error) {
+				if profileURL == "https://downgraded.example/.well-known/ucp" {
+					return agentNoAP2, nil
+				}
+				return agentAP2, nil
+			}),
+		),
+	)
+	srv := httptest.NewTestServer(t, handler)
+
+	hook := &hookRecorder{}
+	client, err := mcp.NewClient(
+		"https://merchant.example/mcp",
+		mcp.WithHTTPClient(srv.Client()),
+		mcp.WithAgentProfileURL("https://agent.example/.well-known/ucp"),
+		mcp.WithTelemetryHook(hook),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	initRes, err := client.Initialize(t.Context())
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if initRes.ProtocolVersion != mcp.ProtocolVersion || client.SessionID() == "" {
+		t.Fatalf("unexpected initialize result=%+v sessionID=%q", initRes, client.SessionID())
+	}
+
+	tools, err := client.ListTools(t.Context())
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if len(tools) != 13 {
+		t.Fatalf("tools/list count = %d, want 13", len(tools))
+	}
+
+	// Verify missing session ID rejected when RequireSession is true.
+	reqNoSess, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://merchant.example/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":99,"method":"tools/list"}`))
+	respNoSess, err := srv.Client().Do(reqNoSess)
+	if err != nil {
+		t.Fatalf("Do(no session): %v", err)
+	}
+	_ = respNoSess.Body.Close()
+	if respNoSess.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing session status = %d, want 400", respNoSess.StatusCode)
+	}
+
+	// Paginate catalog and lookup item + location.
+	var itemIDs []string
+	for item, err := range client.SearchCatalog(t.Context(), &schema.CatalogSearchRequest{Limit: 2}) {
+		if err != nil {
+			t.Fatalf("SearchCatalog: %v", err)
+		}
+		itemIDs = append(itemIDs, item.ID)
+	}
+	if !slices.Equal(itemIDs, []string{"sku_1", "sku_2", "sku_3"}) {
+		t.Fatalf("itemIDs = %v", itemIDs)
+	}
+	if item, err := client.LookupCatalogItem(t.Context(), "sku_2"); err != nil || item.Title != "Beans 2" {
+		t.Fatalf("LookupCatalogItem = (%+v, %v)", item, err)
+	}
+	for loc, err := range client.SearchLocations(t.Context(), &schema.LocationSearchRequest{}) {
+		if err != nil || loc.ID != "loc_1" {
+			t.Fatalf("SearchLocations = (%+v, %v)", loc, err)
+		}
+	}
+	if loc, err := client.LookupLocation(t.Context(), "loc_1"); err != nil || loc.Name != "Downtown" {
+		t.Fatalf("LookupLocation = (%+v, %v)", loc, err)
+	}
+
+	// Cart lifecycle + explicit _meta.ucp.idempotency_key propagation.
+	idemCtx := transport.WithIdempotencyKey(t.Context(), "idem_mcp_cart_1")
+	cart, err := client.CreateCart(idemCtx, &schema.CreateCartRequest{
+		Currency:  "USD",
+		LineItems: []schema.LineItemInput{{ItemID: "sku_1", Quantity: 1}},
+	})
+	if err != nil {
+		t.Fatalf("CreateCart: %v", err)
+	}
+	if svc.lastCallMeta == nil || svc.lastCallMeta.IdempotencyKey != "idem_mcp_cart_1" {
+		t.Fatalf("expected _meta.ucp.idempotency_key propagation, got %+v", svc.lastCallMeta)
+	}
+	if _, err := client.GetCart(t.Context(), cart.ID); err != nil {
+		t.Fatalf("GetCart: %v", err)
+	}
+	if _, err := client.UpdateCart(t.Context(), cart.ID, &schema.UpdateCartRequest{LineItems: []schema.LineItemInput{{ItemID: "sku_1", Quantity: 2}}}); err != nil {
+		t.Fatalf("UpdateCart: %v", err)
+	}
+	canceledCart, err := client.CancelCart(t.Context(), cart.ID)
+	if err != nil || canceledCart.Status != "canceled" {
+		t.Fatalf("CancelCart = (%+v, %v)", canceledCart, err)
+	}
+
+	// Checkout lifecycle + RecoverableError + AP2 session lock.
+	chk, err := client.CreateCheckout(t.Context(), &schema.CreateCheckoutRequest{Currency: "USD"})
+	if err != nil {
+		t.Fatalf("CreateCheckout: %v", err)
+	}
+	if _, err := client.GetCheckout(t.Context(), chk.ID); err != nil {
+		t.Fatalf("GetCheckout: %v", err)
+	}
+	if _, err := client.UpdateCheckout(t.Context(), chk.ID, &schema.UpdateCheckoutRequest{
+		Discounts: &schema.DiscountsExtension{Codes: []string{"SAVE10"}},
+	}); err != nil {
+		t.Fatalf("UpdateCheckout: %v", err)
+	}
+
+	// Recoverable decline returned as structured MCP tool result.
+	_, err = client.CompleteCheckout(t.Context(), chk.ID, &schema.CompleteCheckoutRequest{
+		PaymentData: &schema.PaymentInstrument{HandlerID: "card", Type: "card", Token: "tok_decline"},
+	})
+	var recErr *transport.RecoverableError
+	if !errors.As(err, &recErr) || strings.Contains(recErr.Error(), "user@example.com") {
+		t.Fatalf("CompleteCheckout(decline) err = %v, want PII-free RecoverableError", err)
+	}
+
+	// Downgrade attempt over MCP must violate AP2 session lock.
+	downgradedClient, err := mcp.NewClient(
+		"https://merchant.example/mcp",
+		mcp.WithHTTPClient(srv.Client()),
+		mcp.WithAgentProfileURL("https://downgraded.example/.well-known/ucp"),
+	)
+	if err != nil {
+		t.Fatalf("NewClient(downgraded): %v", err)
+	}
+	if _, err := downgradedClient.CompleteCheckout(t.Context(), chk.ID, &schema.CompleteCheckoutRequest{}); !errors.Is(err, negotiate.ErrAP2SessionLockViolation) {
+		t.Fatalf("CompleteCheckout(downgrade) err = %v, want ErrAP2SessionLockViolation", err)
+	}
+
+	// Complete checkout preserving ap2 extension without "id" leaking into Extensions.
+	completeReq := &schema.CompleteCheckoutRequest{
+		PaymentData: &schema.PaymentInstrument{HandlerID: "ap2_mandate", Type: "ap2_mandate", Token: "ok"},
+	}
+	_ = schema.EncodeExtension(&completeReq.Extensions, "ap2", map[string]string{"mandate": "sdjwt"})
+	doneChk, err := client.CompleteCheckout(t.Context(), chk.ID, completeReq)
+	if err != nil || doneChk.Status != "completed" {
+		t.Fatalf("CompleteCheckout = (%+v, %v)", doneChk, err)
+	}
+	if _, leaked := doneChk.Extensions["id"]; leaked {
+		t.Fatal("MCP argument \"id\" leaked into Extensions")
+	}
+
+	if _, err := client.CancelCheckout(t.Context(), chk.ID); err != nil {
+		t.Fatalf("CancelCheckout: %v", err)
+	}
+
+	hook.mu.Lock()
+	hasRecoverableTelemetry := slices.ContainsFunc(hook.events, func(e telemetry.TransportEvent) bool {
+		return e.Transport == string(transport.TransportMCP) && e.Operation == transport.OpCompleteCheckout && e.RecoverableDecline && e.DeclineCode == "payment_declined"
+	})
+	hook.mu.Unlock()
+	if !hasRecoverableTelemetry {
+		t.Fatal("expected MCP telemetry event with RecoverableDecline=true")
+	}
+}
+
+type customMCPSigner struct {
+	priv *ecdsa.PrivateKey
+}
+
+func (s *customMCPSigner) Public() crypto.PublicKey { return &s.priv.PublicKey }
+func (s *customMCPSigner) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	return s.priv.Sign(rand, digest, opts)
+}
+
+func TestMCPSessionBoundedLRUEvictionAndWithSigner(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	jwk, err := signing.ECDSAPublicKeyToJWK("mcp-signer-k1", &priv.PublicKey)
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK: %v", err)
+	}
+	profile := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+			},
+		},
+		SigningKeys: []discovery.SigningKey{jwk},
+	}
+
+	svc := &stubMCPMerchant{
+		items: []schema.CatalogItem{{ID: "sku_1", Title: "Coffee", Price: schema.Money{Amount: 1000, Currency: "USD"}}},
+		carts: make(map[string]schema.Cart),
+		chks:  make(map[string]schema.Checkout),
+	}
+	handler := mcp.NewHandler(
+		svc,
+		mcp.WithRequireSession(true),
+		mcp.WithRequireSignatures(true),
+		mcp.WithMaxSessions(2),
+		mcp.WithWrapperOptions(
+			transport.WithMerchantProfile(profile),
+			transport.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+				return profile, nil
+			}),
+		),
+	)
+	srv := httptest.NewTestServer(t, handler)
+
+	newSignedClient := func() *mcp.Client {
+		t.Helper()
+		c, err := mcp.NewClient(
+			"https://merchant.example/mcp",
+			mcp.WithHTTPClient(srv.Client()),
+			mcp.WithAgentProfileURL("https://agent.example/.well-known/ucp"),
+			mcp.WithSigner("mcp-signer-k1", &customMCPSigner{priv: priv}),
+		)
+		if err != nil {
+			t.Fatalf("mcp.NewClient: %v", err)
+		}
+		return c
+	}
+
+	c1 := newSignedClient()
+	if _, err := c1.Initialize(t.Context()); err != nil {
+		t.Fatalf("c1.Initialize: %v", err)
+	}
+	sid1 := c1.SessionID()
+
+	c2 := newSignedClient()
+	if _, err := c2.Initialize(t.Context()); err != nil {
+		t.Fatalf("c2.Initialize: %v", err)
+	}
+	sid2 := c2.SessionID()
+
+	// Touch c1 so sid1 becomes MRU and sid2 becomes LRU.
+	if _, err := c1.ListTools(t.Context()); err != nil {
+		t.Fatalf("c1.ListTools: %v", err)
+	}
+
+	// Initialize c3 -> exceeds maxSessions=2, evicting sid2.
+	c3 := newSignedClient()
+	if _, err := c3.Initialize(t.Context()); err != nil {
+		t.Fatalf("c3.Initialize: %v", err)
+	}
+
+	// c2's sid2 was evicted, so ListTools on c2 must fail with ErrNotFound.
+	if _, err := c2.ListTools(t.Context()); !errors.Is(err, transport.ErrNotFound) {
+		t.Fatalf("evicted session ListTools(sid2=%s) err = %v, want ErrNotFound", sid2, err)
+	}
+
+	// c1 (sid1) and c3 remain active.
+	if c1.SessionID() != sid1 {
+		t.Fatalf("c1 session changed unexpectedly: %q vs %q", c1.SessionID(), sid1)
+	}
+	if _, err := c1.ListTools(t.Context()); err != nil {
+		t.Fatalf("c1.ListTools after c3 init: %v", err)
+	}
+	if _, err := c3.ListTools(t.Context()); err != nil {
+		t.Fatalf("c3.ListTools: %v", err)
+	}
+
+	// Unsigned DELETE on a signature-enforcing MCP server must be rejected (401).
+	delReq, _ := http.NewRequestWithContext(t.Context(), http.MethodDelete, "https://merchant.example/mcp", nil)
+	delReq.Header.Set(mcp.HeaderSessionID, sid1)
+	delResp, err := srv.Client().Do(delReq)
+	if err != nil {
+		t.Fatalf("Do(unsigned DELETE): %v", err)
+	}
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusUnauthorized && delResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unsigned DELETE status = %d, want 401 or 400", delResp.StatusCode)
+	}
+	// Session sid1 must still be active after rejected unsigned DELETE.
+	if _, err := c1.ListTools(t.Context()); err != nil {
+		t.Fatalf("c1.ListTools after rejected DELETE: %v", err)
+	}
+}
+
+func TestMCPClientSSEResponseParsing(t *testing.T) {
+	sseSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req mcp.RPCRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if req.Method == mcp.MethodNotificationsInitialized {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		if req.Method == mcp.MethodInitialize {
+			w.Header().Set(mcp.HeaderSessionID, "mcp_sse_sess_1")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, ": comment\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"sse\",\"version\":\"1\"}}}\n\n")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"tools\":[]}}\n\n")
+	}))
+
+	client, err := mcp.NewClient("https://merchant.example/mcp", mcp.WithHTTPClient(sseSrv.Client()))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	tools, err := client.ListTools(t.Context())
+	if err != nil {
+		t.Fatalf("ListTools over SSE: %v", err)
+	}
+	if len(tools) != 0 || client.SessionID() != "mcp_sse_sess_1" {
+		t.Fatalf("unexpected SSE result: tools=%v sessionID=%q", tools, client.SessionID())
+	}
+}

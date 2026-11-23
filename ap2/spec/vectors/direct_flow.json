@@ -1,0 +1,47 @@
+{
+  "spec_version": "v0.2",
+  "mode": "direct",
+  "description": "Golden reference vector for AP2 v0.2 Direct (Human-Present) checkout and payment mandate flow",
+  "merchant_id": "merchant.example.com",
+  "checkout_id": "chk_direct_001",
+  "checkout_payload": {
+    "id": "chk_direct_001",
+    "currency": "USD",
+    "line_items": [
+      {
+        "sku": "SKU-COFFEE-100",
+        "quantity": 2,
+        "unit_price": { "amount_minor": 1250, "currency": "USD" }
+      }
+    ],
+    "total": { "amount_minor": 2500, "currency": "USD" }
+  },
+  "closed_checkout_mandate": {
+    "mandate_type": "closed_checkout",
+    "mandate_id": "mnd_chk_direct_001",
+    "checkout_id": "chk_direct_001",
+    "merchant_id": "merchant.example.com",
+    "total": { "amount_minor": 2500, "currency": "USD" },
+    "line_items": [
+      {
+        "sku": "SKU-COFFEE-100",
+        "name": "Artisan Espresso Beans",
+        "quantity": 2,
+        "unit_price": { "amount_minor": 1250, "currency": "USD" }
+      }
+    ]
+  },
+  "closed_payment_mandate": {
+    "mandate_type": "closed_payment",
+    "mandate_id": "mnd_pay_direct_001",
+    "merchant_id": "merchant.example.com",
+    "amount": { "amount_minor": 2500, "currency": "USD" },
+    "instrument": {
+      "id": "card_visa_4242",
+      "type": "card",
+      "network": "visa",
+      "last4": "4242"
+    },
+    "payer_id": "usr_alice_01"
+  }
+}

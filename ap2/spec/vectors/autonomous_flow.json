@@ -1,0 +1,71 @@
+{
+  "spec_version": "v0.2",
+  "mode": "autonomous",
+  "description": "Golden reference vector for AP2 v0.2 Autonomous (Human-Not-Present) delegated Open->Closed mandate chain",
+  "merchant_id": "merchant.example.com",
+  "checkout_id": "chk_auto_001",
+  "checkout_payload": {
+    "id": "chk_auto_001",
+    "currency": "USD",
+    "line_items": [
+      {
+        "sku": "SKU-HEADPHONES-PRO",
+        "quantity": 1,
+        "unit_price": { "amount_minor": 19900, "currency": "USD" }
+      }
+    ],
+    "total": { "amount_minor": 19900, "currency": "USD" }
+  },
+  "open_checkout_mandate": {
+    "mandate_type": "open_checkout",
+    "mandate_id": "mnd_open_chk_001",
+    "issuer": "did:web:user.example",
+    "subject": "agent:shopping-assistant",
+    "prompt_summary": "Buy noise-canceling headphones up to $250 from merchant.example.com",
+    "constraints": {
+      "max_amount": { "amount_minor": 25000, "currency": "USD" },
+      "allowed_merchants": ["merchant.example.com"],
+      "allowed_skus": ["SKU-HEADPHONES-PRO", "SKU-HEADPHONES-STD"]
+    }
+  },
+  "open_payment_mandate": {
+    "mandate_type": "open_payment",
+    "mandate_id": "mnd_open_pay_001",
+    "issuer": "did:web:user.example",
+    "subject": "agent:shopping-assistant",
+    "payer_id": "usr_alice_01",
+    "constraints": {
+      "max_amount": { "amount_minor": 25000, "currency": "USD" },
+      "allowed_merchants": ["merchant.example.com"],
+      "allowed_instruments": ["tokenized_card", "card_visa_4242"]
+    }
+  },
+  "closed_checkout_mandate": {
+    "mandate_type": "closed_checkout",
+    "mandate_id": "mnd_closed_chk_001",
+    "checkout_id": "chk_auto_001",
+    "merchant_id": "merchant.example.com",
+    "total": { "amount_minor": 19900, "currency": "USD" },
+    "line_items": [
+      {
+        "sku": "SKU-HEADPHONES-PRO",
+        "name": "Pro Wireless Headphones",
+        "quantity": 1,
+        "unit_price": { "amount_minor": 19900, "currency": "USD" }
+      }
+    ]
+  },
+  "closed_payment_mandate": {
+    "mandate_type": "closed_payment",
+    "mandate_id": "mnd_closed_pay_001",
+    "merchant_id": "merchant.example.com",
+    "amount": { "amount_minor": 19900, "currency": "USD" },
+    "instrument": {
+      "id": "card_visa_4242",
+      "type": "tokenized_card",
+      "network": "visa",
+      "last4": "4242"
+    },
+    "payer_id": "usr_alice_01"
+  }
+}

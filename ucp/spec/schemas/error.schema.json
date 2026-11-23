@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ucp.dev/2026-08-25/schemas/error.schema.json",
+  "title": "RecoverableError",
+  "description": "UCP 2026-08-25 PII-free recoverable decline and error schema snapshot.",
+  "$ref": "#/$defs/RecoverableError",
+  "$defs": {
+    "RecoverableError": {
+      "type": "object",
+      "additionalProperties": true,
+      "x-ucp-extensible": true,
+      "required": ["code", "severity", "message"],
+      "properties": {
+        "code": { "type": "string", "minLength": 1 },
+        "severity": {
+          "type": "string",
+          "enum": ["recoverable", "requires_buyer_input", "requires_buyer_review"]
+        },
+        "message": { "type": "string", "minLength": 1 },
+        "path": { "type": "string" },
+        "retryable": { "type": "boolean" },
+        "continue_url": { "type": "string", "format": "uri" }
+      }
+    }
+  }
+}

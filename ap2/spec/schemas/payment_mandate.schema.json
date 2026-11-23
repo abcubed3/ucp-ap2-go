@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ap2-protocol.org/schemas/v0.2/payment_mandate.schema.json",
+  "title": "AP2 v0.2 Payment Mandate",
+  "type": "object",
+  "$defs": {
+    "money": {
+      "type": "object",
+      "required": ["amount_minor", "currency"],
+      "properties": {
+        "amount_minor": { "type": "integer", "minimum": 0 },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" }
+      },
+      "additionalProperties": false
+    },
+    "payment_instrument": {
+      "type": "object",
+      "required": ["id", "type"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "type": "string", "minLength": 1 },
+        "network": { "type": "string" },
+        "last4": { "type": "string" },
+        "token": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "payment_constraints": {
+      "type": "object",
+      "properties": {
+        "max_amount": { "$ref": "#/$defs/money" },
+        "allowed_merchants": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "allowed_instruments": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "allowed_skus": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "expires_at": { "type": "integer", "minimum": 1 },
+        "requires_human_approval": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "open_payment_mandate": {
+      "type": "object",
+      "required": ["mandate_type", "mandate_id", "constraints"],
+      "properties": {
+        "mandate_type": { "const": "open_payment" },
+        "mandate_id": { "type": "string", "minLength": 1 },
+        "issuer": { "type": "string" },
+        "subject": { "type": "string" },
+        "payer_id": { "type": "string" },
+        "constraints": { "$ref": "#/$defs/payment_constraints" },
+        "issued_at": { "type": "integer" },
+        "not_before": { "type": "integer" },
+        "expires_at": { "type": "integer" }
+      }
+    },
+    "closed_payment_mandate": {
+      "type": "object",
+      "required": ["mandate_type", "mandate_id", "merchant_id", "checkout_mandate_hash", "amount", "instrument"],
+      "properties": {
+        "mandate_type": { "const": "closed_payment" },
+        "mandate_id": { "type": "string", "minLength": 1 },
+        "merchant_id": { "type": "string", "minLength": 1 },
+        "checkout_mandate_hash": { "type": "string", "minLength": 1 },
+        "open_payment_mandate_hash": { "type": "string" },
+        "amount": { "$ref": "#/$defs/money" },
+        "instrument": { "$ref": "#/$defs/payment_instrument" },
+        "payer_id": { "type": "string" },
+        "issued_at": { "type": "integer" },
+        "not_before": { "type": "integer" },
+        "expires_at": { "type": "integer" }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/open_payment_mandate" },
+    { "$ref": "#/$defs/closed_payment_mandate" }
+  ]
+}

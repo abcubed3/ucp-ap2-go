@@ -1,0 +1,97 @@
+// Package verify provides pure, stateless cryptographic verification for AP2 v0.2
+// Direct and Autonomous mandate chains.
+package verify
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+)
+
+var (
+	// ErrAlgDisallowed indicates a forbidden, unsupported, or key-mismatched JWS algorithm.
+	ErrAlgDisallowed = errors.New("verify: algorithm disallowed")
+	// ErrCritUnsupported indicates an unsupported or unsatisfied JWS crit header.
+	ErrCritUnsupported = errors.New("verify: crit header unsupported")
+	// ErrSignatureInvalid indicates a missing, malformed, or invalid cryptographic signature.
+	ErrSignatureInvalid = errors.New("verify: signature invalid")
+	// ErrExpired indicates a mandate or token has passed its expiration timestamp.
+	ErrExpired = errors.New("verify: mandate expired")
+	// ErrNotYetValid indicates a mandate or token is not yet active per nbf/not_before.
+	ErrNotYetValid = errors.New("verify: mandate not yet valid")
+	// ErrCNFKeyMismatch indicates missing, mismatched, or unproven cnf delegated key binding.
+	ErrCNFKeyMismatch = errors.New("verify: cnf key mismatch")
+	// ErrCheckoutDigestMismatch indicates the checkout payload does not match ClosedCheckoutMandate.CheckoutHash.
+	ErrCheckoutDigestMismatch = errors.New("verify: checkout digest mismatch")
+	// ErrPaymentBindingMismatch indicates ClosedPaymentMandate does not bind cleanly to ClosedCheckoutMandate.
+	ErrPaymentBindingMismatch = errors.New("verify: payment binding mismatch")
+	// ErrBudgetExceeded indicates checkout total or payment amount exceeds delegated MaxAmount or currency.
+	ErrBudgetExceeded = errors.New("verify: budget exceeded")
+	// ErrMerchantDisallowed indicates the merchant or SKU is not permitted by constraints or expectations.
+	ErrMerchantDisallowed = errors.New("verify: merchant disallowed")
+	// ErrInstrumentDisallowed indicates the payment instrument is not permitted by OpenPaymentMandate constraints.
+	ErrInstrumentDisallowed = errors.New("verify: instrument disallowed")
+	// ErrDisclosureTampered indicates tampered, duplicate, or stripped required SD-JWT disclosures or sd_hash mismatch.
+	ErrDisclosureTampered = errors.New("verify: disclosure tampered")
+	// ErrHumanApprovalRequired indicates an Open Mandate requires interactive human approval and cannot execute autonomously.
+	ErrHumanApprovalRequired = errors.New("verify: human approval required")
+)
+
+func mapVDCError(err error) error {
+	switch {
+	case errors.Is(err, vdc.ErrAlgDisallowed):
+		return fmt.Errorf("%w: %w", ErrAlgDisallowed, err)
+	case errors.Is(err, vdc.ErrCritUnsupported):
+		return fmt.Errorf("%w: %w", ErrCritUnsupported, err)
+	case errors.Is(err, vdc.ErrExpired):
+		return fmt.Errorf("%w: %w", ErrExpired, err)
+	case errors.Is(err, vdc.ErrNotYetValid):
+		return fmt.Errorf("%w: %w", ErrNotYetValid, err)
+	case errors.Is(err, vdc.ErrCNFKeyMismatch):
+		return fmt.Errorf("%w: %w", ErrCNFKeyMismatch, err)
+	case errors.Is(err, vdc.ErrDisclosureTampered):
+		return fmt.Errorf("%w: %w", ErrDisclosureTampered, err)
+	case errors.Is(err, vdc.ErrMissingKeyBinding), errors.Is(err, vdc.ErrSignatureInvalid):
+		return fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
+	default:
+		return fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
+	}
+}
+
+// ErrorCode returns a stable, PII-free error code string for telemetry reporting.
+func ErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, ErrAlgDisallowed):
+		return "alg_disallowed"
+	case errors.Is(err, ErrCritUnsupported):
+		return "crit_unsupported"
+	case errors.Is(err, ErrCNFKeyMismatch):
+		return "cnf_key_mismatch"
+	case errors.Is(err, ErrSignatureInvalid):
+		return "signature_invalid"
+	case errors.Is(err, ErrExpired):
+		return "expired"
+	case errors.Is(err, ErrNotYetValid):
+		return "not_yet_valid"
+	case errors.Is(err, ErrCheckoutDigestMismatch):
+		return "checkout_digest_mismatch"
+	case errors.Is(err, ErrPaymentBindingMismatch):
+		return "payment_binding_mismatch"
+	case errors.Is(err, ErrBudgetExceeded):
+		return "budget_exceeded"
+	case errors.Is(err, ErrMerchantDisallowed):
+		return "merchant_disallowed"
+	case errors.Is(err, ErrInstrumentDisallowed):
+		return "instrument_disallowed"
+	case errors.Is(err, ErrDisclosureTampered):
+		return "disclosure_tampered"
+	case errors.Is(err, ErrHumanApprovalRequired):
+		return "human_approval_required"
+	default:
+		return "verification_error"
+	}
+}

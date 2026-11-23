@@ -1,0 +1,641 @@
+package vdc
+
+import (
+	"bytes"
+	"crypto"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+)
+
+const (
+	// DefaultSDJWTTyp is the default JOSE typ header for issued AP2 SD-JWT credentials.
+	DefaultSDJWTTyp = "vc+sd-jwt"
+	// KeyBindingJWTTyp is the mandatory JOSE typ header for RFC 9901 Key Binding JWTs.
+	KeyBindingJWTTyp = "kb+jwt"
+	// HashAlgSHA256 is the supported RFC 9901 _sd_alg identifier.
+	HashAlgSHA256 = "sha-256"
+	// DefaultMaxKeyBindingAge is the default maximum freshness window for kb+jwt iat timestamps.
+	DefaultMaxKeyBindingAge = 5 * time.Minute
+)
+
+// IssueOptions configures RFC 9901 SD-JWT issuance.
+type IssueOptions struct {
+	Type                string
+	KeyID               string
+	IncludeJWK          bool
+	SelectivelyDisclose []string
+	CNF                 *JWK
+}
+
+// KeyBindingOptions configures RFC 9901 Key Binding JWT attachment.
+type KeyBindingOptions struct {
+	Audience string
+	Nonce    string
+	IssuedAt int64
+	KeyID    string
+}
+
+// VerifySDJWTOptions configures RFC 9901 SD-JWT verification.
+type VerifySDJWTOptions struct {
+	IssuerKey         crypto.PublicKey
+	AllowEmbeddedJWK  bool
+	Now               time.Time
+	ClockSkew         time.Duration
+	AllowedAlgs       []string
+	SupportedCrit     []string
+	RequireKeyBinding bool
+	// RequireExpiration rejects tokens lacking an exp claim when true.
+	RequireExpiration bool
+	// MaxKeyBindingAge caps how old a kb+jwt iat timestamp may be relative to Now.
+	// Zero defaults to DefaultMaxKeyBindingAge (5m); a negative value disables the age check.
+	MaxKeyBindingAge time.Duration
+	RequiredClaims   []string
+	ExpectedAudience string
+	ExpectedNonce    string
+}
+
+// ParsedSDJWT holds the verified claims, disclosures, holder cnf key, and KB-JWT metadata.
+type ParsedSDJWT struct {
+	Header            JWSHeader
+	IssuerKey         *JWK
+	Claims            map[string]any
+	DisclosedClaims   map[string]any
+	UnresolvedDigests int
+	CNF               *JWK
+	HasKeyBinding     bool
+	KBHeader          JWSHeader
+	KBClaims          map[string]any
+	RawWithoutKB      string
+	RawToken          string
+}
+
+// DigestToken returns the unpadded base64url SHA-256 digest of a serialized VDC/SD-JWT string.
+func DigestToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// ClaimsMap converts a Go struct or JSON-serializable value into a claim map while
+// preserving integer precision via json.Number.
+func ClaimsMap(v any) (map[string]any, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("marshaling claims: %w", err)
+	}
+	return decodeJSONMap(raw)
+}
+
+// DecodeClaims converts a claims map back into dst (typically a pointer to a mandate struct).
+func DecodeClaims(claims map[string]any, dst any) error {
+	raw, err := json.Marshal(claims)
+	if err != nil {
+		return fmt.Errorf("marshaling claim map: %w", err)
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("decoding claims into %T: %w", dst, err)
+	}
+	return nil
+}
+
+// IssueSDJWT creates an RFC 9901 SD-JWT formatted as `<issuer-jwt>~<d1>~...~<dn>~`.
+func IssueSDJWT(signer crypto.Signer, claims map[string]any, opts IssueOptions) (string, error) {
+	if signer == nil {
+		return "", fmt.Errorf("%w: nil signer", ErrSignatureInvalid)
+	}
+	payload := make(map[string]any, len(claims)+4)
+	maps.Copy(payload, claims)
+
+	if opts.CNF != nil {
+		if _, err := opts.CNF.PublicKey(); err != nil {
+			return "", fmt.Errorf("%w: invalid cnf key: %w", ErrCNFKeyMismatch, err)
+		}
+		payload["cnf"] = map[string]any{"jwk": opts.CNF}
+	}
+
+	var disclosures []string
+	var digests []string
+	for _, claimName := range opts.SelectivelyDisclose {
+		if claimName == "" || claimName == "_sd" || claimName == "_sd_alg" || claimName == "..." {
+			return "", fmt.Errorf("%w: cannot selectively disclose reserved claim %q", ErrDisclosureTampered, claimName)
+		}
+		val, exists := payload[claimName]
+		if !exists {
+			continue
+		}
+		salt := make([]byte, 16)
+		if _, err := rand.Read(salt); err != nil {
+			return "", fmt.Errorf("generating disclosure salt: %w", err)
+		}
+		saltStr := base64.RawURLEncoding.EncodeToString(salt)
+		discRaw, err := json.Marshal([]any{saltStr, claimName, val})
+		if err != nil {
+			return "", fmt.Errorf("encoding disclosure for %q: %w", claimName, err)
+		}
+		encDisc := base64.RawURLEncoding.EncodeToString(discRaw)
+		sum := sha256.Sum256([]byte(encDisc))
+		digest := base64.RawURLEncoding.EncodeToString(sum[:])
+
+		disclosures = append(disclosures, encDisc)
+		digests = append(digests, digest)
+		delete(payload, claimName)
+	}
+
+	if len(disclosures) > 0 {
+		slices.Sort(digests)
+		payload["_sd_alg"] = HashAlgSHA256
+		payload["_sd"] = digests
+	}
+
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("encoding SD-JWT payload: %w", err)
+	}
+	canonPayload, err := jcs.Canonicalize(rawPayload)
+	if err != nil {
+		return "", fmt.Errorf("canonicalizing SD-JWT payload: %w", err)
+	}
+
+	typ := opts.Type
+	if typ == "" {
+		typ = DefaultSDJWTTyp
+	}
+	hdr := JWSHeader{
+		Typ: typ,
+		Kid: opts.KeyID,
+	}
+	if opts.IncludeJWK {
+		pubJWK, err := JWKFromPublicKey(signer.Public())
+		if err != nil {
+			return "", err
+		}
+		hdr.JWK = pubJWK
+	}
+
+	issuerJWT, err := SignJWS(signer, hdr, canonPayload)
+	if err != nil {
+		return "", err
+	}
+
+	var sb strings.Builder
+	sb.WriteString(issuerJWT)
+	sb.WriteByte('~')
+	for _, d := range disclosures {
+		sb.WriteString(d)
+		sb.WriteByte('~')
+	}
+	return sb.String(), nil
+}
+
+// SelectDisclosures returns a derived SD-JWT presentation retaining only disclosures
+// whose claim names are listed in keepClaims (removing any prior KB-JWT).
+func SelectDisclosures(sdJWT string, keepClaims ...string) (string, error) {
+	parts := strings.Split(sdJWT, "~")
+	if len(parts) < 2 || parts[0] == "" {
+		return "", fmt.Errorf("%w: invalid SD-JWT structure", ErrDisclosureTampered)
+	}
+	keepSet := make(map[string]struct{}, len(keepClaims))
+	for _, k := range keepClaims {
+		keepSet[k] = struct{}{}
+	}
+
+	var sb strings.Builder
+	sb.WriteString(parts[0])
+	sb.WriteByte('~')
+	for _, d := range parts[1 : len(parts)-1] {
+		if d == "" {
+			return "", fmt.Errorf("%w: empty disclosure segment", ErrDisclosureTampered)
+		}
+		_, claimName, _, err := decodeDisclosure(d)
+		if err != nil {
+			return "", err
+		}
+		if _, keep := keepSet[claimName]; keep {
+			sb.WriteString(d)
+			sb.WriteByte('~')
+		}
+	}
+	return sb.String(), nil
+}
+
+// AttachKeyBinding appends an RFC 9901 Key Binding JWT (`typ: "kb+jwt"`) bound via
+// `sd_hash` over the Issuer-signed JWT and presented disclosures.
+func AttachKeyBinding(sdJWT string, holderSigner crypto.Signer, opts KeyBindingOptions) (string, error) {
+	if holderSigner == nil {
+		return "", fmt.Errorf("%w: nil holder signer", ErrSignatureInvalid)
+	}
+	if !strings.HasSuffix(sdJWT, "~") {
+		return "", fmt.Errorf("%w: SD-JWT without KB-JWT must end with '~'", ErrDisclosureTampered)
+	}
+	parts := strings.Split(sdJWT, "~")
+	if len(parts) < 2 || parts[0] == "" {
+		return "", fmt.Errorf("%w: malformed SD-JWT", ErrDisclosureTampered)
+	}
+	for _, d := range parts[1 : len(parts)-1] {
+		if d == "" {
+			return "", fmt.Errorf("%w: empty disclosure segment", ErrDisclosureTampered)
+		}
+	}
+
+	iat := opts.IssuedAt
+	if iat == 0 {
+		iat = time.Now().Unix()
+	}
+
+	kbClaims := map[string]any{
+		"iat":     iat,
+		"sd_hash": DigestToken(sdJWT),
+	}
+	if opts.Audience != "" {
+		kbClaims["aud"] = opts.Audience
+	}
+	if opts.Nonce != "" {
+		kbClaims["nonce"] = opts.Nonce
+	}
+
+	kbRaw, err := json.Marshal(kbClaims)
+	if err != nil {
+		return "", fmt.Errorf("marshaling kb+jwt claims: %w", err)
+	}
+	kbCanon, err := jcs.Canonicalize(kbRaw)
+	if err != nil {
+		return "", fmt.Errorf("canonicalizing kb+jwt claims: %w", err)
+	}
+
+	kbJWT, err := SignJWS(holderSigner, JWSHeader{
+		Typ: KeyBindingJWTTyp,
+		Kid: opts.KeyID,
+	}, kbCanon)
+	if err != nil {
+		return "", err
+	}
+	return sdJWT + kbJWT, nil
+}
+
+// ParseAndVerifySDJWT verifies an RFC 9901 SD-JWT, validates all headers, signatures,
+// time windows, disclosures, required claims, and any attached or required KB-JWT.
+func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, error) {
+	if token == "" || strings.ContainsAny(token, " \t\r\n") {
+		return nil, fmt.Errorf("%w: empty or whitespace-containing SD-JWT", ErrSignatureInvalid)
+	}
+
+	parts := strings.Split(token, "~")
+	if len(parts) < 2 || parts[0] == "" {
+		return nil, fmt.Errorf("%w: SD-JWT must contain at least one '~' separator", ErrSignatureInvalid)
+	}
+	for _, d := range parts[1 : len(parts)-1] {
+		if d == "" {
+			return nil, fmt.Errorf("%w: empty intermediate disclosure segment", ErrDisclosureTampered)
+		}
+	}
+
+	issuerJWS, err := VerifyJWS(opts.IssuerKey, parts[0], JWSVerifyOptions{
+		AllowedAlgs:      opts.AllowedAlgs,
+		SupportedCrit:    opts.SupportedCrit,
+		AllowEmbeddedJWK: opts.AllowEmbeddedJWK,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := jcs.Canonicalize(issuerJWS.Payload); err != nil {
+		return nil, fmt.Errorf("%w: malformed JWT payload JSON: %w", ErrSignatureInvalid, err)
+	}
+
+	claims, err := decodeJSONMap(issuerJWS.Payload)
+	if err != nil {
+		return nil, fmt.Errorf("%w: decoding JWT claims: %w", ErrSignatureInvalid, err)
+	}
+
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if err := validateJWTTimes(claims, now, opts.ClockSkew, opts.RequireExpiration); err != nil {
+		return nil, err
+	}
+
+	disclosed, unresolvedCount, err := resolveDisclosures(claims, parts[1:len(parts)-1])
+	if err != nil {
+		return nil, err
+	}
+
+	for _, req := range opts.RequiredClaims {
+		if _, ok := claims[req]; !ok {
+			if unresolvedCount > 0 {
+				return nil, fmt.Errorf("%w: required disclosed claim %q was stripped", ErrDisclosureTampered, req)
+			}
+			return nil, fmt.Errorf("%w: missing required claim %q", ErrDisclosureTampered, req)
+		}
+	}
+
+	cnfJWK, err := extractCNF(claims)
+	if err != nil {
+		return nil, err
+	}
+
+	rawWithoutKB := strings.Join(parts[:len(parts)-1], "~") + "~"
+	kbPart := parts[len(parts)-1]
+
+	parsed := &ParsedSDJWT{
+		Header:            issuerJWS.Header,
+		IssuerKey:         issuerJWS.Key,
+		Claims:            claims,
+		DisclosedClaims:   disclosed,
+		UnresolvedDigests: unresolvedCount,
+		CNF:               cnfJWK,
+		RawWithoutKB:      rawWithoutKB,
+		RawToken:          token,
+	}
+
+	if kbPart == "" {
+		if opts.RequireKeyBinding {
+			return nil, ErrMissingKeyBinding
+		}
+		return parsed, nil
+	}
+
+	if cnfJWK == nil {
+		return nil, fmt.Errorf("%w: kb+jwt presented without cnf claim", ErrCNFKeyMismatch)
+	}
+	cnfPub, err := cnfJWK.PublicKey()
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid cnf key: %w", ErrCNFKeyMismatch, err)
+	}
+
+	kbJWS, err := VerifyJWS(cnfPub, kbPart, JWSVerifyOptions{
+		AllowedAlgs:   opts.AllowedAlgs,
+		SupportedCrit: opts.SupportedCrit,
+		ExpectedTyp:   KeyBindingJWTTyp,
+	})
+	if err != nil {
+		if errorsAreAlgOrCrit(err) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: kb+jwt verification: %w", ErrCNFKeyMismatch, err)
+	}
+
+	if _, err := jcs.Canonicalize(kbJWS.Payload); err != nil {
+		return nil, fmt.Errorf("%w: malformed kb+jwt payload: %w", ErrSignatureInvalid, err)
+	}
+	kbClaims, err := decodeJSONMap(kbJWS.Payload)
+	if err != nil {
+		return nil, fmt.Errorf("%w: decoding kb+jwt claims: %w", ErrSignatureInvalid, err)
+	}
+
+	sdHash, ok := kbClaims["sd_hash"].(string)
+	if !ok || sdHash == "" {
+		return nil, fmt.Errorf("%w: missing kb+jwt sd_hash", ErrDisclosureTampered)
+	}
+	expectedSDHash := DigestToken(rawWithoutKB)
+	if !hmac.Equal([]byte(sdHash), []byte(expectedSDHash)) {
+		return nil, fmt.Errorf("%w: kb+jwt sd_hash mismatch", ErrDisclosureTampered)
+	}
+
+	if err := validateKBTimes(kbClaims, now, opts.ClockSkew, opts.MaxKeyBindingAge); err != nil {
+		return nil, err
+	}
+	if opts.ExpectedAudience != "" {
+		if aud, _ := kbClaims["aud"].(string); aud != opts.ExpectedAudience {
+			return nil, fmt.Errorf("%w: kb+jwt aud %q mismatch", ErrSignatureInvalid, aud)
+		}
+	}
+	if opts.ExpectedNonce != "" {
+		if nonce, _ := kbClaims["nonce"].(string); nonce != opts.ExpectedNonce {
+			return nil, fmt.Errorf("%w: kb+jwt nonce mismatch", ErrSignatureInvalid)
+		}
+	}
+
+	parsed.HasKeyBinding = true
+	parsed.KBHeader = kbJWS.Header
+	parsed.KBClaims = kbClaims
+	return parsed, nil
+}
+
+func errorsAreAlgOrCrit(err error) bool {
+	return errors.Is(err, ErrAlgDisallowed) || errors.Is(err, ErrCritUnsupported)
+}
+
+func decodeJSONMap(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return nil, fmt.Errorf("expected JSON object")
+	}
+	return m, nil
+}
+
+func resolveDisclosures(claims map[string]any, rawDisclosures []string) (map[string]any, int, error) {
+	sdSet := make(map[string]struct{})
+	if rawAlg, hasAlg := claims["_sd_alg"]; hasAlg {
+		algStr, ok := rawAlg.(string)
+		if !ok || algStr != HashAlgSHA256 {
+			return nil, 0, fmt.Errorf("%w: unsupported _sd_alg %v", ErrDisclosureTampered, rawAlg)
+		}
+		delete(claims, "_sd_alg")
+	}
+
+	if rawSD, hasSD := claims["_sd"]; hasSD {
+		arr, ok := rawSD.([]any)
+		if !ok {
+			return nil, 0, fmt.Errorf("%w: _sd must be an array", ErrDisclosureTampered)
+		}
+		for _, item := range arr {
+			d, ok := item.(string)
+			if !ok || d == "" {
+				return nil, 0, fmt.Errorf("%w: invalid _sd digest entry", ErrDisclosureTampered)
+			}
+			if _, dup := sdSet[d]; dup {
+				return nil, 0, fmt.Errorf("%w: duplicate digest in _sd", ErrDisclosureTampered)
+			}
+			sdSet[d] = struct{}{}
+		}
+		delete(claims, "_sd")
+	}
+
+	disclosed := make(map[string]any, len(rawDisclosures))
+	seenDigests := make(map[string]struct{}, len(rawDisclosures))
+	for _, enc := range rawDisclosures {
+		digest := DigestToken(enc)
+		if _, listed := sdSet[digest]; !listed {
+			return nil, 0, fmt.Errorf("%w: disclosure digest %q not found in _sd", ErrDisclosureTampered, digest)
+		}
+		if _, dup := seenDigests[digest]; dup {
+			return nil, 0, fmt.Errorf("%w: duplicate disclosure digest %q", ErrDisclosureTampered, digest)
+		}
+		seenDigests[digest] = struct{}{}
+
+		_, claimName, claimVal, err := decodeDisclosure(enc)
+		if err != nil {
+			return nil, 0, err
+		}
+		if _, exists := claims[claimName]; exists {
+			return nil, 0, fmt.Errorf("%w: disclosure overwrites existing claim %q", ErrDisclosureTampered, claimName)
+		}
+		claims[claimName] = claimVal
+		disclosed[claimName] = claimVal
+	}
+
+	unresolved := len(sdSet) - len(seenDigests)
+	return disclosed, unresolved, nil
+}
+
+func decodeDisclosure(enc string) (string, string, any, error) {
+	raw, err := decodeStrictBase64URL(enc)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("%w: invalid base64url disclosure: %w", ErrDisclosureTampered, err)
+	}
+	if _, err := jcs.Canonicalize(raw); err != nil {
+		return "", "", nil, fmt.Errorf("%w: malformed disclosure JSON: %w", ErrDisclosureTampered, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var arr []any
+	if err := dec.Decode(&arr); err != nil {
+		return "", "", nil, fmt.Errorf("%w: decoding disclosure array: %w", ErrDisclosureTampered, err)
+	}
+	if len(arr) != 3 {
+		return "", "", nil, fmt.Errorf("%w: disclosure array must have 3 elements, got %d", ErrDisclosureTampered, len(arr))
+	}
+	salt, ok := arr[0].(string)
+	if !ok || salt == "" {
+		return "", "", nil, fmt.Errorf("%w: disclosure salt must be a non-empty string", ErrDisclosureTampered)
+	}
+	claimName, ok := arr[1].(string)
+	if !ok || claimName == "" || claimName == "_sd" || claimName == "_sd_alg" || claimName == "..." {
+		return "", "", nil, fmt.Errorf("%w: invalid disclosed claim name %v", ErrDisclosureTampered, arr[1])
+	}
+	return salt, claimName, arr[2], nil
+}
+
+func extractCNF(claims map[string]any) (*JWK, error) {
+	rawCNF, hasCNF := claims["cnf"]
+	if !hasCNF || rawCNF == nil {
+		return nil, nil
+	}
+	cnfMap, ok := rawCNF.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: cnf claim must be an object", ErrCNFKeyMismatch)
+	}
+	rawJWK, ok := cnfMap["jwk"]
+	if !ok || rawJWK == nil {
+		return nil, fmt.Errorf("%w: cnf.jwk is required", ErrCNFKeyMismatch)
+	}
+	jwkBytes, err := json.Marshal(rawJWK)
+	if err != nil {
+		return nil, fmt.Errorf("%w: encoding cnf.jwk: %w", ErrCNFKeyMismatch, err)
+	}
+	var jwk JWK
+	if err := json.Unmarshal(jwkBytes, &jwk); err != nil {
+		return nil, fmt.Errorf("%w: decoding cnf.jwk: %w", ErrCNFKeyMismatch, err)
+	}
+	if _, err := jwk.PublicKey(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCNFKeyMismatch, err)
+	}
+	return &jwk, nil
+}
+
+func validateJWTTimes(claims map[string]any, now time.Time, skew time.Duration, requireExp bool) error {
+	nowUnix := now.Unix()
+	if skew < 0 {
+		skew = 0
+	}
+	skewSec := int64(skew.Seconds())
+
+	if rawNBF, ok := claims["nbf"]; ok {
+		nbf, err := parseClaimInt64(rawNBF)
+		if err != nil {
+			return fmt.Errorf("%w: invalid nbf: %w", ErrNotYetValid, err)
+		}
+		if nowUnix+skewSec < nbf {
+			return fmt.Errorf("%w: current time %d precedes nbf %d", ErrNotYetValid, nowUnix, nbf)
+		}
+	}
+	if rawExp, ok := claims["exp"]; ok {
+		exp, err := parseClaimInt64(rawExp)
+		if err != nil {
+			return fmt.Errorf("%w: invalid exp: %w", ErrExpired, err)
+		}
+		if nowUnix-skewSec >= exp {
+			return fmt.Errorf("%w: current time %d reached exp %d", ErrExpired, nowUnix, exp)
+		}
+	} else if requireExp {
+		return fmt.Errorf("%w: missing required exp claim", ErrExpired)
+	}
+	return nil
+}
+
+func validateKBTimes(kbClaims map[string]any, now time.Time, skew, maxAge time.Duration) error {
+	rawIAT, ok := kbClaims["iat"]
+	if !ok {
+		return fmt.Errorf("%w: kb+jwt missing required iat claim", ErrSignatureInvalid)
+	}
+	iat, err := parseClaimInt64(rawIAT)
+	if err != nil {
+		return fmt.Errorf("%w: invalid kb+jwt iat: %w", ErrSignatureInvalid, err)
+	}
+	if skew < 0 {
+		skew = 0
+	}
+	nowUnix := now.Unix()
+	skewSec := int64(skew.Seconds())
+	if iat > nowUnix+skewSec {
+		return fmt.Errorf("%w: kb+jwt iat %d is in the future", ErrNotYetValid, iat)
+	}
+	if maxAge == 0 {
+		maxAge = DefaultMaxKeyBindingAge
+	}
+	if maxAge > 0 {
+		maxAgeSec := int64(maxAge.Seconds())
+		if nowUnix-iat > maxAgeSec+skewSec {
+			return fmt.Errorf("%w: kb+jwt iat %d exceeds max age %s", ErrExpired, iat, maxAge)
+		}
+	}
+	return nil
+}
+
+func parseClaimInt64(v any) (int64, error) {
+	switch x := v.(type) {
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return i, nil
+		}
+		f, err := x.Float64()
+		if err != nil {
+			return 0, err
+		}
+		return floatToInt64Checked(f)
+	case float64:
+		return floatToInt64Checked(x)
+	case int64:
+		return x, nil
+	default:
+		return 0, fmt.Errorf("unexpected numeric type %T (RFC 7519 NumericDate must be a JSON number)", v)
+	}
+}
+
+func floatToInt64Checked(f float64) (int64, error) {
+	const (
+		minInt64Float = -9223372036854775808.0 // -2^63
+		maxInt64Float = 9223372036854775808.0  //  2^63 (exclusive upper bound)
+	)
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < minInt64Float || f >= maxInt64Float {
+		return 0, fmt.Errorf("numeric claim %v out of int64 range", f)
+	}
+	return int64(f), nil
+}

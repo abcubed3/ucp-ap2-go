@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ap2-protocol.org/schemas/v0.2/receipt.schema.json",
+  "title": "AP2 v0.2 Checkout and Payment Receipts",
+  "type": "object",
+  "$defs": {
+    "money": {
+      "type": "object",
+      "required": ["amount_minor", "currency"],
+      "properties": {
+        "amount_minor": { "type": "integer", "minimum": 0 },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" }
+      },
+      "additionalProperties": false
+    },
+    "checkout_receipt": {
+      "type": "object",
+      "required": ["receipt_id", "order_id", "merchant_id", "checkout_mandate_hash", "total", "issued_at"],
+      "properties": {
+        "receipt_id": { "type": "string", "minLength": 1 },
+        "order_id": { "type": "string", "minLength": 1 },
+        "merchant_id": { "type": "string", "minLength": 1 },
+        "checkout_mandate_hash": { "type": "string", "minLength": 1 },
+        "total": { "$ref": "#/$defs/money" },
+        "issued_at": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "payment_receipt": {
+      "type": "object",
+      "required": ["receipt_id", "transaction_id", "processor_id", "payment_mandate_hash", "checkout_receipt_hash", "amount", "status", "issued_at"],
+      "properties": {
+        "receipt_id": { "type": "string", "minLength": 1 },
+        "transaction_id": { "type": "string", "minLength": 1 },
+        "processor_id": { "type": "string", "minLength": 1 },
+        "payment_mandate_hash": { "type": "string", "minLength": 1 },
+        "checkout_receipt_hash": { "type": "string", "minLength": 1 },
+        "amount": { "$ref": "#/$defs/money" },
+        "status": { "type": "string", "enum": ["authorized", "captured", "settled", "failed"] },
+        "issued_at": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/checkout_receipt" },
+    { "$ref": "#/$defs/payment_receipt" }
+  ]
+}

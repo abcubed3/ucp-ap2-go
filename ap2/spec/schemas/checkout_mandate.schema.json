@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ap2-protocol.org/schemas/v0.2/checkout_mandate.schema.json",
+  "title": "AP2 v0.2 Checkout Mandate",
+  "type": "object",
+  "$defs": {
+    "money": {
+      "type": "object",
+      "required": ["amount_minor", "currency"],
+      "properties": {
+        "amount_minor": { "type": "integer", "minimum": 0 },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" }
+      },
+      "additionalProperties": false
+    },
+    "line_item": {
+      "type": "object",
+      "required": ["sku", "quantity", "unit_price"],
+      "properties": {
+        "sku": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "quantity": { "type": "integer", "minimum": 1 },
+        "unit_price": { "$ref": "#/$defs/money" }
+      },
+      "additionalProperties": false
+    },
+    "checkout_constraints": {
+      "type": "object",
+      "properties": {
+        "max_amount": { "$ref": "#/$defs/money" },
+        "allowed_merchants": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "allowed_instruments": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "allowed_skus": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "expires_at": { "type": "integer", "minimum": 1 },
+        "requires_human_approval": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "open_checkout_mandate": {
+      "type": "object",
+      "required": ["mandate_type", "mandate_id", "constraints"],
+      "properties": {
+        "mandate_type": { "const": "open_checkout" },
+        "mandate_id": { "type": "string", "minLength": 1 },
+        "issuer": { "type": "string" },
+        "subject": { "type": "string" },
+        "prompt_summary": { "type": "string" },
+        "constraints": { "$ref": "#/$defs/checkout_constraints" },
+        "cart_items": { "type": "array", "items": { "$ref": "#/$defs/line_item" } },
+        "issued_at": { "type": "integer" },
+        "not_before": { "type": "integer" },
+        "expires_at": { "type": "integer" }
+      }
+    },
+    "closed_checkout_mandate": {
+      "type": "object",
+      "required": ["mandate_type", "mandate_id", "checkout_id", "merchant_id", "checkout_hash", "total"],
+      "properties": {
+        "mandate_type": { "const": "closed_checkout" },
+        "mandate_id": { "type": "string", "minLength": 1 },
+        "checkout_id": { "type": "string", "minLength": 1 },
+        "merchant_id": { "type": "string", "minLength": 1 },
+        "checkout_hash": { "type": "string", "minLength": 1 },
+        "open_checkout_mandate_hash": { "type": "string" },
+        "total": { "$ref": "#/$defs/money" },
+        "line_items": { "type": "array", "items": { "$ref": "#/$defs/line_item" } },
+        "shipping_address": { "type": "string" },
+        "issued_at": { "type": "integer" },
+        "not_before": { "type": "integer" },
+        "expires_at": { "type": "integer" }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/open_checkout_mandate" },
+    { "$ref": "#/$defs/closed_checkout_mandate" }
+  ]
+}

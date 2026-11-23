@@ -1,0 +1,22 @@
+{
+  "spec": "AP2",
+  "version": "v0.2",
+  "source_url": "https://ap2-protocol.org/ap2/specification/",
+  "files": {
+    "schemas/checkout_mandate.schema.json": {
+      "sha256": "6ec782e701ca801bf87ef81ae133fabf82bd461536d979cb9035b70e46b99aa5"
+    },
+    "schemas/payment_mandate.schema.json": {
+      "sha256": "383b0ea24e98d1ecd1ce8eb78b8d5700390e4bce25b927f591fc8365bc781688"
+    },
+    "schemas/receipt.schema.json": {
+      "sha256": "0b14529155b2d883bf3d6677fc9d015fe4aecc82b094798be2779c5234a04cc5"
+    },
+    "vectors/autonomous_flow.json": {
+      "sha256": "512175f8cf53d91814f378575c079433cbb019d63501dc03dacd00972949d991"
+    },
+    "vectors/direct_flow.json": {
+      "sha256": "ecba03d93c6c9709c83c6da5af005f8663aecb36cde66188c99bee41bb7de139"
+    }
+  }
+}

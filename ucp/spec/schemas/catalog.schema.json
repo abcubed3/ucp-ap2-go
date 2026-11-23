@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ucp.dev/2026-08-25/schemas/catalog.schema.json",
+  "title": "CatalogItem",
+  "description": "UCP 2026-08-25 catalog item and search request/response schemas.",
+  "$ref": "#/$defs/CatalogItem",
+  "$defs": {
+    "Money": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["amount", "currency"],
+      "properties": {
+        "amount": { "type": "integer", "minimum": 0 },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" }
+      }
+    },
+    "CatalogSearchRequest": {
+      "type": "object",
+      "additionalProperties": true,
+      "x-ucp-extensible": true,
+      "properties": {
+        "query": { "type": "string" },
+        "category": { "type": "string" },
+        "location_id": { "type": "string" },
+        "cursor": { "type": "string" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+      }
+    },
+    "CatalogSearchResponse": {
+      "type": "object",
+      "additionalProperties": true,
+      "x-ucp-extensible": true,
+      "required": ["items"],
+      "properties": {
+        "ucp": { "$ref": "#/$defs/UCPMeta" },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CatalogItem" }
+        },
+        "next_cursor": { "type": "string" },
+        "total": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "CatalogItem": {
+      "type": "object",
+      "additionalProperties": true,
+      "x-ucp-extensible": true,
+      "required": ["id", "title", "price"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "sku": { "type": "string" },
+        "title": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "category": { "type": "string" },
+        "price": { "$ref": "#/$defs/Money" },
+        "in_stock": { "type": "boolean" },
+        "quantity_available": { "type": "integer", "minimum": 0 },
+        "image_url": { "type": "string", "format": "uri" },
+        "location_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "UCPMeta": {
+      "type": "object",
+      "additionalProperties": true,
+      "x-ucp-extensible": true,
+      "required": ["version"],
+      "properties": {
+        "version": { "type": "string", "minLength": 1 },
+        "profile": { "type": "string", "format": "uri" },
+        "session_id": { "type": "string", "minLength": 1 },
+        "capabilities": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CapabilityMeta" }
+        }
+      }
+    },
+    "CapabilityMeta": {
+      "type": "object",
+      "additionalProperties": true,
+      "x-ucp-extensible": true,
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "type": "string", "minLength": 3, "pattern": "^[a-z0-9-]+(\\.[a-z0-9_-]+)+$" },
+        "version": { "type": "string", "minLength": 1 },
+        "spec": { "type": "string", "format": "uri" },
+        "schema": { "type": "string", "format": "uri" },
+        "extends": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 3 }
+        },
+        "config": { "x-go-type": "json.RawMessage" }
+      }
+    }
+  }
+}
