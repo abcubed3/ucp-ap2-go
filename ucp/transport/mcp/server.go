@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"container/list"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +11,10 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
@@ -30,12 +32,14 @@ const (
 type ServerOption func(*serverConfig)
 
 type serverConfig struct {
-	wrapperOpts       []transport.WrapperOption
-	verifyOpts        *signing.VerifyOptions
-	requireSignatures bool
-	requireSession    bool
-	maxBodyBytes      int64
-	maxSessions       int
+	wrapperOpts         []transport.WrapperOption
+	verifyOpts          *signing.VerifyOptions
+	requireSignatures   bool
+	requireSession      bool
+	maxBodyBytes        int64
+	maxSessions         int
+	sessionTimeout      time.Duration
+	localhostProtection bool
 }
 
 // WithWrapperOptions forwards [transport.WrapperOption] values to the underlying
@@ -45,7 +49,7 @@ func WithWrapperOptions(opts ...transport.WrapperOption) ServerOption {
 }
 
 // WithVerifySignatures enforces RFC 9421 + Content-Digest verification on
-// inbound MCP HTTP POST requests.
+// inbound MCP HTTP requests.
 func WithVerifySignatures(opts signing.VerifyOptions) ServerOption {
 	return func(c *serverConfig) {
 		cp := opts
@@ -84,8 +88,59 @@ func WithMaxSessions(n int) ServerOption {
 	}
 }
 
+// WithSessionTimeout configures the idle timeout after which the underlying
+// MCP SDK closes inactive Streamable HTTP sessions (0 disables idle timeout).
+func WithSessionTimeout(d time.Duration) ServerOption {
+	return func(c *serverConfig) {
+		if d >= 0 {
+			c.sessionTimeout = d
+		}
+	}
+}
+
+// WithLocalhostProtection enables the MCP SDK's automatic localhost Host header
+// DNS-rebinding check (disabled by default for reverse-proxied and test servers).
+func WithLocalhostProtection(enabled bool) ServerOption {
+	return func(c *serverConfig) { c.localhostProtection = enabled }
+}
+
+// NewServer constructs an official [*sdkmcp.Server] pre-registered with all 13
+// UCP 2026-08-25 commerce tools backed by wrapper.
+func NewServer(wrapper *transport.ServiceWrapper) *sdkmcp.Server {
+	srv := sdkmcp.NewServer(defaultImplementation(), &sdkmcp.ServerOptions{
+		Capabilities: &sdkmcp.ServerCapabilities{
+			Tools: &sdkmcp.ToolCapabilities{ListChanged: false},
+		},
+		SupportedProtocolVersions: []string{ProtocolVersion},
+	})
+	for _, def := range ToolDefinitions() {
+		toolName := def.Name
+		srv.AddTool(&sdkmcp.Tool{
+			Name:        def.Name,
+			Description: def.Description,
+			InputSchema: def.InputSchema,
+		}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+			meta := buildToolRequestMeta(req)
+			rawResult, err := dispatchTool(ctx, wrapper, meta, toolName, req.Params.Arguments)
+			if err != nil {
+				return nil, &jsonrpc.Error{
+					Code:    int64(mapTransportErrorToRPCCode(err)),
+					Message: transport.SanitizeMessage(err.Error()),
+				}
+			}
+			return &sdkmcp.CallToolResult{
+				Content: []sdkmcp.Content{
+					&sdkmcp.TextContent{Text: string(rawResult)},
+				},
+				StructuredContent: json.RawMessage(rawResult),
+			}, nil
+		})
+	}
+	return srv
+}
+
 // NewHandler constructs a UCP 2026-08-25 MCP 2025-06-18 Streamable HTTP
-// [http.Handler] backed by svc.
+// [http.Handler] backed by svc using github.com/modelcontextprotocol/go-sdk/mcp.
 func NewHandler(svc transport.MerchantService, opts ...ServerOption) http.Handler {
 	var cfg serverConfig
 	for _, opt := range opts {
@@ -116,6 +171,8 @@ type sessionEntry struct {
 
 type mcpServer struct {
 	wrapper           *transport.ServiceWrapper
+	sdkServer         *sdkmcp.Server
+	sdkHandler        http.Handler
 	verifyOpts        *signing.VerifyOptions
 	requireSignatures bool
 	requireSession    bool
@@ -134,8 +191,21 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 	if cfg.maxSessions <= 0 {
 		cfg.maxSessions = defaultMaxSessions
 	}
+	sdkServer := NewServer(wrapper)
+	sdkHandler := sdkmcp.NewStreamableHTTPHandler(
+		func(*http.Request) *sdkmcp.Server { return sdkServer },
+		&sdkmcp.StreamableHTTPOptions{
+			Stateless:                  !cfg.requireSession,
+			JSONResponse:               true,
+			SessionTimeout:             cfg.sessionTimeout,
+			DisableLocalhostProtection: !cfg.localhostProtection,
+			MaxRequestBodyBytes:        cfg.maxBodyBytes,
+		},
+	)
 	return &mcpServer{
 		wrapper:           wrapper,
+		sdkServer:         sdkServer,
+		sdkHandler:        sdkHandler,
 		verifyOpts:        cfg.verifyOpts,
 		requireSignatures: cfg.requireSignatures,
 		requireSession:    cfg.requireSession,
@@ -149,16 +219,18 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 func (s *mcpServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodDelete:
-		s.handleDeleteSession(w, r)
+		s.handleDelete(w, r)
 	case http.MethodPost:
 		s.handlePost(w, r)
+	case http.MethodGet:
+		s.handleGet(w, r)
 	default:
-		w.Header().Set("Allow", "POST, DELETE")
+		w.Header().Set("Allow", "POST, GET, DELETE")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
-func (s *mcpServer) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+func (s *mcpServer) handleGet(w http.ResponseWriter, r *http.Request) {
 	var owner string
 	if s.requireSignatures || s.verifyOpts != nil {
 		verifyRes, err := s.verifyRequest(r, false)
@@ -167,6 +239,30 @@ func (s *mcpServer) handleDeleteSession(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		owner = sessionOwner(r, verifyRes)
+	}
+	if s.requireSession {
+		sid := r.Header.Get(HeaderSessionID)
+		if err := s.validateSession(sid, owner); err != nil {
+			transport.WriteJSONError(w, err)
+			return
+		}
+	}
+	s.sdkHandler.ServeHTTP(w, r)
+}
+
+func (s *mcpServer) handleDelete(w http.ResponseWriter, r *http.Request) {
+	var owner string
+	if s.requireSignatures || s.verifyOpts != nil {
+		verifyRes, err := s.verifyRequest(r, false)
+		if err != nil {
+			transport.WriteJSONError(w, err)
+			return
+		}
+		owner = sessionOwner(r, verifyRes)
+	}
+	if !s.requireSession {
+		s.sdkHandler.ServeHTTP(w, r)
+		return
 	}
 	sid := r.Header.Get(HeaderSessionID)
 	if sid == "" {
@@ -190,7 +286,7 @@ func (s *mcpServer) handleDeleteSession(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "session not found", http.StatusNotFound)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	s.sdkHandler.ServeHTTP(w, r)
 }
 
 func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
@@ -207,10 +303,9 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		owner = sessionOwner(r, verifyRes)
-	}
-
-	if verifyRes != nil {
-		body = verifyRes.Body
+		if verifyRes != nil {
+			body = verifyRes.Body
+		}
 	} else {
 		if r.Body == nil || r.Body == http.NoBody {
 			writeRPCError(w, http.StatusBadRequest, nil, CodeInvalidRequest, "empty request body")
@@ -222,6 +317,7 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
 	if int64(len(body)) > s.maxBodyBytes {
 		writeRPCError(w, http.StatusRequestEntityTooLarge, nil, CodeInvalidRequest, "request body exceeds limit")
 		return
@@ -230,6 +326,10 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 		writeRPCError(w, http.StatusBadRequest, nil, CodeInvalidRequest, "empty request body")
 		return
 	}
+
+	// Restore verified body bytes for the underlying MCP SDK handler.
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
 
 	var req RPCRequest
 	if err := json.Unmarshal(body, &req); err != nil {
@@ -241,14 +341,19 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// JSON-RPC notifications omit "id".
-	if len(bytes.TrimSpace(req.ID)) == 0 && strings.HasPrefix(req.Method, "notifications/") {
-		w.WriteHeader(http.StatusAccepted)
+	if !s.requireSession {
+		s.sdkHandler.ServeHTTP(w, r)
 		return
 	}
 
 	if req.Method == MethodInitialize {
-		s.handleInitialize(w, req, owner)
+		rec := &sessionCaptureWriter{
+			ResponseWriter: w,
+			onSessionID: func(sid string) {
+				s.registerSession(sid, owner)
+			},
+		}
+		s.sdkHandler.ServeHTTP(rec, r)
 		return
 	}
 
@@ -265,14 +370,7 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	switch req.Method {
-	case MethodToolsList:
-		writeRPCResult(w, sid, req.ID, ToolsListResult{Tools: ToolDefinitions()})
-	case MethodToolsCall:
-		s.handleToolsCall(w, r, sid, req)
-	default:
-		writeRPCError(w, http.StatusOK, req.ID, CodeMethodNotFound, fmt.Sprintf("unknown method %q", req.Method))
-	}
+	s.sdkHandler.ServeHTTP(w, r)
 }
 
 func (s *mcpServer) verifyRequest(r *http.Request, requireDigest bool) (*signing.VerifyResult, error) {
@@ -314,6 +412,45 @@ func sessionOwner(r *http.Request, verifyRes *signing.VerifyResult) string {
 	return ""
 }
 
+func (s *mcpServer) registerSession(sid, owner string) {
+	if sid == "" {
+		return
+	}
+	var evictedID string
+	s.mu.Lock()
+	if elem, exists := s.sessionMap[sid]; exists {
+		s.sessionLRU.MoveToFront(elem)
+	} else {
+		if s.sessionLRU.Len() >= s.maxSessions {
+			if back := s.sessionLRU.Back(); back != nil {
+				if evicted, ok := back.Value.(sessionEntry); ok {
+					delete(s.sessionMap, evicted.id)
+					evictedID = evicted.id
+				}
+				s.sessionLRU.Remove(back)
+			}
+		}
+		s.sessionMap[sid] = s.sessionLRU.PushFront(sessionEntry{id: sid, owner: owner})
+	}
+	s.mu.Unlock()
+
+	if evictedID != "" {
+		s.closeSDKSession(evictedID)
+	}
+}
+
+func (s *mcpServer) closeSDKSession(sid string) {
+	if s.sdkServer == nil || sid == "" {
+		return
+	}
+	for sess := range s.sdkServer.Sessions() {
+		if sess.ID() == sid {
+			_ = sess.Close()
+			return
+		}
+	}
+}
+
 func (s *mcpServer) validateSession(sid, owner string) error {
 	if sid == "" {
 		if s.requireSession {
@@ -340,77 +477,68 @@ func (s *mcpServer) validateSession(sid, owner string) error {
 	return nil
 }
 
-func (s *mcpServer) handleInitialize(w http.ResponseWriter, req RPCRequest, owner string) {
-	sid, err := newSessionID()
-	if err != nil {
-		writeRPCError(w, http.StatusInternalServerError, req.ID, CodeInternalError, "failed to allocate session")
+type sessionCaptureWriter struct {
+	http.ResponseWriter
+	onSessionID func(string)
+	captured    bool
+}
+
+func (w *sessionCaptureWriter) capture() {
+	if w.captured {
 		return
 	}
-	s.mu.Lock()
-	if elem, exists := s.sessionMap[sid]; exists {
-		s.sessionLRU.MoveToFront(elem)
-	} else {
-		if s.sessionLRU.Len() >= s.maxSessions {
-			if back := s.sessionLRU.Back(); back != nil {
-				if evicted, ok := back.Value.(sessionEntry); ok {
-					delete(s.sessionMap, evicted.id)
+	w.captured = true
+	if sid := w.Header().Get(HeaderSessionID); sid != "" && w.onSessionID != nil {
+		w.onSessionID(sid)
+	}
+}
+
+func (w *sessionCaptureWriter) WriteHeader(statusCode int) {
+	if statusCode >= 200 && statusCode < 300 {
+		w.capture()
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *sessionCaptureWriter) Write(p []byte) (int, error) {
+	w.capture()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *sessionCaptureWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func buildToolRequestMeta(req *sdkmcp.CallToolRequest) transport.RequestMeta {
+	meta := transport.RequestMeta{
+		Transport: transport.TransportMCP,
+	}
+	if req == nil {
+		return meta
+	}
+	if req.Extra != nil && req.Extra.Header != nil {
+		meta.AgentProfileHeader = req.Extra.Header.Get("UCP-Agent")
+		meta.IdempotencyKey = req.Extra.Header.Get("Idempotency-Key")
+	}
+	if req.Params != nil {
+		meta.RawRequest = req.Params.Arguments
+		if ucpRaw, ok := req.Params.Meta["ucp"]; ok {
+			if ucpMap, ok := ucpRaw.(map[string]any); ok {
+				if prof, ok := ucpMap["profile"].(string); ok && prof != "" {
+					meta.AgentProfileURL = prof
 				}
-				s.sessionLRU.Remove(back)
+				if idem, ok := ucpMap["idempotency_key"].(string); ok && idem != "" {
+					meta.IdempotencyKey = idem
+				}
 			}
 		}
-		s.sessionMap[sid] = s.sessionLRU.PushFront(sessionEntry{id: sid, owner: owner})
 	}
-	s.mu.Unlock()
-
-	res := InitializeResult{
-		ProtocolVersion: ProtocolVersion,
-		Capabilities: ServerCapabilities{
-			Tools: &ToolsCapability{ListChanged: false},
-		},
-		ServerInfo: defaultImplementationInfo(),
-	}
-	w.Header().Set(HeaderSessionID, sid)
-	writeRPCResult(w, sid, req.ID, res)
+	return meta
 }
 
-func (s *mcpServer) handleToolsCall(w http.ResponseWriter, r *http.Request, sid string, req RPCRequest) {
-	var params ToolsCallParams
-	if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
-		writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, "invalid tools/call parameters")
-		return
-	}
-
-	meta := transport.RequestMeta{
-		Transport:          transport.TransportMCP,
-		AgentProfileHeader: r.Header.Get("UCP-Agent"),
-		IdempotencyKey:     r.Header.Get("Idempotency-Key"),
-		RawRequest:         params.Arguments,
-	}
-	if params.Meta != nil && params.Meta.UCP != nil {
-		if params.Meta.UCP.Profile != "" {
-			meta.AgentProfileURL = params.Meta.UCP.Profile
-		}
-		if params.Meta.UCP.IdempotencyKey != "" {
-			meta.IdempotencyKey = params.Meta.UCP.IdempotencyKey
-		}
-	}
-
-	rawResult, err := s.dispatchTool(r.Context(), meta, params.Name, params.Arguments)
-	if err != nil {
-		code := mapTransportErrorToRPCCode(err)
-		writeRPCError(w, http.StatusOK, req.ID, code, transport.SanitizeMessage(err.Error()))
-		return
-	}
-
-	res := ToolsCallResult{
-		Content:           []ToolContent{{Type: "text", Text: string(rawResult)}},
-		StructuredContent: rawResult,
-		IsError:           false,
-	}
-	writeRPCResult(w, sid, req.ID, res)
-}
-
-func (s *mcpServer) dispatchTool(ctx context.Context, meta transport.RequestMeta, toolName string, rawArgs json.RawMessage) (json.RawMessage, error) {
+func dispatchTool(ctx context.Context, wrapper *transport.ServiceWrapper, meta transport.RequestMeta, toolName string, rawArgs json.RawMessage) (json.RawMessage, error) {
 	switch toolName {
 	case ToolSearchCatalog:
 		var req schema.CatalogSearchRequest
@@ -419,14 +547,14 @@ func (s *mcpServer) dispatchTool(ctx context.Context, meta transport.RequestMeta
 				return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 			}
 		}
-		res, err := s.wrapper.SearchCatalog(ctx, meta, &req)
+		res, err := wrapper.SearchCatalog(ctx, meta, &req)
 		return rawResultOrErr(res, err)
 	case ToolLookupCatalogItem:
 		id, _, err := splitIDAndBody(rawArgs)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.wrapper.LookupCatalogItem(ctx, meta, id)
+		res, err := wrapper.LookupCatalogItem(ctx, meta, id)
 		return rawResultOrErr(res, err)
 	case ToolSearchLocations:
 		var req schema.LocationSearchRequest
@@ -435,28 +563,28 @@ func (s *mcpServer) dispatchTool(ctx context.Context, meta transport.RequestMeta
 				return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 			}
 		}
-		res, err := s.wrapper.SearchLocations(ctx, meta, &req)
+		res, err := wrapper.SearchLocations(ctx, meta, &req)
 		return rawResultOrErr(res, err)
 	case ToolLookupLocation:
 		id, _, err := splitIDAndBody(rawArgs)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.wrapper.LookupLocation(ctx, meta, id)
+		res, err := wrapper.LookupLocation(ctx, meta, id)
 		return rawResultOrErr(res, err)
 	case ToolCreateCart:
 		var req schema.CreateCartRequest
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
 			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 		}
-		res, err := s.wrapper.CreateCart(ctx, meta, &req)
+		res, err := wrapper.CreateCart(ctx, meta, &req)
 		return rawResultOrErr(res, err)
 	case ToolGetCart:
 		id, _, err := splitIDAndBody(rawArgs)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.wrapper.GetCart(ctx, meta, id)
+		res, err := wrapper.GetCart(ctx, meta, id)
 		return rawResultOrErr(res, err)
 	case ToolUpdateCart:
 		id, body, err := splitIDAndBody(rawArgs)
@@ -467,28 +595,28 @@ func (s *mcpServer) dispatchTool(ctx context.Context, meta transport.RequestMeta
 		if err := json.Unmarshal(body, &req); err != nil {
 			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 		}
-		res, err := s.wrapper.UpdateCart(ctx, meta, id, &req)
+		res, err := wrapper.UpdateCart(ctx, meta, id, &req)
 		return rawResultOrErr(res, err)
 	case ToolCancelCart:
 		id, _, err := splitIDAndBody(rawArgs)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.wrapper.CancelCart(ctx, meta, id)
+		res, err := wrapper.CancelCart(ctx, meta, id)
 		return rawResultOrErr(res, err)
 	case ToolCreateCheckout:
 		var req schema.CreateCheckoutRequest
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
 			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 		}
-		res, err := s.wrapper.CreateCheckout(ctx, meta, &req)
+		res, err := wrapper.CreateCheckout(ctx, meta, &req)
 		return rawResultOrErr(res, err)
 	case ToolGetCheckout:
 		id, _, err := splitIDAndBody(rawArgs)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.wrapper.GetCheckout(ctx, meta, id)
+		res, err := wrapper.GetCheckout(ctx, meta, id)
 		return rawResultOrErr(res, err)
 	case ToolUpdateCheckout:
 		id, body, err := splitIDAndBody(rawArgs)
@@ -499,7 +627,7 @@ func (s *mcpServer) dispatchTool(ctx context.Context, meta transport.RequestMeta
 		if err := json.Unmarshal(body, &req); err != nil {
 			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 		}
-		res, err := s.wrapper.UpdateCheckout(ctx, meta, id, &req)
+		res, err := wrapper.UpdateCheckout(ctx, meta, id, &req)
 		return rawResultOrErr(res, err)
 	case ToolCompleteCheckout:
 		id, body, err := splitIDAndBody(rawArgs)
@@ -512,14 +640,14 @@ func (s *mcpServer) dispatchTool(ctx context.Context, meta transport.RequestMeta
 				return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 			}
 		}
-		res, err := s.wrapper.CompleteCheckout(ctx, meta, id, &req)
+		res, err := wrapper.CompleteCheckout(ctx, meta, id, &req)
 		return rawResultOrErr(res, err)
 	case ToolCancelCheckout:
 		id, _, err := splitIDAndBody(rawArgs)
 		if err != nil {
 			return nil, err
 		}
-		res, err := s.wrapper.CancelCheckout(ctx, meta, id)
+		res, err := wrapper.CancelCheckout(ctx, meta, id)
 		return rawResultOrErr(res, err)
 	default:
 		return nil, fmt.Errorf("%w: unknown MCP tool %q", transport.ErrInvalidRequest, toolName)
@@ -568,6 +696,8 @@ func mapTransportErrorToRPCCode(err error) int {
 		return CodeAppNotFound
 	case errors.Is(err, transport.ErrSessionLocked), errors.Is(err, negotiate.ErrAP2SessionLockViolation):
 		return CodeAppSessionLock
+	case errors.Is(err, transport.ErrCapacityExceeded):
+		return CodeAppCapacityExceeded
 	case errors.Is(err, transport.ErrConflict):
 		return CodeAppConflict
 	case errors.Is(err, transport.ErrUnauthorized),
@@ -587,33 +717,6 @@ func mapTransportErrorToRPCCode(err error) int {
 	default:
 		return CodeInternalError
 	}
-}
-
-func newSessionID() (string, error) {
-	var buf [16]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return "", err
-	}
-	return "mcp_" + hex.EncodeToString(buf[:]), nil
-}
-
-func writeRPCResult(w http.ResponseWriter, sid string, id json.RawMessage, result any) {
-	raw, err := json.Marshal(result)
-	if err != nil {
-		writeRPCError(w, http.StatusInternalServerError, id, CodeInternalError, "failed to marshal JSON-RPC result")
-		return
-	}
-	if sid != "" {
-		w.Header().Set(HeaderSessionID, sid)
-	}
-	w.Header().Set(HeaderProtocolVersion, ProtocolVersion)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(RPCResponse{
-		JSONRPC: JSONRPCVersion,
-		ID:      id,
-		Result:  raw,
-	})
 }
 
 func writeRPCError(w http.ResponseWriter, statusCode int, id json.RawMessage, code int, message string) {

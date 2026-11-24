@@ -14,7 +14,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
@@ -570,4 +575,239 @@ func TestMCPClientSSEResponseParsing(t *testing.T) {
 	if len(tools) != 0 || client.SessionID() != "mcp_sse_sess_1" {
 		t.Fatalf("unexpected SSE result: tools=%v sessionID=%q", tools, client.SessionID())
 	}
+}
+
+func TestOfficialSDKClientInteropAndCrossAgentSessionProtection(t *testing.T) {
+	privA, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(A): %v", err)
+	}
+	privB, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(B): %v", err)
+	}
+	jwkA, err := signing.ECDSAPublicKeyToJWK("agent-a-k1", &privA.PublicKey)
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK(A): %v", err)
+	}
+	jwkB, err := signing.ECDSAPublicKeyToJWK("agent-b-k1", &privB.PublicKey)
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK(B): %v", err)
+	}
+
+	caps := []discovery.Capability{
+		{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+	}
+	profA := &discovery.Profile{UCP: discovery.ProfileUCPMeta{Version: schema.SpecVersion, Capabilities: caps}, SigningKeys: []discovery.SigningKey{jwkA}}
+	profB := &discovery.Profile{UCP: discovery.ProfileUCPMeta{Version: schema.SpecVersion, Capabilities: caps}, SigningKeys: []discovery.SigningKey{jwkB}}
+
+	svc := &stubMCPMerchant{
+		items: []schema.CatalogItem{{ID: "sku_interop", Title: "Interop Roast", Price: schema.Money{Amount: 1500, Currency: "USD"}}},
+		carts: make(map[string]schema.Cart),
+		chks:  make(map[string]schema.Checkout),
+	}
+
+	// 1. Raw official modelcontextprotocol/go-sdk client interop (unsigned server).
+	openHandler := mcp.NewHandler(
+		svc,
+		mcp.WithRequireSession(true),
+		mcp.WithWrapperOptions(
+			transport.WithMerchantProfile(profA),
+			transport.WithRequireUCPAgent(false),
+		),
+	)
+	openSrv := httptest.NewTestServer(t, openHandler)
+
+	rawClient := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "raw-sdk-client", Version: "1.0"}, nil)
+	rawSess, err := rawClient.Connect(t.Context(), &sdkmcp.StreamableClientTransport{
+		Endpoint:             "https://merchant.example/mcp",
+		HTTPClient:           openSrv.Client(),
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("raw sdkmcp Connect: %v", err)
+	}
+	defer func() { _ = rawSess.Close() }()
+
+	if rawSess.ID() == "" {
+		t.Fatal("expected non-empty MCP session ID from official SDK handshake")
+	}
+	listRes, err := rawSess.ListTools(t.Context(), nil)
+	if err != nil || len(listRes.Tools) != 13 {
+		t.Fatalf("raw sdkmcp ListTools = (%d, %v), want 13 tools", len(listRes.Tools), err)
+	}
+	callRes, err := rawSess.CallTool(t.Context(), &sdkmcp.CallToolParams{
+		Name:      mcp.ToolLookupCatalogItem,
+		Arguments: map[string]any{"id": "sku_interop"},
+	})
+	if err != nil || callRes.IsError {
+		t.Fatalf("raw sdkmcp CallTool = (%+v, %v)", callRes, err)
+	}
+
+	// 2. Cross-agent session hijacking must be rejected (401) on POST and DELETE.
+	signedHandler := mcp.NewHandler(
+		svc,
+		mcp.WithRequireSession(true),
+		mcp.WithRequireSignatures(true),
+		mcp.WithWrapperOptions(
+			transport.WithMerchantProfile(profA),
+			transport.WithAgentProfileResolver(func(_ context.Context, u string) (*discovery.Profile, error) {
+				if strings.Contains(u, "agent-b") {
+					return profB, nil
+				}
+				return profA, nil
+			}),
+		),
+	)
+	signedSrv := httptest.NewTestServer(t, signedHandler)
+
+	clientA, err := mcp.NewClient(
+		"https://merchant.example/mcp",
+		mcp.WithHTTPClient(signedSrv.Client()),
+		mcp.WithAgentProfileURL("https://agent-a.example/.well-known/ucp"),
+		mcp.WithSigningKey("agent-a-k1", privA),
+	)
+	if err != nil {
+		t.Fatalf("NewClient(A): %v", err)
+	}
+	if _, err := clientA.Initialize(t.Context()); err != nil {
+		t.Fatalf("clientA.Initialize: %v", err)
+	}
+	sidA := clientA.SessionID()
+
+	// Agent B signs a POST targeting Agent A's session ID -> must fail 401.
+	hijackPost, _ := http.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		"https://merchant.example/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`),
+	)
+	hijackPost.Host = "merchant.example"
+	hijackPost.Header.Set("Content-Type", "application/json")
+	hijackPost.Header.Set("Accept", "application/json, text/event-stream")
+	hijackPost.Header.Set(mcp.HeaderSessionID, sidA)
+	hijackPost.Header.Set("UCP-Agent", `profile="https://agent-b.example/.well-known/ucp"`)
+	if err := signing.SignRequest(hijackPost, signing.SignOptions{KeyID: "agent-b-k1", PrivateKey: privB}); err != nil {
+		t.Fatalf("SignRequest(hijack POST): %v", err)
+	}
+	respPost, err := signedSrv.Client().Do(hijackPost)
+	if err != nil {
+		t.Fatalf("Do(hijack POST): %v", err)
+	}
+	_ = respPost.Body.Close()
+	if respPost.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("cross-agent POST status = %d, want 401", respPost.StatusCode)
+	}
+
+	// Agent B signs a DELETE targeting Agent A's session ID -> must fail 401.
+	hijackDel, _ := http.NewRequestWithContext(t.Context(), http.MethodDelete, "https://merchant.example/mcp", nil)
+	hijackDel.Host = "merchant.example"
+	hijackDel.Header.Set(mcp.HeaderSessionID, sidA)
+	hijackDel.Header.Set("UCP-Agent", `profile="https://agent-b.example/.well-known/ucp"`)
+	if err := signing.SignRequest(hijackDel, signing.SignOptions{KeyID: "agent-b-k1", PrivateKey: privB}); err != nil {
+		t.Fatalf("SignRequest(hijack DELETE): %v", err)
+	}
+	respDel, err := signedSrv.Client().Do(hijackDel)
+	if err != nil {
+		t.Fatalf("Do(hijack DELETE): %v", err)
+	}
+	_ = respDel.Body.Close()
+	if respDel.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("cross-agent DELETE status = %d, want 401", respDel.StatusCode)
+	}
+
+	// Agent A's session still works, and Close() terminates it cleanly.
+	if _, err := clientA.ListTools(t.Context()); err != nil {
+		t.Fatalf("clientA.ListTools after hijack attempts: %v", err)
+	}
+	if err := clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
+	}
+	if clientA.SessionID() != "" {
+		t.Fatalf("expected empty SessionID after Close, got %q", clientA.SessionID())
+	}
+}
+
+func TestMCPClientRetryAndResignSynctest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("GenerateKey: %v", err)
+		}
+		jwk, err := signing.ECDSAPublicKeyToJWK("mcp-retry-k1", &priv.PublicKey)
+		if err != nil {
+			t.Fatalf("ECDSAPublicKeyToJWK: %v", err)
+		}
+		prof := &discovery.Profile{
+			UCP: discovery.ProfileUCPMeta{
+				Version: schema.SpecVersion,
+				Capabilities: []discovery.Capability{
+					{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+				},
+			},
+			SigningKeys: []discovery.SigningKey{jwk},
+		}
+		svc := &stubMCPMerchant{
+			items: []schema.CatalogItem{{ID: "sku_retry", Title: "Retry Roast", Price: schema.Money{Amount: 900, Currency: "USD"}}},
+			carts: make(map[string]schema.Cart),
+			chks:  make(map[string]schema.Checkout),
+		}
+		inner := mcp.NewHandler(
+			svc,
+			mcp.WithRequireSession(true),
+			mcp.WithVerifySignatures(signing.VerifyOptions{
+				Clock:                time.Now,
+				RequireContentDigest: true,
+			}),
+			mcp.WithWrapperOptions(
+				transport.WithMerchantProfile(prof),
+				transport.WithClock(time.Now),
+				transport.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+					return prof, nil
+				}),
+			),
+		)
+
+		var toolAttempts atomic.Int32
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get(mcp.HeaderSessionID) != "" && r.Method == http.MethodPost {
+				body, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(strings.NewReader(string(body)))
+				if strings.Contains(string(body), `"tools/call"`) && toolAttempts.Add(1) == 1 {
+					w.Header().Set("Retry-After", "1")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = io.WriteString(w, `{"code":"rate_limited","message":"slow down"}`)
+					return
+				}
+			}
+			inner.ServeHTTP(w, r)
+		}))
+
+		client, err := mcp.NewClient(
+			"https://merchant.example/mcp",
+			mcp.WithHTTPClient(srv.Client()),
+			mcp.WithAgentProfileURL("https://agent.example/.well-known/ucp"),
+			mcp.WithSigningKey("mcp-retry-k1", priv),
+			mcp.WithClock(time.Now),
+		)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		start := time.Now()
+		item, err := client.LookupCatalogItem(t.Context(), "sku_retry")
+		if err != nil {
+			t.Fatalf("LookupCatalogItem(after 429 retry): %v", err)
+		}
+		if item.ID != "sku_retry" {
+			t.Fatalf("item.ID = %q, want sku_retry", item.ID)
+		}
+		if toolAttempts.Load() != 2 {
+			t.Fatalf("toolAttempts = %d, want 2", toolAttempts.Load())
+		}
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Fatalf("elapsed = %v, want 1s (honoring Retry-After)", elapsed)
+		}
+	})
 }

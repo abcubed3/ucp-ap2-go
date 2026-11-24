@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto"
@@ -9,21 +8,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"net/http"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 )
 
 const maxPaginationPages = 1000
+
+type opNameContextKey struct{}
 
 // ClientOption configures an MCP Streamable HTTP [Client].
 type ClientOption func(*Client)
@@ -94,6 +99,13 @@ func WithRequestTimeout(d time.Duration) ClientOption {
 	}
 }
 
+// WithEnableStandaloneSSE enables the optional background GET SSE stream on
+// the underlying StreamableClientTransport for server-initiated notifications
+// (disabled by default for request-response ergonomics and deterministic tests).
+func WithEnableStandaloneSSE(enabled bool) ClientOption {
+	return func(c *Client) { c.enableStandaloneSSE = enabled }
+}
+
 type initCall struct {
 	done chan struct{}
 	res  *InitializeResult
@@ -101,14 +113,15 @@ type initCall struct {
 }
 
 // Client implements [transport.CommerceClient] over MCP 2025-06-18 Streamable
-// HTTP JSON-RPC 2.0.
+// HTTP JSON-RPC 2.0 using github.com/modelcontextprotocol/go-sdk/mcp.
 type Client struct {
-	endpoint string
-	cfg      transport.HTTPClientConfig
+	endpoint            string
+	cfg                 transport.HTTPClientConfig
+	sdkHTTPClient       *http.Client
+	sdkClient           *sdkmcp.Client
+	enableStandaloneSSE bool
 
-	nextID atomic.Int64
-
-	sessionID atomic.Pointer[string]
+	session atomic.Pointer[sdkmcp.ClientSession]
 
 	initMu       sync.Mutex
 	inflightInit *initCall
@@ -124,9 +137,6 @@ func NewClient(endpoint string, opts ...ClientOption) (*Client, error) {
 	}
 	c := &Client{
 		endpoint: u.String(),
-		cfg: transport.HTTPClientConfig{
-			ClassifyDecline: classifyMCPDecline,
-		},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -141,56 +151,66 @@ func NewClient(endpoint string, opts ...ClientOption) (*Client, error) {
 		c.cfg.AgentProfileURL = au.String()
 	}
 	c.cfg.Normalize()
+
+	baseClient := c.cfg.HTTPClient
+	rt := &ucpMCPRoundTripper{
+		cfg:  &c.cfg,
+		base: baseClient,
+	}
+	c.sdkHTTPClient = &http.Client{
+		Transport:     rt,
+		CheckRedirect: baseClient.CheckRedirect,
+	}
+	c.sdkClient = sdkmcp.NewClient(defaultImplementation(), nil)
 	return c, nil
+}
+
+// Close closes the active MCP client session (sending DELETE when stateful).
+func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
+	sess := c.session.Swap(nil)
+	if sess == nil {
+		return nil
+	}
+	return sess.Close()
 }
 
 // SessionID returns the active Mcp-Session-Id negotiated with the server.
 func (c *Client) SessionID() string {
-	if p := c.sessionID.Load(); p != nil {
-		return *p
+	if sess := c.session.Load(); sess != nil {
+		return sess.ID()
 	}
 	return ""
 }
 
-func (c *Client) setSessionID(sid string) {
-	cp := sid
-	c.sessionID.Store(&cp)
-}
-
-func (c *Client) clearSessionID(expected string) {
-	for {
-		cur := c.sessionID.Load()
-		if cur == nil || *cur != expected {
-			return
-		}
-		if c.sessionID.CompareAndSwap(cur, nil) {
-			return
-		}
-	}
-}
-
 // Initialize performs the MCP 2025-06-18 initialize handshake and stores the
-// returned Mcp-Session-Id header.
+// active SDK client session.
 func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 	return c.doInitialize(ctx, true)
 }
 
-func (c *Client) ensureInitialized(ctx context.Context) (string, error) {
-	if sid := c.SessionID(); sid != "" {
-		return sid, nil
+func (c *Client) ensureSession(ctx context.Context) (*sdkmcp.ClientSession, error) {
+	if sess := c.session.Load(); sess != nil {
+		return sess, nil
 	}
 	if _, err := c.doInitialize(ctx, false); err != nil {
-		return "", err
+		return nil, err
 	}
-	return c.SessionID(), nil
+	sess := c.session.Load()
+	if sess == nil {
+		return nil, errors.New("mcp: session unavailable after initialize")
+	}
+	return sess, nil
 }
 
 func (c *Client) doInitialize(ctx context.Context, force bool) (*InitializeResult, error) {
 	c.initMu.Lock()
 	if !force {
-		if sid := c.SessionID(); sid != "" {
+		if sess := c.session.Load(); sess != nil {
 			c.initMu.Unlock()
-			return nil, nil
+			return convertInitResult(sess.InitializeResult()), nil
 		}
 	}
 	if call := c.inflightInit; call != nil {
@@ -220,42 +240,54 @@ func (c *Client) doInitialize(ctx context.Context, force bool) (*InitializeResul
 }
 
 func (c *Client) performInitialize(ctx context.Context) (*InitializeResult, error) {
-	params := InitializeParams{
-		ProtocolVersion: ProtocolVersion,
-		Capabilities:    map[string]any{},
-		ClientInfo:      defaultImplementationInfo(),
+	tr := &sdkmcp.StreamableClientTransport{
+		Endpoint:             c.endpoint,
+		HTTPClient:           c.sdkHTTPClient,
+		MaxRetries:           -1,
+		DisableStandaloneSSE: !c.enableStandaloneSSE,
 	}
-	header, rawRes, err := c.rpcCall(ctx, "", MethodInitialize, MethodInitialize, params)
+	sess, err := c.sdkClient.Connect(ctx, tr, nil)
 	if err != nil {
-		return nil, err
+		return nil, c.normalizeSDKError(nil, err)
 	}
-	var res InitializeResult
-	if err := json.Unmarshal(rawRes, &res); err != nil {
-		return nil, fmt.Errorf("mcp: decoding initialize result: %w", err)
+	prev := c.session.Swap(sess)
+	if prev != nil {
+		_ = prev.Close()
 	}
-	sid := header.Get(HeaderSessionID)
-	if sid != "" {
-		c.setSessionID(sid)
-	}
-	_ = c.sendNotification(ctx, sid, MethodNotificationsInitialized)
-	return &res, nil
+	return convertInitResult(sess.InitializeResult()), nil
 }
 
 // ListTools calls tools/list and returns the server's advertised MCP tools.
 func (c *Client) ListTools(ctx context.Context) ([]ToolDefinition, error) {
-	sid, err := c.ensureInitialized(ctx)
+	sess, err := c.ensureSession(ctx)
 	if err != nil {
 		return nil, err
 	}
-	_, rawRes, err := c.rpcCall(ctx, sid, MethodToolsList, MethodToolsList, struct{}{})
+	callCtx := context.WithValue(ctx, opNameContextKey{}, MethodToolsList)
+	res, err := sess.ListTools(callCtx, nil)
 	if err != nil {
-		return nil, err
+		return nil, c.normalizeSDKError(sess, err)
 	}
-	var res ToolsListResult
-	if err := json.Unmarshal(rawRes, &res); err != nil {
-		return nil, fmt.Errorf("mcp: decoding tools/list result: %w", err)
+	out := make([]ToolDefinition, 0, len(res.Tools))
+	for _, t := range res.Tools {
+		if t == nil {
+			continue
+		}
+		var rawSchema json.RawMessage
+		if t.InputSchema != nil {
+			if b, ok := t.InputSchema.(json.RawMessage); ok {
+				rawSchema = b
+			} else if encoded, mErr := json.Marshal(t.InputSchema); mErr == nil {
+				rawSchema = encoded
+			}
+		}
+		out = append(out, ToolDefinition{
+			Name:        t.Name,
+			Description: t.Description,
+			InputSchema: rawSchema,
+		})
 	}
-	return res.Tools, nil
+	return out, nil
 }
 
 // SearchCatalog iterates across paginated results via the search_catalog tool.
@@ -269,7 +301,7 @@ func (c *Client) SearchCatalog(ctx context.Context, req *schema.CatalogSearchReq
 		if curReq.Cursor != "" {
 			seenCursors[curReq.Cursor] = struct{}{}
 		}
-		for page := 0; page < maxPaginationPages; page++ {
+		for range maxPaginationPages {
 			resp, err := callToolJSON[schema.CatalogSearchResponse](ctx, c, ToolSearchCatalog, &curReq, false)
 			if err != nil {
 				yield(nil, err)
@@ -312,7 +344,7 @@ func (c *Client) SearchLocations(ctx context.Context, req *schema.LocationSearch
 		if curReq.Cursor != "" {
 			seenCursors[curReq.Cursor] = struct{}{}
 		}
-		for page := 0; page < maxPaginationPages; page++ {
+		for range maxPaginationPages {
 			resp, err := callToolJSON[schema.LocationSearchResponse](ctx, c, ToolSearchLocations, &curReq, false)
 			if err != nil {
 				yield(nil, err)
@@ -463,7 +495,7 @@ func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mut
 	if c == nil {
 		return nil, errors.New("mcp: nil client")
 	}
-	sid, err := c.ensureInitialized(ctx)
+	sess, err := c.ensureSession(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -481,31 +513,29 @@ func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mut
 		}
 	}
 
-	var meta *CallMeta
+	var meta sdkmcp.Meta
 	if c.cfg.AgentProfileURL != "" || idemKey != "" {
-		meta = &CallMeta{
-			UCP: &CallMetaUCP{
-				Profile:        c.cfg.AgentProfileURL,
-				IdempotencyKey: idemKey,
-			},
+		ucpMeta := make(map[string]any, 2)
+		if c.cfg.AgentProfileURL != "" {
+			ucpMeta["profile"] = c.cfg.AgentProfileURL
 		}
+		if idemKey != "" {
+			ucpMeta["idempotency_key"] = idemKey
+		}
+		meta = sdkmcp.Meta{"ucp": ucpMeta}
 	}
 
-	params := ToolsCallParams{
+	callCtx := context.WithValue(ctx, opNameContextKey{}, toolName)
+	callRes, err := sess.CallTool(callCtx, &sdkmcp.CallToolParams{
 		Name:      toolName,
-		Arguments: rawArgs,
+		Arguments: json.RawMessage(rawArgs),
 		Meta:      meta,
+	})
+	if err != nil {
+		return nil, c.normalizeSDKError(sess, err)
 	}
 
-	_, rawRes, err := c.rpcCall(ctx, sid, MethodToolsCall, toolName, params)
-	if err != nil {
-		return nil, err
-	}
-	var callRes ToolsCallResult
-	if err := json.Unmarshal(rawRes, &callRes); err != nil {
-		return nil, fmt.Errorf("%w: decoding MCP tool result: %w", transport.ErrInvalidRequest, err)
-	}
-	payload := extractToolPayload(&callRes)
+	payload := extractSDKToolPayload(callRes)
 	if callRes.IsError {
 		if rec, ok, recErr := transport.TryDecodeRecoverableError(payload); ok {
 			if recErr != nil {
@@ -518,149 +548,46 @@ func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mut
 	return payload, nil
 }
 
-func (c *Client) sendNotification(ctx context.Context, sessionID, method string) error {
-	env := RPCRequest{
-		JSONRPC: JSONRPCVersion,
-		Method:  method,
+func (c *Client) normalizeSDKError(sess *sdkmcp.ClientSession, err error) error {
+	if err == nil {
+		return nil
 	}
-	payload, err := json.Marshal(env)
-	if err != nil {
-		return err
+	if errors.Is(err, sdkmcp.ErrSessionMissing) {
+		if sess != nil {
+			c.session.CompareAndSwap(sess, nil)
+		}
+		return fmt.Errorf("%w: %w", transport.ErrNotFound, err)
 	}
-	_, _, _, err = transport.DoHTTPWithRetry(ctx, &c.cfg, transport.TransportMCP, method, func(reqCtx context.Context) (*http.Request, error) {
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		req.Header.Set(HeaderProtocolVersion, ProtocolVersion)
-		if sessionID != "" {
-			req.Header.Set(HeaderSessionID, sessionID)
-		}
-		return req, nil
-	})
+	var wireErr *jsonrpc.Error
+	if errors.As(err, &wireErr) {
+		return mapRPCErrorToTransportError(&RPCError{
+			Code:    int(wireErr.Code),
+			Message: wireErr.Message,
+			Data:    wireErr.Data,
+		})
+	}
 	return err
 }
 
-func (c *Client) rpcCall(ctx context.Context, sessionID, method, opName string, params any) (http.Header, json.RawMessage, error) {
-	rawParams, err := json.Marshal(params)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: marshaling %s params: %w", transport.ErrInvalidRequest, opName, err)
+func convertInitResult(res *sdkmcp.InitializeResult) *InitializeResult {
+	if res == nil {
+		return &InitializeResult{}
 	}
-	idVal := c.nextID.Add(1)
-	rawID, _ := json.Marshal(idVal)
-	env := RPCRequest{
-		JSONRPC: JSONRPCVersion,
-		ID:      rawID,
-		Method:  method,
-		Params:  rawParams,
+	out := &InitializeResult{
+		ProtocolVersion: res.ProtocolVersion,
 	}
-	payload, err := json.Marshal(env)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: marshaling %s envelope: %w", transport.ErrInvalidRequest, opName, err)
-	}
-
-	status, header, body, err := transport.DoHTTPWithRetry(ctx, &c.cfg, transport.TransportMCP, opName, func(reqCtx context.Context) (*http.Request, error) {
-		req, rErr := http.NewRequestWithContext(reqCtx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
-		if rErr != nil {
-			return nil, rErr
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		req.Header.Set(HeaderProtocolVersion, ProtocolVersion)
-		if sessionID != "" {
-			req.Header.Set(HeaderSessionID, sessionID)
-		}
-		return req, nil
-	})
-	if err != nil {
-		return header, nil, err
-	}
-	if status == http.StatusNotFound && sessionID != "" {
-		c.clearSessionID(sessionID)
-	}
-	if status < 200 || status >= 300 {
-		return header, nil, transport.DecodeHTTPError(status, body)
-	}
-
-	rpcResp, err := decodeRPCResponse(header.Get("Content-Type"), body, rawID)
-	if err != nil {
-		return header, nil, err
-	}
-	if rpcResp.Error != nil {
-		return header, nil, mapRPCErrorToTransportError(rpcResp.Error)
-	}
-	return header, rpcResp.Result, nil
-}
-
-func decodeRPCResponse(contentType string, body []byte, wantID json.RawMessage) (*RPCResponse, error) {
-	mediaType := strings.ToLower(strings.TrimSpace(contentType))
-	if semi := strings.IndexByte(mediaType, ';'); semi >= 0 {
-		mediaType = strings.TrimSpace(mediaType[:semi])
-	}
-	if mediaType != "text/event-stream" {
-		var rpcResp RPCResponse
-		if err := json.Unmarshal(body, &rpcResp); err != nil {
-			return nil, fmt.Errorf("%w: decoding JSON-RPC response: %w", transport.ErrInvalidRequest, err)
-		}
-		return &rpcResp, nil
-	}
-
-	// Parse SSE events (MCP Streamable HTTP allows text/event-stream responses).
-	var (
-		dataLines []string
-		matched   *RPCResponse
-		lastValid *RPCResponse
-	)
-	flush := func() {
-		if len(dataLines) == 0 {
-			return
-		}
-		payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
-		dataLines = dataLines[:0]
-		if payload == "" || payload == "[DONE]" {
-			return
-		}
-		var cand RPCResponse
-		if err := json.Unmarshal([]byte(payload), &cand); err != nil {
-			return
-		}
-		if len(cand.Result) == 0 && cand.Error == nil {
-			return
-		}
-		cp := cand
-		lastValid = &cp
-		if len(wantID) > 0 && bytes.Equal(bytes.TrimSpace(cand.ID), bytes.TrimSpace(wantID)) {
-			matched = &cp
+	if res.Capabilities != nil && res.Capabilities.Tools != nil {
+		out.Capabilities.Tools = &ToolsCapability{
+			ListChanged: res.Capabilities.Tools.ListChanged,
 		}
 	}
-
-	scanner := bufio.NewScanner(bytes.NewReader(body))
-	scanner.Buffer(make([]byte, 0, 4096), len(body)+64)
-	for scanner.Scan() {
-		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if line == "" {
-			flush()
-			continue
-		}
-		if strings.HasPrefix(line, ":") {
-			continue
-		}
-		if rest, ok := strings.CutPrefix(line, "data:"); ok {
-			rest = strings.TrimPrefix(rest, " ")
-			dataLines = append(dataLines, rest)
+	if res.ServerInfo != nil {
+		out.ServerInfo = ImplementationInfo{
+			Name:    res.ServerInfo.Name,
+			Version: res.ServerInfo.Version,
 		}
 	}
-	flush()
-
-	if matched != nil {
-		return matched, nil
-	}
-	if lastValid != nil {
-		return lastValid, nil
-	}
-	return nil, fmt.Errorf("%w: SSE stream contained no JSON-RPC response", transport.ErrInvalidRequest)
+	return out
 }
 
 func mapRPCErrorToTransportError(rpcErr *RPCError) error {
@@ -679,6 +606,9 @@ func mapRPCErrorToTransportError(rpcErr *RPCError) error {
 	case CodeAppSessionLock:
 		cause = transport.ErrSessionLocked
 		status = http.StatusConflict
+	case CodeAppCapacityExceeded:
+		cause = transport.ErrCapacityExceeded
+		status = http.StatusServiceUnavailable
 	case CodeAppConflict:
 		cause = transport.ErrConflict
 		status = http.StatusConflict
@@ -701,4 +631,203 @@ func mergeIDArgs(id string, req any) (map[string]json.RawMessage, error) {
 	idJSON, _ := json.Marshal(id)
 	obj["id"] = idJSON
 	return obj, nil
+}
+
+// ucpMCPRoundTripper injects UCP-Agent, RFC 9421 signing, bounded retries with
+// Retry-After/JitterFunc, redirect blocking, response size caps, and telemetry
+// beneath github.com/modelcontextprotocol/go-sdk's StreamableClientTransport.
+type ucpMCPRoundTripper struct {
+	cfg  *transport.HTTPClientConfig
+	base *http.Client
+}
+
+func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, error) {
+	ctx := origReq.Context()
+	start := rt.cfg.Clock()
+
+	var reqBody []byte
+	if origReq.Body != nil && origReq.Body != http.NoBody {
+		var err error
+		reqBody, err = io.ReadAll(origReq.Body)
+		_ = origReq.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("mcp: reading outbound request body: %w", err)
+		}
+	}
+
+	opName, _ := ctx.Value(opNameContextKey{}).(string)
+	if opName == "" {
+		opName = peekRPCMethod(reqBody, origReq.Method)
+	}
+
+	ev := telemetry.TransportEvent{
+		Role:      "client",
+		Transport: string(transport.TransportMCP),
+		Operation: opName,
+	}
+	defer func() {
+		ev.Duration = rt.cfg.Clock().Sub(start)
+		rt.cfg.TelemetryHook.OnTransportCall(ctx, ev)
+	}()
+
+	maxAttempts := 1 + len(rt.cfg.RetryBackoffs)
+	var (
+		lastResp *http.Response
+		lastErr  error
+	)
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			ev.Err = err
+			return nil, err
+		}
+
+		reqCtx := ctx
+		var cancel context.CancelFunc
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline && rt.cfg.RequestTimeout > 0 {
+			reqCtx, cancel = context.WithTimeout(ctx, rt.cfg.RequestTimeout)
+		}
+
+		attemptReq := origReq.Clone(reqCtx)
+		attemptReq.RequestURI = ""
+		if attemptReq.Host == "" && attemptReq.URL != nil {
+			attemptReq.Host = attemptReq.URL.Host
+		}
+		if len(reqBody) > 0 {
+			attemptReq.Body = io.NopCloser(bytes.NewReader(reqBody))
+			attemptReq.ContentLength = int64(len(reqBody))
+		} else {
+			attemptReq.Body = http.NoBody
+			attemptReq.ContentLength = 0
+		}
+
+		if rt.cfg.AgentProfileURL != "" && attemptReq.Header.Get("UCP-Agent") == "" {
+			hdr, err := signing.FormatUCPAgent(rt.cfg.AgentProfileURL)
+			if err != nil {
+				if cancel != nil {
+					cancel()
+				}
+				ev.Err = err
+				return nil, err
+			}
+			attemptReq.Header.Set("UCP-Agent", hdr)
+		}
+		if rt.cfg.SigningSigner != nil || rt.cfg.SigningKey != nil {
+			// Clear any previous signature headers before re-signing on retries.
+			attemptReq.Header.Del("Signature")
+			attemptReq.Header.Del("Signature-Input")
+			attemptReq.Header.Del("Content-Digest")
+			if err := signing.SignRequest(attemptReq, signing.SignOptions{
+				KeyID:      rt.cfg.SigningKeyID,
+				PrivateKey: rt.cfg.SigningKey,
+				Signer:     rt.cfg.SigningSigner,
+				Clock:      rt.cfg.Clock,
+			}); err != nil {
+				if cancel != nil {
+					cancel()
+				}
+				ev.Err = err
+				return nil, err
+			}
+		}
+
+		resp, err := rt.base.Do(attemptReq) // #nosec G107,G704 -- URL validated by discovery and dialer guarded by SSRFDialControl
+		if err != nil {
+			if cancel != nil {
+				cancel()
+			}
+			ev.Err = err
+			return nil, err
+		}
+
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, rt.cfg.MaxResponseBytes+1))
+		_, _ = io.CopyN(io.Discard, resp.Body, 4096)
+		_ = resp.Body.Close()
+		if cancel != nil {
+			cancel()
+		}
+		if readErr != nil {
+			ev.StatusCode = resp.StatusCode
+			ev.Err = readErr
+			return nil, fmt.Errorf("mcp: reading response: %w", readErr)
+		}
+		if int64(len(respBody)) > rt.cfg.MaxResponseBytes {
+			err = fmt.Errorf("%w: response body exceeds %d bytes", transport.ErrInvalidRequest, rt.cfg.MaxResponseBytes)
+			ev.StatusCode = resp.StatusCode
+			ev.Err = err
+			return nil, err
+		}
+
+		ev.StatusCode = resp.StatusCode
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			err = fmt.Errorf("%w: HTTP %d", discovery.ErrRedirectBlocked, resp.StatusCode)
+			ev.Err = err
+			return nil, err
+		}
+
+		resp.Body = io.NopCloser(bytes.NewReader(respBody))
+		resp.ContentLength = int64(len(respBody))
+		lastResp = resp
+
+		if !transport.IsRetryableStatus(resp.StatusCode) {
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				if ok, code := classifyMCPDeclineResponse(resp.Header.Get("Content-Type"), respBody); ok {
+					ev.RecoverableDecline = true
+					ev.DeclineCode = code
+				}
+			} else {
+				ev.Err = transport.DecodeHTTPError(resp.StatusCode, respBody)
+			}
+			return resp, nil
+		}
+
+		lastErr = transport.DecodeHTTPError(resp.StatusCode, respBody)
+		if attempt < maxAttempts {
+			delay := rt.cfg.RetryBackoffs[attempt-1]
+			if ra, ok := transport.ParseRetryAfter(resp.Header.Get("Retry-After"), rt.cfg.Clock()); ok && ra > delay {
+				delay = ra
+			}
+			if rt.cfg.JitterFunc != nil {
+				delay = rt.cfg.JitterFunc(delay)
+			}
+			if err := sleepWithContext(ctx, delay); err != nil {
+				ev.Err = err
+				return nil, err
+			}
+		}
+	}
+
+	finalErr := fmt.Errorf("%w: %w", transport.ErrRetryExhausted, lastErr)
+	ev.Err = finalErr
+	if lastResp != nil {
+		return nil, finalErr
+	}
+	return nil, finalErr
+}
+
+func peekRPCMethod(body []byte, fallback string) string {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return fallback
+	}
+	var env struct {
+		Method string `json:"method"`
+	}
+	if err := json.Unmarshal(body, &env); err == nil && env.Method != "" {
+		return env.Method
+	}
+	return fallback
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

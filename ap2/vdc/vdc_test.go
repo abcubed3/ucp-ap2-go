@@ -385,3 +385,74 @@ func TestSDJWTMalformedDisclosuresAndKBErrors(t *testing.T) {
 		t.Fatalf("stale kb+jwt iat: got %v, want ErrExpired", err)
 	}
 }
+
+func BenchmarkSignVerifyJWS(b *testing.B) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		b.Fatalf("GenerateKey(P256): %v", err)
+	}
+	payload := []byte(`{"mandate_id":"mnd_bench","total":{"amount_minor":4200,"currency":"USD"}}`)
+	hdr := vdc.JWSHeader{Typ: "dc+sd-jwt", Kid: "bench-es256"}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		tok, err := vdc.SignJWS(priv, hdr, payload)
+		if err != nil {
+			b.Fatalf("SignJWS: %v", err)
+		}
+		if _, err := vdc.VerifyJWS(&priv.PublicKey, tok, vdc.JWSVerifyOptions{ExpectedTyp: "dc+sd-jwt"}); err != nil {
+			b.Fatalf("VerifyJWS: %v", err)
+		}
+	}
+}
+
+func BenchmarkIssueVerifySDJWT(b *testing.B) {
+	issuerPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		b.Fatalf("GenerateKey(issuer): %v", err)
+	}
+	_, holderPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		b.Fatalf("GenerateKey(holder): %v", err)
+	}
+	holderJWK, err := vdc.JWKFromPublicKey(holderPriv.Public())
+	if err != nil {
+		b.Fatalf("JWKFromPublicKey: %v", err)
+	}
+	now := time.Unix(1750000000, 0)
+	claims := map[string]any{
+		"mandate_id":  "mnd_bench_sd",
+		"constraints": map[string]any{"max_amount": map[string]any{"amount_minor": 25000, "currency": "USD"}},
+		"iat":         now.Unix(),
+		"exp":         now.Add(1 * time.Hour).Unix(),
+	}
+	sdJWT, err := vdc.IssueSDJWT(issuerPriv, claims, vdc.IssueOptions{
+		CNF:                 holderJWK,
+		SelectivelyDisclose: []string{"constraints"},
+	})
+	if err != nil {
+		b.Fatalf("IssueSDJWT: %v", err)
+	}
+	withKB, err := vdc.AttachKeyBinding(sdJWT, holderPriv, vdc.KeyBindingOptions{
+		Audience: "merchant.example.com",
+		Nonce:    "bench-nonce",
+		IssuedAt: now.Unix(),
+	})
+	if err != nil {
+		b.Fatalf("AttachKeyBinding: %v", err)
+	}
+	opts := vdc.VerifySDJWTOptions{
+		IssuerKey:         &issuerPriv.PublicKey,
+		Now:               now.Add(30 * time.Second),
+		RequireKeyBinding: true,
+		ExpectedAudience:  "merchant.example.com",
+		ExpectedNonce:     "bench-nonce",
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := vdc.ParseAndVerifySDJWT(withKB, opts); err != nil {
+			b.Fatalf("ParseAndVerifySDJWT: %v", err)
+		}
+	}
+}

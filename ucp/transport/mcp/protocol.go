@@ -1,10 +1,16 @@
 // Package mcp implements the UCP 2026-08-25 Model Context Protocol (MCP
-// 2025-06-18 Streamable HTTP JSON-RPC 2.0) client and server bindings.
+// 2025-06-18 Streamable HTTP JSON-RPC 2.0) client and server bindings powered
+// by the official github.com/modelcontextprotocol/go-sdk/mcp library.
 package mcp
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
@@ -39,11 +45,13 @@ const (
 	CodeInvalidParams  = -32602
 	CodeInternalError  = -32603
 
-	CodeAppBadRequest   = -32000
-	CodeAppNotFound     = -32001
-	CodeAppUnauthorized = -32002
-	CodeAppConflict     = -32003
-	CodeAppSessionLock  = -32004
+	// Application-defined UCP MCP error codes (outside JSON-RPC 2.0 reserved -32768..-32000).
+	CodeAppBadRequest       = -31000
+	CodeAppNotFound         = -31001
+	CodeAppUnauthorized     = -31002
+	CodeAppConflict         = -31003
+	CodeAppSessionLock      = -31004
+	CodeAppCapacityExceeded = -31005
 )
 
 // All 13 UCP MCP tool names mapping to [transport.MerchantService] operations.
@@ -63,7 +71,7 @@ const (
 	ToolCancelCheckout    = transport.OpCancelCheckout
 )
 
-// RPCRequest represents a JSON-RPC 2.0 request or notification.
+// RPCRequest represents a JSON-RPC 2.0 request or notification envelope.
 type RPCRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitzero"`
@@ -100,13 +108,6 @@ type ImplementationInfo struct {
 	Version string `json:"version"`
 }
 
-// InitializeParams carries parameters for the MCP initialize request.
-type InitializeParams struct {
-	ProtocolVersion string             `json:"protocolVersion"`
-	Capabilities    map[string]any     `json:"capabilities,omitzero"`
-	ClientInfo      ImplementationInfo `json:"clientInfo"`
-}
-
 // ToolsCapability describes server tool listing capabilities.
 type ToolsCapability struct {
 	ListChanged bool `json:"listChanged"`
@@ -131,11 +132,6 @@ type ToolDefinition struct {
 	InputSchema json.RawMessage `json:"inputSchema"`
 }
 
-// ToolsListResult holds the list of tools returned by tools/list.
-type ToolsListResult struct {
-	Tools []ToolDefinition `json:"tools"`
-}
-
 // CallMetaUCP carries UCP protocol metadata inside params._meta.ucp.
 type CallMetaUCP struct {
 	Profile        string `json:"profile,omitzero"`
@@ -145,26 +141,6 @@ type CallMetaUCP struct {
 // CallMeta carries MCP _meta parameters including UCP metadata.
 type CallMeta struct {
 	UCP *CallMetaUCP `json:"ucp,omitzero"`
-}
-
-// ToolsCallParams carries parameters for tools/call.
-type ToolsCallParams struct {
-	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments,omitzero"`
-	Meta      *CallMeta       `json:"_meta,omitzero"`
-}
-
-// ToolContent represents a single content item in a tools/call result.
-type ToolContent struct {
-	Type string `json:"type"`
-	Text string `json:"text,omitzero"`
-}
-
-// ToolsCallResult carries the structured and text results from tools/call.
-type ToolsCallResult struct {
-	Content           []ToolContent   `json:"content"`
-	StructuredContent json.RawMessage `json:"structuredContent,omitzero"`
-	IsError           bool            `json:"isError,omitzero"`
 }
 
 // ToolDefinitions returns all 13 UCP 2026-08-25 MCP tool definitions in
@@ -239,31 +215,95 @@ func ToolDefinitions() []ToolDefinition {
 	}
 }
 
-func extractToolPayload(res *ToolsCallResult) []byte {
+func extractSDKToolPayload(res *sdkmcp.CallToolResult) []byte {
 	if res == nil {
 		return nil
 	}
-	if len(res.StructuredContent) > 0 {
-		return res.StructuredContent
+	if res.StructuredContent != nil {
+		switch v := res.StructuredContent.(type) {
+		case json.RawMessage:
+			if len(v) > 0 {
+				return v
+			}
+		case []byte:
+			if len(v) > 0 {
+				return v
+			}
+		default:
+			if raw, err := json.Marshal(v); err == nil && len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+				return raw
+			}
+		}
 	}
 	for _, c := range res.Content {
-		if c.Type == "text" && c.Text != "" {
-			return []byte(c.Text)
+		if tc, ok := c.(*sdkmcp.TextContent); ok && tc.Text != "" {
+			return []byte(tc.Text)
 		}
 	}
 	return nil
 }
 
-func classifyMCPDecline(body []byte) (bool, string) {
+func classifyMCPDeclineResponse(contentType string, body []byte) (bool, string) {
+	mediaType := strings.ToLower(strings.TrimSpace(contentType))
+	if semi := strings.IndexByte(mediaType, ';'); semi >= 0 {
+		mediaType = strings.TrimSpace(mediaType[:semi])
+	}
+	if mediaType == "text/event-stream" {
+		var dataLines []string
+		check := func() (bool, string) {
+			if len(dataLines) == 0 {
+				return false, ""
+			}
+			payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
+			dataLines = dataLines[:0]
+			if payload == "" || payload == "[DONE]" {
+				return false, ""
+			}
+			return classifyMCPDeclineJSON([]byte(payload))
+		}
+		scanner := bufio.NewScanner(bytes.NewReader(body))
+		scanner.Buffer(make([]byte, 0, 4096), len(body)+64)
+		for scanner.Scan() {
+			line := strings.TrimSuffix(scanner.Text(), "\r")
+			if line == "" {
+				if ok, code := check(); ok {
+					return true, code
+				}
+				continue
+			}
+			if rest, ok := strings.CutPrefix(line, "data:"); ok {
+				dataLines = append(dataLines, strings.TrimPrefix(rest, " "))
+			}
+		}
+		return check()
+	}
+	return classifyMCPDeclineJSON(body)
+}
+
+func classifyMCPDeclineJSON(body []byte) (bool, string) {
 	var rpcResp RPCResponse
 	if err := json.Unmarshal(body, &rpcResp); err != nil || len(rpcResp.Result) == 0 {
 		return false, ""
 	}
-	var callRes ToolsCallResult
+	var callRes struct {
+		StructuredContent json.RawMessage `json:"structuredContent"`
+		Content           []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
 	if err := json.Unmarshal(rpcResp.Result, &callRes); err != nil {
 		return false, ""
 	}
-	payload := extractToolPayload(&callRes)
+	payload := callRes.StructuredContent
+	if len(payload) == 0 {
+		for _, c := range callRes.Content {
+			if c.Type == "text" && c.Text != "" {
+				payload = []byte(c.Text)
+				break
+			}
+		}
+	}
 	if len(payload) == 0 {
 		return false, ""
 	}
@@ -273,8 +313,8 @@ func classifyMCPDecline(body []byte) (bool, string) {
 	return false, ""
 }
 
-func defaultImplementationInfo() ImplementationInfo {
-	return ImplementationInfo{
+func defaultImplementation() *sdkmcp.Implementation {
+	return &sdkmcp.Implementation{
 		Name:    "ucp-ap2-go",
 		Version: schema.SpecVersion,
 	}

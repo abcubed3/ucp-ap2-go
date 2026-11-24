@@ -11,19 +11,19 @@ Go backend services, AI agent runtimes, merchant storefronts, and payment gatewa
 
 ### 1.2 Goals
 
-Build a pure-Go multi-module workspace (`go.work`) under `github.com/abcubed3/ucp-ap2-go` with zero external runtime dependencies in `ap2`, `ucp`, and `ap2bridge`:
+Build a pure-Go multi-module workspace (`go.work`) under `github.com/abcubed3/ucp-ap2-go` with clean module boundaries:
 
-1. **`ap2` (`github.com/abcubed3/ucp-ap2-go/ap2`):** Standalone Go SDK for [AP2 `v0.2`](https://ap2-protocol.org/ap2/specification/), providing Open and Closed Checkout/Payment Mandate builders, RFC 9901 SD-JWT creation and selective disclosure, RFC 8785 JCS canonicalization with pooled scratch buffers, pure stateless cryptographic chain verification (`ap2/verify`), signed Checkout and Payment Receipts (`ap2/receipt`), [A2A](https://a2a-protocol.org/) `DataPart` embedding helpers (`ap2/a2a`), and a zero-dependency telemetry observer interface (`ap2/telemetry`).
-2. **`ucp` (`github.com/abcubed3/ucp-ap2-go/ucp`):** Standalone Go SDK for [UCP `2026-08-25`](https://ucp.dev/2026-08-25/specification/overview/), providing Go-generated domain structs (`Catalog`, `Location`, `Cart`, `Checkout`, `Fulfillment`, `Discounts`, `Loyalty`, `Order`, `RiskSignals`) from committed `2026-08-25` JSON Schema snapshots, SSRF-hardened `/.well-known/ucp` discovery with bounded ETag/TTL caching, server-selects capability and multi-parent extension negotiation, RFC 9421/9530/8941 message signing, capability-scoped REST and MCP clients and server handlers, extension interfaces for `a2a` and `embedded` transports, Order Lifecycle webhooks, zero-dependency telemetry hooks (`ucp/telemetry`), and an in-process conformant mock merchant (`ucpcheck`).
+1. **`ap2` (`github.com/abcubed3/ucp-ap2-go/ap2`):** Standalone stdlib-only Go SDK for [AP2 `v0.2`](https://ap2-protocol.org/ap2/specification/), providing Open and Closed Checkout/Payment Mandate builders, RFC 9901 SD-JWT creation and selective disclosure, RFC 8785 JCS canonicalization with pooled scratch buffers, pure stateless cryptographic chain verification (`ap2/verify`), signed Checkout and Payment Receipts (`ap2/receipt`), [A2A](https://a2a-protocol.org/) `DataPart` embedding helpers (`ap2/a2a`), and a lightweight telemetry observer interface (`ap2/telemetry`).
+2. **`ucp` (`github.com/abcubed3/ucp-ap2-go/ucp`):** Standalone Go SDK for [UCP `2026-08-25`](https://ucp.dev/2026-08-25/specification/overview/), providing Go-generated domain structs (`Catalog`, `Location`, `Cart`, `Checkout`, `Fulfillment`, `Discounts`, `Loyalty`, `Order`, `RiskSignals`) from committed `2026-08-25` JSON Schema snapshots, SSRF-hardened `/.well-known/ucp` discovery with bounded ETag/TTL caching, server-selects capability and multi-parent extension negotiation, RFC 9421/9530/8941 message signing, capability-scoped REST and official-SDK MCP (`github.com/modelcontextprotocol/go-sdk`) clients and server handlers, extension interfaces for `a2a` and `embedded` transports, Order Lifecycle webhooks, lightweight telemetry hooks (`ucp/telemetry`), and an in-process conformant mock merchant (`ucpcheck`).
 3. **`ap2bridge` (`github.com/abcubed3/ucp-ap2-go/ap2bridge`):** Optional workspace module connecting UCP `dev.ucp.common.payment.ap2_mandate` checkouts (`ap2.merchant_authorization` detached JWS signatures, session security locks, mandate completion verification, and AP2 receipt attachment) to `ap2` without coupling `ucp/go.mod` to `ap2/go.mod`.
-4. **`otel` (`github.com/abcubed3/ucp-ap2-go/otel`):** Optional OpenTelemetry companion module (`otel/ap2otel` and `otel/ucpotel`) implementing `ap2/telemetry.Observer` and `ucp/telemetry.Hook` (using OpenTelemetry `trace` and `metric` APIs, plus `sdk` in `otel` tests) so core library modules remain free of third-party dependencies.
+4. **`otel` (`github.com/abcubed3/ucp-ap2-go/otel`):** Optional OpenTelemetry companion module (`otel/ap2otel` and `otel/ucpotel`) implementing `ap2/telemetry.Observer` and `ucp/telemetry.Hook` (using OpenTelemetry `trace` and `metric` APIs, plus `sdk` in `otel` tests) so core library modules do not pull OpenTelemetry dependencies.
 5. **`examples` (`github.com/abcubed3/ucp-ap2-go/examples`):** Runnable end-to-end programs demonstrating standalone AP2 autonomous delegation with A2A envelopes and receipts, a conformant UCP REST/MCP merchant server with OpenTelemetry instrumentation, and an autonomous UCP + AP2 shopping agent (importing `otel/sdk` only for runnable demo providers and E2E verification).
 
 ### 1.3 Non-Goals (MVP)
 
 * Do **not** build a payment processor, card vault, PCI-DSS cardholder data store, or persistent multi-node transaction ledger.
 * Do **not** rely on external Rust/Cargo CLIs during `go generate` or `go test`.
-* Do **not** introduce any third-party Go runtime dependencies into core library modules (`ap2`, `ucp`, or `ap2bridge`); `otel` isolates OpenTelemetry instrumentation (`trace` and `metric` APIs, plus `sdk` in `otel` tests), and `examples` imports `otel/sdk` only for runnable demo providers and E2E verification.
+* Do **not** pull OpenTelemetry SDK/API packages into core library modules (`ap2`, `ucp`, `ap2bridge`); `otel` isolates OpenTelemetry instrumentation (`trace` and `metric` APIs, plus `sdk` in `otel` tests), and `examples` imports `otel/sdk` only for runnable demo providers and E2E verification.
 * Do **not** couple `ap2` to `ucp`; `ap2` compiles and verifies mandates and receipts independently for non-UCP integrations (such as [A2A](https://a2a-protocol.org/), MCP, or [x402](https://www.x402.org/) flows).
 
 ---
@@ -36,7 +36,7 @@ Build a pure-Go multi-module workspace (`go.work`) under `github.com/abcubed3/uc
 | **UCP Specification** | `2026-08-25` release ([ucp.dev/2026-08-25/specification/overview/](https://ucp.dev/2026-08-25/specification/overview/)) |
 | **AP2 Specification** | `v0.2` ([ap2-protocol.org/ap2/specification/](https://ap2-protocol.org/ap2/specification/)) |
 | **Cryptographic & Wire RFCs** | [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS), [RFC 7515](https://www.rfc-editor.org/rfc/rfc7515)/[7517](https://www.rfc-editor.org/rfc/rfc7517)/[7518](https://www.rfc-editor.org/rfc/rfc7518) (JWS/JWK/JWA `ES256` & `EdDSA`), [RFC 7800](https://www.rfc-editor.org/rfc/rfc7800) (`cnf`), [RFC 9901](https://www.rfc-editor.org/rfc/rfc9901) (SD-JWT + `kb+jwt`), [RFC 9421](https://www.rfc-editor.org/rfc/rfc9421) (HTTP Message Signatures), [RFC 9530](https://www.rfc-editor.org/rfc/rfc9530) (`Content-Digest`), [RFC 8941](https://www.rfc-editor.org/rfc/rfc8941) (Structured Fields) |
-| **Runtime Dependencies** | Zero external runtime dependencies in core library modules (`ap2`, `ucp`, `ap2bridge`); optional `otel` module isolating OpenTelemetry instrumentation (`go.opentelemetry.io/otel` `trace` & `metric` APIs, plus `sdk` in `otel` tests); `examples` imports `otel/sdk` only for runnable demo providers and E2E verification |
+| **Runtime Dependencies** | `ap2` is stdlib-only; `ucp` uses the official `github.com/modelcontextprotocol/go-sdk` for MCP Streamable HTTP; `ap2bridge` directly requires only `ap2` and `ucp`; optional `otel` module isolates OpenTelemetry (`go.opentelemetry.io/otel` `trace` & `metric` APIs, plus `sdk` in `otel` tests); `examples` imports `otel/sdk` only for runnable demo providers and E2E verification |
 | **UCP Schema Pipeline** | Committed resolved `2026-08-25` JSON Schema Draft 2020-12 snapshots under `ucp/spec/schemas/` pinned via `ucp/spec/ucp-lock.json`, compiled into `ucp/schema/*_gen.go` by pure-Go generator `ucp/internal/cmd/ucpgen` (`go generate ./ucp/...`), with schema compliance verified in `ucp/schema/*_test.go` |
 | **Supported Transports** | UCP `rest` (HTTP/JSON) and `mcp` ([MCP `2025-06-18` Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http) JSON-RPC 2.0), plus typed transport extension contracts for `a2a` ([A2A Protocol](https://a2a-protocol.org/)) and `embedded` (merchant WebView/iframe `continue_url` + JSON-RPC handoff) |
 
@@ -46,7 +46,7 @@ Build a pure-Go multi-module workspace (`go.work`) under `github.com/abcubed3/uc
 
 ### 3.1 Repository & Multi-Module Layout
 
-The repository uses a Go workspace (`go.work`) containing five isolated Go modules so callers importing `ap2` never fetch `ucp`, callers importing `ucp` never fetch `ap2`, core library modules (`ap2`, `ucp`, `ap2bridge`) have zero external runtime dependencies, OpenTelemetry instrumentation is isolated to `otel`, and `examples` (which imports `otel/sdk` only for runnable demo providers and E2E verification) compiles cleanly without polluting library module graphs:
+The repository uses a Go workspace (`go.work`) containing five isolated Go modules so callers importing `ap2` never fetch `ucp`, callers importing `ucp` never fetch `ap2`, `ucp` adopts `github.com/modelcontextprotocol/go-sdk` for MCP transport while keeping `ap2` stdlib-only, OpenTelemetry instrumentation is isolated to `otel`, and `examples` (which imports `otel/sdk` only for runnable demo providers and E2E verification) compiles cleanly without polluting library module graphs:
 
 ```text
 ucp-ap2-go/
@@ -58,7 +58,7 @@ ucp-ap2-go/
 ├── .github/
 │   └── workflows/
 │       └── ci.yml
-├── ap2/                              # Module: github.com/abcubed3/ucp-ap2-go/ap2 (zero require directives)
+├── ap2/                              # Module: github.com/abcubed3/ucp-ap2-go/ap2 (stdlib-only)
 │   ├── go.mod
 │   ├── jcs/                          # Exported pure-Go RFC 8785 JCS canonicalizer with copy-safe sync.Pool buffers & key exclusion
 │   ├── spec/                         # Pinned AP2 v0.2 JSON Schemas + golden test vectors
@@ -66,9 +66,9 @@ ucp-ap2-go/
 │   ├── vdc/                          # RFC 9901 SD-JWT, KB-JWT, ES256/EdDSA JWS, JWK/cnf parsing
 │   ├── verify/                       # Pure, stateless chain verifier (Direct & Autonomous flows)
 │   ├── receipt/                      # Signed Checkout Receipt & Payment Receipt builders + verifiers
-│   ├── a2a/                          # Zero-dependency A2A DataPart mandate & receipt envelope helpers
-│   └── telemetry/                    # Zero-dependency Observer interface for verification events
-├── ucp/                              # Module: github.com/abcubed3/ucp-ap2-go/ucp (zero require directives)
+│   ├── a2a/                          # Standalone A2A DataPart mandate & receipt envelope helpers
+│   └── telemetry/                    # Lightweight Observer interface for verification events
+├── ucp/                              # Module: github.com/abcubed3/ucp-ap2-go/ucp (uses modelcontextprotocol/go-sdk)
 │   ├── go.mod
 │   ├── internal/
 │   │   ├── cmd/
@@ -81,16 +81,16 @@ ucp-ap2-go/
 │   ├── discovery/                    # /.well-known/ucp fetcher, SSRF/URL validator, authority binder, ETag/TTL LRU cache
 │   ├── negotiate/                    # Server-selects capability & multi-parent extension intersection engine
 │   ├── signing/                      # RFC 8941 UCP-Agent, RFC 9421 Signatures, RFC 9530 Content-Digest, mTLS helper
-│   ├── telemetry/                    # Zero-dependency Hook interface for discovery, negotiation, transport & webhooks
+│   ├── telemetry/                    # Lightweight Hook interface for discovery, negotiation, transport & webhooks
 │   ├── transport/
 │   │   ├── transport.go              # CatalogClient, LocationClient, CartClient, CheckoutClient, MerchantService
 │   │   ├── extension.go              # TransportBinding registry + A2A and Embedded Checkout extension interfaces
 │   │   ├── interceptor.go            # Shared server negotiation, AP2 session lock, PII-free error & telemetry wrapper
 │   │   ├── rest/                     # REST client + net/http merchant handler
-│   │   └── mcp/                      # MCP Streamable HTTP JSON-RPC 2.0 client & server handler
+│   │   └── mcp/                      # MCP Streamable HTTP client & server backed by modelcontextprotocol/go-sdk
 │   ├── webhooks/                     # Order lifecycle webhook sender/receiver, RFC 9421 verification, retry policy
 │   └── ucpcheck/                     # In-process conformant mock merchant (REST + MCP + synctest support)
-├── ap2bridge/                        # Module: github.com/abcubed3/ucp-ap2-go/ap2bridge (requires ap2 + ucp only)
+├── ap2bridge/                        # Module: github.com/abcubed3/ucp-ap2-go/ap2bridge (directly requires ap2 + ucp)
 │   ├── go.mod
 │   ├── doc.go                        # Package documentation and UCP/AP2 bridge overview
 │   ├── checkout_auth.go              # Detached JWS merchant_authorization signing/verification using ap2/jcs top-level "ap2" stripping
@@ -180,10 +180,9 @@ All modules and packages across the workspace must enforce the following rules:
 
 1. **Single Root `go.mod` vs. 5-Module `go.work` Workspace**
    * *Alternative:* Place `ap2/`, `ucp/`, `ap2bridge/`, `otel/`, and `examples/` under a single root `go.mod` to avoid multi-module tagging.
-   * *Rejection Rationale:* Rejected because downstream `ap2`-only verifiers require an isolated module (`github.com/abcubed3/ucp-ap2-go/ap2`) decoupled from UCP `2026-08-25` churn, and core library callers (`ap2`, `ucp`, `ap2bridge`) require zero external dependencies without pulling `go.opentelemetry.io/otel` into `go.sum`. Separating `ap2`, `ucp`, `ap2bridge`, `otel`, and `examples` enforces clean module dependency graphs while avoiding JCS canonicalizer duplication by exporting `ap2/jcs` (with top-level key exclusion) for direct reuse by `ap2bridge`, and omitting unused JCS copies from `ucp`.
-2. **Third-Party JOSE & MCP Libraries (`go-jose`, `modelcontextprotocol/go-sdk`) vs. Zero External Runtime Dependencies in Core**
-   * *Alternative:* Import `github.com/go-jose/go-jose/v4` for JWS/JWK and `github.com/modelcontextprotocol/go-sdk/mcp` for MCP JSON-RPC framing.
-   * *Rejection Rationale:* Rejected to guarantee zero third-party supply-chain or version conflicts in `ap2`, `ucp`, and `ap2bridge`. Scope remains bounded by limiting JOSE algorithms strictly to `ES256` and `EdDSA` and scoping MCP strictly to Streamable HTTP JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`).
+   * *Rejection Rationale:* Rejected because downstream `ap2`-only verifiers require an isolated stdlib-only module (`github.com/abcubed3/ucp-ap2-go/ap2`) decoupled from UCP `2026-08-25` churn and MCP SDK dependencies, and core library callers should not pull `go.opentelemetry.io/otel` into `go.sum`. Separating `ap2`, `ucp`, `ap2bridge`, `otel`, and `examples` enforces clean module dependency graphs while avoiding JCS canonicalizer duplication by exporting `ap2/jcs` (with top-level key exclusion) for direct reuse by `ap2bridge`, and omitting unused JCS copies from `ucp`.
+2. **Official MCP Go SDK (`modelcontextprotocol/go-sdk`) + Stdlib-Only `ap2/vdc` vs. Importing `go-jose/v4`**
+   * *Decision:* Adopt `github.com/modelcontextprotocol/go-sdk` directly in `ucp/transport/mcp` for full MCP `2025-06-18` Streamable HTTP compliance and interoperability (SSE streaming, session lifecycle, JSON-RPC 2.0 framing), layered with UCP-specific RFC 9421 signing/verification, SSRF controls, bounded LRU session ownership, and `_meta.ucp` propagation. Retain the hardened stdlib-only `ap2/vdc` implementation rather than adding `github.com/go-jose/go-jose/v4`, because `ap2/vdc` only requires `ES256` and `EdDSA`, is already crypto-bound (~3.1 µs JCS, ~438 µs full 4-mandate autonomous verification) and fuzz-tested, and `go-jose/v4` would still require maintaining custom RFC 9901 SD-JWT, RFC 8785 JCS, strict `crit`/duplicate-key checks, and a `jose.OpaqueSigner` DER→P1363 wrapper for KMS/HSM `crypto.Signer`s.
 3. **Invoking Upstream Rust `ucp-schema` in `go generate` or Hand-Authoring Structs vs. Committed Resolved Snapshots + `ucpgen`**
    * *Alternative A:* Shell out to the upstream Rust `ucp-schema` CLI inside `//go:generate`. Rejected because `ucp-schema` outputs composed JSON Schema / OpenAPI bundles rather than Go structs and would require Cargo/Rust in contributor and CI environments.
    * *Alternative B:* Hand-author `ucp/schema` Go structs. Rejected because manual struct maintenance drifts across UCP directional visibility rules (`create` vs. `update` vs. `response`) across `Catalog`, `Location`, `Cart`, `Checkout`, `Discounts`, and `Loyalty`. Committing resolved `2026-08-25` JSON Schema snapshots under `ucp/spec/schemas/` and generating `*_gen.go` via `ucp/internal/cmd/ucpgen` avoids Cargo dependencies while preventing hand-drift.
@@ -260,8 +259,8 @@ All modules and packages across the workspace must enforce the following rules:
 
 1. **Workspace & CI Bootstrap (`go.work`, `*/go.mod`, `.golangci.yml`, `.github/workflows/ci.yml`):**
    * Initialize `go.work` with `go 1.27` and `use ( ./ap2 ./ucp ./ap2bridge ./otel ./examples )`.
-   * Initialize `ap2/go.mod` (`module github.com/abcubed3/ucp-ap2-go/ap2`, `go 1.27`, zero `require`), stub `ucp/go.mod` (`module github.com/abcubed3/ucp-ap2-go/ucp`, `go 1.27`, zero `require`), stub `ap2bridge/go.mod` (`require` + local `replace` for `../ap2` and `../ucp`, zero external `require`), stub `otel/go.mod` (`module github.com/abcubed3/ucp-ap2-go/otel`, `go 1.27`), and `examples/go.mod` (`require` + local `replace` for `../ap2`, `../ucp`, `../ap2bridge`, `../otel`).
-   * Configure `.golangci.yml` (`version: "2"`, enabling `govet`, `staticcheck`, `errcheck`, `errorlint`, `gocritic`, `revive`, `gosec`) and `.github/workflows/ci.yml` iterating over `./ap2`, `./ucp`, `./ap2bridge`, `./otel`, and `./examples` to execute `go test -race ./...`, `CGO_ENABLED=0 GOWORK=off go test ./...`, `golangci-lint run ./...`, `govulncheck ./...`, `ucp` schema codegen drift verification (`GOWORK=off go generate ./schema/... && git diff --exit-code` plus `TestGenerateIdempotent`), bounded fuzz runs (`-fuzztime=10s` for `FuzzParseVDC`, `FuzzVerifyChain`, and `FuzzVerifyHTTPSignature`), and shell assertions verifying `ap2/go.mod` and `ucp/go.mod` contain zero `require` directives, `ap2bridge/go.mod` requires only `ap2` and `ucp`, and `./ap2/...` imports zero `ucp` packages.
+   * Initialize `ap2/go.mod` (`module github.com/abcubed3/ucp-ap2-go/ap2`, `go 1.27`, stdlib-only), `ucp/go.mod` (`module github.com/abcubed3/ucp-ap2-go/ucp`, `go 1.27`, requiring `github.com/modelcontextprotocol/go-sdk`), `ap2bridge/go.mod` (`require` + local `replace` for `../ap2` and `../ucp`), `otel/go.mod` (`module github.com/abcubed3/ucp-ap2-go/otel`, `go 1.27`), and `examples/go.mod` (`require` + local `replace` for `../ap2`, `../ucp`, `../ap2bridge`, `../otel`).
+   * Configure `.golangci.yml` (`version: "2"`, enabling `govet`, `staticcheck`, `errcheck`, `errorlint`, `gocritic`, `revive`, `gosec`) and `.github/workflows/ci.yml` iterating over `./ap2`, `./ucp`, `./ap2bridge`, `./otel`, and `./examples` to execute `go test -race ./...`, `CGO_ENABLED=0 GOWORK=off go test ./...`, `golangci-lint run ./...`, `govulncheck ./...`, `ucp` schema codegen drift verification (`GOWORK=off go generate ./schema/... && git diff --exit-code` plus `TestGenerateIdempotent`), bounded fuzz runs (`-fuzztime=10s` for `FuzzParseVDC`, `FuzzVerifyChain`, and `FuzzVerifyHTTPSignature`), and shell assertions verifying `ap2/go.mod` stays stdlib-only, `ap2bridge/go.mod` directly requires only `ap2` and `ucp`, and `./ap2/...` remains decoupled from `ucp`.
 2. **RFC 8785 JCS Canonicalizer with Copy-Safe `sync.Pool` (`ap2/jcs`):**
    * Implement `Canonicalize(raw []byte) ([]byte, error)`, `CanonicalizeExcluding(raw []byte, excludeTopLevelKey string) ([]byte, error)`, `DigestSHA256Base64URL(raw []byte) (string, error)`, and `DigestSHA256Base64URLExcluding(raw []byte, excludeTopLevelKey string) (string, error)` using a `sync.Pool` of `*bytes.Buffer` for intermediate serialization (copying output bytes into a dedicated slice before returning buffers to the pool), enforcing UTF-16 code-unit key sorting, duplicate-key rejection (including excluded keys), max nesting depth (`512`), and RFC 8785 §3.2.2.3 ECMAScript number formatting.
 3. **Mandate Models, VDC/SD-JWT & Telemetry Hook (`ap2/mandate`, `ap2/vdc`, `ap2/telemetry`):**
@@ -395,7 +394,7 @@ All modules and packages across the workspace must enforce the following rules:
      * `POST /checkout-sessions`, `GET /checkout-sessions/{id}`, `PUT /checkout-sessions/{id}`, `POST /checkout-sessions/{id}/complete`, `POST /checkout-sessions/{id}/cancel`
    * Support `Idempotency-Key`, `UCP-Agent`, RFC 9421 signatures, `429`/`502`/`503`/`504` exponential-backoff retries (`100ms`, `200ms`, `400ms`), and HTTP `200 OK` `RecoverableError` responses.
 3. **MCP Streamable HTTP Client & Server (`ucp/transport/mcp`):**
-   * Implement MCP `2025-06-18` Streamable HTTP JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`, `Mcp-Session-Id`) mapping all 13 operations (`search_catalog`, `lookup_catalog_item`, `search_locations`, `lookup_location`, `create_cart`, `get_cart`, `update_cart`, `cancel_cart`, `create_checkout`, `get_checkout`, `update_checkout`, `complete_checkout`, `cancel_checkout`) with `params._meta.ucp` (`profile`, `idempotency_key`).
+   * Implement MCP `2025-06-18` Streamable HTTP JSON-RPC 2.0 backed by `github.com/modelcontextprotocol/go-sdk/mcp` (`NewServer`, `NewStreamableHTTPHandler`, `StreamableClientTransport`, raw `Server.AddTool` preserving lossless UCP extensions) mapping all 13 operations (`search_catalog`, `lookup_catalog_item`, `search_locations`, `lookup_location`, `create_cart`, `get_cart`, `update_cart`, `cancel_cart`, `create_checkout`, `get_checkout`, `update_checkout`, `complete_checkout`, `cancel_checkout`) with `params._meta.ucp` (`profile`, `idempotency_key`), UCP application error codes (`-31000..-31005`), RFC 9421 signing/verification middleware, SSRF-hardened retry `http.RoundTripper`, and bounded agent-owned session management.
 4. **In-Process Mock Merchant (`ucp/ucpcheck`):**
    * Implement `ucpcheck.NewServer(opts ...Option)` serving both `rest.NewHandler` and `mcp.NewHandler` with seeded catalog items, store locations, promo-code `Discounts`, `Loyalty` point balances/redemptions, `RecoverableError` triggers, and `continue_url` / `EmbeddedHandoffDescriptor` triggers.
 
@@ -440,7 +439,7 @@ All modules and packages across the workspace must enforce the following rules:
    * Define `ExtensionID = "dev.ucp.common.payment.ap2_mandate"` and `AP2CheckoutBlock` (`MerchantAuthorization string`, `CheckoutMandate string`, `PaymentMandate string`, `OpenCheckoutMandate string`, `OpenPaymentMandate string`, `CheckoutReceipt string`, `PaymentReceipt string`).
    * Implement `SignCheckout` / `VerifyMerchantAuthorization` (RFC 8785 JCS over raw checkout JSON bytes with top-level `"ap2"` excluded via `ap2/jcs.CanonicalizeExcluding`, signed as detached JWS), `VerifyCompletion` (failing closed on missing `CurrentSession` or checkout payload, enforcing AP2 session lock, calling `ap2/verify`, and invoking optional `RecordRedemption` anti-replay/cumulative-budget hook with a TTL-bounded, fail-closed `RedemptionGuard` supporting two-phase `Reserve`/`Commit`/`Release`), and `AttachReceipts` / `VerifyReceipts` binding signed `ap2/receipt` Checkout and Payment Receipts onto completed checkout/order payloads.
 3. **Symmetric OpenTelemetry Companion Module (`otel/ap2otel`, `otel/ucpotel`):**
-   * Keep core library modules (`ap2`, `ucp`, `ap2bridge`) at zero external runtime dependencies; isolate OpenTelemetry instrumentation (`go.opentelemetry.io/otel` `trace` and `metric` APIs, plus `sdk` and `sdk/metric` in `otel` tests) in `otel`, while `examples` imports `go.opentelemetry.io/otel/sdk` only for runnable demo providers and E2E verification.
+   * Keep OpenTelemetry dependencies isolated to `otel` (`go.opentelemetry.io/otel` `trace` and `metric` APIs, plus `sdk` and `sdk/metric` in `otel` tests), while `examples` imports `go.opentelemetry.io/otel/sdk` only for runnable demo providers and E2E verification.
    * Implement `ap2otel.NewObserver(opts ...Option) ap2telemetry.Observer` (supporting injectable `WithClock(func() time.Time)` for deterministic timestamps) emitting span `ap2.verify.chain` and metrics `ap2.verify.total` (counter, attributes `ap2.mode`, `ap2.outcome`, `ap2.error_code`) and `ap2.verify.duration` (histogram, unit `s`).
    * Implement `ucpotel.NewHook(opts ...Option) ucptelemetry.Hook` (supporting injectable `WithClock(func() time.Time)`) emitting spans `ucp.discovery.fetch`, `ucp.negotiate.intersect`, `ucp.transport.call`, and `ucp.webhook.deliver` plus metrics `ucp.discovery.cache_hits`, `ucp.client.duration` (histogram, unit `s`, client role, attributes `ucp.transport`, `ucp.operation`, `ucp.recoverable_decline`), `ucp.server.duration` (histogram, unit `s`, server role, attributes `ucp.transport`, `ucp.operation`, `ucp.recoverable_decline`), and `ucp.webhook.deliveries`.
    * Document the post-completion telemetry boundary: because `ap2/telemetry.Observer` and `ucp/telemetry.Hook` fire as post-completion callbacks carrying the elapsed `Duration` and caller `context.Context`, `ap2otel` and `ucpotel` emit retroactive spans (`start = now - duration`, `end = now`) rather than injecting or propagating in-flight W3C `traceparent` headers across outbound requests.
@@ -456,4 +455,4 @@ All modules and packages across the workspace must enforce the following rules:
   * `examples/e2e_test.go`: `TestEndToEndAutonomousCheckoutRESTAndMCP` verifying full discovery -> cached ETag revalidation -> `Discounts`/`Loyalty` negotiation -> cart -> `SignCheckout` -> AP2 Autonomous Open/Closed Mandates -> `CompleteCheckout` -> `CheckoutReceipt`/`PaymentReceipt` verification -> signed `order.created` webhook + recorded OTel spans/metrics across both `rest` and `mcp`.
 * **Workspace Final Verification Gates:**
   * Per-module `go test -race ./...`, `golangci-lint run ./...`, and `govulncheck ./...` pass across `./ap2`, `./ucp`, `./ap2bridge`, `./otel`, and `./examples`.
-  * `GOWORK=off go test ./...` passes in every module directory, and `ap2/go.mod` and `ucp/go.mod` contain zero `require` directives (`ap2bridge/go.mod` requires only `ap2` and `ucp`).
+  * `GOWORK=off go test ./...` passes in every module directory, `ap2/go.mod` remains stdlib-only and decoupled from `ucp`, and `ap2bridge/go.mod` directly requires only `ap2` and `ucp`.
