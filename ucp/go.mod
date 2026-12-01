@@ -3,7 +3,7 @@ module github.com/abcubed3/ucp-ap2-go/ucp
 go 1.27
 
 require (
-	github.com/abcubed3/ucp-ap2-go/ap2 v0.1.0
+	github.com/abcubed3/ucp-ap2-go/ap2 v0.1.1
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 )
 
