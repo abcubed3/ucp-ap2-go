@@ -171,6 +171,7 @@ mkdir -p "$PRE_PROXY_DIR"
 ./scripts/verify-standalone.sh --write-proxy-dir "$PRE_PROXY_DIR" --version "$VERSION"
 
 echo "=== Running gorelease API compatibility checks ==="
+ACTIVE_GOTOOLCHAIN="$(go env GOVERSION)"
 for mod in ap2 ucp otel; do
   prev_tag="$(git tag -l "${mod}/v*" --sort=-v:refname | grep -Fxv "${mod}/${VERSION}" | head -n 1 || true)"
   if [ -n "$prev_tag" ]; then
@@ -182,7 +183,7 @@ for mod in ap2 ucp otel; do
   (
     cd "$mod"
     GOWORK=off \
-    GOTOOLCHAIN=local \
+    GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" \
     GOSUMDB=off \
     GOPROXY="${PROXY_URL}|file://${PRE_PROXY_DIR},direct" \
       "$GORELEASE_BIN" -base="$base_ver" -version="$VERSION"
