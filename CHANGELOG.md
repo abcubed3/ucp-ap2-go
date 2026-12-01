@@ -4,18 +4,18 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`).
 
-## [0.1.1] - 2026-12-1
+## [0.1.3] - 2026-12-1
 
 Initial open-source release of `ucp-ap2-go` targeting Go `1.27+`, **UCP `2026-08-25`**, and **AP2 `v0.2`**.
 
 ### Module Layout
 
-- `github.com/abcubed3/ucp-ap2-go/ap2` (`ap2/v0.1.0`): Standalone, stdlib-only AP2 `v0.2` SDK.
-- `github.com/abcubed3/ucp-ap2-go/ucp` (`ucp/v0.1.0`): UCP `2026-08-25` SDK (including consolidated `ucp/ap2bridge` and `ucp/transport/proxy`), requiring `ap2 v0.1.0` and `github.com/modelcontextprotocol/go-sdk`.
-- `github.com/abcubed3/ucp-ap2-go/otel` (`otel/v0.1.0`): Lockstep OpenTelemetry companion module (`ap2otel`, `ucpotel`) depending only on OpenTelemetry APIs (`trace`, `metric`, `propagation`) with zero `go.opentelemetry.io/otel/sdk` runtime dependency.
+- `github.com/abcubed3/ucp-ap2-go/ap2` (`ap2/v0.1.3`): Standalone, stdlib-only AP2 `v0.2` SDK.
+- `github.com/abcubed3/ucp-ap2-go/ucp` (`ucp/v0.1.3`): UCP `2026-08-25` SDK (including consolidated `ucp/ap2bridge` and `ucp/transport/proxy`), requiring `ap2 v0.1.0` and `github.com/modelcontextprotocol/go-sdk`.
+- `github.com/abcubed3/ucp-ap2-go/otel` (`otel/v0.1.3`): Lockstep OpenTelemetry companion module (`ap2otel`, `ucpotel`) depending only on OpenTelemetry APIs (`trace`, `metric`, `propagation`) with zero `go.opentelemetry.io/otel/sdk` runtime dependency.
 - `examples` (untagged workspace module): Runnable localhost merchant, agent, standalone AP2 CLI demos, and `otel/sdk` end-to-end integration tests.
 
-### Added — `ap2/v0.1.1`
+### Added — `ap2/v0.1.3`
 
 - **Package Root (`ap2`)**: Added `SpecVersion = "v0.2"`, navigation GoDoc, offline golden vectors (`ap2/testdata/vectors/`), and deterministic `Example_*` tests.
 - **RFC 8785 JCS (`ap2/jcs`)**: Pure-Go JCS canonicalizer with UTF-16 code-unit sorting, ECMAScript number formatting, duplicate-key rejection, `CanonicalizeExcluding` / `DigestSHA256Base64URLExcluding`, copy-safe `sync.Pool` buffers, and `FuzzCanonicalize`.
@@ -24,7 +24,7 @@ Initial open-source release of `ucp-ap2-go` targeting Go `1.27+`, **UCP `2026-08
 - **Stateless Verifier (`ap2/verify`)**: `VerifyDirect` / `VerifyDirectContext` and `VerifyAutonomous` / `VerifyAutonomousContext` with constant-time digest comparison, `ExpectedCheckoutDigest` + `ExpectedTotal` fast-path verification, `ErrMissingCheckoutBinding` and typed sentinel errors, and deterministic injectable `Clock`.
 - **Receipts, A2A & Telemetry (`ap2/receipt`, `ap2/a2a`, `ap2/telemetry`)**: Signed `CheckoutReceipt` & `PaymentReceipt` helpers, A2A `DataPart` mandate/receipt envelope helpers, and zero-dependency `Observer` / `SpanObserver` (`StartVerify`, `Nop`, `Safe`).
 
-### Added — `ucp/v0.1.1`
+### Added — `ucp/v0.1.3`
 
 - **Versioned Spec & Canonical Schemas (`ucp`, `ucp/spec`, `ucp/schema`)**:
   - Committed UCP `2026-08-25` Draft 2020-12 schema snapshots under `ucp/spec/2026-08-25/`, embedded `spec.Registry` (`DefaultRegistry()`, `ValidateOperationRequest`, `ValidateOperationResponse`), and `SupportedSpecVersions()`.
@@ -44,7 +44,7 @@ Initial open-source release of `ucp-ap2-go` targeting Go `1.27+`, **UCP `2026-08
 - **Webhooks, Telemetry & Conformance (`ucp/webhooks`, `ucp/telemetry`, `ucp/ucpcheck`)**:
   - RFC 9421 signed Order Lifecycle webhooks with pluggable `DeduplicationStore`, `SpanHook` / `PropagationHook`, `ucpcheck` mock merchant/conformance runner, and golden wire vectors (`ucp/testdata/vectors/`).
 
-### Added — `otel/v0.1.1`
+### Added — `otel/v0.1.3`
 
 - **OpenTelemetry Adapters (`otel/ap2otel`, `otel/ucpotel`)**:
   - Active span parenting via `ap2/telemetry.SpanObserver` and `ucp/telemetry.SpanHook`, plus deterministic W3C `traceparent` / `tracestate` HTTP and MCP `params._meta` propagation via `PropagationHook`.
