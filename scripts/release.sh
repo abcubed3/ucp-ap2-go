@@ -3,12 +3,15 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/release.sh <v0.x.y>
+Usage: ./scripts/release.sh [v0.x.y]
 
 Executes the two-wave topological Go module release for ucp-ap2-go:
   Wave 1:  ap2/<version>  -> push -> poll proxy.golang.org
   Wave 2a: ucp/<version>  (pin ap2@<version>, go mod tidy, test, tag, push, poll proxy)
   Wave 2b: otel/<version> (pin ap2@<version> & ucp@<version>, go mod tidy, test, tag, push)
+
+Arguments:
+  v0.x.y               Target semver tag (defaults to ./VERSION if omitted)
 
 Environment overrides:
   RELEASE_REMOTE       Git remote to push commits and tags to (default: origin)
@@ -23,21 +26,27 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
   exit 0
 fi
 
-if [ "$#" -ne 1 ]; then
+if [ "$#" -gt 1 ]; then
   usage >&2
   exit 2
 fi
 
-VERSION="$1"
-if ! printf '%s\n' "$VERSION" | grep -Eq '^v0\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-  if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-    echo "ERROR: version must be valid semver with leading 'v' (e.g. v0.1.0), got: $VERSION" >&2
-    exit 2
-  fi
-fi
-
 ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
 cd "$ROOT_DIR"
+
+VERSION="${1:-}"
+if [ -z "$VERSION" ] && [ -f VERSION ]; then
+  VERSION="$(tr -d '[:space:]' < VERSION)"
+fi
+if [ -z "$VERSION" ]; then
+  echo "ERROR: version argument is required (or set ./VERSION)" >&2
+  usage >&2
+  exit 2
+fi
+if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+  echo "ERROR: version must be valid semver with leading 'v' (e.g. v0.1.1), got: $VERSION" >&2
+  exit 2
+fi
 
 MODULE_ROOT="github.com/abcubed3/ucp-ap2-go"
 REMOTE="${RELEASE_REMOTE:-origin}"
@@ -119,8 +128,18 @@ if [ -n "$(git status --porcelain)" ]; then
   exit 1
 fi
 
-if [ ! -f CHANGELOG.md ] || ! grep -Eq "^## \[${VERSION#v}\]" CHANGELOG.md; then
-  echo "ERROR: CHANGELOG.md must contain a '## [${VERSION#v}]' section before releasing ${VERSION}." >&2
+ver_no_v="${VERSION#v}"
+if [ ! -f CHANGELOG.md ] || ! awk -v ver="$ver_no_v" '
+  BEGIN { target = "## [" ver "]"; found = 0 }
+  {
+    if (index($0, target) == 1 && (length($0) == length(target) || substr($0, length(target) + 1, 1) ~ /[ \t]/)) {
+      found = 1
+      exit 0
+    }
+  }
+  END { if (!found) exit 1 }
+' CHANGELOG.md; then
+  echo "ERROR: CHANGELOG.md must contain a '## [${ver_no_v}]' section before releasing ${VERSION}." >&2
   exit 1
 fi
 
@@ -145,11 +164,11 @@ fi
 assert_module_invariants
 
 echo "=== Running standalone verification ==="
-./scripts/verify-standalone.sh
+./scripts/verify-standalone.sh --version "$VERSION"
 
 PRE_PROXY_DIR="$TMP_DIR/proxy"
 mkdir -p "$PRE_PROXY_DIR"
-./scripts/verify-standalone.sh --write-proxy-dir "$PRE_PROXY_DIR"
+./scripts/verify-standalone.sh --write-proxy-dir "$PRE_PROXY_DIR" --version "$VERSION"
 
 echo "=== Running gorelease API compatibility checks ==="
 for mod in ap2 ucp otel; do

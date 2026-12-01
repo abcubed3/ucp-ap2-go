@@ -14,13 +14,14 @@ Options:
                            ./ap2, ./ucp, and ./otel, then exit without running
                            the isolated scratch tests.
   --version <semver>       Module version to publish into the local proxy
-                           archive (default: v0.1.0).
+                           archive (defaults to ./VERSION, pinned ucp/go.mod
+                           ap2 version, or v0.1.0).
   -h, --help               Show this help message.
 EOF
 }
 
 WRITE_PROXY_DIR=""
-VERSION="${STANDALONE_VERSION:-v0.1.0}"
+VERSION="${STANDALONE_VERSION:-}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -71,6 +72,24 @@ done
 ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
 cd "$ROOT_DIR"
 
+GO_VERSION="$(awk '/^go[[:space:]]+/ { print $2; exit }' go.work 2>/dev/null || true)"
+GO_VERSION="${GO_VERSION:-1.27}"
+
+if [ -z "$VERSION" ] && [ -f VERSION ]; then
+  VERSION="$(tr -d '[:space:]' < VERSION)"
+fi
+if [ -z "$VERSION" ] && [ -f ucp/go.mod ]; then
+  VERSION="$(awk '$1 == "github.com/abcubed3/ucp-ap2-go/ap2" { print $2; exit }' ucp/go.mod)"
+fi
+VERSION="${VERSION:-v0.1.0}"
+
+PROXY_VERSIONS="$(
+  {
+    printf '%s\n' "$VERSION"
+    awk '$1 ~ /^github\.com\/abcubed3\/ucp-ap2-go\/(ap2|ucp)$/ { print $2 }' ucp/go.mod otel/go.mod 2>/dev/null || true
+  } | awk 'NF && !seen[$0]++' | paste -sd, -
+)"
+
 WORK_TMP="$(mktemp -d)"
 cleanup() {
   if [ -d "$WORK_TMP" ]; then
@@ -84,10 +103,10 @@ generate_mkproxy() {
   local mkproxy_dir="$WORK_TMP/mkproxy"
   mkdir -p "$mkproxy_dir"
 
-  cat >"$mkproxy_dir/go.mod" <<'EOF'
+  cat >"$mkproxy_dir/go.mod" <<EOF
 module mkproxy
 
-go 1.27
+go ${GO_VERSION}
 EOF
 
   cat >"$mkproxy_dir/main.go" <<'EOF'
@@ -120,14 +139,28 @@ func main() {
 	}
 
 	for _, modDir := range flag.Args() {
-		if err := writeModuleProxy(*outDir, modDir, *version); err != nil {
+		if err := writeModuleProxy(*outDir, modDir, splitVersions(*version)); err != nil {
 			fmt.Fprintf(os.Stderr, "mkproxy %s: %v\n", modDir, err)
 			os.Exit(1)
 		}
 	}
 }
 
-func writeModuleProxy(outDir, modDir, version string) error {
+func splitVersions(raw string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for part := range strings.SplitSeq(raw, ",") {
+		v := strings.TrimSpace(part)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+func writeModuleProxy(outDir, modDir string, versions []string) error {
 	absModDir, err := filepath.Abs(modDir)
 	if err != nil {
 		return err
@@ -136,9 +169,12 @@ func writeModuleProxy(outDir, modDir, version string) error {
 	if err != nil {
 		return fmt.Errorf("read go.mod: %w", err)
 	}
-	modPath, versions, err := parseGoMod(modBytes, version)
+	modPath, err := parseModulePath(modBytes)
 	if err != nil {
 		return err
+	}
+	if len(versions) == 0 {
+		return fmt.Errorf("no versions specified for %s", modPath)
 	}
 
 	vDir := filepath.Join(outDir, filepath.FromSlash(escapeModulePath(modPath)), "@v")
@@ -172,7 +208,7 @@ func writeModuleProxy(outDir, modDir, version string) error {
 	return nil
 }
 
-func parseGoMod(modBytes []byte, defaultVersion string) (string, []string, error) {
+func parseModulePath(modBytes []byte) (string, error) {
 	var modPath string
 	for line := range strings.SplitSeq(string(modBytes), "\n") {
 		if idx := strings.Index(line, "//"); idx >= 0 {
@@ -185,9 +221,9 @@ func parseGoMod(modBytes []byte, defaultVersion string) (string, []string, error
 		}
 	}
 	if modPath == "" {
-		return "", nil, fmt.Errorf("module directive not found in go.mod")
+		return "", fmt.Errorf("module directive not found in go.mod")
 	}
-	return modPath, []string{defaultVersion}, nil
+	return modPath, nil
 }
 
 func writeModuleZip(zipPath, modDir, modPath, version string) error {
@@ -276,7 +312,7 @@ run_mkproxy() {
     cd "$WORK_TMP/mkproxy"
     GOWORK=off GOPROXY=off GOSUMDB=off go run . \
       -out "$target_dir" \
-      -version "$VERSION" \
+      -version "$PROXY_VERSIONS" \
       "$ROOT_DIR/ap2" \
       "$ROOT_DIR/ucp" \
       "$ROOT_DIR/otel"
@@ -295,6 +331,10 @@ assert_module_hygiene() {
 
   if grep -Eq '^[[:space:]]*require([[:space:]]|\()' ap2/go.mod; then
     echo "ERROR: ap2/go.mod must contain zero require directives" >&2
+    exit 1
+  fi
+  if (cd ap2 && GOWORK=off go list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' ./... | grep -Eq '^github\.com/abcubed3/ucp-ap2-go/(ucp|otel)(/|$)'); then
+    echo "ERROR: ./ap2/... must not import any ucp or otel packages" >&2
     exit 1
   fi
 
@@ -325,6 +365,10 @@ assert_module_hygiene() {
 
   if grep -Eq 'go\.opentelemetry\.io/otel/sdk' otel/go.mod; then
     echo "ERROR: otel/go.mod must not depend on go.opentelemetry.io/otel/sdk" >&2
+    exit 1
+  fi
+  if go list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' ./otel/... | grep -Eq '^go\.opentelemetry\.io/otel/sdk(/|$)'; then
+    echo "ERROR: ./otel/... must not import go.opentelemetry.io/otel/sdk" >&2
     exit 1
   fi
 }
@@ -363,13 +407,23 @@ for mod in ap2 ucp otel; do
 
   (
     cd "$SCRATCH_ROOT/$mod"
+    if [ -f go.sum ]; then
+      grep -v '^github\.com/abcubed3/ucp-ap2-go/' go.sum > go.sum.tmp || true
+      mv go.sum.tmp go.sum
+    fi
+
     CGO_ENABLED=0 \
     GOWORK=off \
     GOSUMDB=off \
     GOPROXY="$PROXY_CHAIN" \
     GOMODCACHE="$ISOLATED_GOMODCACHE" \
     GOFLAGS="-modcacherw" \
-    go test ./...
+    go test -mod=mod ./...
+
+    if ! cmp -s "$ROOT_DIR/$mod/go.mod" "$SCRATCH_ROOT/$mod/go.mod"; then
+      echo "ERROR: standalone test modified ${mod}/go.mod (run go mod tidy)" >&2
+      exit 1
+    fi
 
     CGO_ENABLED=0 \
     GOWORK=off \

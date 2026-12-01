@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Target semver tag to release across ap2, ucp, and otel (e.g. v0.1.0)"
-        required: true
+        description: "Target semver tag to release across ap2, ucp, and otel (defaults to ./VERSION)"
+        required: false
         type: string
 
 permissions:
@@ -21,36 +21,54 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Set up Go 1.27
-        uses: actions/setup-go@v5
+      - name: Set up Go
+        uses: actions/setup-go@v7
         with:
-          go-version: "1.27"
+          go-version-file: go.work
 
-      - name: Validate release version and CHANGELOG.md
+      - name: Resolve release metadata
         env:
-          RELEASE_VERSION: ${{ inputs.version }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if ! printf '%s\n' "$RELEASE_VERSION" | grep -Eq '^v0\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            if ! printf '%s\n' "$RELEASE_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-              echo "ERROR: invalid release version '$RELEASE_VERSION' (expected semver like v0.1.0)" >&2
-              exit 1
-            fi
+          ver="${INPUT_VERSION:-}"
+          if [ -z "$ver" ] && [ -f VERSION ]; then
+            ver="$(tr -d '[:space:]' < VERSION)"
           fi
-          if ! grep -Eq "^## \[${RELEASE_VERSION#v}\]" CHANGELOG.md; then
-            echo "ERROR: CHANGELOG.md is missing section '## [${RELEASE_VERSION#v}]'" >&2
+          if ! printf '%s\n' "$ver" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: invalid release version '$ver' (expected semver like v0.1.1)" >&2
             exit 1
           fi
 
+          ver_no_v="${ver#v}"
+          if ! awk -v ver="$ver_no_v" '
+            BEGIN { target = "## [" ver "]"; found = 0 }
+            {
+              if (index($0, target) == 1 && (length($0) == length(target) || substr($0, length(target) + 1, 1) ~ /[ \t]/)) {
+                found = 1
+                exit 0
+              }
+            }
+            END { if (!found) exit 1 }
+          ' CHANGELOG.md; then
+            echo "ERROR: CHANGELOG.md is missing section '## [${ver_no_v}]'" >&2
+            exit 1
+          fi
+
+          go_ver="$(awk '/^go[[:space:]]+/ { print $2; exit }' go.work)"
+          go_ver="${go_ver:-1.27}"
+
+          {
+            echo "RELEASE_VERSION=${ver}"
+            echo "GO_VERSION=${go_ver}"
+          } >> "$GITHUB_ENV"
+
       - name: Install gorelease
         run: go install golang.org/x/exp/cmd/gorelease@latest
-
-      - name: Verify standalone builds and tests before tagging
-        run: ./scripts/verify-standalone.sh
 
       - name: Configure git commit identity
         run: |
@@ -58,13 +76,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Execute two-wave topological release
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
         run: ./scripts/release.sh "$RELEASE_VERSION"
 
       - name: External go get smoke test from proxy.golang.org
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           SMOKE_DIR="$(mktemp -d)"
@@ -85,7 +99,7 @@ jobs:
 
           cd "$SMOKE_DIR"
           GOWORK=off go mod init example.com/ucp-ap2-smoke
-          GOWORK=off go mod edit -go=1.27
+          GOWORK=off go mod edit -go="${GO_VERSION}"
           GOWORK=off GOPROXY=https://proxy.golang.org,direct go get \
             "github.com/abcubed3/ucp-ap2-go/ap2@${RELEASE_VERSION}" \
             "github.com/abcubed3/ucp-ap2-go/ucp@${RELEASE_VERSION}" \
@@ -96,7 +110,7 @@ jobs:
           echo "$MOD_LIST"
 
           for mod in ap2 ucp otel; do
-            if ! printf '%s\n' "$MOD_LIST" | grep -Eq "^github\.com/abcubed3/ucp-ap2-go/${mod}[[:space:]]+${RELEASE_VERSION}$"; then
+            if ! printf '%s\n' "$MOD_LIST" | grep -Fqx "github.com/abcubed3/ucp-ap2-go/${mod} ${RELEASE_VERSION}"; then
               echo "ERROR: expected github.com/abcubed3/ucp-ap2-go/${mod} ${RELEASE_VERSION} in smoke module list" >&2
               exit 1
             fi
@@ -118,50 +132,44 @@ jobs:
       - name: Create GitHub Releases from CHANGELOG.md
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           NOTES_FILE="$(mktemp)"
           trap 'rm -f "$NOTES_FILE"' EXIT
 
-          python3 - "$RELEASE_VERSION" CHANGELOG.md "$NOTES_FILE" <<'PY'
-          import re
-          import sys
+          ver_no_v="${RELEASE_VERSION#v}"
+          awk -v ver="$ver_no_v" '
+            BEGIN { target = "## [" ver "]"; capturing = 0 }
+            {
+              if (!capturing) {
+                if (index($0, target) == 1 && (length($0) == length(target) || substr($0, length(target) + 1, 1) ~ /[ \t]/)) {
+                  capturing = 1
+                  print
+                }
+              } else {
+                if (index($0, "## [") == 1) {
+                  exit 0
+                }
+                print
+              }
+            }
+          ' CHANGELOG.md > "$NOTES_FILE"
 
-          version = sys.argv[1].lstrip("v")
-          changelog_path = sys.argv[2]
-          out_path = sys.argv[3]
+          if [ ! -s "$NOTES_FILE" ]; then
+            echo "ERROR: could not find CHANGELOG.md section '## [${ver_no_v}]'" >&2
+            exit 1
+          fi
 
-          with open(changelog_path, "r", encoding="utf-8") as fh:
-              lines = fh.readlines()
-
-          header_re = re.compile(r"^## \[" + re.escape(version) + r"\](?:\s|$)")
-          next_re = re.compile(r"^## \[")
-
-          capturing = False
-          captured = []
-          for line in lines:
-              if not capturing:
-                  if header_re.match(line):
-                      capturing = True
-                      captured.append(line)
-              else:
-                  if next_re.match(line):
-                      break
-                  captured.append(line)
-
-          if not captured:
-              raise SystemExit(f"Could not find CHANGELOG.md section for {version}")
-
-          with open(out_path, "w", encoding="utf-8") as out:
-              out.writelines(captured)
-          PY
+          flags=()
+          if printf '%s\n' "$RELEASE_VERSION" | grep -q '-'; then
+            flags+=(--prerelease)
+          fi
 
           for mod in ap2 ucp otel; do
             tag="${mod}/${RELEASE_VERSION}"
             if gh release view "$tag" >/dev/null 2>&1; then
               echo "GitHub Release ${tag} already exists; skipping."
             else
-              gh release create "$tag" --title "$tag" --notes-file "$NOTES_FILE"
+              gh release create "$tag" --title "$tag" --notes-file "$NOTES_FILE" "${flags[@]}"
             fi
           done

@@ -4,6 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
 cd "$ROOT_DIR"
 
+GO_VERSION="$(awk '/^go[[:space:]]+/ { print $2; exit }' go.work 2>/dev/null || true)"
+GO_VERSION="${GO_VERSION:-1.27}"
+
 LOCKFILE="${CONFORMANCE_LOCKFILE:-$ROOT_DIR/conformance/upstream-lock.json}"
 
 if [ ! -f "$LOCKFILE" ]; then
@@ -233,7 +236,7 @@ mkdir -p "$HARNESS_DIR" "$CERTS_DIR" "$AP2_FIXTURES_DIR"
 cat > "$HARNESS_DIR/go.mod" <<EOF
 module example.com/conformance-harness
 
-go 1.27
+go ${GO_VERSION}
 
 require (
 	github.com/abcubed3/ucp-ap2-go/ap2 v0.0.0

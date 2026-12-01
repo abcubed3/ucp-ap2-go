@@ -4,18 +4,41 @@ vars:
   REMOTE: '{{.REMOTE | default "origin"}}'
   MODULE_ROOT: 'github.com/abcubed3/ucp-ap2-go'
   GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC | default "https://proxy.golang.org"}}'
-  PROXY_POLL_ATTEMPTS: '{{.PROXY_POLL_ATTEMPTS | default "60"}}'
-  PROXY_POLL_INTERVAL: '{{.PROXY_POLL_INTERVAL | default "5"}}'
   MODULES: 'ap2 ucp otel'
+  GO_VERSION:
+    sh: "awk '/^go[[:space:]]+/ { print $2; exit }' go.work"
   VERSION:
     sh: '[ -f VERSION ] && tr -d "[:space:]" < VERSION || true'
 
 tasks:
   default:
-    desc: List available tagging and release tasks
+    desc: List available versioning, tagging, and release tasks
     silent: true
     cmds:
       - task --list
+
+  _validate:version:
+    internal: true
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or run "task version:set VERSION=v0.x.y").'
+    env:
+      VERSION: '{{.VERSION}}'
+    cmds:
+      - |
+        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.1)" >&2
+          exit 2
+        fi
+
+  _release:tag:
+    internal: true
+    env:
+      VERSION: '{{.VERSION}}'
+      RELEASE_REMOTE: '{{.REMOTE}}'
+      GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
+    cmds:
+      - ./scripts/release.sh "$VERSION"
 
   version:show:
     desc: Show current version from VERSION file, CHANGELOG.md, and latest git tags
@@ -56,24 +79,19 @@ tasks:
         done
 
   version:set:
-    desc: 'Write semver VERSION to the root VERSION file (usage: task version:set VERSION=v0.1.0)'
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
+    desc: 'Write semver VERSION to ./VERSION (usage: task version:set VERSION=v0.1.2)'
     env:
       VERSION: '{{.VERSION}}'
     cmds:
+      - task: _validate:version
+        vars:
+          VERSION: '{{.VERSION}}'
       - |
-        set -euo pipefail
-        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.0)" >&2
-          exit 2
-        fi
         printf '%s\n' "$VERSION" > VERSION
         echo "Set VERSION to ${VERSION}"
 
   version:bump:
-    desc: Bump semver and write to VERSION file (BUMP=patch|minor|major, default patch; DRY_RUN=true to preview)
+    desc: Bump semver in ./VERSION (BUMP=patch|minor|major, DRY_RUN=true to preview)
     vars:
       BUMP: '{{.BUMP | default "patch"}}'
       DRY_RUN: '{{.DRY_RUN | default "false"}}'
@@ -85,14 +103,9 @@ tasks:
       - |
         set -euo pipefail
         case "$BUMP" in
-          patch|minor|major)
-            ;;
-          *)
-            echo "ERROR: invalid BUMP '$BUMP' (expected one of: patch, minor, major)" >&2
-            exit 2
-            ;;
+          patch|minor|major) ;;
+          *) echo "ERROR: invalid BUMP '$BUMP' (expected patch, minor, or major)" >&2; exit 2 ;;
         esac
-
         if [ "$DRY_RUN" != "true" ] && [ "$DRY_RUN" != "false" ]; then
           echo "ERROR: invalid DRY_RUN '$DRY_RUN' (expected true or false)" >&2
           exit 2
@@ -102,18 +115,14 @@ tasks:
         if [ -f VERSION ]; then
           current="$(tr -d '[:space:]' < VERSION)"
         fi
-
         if [ -z "$current" ]; then
-          candidates="$(
+          current="$(
             {
               git tag -l 'v*' || true
               for mod in $MODULES; do
                 git tag -l "${mod}/v*" | sed "s|^${mod}/||" || true
               done
-            } | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || true
-          )"
-          if [ -n "$candidates" ]; then
-            current="$(printf '%s\n' "$candidates" | awk '
+            } | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' | awk '
               function cmp(a, b,    pa, pb, sa, sb, i) {
                 sa = a; sub(/^v/, "", sa); sub(/-.*/, "", sa); split(sa, pa, ".")
                 sb = b; sub(/^v/, "", sb); sub(/-.*/, "", sb); split(sb, pb, ".")
@@ -128,16 +137,13 @@ tasks:
               NR == 1 { best = $0; next }
               { if (cmp($0, best) > 0) best = $0 }
               END { if (best != "") print best }
-            ')"
-          fi
+            ' || true
+          )"
         fi
-
-        if [ -z "$current" ]; then
-          current="v0.0.0"
-        fi
+        current="${current:-v0.0.0}"
 
         if ! printf '%s\n' "$current" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid current version '$current' (expected semver with leading 'v', e.g. v0.1.0)" >&2
+          echo "ERROR: invalid current version '$current' (expected semver with leading 'v')" >&2
           exit 2
         fi
 
@@ -148,15 +154,9 @@ tasks:
         EOF
 
         case "$BUMP" in
-          patch)
-            next="v${major}.${minor}.$((patch + 1))"
-            ;;
-          minor)
-            next="v${major}.$((minor + 1)).0"
-            ;;
-          major)
-            next="v$((major + 1)).0.0"
-            ;;
+          patch) next="v${major}.${minor}.$((patch + 1))" ;;
+          minor) next="v${major}.$((minor + 1)).0" ;;
+          major) next="v$((major + 1)).0.0" ;;
         esac
 
         echo "Version bump (${BUMP}): ${current} -> ${next}"
@@ -167,82 +167,54 @@ tasks:
         fi
 
   tag:list:
-    desc: List existing release tags across root, ap2, ucp, and otel
+    desc: List existing git tags across root, ap2, ucp, and otel
     silent: true
     env:
       MODULES: '{{.MODULES}}'
     cmds:
       - |
         set -euo pipefail
-        echo "Latest tags:"
-        root_latest="$(git tag -l 'v*' --sort=-v:refname | head -n 1 || true)"
-        printf '  %-6s %s\n' "root:" "${root_latest:-(none)}"
-        for mod in $MODULES; do
-          latest="$(git tag -l "${mod}/v*" --sort=-v:refname | head -n 1 || true)"
-          printf '  %-6s %s\n' "${mod}:" "${latest:-(none)}"
-        done
-        echo ""
-        echo "All release tags:"
-        found=0
-        root_tags="$(git tag -l 'v*' --sort=-v:refname || true)"
-        if [ -n "$root_tags" ]; then
-          found=1
-          printf '%s\n' "$root_tags"
-        fi
-        for mod in $MODULES; do
-          tags="$(git tag -l "${mod}/v*" --sort=-v:refname || true)"
+        for mod in root $MODULES; do
+          pattern="${mod}/v*"
+          [ "$mod" = "root" ] && pattern="v*"
+          tags="$(git tag -l "$pattern" --sort=-v:refname || true)"
           if [ -n "$tags" ]; then
-            found=1
             printf '%s\n' "$tags"
           fi
         done
-        if [ "$found" -eq 0 ]; then
-          echo "  (no release tags found)"
-        fi
 
   tag:add:
-    desc: Add an annotated git tag (MOD=root|ap2|ucp|otel|all, default root; PUSH=true to push)
+    desc: Create annotated git tag(s) (MOD=root|ap2|ucp|otel|all, PUSH=true to push)
     vars:
       MOD: '{{.MOD | default "root"}}'
       PUSH: '{{.PUSH | default "false"}}'
       MSG: '{{.MSG | default ""}}'
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     env:
       VERSION: '{{.VERSION}}'
       MOD: '{{.MOD}}'
       PUSH: '{{.PUSH}}'
       MSG: '{{.MSG}}'
       REMOTE: '{{.REMOTE}}'
-      MODULES: '{{.MODULES}}'
     cmds:
+      - task: _validate:version
+        vars:
+          VERSION: '{{.VERSION}}'
       - |
         set -euo pipefail
-        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.0)" >&2
-          exit 2
-        fi
-
         if [ "$PUSH" != "true" ] && [ "$PUSH" != "false" ]; then
           echo "ERROR: invalid PUSH '$PUSH' (expected true or false)" >&2
           exit 2
         fi
 
-        tags=""
         case "$MOD" in
-          root)
-            tags="$VERSION"
-            ;;
-          ap2|ucp|otel)
-            tags="${MOD}/${VERSION}"
-            ;;
+          root) tags="$VERSION" ;;
+          ap2|ucp|otel) tags="${MOD}/${VERSION}" ;;
           all)
             tags="ap2/${VERSION} ucp/${VERSION} otel/${VERSION}"
-            echo "Note: for published Go module releases, prefer 'task tag:all' so ucp and otel pin upstream wave versions in go.mod."
+            echo "Note: for published Go module releases, prefer 'task tag:release' so ucp and otel pin upstream wave versions in go.mod."
             ;;
           *)
-            echo "ERROR: invalid MOD '$MOD' (expected one of: root, ap2, ucp, otel, all)" >&2
+            echo "ERROR: invalid MOD '$MOD' (expected root, ap2, ucp, otel, or all)" >&2
             exit 2
             ;;
         esac
@@ -256,58 +228,58 @@ tasks:
             rc=0
             git ls-remote --exit-code --tags "$REMOTE" "refs/tags/${tag}" >/dev/null 2>&1 || rc=$?
             case "$rc" in
-              0)
-                echo "ERROR: remote tag ${tag} already exists on ${REMOTE} (never overwrite published Go module tags)." >&2
-                exit 1
-                ;;
-              2)
-                ;;
-              *)
-                echo "ERROR: failed to query remote '${REMOTE}' for tag ${tag} (git ls-remote exited with ${rc})." >&2
-                exit 1
-                ;;
+              0) echo "ERROR: remote tag ${tag} already exists on ${REMOTE}." >&2; exit 1 ;;
+              2) ;;
+              *) echo "ERROR: failed to query remote '${REMOTE}' for ${tag} (exit ${rc})." >&2; exit 1 ;;
             esac
           fi
         done
 
         for tag in $tags; do
-          tag_msg="${MSG:-$tag}"
-          git tag -a "$tag" -m "$tag_msg"
+          git tag -a "$tag" -m "${MSG:-$tag}"
           echo "Created annotated tag ${tag}"
           if [ "$PUSH" = "true" ]; then
             git push "$REMOTE" "$tag"
-            echo "Pushed ${tag} to ${REMOTE}"
           fi
         done
-
         if [ "$PUSH" != "true" ]; then
-          echo "Local tag(s) created. Push when ready with: git push ${REMOTE} ${tags}"
+          echo "Push when ready with: git push ${REMOTE} ${tags}"
         fi
 
-  tag:check:
-    desc: Validate VERSION semver, CHANGELOG.md section, and tag availability (local & remote)
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
+  tag:release:
+    aliases: [tag:all]
+    desc: Run two-wave topological tagging via scripts/release.sh (ap2 -> ucp -> otel)
+    prompt: 'Run two-wave release tagging for {{.VERSION}} (ap2, ucp, otel) and push to {{.REMOTE}}?'
+    cmds:
+      - task: _validate:version
+        vars:
+          VERSION: '{{.VERSION}}'
+      - task: _release:tag
+        vars:
+          VERSION: '{{.VERSION}}'
+
+  changelog:add:
+    desc: Generate and prepend a CHANGELOG.md section for VERSION from git commits (DRY_RUN=true to preview)
+    vars:
+      DRY_RUN: '{{.DRY_RUN | default "false"}}'
+      FROM: '{{.FROM | default ""}}'
     env:
       VERSION: '{{.VERSION}}'
-      REMOTE: '{{.REMOTE}}'
-      MODULES: '{{.MODULES}}'
+      DRY_RUN: '{{.DRY_RUN}}'
+      FROM: '{{.FROM}}'
     cmds:
+      - task: _validate:version
+        vars:
+          VERSION: '{{.VERSION}}'
       - |
         set -euo pipefail
-        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.0)" >&2
+        if [ "$DRY_RUN" != "true" ] && [ "$DRY_RUN" != "false" ]; then
+          echo "ERROR: invalid DRY_RUN '$DRY_RUN' (expected true or false)" >&2
           exit 2
         fi
 
-        if [ ! -f CHANGELOG.md ]; then
-          echo "ERROR: CHANGELOG.md not found" >&2
-          exit 1
-        fi
-
         ver_no_v="${VERSION#v}"
-        if ! awk -v ver="$ver_no_v" '
+        if [ -f CHANGELOG.md ] && awk -v ver="$ver_no_v" '
           BEGIN { target = "## [" ver "]"; found = 0 }
           {
             if (index($0, target) == 1 && (length($0) == length(target) || substr($0, length(target) + 1, 1) ~ /[ \t]/)) {
@@ -317,343 +289,185 @@ tasks:
           }
           END { if (!found) exit 1 }
         ' CHANGELOG.md; then
-          echo "ERROR: CHANGELOG.md is missing section '## [${ver_no_v}]'" >&2
-          exit 1
+          echo "CHANGELOG.md already contains section '## [${ver_no_v}]'; skipping."
+          exit 0
         fi
 
-        for mod in $MODULES; do
-          tag="${mod}/${VERSION}"
-          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
-            echo "ERROR: local tag ${tag} already exists (never overwrite published Go module tags)." >&2
-            exit 1
-          fi
+        work_dir="$(mktemp -d)"
+        trap 'rm -rf "$work_dir"' EXIT
 
-          rc=0
-          git ls-remote --exit-code --tags "$REMOTE" "refs/tags/${tag}" >/dev/null 2>&1 || rc=$?
-          case "$rc" in
-            0)
-              echo "ERROR: remote tag ${tag} already exists on ${REMOTE} (never overwrite published Go module tags)." >&2
-              exit 1
-              ;;
-            2)
-              ;;
-            *)
-              echo "ERROR: failed to query remote '${REMOTE}' for tag ${tag} (git ls-remote exited with ${rc})." >&2
-              exit 1
-              ;;
-          esac
+        from_ref="$FROM"
+        if [ -z "$from_ref" ]; then
+          from_ref="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+        fi
+        range="HEAD"
+        [ -n "$from_ref" ] && range="${from_ref}..HEAD"
+
+        added_file="$work_dir/added"
+        changed_file="$work_dir/changed"
+        fixed_file="$work_dir/fixed"
+        : > "$added_file"
+        : > "$changed_file"
+        : > "$fixed_file"
+
+        git log --no-merges --pretty=format:'%s (%h)' "$range" | while IFS= read -r msg || [ -n "$msg" ]; do
+          [ -z "$msg" ] && continue
+          if printf '%s\n' "$msg" | grep -Eq '^chore\((ucp|otel)\): pin |^chore\(release\): prepare '; then
+            continue
+          fi
+          if printf '%s\n' "$msg" | grep -Eq '^feat(\([^)]*\))?!?:'; then
+            printf '%s\n' "- ${msg}" >> "$added_file"
+          elif printf '%s\n' "$msg" | grep -Eq '^fix(\([^)]*\))?!?:'; then
+            printf '%s\n' "- ${msg}" >> "$fixed_file"
+          else
+            printf '%s\n' "- ${msg}" >> "$changed_file"
+          fi
         done
 
-        echo "OK: ${VERSION} is valid, documented in CHANGELOG.md, and available locally and on ${REMOTE}."
+        section_file="$work_dir/section.md"
+        printf '## [%s] - %s\n' "$ver_no_v" "$(date +%Y-%m-%d)" > "$section_file"
+        has_entries=0
+        if [ -s "$added_file" ]; then
+          has_entries=1
+          printf '\n### Added\n\n' >> "$section_file"
+          cat "$added_file" >> "$section_file"
+        fi
+        if [ -s "$changed_file" ]; then
+          has_entries=1
+          printf '\n### Changed\n\n' >> "$section_file"
+          cat "$changed_file" >> "$section_file"
+        fi
+        if [ -s "$fixed_file" ]; then
+          has_entries=1
+          printf '\n### Fixed\n\n' >> "$section_file"
+          cat "$fixed_file" >> "$section_file"
+        fi
+        if [ "$has_entries" -eq 0 ]; then
+          printf '\n### Changed\n\n- Maintenance release.\n' >> "$section_file"
+        fi
 
-  tag:poll:
-    desc: Poll Go module proxy until tags are indexed (optional MOD=ap2|ucp|otel)
+        if [ "$DRY_RUN" = "true" ]; then
+          cat "$section_file"
+          echo ""
+          echo "(dry run; CHANGELOG.md not modified)"
+          exit 0
+        fi
+
+        if [ ! -f CHANGELOG.md ]; then
+          cat > CHANGELOG.md <<'EOF'
+        # Changelog
+
+        All notable changes to this project will be documented in this file.
+
+        The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`).
+        EOF
+        fi
+
+        out_file="$work_dir/CHANGELOG.md"
+        awk -v sf="$section_file" '
+          BEGIN { inserted = 0 }
+          {
+            if (!inserted && index($0, "## [") == 1) {
+              while ((getline line < sf) > 0) print line
+              close(sf)
+              print ""
+              inserted = 1
+            }
+            print
+          }
+          END {
+            if (!inserted) {
+              print ""
+              while ((getline line < sf) > 0) print line
+              close(sf)
+            }
+          }
+        ' CHANGELOG.md > "$out_file"
+        mv "$out_file" CHANGELOG.md
+
+        echo "Updated CHANGELOG.md with section '## [${ver_no_v}]':"
+        cat "$section_file"
+
+  release:prepare:
+    desc: Automate pre-release prep (bump VERSION -> changelog:add -> release:verify; COMMIT=true to commit)
     vars:
-      MOD: '{{.MOD | default ""}}'
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
+      BUMP: '{{.BUMP | default ""}}'
+      COMMIT: '{{.COMMIT | default "false"}}'
+      DRY_RUN: '{{.DRY_RUN | default "false"}}'
     env:
-      VERSION: '{{.VERSION}}'
-      MOD: '{{.MOD}}'
-      MODULES: '{{.MODULES}}'
-      MODULE_ROOT: '{{.MODULE_ROOT}}'
-      GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
-      PROXY_POLL_ATTEMPTS: '{{.PROXY_POLL_ATTEMPTS}}'
-      PROXY_POLL_INTERVAL: '{{.PROXY_POLL_INTERVAL}}'
+      INPUT_BUMP: '{{.BUMP}}'
+      INPUT_COMMIT: '{{.COMMIT}}'
+      INPUT_DRY_RUN: '{{.DRY_RUN}}'
     cmds:
       - |
         set -euo pipefail
-        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.0)" >&2
+        if [ "$INPUT_COMMIT" != "true" ] && [ "$INPUT_COMMIT" != "false" ]; then
+          echo "ERROR: invalid COMMIT '$INPUT_COMMIT' (expected true or false)" >&2
+          exit 2
+        fi
+        if [ "$INPUT_DRY_RUN" != "true" ] && [ "$INPUT_DRY_RUN" != "false" ]; then
+          echo "ERROR: invalid DRY_RUN '$INPUT_DRY_RUN' (expected true or false)" >&2
           exit 2
         fi
 
-        targets="$MODULES"
-        if [ -n "$MOD" ]; then
-          case "$MOD" in
-            ap2|ucp|otel)
-              targets="$MOD"
-              ;;
-            *)
-              echo "ERROR: invalid MOD '$MOD' (expected one of: ap2, ucp, otel)" >&2
-              exit 2
-              ;;
-          esac
+        current=""
+        if [ -f VERSION ]; then
+          current="$(tr -d '[:space:]' < VERSION)"
         fi
 
-        proxy_url="${GOPROXY_PUBLIC%/}"
-        for mod in $targets; do
-          info_url="${proxy_url}/${MODULE_ROOT}/${mod}/@v/${VERSION}.info"
-          attempt=1
-          indexed=0
-          echo "Polling ${info_url} until ${mod}@${VERSION} resolves..."
-          while [ "$attempt" -le "$PROXY_POLL_ATTEMPTS" ]; do
-            code="$(curl -sS -o /dev/null -w '%{http_code}' "$info_url" || true)"
-            if [ "$code" = "200" ]; then
-              echo "Confirmed ${mod}@${VERSION} is indexed on ${proxy_url}."
-              indexed=1
-              break
-            fi
-            echo "  attempt ${attempt}/${PROXY_POLL_ATTEMPTS}: HTTP ${code:-000}; waiting ${PROXY_POLL_INTERVAL}s..."
-            sleep "$PROXY_POLL_INTERVAL"
-            attempt=$((attempt + 1))
-          done
-          if [ "$indexed" -ne 1 ]; then
-            echo "ERROR: timed out waiting for ${info_url} to return HTTP 200" >&2
-            exit 1
+        bump="$INPUT_BUMP"
+        if [ -z "$bump" ]; then
+          tagged=0
+          if [ -n "$current" ]; then
+            for t in "$current" "ap2/${current}" "ucp/${current}" "otel/${current}"; do
+              if git rev-parse -q --verify "refs/tags/${t}" >/dev/null 2>&1; then
+                tagged=1
+                break
+              fi
+            done
           fi
-        done
-
-  _tag:all:
-    internal: true
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
-    env:
-      VERSION: '{{.VERSION}}'
-      RELEASE_REMOTE: '{{.REMOTE}}'
-      GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
-      PROXY_POLL_ATTEMPTS: '{{.PROXY_POLL_ATTEMPTS}}'
-      PROXY_POLL_INTERVAL: '{{.PROXY_POLL_INTERVAL}}'
-    cmds:
-      - ./scripts/release.sh "$VERSION"
-
-  tag:all:
-    desc: Run full two-wave topological tagging via scripts/release.sh (ap2 -> ucp -> otel)
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
-    prompt: 'Create and push immutable Go module tags (ap2/{{.VERSION}}, ucp/{{.VERSION}}, otel/{{.VERSION}}) to {{.REMOTE}}?'
-    cmds:
-      - task: _tag:all
-        vars:
-          VERSION: '{{.VERSION}}'
-
-  tag:wave1:
-    desc: 'Wave 1: tag and push ap2/<VERSION> and wait for proxy indexing'
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
-    prompt: 'Create and push immutable tag ap2/{{.VERSION}} to {{.REMOTE}}?'
-    env:
-      VERSION: '{{.VERSION}}'
-      REMOTE: '{{.REMOTE}}'
-    cmds:
-      - |
-        set -euo pipefail
-        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.0)" >&2
-          exit 2
-        fi
-        if [ -n "$(git status --porcelain)" ]; then
-          echo "ERROR: git working tree is not clean; commit or stash changes before tagging." >&2
-          git status --short >&2
-          exit 1
-        fi
-        if grep -Eq '^[[:space:]]*require([[:space:]]|\()' ap2/go.mod; then
-          echo "ERROR: ap2/go.mod must contain zero require directives" >&2
-          exit 1
-        fi
-        if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' ap2/go.mod; then
-          echo "ERROR: ap2/go.mod must contain zero replace directives" >&2
-          exit 1
-        fi
-
-        tag="ap2/${VERSION}"
-        if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
-          echo "ERROR: local tag ${tag} already exists (never overwrite published Go module tags)." >&2
-          exit 1
-        fi
-        rc=0
-        git ls-remote --exit-code --tags "$REMOTE" "refs/tags/${tag}" >/dev/null 2>&1 || rc=$?
-        case "$rc" in
-          0)
-            echo "ERROR: remote tag ${tag} already exists on ${REMOTE} (never overwrite published Go module tags)." >&2
-            exit 1
-            ;;
-          2)
-            ;;
-          *)
-            echo "ERROR: failed to query remote '${REMOTE}' for tag ${tag} (git ls-remote exited with ${rc})." >&2
-            exit 1
-            ;;
-        esac
-
-        git tag -a "$tag" -m "$tag"
-        git push "$REMOTE" "$tag"
-      - task: tag:poll
-        vars:
-          VERSION: '{{.VERSION}}'
-          MOD: ap2
-
-  tag:wave2a:
-    desc: 'Wave 2a: pin ap2@<VERSION> in ucp, test, tag/push ucp/<VERSION>, and poll proxy'
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
-    prompt: 'Pin ap2@{{.VERSION}} in ucp, commit if changed, and push immutable tag ucp/{{.VERSION}} to {{.REMOTE}}?'
-    env:
-      VERSION: '{{.VERSION}}'
-      REMOTE: '{{.REMOTE}}'
-      MODULE_ROOT: '{{.MODULE_ROOT}}'
-      GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
-    cmds:
-      - |
-        set -euo pipefail
-        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.0)" >&2
-          exit 2
-        fi
-        if [ -n "$(git status --porcelain)" ]; then
-          echo "ERROR: git working tree is not clean; commit or stash changes before tagging." >&2
-          git status --short >&2
-          exit 1
-        fi
-
-        tag="ucp/${VERSION}"
-        if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
-          echo "ERROR: local tag ${tag} already exists (never overwrite published Go module tags)." >&2
-          exit 1
-        fi
-        rc=0
-        git ls-remote --exit-code --tags "$REMOTE" "refs/tags/${tag}" >/dev/null 2>&1 || rc=$?
-        case "$rc" in
-          0)
-            echo "ERROR: remote tag ${tag} already exists on ${REMOTE} (never overwrite published Go module tags)." >&2
-            exit 1
-            ;;
-          2)
-            ;;
-          *)
-            echo "ERROR: failed to query remote '${REMOTE}' for tag ${tag} (git ls-remote exited with ${rc})." >&2
-            exit 1
-            ;;
-        esac
-
-        proxy_url="${GOPROXY_PUBLIC%/}"
-        (
-          cd ucp
-          unset GOSUMDB
-          GOWORK=off GOPROXY="${proxy_url},direct" go get "${MODULE_ROOT}/ap2@${VERSION}"
-          GOWORK=off GOPROXY="${proxy_url},direct" go mod tidy
-          GOWORK=off go test ./...
-        )
-
-        if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' ucp/go.mod; then
-          echo "ERROR: ucp/go.mod must contain zero replace directives" >&2
-          exit 1
-        fi
-
-        if [ -n "$(git status --porcelain -- ucp/go.mod ucp/go.sum)" ]; then
-          git add ucp/go.mod ucp/go.sum
-          git commit -m "chore(ucp): pin ap2@${VERSION}"
-          branch="$(git symbolic-ref --short -q HEAD || true)"
-          if [ -n "$branch" ]; then
-            git push "$REMOTE" "$branch"
+          if [ -z "$current" ] || [ "$tagged" -eq 1 ]; then
+            bump="patch"
           fi
         fi
 
-        git tag -a "$tag" -m "$tag"
-        git push "$REMOTE" "$tag"
-      - task: tag:poll
-        vars:
-          VERSION: '{{.VERSION}}'
-          MOD: ucp
-
-  tag:wave2b:
-    desc: 'Wave 2b: pin ap2 & ucp @<VERSION> in otel, test, tag/push otel/<VERSION>, and poll proxy'
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
-    prompt: 'Pin ap2@{{.VERSION}} and ucp@{{.VERSION}} in otel, commit if changed, and push immutable tag otel/{{.VERSION}} to {{.REMOTE}}?'
-    env:
-      VERSION: '{{.VERSION}}'
-      REMOTE: '{{.REMOTE}}'
-      MODULE_ROOT: '{{.MODULE_ROOT}}'
-      GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
-    cmds:
-      - |
-        set -euo pipefail
-        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.0)" >&2
-          exit 2
-        fi
-        if [ -n "$(git status --porcelain)" ]; then
-          echo "ERROR: git working tree is not clean; commit or stash changes before tagging." >&2
-          git status --short >&2
-          exit 1
-        fi
-
-        tag="otel/${VERSION}"
-        if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
-          echo "ERROR: local tag ${tag} already exists (never overwrite published Go module tags)." >&2
-          exit 1
-        fi
-        rc=0
-        git ls-remote --exit-code --tags "$REMOTE" "refs/tags/${tag}" >/dev/null 2>&1 || rc=$?
-        case "$rc" in
-          0)
-            echo "ERROR: remote tag ${tag} already exists on ${REMOTE} (never overwrite published Go module tags)." >&2
-            exit 1
-            ;;
-          2)
-            ;;
-          *)
-            echo "ERROR: failed to query remote '${REMOTE}' for tag ${tag} (git ls-remote exited with ${rc})." >&2
-            exit 1
-            ;;
-        esac
-
-        proxy_url="${GOPROXY_PUBLIC%/}"
-        (
-          cd otel
-          unset GOSUMDB
-          GOWORK=off GOPROXY="${proxy_url},direct" go get "${MODULE_ROOT}/ap2@${VERSION}" "${MODULE_ROOT}/ucp@${VERSION}"
-          GOWORK=off GOPROXY="${proxy_url},direct" go mod tidy
-        )
-
-        if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' otel/go.mod; then
-          echo "ERROR: otel/go.mod must contain zero replace directives" >&2
-          exit 1
-        fi
-        if grep -Eq 'go\.opentelemetry\.io/otel/sdk' otel/go.mod; then
-          echo "ERROR: otel/go.mod must not depend on go.opentelemetry.io/otel/sdk" >&2
-          exit 1
-        fi
-
-        otel_committed=0
-        if [ -n "$(git status --porcelain -- otel/go.mod otel/go.sum)" ]; then
-          git add otel/go.mod otel/go.sum
-          git commit -m "chore(otel): pin ap2@${VERSION} and ucp@${VERSION}"
-          otel_committed=1
-        fi
-
-        (
-          cd otel
-          GOWORK=off go test ./...
-        )
-
-        if [ "$otel_committed" -eq 1 ]; then
-          branch="$(git symbolic-ref --short -q HEAD || true)"
-          if [ -n "$branch" ]; then
-            git push "$REMOTE" "$branch"
+        if [ -n "$bump" ]; then
+          task version:bump BUMP="$bump" DRY_RUN="$INPUT_DRY_RUN"
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            next_ver="$(task --silent version:bump BUMP="$bump" DRY_RUN=true | awk '/^Version bump/ { print $NF }')"
+          else
+            next_ver="$(tr -d '[:space:]' < VERSION)"
           fi
+        else
+          next_ver="$current"
         fi
 
-        git tag -a "$tag" -m "$tag"
-        git push "$REMOTE" "$tag"
-      - task: tag:poll
-        vars:
-          VERSION: '{{.VERSION}}'
-          MOD: otel
+        if [ "$INPUT_DRY_RUN" = "true" ]; then
+          task changelog:add VERSION="$next_ver" DRY_RUN=true
+          echo "(dry run; skipped release:verify and commit)"
+          exit 0
+        fi
+
+        task changelog:add VERSION="$next_ver"
+        task release:verify
+
+        if [ "$INPUT_COMMIT" = "true" ]; then
+          git add VERSION CHANGELOG.md
+          if ! git diff --cached --quiet -- VERSION CHANGELOG.md; then
+            git commit -m "chore(release): prepare ${next_ver}"
+          else
+            echo "No changes in VERSION or CHANGELOG.md to commit."
+          fi
+        else
+          echo "Prepared ${next_ver}. Review CHANGELOG.md, commit VERSION and CHANGELOG.md (or re-run with COMMIT=true), then run 'task release:publish' or 'task release:workflow'."
+        fi
 
   release:verify:
-    desc: Run pre-release verification gates (codegen idempotency, standalone isolation, race tests)
+    desc: Run pre-release verification (schema codegen, standalone isolation, race tests)
     cmds:
       - |
         set -euo pipefail
-        (cd ucp && GOWORK=off go generate ./schema/... && git diff --exit-code)
+        (cd ucp && GOWORK=off go generate ./schema/... && git diff --exit-code -- schema)
         if [ -n "$(git status --porcelain -- ucp/schema)" ]; then
           echo "ERROR: ucp/schema codegen produced untracked or modified files:" >&2
           git status --short -- ucp/schema >&2
@@ -662,103 +476,17 @@ tasks:
       - ./scripts/verify-standalone.sh
       - go test -race ./ap2/... ./ucp/... ./otel/... ./examples/...
 
-  release:gorelease:
-    desc: Run gorelease API compatibility checks for ap2, ucp, and otel
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
-    env:
-      VERSION: '{{.VERSION}}'
-      MODULES: '{{.MODULES}}'
-      GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
-    cmds:
-      - |
-        set -euo pipefail
-        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.0)" >&2
-          exit 2
-        fi
-
-        gorelease_bin=""
-        if command -v gorelease >/dev/null 2>&1; then
-          gorelease_bin="$(command -v gorelease)"
-        elif [ -x "$(go env GOPATH)/bin/gorelease" ]; then
-          gorelease_bin="$(go env GOPATH)/bin/gorelease"
-        fi
-        if [ -z "$gorelease_bin" ]; then
-          echo "ERROR: gorelease not found; install with: go install golang.org/x/exp/cmd/gorelease@latest" >&2
-          exit 1
-        fi
-
-        tmp_dir="$(mktemp -d)"
-        cleanup() {
-          rm -rf "$tmp_dir"
-        }
-        trap cleanup EXIT
-
-        proxy_dir="$tmp_dir/proxy"
-        mkdir -p "$proxy_dir"
-        ./scripts/verify-standalone.sh --write-proxy-dir "$proxy_dir"
-
-        proxy_url="${GOPROXY_PUBLIC%/}"
-        for mod in $MODULES; do
-          prev_tag="$(git tag -l "${mod}/v*" --sort=-v:refname | grep -Fxv "${mod}/${VERSION}" | head -n 1 || true)"
-          if [ -n "$prev_tag" ]; then
-            base_ver="${prev_tag#${mod}/}"
-          else
-            base_ver="none"
-          fi
-          echo "Checking ${mod} with gorelease -base=${base_ver} -version=${VERSION}..."
-          (
-            cd "$mod"
-            GOWORK=off \
-            GOSUMDB=off \
-            GOPROXY="${proxy_url}|file://${proxy_dir},direct" \
-              "$gorelease_bin" -base="$base_ver" -version="$VERSION"
-          )
-        done
-
-  release:preflight:
-    desc: Run all pre-release gates before tagging (clean tree, tag:check, release:verify, release:gorelease)
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
-    cmds:
-      - |
-        set -euo pipefail
-        if [ -n "$(git status --porcelain)" ]; then
-          echo "ERROR: git working tree is not clean; commit or stash changes before releasing." >&2
-          git status --short >&2
-          exit 1
-        fi
-      - task: tag:check
-        vars:
-          VERSION: '{{.VERSION}}'
-      - task: release:verify
-      - task: release:gorelease
-        vars:
-          VERSION: '{{.VERSION}}'
-
   release:notes:
     desc: Extract and print CHANGELOG.md release notes for VERSION
     silent: true
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     env:
       VERSION: '{{.VERSION}}'
     cmds:
+      - task: _validate:version
+        vars:
+          VERSION: '{{.VERSION}}'
       - |
         set -euo pipefail
-        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.0)" >&2
-          exit 2
-        fi
-        if [ ! -f CHANGELOG.md ]; then
-          echo "ERROR: CHANGELOG.md not found" >&2
-          exit 1
-        fi
-
         ver_no_v="${VERSION#v}"
         notes="$(awk -v ver="$ver_no_v" '
           BEGIN { target = "## [" ver "]"; capturing = 0 }
@@ -769,44 +497,33 @@ tasks:
                 print
               }
             } else {
-              if (index($0, "## [") == 1) {
-                exit 0
-              }
+              if (index($0, "## [") == 1) exit 0
               print
             }
           }
         ' CHANGELOG.md)"
-
         if [ -z "$notes" ]; then
           echo "ERROR: could not find CHANGELOG.md section '## [${ver_no_v}]'" >&2
           exit 1
         fi
-
         printf '%s\n' "$notes"
 
   release:smoke:
     desc: Run external GOWORK=off go get smoke test against proxy.golang.org
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     env:
       VERSION: '{{.VERSION}}'
+      GO_VERSION: '{{.GO_VERSION}}'
       MODULE_ROOT: '{{.MODULE_ROOT}}'
       GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
       MODULES: '{{.MODULES}}'
     cmds:
+      - task: _validate:version
+        vars:
+          VERSION: '{{.VERSION}}'
       - |
         set -euo pipefail
-        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.0)" >&2
-          exit 2
-        fi
-
         smoke_dir="$(mktemp -d)"
-        cleanup() {
-          rm -rf "$smoke_dir"
-        }
-        trap cleanup EXIT
+        trap 'rm -rf "$smoke_dir"' EXIT
 
         cat > "${smoke_dir}/main.go" <<EOF
         package main
@@ -824,7 +541,7 @@ tasks:
         proxy_url="${GOPROXY_PUBLIC%/}"
         cd "$smoke_dir"
         GOWORK=off go mod init example.com/ucp-ap2-smoke
-        GOWORK=off go mod edit -go=1.27
+        GOWORK=off go mod edit -go="${GO_VERSION:-1.27}"
         GOWORK=off GOPROXY="${proxy_url},direct" go get \
           "${MODULE_ROOT}/ap2@${VERSION}" \
           "${MODULE_ROOT}/ucp@${VERSION}" \
@@ -833,14 +550,12 @@ tasks:
 
         mod_list="$(GOWORK=off go list -m all)"
         echo "$mod_list"
-
         for mod in $MODULES; do
           if ! printf '%s\n' "$mod_list" | grep -Fqx "${MODULE_ROOT}/${mod} ${VERSION}"; then
             echo "ERROR: expected ${MODULE_ROOT}/${mod} ${VERSION} in smoke module list" >&2
             exit 1
           fi
         done
-
         if printf '%s\n' "$mod_list" | grep -Eq "^${MODULE_ROOT}/.*v0\.0\.0"; then
           echo "ERROR: unexpected v0.0.0 pseudo-version leaked into external consumer module" >&2
           exit 1
@@ -853,7 +568,6 @@ tasks:
           echo "ERROR: go.opentelemetry.io/otel/sdk leaked into external consumer dependency graph" >&2
           exit 1
         fi
-
         echo "OK: external smoke test passed for ${VERSION}."
 
   release:github:
@@ -863,7 +577,7 @@ tasks:
       PRERELEASE: '{{.PRERELEASE | default ""}}'
     preconditions:
       - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or run "task version:set VERSION=v0.x.y").'
       - sh: command -v gh >/dev/null 2>&1
         msg: 'gh CLI is required (install GitHub CLI from https://cli.github.com/ and run "gh auth login").'
       - sh: gh auth status >/dev/null 2>&1
@@ -875,71 +589,29 @@ tasks:
       DRAFT: '{{.DRAFT}}'
       PRERELEASE: '{{.PRERELEASE}}'
     cmds:
+      - task: _validate:version
+        vars:
+          VERSION: '{{.VERSION}}'
       - |
         set -euo pipefail
-        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.0)" >&2
-          exit 2
-        fi
-        if [ ! -f CHANGELOG.md ]; then
-          echo "ERROR: CHANGELOG.md not found" >&2
-          exit 1
-        fi
-
         for mod in $MODULES; do
           tag="${mod}/${VERSION}"
           rc=0
           git ls-remote --exit-code --tags "$REMOTE" "refs/tags/${tag}" >/dev/null 2>&1 || rc=$?
           case "$rc" in
-            0)
-              ;;
-            2)
-              echo "ERROR: remote tag ${tag} does not exist on ${REMOTE}; tag and push before creating a GitHub Release." >&2
-              exit 1
-              ;;
-            *)
-              echo "ERROR: failed to query remote '${REMOTE}' for tag ${tag} (git ls-remote exited with ${rc})." >&2
-              exit 1
-              ;;
+            0) ;;
+            2) echo "ERROR: remote tag ${tag} does not exist on ${REMOTE}; tag and push first." >&2; exit 1 ;;
+            *) echo "ERROR: failed to query remote '${REMOTE}' for ${tag} (exit ${rc})." >&2; exit 1 ;;
           esac
         done
 
         notes_file="$(mktemp)"
-        cleanup() {
-          rm -f "$notes_file"
-        }
-        trap cleanup EXIT
-
-        ver_no_v="${VERSION#v}"
-        awk -v ver="$ver_no_v" '
-          BEGIN { target = "## [" ver "]"; capturing = 0 }
-          {
-            if (!capturing) {
-              if (index($0, target) == 1 && (length($0) == length(target) || substr($0, length(target) + 1, 1) ~ /[ \t]/)) {
-                capturing = 1
-                print
-              }
-            } else {
-              if (index($0, "## [") == 1) {
-                exit 0
-              }
-              print
-            }
-          }
-        ' CHANGELOG.md > "$notes_file"
-
-        if [ ! -s "$notes_file" ]; then
-          echo "ERROR: could not find CHANGELOG.md section '## [${ver_no_v}]'" >&2
-          exit 1
-        fi
+        trap 'rm -f "$notes_file"' EXIT
+        task --silent release:notes VERSION="$VERSION" > "$notes_file"
 
         flags=()
-        if [ "$DRAFT" = "true" ]; then
-          flags+=(--draft)
-        fi
-        if [ "$PRERELEASE" = "true" ]; then
-          flags+=(--prerelease)
-        elif [ -z "$PRERELEASE" ] && printf '%s\n' "$VERSION" | grep -q '-'; then
+        [ "$DRAFT" = "true" ] && flags+=(--draft)
+        if [ "$PRERELEASE" = "true" ] || { [ -z "$PRERELEASE" ] && printf '%s\n' "$VERSION" | grep -q '-'; }; then
           flags+=(--prerelease)
         fi
 
@@ -952,11 +624,12 @@ tasks:
           fi
         done
 
-  release:github:workflow:
+  release:workflow:
+    aliases: [release:github:workflow]
     desc: Dispatch the GitHub Actions Release workflow (.github/workflows/release.yml) via gh CLI
     preconditions:
       - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or run "task version:set VERSION=v0.x.y").'
       - sh: command -v gh >/dev/null 2>&1
         msg: 'gh CLI is required (install GitHub CLI from https://cli.github.com/ and run "gh auth login").'
       - sh: gh auth status >/dev/null 2>&1
@@ -965,31 +638,33 @@ tasks:
     env:
       VERSION: '{{.VERSION}}'
     cmds:
-      - task: tag:check
+      - task: _validate:version
         vars:
           VERSION: '{{.VERSION}}'
+      - task --silent release:notes VERSION="$VERSION" >/dev/null
       - gh workflow run release.yml -f version="$VERSION"
       - |
         echo "Dispatched release.yml for ${VERSION}."
-        echo "Track progress with:"
-        echo "  gh run list --workflow=release.yml --limit=5"
-        echo "  gh run watch"
+        echo "Track progress with: gh run watch"
 
   release:publish:
-    desc: Full local end-to-end release (tag:all -> release:smoke -> release:github)
+    desc: Full local end-to-end release (tag:release -> release:smoke -> release:github)
     vars:
       DRAFT: '{{.DRAFT | default "false"}}'
       PRERELEASE: '{{.PRERELEASE | default ""}}'
     preconditions:
       - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or run "task version:set VERSION=v0.x.y").'
       - sh: command -v gh >/dev/null 2>&1
         msg: 'gh CLI is required (install GitHub CLI from https://cli.github.com/ and run "gh auth login").'
       - sh: gh auth status >/dev/null 2>&1
         msg: 'gh CLI is not authenticated; run "gh auth login" first.'
     prompt: 'Execute full local release for {{.VERSION}} (immutable tags on {{.REMOTE}} + proxy smoke test + GitHub Releases)?'
     cmds:
-      - task: _tag:all
+      - task: _validate:version
+        vars:
+          VERSION: '{{.VERSION}}'
+      - task: _release:tag
         vars:
           VERSION: '{{.VERSION}}'
       - task: release:smoke

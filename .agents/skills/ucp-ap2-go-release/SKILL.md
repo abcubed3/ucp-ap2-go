@@ -1,0 +1,141 @@
+---
+name: ucp-ap2-go-release
+description: >-
+  Guides committing changes, bumping ./VERSION, generating CHANGELOG.md, verifying
+  standalone Go module invariants, tagging, and publishing two-wave Go module and
+  GitHub Releases for ucp-ap2-go (ap2, ucp, otel). Use when preparing commits,
+  managing versions or git tags, updating CHANGELOG.md, or releasing ucp-ap2-go.
+---
+
+# `ucp-ap2-go` Commit, Tagging & GitHub Release Workflow
+
+Project-specific developer workflow for committing, verifying, versioning, tagging, and publishing the three Go modules in `ucp-ap2-go`.
+
+## Sources of Truth & Hard Invariants
+
+- **Go toolchain version**: [go.work](../../../go.work) (`GO_VERSION` is read dynamically by [Taskfile.yml](../../../Taskfile.yml), [scripts/verify-standalone.sh](../../../scripts/verify-standalone.sh), [scripts/run-upstream-conformance.sh](../../../scripts/run-upstream-conformance.sh), and GitHub workflows via `go-version-file: go.work`).
+- **Module release version**: [VERSION](../../../VERSION) supplies the default `VERSION` for `task` commands, `scripts/verify-standalone.sh`, `scripts/release.sh`, and `.github/workflows/release.yml`. Override inline with `VERSION=v0.x.y`.
+- **Two-wave module topology**:
+  1. `ap2/v0.x.y` — stdlib-only; **zero** `require` and **zero** `replace` directives; never imports `ucp` or `otel`.
+  2. `ucp/v0.x.y` — requires `ap2 v0.x.y` and `github.com/modelcontextprotocol/go-sdk` only; **zero** `replace` directives.
+  3. `otel/v0.x.y` — lockstep with `ucp`; requires `ap2 v0.x.y`, `ucp v0.x.y`, and OpenTelemetry APIs only; **zero** `go.opentelemetry.io/otel/sdk` and **zero** `replace` directives.
+  4. `examples` — unpublished/untagged workspace module.
+- **Immutable Go tags**: **Never** delete, overwrite, or force-push published `ap2/v*`, `ucp/v*`, or `otel/v*` tags indexed on `proxy.golang.org` / `sum.golang.org`. Remediate regressions only with a forward patch release + `retract` directives (see [docs/releasing.md](../../../docs/releasing.md)).
+
+## Developer Commit Flow
+
+Write commit subjects using Conventional Commits so `task changelog:add` classifies changes accurately:
+
+| Commit Prefix | `CHANGELOG.md` Section | Examples |
+| --- | --- | --- |
+| `feat:` / `feat(<scope>):` | `### Added` | `feat(ucp): add batch cart endpoint` |
+| `fix:` / `fix(<scope>):` | `### Fixed` | `fix(ap2): reject duplicate JCS keys` |
+| `refactor:`, `perf:`, `docs:`, `ci:`, `test:`, `chore:` | `### Changed` | `refactor(proxy): simplify header stripping` |
+
+Reserved prefixes filtered out automatically by `task changelog:add`:
+- `chore(ucp): pin ...` and `chore(otel): pin ...` (created by [scripts/release.sh](../../../scripts/release.sh) during Wave 2)
+- `chore(release): prepare ...` (created by `task release:prepare COMMIT=true`)
+
+### Pre-Commit Verification Gates
+
+Run before committing or opening a PR:
+
+```sh
+# 1. Regenerate ucp/schema and confirm zero drift
+(cd ucp && GOWORK=off go generate ./schema/... && git diff --exit-code -- schema)
+
+# 2. Run workspace race tests
+go test -race ./ap2/... ./ucp/... ./otel/... ./examples/...
+
+# 3. Verify standalone GOWORK=off builds, tests, and module/import invariants
+./scripts/verify-standalone.sh
+```
+
+Or run all three together via `task release:verify`.
+
+## Automated Release Workflow
+
+### Prerequisites
+
+- Clean git working tree on `main` (required by `scripts/release.sh`).
+- `task` (`task --version`), `gorelease` (`go install golang.org/x/exp/cmd/gorelease@latest`), and `gh` authenticated (`gh auth status`).
+
+### Step 1: Inspect Current State
+
+```sh
+task version:show
+task tag:list
+```
+
+### Step 2: Prepare `VERSION`, `CHANGELOG.md`, and Verify
+
+Preview without modifying files:
+
+```sh
+task release:prepare DRY_RUN=true
+```
+
+Execute pre-release preparation (bumps `./VERSION` if untagged or already tagged, generates the `## [x.y.z]` section in `CHANGELOG.md` from commits since the latest tag, runs `task release:verify`, and commits when `COMMIT=true`):
+
+```sh
+task release:prepare COMMIT=true            # default: patch bump when current VERSION is already tagged
+# or specify bump / manual steps:
+task release:prepare BUMP=minor COMMIT=true
+```
+
+Verify the extracted release notes and push `main` before publishing:
+
+```sh
+task release:notes
+git push origin main
+```
+
+### Step 3: Tag & Publish to Go Proxy and GitHub Releases
+
+Choose **one** of the two release paths:
+
+- **Path A — Local two-wave release (`scripts/release.sh` + `release:smoke` + `gh release create`):**
+  ```sh
+  task release:publish
+  # Optional flags: DRAFT=true PRERELEASE=true
+  ```
+- **Path B — GitHub Actions workflow ([.github/workflows/release.yml](../../../.github/workflows/release.yml)):**
+  ```sh
+  task release:workflow
+  gh run watch
+  ```
+
+### Standalone Git Tagging (Non-Module / Manual Tags)
+
+For lightweight or root tags outside a Go module release:
+
+```sh
+task tag:add [VERSION=v0.x.y] [MOD=root|ap2|ucp|otel|all] [PUSH=true] [MSG="..."]
+```
+
+> Use `task tag:release` (alias `task tag:all`) or `task release:publish` rather than `task tag:add MOD=all` for Go module releases, because `scripts/release.sh` waits for `proxy.golang.org` indexing and pins `ap2@v0.x.y` / `ucp@v0.x.y` in `ucp/go.mod` and `otel/go.mod` between waves.
+
+## Quick Command Reference & Verification
+
+| Task | Purpose |
+| --- | --- |
+| `task version:show` | Show `./VERSION`, latest `CHANGELOG.md` entry, and latest tags |
+| `task version:bump [BUMP=patch\|minor\|major] [DRY_RUN=true]` | Bump `./VERSION` |
+| `task version:set VERSION=v0.x.y` | Write an explicit semver to `./VERSION` |
+| `task changelog:add [FROM=<ref>] [DRY_RUN=true]` | Generate and prepend `CHANGELOG.md` section from git log |
+| `task release:verify` | Run schema codegen drift check, `verify-standalone.sh`, and `-race` tests |
+| `task release:prepare [BUMP=...] [COMMIT=true] [DRY_RUN=true]` | Run `version:bump` -> `changelog:add` -> `release:verify` -> optional commit |
+| `task release:notes` | Print extracted `CHANGELOG.md` release notes for `VERSION` |
+| `task tag:list` | List existing tags across `root`, `ap2`, `ucp`, and `otel` |
+| `task tag:add [MOD=...] [PUSH=true]` | Create (and optionally push) annotated git tag(s) |
+| `task tag:release` | Run two-wave topological tagging via [scripts/release.sh](../../../scripts/release.sh) |
+| `task release:smoke` | Verify external `GOWORK=off` `go get` against `proxy.golang.org` |
+| `task release:github` | Create GitHub Releases for `ap2`, `ucp`, and `otel` via `gh` |
+| `task release:workflow` | Dispatch [.github/workflows/release.yml](../../../.github/workflows/release.yml) via `gh` |
+| `task release:publish` | End-to-end local release (`tag:release` -> `release:smoke` -> `release:github`) |
+
+### Verification Checks
+
+- Preview version/changelog updates safely with `DRY_RUN=true` (`task release:prepare DRY_RUN=true`, `task changelog:add VERSION=v0.x.y DRY_RUN=true`).
+- Dry-run Taskfile commands with `task --dry <task>` before mutating tags.
+- After publishing, confirm external module resolution with `task release:smoke` and release visibility with `gh release list`.

@@ -15,6 +15,10 @@ Thank you for contributing to `ucp-ap2-go`! This guide covers the `go.work` mult
   go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
   go install golang.org/x/vuln/cmd/govulncheck@latest
   ```
+* Optional release/task tools (used by [Taskfile.yml](Taskfile.yml)):
+  * [Task](https://taskfile.dev/) (`task`)
+  * [GitHub CLI](https://cli.github.com/) (`gh`, authenticated via `gh auth login`)
+  * `gorelease` (`go install golang.org/x/exp/cmd/gorelease@latest`)
 * Docker (optional, for containerized cross-language conformance checks via `./scripts/run-upstream-conformance.sh`).
 
 ---
@@ -67,10 +71,10 @@ External adopters install `ap2`, `ucp`, and `otel` with `GOWORK=off`, where Go i
 ./scripts/verify-standalone.sh
 ```
 
-This script packages local `./ap2`, `./ucp`, and `./otel` trees into an ephemeral `GOPROXY=file://...` directory, runs `CGO_ENABLED=0 GOWORK=off GOSUMDB=off go test ./...` in isolated scratch copies outside `go.work`, and asserts:
-1. `ap2/go.mod` has **zero** `require` directives and `ap2` packages never import `ucp`.
+This script reads the Go version from `go.work` and module version from `./VERSION` (or `ucp/go.mod`), packages local `./ap2`, `./ucp`, and `./otel` trees into an ephemeral `GOPROXY=file://...` directory, runs `CGO_ENABLED=0 GOWORK=off GOSUMDB=off go test -mod=mod ./...` in isolated scratch copies outside `go.work`, and asserts:
+1. `ap2/go.mod` has **zero** `require` directives and `ap2` packages never import `ucp` or `otel`.
 2. `ucp/go.mod` directly requires only `ap2` and `github.com/modelcontextprotocol/go-sdk`.
-3. `otel/go.mod` contains **zero** `go.opentelemetry.io/otel/sdk` dependencies.
+3. `otel/go.mod` contains **zero** `go.opentelemetry.io/otel/sdk` dependencies or imports.
 4. None of `ap2/go.mod`, `ucp/go.mod`, or `otel/go.mod` contain `replace` directives.
 
 ---
@@ -107,6 +111,29 @@ When updating schemas or conformance vectors:
 1. Update the SHA-256 digests in [ap2/spec/lock.json](ap2/spec/lock.json) or `ucp/spec/<YYYY-MM-DD>/lock.json` (for example [ucp/spec/2026-08-25/lock.json](ucp/spec/2026-08-25/lock.json))—`ucp/spec.Registry.Register` verifies every schema SHA-256 against `lock.json` at load time.
 2. Re-run `(cd ucp && GOWORK=off go generate ./schema/...)` if schema files changed.
 3. Re-run `go test -race ./ap2/... ./ucp/... ./otel/... ./examples/...` and `./scripts/verify-standalone.sh`.
+
+---
+
+## Versioning, Tagging & Releasing (`Taskfile.yml`)
+
+`./VERSION` supplies the default version for [Taskfile.yml](Taskfile.yml), [scripts/verify-standalone.sh](scripts/verify-standalone.sh), [scripts/release.sh](scripts/release.sh), and [.github/workflows/release.yml](.github/workflows/release.yml). Any `task` command can override it inline with `VERSION=v0.x.y`.
+
+| Task | Purpose |
+| --- | --- |
+| `task version:show` | Show `./VERSION`, latest [CHANGELOG.md](CHANGELOG.md) entry, and latest tags |
+| `task version:bump` | Bump semver in `./VERSION` (`BUMP=patch\|minor\|major`, `DRY_RUN=true`) |
+| `task version:set VERSION=v0.x.y` | Write an explicit semver to `./VERSION` |
+| `task changelog:add [DRY_RUN=true]` | Generate and prepend a [CHANGELOG.md](CHANGELOG.md) section from git commits |
+| `task release:prepare [BUMP=patch\|minor\|major] [COMMIT=true]` | Bump `./VERSION`, update [CHANGELOG.md](CHANGELOG.md), run `release:verify`, and optionally commit |
+| `task tag:list` | List existing git tags across `root`, `ap2`, `ucp`, and `otel` |
+| `task tag:add [MOD=root\|ap2\|ucp\|otel\|all] [PUSH=true]` | Create (and optionally push) annotated git tag(s) |
+| `task release:verify` | Run schema codegen drift check, `verify-standalone.sh`, and `-race` tests |
+| `task release:publish` | Run two-wave tagging (`ap2` -> `ucp` -> `otel`), proxy smoke test, and `gh` releases |
+| `task release:workflow` | Dispatch [.github/workflows/release.yml](.github/workflows/release.yml) via `gh` |
+| `task release:github` | Create GitHub Releases from [CHANGELOG.md](CHANGELOG.md) for existing remote tags |
+
+> [!CAUTION]
+> **Never delete, overwrite, or force-push a published Go module tag** (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`). See [docs/releasing.md](docs/releasing.md) for the two-wave topological release procedure and `go.mod` `retract` runbook.
 
 ---
 
