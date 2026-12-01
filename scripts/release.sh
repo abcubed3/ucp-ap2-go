@@ -182,6 +182,7 @@ for mod in ap2 ucp otel; do
   (
     cd "$mod"
     GOWORK=off \
+    GOTOOLCHAIN=local \
     GOSUMDB=off \
     GOPROXY="${PROXY_URL}|file://${PRE_PROXY_DIR},direct" \
       "$GORELEASE_BIN" -base="$base_ver" -version="$VERSION"
