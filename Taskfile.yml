@@ -7,6 +7,8 @@ vars:
   PROXY_POLL_ATTEMPTS: '{{.PROXY_POLL_ATTEMPTS | default "60"}}'
   PROXY_POLL_INTERVAL: '{{.PROXY_POLL_INTERVAL | default "5"}}'
   MODULES: 'ap2 ucp otel'
+  VERSION:
+    sh: '[ -f VERSION ] && tr -d "[:space:]" < VERSION || true'
 
 tasks:
   default:
@@ -15,22 +17,178 @@ tasks:
     cmds:
       - task --list
 
-  tag:list:
-    desc: List existing release tags across ap2, ucp, and otel
+  version:show:
+    desc: Show current version from VERSION file, CHANGELOG.md, and latest git tags
     silent: true
     env:
       MODULES: '{{.MODULES}}'
     cmds:
       - |
         set -euo pipefail
-        echo "Latest module tags:"
+        file_ver=""
+        if [ -f VERSION ]; then
+          file_ver="$(tr -d '[:space:]' < VERSION)"
+        fi
+        printf '%-16s %s\n' "VERSION file:" "${file_ver:-(not set)}"
+
+        changelog_ver=""
+        if [ -f CHANGELOG.md ]; then
+          changelog_ver="$(awk '
+            /^## \[/ {
+              line = $0
+              sub(/^## \[/, "", line)
+              sub(/\].*/, "", line)
+              if (line != "" && line != "Unreleased") {
+                print "v" line
+                exit 0
+              }
+            }
+          ' CHANGELOG.md)"
+        fi
+        printf '%-16s %s\n' "CHANGELOG.md:" "${changelog_ver:-(none)}"
+
+        echo "Latest git tags:"
+        root_latest="$(git tag -l 'v*' --sort=-v:refname | head -n 1 || true)"
+        printf '  %-8s %s\n' "root:" "${root_latest:-(none)}"
         for mod in $MODULES; do
           latest="$(git tag -l "${mod}/v*" --sort=-v:refname | head -n 1 || true)"
-          printf '  %-5s %s\n' "${mod}:" "${latest:-(none)}"
+          printf '  %-8s %s\n' "${mod}:" "${latest:-(none)}"
+        done
+
+  version:set:
+    desc: 'Write semver VERSION to the root VERSION file (usage: task version:set VERSION=v0.1.0)'
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
+    env:
+      VERSION: '{{.VERSION}}'
+    cmds:
+      - |
+        set -euo pipefail
+        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.0)" >&2
+          exit 2
+        fi
+        printf '%s\n' "$VERSION" > VERSION
+        echo "Set VERSION to ${VERSION}"
+
+  version:bump:
+    desc: Bump semver and write to VERSION file (BUMP=patch|minor|major, default patch; DRY_RUN=true to preview)
+    vars:
+      BUMP: '{{.BUMP | default "patch"}}'
+      DRY_RUN: '{{.DRY_RUN | default "false"}}'
+    env:
+      BUMP: '{{.BUMP}}'
+      DRY_RUN: '{{.DRY_RUN}}'
+      MODULES: '{{.MODULES}}'
+    cmds:
+      - |
+        set -euo pipefail
+        case "$BUMP" in
+          patch|minor|major)
+            ;;
+          *)
+            echo "ERROR: invalid BUMP '$BUMP' (expected one of: patch, minor, major)" >&2
+            exit 2
+            ;;
+        esac
+
+        if [ "$DRY_RUN" != "true" ] && [ "$DRY_RUN" != "false" ]; then
+          echo "ERROR: invalid DRY_RUN '$DRY_RUN' (expected true or false)" >&2
+          exit 2
+        fi
+
+        current=""
+        if [ -f VERSION ]; then
+          current="$(tr -d '[:space:]' < VERSION)"
+        fi
+
+        if [ -z "$current" ]; then
+          candidates="$(
+            {
+              git tag -l 'v*' || true
+              for mod in $MODULES; do
+                git tag -l "${mod}/v*" | sed "s|^${mod}/||" || true
+              done
+            } | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || true
+          )"
+          if [ -n "$candidates" ]; then
+            current="$(printf '%s\n' "$candidates" | awk '
+              function cmp(a, b,    pa, pb, sa, sb, i) {
+                sa = a; sub(/^v/, "", sa); sub(/-.*/, "", sa); split(sa, pa, ".")
+                sb = b; sub(/^v/, "", sb); sub(/-.*/, "", sb); split(sb, pb, ".")
+                for (i = 1; i <= 3; i++) {
+                  if ((pa[i] + 0) > (pb[i] + 0)) return 1
+                  if ((pa[i] + 0) < (pb[i] + 0)) return -1
+                }
+                if (a !~ /-/ && b ~ /-/) return 1
+                if (a ~ /-/ && b !~ /-/) return -1
+                return 0
+              }
+              NR == 1 { best = $0; next }
+              { if (cmp($0, best) > 0) best = $0 }
+              END { if (best != "") print best }
+            ')"
+          fi
+        fi
+
+        if [ -z "$current" ]; then
+          current="v0.0.0"
+        fi
+
+        if ! printf '%s\n' "$current" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+          echo "ERROR: invalid current version '$current' (expected semver with leading 'v', e.g. v0.1.0)" >&2
+          exit 2
+        fi
+
+        core="${current#v}"
+        core="${core%%-*}"
+        IFS=. read -r major minor patch <<EOF
+        $core
+        EOF
+
+        case "$BUMP" in
+          patch)
+            next="v${major}.${minor}.$((patch + 1))"
+            ;;
+          minor)
+            next="v${major}.$((minor + 1)).0"
+            ;;
+          major)
+            next="v$((major + 1)).0.0"
+            ;;
+        esac
+
+        echo "Version bump (${BUMP}): ${current} -> ${next}"
+        if [ "$DRY_RUN" = "true" ]; then
+          echo "(dry run; VERSION file not modified)"
+        else
+          printf '%s\n' "$next" > VERSION
+        fi
+
+  tag:list:
+    desc: List existing release tags across root, ap2, ucp, and otel
+    silent: true
+    env:
+      MODULES: '{{.MODULES}}'
+    cmds:
+      - |
+        set -euo pipefail
+        echo "Latest tags:"
+        root_latest="$(git tag -l 'v*' --sort=-v:refname | head -n 1 || true)"
+        printf '  %-6s %s\n' "root:" "${root_latest:-(none)}"
+        for mod in $MODULES; do
+          latest="$(git tag -l "${mod}/v*" --sort=-v:refname | head -n 1 || true)"
+          printf '  %-6s %s\n' "${mod}:" "${latest:-(none)}"
         done
         echo ""
         echo "All release tags:"
         found=0
+        root_tags="$(git tag -l 'v*' --sort=-v:refname || true)"
+        if [ -n "$root_tags" ]; then
+          found=1
+          printf '%s\n' "$root_tags"
+        fi
         for mod in $MODULES; do
           tags="$(git tag -l "${mod}/v*" --sort=-v:refname || true)"
           if [ -n "$tags" ]; then
@@ -39,13 +197,98 @@ tasks:
           fi
         done
         if [ "$found" -eq 0 ]; then
-          echo "  (no module release tags found)"
+          echo "  (no release tags found)"
+        fi
+
+  tag:add:
+    desc: Add an annotated git tag (MOD=root|ap2|ucp|otel|all, default root; PUSH=true to push)
+    vars:
+      MOD: '{{.MOD | default "root"}}'
+      PUSH: '{{.PUSH | default "false"}}'
+      MSG: '{{.MSG | default ""}}'
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
+    env:
+      VERSION: '{{.VERSION}}'
+      MOD: '{{.MOD}}'
+      PUSH: '{{.PUSH}}'
+      MSG: '{{.MSG}}'
+      REMOTE: '{{.REMOTE}}'
+      MODULES: '{{.MODULES}}'
+    cmds:
+      - |
+        set -euo pipefail
+        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.1.0)" >&2
+          exit 2
+        fi
+
+        if [ "$PUSH" != "true" ] && [ "$PUSH" != "false" ]; then
+          echo "ERROR: invalid PUSH '$PUSH' (expected true or false)" >&2
+          exit 2
+        fi
+
+        tags=""
+        case "$MOD" in
+          root)
+            tags="$VERSION"
+            ;;
+          ap2|ucp|otel)
+            tags="${MOD}/${VERSION}"
+            ;;
+          all)
+            tags="ap2/${VERSION} ucp/${VERSION} otel/${VERSION}"
+            echo "Note: for published Go module releases, prefer 'task tag:all' so ucp and otel pin upstream wave versions in go.mod."
+            ;;
+          *)
+            echo "ERROR: invalid MOD '$MOD' (expected one of: root, ap2, ucp, otel, all)" >&2
+            exit 2
+            ;;
+        esac
+
+        for tag in $tags; do
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "ERROR: local tag ${tag} already exists (never overwrite published Go module tags)." >&2
+            exit 1
+          fi
+          if [ "$PUSH" = "true" ]; then
+            rc=0
+            git ls-remote --exit-code --tags "$REMOTE" "refs/tags/${tag}" >/dev/null 2>&1 || rc=$?
+            case "$rc" in
+              0)
+                echo "ERROR: remote tag ${tag} already exists on ${REMOTE} (never overwrite published Go module tags)." >&2
+                exit 1
+                ;;
+              2)
+                ;;
+              *)
+                echo "ERROR: failed to query remote '${REMOTE}' for tag ${tag} (git ls-remote exited with ${rc})." >&2
+                exit 1
+                ;;
+            esac
+          fi
+        done
+
+        for tag in $tags; do
+          tag_msg="${MSG:-$tag}"
+          git tag -a "$tag" -m "$tag_msg"
+          echo "Created annotated tag ${tag}"
+          if [ "$PUSH" = "true" ]; then
+            git push "$REMOTE" "$tag"
+            echo "Pushed ${tag} to ${REMOTE}"
+          fi
+        done
+
+        if [ "$PUSH" != "true" ]; then
+          echo "Local tag(s) created. Push when ready with: git push ${REMOTE} ${tags}"
         fi
 
   tag:check:
     desc: Validate VERSION semver, CHANGELOG.md section, and tag availability (local & remote)
-    requires:
-      vars: [VERSION]
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     env:
       VERSION: '{{.VERSION}}'
       REMOTE: '{{.REMOTE}}'
@@ -105,10 +348,11 @@ tasks:
 
   tag:poll:
     desc: Poll Go module proxy until tags are indexed (optional MOD=ap2|ucp|otel)
-    requires:
-      vars: [VERSION]
     vars:
       MOD: '{{.MOD | default ""}}'
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     env:
       VERSION: '{{.VERSION}}'
       MOD: '{{.MOD}}'
@@ -163,8 +407,9 @@ tasks:
 
   _tag:all:
     internal: true
-    requires:
-      vars: [VERSION]
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     env:
       VERSION: '{{.VERSION}}'
       RELEASE_REMOTE: '{{.REMOTE}}'
@@ -176,8 +421,9 @@ tasks:
 
   tag:all:
     desc: Run full two-wave topological tagging via scripts/release.sh (ap2 -> ucp -> otel)
-    requires:
-      vars: [VERSION]
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     prompt: 'Create and push immutable Go module tags (ap2/{{.VERSION}}, ucp/{{.VERSION}}, otel/{{.VERSION}}) to {{.REMOTE}}?'
     cmds:
       - task: _tag:all
@@ -186,8 +432,9 @@ tasks:
 
   tag:wave1:
     desc: 'Wave 1: tag and push ap2/<VERSION> and wait for proxy indexing'
-    requires:
-      vars: [VERSION]
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     prompt: 'Create and push immutable tag ap2/{{.VERSION}} to {{.REMOTE}}?'
     env:
       VERSION: '{{.VERSION}}'
@@ -242,8 +489,9 @@ tasks:
 
   tag:wave2a:
     desc: 'Wave 2a: pin ap2@<VERSION> in ucp, test, tag/push ucp/<VERSION>, and poll proxy'
-    requires:
-      vars: [VERSION]
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     prompt: 'Pin ap2@{{.VERSION}} in ucp, commit if changed, and push immutable tag ucp/{{.VERSION}} to {{.REMOTE}}?'
     env:
       VERSION: '{{.VERSION}}'
@@ -315,8 +563,9 @@ tasks:
 
   tag:wave2b:
     desc: 'Wave 2b: pin ap2 & ucp @<VERSION> in otel, test, tag/push otel/<VERSION>, and poll proxy'
-    requires:
-      vars: [VERSION]
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     prompt: 'Pin ap2@{{.VERSION}} and ucp@{{.VERSION}} in otel, commit if changed, and push immutable tag otel/{{.VERSION}} to {{.REMOTE}}?'
     env:
       VERSION: '{{.VERSION}}'
@@ -415,8 +664,9 @@ tasks:
 
   release:gorelease:
     desc: Run gorelease API compatibility checks for ap2, ucp, and otel
-    requires:
-      vars: [VERSION]
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     env:
       VERSION: '{{.VERSION}}'
       MODULES: '{{.MODULES}}'
@@ -470,8 +720,9 @@ tasks:
 
   release:preflight:
     desc: Run all pre-release gates before tagging (clean tree, tag:check, release:verify, release:gorelease)
-    requires:
-      vars: [VERSION]
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     cmds:
       - |
         set -euo pipefail
@@ -491,8 +742,9 @@ tasks:
   release:notes:
     desc: Extract and print CHANGELOG.md release notes for VERSION
     silent: true
-    requires:
-      vars: [VERSION]
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     env:
       VERSION: '{{.VERSION}}'
     cmds:
@@ -534,8 +786,9 @@ tasks:
 
   release:smoke:
     desc: Run external GOWORK=off go get smoke test against proxy.golang.org
-    requires:
-      vars: [VERSION]
+    preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
     env:
       VERSION: '{{.VERSION}}'
       MODULE_ROOT: '{{.MODULE_ROOT}}'
@@ -605,12 +858,12 @@ tasks:
 
   release:github:
     desc: Create GitHub Releases for ap2, ucp, and otel from CHANGELOG.md (optional DRAFT=true, PRERELEASE=true)
-    requires:
-      vars: [VERSION]
     vars:
       DRAFT: '{{.DRAFT | default "false"}}'
       PRERELEASE: '{{.PRERELEASE | default ""}}'
     preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
       - sh: command -v gh >/dev/null 2>&1
         msg: 'gh CLI is required (install GitHub CLI from https://cli.github.com/ and run "gh auth login").'
       - sh: gh auth status >/dev/null 2>&1
@@ -701,9 +954,9 @@ tasks:
 
   release:github:workflow:
     desc: Dispatch the GitHub Actions Release workflow (.github/workflows/release.yml) via gh CLI
-    requires:
-      vars: [VERSION]
     preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
       - sh: command -v gh >/dev/null 2>&1
         msg: 'gh CLI is required (install GitHub CLI from https://cli.github.com/ and run "gh auth login").'
       - sh: gh auth status >/dev/null 2>&1
@@ -724,12 +977,12 @@ tasks:
 
   release:publish:
     desc: Full local end-to-end release (tag:all -> release:smoke -> release:github)
-    requires:
-      vars: [VERSION]
     vars:
       DRAFT: '{{.DRAFT | default "false"}}'
       PRERELEASE: '{{.PRERELEASE | default ""}}'
     preconditions:
+      - sh: 'test -n "{{.VERSION}}"'
+        msg: 'VERSION is required (pass VERSION=v0.x.y or set a VERSION file with "task version:set VERSION=v0.x.y").'
       - sh: command -v gh >/dev/null 2>&1
         msg: 'gh CLI is required (install GitHub CLI from https://cli.github.com/ and run "gh auth login").'
       - sh: gh auth status >/dev/null 2>&1
