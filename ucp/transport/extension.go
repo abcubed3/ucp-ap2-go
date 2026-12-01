@@ -29,6 +29,9 @@ const (
 	TransportEmbedded TransportKind = "embedded"
 )
 
+// ServiceBindings maps discovered transport kinds to their validated bindings.
+type ServiceBindings = map[TransportKind]*schema.TransportBinding
+
 // EmbeddedHandoffDescriptor captures validated browser/WebView handoff metadata
 // for UCP embedded checkout escalations.
 type EmbeddedHandoffDescriptor struct {
@@ -40,18 +43,24 @@ type EmbeddedHandoffDescriptor struct {
 // Validate verifies that ContinueURL is a valid HTTPS URL without userinfo and
 // that all AllowedOrigins entries are well-formed.
 func (d *EmbeddedHandoffDescriptor) Validate() error {
+	return d.ValidateWithOptions(discovery.URLValidationOptions{})
+}
+
+// ValidateWithOptions verifies ContinueURL and AllowedOrigins using the scheme
+// policy configured in opts without permitting userinfo.
+func (d *EmbeddedHandoffDescriptor) ValidateWithOptions(opts discovery.URLValidationOptions) error {
 	if d == nil {
 		return fmt.Errorf("%w: nil EmbeddedHandoffDescriptor", ErrInvalidContinueURL)
 	}
-	if _, err := discovery.ValidateContinueURL(d.ContinueURL); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidContinueURL, err)
+	if _, err := ValidateContinueURLWithOptions(d.ContinueURL, opts); err != nil {
+		return err
 	}
 	for i, origin := range d.AllowedOrigins {
 		if strings.TrimSpace(origin) == "" {
 			return fmt.Errorf("%w: allowed_origins[%d] is empty", ErrInvalidRequest, i)
 		}
 		if strings.Contains(origin, "://") {
-			if _, err := discovery.ValidateHTTPSURL(origin); err != nil {
+			if _, err := discovery.ValidateURLWithOptions(origin, opts); err != nil {
 				return fmt.Errorf("%w: allowed_origins[%d]: %w", ErrInvalidRequest, i, err)
 			}
 		}
@@ -163,11 +172,18 @@ func (r *TransportRegistry) RegisterEmbedded(service string, adapter EmbeddedChe
 
 // DiscoverServiceBindings extracts and validates all declared transport
 // bindings for service (defaulting to [DefaultShoppingService]) from profile.
-func DiscoverServiceBindings(profile *discovery.Profile, service string) (map[TransportKind]*schema.TransportBinding, error) {
+func DiscoverServiceBindings(profile *discovery.Profile, service string) (ServiceBindings, error) {
+	return DiscoverServiceBindingsWithOptions(profile, service, discovery.URLValidationOptions{})
+}
+
+// DiscoverServiceBindingsWithOptions extracts and validates all declared
+// transport bindings for serviceName (defaulting to [DefaultShoppingService])
+// from profile using opts for endpoint and continue_url validation.
+func DiscoverServiceBindingsWithOptions(profile *discovery.Profile, serviceName string, opts discovery.URLValidationOptions) (ServiceBindings, error) {
 	if profile == nil {
 		return nil, fmt.Errorf("%w: nil discovery profile", ErrInvalidRequest)
 	}
-	svcName := service
+	svcName := serviceName
 	if svcName == "" {
 		svcName = DefaultShoppingService
 	}
@@ -184,7 +200,7 @@ func DiscoverServiceBindings(profile *discovery.Profile, service string) (map[Tr
 		hasAuthority = true
 	}
 
-	out := make(map[TransportKind]*schema.TransportBinding)
+	out := make(ServiceBindings)
 	candidates := []struct {
 		kind    TransportKind
 		binding *schema.TransportBinding
@@ -198,7 +214,7 @@ func DiscoverServiceBindings(profile *discovery.Profile, service string) (map[Tr
 		if c.binding == nil {
 			continue
 		}
-		if err := validateBinding(svcName, c.kind, c.binding); err != nil {
+		if err := validateBindingWithOptions(svcName, c.kind, c.binding, opts); err != nil {
 			return nil, err
 		}
 		if c.binding.Schema != "" {
@@ -394,7 +410,7 @@ func defaultEmbeddedHandoff(binding *schema.TransportBinding, checkout *schema.C
 	}, nil
 }
 
-func validateBinding(service string, kind TransportKind, b *schema.TransportBinding) error {
+func validateBindingWithOptions(service string, kind TransportKind, b *schema.TransportBinding, opts discovery.URLValidationOptions) error {
 	if err := b.Validate(); err != nil {
 		return fmt.Errorf("service %q (%s): %w", service, kind, err)
 	}
@@ -404,12 +420,12 @@ func validateBinding(service string, kind TransportKind, b *schema.TransportBind
 		}
 	}
 	if b.Endpoint != "" {
-		if _, err := discovery.ValidateEndpointURL(b.Endpoint); err != nil {
+		if _, err := discovery.ValidateEndpointURLWithOptions(b.Endpoint, opts); err != nil {
 			return fmt.Errorf("service %q (%s) endpoint: %w", service, kind, err)
 		}
 	}
 	if b.ContinueURL != "" {
-		if _, err := ValidateContinueURL(b.ContinueURL); err != nil {
+		if _, err := ValidateContinueURLWithOptions(b.ContinueURL, opts); err != nil {
 			return fmt.Errorf("service %q (%s) continue_url: %w", service, kind, err)
 		}
 	}
@@ -418,7 +434,13 @@ func validateBinding(service string, kind TransportKind, b *schema.TransportBind
 
 // ValidateContinueURL verifies that raw is an HTTPS URL without userinfo.
 func ValidateContinueURL(raw string) (*url.URL, error) {
-	u, err := discovery.ValidateContinueURL(raw)
+	return ValidateContinueURLWithOptions(raw, discovery.URLValidationOptions{})
+}
+
+// ValidateContinueURLWithOptions verifies that raw is a valid continue_url
+// without userinfo under the scheme policy configured in opts.
+func ValidateContinueURLWithOptions(raw string, opts discovery.URLValidationOptions) (*url.URL, error) {
+	u, err := discovery.ValidateContinueURLWithOptions(raw, opts)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidContinueURL, err)
 	}

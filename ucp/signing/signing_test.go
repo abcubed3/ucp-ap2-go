@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha512"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -19,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -99,6 +101,260 @@ func TestRFC9421SignAndVerifyRoundTrip(t *testing.T) {
 		Clock:     func() time.Time { return now.Add(10 * time.Minute) },
 	}); !errors.Is(err, ErrSignatureExpired) {
 		t.Fatalf("VerifyRequest(expired) err = %v, want ErrSignatureExpired", err)
+	}
+}
+
+func TestUCPAgentVersionMembersAndLoopbackOptions(t *testing.T) {
+	// Dictionary member version round-trip.
+	hdr, err := FormatUCPAgentWithVersion("https://AGENT.EXAMPLE/profile", "2026-08-25")
+	if err != nil {
+		t.Fatalf("FormatUCPAgentWithVersion: %v", err)
+	}
+	if hdr != `profile="https://agent.example/profile", version="2026-08-25"` {
+		t.Fatalf("FormatUCPAgentWithVersion = %q", hdr)
+	}
+	agent, err := ParseUCPAgent(hdr)
+	if err != nil {
+		t.Fatalf("ParseUCPAgent(member version): %v", err)
+	}
+	if agent.Profile != "https://agent.example/profile" || agent.Version != "2026-08-25" {
+		t.Fatalf("unexpected UCPAgent: %+v", agent)
+	}
+
+	// Empty version omits version member.
+	hdrNoVer, err := FormatUCPAgentWithVersion("https://agent.example/profile", "")
+	if err != nil {
+		t.Fatalf("FormatUCPAgentWithVersion(empty): %v", err)
+	}
+	if hdrNoVer != `profile="https://agent.example/profile"` {
+		t.Fatalf("FormatUCPAgentWithVersion(empty) = %q", hdrNoVer)
+	}
+
+	// Item-parameter version + extra dictionary members preserved.
+	paramAgent, err := ParseUCPAgent(`profile="https://agent.example/profile";version="2026-11-15", env="prod"`)
+	if err != nil {
+		t.Fatalf("ParseUCPAgent(item param): %v", err)
+	}
+	if paramAgent.Version != "2026-11-15" {
+		t.Fatalf("Version = %q, want 2026-11-15", paramAgent.Version)
+	}
+	if envMem, ok := paramAgent.Members["env"]; !ok || envMem.Item.Str != "prod" {
+		t.Fatalf("expected extra member env in Members: %+v", paramAgent.Members)
+	}
+
+	// Loopback options.
+	loopHdr, err := FormatUCPAgentWithOptions("http://127.0.0.1:8080/agent", "2026-08-25", true)
+	if err != nil {
+		t.Fatalf("FormatUCPAgentWithOptions(loopback): %v", err)
+	}
+	if _, err := ParseUCPAgentWithOptions(loopHdr, false); !errors.Is(err, ErrMalformedUCPAgent) {
+		t.Fatalf("ParseUCPAgentWithOptions(loopback, false) err = %v, want ErrMalformedUCPAgent", err)
+	}
+	parsedLoop, err := ParseUCPAgentWithOptions(loopHdr, true)
+	if err != nil {
+		t.Fatalf("ParseUCPAgentWithOptions(loopback, true) err = %v", err)
+	}
+	if parsedLoop.Profile != "http://127.0.0.1:8080/agent" || parsedLoop.Version != "2026-08-25" {
+		t.Fatalf("parsedLoop = %+v", parsedLoop)
+	}
+	if _, err := FormatUCPAgentWithOptions("http://10.0.0.1:8080/agent", "2026-08-25", true); !errors.Is(err, ErrMalformedUCPAgent) {
+		t.Fatalf("FormatUCPAgentWithOptions(RFC1918) err = %v, want ErrMalformedUCPAgent", err)
+	}
+
+	// Reject malformed/conflicting versions.
+	for _, bad := range []string{
+		`profile="https://agent.example/p", version="2026-8-25"`,
+		`profile="https://agent.example/p", version="2026-13-01"`,
+		`profile="https://agent.example/p", version=2026`,
+		`profile="https://agent.example/p";version=token`,
+		`profile="https://agent.example/p";version="2026-08-25", version="2026-11-15"`,
+	} {
+		if _, err := ParseUCPAgent(bad); !errors.Is(err, ErrMalformedUCPAgent) {
+			t.Fatalf("ParseUCPAgent(%q) err = %v, want ErrMalformedUCPAgent", bad, err)
+		}
+	}
+	if _, err := FormatUCPAgentWithVersion("https://agent.example/p", "bad-ver"); !errors.Is(err, ErrMalformedUCPAgent) {
+		t.Fatalf("FormatUCPAgentWithVersion(bad-ver) err = %v, want ErrMalformedUCPAgent", err)
+	}
+}
+
+type countingKMSSigner struct {
+	priv     crypto.Signer
+	pubCalls atomic.Int32
+}
+
+func (c *countingKMSSigner) Public() crypto.PublicKey {
+	c.pubCalls.Add(1)
+	return c.priv.Public()
+}
+
+func (c *countingKMSSigner) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	return c.priv.Sign(r, digest, opts)
+}
+
+func TestValidateP256SignerCachingAndCurveDiagnostics(t *testing.T) {
+	priv := generateTestP256Key(t)
+	kms := &countingKMSSigner{priv: priv}
+
+	cached, err := ValidateP256Signer(kms)
+	if err != nil {
+		t.Fatalf("ValidateP256Signer(P-256): %v", err)
+	}
+	if !cached.PublicKey().Equal(&priv.PublicKey) {
+		t.Fatal("CachedP256Signer.PublicKey mismatch")
+	}
+	if pubFromInterface, ok := cached.Public().(*ecdsa.PublicKey); !ok || !pubFromInterface.Equal(&priv.PublicKey) {
+		t.Fatal("CachedP256Signer.Public() mismatch")
+	}
+
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	for range 10 {
+		req := httptest.NewRequest(http.MethodPost, "https://merchant.example.com/ucp/checkout-sessions", bytes.NewReader([]byte(`{}`)))
+		req.Host = "merchant.example.com"
+		if err := SignRequest(req, SignOptions{
+			KeyID:  "kms-cached-1",
+			Signer: cached,
+			Clock:  func() time.Time { return now },
+		}); err != nil {
+			t.Fatalf("SignRequest(cached): %v", err)
+		}
+	}
+	if got := kms.pubCalls.Load(); got != 1 {
+		t.Fatalf("underlying signer.Public() called %d times across 10 signatures, want 1", got)
+	}
+
+	// Eagerly reject Ed25519 and P-384 signers with contrasting UCP vs AP2 diagnostics.
+	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	_, err = ValidateP256Signer(edPriv)
+	if !errors.Is(err, ErrUnsupportedAlgorithm) {
+		t.Fatalf("ValidateP256Signer(Ed25519) err = %v, want ErrUnsupportedAlgorithm", err)
+	}
+	if !strings.Contains(err.Error(), "AP2") || !strings.Contains(err.Error(), "P-256") || !strings.Contains(err.Error(), "Ed25519") {
+		t.Fatalf("Ed25519 error missing UCP vs AP2 contrast: %q", err.Error())
+	}
+
+	p384Priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey(P384): %v", err)
+	}
+	if _, err := ValidateP256Signer(p384Priv); !errors.Is(err, ErrUnsupportedAlgorithm) {
+		t.Fatalf("ValidateP256Signer(P-384) err = %v, want ErrUnsupportedAlgorithm", err)
+	}
+	if _, err := ValidateP256Signer(nil); !errors.Is(err, ErrUnsupportedAlgorithm) {
+		t.Fatalf("ValidateP256Signer(nil) err = %v, want ErrUnsupportedAlgorithm", err)
+	}
+}
+
+func TestVerifyRequestPathMismatchDiagnosticAndErrorCode(t *testing.T) {
+	priv := generateTestP256Key(t)
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	body := []byte(`{"id":"chk_path"}`)
+	req := httptest.NewRequest(http.MethodPost, "https://merchant.example.com/ucp/checkout-sessions", bytes.NewReader(body))
+	req.Host = "merchant.example.com"
+	if err := SignRequest(req, SignOptions{KeyID: "k1", PrivateKey: priv, Clock: clock}); err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+
+	// Simulate a prefix-stripping reverse proxy rewriting /ucp/checkout-sessions -> /checkout-sessions.
+	req.URL.Path = "/checkout-sessions"
+	_, pathErr := VerifyRequest(req, VerifyOptions{PublicKey: &priv.PublicKey, Clock: clock})
+	if !errors.Is(pathErr, ErrInvalidSignature) {
+		t.Fatalf("VerifyRequest(path mismatch) err = %v, want ErrInvalidSignature", pathErr)
+	}
+	if !strings.Contains(pathErr.Error(), "@path=\"/checkout-sessions\"") || !strings.Contains(pathErr.Error(), "WithBasePath") {
+		t.Fatalf("VerifyRequest(path mismatch) missing @path / WithBasePath hint: %q", pathErr.Error())
+	}
+
+	// Verify derived components (@scheme, @query, @request-target, @target-uri) and SFV boolean/bare-key members.
+	derivedReq := httptest.NewRequest(http.MethodGet, "https://merchant.example.com/ucp/catalog?q=shoes", nil)
+	derivedReq.Host = "merchant.example.com"
+	if err := SignRequest(derivedReq, SignOptions{
+		KeyID:             "k1",
+		PrivateKey:        priv,
+		Clock:             clock,
+		CoveredComponents: []string{"@method", "@scheme", "@authority", "@path", "@query", "@request-target", "@target-uri"},
+	}); err != nil {
+		t.Fatalf("SignRequest(derived components): %v", err)
+	}
+	if _, err := VerifyRequest(derivedReq, VerifyOptions{
+		PublicKey:          &priv.PublicKey,
+		Clock:              clock,
+		RequiredComponents: []string{"@method", "@scheme", "@authority", "@path", "@query", "@request-target", "@target-uri"},
+	}); err != nil {
+		t.Fatalf("VerifyRequest(derived components): %v", err)
+	}
+
+	dict, err := ParseDictionary(`flag=?1, disabled=?0, bare;p=123`)
+	if err != nil {
+		t.Fatalf("ParseDictionary(booleans): %v", err)
+	}
+	if !dict.ByKey["flag"].Item.Bool || dict.ByKey["disabled"].Item.Bool || !dict.ByKey["bare"].Item.Bool {
+		t.Fatalf("unexpected boolean members: %+v", dict.ByKey)
+	}
+
+	// VerifyContentDigest with sha-512 and invalid header forms.
+	sum512 := sha512.Sum512([]byte("hello"))
+	cd512 := "sha-512=:" + base64.StdEncoding.EncodeToString(sum512[:]) + ":"
+	if err := VerifyContentDigest(cd512, []byte("hello")); err != nil {
+		t.Fatalf("VerifyContentDigest(sha-512): %v", err)
+	}
+	for _, badCD := range []string{"", "sha-256=bad", "sha-512=:AAAA:", "md5=:AAAA:"} {
+		if err := VerifyContentDigest(badCD, []byte("hello")); !errors.Is(err, ErrContentDigestMismatch) {
+			t.Fatalf("VerifyContentDigest(%q) err = %v, want ErrContentDigestMismatch", badCD, err)
+		}
+	}
+
+	// Verify unsupported derived component and missing header errors.
+	badCompReq := httptest.NewRequest(http.MethodGet, "https://merchant.example.com/ucp", nil)
+	if err := SignRequest(badCompReq, SignOptions{
+		KeyID:             "k1",
+		PrivateKey:        priv,
+		Clock:             clock,
+		CoveredComponents: []string{"@unknown-derived"},
+	}); !errors.Is(err, ErrMissingComponent) {
+		t.Fatalf("SignRequest(@unknown-derived) err = %v, want ErrMissingComponent", err)
+	}
+	if err := SignRequest(badCompReq, SignOptions{
+		KeyID:             "k1",
+		PrivateKey:        priv,
+		Clock:             clock,
+		CoveredComponents: []string{"x-missing-header"},
+	}); !errors.Is(err, ErrMissingComponent) {
+		t.Fatalf("SignRequest(missing header) err = %v, want ErrMissingComponent", err)
+	}
+	if _, err := transcodeDERToP1363P256([]byte{0x01, 0x02}); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("transcodeDERToP1363P256(invalid) err = %v, want ErrInvalidSignature", err)
+	}
+	if _, _, err := parseDERUint256([]byte{0x02, 0x02, 0x00, 0x01}); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("parseDERUint256(non-minimal) err = %v, want ErrInvalidSignature", err)
+	}
+
+	// Verify stable ErrorCode mappings.
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{nil, ""},
+		{ErrMissingSignature, "missing_signature"},
+		{ErrUnsupportedAlgorithm, "unsupported_algorithm"},
+		{ErrSignatureExpired, "signature_expired"},
+		{ErrMissingComponent, "missing_component"},
+		{ErrKeyNotFound, "key_not_found"},
+		{ErrContentDigestMismatch, "content_digest_mismatch"},
+		{ErrMalformedUCPAgent, "malformed_ucp_agent"},
+		{ErrMalformedSFV, "malformed_sfv"},
+		{pathErr, "invalid_signature"},
+		{errors.New("other"), "signing_error"},
+	}
+	for _, tc := range cases {
+		if got := ErrorCode(tc.err); got != tc.want {
+			t.Fatalf("ErrorCode(%v) = %q, want %q", tc.err, got, tc.want)
+		}
 	}
 }
 

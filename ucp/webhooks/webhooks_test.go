@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
@@ -13,17 +14,28 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
 )
+
+func mustNewSender(t *testing.T, opts ...webhooks.SenderOption) *webhooks.Sender {
+	t.Helper()
+	s, err := webhooks.NewSender(opts...)
+	if err != nil {
+		t.Fatalf("NewSender: %v", err)
+	}
+	return s
+}
 
 type webhookSpy struct {
 	telemetry.NopHook
@@ -113,7 +125,7 @@ func TestWebhookDeliveryAndRetryPolicySynctest(t *testing.T) {
 			receiver.ServeHTTP(w, r)
 		}))
 
-		sender := webhooks.NewSender(
+		sender := mustNewSender(t,
 			webhooks.WithSigningKey("merch-wh-k1", priv),
 			webhooks.WithHTTPClient(srvRetry.Client()),
 			webhooks.WithClock(time.Now),
@@ -170,7 +182,7 @@ func TestWebhookDeliveryAndRetryPolicySynctest(t *testing.T) {
 			err500Count.Add(1)
 			w.WriteHeader(http.StatusInternalServerError)
 		}))
-		sender500 := webhooks.NewSender(
+		sender500 := mustNewSender(t,
 			webhooks.WithSigningKey("merch-wh-k1", priv),
 			webhooks.WithHTTPClient(srv500.Client()),
 			webhooks.WithClock(time.Now),
@@ -196,7 +208,7 @@ func TestWebhookDeliveryAndRetryPolicySynctest(t *testing.T) {
 				count.Add(1)
 				w.WriteHeader(status)
 			}))
-			sNoRetry := webhooks.NewSender(
+			sNoRetry := mustNewSender(t,
 				webhooks.WithSigningKey("merch-wh-k1", priv),
 				webhooks.WithHTTPClient(srvNoRetry.Client()),
 				webhooks.WithClock(time.Now),
@@ -214,7 +226,7 @@ func TestWebhookDeliveryAndRetryPolicySynctest(t *testing.T) {
 		// 5. Enforce 5m created window and Content-Digest tamper checks on NewReceiverHandler.
 		staleClock := func() time.Time { return time.Now().Add(-6 * time.Minute) }
 		srvDirect := httptest.NewTestServer(t, receiver)
-		staleSender := webhooks.NewSender(
+		staleSender := mustNewSender(t,
 			webhooks.WithSigningKey("merch-wh-k1", priv),
 			webhooks.WithHTTPClient(srvDirect.Client()),
 			webhooks.WithClock(staleClock),
@@ -285,7 +297,7 @@ func TestReceiverDefaultClockSkewAndExplicitZeroSkew(t *testing.T) {
 	)
 	srvDefault := httptest.NewTestServer(t, defaultReceiver)
 
-	senderDefault := webhooks.NewSender(
+	senderDefault := mustNewSender(t,
 		webhooks.WithSigner("merch-wh-k1", &webhookCustomSigner{priv: priv}),
 		webhooks.WithHTTPClient(srvDefault.Client()),
 		webhooks.WithClock(func() time.Time { return senderAhead5s }),
@@ -306,7 +318,7 @@ func TestReceiverDefaultClockSkewAndExplicitZeroSkew(t *testing.T) {
 	)
 	srvStrict := httptest.NewTestServer(t, strictReceiver)
 
-	senderStrict := webhooks.NewSender(
+	senderStrict := mustNewSender(t,
 		webhooks.WithSigner("merch-wh-k1", &webhookCustomSigner{priv: priv}),
 		webhooks.WithHTTPClient(srvStrict.Client()),
 		webhooks.WithClock(func() time.Time { return senderAhead5s }),
@@ -333,7 +345,7 @@ func TestReceiverConcurrentDuplicateDeliveriesInvokeHandlerOnce(t *testing.T) {
 		webhooks.WithKeyResolver(signing.StaticKeyResolver("merch-wh-k1", &priv.PublicKey)),
 	)
 	srv := httptest.NewTestServer(t, recv)
-	sender := webhooks.NewSender(
+	sender := mustNewSender(t,
 		webhooks.WithSigningKey("merch-wh-k1", priv),
 		webhooks.WithHTTPClient(srv.Client()),
 	)
@@ -372,5 +384,723 @@ func TestReceiverConcurrentDuplicateDeliveriesInvokeHandlerOnce(t *testing.T) {
 	}
 	if dupCount != workers-1 {
 		t.Fatalf("duplicate ack count = %d, want %d", dupCount, workers-1)
+	}
+}
+
+type mockDistEntry struct {
+	inFlight  bool
+	processed bool
+	token     uint64
+}
+
+type mockDistributedDedupStore struct {
+	mu        sync.Mutex
+	nextToken uint64
+	entries   map[string]*mockDistEntry
+	releases  atomic.Int32
+}
+
+func newMockDistributedDedupStore() *mockDistributedDedupStore {
+	return &mockDistributedDedupStore{
+		entries: make(map[string]*mockDistEntry),
+	}
+}
+
+func (s *mockDistributedDedupStore) TryAcquire(_ context.Context, scope, eventID string, _ time.Duration) (webhooks.EventLease, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	k := scope + ":" + eventID
+	if ent, ok := s.entries[k]; ok {
+		if ent.processed {
+			return nil, false, nil
+		}
+		if ent.inFlight {
+			return nil, false, webhooks.ErrDeduplicationInFlight
+		}
+	}
+	s.nextToken++
+	tok := s.nextToken
+	s.entries[k] = &mockDistEntry{inFlight: true, token: tok}
+	return &mockDistLease{store: s, key: k, token: tok}, true, nil
+}
+
+type mockDistLease struct {
+	store *mockDistributedDedupStore
+	key   string
+	token uint64
+}
+
+func (l *mockDistLease) MarkProcessed(_ context.Context, _ time.Duration) error {
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+	if ent, ok := l.store.entries[l.key]; ok && ent.token == l.token {
+		ent.inFlight = false
+		ent.processed = true
+	}
+	return nil
+}
+
+func (l *mockDistLease) Release(_ context.Context) error {
+	l.store.releases.Add(1)
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+	if ent, ok := l.store.entries[l.key]; ok && ent.token == l.token && ent.inFlight {
+		delete(l.store.entries, l.key)
+	}
+	return nil
+}
+
+func TestCrossInstanceDeduplicationAndInFlight503RetryRecoverySynctest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		priv := generateWebhookKey(t)
+		store := newMockDistributedDedupStore()
+
+		var handlerCalls atomic.Int32
+		var failFirst atomic.Bool
+		makeReplica := func() http.Handler {
+			return webhooks.NewReceiverHandler(
+				func(_ context.Context, _ webhooks.Event) error {
+					if failFirst.CompareAndSwap(true, false) {
+						return errors.New("transient handler failure")
+					}
+					handlerCalls.Add(1)
+					return nil
+				},
+				webhooks.WithKeyResolver(signing.StaticKeyResolver("merch-wh-k1", &priv.PublicKey)),
+				webhooks.WithReceiverClock(time.Now),
+				webhooks.WithDeduplicationStore(store),
+			)
+		}
+
+		srvA := httptest.NewTestServer(t, makeReplica())
+		srvB := httptest.NewTestServer(t, makeReplica())
+
+		senderA := mustNewSender(t,
+			webhooks.WithSigningKey("merch-wh-k1", priv),
+			webhooks.WithHTTPClient(srvA.Client()),
+			webhooks.WithClock(time.Now),
+		)
+		senderB := mustNewSender(t,
+			webhooks.WithSigningKey("merch-wh-k1", priv),
+			webhooks.WithHTTPClient(srvB.Client()),
+			webhooks.WithClock(time.Now),
+		)
+
+		// 1. Deliver to replica A, then duplicate to replica B -> 200 OK Duplicate:true without re-running handler.
+		ev1 := sampleOrderEvent("evt_dist_1", time.Now().UTC())
+		ack1, err := senderA.Deliver(t.Context(), "https://replica-a.example/wh", ev1)
+		if err != nil {
+			t.Fatalf("Deliver(replica A) err = %v", err)
+		}
+		if ack1.Duplicate || handlerCalls.Load() != 1 {
+			t.Fatalf("replica A ack=%+v calls=%d", ack1, handlerCalls.Load())
+		}
+
+		ack2, err := senderB.Deliver(t.Context(), "https://replica-b.example/wh", ev1)
+		if err != nil {
+			t.Fatalf("Deliver(replica B duplicate) err = %v", err)
+		}
+		if !ack2.Duplicate || handlerCalls.Load() != 1 {
+			t.Fatalf("replica B duplicate ack=%+v calls=%d, want Duplicate:true and calls=1", ack2, handlerCalls.Load())
+		}
+
+		// 2. Scope isolation by MerchantID: same EventID for merch_2 invokes handler again.
+		evOtherMerchant := ev1
+		evOtherMerchant.MerchantID = "merch_2"
+		ackOther, err := senderB.Deliver(t.Context(), "https://replica-b.example/wh", evOtherMerchant)
+		if err != nil {
+			t.Fatalf("Deliver(merch_2) err = %v", err)
+		}
+		if ackOther.Duplicate || handlerCalls.Load() != 2 {
+			t.Fatalf("merch_2 ack=%+v calls=%d, want Duplicate:false and calls=2", ackOther, handlerCalls.Load())
+		}
+
+		// 3. In-flight ErrDeduplicationInFlight -> 503 -> Sender retries with backoff -> 200 OK Duplicate:true once MarkProcessed completes.
+		heldLease, acquired, err := store.TryAcquire(t.Context(), "merch_1", "evt_inflight_503", 30*time.Second)
+		if err != nil || !acquired {
+			t.Fatalf("TryAcquire(held) = (%v, %v)", acquired, err)
+		}
+
+		var srvBAttempts atomic.Int32
+		var lastStatus atomic.Int32
+		srvInFlight := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srvBAttempts.Add(1)
+			rec := httptest.NewRecorder()
+			makeReplica().ServeHTTP(rec, r)
+			lastStatus.Store(int32(rec.Code))
+			for k, vs := range rec.Header() {
+				for _, v := range vs {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+		}))
+		senderRetry := mustNewSender(t,
+			webhooks.WithSigningKey("merch-wh-k1", priv),
+			webhooks.WithHTTPClient(srvInFlight.Client()),
+			webhooks.WithClock(time.Now),
+		)
+
+		go func() {
+			// Wait past attempt 1 (0ms) and attempt 2 (100ms), before attempt 3 (100ms+200ms=300ms).
+			time.Sleep(250 * time.Millisecond)
+			_ = heldLease.MarkProcessed(t.Context(), time.Minute)
+		}()
+
+		start := time.Now()
+		ackInFlight, err := senderRetry.Deliver(t.Context(), "https://replica-b.example/wh", sampleOrderEvent("evt_inflight_503", time.Now().UTC()))
+		if err != nil {
+			t.Fatalf("Deliver(in-flight 503 recovery) err = %v", err)
+		}
+		if !ackInFlight.Duplicate {
+			t.Fatalf("expected Duplicate:true after in-flight MarkProcessed, got %+v", ackInFlight)
+		}
+		if srvBAttempts.Load() != 3 || time.Since(start) != 300*time.Millisecond {
+			t.Fatalf("attempts=%d elapsed=%v, want 3 / 300ms (lastStatus=%d)", srvBAttempts.Load(), time.Since(start), lastStatus.Load())
+		}
+
+		// 4. Handler failure releases lease so retry re-acquires and succeeds.
+		failFirst.Store(true)
+		ackRel, err := senderB.Deliver(t.Context(), "https://replica-b.example/wh", sampleOrderEvent("evt_release_retry", time.Now().UTC()))
+		if err != nil {
+			t.Fatalf("Deliver(release+retry) err = %v", err)
+		}
+		if ackRel.Duplicate || store.releases.Load() < 1 || handlerCalls.Load() != 3 {
+			t.Fatalf("ack=%+v releases=%d calls=%d", ackRel, store.releases.Load(), handlerCalls.Load())
+		}
+	})
+}
+
+type countingKMS struct {
+	priv        *ecdsa.PrivateKey
+	publicCalls atomic.Int32
+}
+
+func (k *countingKMS) Public() crypto.PublicKey {
+	k.publicCalls.Add(1)
+	return &k.priv.PublicKey
+}
+
+func (k *countingKMS) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	return k.priv.Sign(rand, digest, opts)
+}
+
+func TestNewSenderEagerSignerValidationAndCaching(t *testing.T) {
+	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	if _, err := webhooks.NewSender(webhooks.WithSigner("ed-1", edPriv)); !errors.Is(err, signing.ErrUnsupportedAlgorithm) {
+		t.Fatalf("NewSender(Ed25519) err = %v, want ErrUnsupportedAlgorithm", err)
+	}
+
+	p384Priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(P384): %v", err)
+	}
+	if _, err := webhooks.NewSender(webhooks.WithSigningKey("p384-1", p384Priv)); !errors.Is(err, signing.ErrUnsupportedAlgorithm) {
+		t.Fatalf("NewSender(WithSigningKey P384) err = %v, want ErrUnsupportedAlgorithm", err)
+	}
+	if _, err := webhooks.NewSender(webhooks.WithSigner("p384-2", p384Priv)); !errors.Is(err, signing.ErrUnsupportedAlgorithm) {
+		t.Fatalf("NewSender(WithSigner P384) err = %v, want ErrUnsupportedAlgorithm", err)
+	}
+	var nilECDSA *ecdsa.PrivateKey
+	if _, err := webhooks.NewSender(webhooks.WithSigner("nil-ec", nilECDSA)); !errors.Is(err, signing.ErrUnsupportedAlgorithm) {
+		t.Fatalf("NewSender(typed nil *ecdsa.PrivateKey) err = %v, want ErrUnsupportedAlgorithm", err)
+	}
+
+	priv := generateWebhookKey(t)
+	kms := &countingKMS{priv: priv}
+	recv := webhooks.NewReceiverHandler(
+		func(context.Context, webhooks.Event) error { return nil },
+		webhooks.WithPublicKey(&priv.PublicKey),
+	)
+	srv := httptest.NewTestServer(t, recv)
+	sender := mustNewSender(t,
+		webhooks.WithSigner("kms-1", kms),
+		webhooks.WithHTTPClient(srv.Client()),
+	)
+	if kms.publicCalls.Load() != 1 {
+		t.Fatalf("Public() calls at NewSender = %d, want 1", kms.publicCalls.Load())
+	}
+
+	for _, id := range []string{"evt_kms_1", "evt_kms_2"} {
+		if _, err := sender.Deliver(t.Context(), "https://agent.example/webhooks", sampleOrderEvent(id, time.Now().UTC())); err != nil {
+			t.Fatalf("Deliver(%s) err = %v", id, err)
+		}
+	}
+	if kms.publicCalls.Load() != 1 {
+		t.Fatalf("Public() calls after Deliver = %d, want cached 1", kms.publicCalls.Load())
+	}
+}
+
+func TestSenderAllowInsecureLoopback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		priv := generateWebhookKey(t)
+		var received atomic.Int32
+		recv := webhooks.NewReceiverHandler(
+			func(context.Context, webhooks.Event) error {
+				received.Add(1)
+				return nil
+			},
+			webhooks.WithKeyResolver(signing.StaticKeyResolver("merch-wh-k1", &priv.PublicKey)),
+			webhooks.WithReceiverClock(time.Now),
+		)
+		srv := httptest.NewTestServer(t, recv)
+
+		ev := sampleOrderEvent("evt_loopback_1", time.Now().UTC())
+
+		strictSender := mustNewSender(t,
+			webhooks.WithSigningKey("merch-wh-k1", priv),
+			webhooks.WithHTTPClient(srv.Client()),
+			webhooks.WithClock(time.Now),
+		)
+		if _, err := strictSender.Deliver(t.Context(), "http://127.0.0.1:8080/wh", ev); !errors.Is(err, discovery.ErrInsecureScheme) {
+			t.Fatalf("strictSender.Deliver(http loopback) err = %v, want ErrInsecureScheme", err)
+		}
+
+		loopbackSender := mustNewSender(t,
+			webhooks.WithSigningKey("merch-wh-k1", priv),
+			webhooks.WithHTTPClient(srv.Client()),
+			webhooks.WithClock(time.Now),
+			webhooks.WithAllowInsecureLoopback(true),
+		)
+		ack, err := loopbackSender.Deliver(t.Context(), "http://127.0.0.1:8080/wh", ev)
+		if err != nil {
+			t.Fatalf("loopbackSender.Deliver(http://127.0.0.1) err = %v", err)
+		}
+		if ack.Status != "accepted" || received.Load() != 1 {
+			t.Fatalf("unexpected ack=%+v received=%d", ack, received.Load())
+		}
+
+		ackLocalhost, err := loopbackSender.Deliver(t.Context(), "http://localhost:8080/wh", sampleOrderEvent("evt_loopback_2", time.Now().UTC()))
+		if err != nil {
+			t.Fatalf("loopbackSender.Deliver(http://localhost) err = %v", err)
+		}
+		if ackLocalhost.Status != "accepted" || received.Load() != 2 {
+			t.Fatalf("unexpected localhost ack=%+v received=%d", ackLocalhost, received.Load())
+		}
+
+		if _, err := loopbackSender.Deliver(t.Context(), "http://10.0.0.1/wh", ev); !errors.Is(err, discovery.ErrInsecureScheme) {
+			t.Fatalf("loopbackSender.Deliver(http RFC1918) err = %v, want ErrInsecureScheme", err)
+		}
+		if _, err := loopbackSender.Deliver(t.Context(), "http://agent.example/wh", ev); !errors.Is(err, discovery.ErrInsecureScheme) {
+			t.Fatalf("loopbackSender.Deliver(http non-loopback) err = %v, want ErrInsecureScheme", err)
+		}
+
+		// WithAllowInsecureLoopback(true) without custom HTTPClient must still block RFC 1918 IPs via SSRF dial control.
+		defaultLoopbackSender := mustNewSender(t,
+			webhooks.WithSigningKey("merch-wh-k1", priv),
+			webhooks.WithClock(time.Now),
+			webhooks.WithAllowInsecureLoopback(true),
+		)
+		if _, err := defaultLoopbackSender.Deliver(t.Context(), "https://10.0.0.1/wh", ev); !errors.Is(err, discovery.ErrSSRFBlocked) {
+			t.Fatalf("defaultLoopbackSender.Deliver(https://10.0.0.1) err = %v, want ErrSSRFBlocked", err)
+		}
+	})
+}
+
+type traceCtxKey struct{}
+
+type webhookTraceSpy struct {
+	telemetry.NopHook
+	mu       sync.Mutex
+	started  []string
+	ended    []telemetry.WebhookEvent
+	injected bool
+	extracted bool
+}
+
+func (s *webhookTraceSpy) StartDiscovery(ctx context.Context, _ string) (context.Context, func(telemetry.DiscoveryEvent)) {
+	return ctx, func(telemetry.DiscoveryEvent) {}
+}
+func (s *webhookTraceSpy) StartNegotiate(ctx context.Context, _, _ string) (context.Context, func(telemetry.NegotiateEvent)) {
+	return ctx, func(telemetry.NegotiateEvent) {}
+}
+func (s *webhookTraceSpy) StartTransportCall(ctx context.Context, _, _, _ string) (context.Context, func(telemetry.TransportEvent)) {
+	return ctx, func(telemetry.TransportEvent) {}
+}
+func (s *webhookTraceSpy) StartAP2Bridge(ctx context.Context, _, _ string) (context.Context, func(telemetry.AP2BridgeEvent)) {
+	return ctx, func(telemetry.AP2BridgeEvent) {}
+}
+func (s *webhookTraceSpy) StartWebhook(ctx context.Context, direction, eventType string) (context.Context, func(telemetry.WebhookEvent)) {
+	s.mu.Lock()
+	s.started = append(s.started, direction+":"+eventType)
+	s.mu.Unlock()
+	spanVal := direction + "-span"
+	if prev, ok := ctx.Value(traceCtxKey{}).(string); ok && prev != "" {
+		spanVal = prev + "->" + spanVal
+	}
+	return context.WithValue(ctx, traceCtxKey{}, spanVal), func(ev telemetry.WebhookEvent) {
+		s.mu.Lock()
+		s.ended = append(s.ended, ev)
+		s.mu.Unlock()
+	}
+}
+func (s *webhookTraceSpy) ExtractHTTP(ctx context.Context, h http.Header) context.Context {
+	if tp := h.Get("traceparent"); tp != "" {
+		s.mu.Lock()
+		s.extracted = true
+		s.mu.Unlock()
+		return context.WithValue(ctx, traceCtxKey{}, tp+"|"+h.Get("tracestate"))
+	}
+	return ctx
+}
+func (s *webhookTraceSpy) InjectHTTP(ctx context.Context, h http.Header) {
+	if v, ok := ctx.Value(traceCtxKey{}).(string); ok && v != "" {
+		s.mu.Lock()
+		s.injected = true
+		s.mu.Unlock()
+		h.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+		h.Set("tracestate", "ucp="+v)
+	}
+}
+func (s *webhookTraceSpy) ExtractMeta(ctx context.Context, _ map[string]any) context.Context {
+	return ctx
+}
+func (s *webhookTraceSpy) InjectMeta(context.Context, map[string]any) {}
+
+func TestSenderToReceiverW3CTracePropagation(t *testing.T) {
+	priv := generateWebhookKey(t)
+	senderSpy := &webhookTraceSpy{}
+	recvSpy := &webhookTraceSpy{}
+
+	var handlerTrace string
+	recv := webhooks.NewReceiverHandler(
+		func(ctx context.Context, _ webhooks.Event) error {
+			handlerTrace, _ = ctx.Value(traceCtxKey{}).(string)
+			return nil
+		},
+		webhooks.WithKeyResolver(signing.StaticKeyResolver("merch-wh-k1", &priv.PublicKey)),
+		webhooks.WithReceiverTelemetryHook(recvSpy),
+	)
+	srv := httptest.NewTestServer(t, recv)
+
+	sender := mustNewSender(t,
+		webhooks.WithSigningKey("merch-wh-k1", priv),
+		webhooks.WithHTTPClient(srv.Client()),
+		webhooks.WithTelemetryHook(senderSpy),
+	)
+
+	parentCtx := context.WithValue(t.Context(), traceCtxKey{}, "root")
+	ack, err := sender.Deliver(parentCtx, "https://agent.example/webhooks/orders", sampleOrderEvent("evt_trace_1", time.Now().UTC()))
+	if err != nil {
+		t.Fatalf("Deliver err = %v", err)
+	}
+	if ack.Status != "accepted" {
+		t.Fatalf("unexpected ack: %+v", ack)
+	}
+
+	if !senderSpy.injected || !recvSpy.extracted {
+		t.Fatalf("expected W3C inject/extract: injected=%v extracted=%v", senderSpy.injected, recvSpy.extracted)
+	}
+	wantHandlerTrace := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01|ucp=root->outbound-span->inbound-span"
+	if handlerTrace != wantHandlerTrace {
+		t.Fatalf("handler trace = %q, want %q", handlerTrace, wantHandlerTrace)
+	}
+	if len(senderSpy.ended) != 1 || senderSpy.ended[0].Direction != "outbound" || senderSpy.ended[0].StatusCode != http.StatusOK {
+		t.Fatalf("unexpected sender span events: %+v", senderSpy.ended)
+	}
+	if len(recvSpy.ended) != 1 || recvSpy.ended[0].Direction != "inbound" || recvSpy.ended[0].EventType != webhooks.EventOrderCreated || recvSpy.ended[0].StatusCode != http.StatusOK {
+		t.Fatalf("unexpected receiver span events: %+v", recvSpy.ended)
+	}
+}
+
+func TestWebhooksEdgeCasesAndErrorPaths(t *testing.T) {
+	// Event.Validate error cases
+	var nilEv *webhooks.Event
+	if err := nilEv.Validate(); !errors.Is(err, webhooks.ErrInvalidEvent) {
+		t.Fatalf("nilEv.Validate = %v", err)
+	}
+	if err := (&webhooks.Event{}).Validate(); !errors.Is(err, webhooks.ErrInvalidEvent) {
+		t.Fatalf("empty Event.Validate = %v", err)
+	}
+	if err := (&webhooks.Event{EventID: "e1"}).Validate(); !errors.Is(err, webhooks.ErrInvalidEvent) {
+		t.Fatalf("missing EventType.Validate = %v", err)
+	}
+	if err := (&webhooks.Event{EventID: "e1", EventType: webhooks.EventOrderCreated}).Validate(); !errors.Is(err, webhooks.ErrInvalidEvent) {
+		t.Fatalf("missing OccurredAt.Validate = %v", err)
+	}
+	if err := (&webhooks.Event{
+		EventID:    "e1",
+		EventType:  webhooks.EventOrderCreated,
+		OccurredAt: time.Now(),
+		Order:      &schema.Order{},
+	}).Validate(); !errors.Is(err, webhooks.ErrInvalidEvent) {
+		t.Fatalf("invalid Order.Validate = %v", err)
+	}
+
+	// DeliveryError Error & Unwrap
+	var nilDE *webhooks.DeliveryError
+	if nilDE.Error() != "<nil>" || nilDE.Unwrap() != nil {
+		t.Fatalf("nil DeliveryError unexpected: %q / %v", nilDE.Error(), nilDE.Unwrap())
+	}
+	deNoBody := &webhooks.DeliveryError{StatusCode: 502, Err: webhooks.ErrDeliveryFailed}
+	if deNoBody.Error() != "webhooks: HTTP 502" || !errors.Is(deNoBody, webhooks.ErrDeliveryFailed) {
+		t.Fatalf("deNoBody unexpected: %q / %v", deNoBody.Error(), deNoBody.Unwrap())
+	}
+	deBody := &webhooks.DeliveryError{StatusCode: 400, Body: "bad", Err: webhooks.ErrDeliveryRejected}
+	if !strings.Contains(deBody.Error(), "bad") || !errors.Is(deBody, webhooks.ErrDeliveryRejected) {
+		t.Fatalf("deBody unexpected: %q", deBody.Error())
+	}
+
+	// Nil / unconfigured Sender errors
+	var nilSender *webhooks.Sender
+	if _, err := nilSender.Deliver(t.Context(), "https://agent.example/wh", sampleOrderEvent("e1", time.Now())); err == nil {
+		t.Fatal("nilSender.Deliver should error")
+	}
+	unconfiguredSender := mustNewSender(t)
+	if _, err := unconfiguredSender.Deliver(t.Context(), "https://agent.example/wh", sampleOrderEvent("e1", time.Now())); !errors.Is(err, webhooks.ErrInvalidWebhookSignature) {
+		t.Fatalf("unconfiguredSender.Deliver err = %v, want ErrInvalidWebhookSignature", err)
+	}
+
+	priv := generateWebhookKey(t)
+	recv := webhooks.NewReceiverHandler(
+		func(context.Context, webhooks.Event) error { return nil },
+		webhooks.WithPublicKey(&priv.PublicKey),
+		webhooks.WithMaxSignatureAge(time.Minute),
+		webhooks.WithMaxBodyBytes(4096),
+	)
+	srv := httptest.NewTestServer(t, recv)
+
+	// Receiver HTTP error branches: 405, missing Idempotency-Key, bad sig, bad json, invalid event, mismatched key, oversized body
+	getResp, err := srv.Client().Get("https://agent.example/wh")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET status = %d, want 405", getResp.StatusCode)
+	}
+
+	noKeyResp, err := srv.Client().Post("https://agent.example/wh", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST no key: %v", err)
+	}
+	_ = noKeyResp.Body.Close()
+	if noKeyResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("noKey status = %d, want 400", noKeyResp.StatusCode)
+	}
+
+	badSigReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://agent.example/wh", strings.NewReader(`{}`))
+	badSigReq.Header.Set(webhooks.HeaderIdempotencyKey, "evt_1")
+	badSigResp, err := srv.Client().Do(badSigReq)
+	if err != nil {
+		t.Fatalf("POST bad sig: %v", err)
+	}
+	_ = badSigResp.Body.Close()
+	if badSigResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("badSig status = %d, want 401", badSigResp.StatusCode)
+	}
+
+	signAndPost := func(keyID string, body []byte, idemKey string) int {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://agent.example/wh", bytes.NewReader(body))
+		req.Host = "agent.example"
+		req.Header.Set(webhooks.HeaderIdempotencyKey, idemKey)
+		if err := signing.SignRequest(req, signing.SignOptions{
+			KeyID:             keyID,
+			PrivateKey:        priv,
+			CoveredComponents: []string{"@method", "@authority", "@path", "content-digest", "idempotency-key"},
+		}); err != nil {
+			t.Fatalf("SignRequest: %v", err)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if st := signAndPost("merch-wh-k1", []byte(`{bad`), "evt_badjson"); st != http.StatusBadRequest {
+		t.Fatalf("bad JSON status = %d, want 400", st)
+	}
+	if st := signAndPost("merch-wh-k1", []byte(`{"event_id":"evt_inv"}`), "evt_inv"); st != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid event status = %d, want 422", st)
+	}
+	evBytes, _ := json.Marshal(sampleOrderEvent("evt_real", time.Now().UTC()))
+	if st := signAndPost("merch-wh-k1", evBytes, "evt_mismatch"); st != http.StatusBadRequest {
+		t.Fatalf("mismatched Idempotency-Key status = %d, want 400", st)
+	}
+
+	// Sender Retry-After + WithMaxAttempts + WithBackoffSchedule + WithRequestTimeout + WithAllowPrivateNetworks
+	synctest.Test(t, func(t *testing.T) {
+		var attempts atomic.Int32
+		srvRA := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			recv.ServeHTTP(w, r)
+		}))
+		s := mustNewSender(t,
+			webhooks.WithSigningKey("merch-wh-k1", priv),
+			webhooks.WithHTTPClient(srvRA.Client()),
+			webhooks.WithClock(time.Now),
+			webhooks.WithAllowPrivateNetworks(true),
+			webhooks.WithMaxAttempts(2),
+			webhooks.WithBackoffSchedule([]time.Duration{50 * time.Millisecond}),
+			webhooks.WithRequestTimeout(2*time.Second),
+		)
+		start := time.Now()
+		ack, err := s.Deliver(t.Context(), "https://agent.example/wh", sampleOrderEvent("evt_ra_1", time.Now().UTC()))
+		if err != nil || ack.Status != "accepted" {
+			t.Fatalf("Deliver(Retry-After) = (%+v, %v)", ack, err)
+		}
+		if elapsed := time.Since(start); elapsed < time.Second {
+			t.Fatalf("expected Retry-After >= 1s, got %v", elapsed)
+		}
+	})
+
+	// Dedup disabled (WithDeduplicationCap(0)) invokes handler on duplicate deliveries
+	var noDedupCalls atomic.Int32
+	recvNoDedup := webhooks.NewReceiverHandler(
+		func(context.Context, webhooks.Event) error {
+			noDedupCalls.Add(1)
+			return nil
+		},
+		webhooks.WithPublicKey(&priv.PublicKey),
+		webhooks.WithDeduplicationCap(0),
+	)
+	srvNoDedup := httptest.NewTestServer(t, recvNoDedup)
+	sNoDedup := mustNewSender(t,
+		webhooks.WithSigningKey("merch-wh-k1", priv),
+		webhooks.WithHTTPClient(srvNoDedup.Client()),
+	)
+	evND := sampleOrderEvent("evt_nodedup", time.Now().UTC())
+	for range 2 {
+		ack, err := sNoDedup.Deliver(t.Context(), "https://agent.example/wh", evND)
+		if err != nil || ack.Duplicate {
+			t.Fatalf("Deliver(noDedup) = (%+v, %v)", ack, err)
+		}
+	}
+	if noDedupCalls.Load() != 2 {
+		t.Fatalf("noDedupCalls = %d, want 2", noDedupCalls.Load())
+	}
+
+	// Request cancellation while waiting on in-memory duplicate returns 408
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	recvWait := webhooks.NewReceiverHandler(
+		func(context.Context, webhooks.Event) error {
+			close(started)
+			<-unblock
+			return nil
+		},
+		webhooks.WithPublicKey(&priv.PublicKey),
+	)
+	srvWait := httptest.NewTestServer(t, recvWait)
+	sWait := mustNewSender(t,
+		webhooks.WithSigningKey("merch-wh-k1", priv),
+		webhooks.WithHTTPClient(srvWait.Client()),
+		webhooks.WithMaxAttempts(1),
+	)
+	evWait := sampleOrderEvent("evt_cancel_wait", time.Now().UTC())
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, _ = sWait.Deliver(t.Context(), "https://agent.example/wh", evWait)
+	})
+	<-started
+	cancelCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	_, waitErr := sWait.Deliver(cancelCtx, "https://agent.example/wh", evWait)
+	close(unblock)
+	wg.Wait()
+	if waitErr == nil {
+		t.Fatal("expected canceled/timeout error on waiting duplicate")
+	}
+
+	// Default in-memory DeduplicationStore LRU eviction (WithDeduplicationCap(2)) & TTL expiry.
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	curNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	var lruCalls atomic.Int32
+	recvLRU := webhooks.NewReceiverHandler(
+		func(context.Context, webhooks.Event) error {
+			lruCalls.Add(1)
+			return nil
+		},
+		webhooks.WithPublicKey(&priv.PublicKey),
+		webhooks.WithReceiverClock(curNow),
+		webhooks.WithDeduplicationCap(2),
+	)
+	srvLRU := httptest.NewTestServer(t, recvLRU)
+	sLRU := mustNewSender(t,
+		webhooks.WithSigningKey("merch-wh-k1", priv),
+		webhooks.WithHTTPClient(srvLRU.Client()),
+		webhooks.WithClock(curNow),
+	)
+	for _, id := range []string{"evt_lru_1", "evt_lru_2", "evt_lru_3"} {
+		if _, err := sLRU.Deliver(t.Context(), "https://agent.example/wh", sampleOrderEvent(id, curNow())); err != nil {
+			t.Fatalf("Deliver(%s) err = %v", id, err)
+		}
+	}
+	// evt_lru_1 was evicted when evt_lru_3 was added (cap=2), so re-delivering invokes handler.
+	ackEvicted, err := sLRU.Deliver(t.Context(), "https://agent.example/wh", sampleOrderEvent("evt_lru_1", curNow()))
+	if err != nil || ackEvicted.Duplicate || lruCalls.Load() != 4 {
+		t.Fatalf("expected evicted evt_lru_1 re-delivery: ack=%+v calls=%d err=%v", ackEvicted, lruCalls.Load(), err)
+	}
+	// Advance clock past 24h TTL so evt_lru_1 expires and invokes handler again.
+	mu.Lock()
+	now = now.Add(25 * time.Hour)
+	mu.Unlock()
+	ackExpired, err := sLRU.Deliver(t.Context(), "https://agent.example/wh", sampleOrderEvent("evt_lru_1", curNow()))
+	if err != nil || ackExpired.Duplicate || lruCalls.Load() != 5 {
+		t.Fatalf("expected expired evt_lru_1 re-delivery: ack=%+v calls=%d err=%v", ackExpired, lruCalls.Load(), err)
+	}
+
+	// Redirect blocked (302) and oversized response (> 1 MiB) in Sender.
+	srvRedirect := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example/redirect", http.StatusFound)
+	}))
+	sRedir := mustNewSender(t,
+		webhooks.WithSigningKey("merch-wh-k1", priv),
+		webhooks.WithHTTPClient(srvRedirect.Client()),
+	)
+	if _, err := sRedir.Deliver(t.Context(), "https://agent.example/wh", sampleOrderEvent("evt_redir", time.Now().UTC())); !errors.Is(err, discovery.ErrRedirectBlocked) {
+		t.Fatalf("Deliver(redirect) err = %v, want ErrRedirectBlocked", err)
+	}
+
+	srvBig := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bytes.Repeat([]byte("a"), webhooks.DefaultMaxBodyBytes+64))
+	}))
+	sBig := mustNewSender(t,
+		webhooks.WithSigningKey("merch-wh-k1", priv),
+		webhooks.WithHTTPClient(srvBig.Client()),
+	)
+	if _, err := sBig.Deliver(t.Context(), "https://agent.example/wh", sampleOrderEvent("evt_big", time.Now().UTC())); err == nil {
+		t.Fatal("Deliver(oversized response) should fail")
+	}
+
+	// Handler failure releases in-memory lease so subsequent delivery succeeds.
+	var failMem atomic.Bool
+	failMem.Store(true)
+	recvRel := webhooks.NewReceiverHandler(
+		func(context.Context, webhooks.Event) error {
+			if failMem.CompareAndSwap(true, false) {
+				return errors.New("boom")
+			}
+			return nil
+		},
+		webhooks.WithPublicKey(&priv.PublicKey),
+	)
+	srvRel := httptest.NewTestServer(t, recvRel)
+	sRel := mustNewSender(t,
+		webhooks.WithSigningKey("merch-wh-k1", priv),
+		webhooks.WithHTTPClient(srvRel.Client()),
+		webhooks.WithBackoffSchedule([]time.Duration{}),
+	)
+	ackRelMem, err := sRel.Deliver(t.Context(), "https://agent.example/wh", sampleOrderEvent("evt_mem_rel", time.Now().UTC()))
+	if err != nil || ackRelMem.Duplicate {
+		t.Fatalf("Deliver(mem release retry) = (%+v, %v)", ackRelMem, err)
 	}
 }

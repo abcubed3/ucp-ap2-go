@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
@@ -67,6 +68,86 @@ type ParsedJWS struct {
 	RawHeader map[string]json.RawMessage
 	Payload   []byte
 	Key       *JWK
+}
+
+// CachedPublicKeySigner wraps a [crypto.Signer] (such as a Cloud KMS or HSM
+// signer), eagerly validating at construction that its public key is an
+// *ecdsa.PublicKey on P-256 or an ed25519.PublicKey and caching the public key
+// so subsequent [SignJWS] and [IssueSDJWT] calls never invoke signer.Public()
+// per signature.
+type CachedPublicKeySigner struct {
+	signer crypto.Signer
+	pub    crypto.PublicKey
+	jwk    *JWK
+	alg    string
+}
+
+var _ crypto.Signer = (*CachedPublicKeySigner)(nil)
+
+// NewCachedPublicKeySigner validates signer.Public() once (requiring ECDSA
+// P-256 or Ed25519) and returns a [CachedPublicKeySigner] that caches the key
+// for all future Public() and Sign() calls.
+func NewCachedPublicKeySigner(signer crypto.Signer) (*CachedPublicKeySigner, error) {
+	if signer == nil {
+		return nil, fmt.Errorf("%w: nil signer", ErrSignatureInvalid)
+	}
+	if cached, ok := signer.(*CachedPublicKeySigner); ok {
+		if cached == nil || cached.signer == nil {
+			return nil, fmt.Errorf("%w: nil signer", ErrSignatureInvalid)
+		}
+		return cached, nil
+	}
+	pub := signer.Public()
+	jwk, err := JWKFromPublicKey(pub)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAlgDisallowed, err)
+	}
+	alg, err := jwk.Algorithm()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAlgDisallowed, err)
+	}
+	return &CachedPublicKeySigner{
+		signer: signer,
+		pub:    pub,
+		jwk:    jwk,
+		alg:    alg,
+	}, nil
+}
+
+// Public returns the cached validated public key without calling the
+// underlying signer's Public() method again.
+func (s *CachedPublicKeySigner) Public() crypto.PublicKey {
+	if s == nil {
+		return nil
+	}
+	return s.pub
+}
+
+// Sign delegates cryptographic signing to the wrapped [crypto.Signer].
+func (s *CachedPublicKeySigner) Sign(rng io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	if s == nil || s.signer == nil {
+		return nil, fmt.Errorf("%w: nil signer", ErrSignatureInvalid)
+	}
+	return s.signer.Sign(rng, digest, opts)
+}
+
+// Algorithm returns the JWA signing algorithm ("ES256" or "EdDSA") for the
+// cached public key.
+func (s *CachedPublicKeySigner) Algorithm() string {
+	if s == nil {
+		return ""
+	}
+	return s.alg
+}
+
+// JWK returns a defensive copy of the cached public [JWK].
+func (s *CachedPublicKeySigner) JWK() *JWK {
+	if s == nil || s.jwk == nil {
+		return nil
+	}
+	cp := *s.jwk
+	cp.KeyOps = slices.Clone(s.jwk.KeyOps)
+	return &cp
 }
 
 // SignJWS signs payload as an RFC 7515 compact JWS using ES256 or EdDSA.

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
@@ -151,24 +152,17 @@ func mapJCSError(err error) error {
 	return fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
 }
 
-// SignCheckout computes a detached JWS over RFC 8785 JCS(checkout without "ap2"),
-// attaches it as ap2.merchant_authorization on checkout, updates checkout.RawJSON,
-// and returns the detached JWS token.
-//
-// When checkout.RawJSON is non-empty, it is used as the authoritative wire payload
-// (so Discounts, Loyalty, and unknown fields are signed verbatim); otherwise
-// checkout is marshaled to JSON first.
+// SignCheckout marshals fresh JSON bytes from checkout, computes a detached JWS
+// over RFC 8785 JCS(checkout without "ap2"), attaches it as
+// ap2.merchant_authorization on checkout, records the signed payload via
+// checkout.SetWireJSON, and returns the detached JWS token.
 func SignCheckout(signer crypto.Signer, checkout *schema.Checkout, opts ...SignOption) (string, error) {
 	if checkout == nil {
 		return "", fmt.Errorf("%w: nil checkout", ErrInvalidCheckoutJSON)
 	}
-	raw := checkout.RawJSON
-	if len(raw) == 0 {
-		var err error
-		raw, err = json.Marshal(checkout)
-		if err != nil {
-			return "", fmt.Errorf("marshaling checkout: %w", err)
-		}
+	raw, err := json.Marshal(checkout)
+	if err != nil {
+		return "", fmt.Errorf("marshaling checkout: %w", err)
 	}
 
 	updatedRaw, sig, err := SignCheckoutRaw(signer, raw, opts...)
@@ -184,14 +178,19 @@ func SignCheckout(signer crypto.Signer, checkout *schema.Checkout, opts ...SignO
 	if err := schema.EncodeExtension(&checkout.Extensions, AP2BlockKey, block); err != nil {
 		return "", err
 	}
-	checkout.RawJSON = updatedRaw
+	checkout.SetWireJSON(updatedRaw)
 	return sig, nil
 }
 
 // SignCheckoutRaw computes a detached JWS over RFC 8785 JCS(rawCheckout without "ap2"),
-// merges ap2.merchant_authorization into a copy of the JSON object, and returns
-// the updated JSON bytes and detached JWS string.
-func SignCheckoutRaw(signer crypto.Signer, rawCheckout []byte, opts ...SignOption) ([]byte, string, error) {
+// splices ap2.merchant_authorization into a copy of the JSON object while
+// preserving untouched fields, and returns the updated JSON bytes and detached JWS.
+func SignCheckoutRaw(signer crypto.Signer, rawCheckout []byte, opts ...SignOption) (signedCheckout []byte, merchantAuthJWS string, err error) {
+	cachedSigner, err := vdc.NewCachedPublicKeySigner(signer)
+	if err != nil {
+		return nil, "", err
+	}
+
 	var cfg signConfig
 	for _, opt := range opts {
 		if opt != nil {
@@ -203,7 +202,7 @@ func SignCheckoutRaw(signer crypto.Signer, rawCheckout []byte, opts ...SignOptio
 	if err != nil {
 		return nil, "", err
 	}
-	sig, err := vdc.SignDetachedJWS(signer, vdc.JWSHeader{
+	sig, err := vdc.SignDetachedJWS(cachedSigner, vdc.JWSHeader{
 		Typ: cfg.typ,
 		Kid: cfg.kid,
 	}, canon)
@@ -211,16 +210,13 @@ func SignCheckoutRaw(signer crypto.Signer, rawCheckout []byte, opts ...SignOptio
 		return nil, "", err
 	}
 
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(rawCheckout, &obj); err != nil {
+	top, err := schema.ParseTopLevelEnvelope(rawCheckout)
+	if err != nil {
 		return nil, "", fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
-	}
-	if obj == nil {
-		return nil, "", fmt.Errorf("%w: expected JSON object", ErrInvalidCheckoutJSON)
 	}
 
 	var block AP2CheckoutBlock
-	if existingRaw, ok := obj[AP2BlockKey]; ok && len(bytes.TrimSpace(existingRaw)) > 0 && !bytes.Equal(bytes.TrimSpace(existingRaw), []byte("null")) {
+	if existingRaw, ok := top[AP2BlockKey]; ok && len(bytes.TrimSpace(existingRaw)) > 0 && !bytes.Equal(bytes.TrimSpace(existingRaw), []byte("null")) {
 		if err := json.Unmarshal(existingRaw, &block); err != nil {
 			return nil, "", fmt.Errorf("decoding existing ap2 block: %w", err)
 		}
@@ -230,9 +226,10 @@ func SignCheckoutRaw(signer crypto.Signer, rawCheckout []byte, opts ...SignOptio
 	if err != nil {
 		return nil, "", fmt.Errorf("encoding ap2 block: %w", err)
 	}
-	obj[AP2BlockKey] = blockBytes
 
-	updated, err := json.Marshal(obj)
+	updated, err := schema.SpliceTopLevelFields(rawCheckout, map[string]json.RawMessage{
+		AP2BlockKey: blockBytes,
+	})
 	if err != nil {
 		return nil, "", fmt.Errorf("encoding signed checkout JSON: %w", err)
 	}
@@ -241,13 +238,13 @@ func SignCheckoutRaw(signer crypto.Signer, rawCheckout []byte, opts ...SignOptio
 
 // VerifyMerchantAuthorization verifies ap2.merchant_authorization on checkout
 // against pub (or a key resolved via [WithProfile] / [WithKeyResolver]).
-// When checkout.RawJSON is non-empty, it hashes the exact wire bytes (excluding
-// top-level "ap2"); otherwise it marshals checkout first.
+// When checkout.WireJSON() is non-empty, it hashes the exact wire bytes
+// (excluding top-level "ap2"); otherwise it marshals checkout first.
 func VerifyMerchantAuthorization(pub crypto.PublicKey, checkout *schema.Checkout, opts ...VerifyAuthOption) (*vdc.ParsedJWS, error) {
 	if checkout == nil {
 		return nil, fmt.Errorf("%w: nil checkout", ErrInvalidCheckoutJSON)
 	}
-	raw := checkout.RawJSON
+	raw := checkout.WireJSON()
 	if len(raw) == 0 {
 		var err error
 		raw, err = json.Marshal(checkout)
@@ -309,8 +306,8 @@ func ExtractAP2Block(checkout *schema.Checkout) (*AP2CheckoutBlock, bool, error)
 	if ok || err != nil {
 		return &block, ok, err
 	}
-	if len(checkout.RawJSON) > 0 {
-		return ExtractAP2BlockFromJSON(checkout.RawJSON)
+	if raw := checkout.WireJSON(); len(raw) > 0 {
+		return ExtractAP2BlockFromJSON(raw)
 	}
 	return nil, false, nil
 }
@@ -320,14 +317,11 @@ func ExtractAP2BlockFromJSON(raw []byte) (*AP2CheckoutBlock, bool, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, false, nil
 	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	top, err := schema.ParseTopLevelEnvelope(raw)
+	if err != nil {
 		return nil, false, fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
 	}
-	if obj == nil {
-		return nil, false, fmt.Errorf("%w: expected JSON object", ErrInvalidCheckoutJSON)
-	}
-	rawAP2, ok := obj[AP2BlockKey]
+	rawAP2, ok := top[AP2BlockKey]
 	if !ok || len(bytes.TrimSpace(rawAP2)) == 0 || bytes.Equal(bytes.TrimSpace(rawAP2), []byte("null")) {
 		return nil, false, nil
 	}
@@ -367,14 +361,9 @@ func resolveAuthKey(token string, cfg verifyAuthConfig) (crypto.PublicKey, error
 			if kid != "" && k.Kid != kid {
 				continue
 			}
-			jwk := vdc.JWK{
-				Kty: k.Kty,
-				Crv: k.Crv,
-				Kid: k.Kid,
-				Use: k.Use,
-				Alg: k.Alg,
-				X:   k.X,
-				Y:   k.Y,
+			jwk, err := SigningKeyToJWK(k)
+			if err != nil {
+				continue
 			}
 			pub, err := jwk.PublicKey()
 			if err != nil {
@@ -400,7 +389,7 @@ func resolveAuthKey(token string, cfg verifyAuthConfig) (crypto.PublicKey, error
 }
 
 func peekJWSHeaderKid(token string) (string, error) {
-	hdrSeg, _, ok := cutDot(token)
+	hdrSeg, _, ok := strings.Cut(token, ".")
 	if !ok || hdrSeg == "" {
 		return "", fmt.Errorf("%w: malformed JWS header segment", vdc.ErrSignatureInvalid)
 	}
@@ -413,13 +402,4 @@ func peekJWSHeaderKid(token string) (string, error) {
 		return "", fmt.Errorf("%w: decoding JWS header JSON: %w", vdc.ErrSignatureInvalid, err)
 	}
 	return hdr.Kid, nil
-}
-
-func cutDot(s string) (string, string, bool) {
-	for i := range len(s) {
-		if s[i] == '.' {
-			return s[:i], s[i+1:], true
-		}
-	}
-	return "", "", false
 }

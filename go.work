@@ -2,7 +2,6 @@ go 1.27
 
 use (
 	./ap2
-	./ap2bridge
 	./examples
 	./otel
 	./ucp

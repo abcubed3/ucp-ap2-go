@@ -1,0 +1,422 @@
+{
+  "cart": {
+    "id": "cart_vec_1",
+    "status": "active",
+    "currency": "USD",
+    "line_items": [
+      {
+        "id": "li_1",
+        "item_id": "sku_espresso",
+        "title": "Single Origin Espresso",
+        "quantity": 2,
+        "unit_price": {
+          "amount": 1850,
+          "currency": "USD"
+        },
+        "total_price": {
+          "amount": 3700,
+          "currency": "USD"
+        }
+      }
+    ],
+    "totals": [
+      {
+        "type": "subtotal",
+        "display_text": "Subtotal",
+        "amount": 3700
+      },
+      {
+        "type": "discount",
+        "display_text": "Discounts \u0026 Loyalty",
+        "amount": -870
+      },
+      {
+        "type": "total",
+        "display_text": "Total",
+        "amount": 2830
+      }
+    ],
+    "location_id": "loc_nyc",
+    "discounts": {
+      "codes": [
+        "SAVE10"
+      ],
+      "applied": [
+        {
+          "code": "SAVE10",
+          "title": "10% Off Order",
+          "amount": 370,
+          "method": "across",
+          "allocations": [
+            {
+              "target": "line_item",
+              "line_item_id": "li_1",
+              "amount": 370
+            }
+          ]
+        }
+      ]
+    },
+    "loyalty": {
+      "account": {
+        "program_id": "prog_gold",
+        "member_id": "mem_42",
+        "tier": "gold",
+        "points_balance": 5000,
+        "currency_value": {
+          "amount": 5000,
+          "currency": "USD"
+        }
+      },
+      "redemptions": [
+        {
+          "program_id": "prog_gold",
+          "points_to_redeem": 500,
+          "discount_amount": {
+            "amount": 500,
+            "currency": "USD"
+          },
+          "status": "applied"
+        }
+      ],
+      "points_earned": 28
+    },
+    "expires_at": "2026-08-26T12:00:00Z"
+  },
+  "catalog_item": {
+    "id": "sku_espresso",
+    "sku": "COF-ESP-001",
+    "title": "Single Origin Espresso",
+    "description": "Whole-bean Ethiopian single origin roast.",
+    "category": "beverages",
+    "price": {
+      "amount": 1850,
+      "currency": "USD"
+    },
+    "in_stock": true,
+    "quantity_available": 25,
+    "location_ids": [
+      "loc_nyc",
+      "loc_sf"
+    ]
+  },
+  "checkout_jcs_digest": "qLiOBXtWAdCnRldeHH5XJ2Hcuxej2-Vrc-jK1aJKEow",
+  "checkout_with_ap2": {
+    "ucp": {
+      "version": "2026-08-25",
+      "session_id": "chk_vec_1",
+      "capabilities": [
+        {
+          "name": "dev.ucp.shopping.checkout",
+          "version": "2026-08-25",
+          "spec": "https://ucp.dev/2026-08-25/specification/checkout"
+        },
+        {
+          "name": "dev.ucp.shopping.discount",
+          "version": "2026-08-25",
+          "spec": "https://ucp.dev/2026-08-25/specification/discount",
+          "extends": [
+            "dev.ucp.shopping.checkout"
+          ]
+        },
+        {
+          "name": "dev.ucp.common.loyalty",
+          "version": "2026-08-25",
+          "spec": "https://ucp.dev/2026-08-25/specification/loyalty",
+          "extends": [
+            "dev.ucp.shopping.checkout"
+          ]
+        },
+        {
+          "name": "dev.ucp.common.payment.ap2_mandate",
+          "version": "2026-08-25",
+          "spec": "https://ucp.dev/2026-08-25/specification/ap2-mandate",
+          "extends": [
+            "dev.ucp.shopping.checkout"
+          ]
+        }
+      ]
+    },
+    "id": "chk_vec_1",
+    "status": "ready_for_complete",
+    "currency": "USD",
+    "line_items": [
+      {
+        "id": "li_1",
+        "item_id": "sku_espresso",
+        "title": "Single Origin Espresso",
+        "quantity": 2,
+        "unit_price": {
+          "amount": 1850,
+          "currency": "USD"
+        },
+        "total_price": {
+          "amount": 3700,
+          "currency": "USD"
+        }
+      }
+    ],
+    "totals": [
+      {
+        "type": "subtotal",
+        "display_text": "Subtotal",
+        "amount": 3700
+      },
+      {
+        "type": "discount",
+        "display_text": "Discounts \u0026 Loyalty",
+        "amount": -870
+      },
+      {
+        "type": "total",
+        "display_text": "Total",
+        "amount": 2830
+      }
+    ],
+    "buyer": {
+      "first_name": "Ada",
+      "last_name": "Lovelace",
+      "email": "ada@example.com"
+    },
+    "payment": {
+      "handlers": [
+        {
+          "id": "card",
+          "name": "com.example.card",
+          "version": "1.0"
+        },
+        {
+          "id": "ap2_mandate",
+          "name": "dev.ucp.common.payment.ap2_mandate",
+          "version": "2026-08-25"
+        }
+      ],
+      "selected_instrument_id": "card_1"
+    },
+    "discounts": {
+      "codes": [
+        "SAVE10"
+      ],
+      "applied": [
+        {
+          "code": "SAVE10",
+          "title": "10% Off Order",
+          "amount": 370,
+          "method": "across",
+          "allocations": [
+            {
+              "target": "line_item",
+              "line_item_id": "li_1",
+              "amount": 370
+            }
+          ]
+        }
+      ]
+    },
+    "loyalty": {
+      "account": {
+        "program_id": "prog_gold",
+        "member_id": "mem_42",
+        "tier": "gold",
+        "points_balance": 5000,
+        "currency_value": {
+          "amount": 5000,
+          "currency": "USD"
+        }
+      },
+      "redemptions": [
+        {
+          "program_id": "prog_gold",
+          "points_to_redeem": 500,
+          "discount_amount": {
+            "amount": 500,
+            "currency": "USD"
+          },
+          "status": "applied"
+        }
+      ],
+      "points_earned": 28
+    },
+    "expires_at": "2026-08-25T12:30:00Z",
+    "com.vendor.note": {
+      "channel": "vector-fixture"
+    },
+    "ap2": {
+      "merchant_authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6Im1lcmNoYW50LXZlY3Rvci1rMSJ9..w1VTtwutOgWNDiOnsAjFar9D6YAiMkF74oM0oyNS44hb_HejdOoww2k1L15woNggCCcuVsBFiWiFoZOwakks5g"
+    }
+  },
+  "discount_extension": {
+    "codes": [
+      "SAVE10"
+    ],
+    "applied": [
+      {
+        "code": "SAVE10",
+        "title": "10% Off Order",
+        "amount": 370,
+        "method": "across",
+        "allocations": [
+          {
+            "target": "line_item",
+            "line_item_id": "li_1",
+            "amount": 370
+          }
+        ]
+      }
+    ]
+  },
+  "discovery_profile": {
+    "ucp": {
+      "version": "2026-08-25",
+      "services": {
+        "dev.ucp.shopping": {
+          "version": "2026-08-25",
+          "spec": "https://ucp.dev/2026-08-25/specification/overview",
+          "rest": {
+            "schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+            "endpoint": "https://merchant.example/ucp"
+          },
+          "mcp": {
+            "schema": "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
+            "endpoint": "https://merchant.example/mcp"
+          },
+          "a2a": {
+            "schema": "https://ucp.dev/2026-08-25/services/shopping/a2a.agent.json",
+            "endpoint": "https://merchant.example/a2a"
+          },
+          "embedded": {
+            "schema": "https://ucp.dev/2026-08-25/services/shopping/embedded.json",
+            "continue_url": "https://merchant.example/embedded/checkout",
+            "allowed_origins": [
+              "https://agent.example"
+            ]
+          }
+        }
+      },
+      "capabilities": [
+        {
+          "name": "dev.ucp.shopping.checkout",
+          "version": "2026-08-25",
+          "spec": "https://ucp.dev/2026-08-25/specification/checkout",
+          "schema": "https://ucp.dev/2026-08-25/schemas/checkout.schema.json"
+        },
+        {
+          "name": "dev.ucp.shopping.cart",
+          "version": "2026-08-25",
+          "spec": "https://ucp.dev/2026-08-25/specification/cart",
+          "schema": "https://ucp.dev/2026-08-25/schemas/cart.schema.json"
+        },
+        {
+          "name": "dev.ucp.shopping.catalog",
+          "version": "2026-08-25",
+          "spec": "https://ucp.dev/2026-08-25/specification/catalog",
+          "schema": "https://ucp.dev/2026-08-25/schemas/catalog.schema.json"
+        },
+        {
+          "name": "dev.ucp.common.location",
+          "version": "2026-08-25",
+          "spec": "https://ucp.dev/2026-08-25/specification/location",
+          "schema": "https://ucp.dev/2026-08-25/schemas/location.schema.json"
+        },
+        {
+          "name": "dev.ucp.shopping.order",
+          "version": "2026-08-25",
+          "spec": "https://ucp.dev/2026-08-25/specification/order",
+          "schema": "https://ucp.dev/2026-08-25/schemas/order.schema.json"
+        },
+        {
+          "name": "dev.ucp.shopping.discount",
+          "version": "2026-08-25",
+          "spec": "https://ucp.dev/2026-08-25/specification/discount",
+          "schema": "https://ucp.dev/2026-08-25/schemas/discount.schema.json",
+          "extends": [
+            "dev.ucp.shopping.checkout"
+          ]
+        },
+        {
+          "name": "dev.ucp.common.loyalty",
+          "version": "2026-08-25",
+          "spec": "https://ucp.dev/2026-08-25/specification/loyalty",
+          "schema": "https://ucp.dev/2026-08-25/schemas/loyalty.schema.json",
+          "extends": [
+            "dev.ucp.shopping.checkout"
+          ]
+        },
+        {
+          "name": "dev.ucp.common.payment.ap2_mandate",
+          "version": "2026-08-25",
+          "spec": "https://ucp.dev/2026-08-25/specification/ap2-mandate",
+          "extends": [
+            "dev.ucp.shopping.checkout"
+          ]
+        }
+      ]
+    },
+    "signing_keys": [
+      {
+        "kty": "EC",
+        "crv": "P-256",
+        "kid": "merchant-vector-k1",
+        "use": "sig",
+        "alg": "ES256",
+        "x": "oPGtpZTSbjk7dMwp7ojJMB6qK2IPj21o7wGd0qxo8os",
+        "y": "gp0HoaGFQhfRUXDe7vWgnYEHB5lNfzZ452kA25l8sTM"
+      }
+    ],
+    "payment": {
+      "handlers": [
+        {
+          "id": "card",
+          "name": "com.example.card",
+          "version": "1.0"
+        },
+        {
+          "id": "ap2_mandate",
+          "name": "dev.ucp.common.payment.ap2_mandate",
+          "version": "2026-08-25"
+        }
+      ]
+    }
+  },
+  "loyalty_extension": {
+    "account": {
+      "program_id": "prog_gold",
+      "member_id": "mem_42",
+      "tier": "gold",
+      "points_balance": 5000,
+      "currency_value": {
+        "amount": 5000,
+        "currency": "USD"
+      }
+    },
+    "redemptions": [
+      {
+        "program_id": "prog_gold",
+        "points_to_redeem": 500,
+        "discount_amount": {
+          "amount": 500,
+          "currency": "USD"
+        },
+        "status": "applied"
+      }
+    ],
+    "points_earned": 28
+  },
+  "merchant_jwk": {
+    "kty": "EC",
+    "crv": "P-256",
+    "kid": "merchant-vector-k1",
+    "use": "sig",
+    "alg": "ES256",
+    "x": "oPGtpZTSbjk7dMwp7ojJMB6qK2IPj21o7wGd0qxo8os",
+    "y": "gp0HoaGFQhfRUXDe7vWgnYEHB5lNfzZ452kA25l8sTM"
+  },
+  "recoverable_decline": {
+    "code": "payment_declined",
+    "severity": "recoverable",
+    "message": "Declined card 4111-1111-1111-1111 for alice@example.com phone 555-867-5309",
+    "path": "$.payment_data",
+    "retryable": true
+  },
+  "spec_version": "2026-08-25"
+}

@@ -12,11 +12,15 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 )
 
 const (
+	// SDKImplementationVersion is the server/client implementation version
+	// reported in MCP initialize serverInfo/clientInfo (distinct from UCP SpecVersion).
+	SDKImplementationVersion = "0.1.0"
+
 	// ProtocolVersion is the target MCP Streamable HTTP specification version.
 	ProtocolVersion = "2025-06-18"
 	// JSONRPCVersion is the JSON-RPC envelope version.
@@ -26,6 +30,11 @@ const (
 	HeaderSessionID = "Mcp-Session-Id"
 	// HeaderProtocolVersion carries the negotiated MCP protocol version.
 	HeaderProtocolVersion = "MCP-Protocol-Version"
+
+	// MetaTraceparentKey is the top-level W3C traceparent carrier key in params._meta.
+	MetaTraceparentKey = "traceparent"
+	// MetaTracestateKey is the top-level W3C tracestate carrier key in params._meta.
+	MetaTracestateKey = "tracestate"
 
 	// MethodInitialize negotiates MCP capabilities and establishes a session.
 	MethodInitialize = "initialize"
@@ -138,14 +147,42 @@ type CallMetaUCP struct {
 	IdempotencyKey string `json:"idempotency_key,omitzero"`
 }
 
-// CallMeta carries MCP _meta parameters including UCP metadata.
+// CallMeta carries MCP _meta parameters including UCP metadata and W3C trace context.
 type CallMeta struct {
-	UCP *CallMetaUCP `json:"ucp,omitzero"`
+	UCP         *CallMetaUCP `json:"ucp,omitzero"`
+	Traceparent string       `json:"traceparent,omitzero"`
+	Tracestate  string       `json:"tracestate,omitzero"`
 }
 
 // ToolDefinitions returns all 13 UCP 2026-08-25 MCP tool definitions in
 // deterministic order.
 func ToolDefinitions() []ToolDefinition {
+	return toolDefinitions(false)
+}
+
+// ToolDefinitionsForOperations returns MCP tool definitions filtered to
+// operations present and true in supported. When ap2Enabled is true and
+// complete_checkout is supported, its inputSchema includes an "ap2" extension
+// schema hint.
+func ToolDefinitionsForOperations(supported map[string]bool, ap2Enabled bool) []ToolDefinition {
+	all := toolDefinitions(ap2Enabled)
+	if len(supported) == 0 {
+		return nil
+	}
+	out := make([]ToolDefinition, 0, len(supported))
+	for _, def := range all {
+		if supported[def.Name] {
+			out = append(out, def)
+		}
+	}
+	return out
+}
+
+func toolDefinitions(ap2Enabled bool) []ToolDefinition {
+	completeSchema := json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1},"payment_data":{"type":"object"},"risk_signals":{"type":"object"}}}`)
+	if ap2Enabled {
+		completeSchema = json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1},"payment_data":{"type":"object"},"risk_signals":{"type":"object"},"ap2":{"type":"object","description":"AP2 v0.2 mandate proofs (checkout_mandate, payment_mandate)"}}}`)
+	}
 	return []ToolDefinition{
 		{
 			Name:        ToolSearchCatalog,
@@ -205,7 +242,7 @@ func ToolDefinitions() []ToolDefinition {
 		{
 			Name:        ToolCompleteCheckout,
 			Description: "Complete a checkout session with a payment instrument or AP2 mandate proof.",
-			InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1},"payment_data":{"type":"object"},"risk_signals":{"type":"object"}}}`),
+			InputSchema: completeSchema,
 		},
 		{
 			Name:        ToolCancelCheckout,
@@ -243,7 +280,7 @@ func extractSDKToolPayload(res *sdkmcp.CallToolResult) []byte {
 	return nil
 }
 
-func classifyMCPDeclineResponse(contentType string, body []byte) (bool, string) {
+func classifyMCPDeclineResponseWithOptions(contentType string, body []byte, opts discovery.URLValidationOptions) (bool, string) {
 	mediaType := strings.ToLower(strings.TrimSpace(contentType))
 	if semi := strings.IndexByte(mediaType, ';'); semi >= 0 {
 		mediaType = strings.TrimSpace(mediaType[:semi])
@@ -259,7 +296,7 @@ func classifyMCPDeclineResponse(contentType string, body []byte) (bool, string) 
 			if payload == "" || payload == "[DONE]" {
 				return false, ""
 			}
-			return classifyMCPDeclineJSON([]byte(payload))
+			return classifyMCPDeclineJSONWithOptions([]byte(payload), opts)
 		}
 		scanner := bufio.NewScanner(bytes.NewReader(body))
 		scanner.Buffer(make([]byte, 0, 4096), len(body)+64)
@@ -277,10 +314,10 @@ func classifyMCPDeclineResponse(contentType string, body []byte) (bool, string) 
 		}
 		return check()
 	}
-	return classifyMCPDeclineJSON(body)
+	return classifyMCPDeclineJSONWithOptions(body, opts)
 }
 
-func classifyMCPDeclineJSON(body []byte) (bool, string) {
+func classifyMCPDeclineJSONWithOptions(body []byte, opts discovery.URLValidationOptions) (bool, string) {
 	var rpcResp RPCResponse
 	if err := json.Unmarshal(body, &rpcResp); err != nil || len(rpcResp.Result) == 0 {
 		return false, ""
@@ -307,7 +344,7 @@ func classifyMCPDeclineJSON(body []byte) (bool, string) {
 	if len(payload) == 0 {
 		return false, ""
 	}
-	if rec, ok, err := transport.TryDecodeRecoverableError(payload); ok && err == nil && rec != nil {
+	if rec, ok, err := transport.TryDecodeRecoverableErrorWithOptions(payload, opts); ok && err == nil && rec != nil {
 		return true, rec.Code
 	}
 	return false, ""
@@ -316,6 +353,6 @@ func classifyMCPDeclineJSON(body []byte) (bool, string) {
 func defaultImplementation() *sdkmcp.Implementation {
 	return &sdkmcp.Implementation{
 		Name:    "ucp-ap2-go",
-		Version: schema.SpecVersion,
+		Version: SDKImplementationVersion,
 	}
 }

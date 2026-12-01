@@ -1,0 +1,2509 @@
+package ap2bridge_test
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
+	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	ucptelemetry "github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+)
+
+type countingSigner struct {
+	inner       crypto.Signer
+	publicCalls atomic.Int32
+}
+
+func (s *countingSigner) Public() crypto.PublicKey {
+	s.publicCalls.Add(1)
+	return s.inner.Public()
+}
+
+func (s *countingSigner) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	return s.inner.Sign(rand, digest, opts)
+}
+
+type spyAP2TelemetryHook struct {
+	mu      sync.Mutex
+	started []string
+	events  []ucptelemetry.AP2BridgeEvent
+}
+
+func (h *spyAP2TelemetryHook) OnDiscovery(context.Context, ucptelemetry.DiscoveryEvent)       {}
+func (h *spyAP2TelemetryHook) OnNegotiate(context.Context, ucptelemetry.NegotiateEvent)       {}
+func (h *spyAP2TelemetryHook) OnTransportCall(context.Context, ucptelemetry.TransportEvent) {}
+func (h *spyAP2TelemetryHook) OnWebhook(context.Context, ucptelemetry.WebhookEvent)           {}
+func (h *spyAP2TelemetryHook) OnSignatureReject(context.Context, ucptelemetry.SignatureRejectEvent) {
+}
+func (h *spyAP2TelemetryHook) OnMCPSession(context.Context, ucptelemetry.MCPSessionEvent) {}
+
+func (h *spyAP2TelemetryHook) StartDiscovery(ctx context.Context, _ string) (context.Context, func(ucptelemetry.DiscoveryEvent)) {
+	return ctx, func(ucptelemetry.DiscoveryEvent) {}
+}
+func (h *spyAP2TelemetryHook) StartNegotiate(ctx context.Context, _, _ string) (context.Context, func(ucptelemetry.NegotiateEvent)) {
+	return ctx, func(ucptelemetry.NegotiateEvent) {}
+}
+func (h *spyAP2TelemetryHook) StartTransportCall(ctx context.Context, _, _, _ string) (context.Context, func(ucptelemetry.TransportEvent)) {
+	return ctx, func(ucptelemetry.TransportEvent) {}
+}
+func (h *spyAP2TelemetryHook) StartWebhook(ctx context.Context, _, _ string) (context.Context, func(ucptelemetry.WebhookEvent)) {
+	return ctx, func(ucptelemetry.WebhookEvent) {}
+}
+
+func (h *spyAP2TelemetryHook) StartAP2Bridge(ctx context.Context, op, _ string) (context.Context, func(ucptelemetry.AP2BridgeEvent)) {
+	h.mu.Lock()
+	h.started = append(h.started, op)
+	h.mu.Unlock()
+	return ctx, func(ev ucptelemetry.AP2BridgeEvent) {
+		h.mu.Lock()
+		h.events = append(h.events, ev)
+		h.mu.Unlock()
+	}
+}
+
+func (h *spyAP2TelemetryHook) OnAP2Bridge(_ context.Context, ev ucptelemetry.AP2BridgeEvent) {
+	h.mu.Lock()
+	h.events = append(h.events, ev)
+	h.mu.Unlock()
+}
+
+func (h *spyAP2TelemetryHook) snapshot() ([]string, []ucptelemetry.AP2BridgeEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.started...), append([]ucptelemetry.AP2BridgeEvent(nil), h.events...)
+}
+
+func TestDetachedMerchantAuthExcludesAP2KeyAndPreservesDiscountsLoyalty(t *testing.T) {
+	t.Parallel()
+
+	merchantPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(P256) failed: %v", err)
+	}
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(Ed25519) failed: %v", err)
+	}
+
+	rawWire := []byte(`{
+		"ucp": {
+			"version": "2026-08-25",
+			"session_id": "sess_auth_1"
+		},
+		"id": "chk_100",
+		"status": "ready_for_complete",
+		"currency": "USD",
+		"line_items": [
+			{
+				"id": "li_1",
+				"item_id": "SKU-COFFEE-1",
+				"title": "Single Origin Espresso",
+				"quantity": 2,
+				"unit_price": {"amount": 2000, "currency": "USD"},
+				"total_price": {"amount": 4000, "currency": "USD"},
+				"com.vendor.gift_wrap": true
+			}
+		],
+		"totals": [
+			{"type": "subtotal", "amount": 4000},
+			{"type": "discount", "amount": -500},
+			{"type": "total", "amount": 3500}
+		],
+		"discounts": {
+			"codes": ["SAVE500"],
+			"applied": [
+				{
+					"code": "SAVE500",
+					"title": "$5 Off Beans",
+					"amount": 500,
+					"method": "across",
+					"allocations": [{"target": "subtotal", "amount": 500}]
+				}
+			]
+		},
+		"loyalty": {
+			"account": {
+				"program_id": "prog_roaster",
+				"member_id": "mem_42",
+				"tier": "gold",
+				"points_balance": 1200
+			},
+			"points_earned": 35
+		},
+		"dev.ucp.shopping.discount": {
+			"codes": ["SAVE500"]
+		},
+		"dev.ucp.common.loyalty": {
+			"points_earned": 35
+		},
+		"com.vendor.metadata": {
+			"ap2": "nested-ap2-must-not-be-stripped",
+			"weight_grams": 500.0
+		}
+	}`)
+
+	var chk schema.Checkout
+	if err := json.Unmarshal(rawWire, &chk); err != nil {
+		t.Fatalf("Unmarshal checkout failed: %v", err)
+	}
+
+	sig, err := ap2bridge.SignCheckout(merchantPriv, &chk, ap2bridge.WithKeyID("merch-es256-1"), ap2bridge.WithType("ap2-chk+jws"))
+	if err != nil {
+		t.Fatalf("SignCheckout() failed: %v", err)
+	}
+	if parts := strings.Split(sig, "."); len(parts) != 3 || parts[1] != "" {
+		t.Fatalf("expected detached JWS with empty middle segment, got %q", sig)
+	}
+
+	// Verify Discounts and Loyalty extensions are preserved intact.
+	disc, ok, err := chk.DiscountsExtension()
+	if err != nil || !ok || disc == nil || len(disc.Codes) != 1 || disc.Codes[0] != "SAVE500" {
+		t.Fatalf("DiscountsExtension lost or corrupted: (%+v, %v, %v)", disc, ok, err)
+	}
+	loy, ok, err := chk.LoyaltyExtension()
+	if err != nil || !ok || loy == nil || loy.Account == nil || loy.Account.MemberID != "mem_42" {
+		t.Fatalf("LoyaltyExtension lost or corrupted: (%+v, %v, %v)", loy, ok, err)
+	}
+
+	// Build a discovery profile with signing_keys to test WithProfile resolution too.
+	signingKey, err := signing.ECDSAPublicKeyToJWK("merch-es256-1", &merchantPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK() failed: %v", err)
+	}
+	prof := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{Version: schema.SpecVersion},
+		SigningKeys: []discovery.SigningKey{
+			signingKey,
+		},
+	}
+
+	if _, err := ap2bridge.VerifyMerchantAuthorization(&merchantPriv.PublicKey, &chk, ap2bridge.WithExpectedType("ap2-chk+jws"), ap2bridge.WithAllowedAlgs("ES256")); err != nil {
+		t.Fatalf("VerifyMerchantAuthorization(explicit pub) failed: %v", err)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorization(nil, &chk, ap2bridge.WithProfile(prof)); err != nil {
+		t.Fatalf("VerifyMerchantAuthorization(WithProfile) failed: %v", err)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorization(nil, &chk, ap2bridge.WithAuthContext(t.Context()), ap2bridge.WithKeyResolver(func(_ context.Context, kid string) (crypto.PublicKey, error) {
+		if kid != "merch-es256-1" {
+			return nil, ap2bridge.ErrKeyNotFound
+		}
+		return &merchantPriv.PublicKey, nil
+	})); err != nil {
+		t.Fatalf("VerifyMerchantAuthorization(WithKeyResolver) failed: %v", err)
+	}
+
+	// Mutating ONLY top-level "ap2" (plus reformatting JSON whitespace/key order) MUST still verify!
+	var wireObj map[string]any
+	if err := json.Unmarshal(chk.WireJSON(), &wireObj); err != nil {
+		t.Fatalf("Unmarshal signed WireJSON failed: %v", err)
+	}
+	wireObj["ap2"] = map[string]any{
+		"merchant_authorization": sig,
+		"checkout_mandate":       "dummy.checkout.mandate",
+		"payment_mandate":        "dummy.payment.mandate",
+	}
+	reformatted, err := json.MarshalIndent(wireObj, "", "  ")
+	if err != nil {
+		t.Fatalf("MarshalIndent failed: %v", err)
+	}
+	var chkMutatedAP2 schema.Checkout
+	if err := json.Unmarshal(reformatted, &chkMutatedAP2); err != nil {
+		t.Fatalf("Unmarshal reformatted failed: %v", err)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorization(&merchantPriv.PublicKey, &chkMutatedAP2); err != nil {
+		t.Fatalf("mutating top-level ap2 should not invalidate merchant_authorization: %v", err)
+	}
+
+	// Mutating checkout struct fields and re-signing with SignCheckout MUST sign fresh bytes (no stale WireJSON bug).
+	chk.Totals = []schema.Total{{Type: "total", Amount: 4100}}
+	if _, err := ap2bridge.SignCheckout(merchantPriv, &chk, ap2bridge.WithKeyID("merch-es256-1")); err != nil {
+		t.Fatalf("SignCheckout after mutation failed: %v", err)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorization(&merchantPriv.PublicKey, &chk); err != nil {
+		t.Fatalf("VerifyMerchantAuthorization after struct mutation failed: %v", err)
+	}
+	freshDigest, err := ap2bridge.CheckoutDigest(chk.WireJSON())
+	if err != nil {
+		t.Fatalf("CheckoutDigest after mutation failed: %v", err)
+	}
+	oldDigest, err := ap2bridge.CheckoutDigest(rawWire)
+	if err != nil {
+		t.Fatalf("CheckoutDigest(rawWire) failed: %v", err)
+	}
+	if freshDigest == oldDigest {
+		t.Fatal("expected SignCheckout after struct mutation to update WireJSON and digest")
+	}
+
+	// Mutating Discounts, Loyalty, or nested ap2 MUST fail verification!
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{
+			name: "tampered_discount",
+			mutate: func(m map[string]any) {
+				m["discounts"] = map[string]any{"codes": []string{"FREE999"}}
+			},
+		},
+		{
+			name: "tampered_loyalty",
+			mutate: func(m map[string]any) {
+				m["loyalty"] = map[string]any{"points_earned": 9999}
+			},
+		},
+		{
+			name: "tampered_nested_ap2",
+			mutate: func(m map[string]any) {
+				m["com.vendor.metadata"] = map[string]any{"ap2": "tampered", "weight_grams": 500}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cloned map[string]any
+			if err := json.Unmarshal(chk.WireJSON(), &cloned); err != nil {
+				t.Fatalf("Unmarshal clone: %v", err)
+			}
+			tc.mutate(cloned)
+			tamperedBytes, err := json.Marshal(cloned)
+			if err != nil {
+				t.Fatalf("Marshal tampered: %v", err)
+			}
+			if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(&merchantPriv.PublicKey, tamperedBytes); !errors.Is(err, vdc.ErrSignatureInvalid) {
+				t.Fatalf("expected ErrSignatureInvalid on %s, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// Also verify EdDSA signing and verification over raw bytes, preserving custom fields byte-for-byte.
+	edSigned, edSig, err := ap2bridge.SignCheckoutRaw(edPriv, rawWire, ap2bridge.WithKeyID("merch-ed-1"))
+	if err != nil {
+		t.Fatalf("SignCheckoutRaw(EdDSA) failed: %v", err)
+	}
+	if edSig == "" {
+		t.Fatal("expected non-empty EdDSA detached JWS")
+	}
+	if !bytes.Contains(edSigned, []byte("500.0")) {
+		t.Fatalf("expected SignCheckoutRaw to preserve untouched float formatting 500.0, got %s", edSigned)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(edPub, edSigned); err != nil {
+		t.Fatalf("VerifyMerchantAuthorizationRaw(EdDSA) failed: %v", err)
+	}
+
+	// CachedPublicKeySigner avoids repeated Signer.Public() calls.
+	cnt := &countingSigner{inner: merchantPriv}
+	cached, err := vdc.NewCachedPublicKeySigner(cnt)
+	if err != nil {
+		t.Fatalf("NewCachedPublicKeySigner failed: %v", err)
+	}
+	for range 5 {
+		if _, _, err := ap2bridge.SignCheckoutRaw(cached, rawWire, ap2bridge.WithKeyID("k1")); err != nil {
+			t.Fatalf("SignCheckoutRaw(cached) failed: %v", err)
+		}
+	}
+	if got := cnt.publicCalls.Load(); got != 1 {
+		t.Fatalf("underlying Signer.Public() calls = %d, want 1", got)
+	}
+}
+
+func TestSessionLockBlocksAP2Downgrade(t *testing.T) {
+	t.Parallel()
+
+	merchantProfile := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{
+					Name:    schema.CapabilityCheckoutID,
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+				},
+				{
+					Name:    ap2bridge.ExtensionID,
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/ap2",
+					Extends: []string{schema.CapabilityCheckoutID},
+				},
+			},
+		},
+	}
+	agentLockedProfile := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
+				{Name: ap2bridge.ExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
+			},
+		},
+	}
+	agentDowngradedProfile := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
+			},
+		},
+	}
+
+	lockedSession, err := negotiate.Intersect(merchantProfile, agentLockedProfile)
+	if err != nil {
+		t.Fatalf("Intersect(locked) failed: %v", err)
+	}
+	if !lockedSession.AP2Locked {
+		t.Fatal("expected AP2Locked=true")
+	}
+	downgradedSession, err := negotiate.Intersect(merchantProfile, agentDowngradedProfile)
+	if err != nil {
+		t.Fatalf("Intersect(downgraded) failed: %v", err)
+	}
+	if downgradedSession.AP2Locked {
+		t.Fatal("expected downgradedSession AP2Locked=false")
+	}
+
+	spy := &spyAP2TelemetryHook{}
+	redemptionCalled := false
+	_, err = ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+		PreviousSession: lockedSession,
+		CurrentSession:  downgradedSession,
+		Telemetry:       spy,
+		RecordRedemption: func(context.Context, *verify.VerifiedSummary) error {
+			redemptionCalled = true
+			return nil
+		},
+	})
+	if !errors.Is(err, negotiate.ErrAP2SessionLockViolation) {
+		t.Fatalf("got err = %v, want negotiate.ErrAP2SessionLockViolation", err)
+	}
+	if redemptionCalled {
+		t.Fatal("RecordRedemption must not be invoked when session lock fails")
+	}
+	_, events := spy.snapshot()
+	if len(events) != 1 || events[0].Outcome != "failure" || events[0].ReasonCode != "session_lock_violation" {
+		t.Fatalf("unexpected AP2BridgeEvent on session lock violation: %+v", events)
+	}
+
+	// Nil CurrentSession after locked PreviousSession must also fail session lock.
+	_, err = ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+		PreviousSession: lockedSession,
+		CurrentSession:  nil,
+	})
+	if !errors.Is(err, negotiate.ErrAP2SessionLockViolation) {
+		t.Fatalf("nil next session: got err = %v, want negotiate.ErrAP2SessionLockViolation", err)
+	}
+
+	// Nil CurrentSession without PreviousSession must also fail closed with ErrAP2NotNegotiated.
+	_, err = ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+		CurrentSession: nil,
+	})
+	if !errors.Is(err, ap2bridge.ErrAP2NotNegotiated) {
+		t.Fatalf("nil current session: got err = %v, want ErrAP2NotNegotiated", err)
+	}
+
+	// Unlocked CurrentSession even without PreviousSession must fail ErrAP2NotNegotiated.
+	_, err = ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+		CurrentSession: downgradedSession,
+	})
+	if !errors.Is(err, ap2bridge.ErrAP2NotNegotiated) {
+		t.Fatalf("unlocked current session: got err = %v, want ErrAP2NotNegotiated", err)
+	}
+}
+
+type autonomousBridgeFixture struct {
+	merchantID   string
+	now          time.Time
+	userPriv     *ecdsa.PrivateKey
+	userJWK      *vdc.JWK
+	agentPriv    ed25519.PrivateKey
+	agentJWK     *vdc.JWK
+	merchantPriv *ecdsa.PrivateKey
+	openChk      string
+	openPay      string
+	session      *negotiate.NegotiatedSession
+}
+
+func newAutonomousBridgeFixture(t *testing.T, maxMinor int64) *autonomousBridgeFixture {
+	t.Helper()
+	now := time.Unix(1750000000, 0)
+	merchantID := "shop.example.com"
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	userJWK, err := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey(user): %v", err)
+	}
+	_, agentPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(agentPriv.Public())
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey(agent): %v", err)
+	}
+	merchantPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merchant): %v", err)
+	}
+
+	nbf := now.Unix()
+	exp := now.Add(1 * time.Hour).Unix()
+
+	oc, err := mandate.NewOpenCheckoutMandateBuilder().
+		MandateID("mnd_oc_bridge").
+		Issuer("did:web:buyer.example").
+		Subject("agent:assistant").
+		MaxAmount(mandate.Money{AmountMinor: maxMinor, Currency: "USD"}).
+		AllowedMerchants(merchantID).
+		AllowedSKUs("SKU-1").
+		IssuedAt(nbf).NotBefore(nbf).ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenCheckoutMandate Build: %v", err)
+	}
+	ocClaims, _ := vdc.ClaimsMap(oc)
+	ocClaims["jti"] = "jti_oc_bridge"
+	ocClaims["iat"] = nbf
+	ocClaims["nbf"] = nbf
+	ocClaims["exp"] = exp
+	ocRaw, err := vdc.IssueSDJWT(userPriv, ocClaims, vdc.IssueOptions{
+		CNF:                 agentJWK,
+		SelectivelyDisclose: []string{"constraints"},
+	})
+	if err != nil {
+		t.Fatalf("IssueSDJWT(oc): %v", err)
+	}
+	openChk, err := vdc.AttachKeyBinding(ocRaw, agentPriv, vdc.KeyBindingOptions{
+		Audience: merchantID,
+		Nonce:    "nonce-bridge",
+		IssuedAt: nbf,
+	})
+	if err != nil {
+		t.Fatalf("AttachKeyBinding(oc): %v", err)
+	}
+
+	op, err := mandate.NewOpenPaymentMandateBuilder().
+		MandateID("mnd_op_bridge").
+		Issuer("did:web:buyer.example").
+		Subject("agent:assistant").
+		PayerID("usr_1").
+		MaxAmount(mandate.Money{AmountMinor: maxMinor, Currency: "USD"}).
+		AllowedMerchants(merchantID).
+		AllowedInstruments("tokenized_card", "card_4242").
+		IssuedAt(nbf).NotBefore(nbf).ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPaymentMandate Build: %v", err)
+	}
+	opClaims, _ := vdc.ClaimsMap(op)
+	opClaims["jti"] = "jti_op_bridge"
+	opClaims["iat"] = nbf
+	opClaims["nbf"] = nbf
+	opClaims["exp"] = exp
+	opRaw, err := vdc.IssueSDJWT(userPriv, opClaims, vdc.IssueOptions{
+		CNF:                 agentJWK,
+		SelectivelyDisclose: []string{"constraints"},
+	})
+	if err != nil {
+		t.Fatalf("IssueSDJWT(op): %v", err)
+	}
+	openPay, err := vdc.AttachKeyBinding(opRaw, agentPriv, vdc.KeyBindingOptions{
+		Audience: merchantID,
+		Nonce:    "nonce-bridge",
+		IssuedAt: nbf,
+	})
+	if err != nil {
+		t.Fatalf("AttachKeyBinding(op): %v", err)
+	}
+
+	session := &negotiate.NegotiatedSession{
+		Version: schema.SpecVersion,
+		Capabilities: []discovery.Capability{
+			{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
+			{Name: ap2bridge.ExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
+		},
+		CapabilityMap: map[string]discovery.Capability{
+			schema.CapabilityCheckoutID: {Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
+			ap2bridge.ExtensionID:       {Name: ap2bridge.ExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
+		},
+		AP2Locked: true,
+	}
+
+	return &autonomousBridgeFixture{
+		merchantID:   merchantID,
+		now:          now,
+		userPriv:     userPriv,
+		userJWK:      userJWK,
+		agentPriv:    agentPriv,
+		agentJWK:     agentJWK,
+		merchantPriv: merchantPriv,
+		openChk:      openChk,
+		openPay:      openPay,
+		session:      session,
+	}
+}
+
+func (f *autonomousBridgeFixture) buildClosedCompletion(t *testing.T, checkoutID, ccJTI, cpJTI string, amountMinor int64) (*schema.Checkout, *schema.CompleteCheckoutRequest) {
+	t.Helper()
+	nbf := f.now.Unix()
+	exp := f.now.Add(1 * time.Hour).Unix()
+
+	chk := &schema.Checkout{
+		UCP: &schema.UCPMeta{
+			Version:   schema.SpecVersion,
+			SessionID: "sess_" + checkoutID,
+		},
+		ID:       checkoutID,
+		Status:   "ready_for_complete",
+		Currency: "USD",
+		LineItems: []schema.LineItem{
+			{
+				ID:         "li_1",
+				ItemID:     "SKU-1",
+				Title:      "Espresso",
+				Quantity:   1,
+				UnitPrice:  schema.Money{Amount: amountMinor, Currency: "USD"},
+				TotalPrice: schema.Money{Amount: amountMinor, Currency: "USD"},
+			},
+		},
+		Totals: []schema.Total{
+			{Type: "total", Amount: amountMinor},
+		},
+		Discounts: &schema.DiscountsExtension{Codes: []string{"VIP"}},
+	}
+
+	if _, err := ap2bridge.SignCheckout(f.merchantPriv, chk, ap2bridge.WithKeyID("merch-1")); err != nil {
+		t.Fatalf("SignCheckout(%s): %v", checkoutID, err)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorization(&f.merchantPriv.PublicKey, chk); err != nil {
+		t.Fatalf("VerifyMerchantAuthorization(%s): %v", checkoutID, err)
+	}
+
+	checkoutHash, err := ap2bridge.CheckoutDigest(chk.WireJSON())
+	if err != nil {
+		t.Fatalf("CheckoutDigest(%s): %v", checkoutID, err)
+	}
+
+	req := f.buildClosedCompletionForDigest(t, checkoutID, checkoutHash, ccJTI, cpJTI, amountMinor, nbf, exp)
+	return chk, req
+}
+
+func (f *autonomousBridgeFixture) buildClosedCompletionForDigest(t *testing.T, checkoutID, checkoutHash, ccJTI, cpJTI string, amountMinor, nbf, exp int64) *schema.CompleteCheckoutRequest {
+	t.Helper()
+	cc, err := mandate.NewClosedCheckoutMandateBuilder().
+		MandateID("mnd_cc_" + checkoutID).
+		CheckoutID(checkoutID).
+		MerchantID(f.merchantID).
+		CheckoutHash(checkoutHash).
+		OpenCheckoutMandateHash(vdc.DigestToken(f.openChk)).
+		Total(mandate.Money{AmountMinor: amountMinor, Currency: "USD"}).
+		AddLineItem(mandate.LineItem{
+			SKU:       "SKU-1",
+			Quantity:  1,
+			UnitPrice: mandate.Money{AmountMinor: amountMinor, Currency: "USD"},
+		}).
+		IssuedAt(nbf).NotBefore(nbf).ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("ClosedCheckoutMandate Build: %v", err)
+	}
+	ccClaims, _ := vdc.ClaimsMap(cc)
+	ccClaims["jti"] = ccJTI
+	ccClaims["iat"] = nbf
+	ccClaims["nbf"] = nbf
+	ccClaims["exp"] = exp
+	closedChk, err := vdc.IssueSDJWT(f.agentPriv, ccClaims, vdc.IssueOptions{IncludeJWK: true})
+	if err != nil {
+		t.Fatalf("IssueSDJWT(closedChk): %v", err)
+	}
+
+	cp, err := mandate.NewClosedPaymentMandateBuilder().
+		MandateID("mnd_cp_" + checkoutID).
+		MerchantID(f.merchantID).
+		CheckoutMandateHash(vdc.DigestToken(closedChk)).
+		OpenPaymentMandateHash(vdc.DigestToken(f.openPay)).
+		Amount(mandate.Money{AmountMinor: amountMinor, Currency: "USD"}).
+		Instrument(mandate.PaymentInstrument{ID: "card_4242", Type: "tokenized_card", Last4: "4242"}).
+		IssuedAt(nbf).NotBefore(nbf).ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("ClosedPaymentMandate Build: %v", err)
+	}
+	cpClaims, _ := vdc.ClaimsMap(cp)
+	cpClaims["jti"] = cpJTI
+	cpClaims["iat"] = nbf
+	cpClaims["nbf"] = nbf
+	cpClaims["exp"] = exp
+	closedPay, err := vdc.IssueSDJWT(f.agentPriv, cpClaims, vdc.IssueOptions{IncludeJWK: true})
+	if err != nil {
+		t.Fatalf("IssueSDJWT(closedPay): %v", err)
+	}
+
+	req := &schema.CompleteCheckoutRequest{
+		PaymentData: &schema.PaymentInstrument{
+			ID:        "card_4242",
+			HandlerID: "ap2_mandate",
+			Type:      "tokenized_card",
+		},
+	}
+	if err := schema.EncodeExtension(&req.Extensions, ap2bridge.AP2BlockKey, ap2bridge.AP2CheckoutBlock{
+		OpenCheckoutMandate: f.openChk,
+		OpenPaymentMandate:  f.openPay,
+		CheckoutMandate:     closedChk,
+		PaymentMandate:      closedPay,
+	}); err != nil {
+		t.Fatalf("EncodeExtension(ap2): %v", err)
+	}
+	return req
+}
+
+func TestReplayAndCumulativeBudgetRejectedByRedemptionHook(t *testing.T) {
+	t.Parallel()
+
+	fx := newAutonomousBridgeFixture(t, 25000)
+	guard := ap2bridge.NewRedemptionGuard()
+	spy := &spyAP2TelemetryHook{}
+	verifyOpts := verify.VerifyOptions{
+		Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+	}
+
+	chk1, req1 := fx.buildClosedCompletion(t, "chk_1", "jti_cc_1", "jti_cp_1", 15000)
+	summary1, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+		PreviousSession:    fx.session,
+		CurrentSession:     fx.session,
+		Checkout:           chk1,
+		CompleteRequest:    req1,
+		UserPublicKey:      fx.userJWK,
+		AgentPublicKey:     fx.agentJWK,
+		ExpectedMerchantID: fx.merchantID,
+		ExpectedAudience:   fx.merchantID,
+		ExpectedNonce:      "nonce-bridge",
+		VerifyOptions:      verifyOpts,
+		RecordRedemption:   guard.RecordRedemption,
+		Telemetry:          spy,
+	})
+	if err != nil {
+		t.Fatalf("first VerifyCompletion(15000) failed: %v", err)
+	}
+	if summary1.Amount.AmountMinor != 15000 || summary1.ClosedCheckoutJTI != "jti_cc_1" {
+		t.Fatalf("unexpected summary1: %+v", summary1)
+	}
+
+	// Replaying the exact same closed mandate pair MUST fail ErrReplayDetected.
+	_, err = ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+		PreviousSession:    fx.session,
+		CurrentSession:     fx.session,
+		Checkout:           chk1,
+		CompleteRequest:    req1,
+		UserPublicKey:      fx.userJWK,
+		AgentPublicKey:     fx.agentJWK,
+		ExpectedMerchantID: fx.merchantID,
+		ExpectedAudience:   fx.merchantID,
+		ExpectedNonce:      "nonce-bridge",
+		VerifyOptions:      verifyOpts,
+		RecordRedemption:   guard.RecordRedemption,
+		Telemetry:          spy,
+	})
+	if !errors.Is(err, ap2bridge.ErrReplayDetected) {
+		t.Fatalf("replay attempt: got err = %v, want ErrReplayDetected", err)
+	}
+
+	// A second purchase of 12000 (under individual cap 25000) pushes cumulative spend to 27000 > 25000.
+	chk2, req2 := fx.buildClosedCompletion(t, "chk_2", "jti_cc_2", "jti_cp_2", 12000)
+	_, err = ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+		PreviousSession:    fx.session,
+		CurrentSession:     fx.session,
+		Checkout:           chk2,
+		CompleteRequest:    req2,
+		UserPublicKey:      fx.userJWK,
+		AgentPublicKey:     fx.agentJWK,
+		ExpectedMerchantID: fx.merchantID,
+		ExpectedAudience:   fx.merchantID,
+		ExpectedNonce:      "nonce-bridge",
+		VerifyOptions:      verifyOpts,
+		RecordRedemption:   guard.RecordRedemption,
+		Telemetry:          spy,
+	})
+	if !errors.Is(err, ap2bridge.ErrCumulativeBudgetExceeded) {
+		t.Fatalf("cumulative overflow: got err = %v, want ErrCumulativeBudgetExceeded", err)
+	}
+
+	// Remaining budget (10000) must still succeed atomically after the rejected purchase.
+	chk3, req3 := fx.buildClosedCompletion(t, "chk_3", "jti_cc_3", "jti_cp_3", 10000)
+	summary3, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+		PreviousSession:    fx.session,
+		CurrentSession:     fx.session,
+		Checkout:           chk3,
+		CompleteRequest:    req3,
+		UserPublicKey:      fx.userJWK,
+		AgentPublicKey:     fx.agentJWK,
+		ExpectedMerchantID: fx.merchantID,
+		ExpectedAudience:   fx.merchantID,
+		ExpectedNonce:      "nonce-bridge",
+		VerifyOptions:      verifyOpts,
+		RecordRedemption:   guard.RecordRedemption,
+		Telemetry:          spy,
+	})
+	if err != nil {
+		t.Fatalf("remaining budget VerifyCompletion(10000) failed: %v", err)
+	}
+	if summary3.Amount.AmountMinor != 10000 {
+		t.Fatalf("summary3 amount = %d, want 10000", summary3.Amount.AmountMinor)
+	}
+
+	started, events := spy.snapshot()
+	if len(started) != 4 || len(events) != 4 {
+		t.Fatalf("telemetry count = (%d started, %d events), want (4, 4)", len(started), len(events))
+	}
+	if events[0].Outcome != "success" || events[0].Mode != "autonomous" {
+		t.Fatalf("event[0] = %+v", events[0])
+	}
+	if events[1].Outcome != "failure" || events[1].ReasonCode != "replay_detected" {
+		t.Fatalf("event[1] = %+v, want replay_detected", events[1])
+	}
+	if events[2].Outcome != "failure" || events[2].ReasonCode != "cumulative_budget_exceeded" {
+		t.Fatalf("event[2] = %+v, want cumulative_budget_exceeded", events[2])
+	}
+}
+
+func TestVerifyCompletionFastPathExpectedDigestAndCompleteRequestPayload(t *testing.T) {
+	t.Parallel()
+
+	fx := newAutonomousBridgeFixture(t, 25000)
+	chk, req := fx.buildClosedCompletion(t, "chk_fast", "jti_cc_fast", "jti_cp_fast", 14500)
+	digest, err := ap2bridge.CheckoutDigest(chk.WireJSON())
+	if err != nil {
+		t.Fatalf("CheckoutDigest: %v", err)
+	}
+	reqBytes, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("Marshal CompleteCheckoutRequest: %v", err)
+	}
+
+	// Verify fast-path using CompleteRequestPayload + ExpectedCheckoutDigest + ExpectedTotal (no Checkout struct or CheckoutPayload).
+	summary, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+		PreviousSession:        fx.session,
+		CurrentSession:         fx.session,
+		CompleteRequestPayload: reqBytes,
+		ExpectedCheckoutDigest: digest,
+		ExpectedTotal:          &mandate.Money{AmountMinor: 14500, Currency: "USD"},
+		UserPublicKey:          fx.userJWK,
+		AgentPublicKey:         fx.agentJWK,
+		ExpectedMerchantID:     fx.merchantID,
+		ExpectedAudience:       fx.merchantID,
+		ExpectedNonce:          "nonce-bridge",
+		VerifyOptions: verify.VerifyOptions{
+			Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+		},
+	})
+	if err != nil {
+		t.Fatalf("fast-path VerifyCompletion failed: %v", err)
+	}
+	if summary.CheckoutHash != digest || summary.Total.AmountMinor != 14500 {
+		t.Fatalf("unexpected fast-path summary: %+v", summary)
+	}
+
+	// Mismatched ExpectedTotal must fail closed with ErrCheckoutDigestMismatch.
+	_, err = ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+		PreviousSession:        fx.session,
+		CurrentSession:         fx.session,
+		CompleteRequestPayload: reqBytes,
+		ExpectedCheckoutDigest: digest,
+		ExpectedTotal:          &mandate.Money{AmountMinor: 9999, Currency: "USD"},
+		UserPublicKey:          fx.userJWK,
+		AgentPublicKey:         fx.agentJWK,
+		ExpectedMerchantID:     fx.merchantID,
+		ExpectedAudience:       fx.merchantID,
+		ExpectedNonce:          "nonce-bridge",
+		VerifyOptions: verify.VerifyOptions{
+			Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+		},
+	})
+	if !errors.Is(err, verify.ErrCheckoutDigestMismatch) {
+		t.Fatalf("mismatched ExpectedTotal: got %v, want ErrCheckoutDigestMismatch", err)
+	}
+
+	// Missing both CheckoutPayload and ExpectedCheckoutDigest must fail closed with ErrMissingCheckoutBinding.
+	_, err = ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+		PreviousSession:        fx.session,
+		CurrentSession:         fx.session,
+		CompleteRequestPayload: reqBytes,
+		UserPublicKey:          fx.userJWK,
+		AgentPublicKey:         fx.agentJWK,
+	})
+	if !errors.Is(err, verify.ErrMissingCheckoutBinding) {
+		t.Fatalf("missing binding: got %v, want verify.ErrMissingCheckoutBinding", err)
+	}
+}
+
+func TestVerifyCompletionDirectFlowAndTamperedCheckout(t *testing.T) {
+	t.Parallel()
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	userJWK, err := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey(user): %v", err)
+	}
+	merchantPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merchant): %v", err)
+	}
+
+	now := time.Unix(1750000000, 0)
+	exp := now.Add(30 * time.Minute).Unix()
+	merchantID := "merchant.example.com"
+
+	chk := &schema.Checkout{
+		UCP:      &schema.UCPMeta{Version: schema.SpecVersion, SessionID: "sess_dir"},
+		ID:       "chk_dir_bridge",
+		Status:   "ready_for_complete",
+		Currency: "USD",
+		LineItems: []schema.LineItem{
+			{
+				ID:         "li_dir",
+				ItemID:     "SKU-DIR",
+				Title:      "Roast",
+				Quantity:   1,
+				UnitPrice:  schema.Money{Amount: 4200, Currency: "USD"},
+				TotalPrice: schema.Money{Amount: 4200, Currency: "USD"},
+			},
+		},
+		Totals: []schema.Total{{Type: "total", Amount: 4200}},
+	}
+	if _, err := ap2bridge.SignCheckout(merchantPriv, chk); err != nil {
+		t.Fatalf("SignCheckout: %v", err)
+	}
+	digest, err := ap2bridge.CheckoutDigest(chk.WireJSON())
+	if err != nil {
+		t.Fatalf("CheckoutDigest: %v", err)
+	}
+
+	cc, err := mandate.NewClosedCheckoutMandateBuilder().
+		MandateID("mnd_dir_cc").
+		CheckoutID(chk.ID).
+		MerchantID(merchantID).
+		CheckoutHash(digest).
+		Total(mandate.Money{AmountMinor: 4200, Currency: "USD"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("ClosedCheckoutMandate Build: %v", err)
+	}
+	ccClaims, _ := vdc.ClaimsMap(cc)
+	ccClaims["jti"] = "jti_dir_cc_1"
+	ccClaims["exp"] = exp
+	ccToken, err := vdc.IssueSDJWT(userPriv, ccClaims, vdc.IssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueSDJWT(cc): %v", err)
+	}
+
+	cp, err := mandate.NewClosedPaymentMandateBuilder().
+		MandateID("mnd_dir_cp").
+		MerchantID(merchantID).
+		CheckoutMandateHash(vdc.DigestToken(ccToken)).
+		Amount(mandate.Money{AmountMinor: 4200, Currency: "USD"}).
+		Instrument(mandate.PaymentInstrument{ID: "card_1", Type: "card", Last4: "4242"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("ClosedPaymentMandate Build: %v", err)
+	}
+	cpClaims, _ := vdc.ClaimsMap(cp)
+	cpClaims["jti"] = "jti_dir_cp_1"
+	cpClaims["exp"] = exp
+	cpToken, err := vdc.IssueSDJWT(userPriv, cpClaims, vdc.IssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueSDJWT(cp): %v", err)
+	}
+
+	session := &negotiate.NegotiatedSession{
+		Version:   schema.SpecVersion,
+		AP2Locked: true,
+	}
+	guard := ap2bridge.NewRedemptionGuard()
+	in := ap2bridge.CompletionInput{
+		PreviousSession: session,
+		CurrentSession:  session,
+		Checkout:        chk,
+		AP2: &ap2bridge.AP2CheckoutBlock{
+			CheckoutMandate: ccToken,
+			PaymentMandate:  cpToken,
+		},
+		UserPublicKey:      userJWK,
+		ExpectedMerchantID: merchantID,
+		VerifyOptions: verify.VerifyOptions{
+			Clock: func() time.Time { return now.Add(time.Minute) },
+		},
+		RecordRedemption: guard.RecordRedemption,
+	}
+
+	// Tampered checkout payload must fail before RecordRedemption is invoked.
+	tamperedIn := in
+	tamperedIn.CheckoutPayload = []byte(`{"id":"chk_dir_bridge","currency":"USD","totals":[{"type":"total","amount":1}]}`)
+	if _, err := ap2bridge.VerifyCompletion(t.Context(), tamperedIn); !errors.Is(err, verify.ErrCheckoutDigestMismatch) {
+		t.Fatalf("tampered payload: got %v, want verify.ErrCheckoutDigestMismatch", err)
+	}
+
+	summary, err := ap2bridge.VerifyCompletion(t.Context(), in)
+	if err != nil {
+		t.Fatalf("VerifyCompletion(Direct) failed: %v", err)
+	}
+	if summary.Mode != "direct" || summary.Total.AmountMinor != 4200 {
+		t.Fatalf("unexpected direct summary: %+v", summary)
+	}
+
+	// Direct replay must also be blocked by RedemptionGuard.
+	if _, err := ap2bridge.VerifyCompletion(t.Context(), in); !errors.Is(err, ap2bridge.ErrReplayDetected) {
+		t.Fatalf("direct replay: got %v, want ErrReplayDetected", err)
+	}
+}
+
+func TestCheckoutAndPaymentReceiptsRoundTripAndRawHelpers(t *testing.T) {
+	t.Parallel()
+
+	fx := newAutonomousBridgeFixture(t, 25000)
+	chk, req := fx.buildClosedCompletion(t, "chk_rcpt", "jti_cc_rcpt", "jti_cp_rcpt", 19900)
+
+	summary, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+		PreviousSession:    fx.session,
+		CurrentSession:     fx.session,
+		Checkout:           chk,
+		CompleteRequest:    req,
+		UserPublicKey:      fx.userJWK,
+		AgentPublicKey:     fx.agentJWK,
+		ExpectedMerchantID: fx.merchantID,
+		ExpectedAudience:   fx.merchantID,
+		ExpectedNonce:      "nonce-bridge",
+		VerifyOptions: verify.VerifyOptions{
+			Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+		},
+	})
+	if err != nil {
+		t.Fatalf("VerifyCompletion() failed: %v", err)
+	}
+
+	processorPub, processorPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(processor) failed: %v", err)
+	}
+
+	order := schema.Order{
+		UCP:        &schema.UCPMeta{Version: schema.SpecVersion},
+		ID:         "ord_rcpt_1",
+		CheckoutID: chk.ID,
+		Status:     "confirmed",
+		Currency:   "USD",
+		LineItems:  chk.LineItems,
+		Totals:     chk.Totals,
+	}
+	chk.Status = "completed"
+	chk.OrderID = order.ID
+	chk.Order = &order
+
+	signedChkRcpt, err := receipt.SignCheckoutReceipt(fx.merchantPriv, receipt.CheckoutReceipt{
+		ReceiptID:           "rcpt_chk_1",
+		OrderID:             order.ID,
+		MerchantID:          fx.merchantID,
+		CheckoutMandateHash: summary.CheckoutMandateHash,
+		Total:               summary.Total,
+		IssuedAt:            fx.now.Add(2 * time.Minute).Unix(),
+	}, receipt.WithKeyID("merch-1"))
+	if err != nil {
+		t.Fatalf("SignCheckoutReceipt() failed: %v", err)
+	}
+
+	signedPayRcpt, err := receipt.SignPaymentReceipt(processorPriv, receipt.PaymentReceipt{
+		ReceiptID:           "rcpt_pay_1",
+		TransactionID:       "txn_1001",
+		ProcessorID:         "proc.example",
+		PaymentMandateHash:  summary.PaymentMandateHash,
+		CheckoutReceiptHash: receipt.DigestReceipt(signedChkRcpt),
+		Amount:              summary.Amount,
+		Status:              receipt.StatusCaptured,
+		IssuedAt:            fx.now.Add(2 * time.Minute).Unix(),
+	}, receipt.WithKeyID("proc-1"))
+	if err != nil {
+		t.Fatalf("SignPaymentReceipt() failed: %v", err)
+	}
+
+	// Test AttachReceiptsRaw and VerifyReceiptsRaw with nested "order" and custom fields.
+	rawCompleted := []byte(`{
+		"id": "chk_rcpt",
+		"status": "completed",
+		"currency": "USD",
+		"order_id": "ord_rcpt_1",
+		"totals": [{"type": "total", "amount": 19900}],
+		"com.vendor.extra": 12.50,
+		"ap2": {"merchant_authorization": "existing.sig.value"},
+		"order": {
+			"id": "ord_rcpt_1",
+			"status": "confirmed",
+			"currency": "USD",
+			"totals": [{"type": "total", "amount": 19900}],
+			"custom_order_note": "leave-at-door"
+		}
+	}`)
+	rawWithReceipts, err := ap2bridge.AttachReceiptsRaw(rawCompleted, signedChkRcpt, signedPayRcpt)
+	if err != nil {
+		t.Fatalf("AttachReceiptsRaw() failed: %v", err)
+	}
+	if !bytes.Contains(rawWithReceipts, []byte("12.50")) || !bytes.Contains(rawWithReceipts, []byte("leave-at-door")) {
+		t.Fatalf("AttachReceiptsRaw corrupted custom fields: %s", rawWithReceipts)
+	}
+
+	// Verify both top-level "ap2" and nested "order.ap2" contain the receipts while preserving merchant_authorization.
+	topBlock, ok, err := ap2bridge.ExtractAP2BlockFromJSON(rawWithReceipts)
+	if err != nil || !ok || topBlock.MerchantAuthorization != "existing.sig.value" || topBlock.CheckoutReceipt != signedChkRcpt {
+		t.Fatalf("unexpected top-level ap2 block after AttachReceiptsRaw: (%+v, %v, %v)", topBlock, ok, err)
+	}
+	var topMap map[string]json.RawMessage
+	if err := json.Unmarshal(rawWithReceipts, &topMap); err != nil {
+		t.Fatalf("Unmarshal rawWithReceipts failed: %v", err)
+	}
+	orderBlock, ok, err := ap2bridge.ExtractAP2BlockFromJSON(topMap["order"])
+	if err != nil || !ok || orderBlock.CheckoutReceipt != signedChkRcpt || orderBlock.PaymentReceipt != signedPayRcpt {
+		t.Fatalf("unexpected nested order.ap2 block after AttachReceiptsRaw: (%+v, %v, %v)", orderBlock, ok, err)
+	}
+
+	verifiedRaw, err := ap2bridge.VerifyReceiptsRaw(t.Context(), rawWithReceipts, ap2bridge.VerifyReceiptsInput{
+		MerchantPublicKey:           &fx.merchantPriv.PublicKey,
+		ProcessorPublicKey:          processorPub,
+		ExpectedCheckoutMandateHash: summary.CheckoutMandateHash,
+		ExpectedPaymentMandateHash:  summary.PaymentMandateHash,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceiptsRaw() failed: %v", err)
+	}
+	if verifiedRaw.Checkout.OrderID != order.ID || verifiedRaw.Payment.TransactionID != "txn_1001" {
+		t.Fatalf("unexpected verifiedRaw: %+v", verifiedRaw)
+	}
+
+	// Typed AttachReceipts / VerifyReceipts path.
+	if err := ap2bridge.AttachReceipts(chk, &order, signedChkRcpt, signedPayRcpt); err != nil {
+		t.Fatalf("AttachReceipts() failed: %v", err)
+	}
+	block, ok, err := ap2bridge.ExtractAP2Block(chk)
+	if err != nil || !ok || block.MerchantAuthorization == "" {
+		t.Fatalf("expected merchant_authorization preserved after AttachReceipts, got (%+v, %v, %v)", block, ok, err)
+	}
+
+	verified, err := ap2bridge.VerifyReceipts(ap2bridge.VerifyReceiptsInput{
+		Checkout:                    chk,
+		Order:                       &order,
+		MerchantPublicKey:           &fx.merchantPriv.PublicKey,
+		ProcessorPublicKey:          processorPub,
+		ExpectedCheckoutMandateHash: summary.CheckoutMandateHash,
+		ExpectedPaymentMandateHash:  summary.PaymentMandateHash,
+	})
+	if err != nil {
+		t.Fatalf("VerifyReceipts() failed: %v", err)
+	}
+	if verified.Checkout.OrderID != order.ID || verified.Payment.TransactionID != "txn_1001" {
+		t.Fatalf("unexpected verified receipts: %+v", verified)
+	}
+	if verified.CheckoutReceiptHash != receipt.DigestReceipt(signedChkRcpt) {
+		t.Fatalf("CheckoutReceiptHash = %q, want %q", verified.CheckoutReceiptHash, receipt.DigestReceipt(signedChkRcpt))
+	}
+
+	// Tampered mandate hash must fail receipt verification.
+	_, err = ap2bridge.VerifyReceipts(ap2bridge.VerifyReceiptsInput{
+		Checkout:                    chk,
+		Order:                       &order,
+		MerchantPublicKey:           &fx.merchantPriv.PublicKey,
+		ProcessorPublicKey:          processorPub,
+		ExpectedCheckoutMandateHash: "tampered-checkout-mandate-hash",
+		ExpectedPaymentMandateHash:  summary.PaymentMandateHash,
+	})
+	if !errors.Is(err, receipt.ErrMandateHashMismatch) {
+		t.Fatalf("tampered mandate hash: got %v, want receipt.ErrMandateHashMismatch", err)
+	}
+
+	// Mismatched order ID must fail receipt consistency.
+	wrongOrder := order
+	wrongOrder.ID = "ord_other"
+	_, err = ap2bridge.VerifyReceipts(ap2bridge.VerifyReceiptsInput{
+		Order:                       &wrongOrder,
+		MerchantPublicKey:           &fx.merchantPriv.PublicKey,
+		ProcessorPublicKey:          processorPub,
+		ExpectedCheckoutMandateHash: summary.CheckoutMandateHash,
+		ExpectedPaymentMandateHash:  summary.PaymentMandateHash,
+	})
+	if !errors.Is(err, ap2bridge.ErrReceiptOrderMismatch) {
+		t.Fatalf("wrong order ID: got %v, want ErrReceiptOrderMismatch", err)
+	}
+
+	// PaymentReceipt.Amount != CheckoutReceipt.Total must fail receipt consistency.
+	mismatchedPayRcpt, err := receipt.SignPaymentReceipt(processorPriv, receipt.PaymentReceipt{
+		ReceiptID:           "rcpt_pay_mismatch",
+		TransactionID:       "txn_1002",
+		ProcessorID:         "proc.example",
+		PaymentMandateHash:  summary.PaymentMandateHash,
+		CheckoutReceiptHash: receipt.DigestReceipt(signedChkRcpt),
+		Amount:              mandate.Money{AmountMinor: summary.Amount.AmountMinor - 100, Currency: summary.Amount.Currency},
+		Status:              receipt.StatusCaptured,
+		IssuedAt:            fx.now.Add(2 * time.Minute).Unix(),
+	}, receipt.WithKeyID("proc-1"))
+	if err != nil {
+		t.Fatalf("SignPaymentReceipt(mismatch) failed: %v", err)
+	}
+	_, err = ap2bridge.VerifyReceipts(ap2bridge.VerifyReceiptsInput{
+		Order: &order,
+		AP2: &ap2bridge.AP2CheckoutBlock{
+			CheckoutReceipt: signedChkRcpt,
+			PaymentReceipt:  mismatchedPayRcpt,
+		},
+		MerchantPublicKey:           &fx.merchantPriv.PublicKey,
+		ProcessorPublicKey:          processorPub,
+		ExpectedCheckoutMandateHash: summary.CheckoutMandateHash,
+		ExpectedPaymentMandateHash:  summary.PaymentMandateHash,
+	})
+	if !errors.Is(err, ap2bridge.ErrReceiptOrderMismatch) {
+		t.Fatalf("mismatched payment receipt amount: got %v, want ErrReceiptOrderMismatch", err)
+	}
+
+	// Order.Totals disagreeing with CheckoutReceipt.Total must fail receipt consistency.
+	wrongOrderTotal := order
+	wrongOrderTotal.Totals = []schema.Total{{Type: "total", Amount: summary.Total.AmountMinor + 500}}
+	_, err = ap2bridge.VerifyReceipts(ap2bridge.VerifyReceiptsInput{
+		Order:                       &wrongOrderTotal,
+		MerchantPublicKey:           &fx.merchantPriv.PublicKey,
+		ProcessorPublicKey:          processorPub,
+		ExpectedCheckoutMandateHash: summary.CheckoutMandateHash,
+		ExpectedPaymentMandateHash:  summary.PaymentMandateHash,
+	})
+	if !errors.Is(err, ap2bridge.ErrReceiptOrderMismatch) {
+		t.Fatalf("wrong order total: got %v, want ErrReceiptOrderMismatch", err)
+	}
+
+	// Order.Currency disagreeing with CheckoutReceipt.Total.Currency must fail receipt consistency.
+	wrongOrderCurr := order
+	wrongOrderCurr.Currency = "EUR"
+	_, err = ap2bridge.VerifyReceipts(ap2bridge.VerifyReceiptsInput{
+		Order:                       &wrongOrderCurr,
+		MerchantPublicKey:           &fx.merchantPriv.PublicKey,
+		ProcessorPublicKey:          processorPub,
+		ExpectedCheckoutMandateHash: summary.CheckoutMandateHash,
+		ExpectedPaymentMandateHash:  summary.PaymentMandateHash,
+	})
+	if !errors.Is(err, ap2bridge.ErrReceiptOrderMismatch) {
+		t.Fatalf("wrong order currency: got %v, want ErrReceiptOrderMismatch", err)
+	}
+
+	// Checkout.Totals disagreeing with CheckoutReceipt.Total (when Order is nil) must fail receipt consistency.
+	chkNoOrder := *chk
+	chkNoOrder.Order = nil
+	chkNoOrder.Totals = []schema.Total{{Type: "total", Amount: summary.Total.AmountMinor + 250}}
+	_, err = ap2bridge.VerifyReceipts(ap2bridge.VerifyReceiptsInput{
+		Checkout:                    &chkNoOrder,
+		MerchantPublicKey:           &fx.merchantPriv.PublicKey,
+		ProcessorPublicKey:          processorPub,
+		ExpectedCheckoutMandateHash: summary.CheckoutMandateHash,
+		ExpectedPaymentMandateHash:  summary.PaymentMandateHash,
+	})
+	if !errors.Is(err, ap2bridge.ErrReceiptOrderMismatch) {
+		t.Fatalf("wrong checkout total: got %v, want ErrReceiptOrderMismatch", err)
+	}
+
+	// Checkout.Currency disagreeing with CheckoutReceipt.Total.Currency must fail receipt consistency.
+	chkWrongCurr := *chk
+	chkWrongCurr.Order = nil
+	chkWrongCurr.Totals = []schema.Total{{Type: "total", Amount: summary.Total.AmountMinor}}
+	chkWrongCurr.Currency = "GBP"
+	_, err = ap2bridge.VerifyReceipts(ap2bridge.VerifyReceiptsInput{
+		Checkout:                    &chkWrongCurr,
+		MerchantPublicKey:           &fx.merchantPriv.PublicKey,
+		ProcessorPublicKey:          processorPub,
+		ExpectedCheckoutMandateHash: summary.CheckoutMandateHash,
+		ExpectedPaymentMandateHash:  summary.PaymentMandateHash,
+	})
+	if !errors.Is(err, ap2bridge.ErrReceiptOrderMismatch) {
+		t.Fatalf("wrong checkout currency: got %v, want ErrReceiptOrderMismatch", err)
+	}
+}
+
+func TestRedemptionGuardBoundedEvictionZeroValueLeaseExpiryAndMultiTenant(t *testing.T) {
+	t.Parallel()
+
+	// 1. Zero-value &RedemptionGuard{} works out of the box with default bound.
+	var zeroGuard ap2bridge.RedemptionGuard
+	s1 := &verify.VerifiedSummary{
+		ClosedCheckoutJTI:    "zero_cc_1",
+		ClosedPaymentJTI:     "zero_cp_1",
+		CheckoutMandateHash:  "zero_ch_1",
+		PaymentMandateHash:   "zero_ph_1",
+		OpenPaymentJTI:       "zero_op_1",
+		OpenPaymentMaxAmount: mandate.Money{AmountMinor: 1000, Currency: "USD"},
+		Amount:               mandate.Money{AmountMinor: 600, Currency: "USD"},
+	}
+	if err := zeroGuard.RecordRedemption(t.Context(), s1); err != nil {
+		t.Fatalf("zeroGuard first redemption failed: %v", err)
+	}
+	if err := zeroGuard.RecordRedemption(t.Context(), s1); !errors.Is(err, ap2bridge.ErrReplayDetected) {
+		t.Fatalf("zeroGuard replay: got %v, want ErrReplayDetected", err)
+	}
+	s2 := &verify.VerifiedSummary{
+		ClosedCheckoutJTI:    "zero_cc_2",
+		ClosedPaymentJTI:     "zero_cp_2",
+		OpenPaymentJTI:       "zero_op_1",
+		OpenPaymentMaxAmount: mandate.Money{AmountMinor: 1000, Currency: "USD"},
+		Amount:               mandate.Money{AmountMinor: 500, Currency: "USD"},
+	}
+	if err := zeroGuard.RecordRedemption(t.Context(), s2); !errors.Is(err, ap2bridge.ErrCumulativeBudgetExceeded) {
+		t.Fatalf("zeroGuard budget overflow: got %v, want ErrCumulativeBudgetExceeded", err)
+	}
+
+	// 2. Bounded guard fails closed when full of unexpired entries and purges only after expiry.
+	now := time.Unix(1750000000, 0).UTC()
+	guard := ap2bridge.NewRedemptionGuard(
+		ap2bridge.WithMaxRedemptions(2),
+		ap2bridge.WithClock(func() time.Time { return now }),
+		ap2bridge.WithDefaultTTL(1*time.Hour),
+	)
+	rec := func(id string, openKey string, spend, maxCap int64, exp time.Time) *verify.VerifiedSummary {
+		return &verify.VerifiedSummary{
+			ClosedCheckoutJTI:       "cc_" + id,
+			ClosedPaymentJTI:        "cp_" + id,
+			CheckoutMandateHash:     "ch_" + id,
+			PaymentMandateHash:      "ph_" + id,
+			ClosedCheckoutExpiresAt: exp,
+			ClosedPaymentExpiresAt:  exp,
+			OpenPaymentExpiresAt:    exp,
+			OpenPaymentJTI:          openKey,
+			OpenPaymentMaxAmount:    mandate.Money{AmountMinor: maxCap, Currency: "USD"},
+			Amount:                  mandate.Money{AmountMinor: spend, Currency: "USD"},
+		}
+	}
+
+	exp1 := now.Add(10 * time.Minute)
+	exp2 := now.Add(30 * time.Minute)
+	r1 := rec("1", "op_1", 700, 1000, exp1)
+	r2 := rec("2", "op_2", 700, 1000, exp2)
+	r3 := rec("3", "op_3", 700, 1000, exp2)
+
+	if err := guard.RecordRedemption(t.Context(), r1); err != nil {
+		t.Fatalf("r1 failed: %v", err)
+	}
+	if err := guard.RecordRedemption(t.Context(), r2); err != nil {
+		t.Fatalf("r2 failed: %v", err)
+	}
+	// At capacity 2, both r1 and r2 are retained and rejected on replay.
+	if err := guard.RecordRedemption(t.Context(), r1); !errors.Is(err, ap2bridge.ErrReplayDetected) {
+		t.Fatalf("r1 before expiry: got %v, want ErrReplayDetected", err)
+	}
+	if err := guard.RecordRedemption(t.Context(), r2); !errors.Is(err, ap2bridge.ErrReplayDetected) {
+		t.Fatalf("r2 before expiry: got %v, want ErrReplayDetected", err)
+	}
+
+	// Inserting r3 while r1 and r2 are still unexpired MUST fail closed with ErrCapacityExceeded!
+	if err := guard.RecordRedemption(t.Context(), r3); !errors.Is(err, ap2bridge.ErrCapacityExceeded) {
+		t.Fatalf("r3 when full of unexpired entries: got %v, want ErrCapacityExceeded", err)
+	}
+
+	// Advance clock past r1's expiry (+ skew margin): r1 purges via min-heap so r3 succeeds while r2 remains active.
+	now = exp1.Add(10 * time.Minute)
+	if err := guard.RecordRedemption(t.Context(), r3); err != nil {
+		t.Fatalf("r3 after r1 expired failed: %v", err)
+	}
+	if err := guard.RecordRedemption(t.Context(), r2); !errors.Is(err, ap2bridge.ErrReplayDetected) {
+		t.Fatalf("r2 still unexpired: got %v, want ErrReplayDetected", err)
+	}
+
+	// 3. Two-phase Reserve / Release rolls back JTI and spend cleanly, and tenantIDs are isolated.
+	resGuard := ap2bridge.NewRedemptionGuard(
+		ap2bridge.WithClock(func() time.Time { return now }),
+	)
+	resA, err := resGuard.Reserve(t.Context(), "tenant-a", rec("resA", "op_shared", 600, 1000, exp2), 30*time.Second)
+	if err != nil {
+		t.Fatalf("Reserve(A): %v", err)
+	}
+	resB, err := resGuard.Reserve(t.Context(), "tenant-a", rec("resB", "op_shared", 400, 1000, exp2), 30*time.Second)
+	if err != nil {
+		t.Fatalf("Reserve(B): %v", err)
+	}
+	// Different tenant can reserve the exact same JTI/openKey independently.
+	resOtherTenant, err := resGuard.Reserve(t.Context(), "tenant-b", rec("resA", "op_shared", 600, 1000, exp2), 30*time.Second)
+	if err != nil {
+		t.Fatalf("Reserve(tenant-b): %v", err)
+	}
+	if err := resOtherTenant.Commit(t.Context()); err != nil {
+		t.Fatalf("Commit(tenant-b): %v", err)
+	}
+
+	// Budget on tenant-a is now 1000/1000, so C must fail.
+	if _, err := resGuard.Reserve(t.Context(), "tenant-a", rec("resC", "op_shared", 100, 1000, exp2), 30*time.Second); !errors.Is(err, ap2bridge.ErrCumulativeBudgetExceeded) {
+		t.Fatalf("Reserve(C while full): got %v, want ErrCumulativeBudgetExceeded", err)
+	}
+	// Release A (failed downstream settlement) and commit B: 600 is freed, B's 400 remains spent.
+	if err := resA.Release(t.Context()); err != nil {
+		t.Fatalf("Release(A): %v", err)
+	}
+	if err := resB.Commit(t.Context()); err != nil {
+		t.Fatalf("Commit(B): %v", err)
+	}
+	if err := resB.Release(t.Context()); err != nil { // no-op after Commit
+		t.Fatalf("Release(B after Commit): %v", err)
+	}
+
+	// A can now be retried with a 15s leaseTTL; let it expire without committing!
+	resA2, err := resGuard.Reserve(t.Context(), "tenant-a", rec("resA", "op_shared", 600, 1000, exp2), 15*time.Second)
+	if err != nil {
+		t.Fatalf("Reserve(A retry after Release): %v", err)
+	}
+	// Advance clock past A2's 15s leaseTTL (still well before B's mandate exp2).
+	now = now.Add(20 * time.Second)
+	// Stale Commit on expired A2 must fail with ErrLeaseExpired.
+	if err := resA2.Commit(t.Context()); !errors.Is(err, ap2bridge.ErrLeaseExpired) {
+		t.Fatalf("stale Commit(A2) after lease expiry: got %v, want ErrLeaseExpired", err)
+	}
+	// A2's 600 pending spend expired, while B's 400 committed spend remains!
+	if _, err := resGuard.Reserve(t.Context(), "tenant-a", rec("resD", "op_shared", 601, 1000, exp2), 30*time.Second); !errors.Is(err, ap2bridge.ErrCumulativeBudgetExceeded) {
+		t.Fatalf("Reserve(D 601 with B committed 400): got %v, want ErrCumulativeBudgetExceeded", err)
+	}
+	resA3, err := resGuard.Reserve(t.Context(), "tenant-a", rec("resA", "op_shared", 600, 1000, exp2), 30*time.Second)
+	if err != nil {
+		t.Fatalf("Reserve(A3 after lease expiry): %v", err)
+	}
+	if err := resA3.Commit(t.Context()); err != nil {
+		t.Fatalf("Commit(A3): %v", err)
+	}
+	// B remains committed and cannot be replayed.
+	if _, err := resGuard.Reserve(t.Context(), "tenant-a", rec("resB", "op_shared", 100, 1000, exp2), 30*time.Second); !errors.Is(err, ap2bridge.ErrReplayDetected) {
+		t.Fatalf("Reserve(B replay after Commit): got %v, want ErrReplayDetected", err)
+	}
+}
+
+func TestRedemptionGuardMinHeapEvictionAt16384Entries(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1750000000, 0).UTC()
+	guard := ap2bridge.NewRedemptionGuard(
+		ap2bridge.WithClock(func() time.Time { return now }),
+	)
+
+	// Fill all DefaultMaxRedemptions (16,384) entries with staggered expirations.
+	for i := range ap2bridge.DefaultMaxRedemptions {
+		exp := now.Add(time.Duration(i+1) * time.Minute)
+		if i < 100 {
+			// Give first 100 entries the earliest expiry (1m + 5m skew = 6m).
+			exp = now.Add(1 * time.Minute)
+		}
+		lease, err := guard.Reserve(t.Context(), "tenant-heap", &verify.VerifiedSummary{
+			ClosedCheckoutJTI:       "cc_" + strconv.Itoa(i),
+			ClosedPaymentJTI:        "cp_" + strconv.Itoa(i),
+			CheckoutMandateHash:     "ch_" + strconv.Itoa(i),
+			PaymentMandateHash:      "ph_" + strconv.Itoa(i),
+			ClosedCheckoutExpiresAt: exp,
+			ClosedPaymentExpiresAt:  exp,
+		}, 30*time.Second)
+		if err != nil {
+			t.Fatalf("Reserve(%d) failed: %v", i, err)
+		}
+		if err := lease.Commit(t.Context()); err != nil {
+			t.Fatalf("Commit(%d) failed: %v", i, err)
+		}
+	}
+
+	// Table is full of 16,384 active entries; next Reserve must fail closed in O(1) via min-heap peek.
+	if _, err := guard.Reserve(t.Context(), "tenant-heap", &verify.VerifiedSummary{
+		ClosedCheckoutJTI:       "cc_overflow",
+		ClosedPaymentJTI:        "cp_overflow",
+		ClosedCheckoutExpiresAt: now.Add(10 * time.Minute),
+		ClosedPaymentExpiresAt:  now.Add(10 * time.Minute),
+	}, 30*time.Second); !errors.Is(err, ap2bridge.ErrCapacityExceeded) {
+		t.Fatalf("overflow at 16384: got %v, want ErrCapacityExceeded", err)
+	}
+
+	// Advance clock past the 100 earliest-expiring entries (1m + 5m skew margin = 6m).
+	now = now.Add(7 * time.Minute)
+
+	// New entries now succeed as the min-heap evicts only the expired entries in O(log N).
+	for i := range 100 {
+		lease, err := guard.Reserve(t.Context(), "tenant-heap", &verify.VerifiedSummary{
+			ClosedCheckoutJTI:       "cc_new_" + strconv.Itoa(i),
+			ClosedPaymentJTI:        "cp_new_" + strconv.Itoa(i),
+			CheckoutMandateHash:     "ch_new_" + strconv.Itoa(i),
+			PaymentMandateHash:      "ph_new_" + strconv.Itoa(i),
+			ClosedCheckoutExpiresAt: now.Add(30 * time.Minute),
+			ClosedPaymentExpiresAt:  now.Add(30 * time.Minute),
+		}, 30*time.Second)
+		if err != nil {
+			t.Fatalf("Reserve(new %d) after min-heap eviction failed: %v", i, err)
+		}
+		if err := lease.Commit(t.Context()); err != nil {
+			t.Fatalf("Commit(new %d) failed: %v", i, err)
+		}
+	}
+
+	// Unexpired entry 16383 must still be retained and reject replay.
+	if _, err := guard.Reserve(t.Context(), "tenant-heap", &verify.VerifiedSummary{
+		ClosedCheckoutJTI:       "cc_" + strconv.Itoa(ap2bridge.DefaultMaxRedemptions-1),
+		ClosedPaymentJTI:        "cp_" + strconv.Itoa(ap2bridge.DefaultMaxRedemptions-1),
+		ClosedCheckoutExpiresAt: now.Add(30 * time.Minute),
+		ClosedPaymentExpiresAt:  now.Add(30 * time.Minute),
+	}, 30*time.Second); !errors.Is(err, ap2bridge.ErrReplayDetected) {
+		t.Fatalf("unexpired entry replay check: got %v, want ErrReplayDetected", err)
+	}
+}
+
+func TestConvertersAndMapVerificationError(t *testing.T) {
+	t.Parallel()
+
+	// Money converters
+	ap2M, err := ap2bridge.ToAP2Money(schema.Money{Amount: 1299, Currency: "USD"})
+	if err != nil || ap2M.AmountMinor != 1299 || ap2M.Currency != "USD" {
+		t.Fatalf("ToAP2Money valid = (%+v, %v)", ap2M, err)
+	}
+	if back := ap2bridge.FromAP2Money(ap2M); back.Amount != 1299 || back.Currency != "USD" {
+		t.Fatalf("FromAP2Money = %+v", back)
+	}
+	if _, err := ap2bridge.ToAP2Money(schema.Money{Amount: -1, Currency: "USD"}); !errors.Is(err, mandate.ErrInvalidMandate) {
+		t.Fatalf("ToAP2Money negative: got %v, want ErrInvalidMandate", err)
+	}
+	if _, err := ap2bridge.ToAP2Money(schema.Money{Amount: 100, Currency: "usd"}); !errors.Is(err, mandate.ErrInvalidMandate) {
+		t.Fatalf("ToAP2Money bad currency: got %v, want ErrInvalidMandate", err)
+	}
+
+	// JWK <-> SigningKey converters (EC P-256 and Ed25519)
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(P256): %v", err)
+	}
+	ecSK, err := signing.ECDSAPublicKeyToJWK("ec-1", &ecPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK: %v", err)
+	}
+	ecJWK, err := ap2bridge.SigningKeyToJWK(ecSK)
+	if err != nil || ecJWK.Kid != "ec-1" || ecJWK.Alg != "ES256" {
+		t.Fatalf("SigningKeyToJWK(EC) = (%+v, %v)", ecJWK, err)
+	}
+	ecRoundTrip, err := ap2bridge.JWKToSigningKey(ecJWK)
+	if err != nil || ecRoundTrip.Kid != "ec-1" || ecRoundTrip.Alg != "ES256" {
+		t.Fatalf("JWKToSigningKey(EC) = (%+v, %v)", ecRoundTrip, err)
+	}
+
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(Ed25519): %v", err)
+	}
+	edJWK, err := vdc.JWKFromPublicKey(edPub)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey(Ed25519): %v", err)
+	}
+	edJWK.Kid = "ed-1"
+	edSK, err := ap2bridge.JWKToSigningKey(edJWK)
+	if err != nil || edSK.Alg != "EdDSA" || edSK.Kty != "OKP" {
+		t.Fatalf("JWKToSigningKey(Ed25519) = (%+v, %v)", edSK, err)
+	}
+	if backJWK, err := ap2bridge.SigningKeyToJWK(edSK); err != nil || !backJWK.Equal(edJWK) {
+		t.Fatalf("SigningKeyToJWK(Ed25519) = (%+v, %v)", backJWK, err)
+	}
+
+	// JWK converter error paths
+	if _, err := ap2bridge.JWKToSigningKey(nil); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("JWKToSigningKey(nil): got %v", err)
+	}
+	if _, err := ap2bridge.SigningKeyToJWK(discovery.SigningKey{Kty: "RSA", Kid: "rsa"}); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("SigningKeyToJWK(RSA): got %v", err)
+	}
+	badAlgSK := ecSK
+	badAlgSK.Alg = "EdDSA"
+	if _, err := ap2bridge.SigningKeyToJWK(badAlgSK); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("SigningKeyToJWK(bad alg): got %v", err)
+	}
+
+	// PaymentInstrument converter
+	pi1, err := ap2bridge.ToAP2PaymentInstrument(schema.PaymentInstrument{
+		ID:        "pi_1",
+		HandlerID: "handler_1",
+		Type:      "tokenized_card",
+		Token:     "tok_abc",
+	})
+	if err != nil || pi1.ID != "pi_1" || pi1.Token != "tok_abc" {
+		t.Fatalf("ToAP2PaymentInstrument(with ID) = (%+v, %v)", pi1, err)
+	}
+	pi2, err := ap2bridge.ToAP2PaymentInstrument(schema.PaymentInstrument{
+		HandlerID: "handler_fallback",
+		Type:      "card",
+	})
+	if err != nil || pi2.ID != "handler_fallback" {
+		t.Fatalf("ToAP2PaymentInstrument(HandlerID fallback) = (%+v, %v)", pi2, err)
+	}
+	if _, err := ap2bridge.ToAP2PaymentInstrument(schema.PaymentInstrument{Type: "card"}); !errors.Is(err, mandate.ErrInvalidMandate) {
+		t.Fatalf("ToAP2PaymentInstrument(missing ID): got %v, want ErrInvalidMandate", err)
+	}
+
+	// MapVerificationError HTTP status checks
+	for _, tc := range []struct {
+		err        error
+		wantStatus int
+	}{
+		{ap2bridge.ErrCapacityExceeded, http.StatusServiceUnavailable},
+		{ap2bridge.ErrReplayDetected, http.StatusConflict},
+		{ap2bridge.ErrLeaseExpired, http.StatusConflict},
+		{negotiate.ErrAP2SessionLockViolation, http.StatusConflict},
+		{ap2bridge.ErrCumulativeBudgetExceeded, http.StatusUnprocessableEntity},
+		{ap2bridge.ErrAP2NotNegotiated, http.StatusBadRequest},
+		{ap2bridge.ErrMissingAP2Block, http.StatusBadRequest},
+		{ap2bridge.ErrKeyNotFound, http.StatusUnauthorized},
+		{verify.ErrCheckoutDigestMismatch, http.StatusUnprocessableEntity},
+		{verify.ErrSignatureInvalid, http.StatusUnauthorized},
+	} {
+		mapped := ap2bridge.MapVerificationError(tc.err)
+		if !errors.Is(mapped, tc.err) {
+			t.Fatalf("MapVerificationError(%v) broke errors.Is chain", tc.err)
+		}
+		if got := transport.HTTPStatusForError(mapped); got != tc.wantStatus {
+			t.Fatalf("HTTPStatusForError(MapVerificationError(%v)) = %d, want %d", tc.err, got, tc.wantStatus)
+		}
+	}
+	if ap2bridge.MapVerificationError(nil) != nil {
+		t.Fatal("MapVerificationError(nil) must return nil")
+	}
+}
+
+type stubCheckoutService struct {
+	mu           sync.Mutex
+	failComplete error
+	checkouts    map[string]*schema.Checkout
+	completeHits int
+}
+
+func (s *stubCheckoutService) CreateCheckout(_ context.Context, req *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.checkouts == nil {
+		s.checkouts = make(map[string]*schema.Checkout)
+	}
+	chk := &schema.Checkout{
+		ID:       "chk_mw_1",
+		Status:   "ready_for_complete",
+		Currency: "USD",
+		LineItems: []schema.LineItem{
+			{
+				ID:         "li_1",
+				ItemID:     "SKU-1",
+				Title:      "Espresso",
+				Quantity:   1,
+				UnitPrice:  schema.Money{Amount: 5000, Currency: "USD"},
+				TotalPrice: schema.Money{Amount: 5000, Currency: "USD"},
+			},
+		},
+		Totals: []schema.Total{{Type: "total", Amount: 5000}},
+	}
+	if req != nil && len(req.LineItems) > 0 {
+		chk.LineItems[0].ItemID = req.LineItems[0].ItemID
+	}
+	s.checkouts[chk.ID] = chk
+	return chk, nil
+}
+
+func (s *stubCheckoutService) GetCheckout(_ context.Context, id string) (*schema.Checkout, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	chk, ok := s.checkouts[id]
+	if !ok {
+		return nil, transport.ErrNotFound
+	}
+	cp := *chk
+	return &cp, nil
+}
+
+func (s *stubCheckoutService) UpdateCheckout(_ context.Context, id string, _ *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	chk, ok := s.checkouts[id]
+	if !ok {
+		return nil, transport.ErrNotFound
+	}
+	chk.Totals = []schema.Total{{Type: "total", Amount: 5500}}
+	cp := *chk
+	return &cp, nil
+}
+
+func (s *stubCheckoutService) CompleteCheckout(_ context.Context, id string, _ *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.completeHits++
+	if s.failComplete != nil {
+		return nil, s.failComplete
+	}
+	chk := s.checkouts[id]
+	cp := *chk
+	cp.Status = "completed"
+	cp.OrderID = "ord_mw_1"
+	cp.Order = &schema.Order{
+		ID:         "ord_mw_1",
+		CheckoutID: id,
+		Status:     "confirmed",
+		Currency:   "USD",
+		LineItems:  cp.LineItems,
+		Totals:     cp.Totals,
+	}
+	return &cp, nil
+}
+
+func (s *stubCheckoutService) CancelCheckout(_ context.Context, id string) (*schema.Checkout, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	chk := s.checkouts[id]
+	cp := *chk
+	cp.Status = "canceled"
+	return &cp, nil
+}
+
+func newTestProfiles(t *testing.T, withAP2 bool) (*discovery.Profile, *discovery.Profile) {
+	t.Helper()
+	caps := []discovery.Capability{
+		{
+			Name:    schema.CapabilityCheckoutID,
+			Version: schema.SpecVersion,
+			Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+		},
+	}
+	if withAP2 {
+		caps = append(caps, discovery.Capability{
+			Name:    ap2bridge.ExtensionID,
+			Version: schema.SpecVersion,
+			Spec:    "https://ucp.dev/2026-08-25/specification/ap2",
+			Extends: []string{schema.CapabilityCheckoutID},
+		})
+	}
+	merch := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: append([]discovery.Capability(nil), caps...),
+		},
+	}
+	agent := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version:      schema.SpecVersion,
+			Capabilities: caps,
+		},
+	}
+	return merch, agent
+}
+
+func TestWrapCheckoutServiceWithEnvelopeEngine(t *testing.T) {
+	t.Parallel()
+
+	fx := newAutonomousBridgeFixture(t, 25000)
+	_, procPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(proc): %v", err)
+	}
+	procPub := procPriv.Public()
+
+	merchProfAP2, agentProfAP2 := newTestProfiles(t, true)
+	_, agentProfPlain := newTestProfiles(t, false)
+	sessionStore := transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, func() time.Time { return fx.now })
+	redemptionGuard := ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(func() time.Time { return fx.now }))
+	spy := &spyAP2TelemetryHook{}
+
+	svc := &stubCheckoutService{}
+	wrappedSvc, err := ap2bridge.WrapCheckoutService(svc, ap2bridge.CheckoutMiddlewareConfig{
+		MerchantSigner:     fx.merchantPriv,
+		MerchantKeyID:      "merch-mw-1",
+		ExpectedMerchantID: fx.merchantID,
+		ExpectedAudience:   fx.merchantID,
+		TenantID:           fx.merchantID,
+		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+			return fx.userJWK, fx.agentJWK, nil
+		},
+		IssueReceipts: func(_ context.Context, _ []byte, summary *verify.VerifiedSummary) (string, string, error) {
+			chkRcpt, err := receipt.SignCheckoutReceipt(fx.merchantPriv, receipt.CheckoutReceipt{
+				ReceiptID:           "rcpt_mw_chk",
+				OrderID:             "ord_mw_1",
+				MerchantID:          fx.merchantID,
+				CheckoutMandateHash: summary.CheckoutMandateHash,
+				Total:               summary.Total,
+				IssuedAt:            fx.now.Add(2 * time.Minute).Unix(),
+			}, receipt.WithKeyID("merch-mw-1"))
+			if err != nil {
+				return "", "", err
+			}
+			payRcpt, err := receipt.SignPaymentReceipt(procPriv, receipt.PaymentReceipt{
+				ReceiptID:           "rcpt_mw_pay",
+				TransactionID:       "txn_mw_1",
+				ProcessorID:         "proc.example",
+				PaymentMandateHash:  summary.PaymentMandateHash,
+				CheckoutReceiptHash: receipt.DigestReceipt(chkRcpt),
+				Amount:              summary.Amount,
+				Status:              receipt.StatusCaptured,
+				IssuedAt:            fx.now.Add(2 * time.Minute).Unix(),
+			}, receipt.WithKeyID("proc-mw-1"))
+			return chkRcpt, payRcpt, err
+		},
+		RedemptionStore:      redemptionGuard,
+		CheckoutSessionStore: sessionStore,
+		VerifyOptions: verify.VerifyOptions{
+			Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+		},
+		Telemetry: spy,
+	})
+	if err != nil {
+		t.Fatalf("WrapCheckoutService() failed: %v", err)
+	}
+
+	wrapper := transport.NewServiceWrapperFromHandlers(
+		transport.Handlers{Checkout: wrappedSvc},
+		transport.WithMerchantProfile(merchProfAP2),
+		transport.WithMerchantURL(fx.merchantID),
+		transport.WithCheckoutSessionStore(sessionStore),
+		transport.WithClock(func() time.Time { return fx.now }),
+		transport.WithAgentProfileResolver(func(_ context.Context, u string) (*discovery.Profile, error) {
+			if strings.Contains(u, "plain") {
+				return agentProfPlain, nil
+			}
+			return agentProfAP2, nil
+		}),
+	)
+
+	ap2Meta := transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/ap2"`}
+	plainMeta := transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/plain"`}
+
+	// 1. Non-AP2 CreateCheckout passes through unsigned; unsolicited "ap2" is rejected with 400 ErrAP2NotNegotiated.
+	plainRes, err := wrapper.CreateCheckout(t.Context(), plainMeta, &schema.CreateCheckoutRequest{
+		Currency:  "USD",
+		LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+	})
+	if err != nil {
+		t.Fatalf("plain CreateCheckout failed: %v", err)
+	}
+	if block, ok, _ := ap2bridge.ExtractAP2Block(plainRes.Value); ok && block.MerchantAuthorization != "" {
+		t.Fatalf("non-AP2 CreateCheckout should not be signed, got %+v", block)
+	}
+
+	unsolicitedReq := &schema.CompleteCheckoutRequest{}
+	_ = schema.EncodeExtension(&unsolicitedReq.Extensions, ap2bridge.AP2BlockKey, ap2bridge.AP2CheckoutBlock{CheckoutMandate: "fake"})
+	if _, err := wrapper.CompleteCheckout(t.Context(), plainMeta, plainRes.Value.ID, unsolicitedReq); !errors.Is(err, ap2bridge.ErrAP2NotNegotiated) || transport.HTTPStatusForError(err) != http.StatusBadRequest {
+		t.Fatalf("unsolicited ap2 in plain CompleteCheckout: got err=%v (status=%d), want 400 ErrAP2NotNegotiated", err, transport.HTTPStatusForError(err))
+	}
+
+	// Non-AP2 CompleteCheckout without "ap2" succeeds cleanly.
+	if _, err := wrapper.CompleteCheckout(t.Context(), plainMeta, plainRes.Value.ID, &schema.CompleteCheckoutRequest{}); err != nil {
+		t.Fatalf("plain CompleteCheckout failed: %v", err)
+	}
+
+	// 2. AP2 CreateCheckout + UpdateCheckout populate "ucp" before SignCheckout so merchant_authorization stays valid through EnvelopeEngine!
+	created, err := wrapper.CreateCheckout(t.Context(), ap2Meta, &schema.CreateCheckoutRequest{
+		Currency:  "USD",
+		LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+	})
+	if err != nil {
+		t.Fatalf("AP2 CreateCheckout failed: %v", err)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(&fx.merchantPriv.PublicKey, created.RawBody); err != nil {
+		t.Fatalf("CreateCheckout RawBody failed VerifyMerchantAuthorizationRaw (ucp spliced before signing?): %v", err)
+	}
+
+	updated, err := wrapper.UpdateCheckout(t.Context(), ap2Meta, created.Value.ID, &schema.UpdateCheckoutRequest{})
+	if err != nil {
+		t.Fatalf("AP2 UpdateCheckout failed: %v", err)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(&fx.merchantPriv.PublicKey, updated.RawBody); err != nil {
+		t.Fatalf("UpdateCheckout RawBody failed VerifyMerchantAuthorizationRaw: %v", err)
+	}
+	digest, err := ap2bridge.CheckoutDigest(updated.RawBody)
+	if err != nil {
+		t.Fatalf("CheckoutDigest(updated) failed: %v", err)
+	}
+
+	// 3. Downstream error during CompleteCheckout rolls back RedemptionStore lease, allowing retry!
+	completeReq := fx.buildClosedCompletionForDigest(t, updated.Value.ID, digest, "jti_mw_cc_1", "jti_mw_cp_1", 5500, fx.now.Unix(), fx.now.Add(1*time.Hour).Unix())
+	svc.mu.Lock()
+	svc.failComplete = errors.New("upstream gateway timeout")
+	svc.mu.Unlock()
+	if _, err := wrapper.CompleteCheckout(t.Context(), ap2Meta, updated.Value.ID, completeReq); err == nil {
+		t.Fatal("expected downstream CompleteCheckout failure")
+	}
+
+	svc.mu.Lock()
+	svc.failComplete = nil
+	svc.mu.Unlock()
+	completed, err := wrapper.CompleteCheckout(t.Context(), ap2Meta, updated.Value.ID, completeReq)
+	if err != nil {
+		t.Fatalf("retry AP2 CompleteCheckout after rollback failed: %v", err)
+	}
+	block, _, _ := ap2bridge.ExtractAP2Block(completed.Value)
+	if block == nil || block.CheckoutReceipt == "" || block.PaymentReceipt == "" {
+		t.Fatalf("expected attached receipts on completed checkout, got %+v", block)
+	}
+	if _, err := ap2bridge.VerifyReceiptsRaw(t.Context(), completed.RawBody, ap2bridge.VerifyReceiptsInput{
+		MerchantPublicKey:           &fx.merchantPriv.PublicKey,
+		ProcessorPublicKey:          procPub,
+		ExpectedCheckoutMandateHash: vdc.DigestToken(mustAP2Block(t, completeReq).CheckoutMandate),
+		ExpectedPaymentMandateHash:  vdc.DigestToken(mustAP2Block(t, completeReq).PaymentMandate),
+	}); err != nil {
+		t.Fatalf("VerifyReceiptsRaw on completed checkout failed: %v", err)
+	}
+}
+
+func mustAP2Block(t *testing.T, req *schema.CompleteCheckoutRequest) *ap2bridge.AP2CheckoutBlock {
+	t.Helper()
+	var blk ap2bridge.AP2CheckoutBlock
+	ok, err := schema.DecodeExtension(req.Extensions, ap2bridge.AP2BlockKey, &blk)
+	if err != nil || !ok {
+		t.Fatalf("DecodeExtension(ap2): (%v, %v)", ok, err)
+	}
+	return &blk
+}
+
+func TestWrapEnvelopeHandlerRawAP2AndNonAP2(t *testing.T) {
+	t.Parallel()
+
+	fx := newAutonomousBridgeFixture(t, 25000)
+	_, procPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(proc): %v", err)
+	}
+	procPub := procPriv.Public()
+
+	merchProfAP2, agentProfAP2 := newTestProfiles(t, true)
+	_, agentProfPlain := newTestProfiles(t, false)
+	sessionStore := transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, func() time.Time { return fx.now })
+	redemptionGuard := ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(func() time.Time { return fx.now }))
+	spy := &spyAP2TelemetryHook{}
+
+	var downstreamFail atomic.Bool
+	rawBackend := envelopeFunc(func(_ context.Context, env *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+		switch env.Operation {
+		case transport.OpSearchCatalog:
+			return &transport.RawCallResult{
+				StatusCode: http.StatusOK,
+				RawBody:    json.RawMessage(`{"items":[]}`),
+			}, nil
+		case transport.OpCreateCheckout:
+			hdr := http.Header{}
+			hdr.Set("Content-Length", "999")
+			hdr.Set("ETag", `"upstream-etag"`)
+			return &transport.RawCallResult{
+				StatusCode: http.StatusCreated,
+				Headers:    hdr,
+				RawBody:    json.RawMessage(`{"id":"chk_env_1","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":7200}],"custom_merchant_field":42.5}`),
+			}, nil
+		case transport.OpCompleteCheckout:
+			if downstreamFail.Load() {
+				return nil, transport.NewStatusError(http.StatusBadGateway, "upstream_502", "upstream bad gateway", nil)
+			}
+			return &transport.RawCallResult{
+				StatusCode: http.StatusOK,
+				RawBody:    json.RawMessage(`{"id":"chk_env_1","status":"completed","currency":"USD","order_id":"ord_env_1","totals":[{"type":"total","amount":7200}],"order":{"id":"ord_env_1","status":"confirmed","currency":"USD","totals":[{"type":"total","amount":7200}]},"custom_merchant_field":42.5}`),
+			}, nil
+		default:
+			return &transport.RawCallResult{StatusCode: http.StatusOK, RawBody: json.RawMessage(`{"id":"chk_env_1","status":"canceled"}`)}, nil
+		}
+	})
+
+	wrappedEnv, err := ap2bridge.WrapEnvelopeHandler(rawBackend, ap2bridge.CheckoutMiddlewareConfig{
+		MerchantSigner:     fx.merchantPriv,
+		MerchantKeyID:      "merch-env-1",
+		ExpectedMerchantID: fx.merchantID,
+		ExpectedAudience:   fx.merchantID,
+		TenantID:           fx.merchantID,
+		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+			return fx.userJWK, fx.agentJWK, nil
+		},
+		IssueReceipts: func(_ context.Context, _ []byte, summary *verify.VerifiedSummary) (string, string, error) {
+			chkRcpt, err := receipt.SignCheckoutReceipt(fx.merchantPriv, receipt.CheckoutReceipt{
+				ReceiptID:           "rcpt_env_chk",
+				OrderID:             "ord_env_1",
+				MerchantID:          fx.merchantID,
+				CheckoutMandateHash: summary.CheckoutMandateHash,
+				Total:               summary.Total,
+				IssuedAt:            fx.now.Add(2 * time.Minute).Unix(),
+			}, receipt.WithKeyID("merch-env-1"))
+			if err != nil {
+				return "", "", err
+			}
+			payRcpt, err := receipt.SignPaymentReceipt(procPriv, receipt.PaymentReceipt{
+				ReceiptID:           "rcpt_env_pay",
+				TransactionID:       "txn_env_1",
+				ProcessorID:         "proc.example",
+				PaymentMandateHash:  summary.PaymentMandateHash,
+				CheckoutReceiptHash: receipt.DigestReceipt(chkRcpt),
+				Amount:              summary.Amount,
+				Status:              receipt.StatusCaptured,
+				IssuedAt:            fx.now.Add(2 * time.Minute).Unix(),
+			}, receipt.WithKeyID("proc-env-1"))
+			return chkRcpt, payRcpt, err
+		},
+		RedemptionStore:      redemptionGuard,
+		CheckoutSessionStore: sessionStore,
+		VerifyOptions: verify.VerifyOptions{
+			Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+		},
+		Telemetry: spy,
+	})
+	if err != nil {
+		t.Fatalf("WrapEnvelopeHandler() failed: %v", err)
+	}
+
+	wrapper := transport.NewEnvelopeWrapper(
+		wrappedEnv,
+		transport.WithMerchantProfile(merchProfAP2),
+		transport.WithMerchantURL(fx.merchantID),
+		transport.WithCheckoutSessionStore(sessionStore),
+		transport.WithClock(func() time.Time { return fx.now }),
+		transport.WithAgentProfileResolver(func(_ context.Context, u string) (*discovery.Profile, error) {
+			if strings.Contains(u, "plain") {
+				return agentProfPlain, nil
+			}
+			return agentProfAP2, nil
+		}),
+	)
+
+	// Non-checkout operations pass through untouched.
+	catRes, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+		Operation: transport.OpSearchCatalog,
+		Meta:      transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/ap2"`},
+	})
+	if err != nil || !bytes.Contains(catRes.RawBody, []byte(`"items"`)) {
+		t.Fatalf("SearchCatalog passthrough: (%+v, %v)", catRes, err)
+	}
+
+	// Non-AP2 session passes through unsigned and rejects unsolicited "ap2".
+	plainRes, err := wrapper.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+		Operation:  transport.OpCreateCheckout,
+		Meta:       transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/plain"`},
+		RawRequest: json.RawMessage(`{"currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}]}`),
+	})
+	if err != nil {
+		t.Fatalf("plain envelope CreateCheckout failed: %v", err)
+	}
+	if _, ok, _ := ap2bridge.ExtractAP2BlockFromJSON(plainRes.RawBody); ok {
+		t.Fatal("non-AP2 envelope CreateCheckout must not attach ap2")
+	}
+
+	if _, err := wrapper.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+		Operation:  transport.OpCompleteCheckout,
+		ResourceID: "chk_env_1",
+		Meta:       transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/plain"`},
+		RawRequest: json.RawMessage(`{"ap2":{"checkout_mandate":"fake"}}`),
+	}); !errors.Is(err, ap2bridge.ErrAP2NotNegotiated) {
+		t.Fatalf("unsolicited ap2 on non-AP2 envelope: got %v, want ErrAP2NotNegotiated", err)
+	}
+
+	// AP2 CreateCheckout splices "ucp" before SignCheckoutRaw, strips invalidated headers, and preserves custom_merchant_field.
+	ap2Res, err := wrapper.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+		Operation:  transport.OpCreateCheckout,
+		Meta:       transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/ap2"`},
+		RawRequest: json.RawMessage(`{"currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}]}`),
+	})
+	if err != nil {
+		t.Fatalf("AP2 envelope CreateCheckout failed: %v", err)
+	}
+	if !bytes.Contains(ap2Res.RawBody, []byte("42.5")) {
+		t.Fatalf("expected custom_merchant_field 42.5 preserved, got %s", ap2Res.RawBody)
+	}
+	if ap2Res.Headers.Get("Content-Length") != "" || ap2Res.Headers.Get("ETag") != "" {
+		t.Fatalf("expected invalidated Content-Length and ETag stripped, got %+v", ap2Res.Headers)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(&fx.merchantPriv.PublicKey, ap2Res.RawBody); err != nil {
+		t.Fatalf("AP2 envelope CreateCheckout signature failed: %v", err)
+	}
+
+	digest, err := ap2bridge.CheckoutDigest(ap2Res.RawBody)
+	if err != nil {
+		t.Fatalf("CheckoutDigest: %v", err)
+	}
+	compReq := fx.buildClosedCompletionForDigest(t, "chk_env_1", digest, "jti_env_cc_1", "jti_env_cp_1", 7200, fx.now.Unix(), fx.now.Add(1*time.Hour).Unix())
+	compBytes, err := json.Marshal(compReq)
+	if err != nil {
+		t.Fatalf("Marshal compReq: %v", err)
+	}
+
+	// Upstream 502 releases RedemptionStore lease so retry succeeds!
+	downstreamFail.Store(true)
+	if _, err := wrapper.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+		Operation:  transport.OpCompleteCheckout,
+		ResourceID: "chk_env_1",
+		Meta:       transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/ap2"`},
+		RawRequest: compBytes,
+	}); transport.HTTPStatusForError(err) != http.StatusBadGateway {
+		t.Fatalf("upstream 502 err = %v (status=%d), want 502", err, transport.HTTPStatusForError(err))
+	}
+
+	// Retry succeeds, commits lease, splices receipts into top-level ap2 and nested order.ap2.
+	downstreamFail.Store(false)
+	compRes, err := wrapper.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+		Operation:  transport.OpCompleteCheckout,
+		ResourceID: "chk_env_1",
+		Meta:       transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/ap2"`},
+		RawRequest: compBytes,
+	})
+	if err != nil {
+		t.Fatalf("retry CompleteCheckout envelope failed: %v", err)
+	}
+	if _, err := ap2bridge.VerifyReceiptsRaw(t.Context(), compRes.RawBody, ap2bridge.VerifyReceiptsInput{
+		MerchantPublicKey:           &fx.merchantPriv.PublicKey,
+		ProcessorPublicKey:          procPub,
+		ExpectedCheckoutMandateHash: vdc.DigestToken(mustAP2Block(t, compReq).CheckoutMandate),
+		ExpectedPaymentMandateHash:  vdc.DigestToken(mustAP2Block(t, compReq).PaymentMandate),
+	}); err != nil {
+		t.Fatalf("VerifyReceiptsRaw on completed envelope failed: %v", err)
+	}
+
+	// Re-using the committed mandate on another checkout must fail with ErrReplayDetected and emit AP2BridgeEvent.
+	_, err = ap2bridge.WrapEnvelopeHandler(nil, ap2bridge.CheckoutMiddlewareConfig{})
+	if err == nil {
+		t.Fatal("expected WrapEnvelopeHandler(nil) error")
+	}
+	_, err = ap2bridge.WrapCheckoutService(nil, ap2bridge.CheckoutMiddlewareConfig{})
+	if err == nil {
+		t.Fatal("expected WrapCheckoutService(nil) error")
+	}
+	p384Priv, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if _, err := ap2bridge.WrapCheckoutService(&stubCheckoutService{}, ap2bridge.CheckoutMiddlewareConfig{MerchantSigner: p384Priv}); !errors.Is(err, vdc.ErrAlgDisallowed) {
+		t.Fatalf("WrapCheckoutService(P-384) = %v, want ErrAlgDisallowed", err)
+	}
+}
+
+type envelopeFunc func(ctx context.Context, env *transport.OperationEnvelope) (*transport.RawCallResult, error)
+
+func (f envelopeFunc) HandleEnvelope(ctx context.Context, env *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+	return f(ctx, env)
+}
+
+func TestCanonicalCheckoutConcurrentRaceSafe(t *testing.T) {
+	t.Parallel()
+
+	rawA := []byte(`{"b":2,"ap2":{"merchant_authorization":"sigA"},"a":1,"discounts":{"codes":["X"]}}`)
+	rawB := []byte(`{"discounts":{"codes":["Y"]},"ap2":{"merchant_authorization":"sigB"},"a":9,"b":8}`)
+
+	wantA, err := ap2bridge.CanonicalCheckoutWithoutAP2(rawA)
+	if err != nil {
+		t.Fatalf("CanonicalCheckoutWithoutAP2(rawA): %v", err)
+	}
+	wantB, err := ap2bridge.CanonicalCheckoutWithoutAP2(rawB)
+	if err != nil {
+		t.Fatalf("CanonicalCheckoutWithoutAP2(rawB): %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Go(func() {
+			for i := range 200 {
+				var got []byte
+				var want []byte
+				var cErr error
+				if (g+i)%2 == 0 {
+					got, cErr = ap2bridge.CanonicalCheckoutWithoutAP2(rawA)
+					want = wantA
+				} else {
+					got, cErr = ap2bridge.CanonicalCheckoutWithoutAP2(rawB)
+					want = wantB
+				}
+				if cErr != nil {
+					t.Errorf("CanonicalCheckoutWithoutAP2 error: %v", cErr)
+					return
+				}
+				if !bytes.Equal(got, want) {
+					t.Errorf("canonical mismatch (possible sync.Pool aliasing): got %s, want %s", got, want)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestCheckoutAuthAndReceiptEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(P256): %v", err)
+	}
+
+	// Duplicate JSON key and non-object JSON errors.
+	dupJSON := []byte(`{"id":"1","id":"2"}`)
+	if _, err := ap2bridge.CanonicalCheckoutWithoutAP2(dupJSON); !errors.Is(err, ap2bridge.ErrDuplicateJSONKey) {
+		t.Fatalf("CanonicalCheckoutWithoutAP2(dup): got %v, want ErrDuplicateJSONKey", err)
+	}
+	if _, err := ap2bridge.CheckoutDigest(dupJSON); !errors.Is(err, ap2bridge.ErrDuplicateJSONKey) {
+		t.Fatalf("CheckoutDigest(dup): got %v, want ErrDuplicateJSONKey", err)
+	}
+	if _, err := ap2bridge.CanonicalCheckoutWithoutAP2([]byte(`[]`)); !errors.Is(err, ap2bridge.ErrInvalidCheckoutJSON) {
+		t.Fatalf("CanonicalCheckoutWithoutAP2(array): got %v, want ErrInvalidCheckoutJSON", err)
+	}
+	if _, err := ap2bridge.CheckoutDigest([]byte(`[]`)); !errors.Is(err, ap2bridge.ErrInvalidCheckoutJSON) {
+		t.Fatalf("CheckoutDigest(array): got %v, want ErrInvalidCheckoutJSON", err)
+	}
+	if _, err := ap2bridge.SignCheckout(priv, nil); !errors.Is(err, ap2bridge.ErrInvalidCheckoutJSON) {
+		t.Fatalf("SignCheckout(nil): got %v, want ErrInvalidCheckoutJSON", err)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorization(&priv.PublicKey, nil); !errors.Is(err, ap2bridge.ErrInvalidCheckoutJSON) {
+		t.Fatalf("VerifyMerchantAuthorization(nil): got %v, want ErrInvalidCheckoutJSON", err)
+	}
+
+	// Struct without WireJSON falls back to json.Marshal in VerifyMerchantAuthorization.
+	chk := &schema.Checkout{
+		ID:       "chk_struct_only",
+		Status:   "ready_for_complete",
+		Currency: "USD",
+		Totals:   []schema.Total{{Type: "total", Amount: 100}},
+	}
+	sig, err := ap2bridge.SignCheckout(priv, chk, ap2bridge.WithKeyID("k1"))
+	if err != nil {
+		t.Fatalf("SignCheckout: %v", err)
+	}
+	chk.ClearWireJSON()
+	if _, err := ap2bridge.VerifyMerchantAuthorization(&priv.PublicKey, chk, ap2bridge.WithSupportedCrit("exp")); err != nil {
+		t.Fatalf("VerifyMerchantAuthorization(cleared WireJSON): %v", err)
+	}
+	if sig == "" {
+		t.Fatal("expected non-empty signature")
+	}
+
+	// Missing ap2 block / empty merchant_authorization / key resolution errors.
+	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(&priv.PublicKey, []byte(`{"id":"1"}`)); !errors.Is(err, ap2bridge.ErrMissingAP2Block) {
+		t.Fatalf("missing ap2 block: got %v, want ErrMissingAP2Block", err)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(&priv.PublicKey, []byte(`{"id":"1","ap2":{}}`)); !errors.Is(err, ap2bridge.ErrMissingMerchantAuthorization) {
+		t.Fatalf("empty merchant_authorization: got %v, want ErrMissingMerchantAuthorization", err)
+	}
+	signedRaw, _, err := ap2bridge.SignCheckoutRaw(priv, []byte(`{"id":"1"}`))
+	if err != nil {
+		t.Fatalf("SignCheckoutRaw: %v", err)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(nil, signedRaw); !errors.Is(err, ap2bridge.ErrKeyNotFound) {
+		t.Fatalf("no key/profile/resolver: got %v, want ErrKeyNotFound", err)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(nil, signedRaw, ap2bridge.WithKeyResolver(func(context.Context, string) (crypto.PublicKey, error) {
+		return nil, nil
+	})); !errors.Is(err, ap2bridge.ErrKeyNotFound) {
+		t.Fatalf("resolver returns nil: got %v, want ErrKeyNotFound", err)
+	}
+	sk1, _ := signing.ECDSAPublicKeyToJWK("k1", &priv.PublicKey)
+	sk2, _ := signing.ECDSAPublicKeyToJWK("k2", &priv.PublicKey)
+	multiProf := &discovery.Profile{SigningKeys: []discovery.SigningKey{sk1, sk2}}
+	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(nil, signedRaw, ap2bridge.WithProfile(multiProf)); !errors.Is(err, ap2bridge.ErrKeyNotFound) {
+		t.Fatalf("missing kid with multiple keys: got %v, want ErrKeyNotFound", err)
+	}
+
+	// AttachReceipts / AttachReceiptsRaw / VerifyReceiptsRaw error cases.
+	if err := ap2bridge.AttachReceipts(nil, nil, "a.b.c", ""); !errors.Is(err, ap2bridge.ErrMissingReceipt) {
+		t.Fatalf("AttachReceipts(nil,nil): got %v", err)
+	}
+	if err := ap2bridge.AttachReceipts(chk, nil, "", ""); !errors.Is(err, ap2bridge.ErrMissingReceipt) {
+		t.Fatalf("AttachReceipts(empty): got %v", err)
+	}
+	if _, err := ap2bridge.AttachReceiptsRaw(nil, "a.b.c", ""); !errors.Is(err, ap2bridge.ErrInvalidCheckoutJSON) {
+		t.Fatalf("AttachReceiptsRaw(empty): got %v", err)
+	}
+	if _, err := ap2bridge.AttachReceiptsRaw([]byte(`{"id":"1"}`), "", ""); !errors.Is(err, ap2bridge.ErrMissingReceipt) {
+		t.Fatalf("AttachReceiptsRaw(no receipts): got %v", err)
+	}
+	if _, err := ap2bridge.VerifyReceiptsRaw(t.Context(), nil, ap2bridge.VerifyReceiptsInput{}); !errors.Is(err, ap2bridge.ErrInvalidCheckoutJSON) {
+		t.Fatalf("VerifyReceiptsRaw(empty): got %v", err)
+	}
+	conflictRaw := []byte(`{"id":"1","ap2":{"checkout_receipt":"r1","payment_receipt":"p1"},"order":{"id":"o1","ap2":{"checkout_receipt":"r2","payment_receipt":"p1"}}}`)
+	if _, err := ap2bridge.VerifyReceiptsRaw(t.Context(), conflictRaw, ap2bridge.VerifyReceiptsInput{}); !errors.Is(err, ap2bridge.ErrReceiptOrderMismatch) {
+		t.Fatalf("VerifyReceiptsRaw(conflict): got %v, want ErrReceiptOrderMismatch", err)
+	}
+
+	// JWKToSigningKey error cases.
+	if _, err := ap2bridge.JWKToSigningKey(&vdc.JWK{Kty: "EC", Crv: "P-256", Alg: "EdDSA", X: sk1.X, Y: sk1.Y}); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("JWKToSigningKey(bad alg): got %v", err)
+	}
+	if _, err := ap2bridge.JWKToSigningKey(&vdc.JWK{Kty: "EC", Crv: "P-256", X: "bad", Y: "bad"}); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("JWKToSigningKey(bad coords): got %v", err)
+	}
+}
+
+func TestRedemptionGuardReserveErrorPathsAndMiddlewareLifecycle(t *testing.T) {
+	t.Parallel()
+
+	// RedemptionGuard error branches: nil summary, canceled ctx, currency mismatch, overflow, NewRedemptionGuardWithLimit.
+	guard := ap2bridge.NewRedemptionGuardWithLimit(1)
+	if _, err := guard.Reserve(t.Context(), "t1", nil, time.Second); !errors.Is(err, ap2bridge.ErrReplayDetected) {
+		t.Fatalf("Reserve(nil): got %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := guard.Reserve(canceledCtx, "t1", &verify.VerifiedSummary{}, time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Reserve(canceled): got %v", err)
+	}
+
+	l1, err := guard.Reserve(t.Context(), "t1", &verify.VerifiedSummary{
+		ClosedCheckoutJTI:    "cc_1",
+		ClosedPaymentJTI:     "cp_1",
+		OpenPaymentJTI:       "op_1",
+		OpenPaymentMaxAmount: mandate.Money{AmountMinor: 1000, Currency: "USD"},
+		Amount:               mandate.Money{AmountMinor: 500, Currency: "USD"},
+	}, 0)
+	if err != nil {
+		t.Fatalf("Reserve(l1): %v", err)
+	}
+	if _, err := guard.Reserve(t.Context(), "t1", &verify.VerifiedSummary{
+		ClosedCheckoutJTI:    "cc_2",
+		ClosedPaymentJTI:     "cp_2",
+		OpenPaymentJTI:       "op_1",
+		OpenPaymentMaxAmount: mandate.Money{AmountMinor: 1000, Currency: "USD"},
+		Amount:               mandate.Money{AmountMinor: 100, Currency: "EUR"},
+	}, time.Second); !errors.Is(err, ap2bridge.ErrCumulativeBudgetExceeded) {
+		t.Fatalf("currency mismatch: got %v, want ErrCumulativeBudgetExceeded", err)
+	}
+	if err := l1.Commit(t.Context()); err != nil {
+		t.Fatalf("Commit(l1): %v", err)
+	}
+	// Replay on payment JTI.
+	if _, err := guard.Reserve(t.Context(), "t1", &verify.VerifiedSummary{
+		ClosedPaymentJTI: "cp_1",
+	}, time.Second); !errors.Is(err, ap2bridge.ErrReplayDetected) {
+		t.Fatalf("duplicate payment JTI: got %v", err)
+	}
+	// Capacity exceeded on openSpent.
+	if _, err := guard.Reserve(t.Context(), "t1", &verify.VerifiedSummary{
+		OpenPaymentJTI:       "op_2",
+		OpenPaymentMaxAmount: mandate.Money{AmountMinor: 1000, Currency: "USD"},
+		Amount:               mandate.Money{AmountMinor: 100, Currency: "USD"},
+	}, time.Second); !errors.Is(err, ap2bridge.ErrCapacityExceeded) {
+		t.Fatalf("openSpent capacity exceeded: got %v, want ErrCapacityExceeded", err)
+	}
+	// Commit after Release fails with ErrLeaseExpired.
+	g2 := ap2bridge.NewRedemptionGuard()
+	l2, err := g2.Reserve(t.Context(), "t1", &verify.VerifiedSummary{ClosedCheckoutJTI: "cc_rel"}, time.Minute)
+	if err != nil {
+		t.Fatalf("Reserve(l2): %v", err)
+	}
+	if err := l2.Release(t.Context()); err != nil {
+		t.Fatalf("Release(l2): %v", err)
+	}
+	if err := l2.Commit(t.Context()); !errors.Is(err, ap2bridge.ErrLeaseExpired) {
+		t.Fatalf("Commit after Release: got %v, want ErrLeaseExpired", err)
+	}
+
+	// Middleware GetCheckout, UpdateCheckout, CancelCheckout, unsolicited ap2, and replay telemetry.
+	fx := newAutonomousBridgeFixture(t, 25000)
+	merchProfAP2, agentProfAP2 := newTestProfiles(t, true)
+	_, agentProfPlain := newTestProfiles(t, false)
+	sessionStore := transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, func() time.Time { return fx.now })
+	spy := &spyAP2TelemetryHook{}
+
+	svc := &stubCheckoutService{}
+	wrappedSvc, err := ap2bridge.WrapCheckoutService(svc, ap2bridge.CheckoutMiddlewareConfig{
+		MerchantSigner:     fx.merchantPriv,
+		MerchantKeyID:      "merch-lc",
+		ExpectedMerchantID: fx.merchantID,
+		ExpectedAudience:   fx.merchantID,
+		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+			return fx.userJWK, fx.agentJWK, nil
+		},
+		CheckoutSessionStore: sessionStore,
+		VerifyOptions:        verify.VerifyOptions{Clock: func() time.Time { return fx.now.Add(time.Minute) }},
+		Telemetry:            spy,
+	})
+	if err != nil {
+		t.Fatalf("WrapCheckoutService: %v", err)
+	}
+
+	wrapper := transport.NewServiceWrapperFromHandlers(
+		transport.Handlers{Checkout: wrappedSvc},
+		transport.WithMerchantProfile(merchProfAP2),
+		transport.WithCheckoutSessionStore(sessionStore),
+		transport.WithClock(func() time.Time { return fx.now }),
+		transport.WithAgentProfileResolver(func(_ context.Context, u string) (*discovery.Profile, error) {
+			if strings.Contains(u, "plain") {
+				return agentProfPlain, nil
+			}
+			return agentProfAP2, nil
+		}),
+	)
+	ap2Meta := transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/ap2"`}
+	plainMeta := transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/plain"`}
+
+	// Unsolicited ap2 on plain CreateCheckout / UpdateCheckout rejected.
+	badCreate := &schema.CreateCheckoutRequest{Currency: "USD", LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}}}
+	_ = schema.EncodeExtension(&badCreate.Extensions, ap2bridge.AP2BlockKey, ap2bridge.AP2CheckoutBlock{CheckoutMandate: "x"})
+	if _, err := wrapper.CreateCheckout(t.Context(), plainMeta, badCreate); !errors.Is(err, ap2bridge.ErrAP2NotNegotiated) {
+		t.Fatalf("plain CreateCheckout with ap2: got %v", err)
+	}
+
+	plainCreated, err := wrapper.CreateCheckout(t.Context(), plainMeta, &schema.CreateCheckoutRequest{
+		Currency:  "USD",
+		LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+	})
+	if err != nil {
+		t.Fatalf("plain CreateCheckout: %v", err)
+	}
+	if _, err := wrapper.GetCheckout(t.Context(), plainMeta, plainCreated.Value.ID); err != nil {
+		t.Fatalf("plain GetCheckout: %v", err)
+	}
+	if _, err := wrapper.UpdateCheckout(t.Context(), plainMeta, plainCreated.Value.ID, &schema.UpdateCheckoutRequest{}); err != nil {
+		t.Fatalf("plain UpdateCheckout: %v", err)
+	}
+	badUpd := &schema.UpdateCheckoutRequest{}
+	_ = schema.EncodeExtension(&badUpd.Extensions, ap2bridge.AP2BlockKey, ap2bridge.AP2CheckoutBlock{CheckoutMandate: "x"})
+	if _, err := wrapper.UpdateCheckout(t.Context(), plainMeta, plainCreated.Value.ID, badUpd); !errors.Is(err, ap2bridge.ErrAP2NotNegotiated) {
+		t.Fatalf("plain UpdateCheckout with ap2: got %v", err)
+	}
+
+	// AP2 Create -> Get -> Cancel cleans up session.
+	ap2Created, err := wrapper.CreateCheckout(t.Context(), ap2Meta, &schema.CreateCheckoutRequest{
+		Currency:  "USD",
+		LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+	})
+	if err != nil {
+		t.Fatalf("AP2 CreateCheckout: %v", err)
+	}
+	ap2Got, err := wrapper.GetCheckout(t.Context(), ap2Meta, ap2Created.Value.ID)
+	if err != nil {
+		t.Fatalf("AP2 GetCheckout: %v", err)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(&fx.merchantPriv.PublicKey, ap2Got.RawBody); err != nil {
+		t.Fatalf("AP2 GetCheckout VerifyMerchantAuthorizationRaw: %v", err)
+	}
+	if _, err := wrapper.CancelCheckout(t.Context(), ap2Meta, ap2Created.Value.ID); err != nil {
+		t.Fatalf("AP2 CancelCheckout: %v", err)
+	}
+
+	// Direct WrapEnvelopeHandler tests for Get/Update/Cancel/recoverable release/replay telemetry.
+	var returnRecoverable atomic.Bool
+	rawBackend := envelopeFunc(func(_ context.Context, env *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+		switch env.Operation {
+		case transport.OpCreateCheckout, transport.OpGetCheckout, transport.OpUpdateCheckout:
+			return &transport.RawCallResult{
+				StatusCode: http.StatusOK,
+				RawBody:    json.RawMessage(`{"id":"chk_env_lc","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":5000}]}`),
+			}, nil
+		case transport.OpCompleteCheckout:
+			if returnRecoverable.Load() {
+				return &transport.RawCallResult{
+					StatusCode:  http.StatusOK,
+					Recoverable: &schema.RecoverableError{Code: "card_declined", Severity: "recoverable", Message: "declined"},
+				}, nil
+			}
+			return &transport.RawCallResult{
+				StatusCode: http.StatusOK,
+				RawBody:    json.RawMessage(`{"id":"chk_env_lc","status":"completed","currency":"USD","totals":[{"type":"total","amount":5000}]}`),
+			}, nil
+		default:
+			return &transport.RawCallResult{StatusCode: http.StatusOK, RawBody: json.RawMessage(`{"id":"chk_env_lc","status":"canceled"}`)}, nil
+		}
+	})
+	wrappedEnv, err := ap2bridge.WrapEnvelopeHandler(rawBackend, ap2bridge.CheckoutMiddlewareConfig{
+		MerchantSigner:     fx.merchantPriv,
+		MerchantKeyID:      "merch-env-lc",
+		ExpectedMerchantID: fx.merchantID,
+		ExpectedAudience:   fx.merchantID,
+		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+			return fx.userJWK, fx.agentJWK, nil
+		},
+		VerifyOptions: verify.VerifyOptions{Clock: func() time.Time { return fx.now.Add(time.Minute) }},
+		Telemetry:     spy,
+	})
+	if err != nil {
+		t.Fatalf("WrapEnvelopeHandler: %v", err)
+	}
+	if _, err := wrappedEnv.HandleEnvelope(t.Context(), nil); !errors.Is(err, transport.ErrInvalidRequest) {
+		t.Fatalf("HandleEnvelope(nil): got %v", err)
+	}
+	// Create, Get, Update through wrappedEnv directly.
+	if _, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{Operation: transport.OpCreateCheckout, Session: fx.session}); err != nil {
+		t.Fatalf("env CreateCheckout: %v", err)
+	}
+	getRes, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{Operation: transport.OpGetCheckout, ResourceID: "chk_env_lc", Session: fx.session})
+	if err != nil {
+		t.Fatalf("env GetCheckout: %v", err)
+	}
+	updRes, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{Operation: transport.OpUpdateCheckout, ResourceID: "chk_env_lc", Session: fx.session})
+	if err != nil {
+		t.Fatalf("env UpdateCheckout: %v", err)
+	}
+	_ = getRes
+	digest, _ := ap2bridge.CheckoutDigest(updRes.RawBody)
+	compReq := fx.buildClosedCompletionForDigest(t, "chk_env_lc", digest, "jti_env_lc_cc", "jti_env_lc_cp", 5000, fx.now.Unix(), fx.now.Add(time.Hour).Unix())
+	compBytes, _ := json.Marshal(compReq)
+
+	// Recoverable decline releases RedemptionLease so retry succeeds!
+	returnRecoverable.Store(true)
+	recRes, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+		Operation:  transport.OpCompleteCheckout,
+		ResourceID: "chk_env_lc",
+		Session:    fx.session,
+		RawRequest: compBytes,
+	})
+	if err != nil || recRes.Recoverable == nil {
+		t.Fatalf("recoverable CompleteCheckout: (%+v, %v)", recRes, err)
+	}
+	returnRecoverable.Store(false)
+	if _, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+		Operation:  transport.OpCompleteCheckout,
+		ResourceID: "chk_env_lc",
+		Session:    fx.session,
+		RawRequest: compBytes,
+	}); err != nil {
+		t.Fatalf("retry after recoverable decline failed: %v", err)
+	}
+
+	// Re-creating and attempting to replay the same mandate emits reserve_redemption replay_detected telemetry.
+	if _, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{Operation: transport.OpCreateCheckout, Session: fx.session}); err != nil {
+		t.Fatalf("re-create env checkout: %v", err)
+	}
+	if _, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+		Operation:  transport.OpCompleteCheckout,
+		ResourceID: "chk_env_lc",
+		Session:    fx.session,
+		RawRequest: compBytes,
+	}); !errors.Is(err, ap2bridge.ErrReplayDetected) || transport.HTTPStatusForError(err) != http.StatusConflict {
+		t.Fatalf("replay through wrappedEnv: got %v (status=%d), want 409 ErrReplayDetected", err, transport.HTTPStatusForError(err))
+	}
+
+	// CancelCheckout through wrappedEnv.
+	if _, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+		Operation:  transport.OpCancelCheckout,
+		ResourceID: "chk_env_lc",
+		Session:    fx.session,
+	}); err != nil {
+		t.Fatalf("env CancelCheckout: %v", err)
+	}
+	// Unsolicited payment_data.ap2 in non-AP2 envelope rejected.
+	if _, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+		Operation:  transport.OpCompleteCheckout,
+		ResourceID: "chk_env_lc",
+		RawRequest: json.RawMessage(`{"payment_data":{"ap2":{"checkout_mandate":"x"}}}`),
+	}); !errors.Is(err, ap2bridge.ErrAP2NotNegotiated) {
+		t.Fatalf("unsolicited payment_data.ap2: got %v, want ErrAP2NotNegotiated", err)
+	}
+
+	_, events := spy.snapshot()
+	foundReserveReplay := false
+	for _, ev := range events {
+		if ev.Operation == "reserve_redemption" && ev.ReasonCode == "replay_detected" {
+			foundReserveReplay = true
+		}
+	}
+	if !foundReserveReplay {
+		t.Fatalf("expected AP2BridgeEvent with reserve_redemption + replay_detected, got %+v", events)
+	}
+}
+

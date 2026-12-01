@@ -50,6 +50,93 @@ var (
 	ErrKeyNotFound = errors.New("signing: verification key not found")
 )
 
+// ErrorCode returns a stable, PII-free error code string for signature rejection telemetry.
+func ErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, ErrMalformedUCPAgent):
+		return "malformed_ucp_agent"
+	case errors.Is(err, ErrContentDigestMismatch):
+		return "content_digest_mismatch"
+	case errors.Is(err, ErrMissingSignature):
+		return "missing_signature"
+	case errors.Is(err, ErrUnsupportedAlgorithm):
+		return "unsupported_algorithm"
+	case errors.Is(err, ErrSignatureExpired):
+		return "signature_expired"
+	case errors.Is(err, ErrMissingComponent):
+		return "missing_component"
+	case errors.Is(err, ErrKeyNotFound):
+		return "key_not_found"
+	case errors.Is(err, ErrInvalidSignature):
+		return "invalid_signature"
+	case errors.Is(err, ErrMalformedSFV):
+		return "malformed_sfv"
+	default:
+		return "signing_error"
+	}
+}
+
+// CachedP256Signer wraps a [crypto.Signer] after eagerly validating that its
+// public key is ECDSA P-256, caching the public key so subsequent [Public]
+// calls avoid remote KMS lookups.
+type CachedP256Signer struct {
+	signer crypto.Signer
+	pub    *ecdsa.PublicKey
+}
+
+// ValidateP256Signer eagerly validates that signer's public key is an ECDSA
+// P-256 key (required by UCP RFC 9421, unlike AP2 JWS which supports both
+// P-256 and Ed25519) and caches the public key on the returned wrapper.
+func ValidateP256Signer(signer crypto.Signer) (*CachedP256Signer, error) {
+	if signer == nil {
+		return nil, fmt.Errorf("%w: UCP RFC 9421 requires a non-nil ECDSA P-256 crypto.Signer (AP2 supports P-256 or Ed25519)", ErrUnsupportedAlgorithm)
+	}
+	if cached, ok := signer.(*CachedP256Signer); ok {
+		if cached == nil || cached.signer == nil || cached.pub == nil {
+			return nil, fmt.Errorf("%w: nil CachedP256Signer", ErrUnsupportedAlgorithm)
+		}
+		return cached, nil
+	}
+	if ecPriv, ok := signer.(*ecdsa.PrivateKey); ok && ecPriv == nil {
+		return nil, fmt.Errorf("%w: UCP RFC 9421 requires a non-nil ECDSA P-256 private key", ErrUnsupportedAlgorithm)
+	}
+	rawPub := signer.Public()
+	pub, ok := rawPub.(*ecdsa.PublicKey)
+	if !ok || pub == nil {
+		return nil, fmt.Errorf("%w: UCP RFC 9421 HTTP signatures require ECDSA P-256 (got %T); AP2 JWS supports P-256 or Ed25519, whereas UCP RFC 9421 requires P-256", ErrUnsupportedAlgorithm, rawPub)
+	}
+	if pub.Curve != elliptic.P256() {
+		curveName := "<nil>"
+		if pub.Curve != nil && pub.Params() != nil {
+			curveName = pub.Params().Name
+		}
+		return nil, fmt.Errorf("%w: UCP RFC 9421 HTTP signatures require ECDSA P-256 (got curve %s); AP2 JWS supports P-256 or Ed25519, whereas UCP RFC 9421 requires P-256", ErrUnsupportedAlgorithm, curveName)
+	}
+	return &CachedP256Signer{
+		signer: signer,
+		pub:    pub,
+	}, nil
+}
+
+// Public returns the cached ECDSA P-256 public key without invoking the
+// underlying signer again.
+func (c *CachedP256Signer) Public() crypto.PublicKey {
+	return c.pub
+}
+
+// PublicKey returns the cached *ecdsa.PublicKey.
+func (c *CachedP256Signer) PublicKey() *ecdsa.PublicKey {
+	return c.pub
+}
+
+// Sign delegates signing to the wrapped [crypto.Signer].
+func (c *CachedP256Signer) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	return c.signer.Sign(r, digest, opts)
+}
+
 // KeyResolver looks up an ECDSA P-256 verification key by keyid.
 type KeyResolver func(ctx context.Context, keyID string) (*ecdsa.PublicKey, error)
 
@@ -392,6 +479,10 @@ func VerifyRequest(req *http.Request, opts VerifyOptions) (*VerifyResult, error)
 		return nil, err
 	}
 	if err := verifyECDSAP256(pub, base, sigMem.Item.Bytes); err != nil {
+		if slices.ContainsFunc(components, func(c string) bool { return strings.EqualFold(c, "@path") }) {
+			pathVal, _ := resolveComponentValue(req, "@path")
+			return nil, fmt.Errorf("%w (verified @path=%q; if mounted behind a prefix-stripping proxy, configure WithBasePath to match the signed path)", err, pathVal)
+		}
 		return nil, err
 	}
 
@@ -643,17 +734,7 @@ func resolveP256Signer(opts SignOptions) (crypto.Signer, error) {
 	if signer == nil && opts.PrivateKey != nil {
 		signer = opts.PrivateKey
 	}
-	if signer == nil {
-		return nil, fmt.Errorf("%w: P-256 private key or signer required", ErrUnsupportedAlgorithm)
-	}
-	if ecPriv, ok := signer.(*ecdsa.PrivateKey); ok && ecPriv == nil {
-		return nil, fmt.Errorf("%w: P-256 private key required", ErrUnsupportedAlgorithm)
-	}
-	pub, ok := signer.Public().(*ecdsa.PublicKey)
-	if !ok || pub == nil || pub.Curve != elliptic.P256() {
-		return nil, fmt.Errorf("%w: P-256 public key required", ErrUnsupportedAlgorithm)
-	}
-	return signer, nil
+	return ValidateP256Signer(signer)
 }
 
 func signECDSAP256(signer crypto.Signer, base []byte) ([]byte, error) {

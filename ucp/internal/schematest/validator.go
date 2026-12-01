@@ -1,5 +1,6 @@
-// Package schematest implements a pure-Go JSON Schema Draft 2020-12 validator
-// intended exclusively for test verification of serialized UCP payloads.
+// Package schematest implements a pure-Go JSON Schema Draft 2020-12 subset
+// validator shared by runtime wire payload validation in [ucp/spec] and
+// schema conformance tests in [ucp/schema].
 package schematest
 
 import (
@@ -19,18 +20,57 @@ import (
 
 // Schema represents a compiled JSON Schema Draft 2020-12 document.
 type Schema struct {
-	root map[string]any
+	root     map[string]any
+	patterns map[string]*regexp.Regexp
 }
 
-// Compile parses a Draft 2020-12 JSON Schema document.
+// Compile parses a Draft 2020-12 JSON Schema document and pre-compiles all
+// "pattern" regular expressions so runtime validation performs no regexp.Compile calls.
 func Compile(raw []byte) (*Schema, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var doc map[string]any
 	if err := dec.Decode(&doc); err != nil {
-		return nil, fmt.Errorf("schematest: invalid schema JSON: %w", err)
+		return nil, fmt.Errorf("schema: invalid schema JSON: %w", err)
 	}
-	return &Schema{root: doc}, nil
+	if doc == nil {
+		return nil, errors.New("schema: schema must be a JSON object")
+	}
+	patterns := make(map[string]*regexp.Regexp)
+	if err := collectPatterns(doc, patterns); err != nil {
+		return nil, err
+	}
+	return &Schema{
+		root:     doc,
+		patterns: patterns,
+	}, nil
+}
+
+func collectPatterns(node any, out map[string]*regexp.Regexp) error {
+	switch typed := node.(type) {
+	case map[string]any:
+		if pat, ok := typed["pattern"].(string); ok && pat != "" {
+			if _, exists := out[pat]; !exists {
+				re, err := regexp.Compile(pat)
+				if err != nil {
+					return fmt.Errorf("schema: invalid pattern %q: %w", pat, err)
+				}
+				out[pat] = re
+			}
+		}
+		for _, v := range typed {
+			if err := collectPatterns(v, out); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, elem := range typed {
+			if err := collectPatterns(elem, out); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Validate compiles schemaBytes and validates instanceBytes against the schema root.
@@ -69,14 +109,14 @@ func decodeJSON(raw []byte) (any, error) {
 	dec.UseNumber()
 	var v any
 	if err := dec.Decode(&v); err != nil {
-		return nil, fmt.Errorf("schematest: invalid instance JSON: %w", err)
+		return nil, fmt.Errorf("schema: invalid instance JSON: %w", err)
 	}
 	if dec.More() {
-		return nil, errors.New("schematest: trailing JSON data")
+		return nil, errors.New("schema: trailing JSON data")
 	}
 	var extra any
 	if err := dec.Decode(&extra); err == nil {
-		return nil, errors.New("schematest: trailing JSON token")
+		return nil, errors.New("schema: trailing JSON token")
 	}
 	return v, nil
 }
@@ -110,7 +150,7 @@ func (s *Schema) validateNode(path string, schema map[string]any, val any, depth
 
 	switch typed := val.(type) {
 	case string:
-		return validateString(path, schema, typed)
+		return s.validateString(path, schema, typed)
 	case json.Number:
 		return validateNumber(path, schema, typed)
 	case []any:
@@ -273,7 +313,7 @@ func matchesType(want string, val any) bool {
 	}
 }
 
-func validateString(path string, schema map[string]any, val string) error {
+func (s *Schema) validateString(path string, schema map[string]any, val string) error {
 	runeLen := utf8.RuneCountInString(val)
 	if minLen, ok := toInt(schema["minLength"]); ok && runeLen < minLen {
 		return fmt.Errorf("%s: string length %d < minLength %d", path, runeLen, minLen)
@@ -282,9 +322,9 @@ func validateString(path string, schema map[string]any, val string) error {
 		return fmt.Errorf("%s: string length %d > maxLength %d", path, runeLen, maxLen)
 	}
 	if pat, ok := schema["pattern"].(string); ok && pat != "" {
-		re, err := regexp.Compile(pat)
-		if err != nil {
-			return fmt.Errorf("%s: invalid schema pattern %q: %w", path, pat, err)
+		re, exists := s.patterns[pat]
+		if !exists {
+			return fmt.Errorf("%s: uncompiled schema pattern %q", path, pat)
 		}
 		if !re.MatchString(val) {
 			return fmt.Errorf("%s: string %q does not match pattern %q", path, val, pat)

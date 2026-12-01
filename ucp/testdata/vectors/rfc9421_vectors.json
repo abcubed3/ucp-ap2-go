@@ -1,0 +1,117 @@
+{
+  "agent_jwk": {
+    "kty": "EC",
+    "crv": "P-256",
+    "kid": "agent-vector-k1",
+    "use": "sig",
+    "alg": "ES256",
+    "x": "O6iUUo0BmLpZ7ScsYq8z_IqISKBPuX7xaqxfoGgxr-U",
+    "y": "8Yn9jMEvGzaysNyNjitZM8JfVp3cktG0zsksvQ8MqJ0"
+  },
+  "content_digest_vectors": [
+    {
+      "body": "",
+      "expected_content_digest": "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:",
+      "name": "empty_body"
+    },
+    {
+      "body": "{\"currency\":\"USD\",\"line_items\":[{\"item_id\":\"sku_espresso\",\"quantity\":2}]}",
+      "expected_content_digest": "sha-256=:Psl7NpVxDMrpJd/0xzLlH1BqS+c3DXWFUrunLr3kKV0=:",
+      "name": "checkout_request_body"
+    }
+  ],
+  "http_request_vector": {
+    "body": "{\"currency\":\"USD\",\"line_items\":[{\"item_id\":\"sku_espresso\",\"quantity\":2}]}",
+    "created_unix": 1787659200,
+    "expected_content_digest": "sha-256=:Psl7NpVxDMrpJd/0xzLlH1BqS+c3DXWFUrunLr3kKV0=:",
+    "expected_signature": "sig1=:Pt5ZrZpcxYROMEycqoG1xamq0jeHJqpvx/8UbZ/hVnvEpyjjsLNiA6a2nFBbQBozJ0jbGABTNIU7xyvQnj3h1g==:",
+    "expected_signature_base": "\"@method\": POST\n\"@authority\": merchant.example\n\"@path\": /ucp/checkout-sessions\n\"content-digest\": sha-256=:Psl7NpVxDMrpJd/0xzLlH1BqS+c3DXWFUrunLr3kKV0=:\n\"ucp-agent\": profile=\"https://agent.example/.well-known/ucp\", version=\"2026-08-25\"\n\"@signature-params\": (\"@method\" \"@authority\" \"@path\" \"content-digest\" \"ucp-agent\");created=1787659200;expires=1787659500;keyid=\"agent-vector-k1\";alg=\"ecdsa-p256-sha256\";nonce=\"vec-req-nonce-1\"",
+    "expected_signature_input": "sig1=(\"@method\" \"@authority\" \"@path\" \"content-digest\" \"ucp-agent\");created=1787659200;expires=1787659500;keyid=\"agent-vector-k1\";alg=\"ecdsa-p256-sha256\";nonce=\"vec-req-nonce-1\"",
+    "headers": {
+      "Content-Type": "application/json",
+      "UCP-Agent": "profile=\"https://agent.example/.well-known/ucp\", version=\"2026-08-25\""
+    },
+    "host": "merchant.example",
+    "method": "POST",
+    "name": "signed_rest_create_checkout",
+    "required_components": [
+      "@method",
+      "@authority",
+      "@path",
+      "content-digest",
+      "ucp-agent"
+    ],
+    "url": "https://merchant.example/ucp/checkout-sessions"
+  },
+  "merchant_jwk": {
+    "kty": "EC",
+    "crv": "P-256",
+    "kid": "merchant-vector-k1",
+    "use": "sig",
+    "alg": "ES256",
+    "x": "oPGtpZTSbjk7dMwp7ojJMB6qK2IPj21o7wGd0qxo8os",
+    "y": "gp0HoaGFQhfRUXDe7vWgnYEHB5lNfzZ452kA25l8sTM"
+  },
+  "spec_version": "2026-08-25",
+  "ucp_agent_vectors": [
+    {
+      "allow_insecure_loopback": false,
+      "expected_profile": "https://agent.example/.well-known/ucp",
+      "expected_version": "",
+      "header": "profile=\"https://agent.example/.well-known/ucp\"",
+      "name": "profile_only"
+    },
+    {
+      "allow_insecure_loopback": false,
+      "expected_profile": "https://agent.example/.well-known/ucp",
+      "expected_version": "2026-08-25",
+      "header": "profile=\"https://agent.example/.well-known/ucp\", version=\"2026-08-25\"",
+      "name": "profile_and_member_version"
+    },
+    {
+      "allow_insecure_loopback": false,
+      "expected_profile": "https://agent.example/.well-known/ucp",
+      "expected_version": "2026-11-15",
+      "extra_member_key": "env",
+      "extra_member_value": "prod",
+      "header": "profile=\"https://agent.example/.well-known/ucp\";version=\"2026-11-15\", env=\"prod\"",
+      "name": "item_param_version_and_extra_member"
+    },
+    {
+      "allow_insecure_loopback": true,
+      "expected_profile": "http://127.0.0.1:8080/agent/.well-known/ucp",
+      "expected_version": "2026-08-25",
+      "header": "profile=\"http://127.0.0.1:8080/agent/.well-known/ucp\", version=\"2026-08-25\"",
+      "name": "loopback_http_allowed"
+    },
+    {
+      "allow_insecure_loopback": true,
+      "expect_error": true,
+      "header": "profile=\"http://agent.example/.well-known/ucp\"",
+      "name": "insecure_remote_http_rejected"
+    }
+  ],
+  "webhook_vector": {
+    "body": "{\"event_id\":\"evt_order_1\",\"event_type\":\"order.created\",\"merchant_id\":\"https://merchant.example\",\"order\":{\"id\":\"ord_1\",\"checkout_id\":\"chk_1\",\"status\":\"confirmed\",\"currency\":\"USD\"}}",
+    "created_unix": 1787659200,
+    "expected_content_digest": "sha-256=:0KCf7OSAyejAuxaDybT5IfoBosr+QNG69eoEDNPn27k=:",
+    "expected_signature": "sig1=:vmcmpKKtNhHnKlqfvELgMnthna9VkHmhRyS4rpavXVZGgOw0ypjlVbur/70L4wnhXNi7Vh2Rzenurr5MVgCAjA==:",
+    "expected_signature_base": "\"@method\": POST\n\"@authority\": agent.example\n\"@path\": /webhooks/orders\n\"content-digest\": sha-256=:0KCf7OSAyejAuxaDybT5IfoBosr+QNG69eoEDNPn27k=:\n\"idempotency-key\": evt_order_1\n\"@signature-params\": (\"@method\" \"@authority\" \"@path\" \"content-digest\" \"idempotency-key\");created=1787659200;expires=1787659500;keyid=\"merchant-vector-k1\";alg=\"ecdsa-p256-sha256\";nonce=\"vec-wh-nonce-1\";tag=\"ucp-webhook\"",
+    "expected_signature_input": "sig1=(\"@method\" \"@authority\" \"@path\" \"content-digest\" \"idempotency-key\");created=1787659200;expires=1787659500;keyid=\"merchant-vector-k1\";alg=\"ecdsa-p256-sha256\";nonce=\"vec-wh-nonce-1\";tag=\"ucp-webhook\"",
+    "headers": {
+      "Content-Type": "application/json",
+      "Idempotency-Key": "evt_order_1"
+    },
+    "host": "agent.example",
+    "method": "POST",
+    "name": "signed_order_created_webhook",
+    "required_components": [
+      "@method",
+      "@authority",
+      "@path",
+      "content-digest",
+      "idempotency-key"
+    ],
+    "url": "https://agent.example/webhooks/orders"
+  }
+}

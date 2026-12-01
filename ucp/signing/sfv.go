@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 )
@@ -79,12 +80,30 @@ type Dictionary struct {
 // UCPAgent represents a parsed UCP-Agent RFC 8941 dictionary header.
 type UCPAgent struct {
 	Profile string
+	Version string
+	Members map[string]SFVMember
 }
 
 // FormatUCPAgent validates profileURL as HTTPS without userinfo and returns an
 // RFC 8941 dictionary header string (`profile="https://..."`).
 func FormatUCPAgent(profileURL string) (string, error) {
-	u, err := discovery.ValidateHTTPSURL(profileURL)
+	return FormatUCPAgentWithOptions(profileURL, "", false)
+}
+
+// FormatUCPAgentWithVersion validates profileURL as HTTPS without userinfo and
+// optional YYYY-MM-DD version, returning `profile="<url>", version="<YYYY-MM-DD>"`
+// when version is non-empty or `profile="<url>"` when empty.
+func FormatUCPAgentWithVersion(profileURL, version string) (string, error) {
+	return FormatUCPAgentWithOptions(profileURL, version, false)
+}
+
+// FormatUCPAgentWithOptions validates profileURL (permitting HTTP loopback when
+// allowInsecureLoopback is true) and optional YYYY-MM-DD version, returning an
+// RFC 8941 UCP-Agent dictionary header string.
+func FormatUCPAgentWithOptions(profileURL, version string, allowInsecureLoopback bool) (string, error) {
+	u, err := discovery.ValidateURLWithOptions(profileURL, discovery.URLValidationOptions{
+		AllowInsecureLoopback: allowInsecureLoopback,
+	})
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrMalformedUCPAgent, err)
 	}
@@ -94,11 +113,26 @@ func FormatUCPAgent(profileURL string) (string, error) {
 			return "", fmt.Errorf("%w: non-ASCII character in profile URL", ErrMalformedUCPAgent)
 		}
 	}
-	return "profile=" + formatSFVString(s), nil
+	if version == "" {
+		return "profile=" + formatSFVString(s), nil
+	}
+	if !isValidUCPVersion(version) {
+		return "", fmt.Errorf("%w: invalid version %q (expected YYYY-MM-DD)", ErrMalformedUCPAgent, version)
+	}
+	return "profile=" + formatSFVString(s) + ", version=" + formatSFVString(version), nil
 }
 
-// ParseUCPAgent parses and validates an RFC 8941 UCP-Agent dictionary header.
+// ParseUCPAgent parses and validates an RFC 8941 UCP-Agent dictionary header
+// enforcing HTTPS-only profile URLs.
 func ParseUCPAgent(header string) (UCPAgent, error) {
+	return ParseUCPAgentWithOptions(header, false)
+}
+
+// ParseUCPAgentWithOptions parses and validates an RFC 8941 UCP-Agent dictionary
+// header, validating profile URLs via [discovery.ValidateURLWithOptions],
+// extracting optional YYYY-MM-DD version from either the dictionary member or
+// profile item parameter, and preserving dictionary members in Members.
+func ParseUCPAgentWithOptions(header string, allowInsecureLoopback bool) (UCPAgent, error) {
 	if strings.TrimSpace(header) == "" {
 		return UCPAgent{}, fmt.Errorf("%w: empty UCP-Agent header", ErrMalformedUCPAgent)
 	}
@@ -113,11 +147,74 @@ func ParseUCPAgent(header string) (UCPAgent, error) {
 	if m.IsInnerList || m.Item.Kind != KindString {
 		return UCPAgent{}, fmt.Errorf("%w: profile must be an RFC 8941 string", ErrMalformedUCPAgent)
 	}
-	u, err := discovery.ValidateHTTPSURL(m.Item.Str)
+	u, err := discovery.ValidateURLWithOptions(m.Item.Str, discovery.URLValidationOptions{
+		AllowInsecureLoopback: allowInsecureLoopback,
+	})
 	if err != nil {
 		return UCPAgent{}, fmt.Errorf("%w: invalid profile URL: %w", ErrMalformedUCPAgent, err)
 	}
-	return UCPAgent{Profile: u.String()}, nil
+
+	var memberVer string
+	var hasMemberVer bool
+	if vm, ok := dict.ByKey["version"]; ok {
+		if vm.IsInnerList || vm.Item.Kind != KindString {
+			return UCPAgent{}, fmt.Errorf("%w: version member must be an RFC 8941 string", ErrMalformedUCPAgent)
+		}
+		if !isValidUCPVersion(vm.Item.Str) {
+			return UCPAgent{}, fmt.Errorf("%w: invalid version %q (expected YYYY-MM-DD)", ErrMalformedUCPAgent, vm.Item.Str)
+		}
+		memberVer = vm.Item.Str
+		hasMemberVer = true
+	}
+
+	var paramVer string
+	var hasParamVer bool
+	for _, p := range m.Params {
+		if p.Key != "version" {
+			continue
+		}
+		if !p.HasVal || p.Value.Kind != KindString {
+			return UCPAgent{}, fmt.Errorf("%w: profile version parameter must be an RFC 8941 string", ErrMalformedUCPAgent)
+		}
+		if !isValidUCPVersion(p.Value.Str) {
+			return UCPAgent{}, fmt.Errorf("%w: invalid profile version parameter %q (expected YYYY-MM-DD)", ErrMalformedUCPAgent, p.Value.Str)
+		}
+		if hasParamVer && paramVer != p.Value.Str {
+			return UCPAgent{}, fmt.Errorf("%w: conflicting profile version parameters", ErrMalformedUCPAgent)
+		}
+		paramVer = p.Value.Str
+		hasParamVer = true
+	}
+
+	if hasMemberVer && hasParamVer && memberVer != paramVer {
+		return UCPAgent{}, fmt.Errorf("%w: conflicting version member %q and profile parameter %q", ErrMalformedUCPAgent, memberVer, paramVer)
+	}
+	ver := memberVer
+	if ver == "" {
+		ver = paramVer
+	}
+
+	return UCPAgent{
+		Profile: u.String(),
+		Version: ver,
+		Members: dict.ByKey,
+	}, nil
+}
+
+func isValidUCPVersion(v string) bool {
+	if len(v) != 10 || v[4] != '-' || v[7] != '-' {
+		return false
+	}
+	for i := range len(v) {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if v[i] < '0' || v[i] > '9' {
+			return false
+		}
+	}
+	_, err := time.Parse("2006-01-02", v)
+	return err == nil
 }
 
 // ComputeContentDigest computes the RFC 9530 sha-256 Content-Digest header value.

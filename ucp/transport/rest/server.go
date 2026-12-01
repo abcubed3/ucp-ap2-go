@@ -12,6 +12,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 )
 
@@ -86,6 +87,20 @@ func NewHandler(svc transport.MerchantService, opts ...ServerOption) http.Handle
 	return newHandler(wrapper, cfg)
 }
 
+// NewHandlerFromHandlers constructs a UCP 2026-08-25 REST [http.Handler]
+// backed by capability-scoped handlers h, mounting routes strictly for the
+// capabilities implemented in h.
+func NewHandlerFromHandlers(h transport.Handlers, opts ...ServerOption) http.Handler {
+	var cfg serverConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	wrapper := transport.NewServiceWrapperFromHandlers(h, cfg.wrapperOpts...)
+	return newHandler(wrapper, cfg)
+}
+
 // NewHandlerFromWrapper constructs a UCP 2026-08-25 REST [http.Handler] sharing
 // an existing [*transport.ServiceWrapper] (allowing REST and MCP handlers to
 // share AP2 session locks and idempotency state).
@@ -117,30 +132,44 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 		maxBodyBytes:      cfg.maxBodyBytes,
 	}
 
+	supported := wrapper.SupportedOperations()
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /catalog/search", s.handleSearchCatalog)
-	mux.HandleFunc("GET /catalog/items/{id}", s.handleLookupCatalogItem)
-	mux.HandleFunc("POST /locations/search", s.handleSearchLocations)
-	mux.HandleFunc("GET /locations/{id}", s.handleLookupLocation)
-	mux.HandleFunc("POST /carts", s.handleCreateCart)
-	mux.HandleFunc("GET /carts/{id}", s.handleGetCart)
-	mux.HandleFunc("PUT /carts/{id}", s.handleUpdateCart)
-	mux.HandleFunc("POST /carts/{id}/cancel", s.handleCancelCart)
-	mux.HandleFunc("POST /checkout-sessions", s.handleCreateCheckout)
-	mux.HandleFunc("GET /checkout-sessions/{id}", s.handleGetCheckout)
-	mux.HandleFunc("PUT /checkout-sessions/{id}", s.handleUpdateCheckout)
-	mux.HandleFunc("POST /checkout-sessions/{id}/complete", s.handleCompleteCheckout)
-	mux.HandleFunc("POST /checkout-sessions/{id}/cancel", s.handleCancelCheckout)
+	mount := func(op, pattern string, fn http.HandlerFunc) {
+		if supported[op] {
+			mux.HandleFunc(pattern, fn)
+		}
+	}
+	mount(transport.OpSearchCatalog, "POST /catalog/search", s.handleSearchCatalog)
+	mount(transport.OpLookupCatalogItem, "GET /catalog/items/{id}", s.handleLookupCatalogItem)
+	mount(transport.OpSearchLocations, "POST /locations/search", s.handleSearchLocations)
+	mount(transport.OpLookupLocation, "GET /locations/{id}", s.handleLookupLocation)
+	mount(transport.OpCreateCart, "POST /carts", s.handleCreateCart)
+	mount(transport.OpGetCart, "GET /carts/{id}", s.handleGetCart)
+	mount(transport.OpUpdateCart, "PUT /carts/{id}", s.handleUpdateCart)
+	mount(transport.OpCancelCart, "POST /carts/{id}/cancel", s.handleCancelCart)
+	mount(transport.OpCreateCheckout, "POST /checkout-sessions", s.handleCreateCheckout)
+	mount(transport.OpGetCheckout, "GET /checkout-sessions/{id}", s.handleGetCheckout)
+	mount(transport.OpUpdateCheckout, "PUT /checkout-sessions/{id}", s.handleUpdateCheckout)
+	mount(transport.OpCompleteCheckout, "POST /checkout-sessions/{id}/complete", s.handleCompleteCheckout)
+	mount(transport.OpCancelCheckout, "POST /checkout-sessions/{id}/cancel", s.handleCancelCheckout)
 
 	var handler http.Handler = mux
 	if cfg.basePath != "" {
 		handler = http.StripPrefix(cfg.basePath, mux)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		verifiedBody, hasVerifiedBody, err := s.verifyRequest(r)
+		hook := s.wrapper.TelemetryHook()
+		ctx := telemetry.ExtractHTTP(r.Context(), hook, r.Header)
+		if ctx != r.Context() {
+			r = r.WithContext(ctx)
+		}
+		verifiedBody, hasVerifiedBody, nextCtx, err := s.verifyRequest(r)
 		if err != nil {
 			transport.WriteJSONError(w, err)
 			return
+		}
+		if nextCtx != r.Context() {
+			r = r.WithContext(nextCtx)
 		}
 		if hasVerifiedBody {
 			r = r.WithContext(context.WithValue(r.Context(), verifiedBodyKey{}, verifiedBody))
@@ -149,37 +178,56 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 	})
 }
 
-func (s *restServer) verifyRequest(r *http.Request) ([]byte, bool, error) {
+func (s *restServer) verifyRequest(r *http.Request) ([]byte, bool, context.Context, error) {
+	ctx := r.Context()
 	if !s.requireSignatures && s.verifyOpts == nil {
-		return nil, false, nil
+		return nil, false, ctx, nil
 	}
 	opts := signing.VerifyOptions{
 		RequireContentDigest: true,
 		MaxBodyBytes:         s.maxBodyBytes,
+		Clock:                s.wrapper.Clock(),
 	}
 	if s.verifyOpts != nil {
 		opts = *s.verifyOpts
 	}
-	var agentProf *discovery.Profile
+	var (
+		agentURL  string
+		agentProf *discovery.Profile
+		reqVer    string
+		err       error
+	)
 	if opts.Resolver == nil && opts.PublicKey == nil {
 		meta := transport.RequestMeta{
 			Transport:          transport.TransportREST,
 			AgentProfileHeader: r.Header.Get("UCP-Agent"),
+			Headers:            r.Header,
 		}
-		_, prof, err := s.wrapper.ResolveAgentProfile(r.Context(), meta)
+		agentURL, agentProf, reqVer, err = s.wrapper.ResolveAgentProfileWithVersion(ctx, meta)
 		if err != nil {
-			return nil, false, err
+			telemetry.RecordSignatureReject(ctx, s.wrapper.TelemetryHook(), telemetry.SignatureRejectEvent{
+				Transport:  string(transport.TransportREST),
+				ReasonCode: signing.ErrorCode(err),
+				Err:        err,
+			})
+			return nil, false, ctx, err
 		}
-		agentProf = prof
 	}
-	res, err := transport.VerifyInboundHTTPRequest(r, &opts, agentProf)
+	res, err := transport.VerifyInboundHTTPRequestWithTelemetry(r, &opts, agentProf, transport.TransportREST, "", s.wrapper.TelemetryHook())
 	if err != nil {
-		return nil, false, err
+		return nil, false, ctx, err
+	}
+	var keyID string
+	if res != nil {
+		keyID = res.KeyID
+	}
+	if agentURL != "" || agentProf != nil {
+		ctx = transport.ContextWithVerifiedAgent(ctx, agentURL, agentProf, keyID, reqVer)
 	}
 	if res == nil {
-		return nil, false, nil
+		return nil, false, ctx, nil
 	}
-	return res.Body, true, nil
+	return res.Body, true, ctx, nil
 }
 
 func (s *restServer) meta(r *http.Request, rawBody []byte) transport.RequestMeta {
@@ -188,6 +236,7 @@ func (s *restServer) meta(r *http.Request, rawBody []byte) transport.RequestMeta
 		AgentProfileHeader: r.Header.Get("UCP-Agent"),
 		IdempotencyKey:     r.Header.Get("Idempotency-Key"),
 		RawRequest:         rawBody,
+		Headers:            r.Header,
 	}
 }
 

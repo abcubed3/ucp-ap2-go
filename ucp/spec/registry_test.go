@@ -1,0 +1,385 @@
+package spec_test
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
+)
+
+func TestDefaultRegistryEmbeddedIntegrityAndVersions(t *testing.T) {
+	reg := spec.DefaultRegistry()
+	if reg == nil {
+		t.Fatal("DefaultRegistry() returned nil")
+	}
+	versions := reg.SupportedVersions()
+	if !slices.Equal(versions, []string{"2026-08-25"}) {
+		t.Fatalf("DefaultRegistry().SupportedVersions() = %v, want [2026-08-25]", versions)
+	}
+	if !slices.Equal(spec.SupportedVersions(), []string{"2026-08-25"}) {
+		t.Fatalf("spec.SupportedVersions() = %v, want [2026-08-25]", spec.SupportedVersions())
+	}
+
+	// Verify embedded 2026-08-25 lock.json matches on-disk files and SHA-256 digests.
+	lockPath := filepath.Join("2026-08-25", "lock.json")
+	lockBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", lockPath, err)
+	}
+	var parsed struct {
+		Spec    string `json:"spec"`
+		Version string `json:"version"`
+		Files   map[string]struct {
+			SHA256 string `json:"sha256"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(lockBytes, &parsed); err != nil {
+		t.Fatalf("Unmarshal(%s): %v", lockPath, err)
+	}
+	if parsed.Spec != "UCP" || parsed.Version != "2026-08-25" {
+		t.Fatalf("unexpected lock metadata: %+v", parsed)
+	}
+	if len(parsed.Files) != 10 {
+		t.Fatalf("expected 10 schema entries in lock.json, got %d", len(parsed.Files))
+	}
+
+	schemas := make(map[string][]byte, len(parsed.Files))
+	for rel, entry := range parsed.Files {
+		raw, err := os.ReadFile(filepath.Join("2026-08-25", rel))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", rel, err)
+		}
+		sum := sha256.Sum256(raw)
+		if got := hex.EncodeToString(sum[:]); got != entry.SHA256 {
+			t.Fatalf("SHA-256 mismatch for %s: got %s, want %s", rel, got, entry.SHA256)
+		}
+		stem := strings.TrimSuffix(filepath.Base(rel), ".schema.json")
+		schemas[stem] = raw
+	}
+
+	// Verify Register rejects a tampered checksum.
+	tamperedLock := strings.Replace(string(lockBytes), parsed.Files["schemas/checkout.schema.json"].SHA256, strings.Repeat("0", 64), 1)
+	r := spec.NewRegistry()
+	if err := r.Register(spec.Bundle{
+		Version:  "2026-08-25",
+		LockJSON: []byte(tamperedLock),
+		Schemas:  schemas,
+	}); err == nil {
+		t.Fatal("expected Register with tampered SHA-256 to fail")
+	}
+
+	// Verify Register succeeds with valid lockfile and schemas.
+	if err := r.Register(spec.Bundle{
+		Version:  "2026-08-25",
+		LockJSON: lockBytes,
+		Schemas:  schemas,
+	}); err != nil {
+		t.Fatalf("Register(valid 2026-08-25) failed: %v", err)
+	}
+}
+
+func TestValidateWirePayloadAllTenRootStems(t *testing.T) {
+	reg := spec.DefaultRegistry()
+
+	cases := []struct {
+		stem    string
+		valid   string
+		invalid string
+	}{
+		{
+			stem:    "cart",
+			valid:   `{"id":"cart_1","status":"active","currency":"USD","line_items":[],"totals":[]}`,
+			invalid: `{"id":"cart_1","status":"bogus","currency":"usd","line_items":[],"totals":[]}`,
+		},
+		{
+			stem:    "catalog",
+			valid:   `{"id":"item_1","title":"Espresso","price":{"amount":1500,"currency":"USD"}}`,
+			invalid: `{"id":"","title":"Espresso","price":{"amount":-1,"currency":"USD"}}`,
+		},
+		{
+			stem:    "checkout",
+			valid:   `{"id":"chk_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[]}`,
+			invalid: `{"id":"chk_1","status":"invalid_status","currency":"USD","line_items":[],"totals":[]}`,
+		},
+		{
+			stem:    "discount",
+			valid:   `{"codes":["SAVE10"],"applied":[{"title":"10% Off","amount":100}]}`,
+			invalid: `{"codes":[""]}`,
+		},
+		{
+			stem:    "error",
+			valid:   `{"code":"payment_declined","severity":"recoverable","message":"Card declined"}`,
+			invalid: `{"code":"payment_declined","severity":"fatal","message":"Card declined"}`,
+		},
+		{
+			stem:    "fulfillment",
+			valid:   `{"methods":["shipping"],"options":[{"id":"std","title":"Standard","cost":{"amount":500,"currency":"USD"}}]}`,
+			invalid: `{"methods":["teleport"]}`,
+		},
+		{
+			stem:    "location",
+			valid:   `{"id":"loc_1","name":"Flagship","address":{"country":"US"}}`,
+			invalid: `{"id":"loc_1","name":"Flagship","address":{"country":"USA"}}`,
+		},
+		{
+			stem:    "loyalty",
+			valid:   `{"account":{"program_id":"vip","member_id":"m_1","points_balance":100}}`,
+			invalid: `{"account":{"program_id":"vip"}}`,
+		},
+		{
+			stem:    "order",
+			valid:   `{"id":"ord_1","status":"confirmed","currency":"USD","line_items":[],"totals":[]}`,
+			invalid: `{"id":"ord_1","status":"unknown","currency":"USD","line_items":[],"totals":[]}`,
+		},
+		{
+			stem:    "profile",
+			valid:   `{"ucp":{"version":"2026-08-25"}}`,
+			invalid: `{"ucp":{}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.stem, func(t *testing.T) {
+			if err := reg.ValidateWirePayload("2026-08-25", tc.stem, []byte(tc.valid)); err != nil {
+				t.Fatalf("ValidateWirePayload(%q, valid) unexpected error: %v", tc.stem, err)
+			}
+			if err := reg.ValidateWirePayload("2026-08-25", tc.stem, []byte(tc.invalid)); err == nil {
+				t.Fatalf("ValidateWirePayload(%q, invalid) expected error, got nil", tc.stem)
+			}
+		})
+	}
+}
+
+func TestValidateAllThirteenOperationMappings(t *testing.T) {
+	reg := spec.DefaultRegistry()
+	const ver = "2026-08-25"
+
+	validCart := `{"id":"cart_1","status":"active","currency":"USD","line_items":[],"totals":[]}`
+	validCheckout := `{"id":"chk_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[]}`
+	validDecline := `{"code":"payment_declined","severity":"recoverable","message":"Card declined"}`
+	validCatalogItem := `{"id":"item_1","title":"Espresso","price":{"amount":1500,"currency":"USD"}}`
+	validLocation := `{"id":"loc_1","name":"Flagship","address":{"country":"US"}}`
+
+	cases := []struct {
+		op          string
+		validReqs   []string
+		invalidReqs []string
+		validResps  []string
+		invalidResp []string
+	}{
+		{
+			op:          "search_catalog",
+			validReqs:   []string{``, `{}`, `{"query":"coffee","limit":10}`},
+			invalidReqs: []string{`{"limit":0}`, `not-json`},
+			validResps:  []string{fmt.Sprintf(`{"items":[%s],"total":1}`, validCatalogItem)},
+			invalidResp: []string{`{"total":1}`},
+		},
+		{
+			op:          "lookup_catalog_item",
+			validReqs:   []string{``, `{}`, `{"id":"item_1"}`},
+			invalidReqs: []string{`{"id":""}`, `{"extra":1}`, `[]`},
+			validResps:  []string{validCatalogItem},
+			invalidResp: []string{`{"id":"item_1"}`},
+		},
+		{
+			op:          "search_locations",
+			validReqs:   []string{``, `{}`, `{"country":"US","limit":5}`},
+			invalidReqs: []string{`{"country":"USA"}`},
+			validResps:  []string{fmt.Sprintf(`{"locations":[%s]}`, validLocation)},
+			invalidResp: []string{`{"next_cursor":"abc"}`},
+		},
+		{
+			op:          "lookup_location",
+			validReqs:   []string{``, `{}`, `{"id":"loc_1"}`},
+			invalidReqs: []string{`{"id":123}`, `{"bad":true}`},
+			validResps:  []string{validLocation},
+			invalidResp: []string{`{"id":"loc_1"}`},
+		},
+		{
+			op:          "create_cart",
+			validReqs:   []string{`{"currency":"USD","line_items":[{"item_id":"item_1","quantity":1}]}`},
+			invalidReqs: []string{`{}`, `{"currency":"USD","line_items":[]}`},
+			validResps:  []string{validCart},
+			invalidResp: []string{`{"id":"cart_1"}`},
+		},
+		{
+			op:          "get_cart",
+			validReqs:   []string{``, `{}`, `{"id":"cart_1"}`},
+			invalidReqs: []string{`{"id":""}`},
+			validResps:  []string{validCart},
+			invalidResp: []string{`{}`},
+		},
+		{
+			op:          "update_cart",
+			validReqs:   []string{`{"line_items":[{"item_id":"item_1","quantity":2}]}`},
+			invalidReqs: []string{`{"line_items":[{"item_id":"item_1","quantity":0}]}`, `not-json`},
+			validResps:  []string{validCart},
+			invalidResp: []string{`{"id":"cart_1"}`},
+		},
+		{
+			op:          "cancel_cart",
+			validReqs:   []string{``, `{}`, `{"id":"cart_1"}`},
+			invalidReqs: []string{`{"id":""}`},
+			validResps:  []string{``, validCart},
+			invalidResp: []string{`{"id":"cart_1"}`},
+		},
+		{
+			op:          "create_checkout",
+			validReqs:   []string{`{"currency":"USD"}`},
+			invalidReqs: []string{`{}`, `{"currency":"us"}`},
+			validResps:  []string{validCheckout, validDecline},
+			invalidResp: []string{`{"id":"chk_1"}`, `{"code":"bad","severity":"unknown","message":"x"}`},
+		},
+		{
+			op:          "get_checkout",
+			validReqs:   []string{``, `{}`, `{"id":"chk_1"}`},
+			invalidReqs: []string{`{"id":""}`},
+			validResps:  []string{validCheckout},
+			invalidResp: []string{validDecline},
+		},
+		{
+			op:          "update_checkout",
+			validReqs:   []string{`{}`, `{"id":"chk_1","buyer":{"email":"ada@example.com"}}`},
+			invalidReqs: []string{`{"buyer":{"email":"not-an-email"}}`},
+			validResps:  []string{validCheckout, validDecline},
+			invalidResp: []string{`{"id":"chk_1"}`},
+		},
+		{
+			op:          "complete_checkout",
+			validReqs:   []string{``, `{}`, `{"payment_data":{"handler_id":"ap2","type":"ap2_mandate"}}`},
+			invalidReqs: []string{`{"payment_data":{"handler_id":""}}`, `not-json`},
+			validResps:  []string{validCheckout, validDecline},
+			invalidResp: []string{`{"id":"chk_1"}`},
+		},
+		{
+			op:          "cancel_checkout",
+			validReqs:   []string{``, `{}`, `{"id":"chk_1"}`},
+			invalidReqs: []string{`{"id":""}`},
+			validResps:  []string{validCheckout},
+			invalidResp: []string{validDecline},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.op, func(t *testing.T) {
+			for _, req := range tc.validReqs {
+				if err := reg.ValidateOperationRequest(ver, tc.op, []byte(req)); err != nil {
+					t.Fatalf("ValidateOperationRequest(%q, %s) unexpected error: %v", tc.op, req, err)
+				}
+			}
+			for _, req := range tc.invalidReqs {
+				if err := reg.ValidateOperationRequest(ver, tc.op, []byte(req)); err == nil {
+					t.Fatalf("ValidateOperationRequest(%q, %s) expected error, got nil", tc.op, req)
+				}
+			}
+			for _, resp := range tc.validResps {
+				if err := reg.ValidateOperationResponse(ver, tc.op, []byte(resp)); err != nil {
+					t.Fatalf("ValidateOperationResponse(%q, %s) unexpected error: %v", tc.op, resp, err)
+				}
+			}
+			for _, resp := range tc.invalidResp {
+				if err := reg.ValidateOperationResponse(ver, tc.op, []byte(resp)); err == nil {
+					t.Fatalf("ValidateOperationResponse(%q, %s) expected error, got nil", tc.op, resp)
+				}
+			}
+		})
+	}
+}
+
+func TestRegistryConcurrentMultiVersionAndRejections(t *testing.T) {
+	reg := spec.NewRegistry()
+
+	// Pre-register 2026-08-25 from disk.
+	baseRaw, err := os.ReadFile(filepath.Join("2026-08-25", "schemas", "checkout.schema.json"))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if err := reg.Register(spec.Bundle{
+		Version: "2026-08-25",
+		Schemas: map[string][]byte{"checkout": baseRaw},
+	}); err != nil {
+		t.Fatalf("Register(2026-08-25): %v", err)
+	}
+
+	// Synthetic second UCP version (2026-11-15) adding an optional "channel" field and new status.
+	v2Checkout := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type": "object",
+		"required": ["id", "status", "currency", "channel"],
+		"properties": {
+			"id": { "type": "string", "minLength": 1 },
+			"status": { "type": "string", "enum": ["ready_for_complete", "completed", "pending_review"] },
+			"currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+			"channel": { "type": "string", "minLength": 1 }
+		}
+	}`)
+	v2Sum := sha256.Sum256(v2Checkout)
+	v2Lock := fmt.Sprintf(`{"spec":"UCP","version":"2026-11-15","files":{"schemas/checkout.schema.json":{"sha256":%q}}}`, hex.EncodeToString(v2Sum[:]))
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			if id%2 == 0 {
+				if err := reg.Register(spec.Bundle{
+					Version:  "2026-11-15",
+					LockJSON: []byte(v2Lock),
+					Schemas:  map[string][]byte{"checkout": v2Checkout},
+				}); err != nil {
+					t.Errorf("concurrent Register(2026-11-15): %v", err)
+				}
+			}
+			_ = reg.SupportedVersions()
+			if err := reg.ValidateWirePayload("2026-08-25", "checkout", []byte(`{"id":"c1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[]}`)); err != nil {
+				t.Errorf("concurrent ValidateWirePayload(2026-08-25): %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if !slices.Equal(reg.SupportedVersions(), []string{"2026-08-25", "2026-11-15"}) {
+		t.Fatalf("SupportedVersions() = %v, want [2026-08-25 2026-11-15]", reg.SupportedVersions())
+	}
+
+	if err := reg.ValidateWirePayload("2026-11-15", "checkout", []byte(`{"id":"c2","status":"pending_review","currency":"USD","channel":"voice"}`)); err != nil {
+		t.Fatalf("ValidateWirePayload(2026-11-15, valid): %v", err)
+	}
+	if err := reg.ValidateWirePayload("2026-11-15", "checkout", []byte(`{"id":"c2","status":"pending_review","currency":"USD"}`)); err == nil {
+		t.Fatal("expected 2026-11-15 to reject missing required channel")
+	}
+
+	// Reject unknown versions, schemas, pointers, operations, and malformed JSON.
+	if err := reg.ValidateWirePayload("2099-01-01", "checkout", []byte(`{}`)); err == nil {
+		t.Fatal("expected unknown version error")
+	}
+	if err := reg.ValidateOperationRequest("2099-01-01", "search_catalog", nil); err == nil {
+		t.Fatal("expected unknown version error on ValidateOperationRequest")
+	}
+	if err := reg.ValidateOperationResponse("2099-01-01", "cancel_cart", nil); err == nil {
+		t.Fatal("expected unknown version error on ValidateOperationResponse")
+	}
+	if err := reg.ValidateWirePayload("2026-08-25", "nonexistent", []byte(`{}`)); err == nil {
+		t.Fatal("expected unknown schema stem error")
+	}
+	if err := reg.ValidateWirePayload("2026-08-25", "checkout#/$defs/MissingDef", []byte(`{}`)); err == nil {
+		t.Fatal("expected missing $defs error")
+	}
+	if err := reg.ValidateOperationRequest("2026-08-25", "unknown_op", []byte(`{}`)); err == nil {
+		t.Fatal("expected unknown operation error on request")
+	}
+	if err := reg.ValidateOperationResponse("2026-08-25", "unknown_op", []byte(`{}`)); err == nil {
+		t.Fatal("expected unknown operation error on response")
+	}
+	if err := reg.ValidateWirePayload("2026-08-25", "checkout", []byte(`{not-json`)); err == nil {
+		t.Fatal("expected invalid JSON error")
+	}
+}

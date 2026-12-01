@@ -28,9 +28,24 @@ var (
 	ErrInvalidHostname = errors.New("discovery: invalid hostname")
 )
 
+// URLValidationOptions configures URL validation rules for UCP endpoints,
+// continue_url redirects, and agent profile headers.
+type URLValidationOptions struct {
+	// AllowInsecureLoopback permits plain HTTP strictly on localhost, 127.0.0.1,
+	// and [::1] for local development and loopback sidecars.
+	AllowInsecureLoopback bool
+}
+
 // ValidateHTTPSURL validates that raw is an HTTPS URL without userinfo and
 // normalizes its hostname to lowercase ASCII Punycode (IDNA A-labels).
 func ValidateHTTPSURL(raw string) (*url.URL, error) {
+	return ValidateURLWithOptions(raw, URLValidationOptions{})
+}
+
+// ValidateURLWithOptions validates raw without userinfo and normalizes its
+// hostname to lowercase ASCII Punycode (IDNA A-labels). HTTPS is required unless
+// opts.AllowInsecureLoopback is true and the host is localhost, 127.0.0.1, or ::1.
+func ValidateURLWithOptions(raw string, opts URLValidationOptions) (*url.URL, error) {
 	if raw == "" || strings.ContainsAny(raw, " \t\r\n") {
 		return nil, fmt.Errorf("%w: empty or contains whitespace", ErrInvalidURL)
 	}
@@ -38,10 +53,14 @@ func ValidateHTTPSURL(raw string) (*url.URL, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidURL, err)
 	}
-	if !strings.EqualFold(u.Scheme, "https") {
-		return nil, fmt.Errorf("%w: got %q", ErrInsecureScheme, u.Scheme)
+	isHTTP := strings.EqualFold(u.Scheme, "http")
+	isHTTPS := strings.EqualFold(u.Scheme, "https")
+	if !isHTTPS && !isHTTP {
+		return nil, fmt.Errorf("%w: got %q (HTTPS is required; for local http://localhost development use WithAllowInsecureLoopback(true))", ErrInsecureScheme, u.Scheme)
 	}
-	u.Scheme = "https"
+	if isHTTP && !opts.AllowInsecureLoopback {
+		return nil, fmt.Errorf("%w: got %q (HTTPS is required; pass WithAllowInsecureLoopback(true) to permit http://localhost, http://127.0.0.1, or http://[::1])", ErrInsecureScheme, u.Scheme)
+	}
 	if u.User != nil {
 		return nil, ErrUserinfoDisallowed
 	}
@@ -52,6 +71,14 @@ func ValidateHTTPSURL(raw string) (*url.URL, error) {
 	normHost, err := NormalizeHostASCII(host)
 	if err != nil {
 		return nil, err
+	}
+	if isHTTP {
+		if !isLoopbackHost(normHost) {
+			return nil, fmt.Errorf("%w: http scheme is restricted to localhost, 127.0.0.1, or [::1] even with WithAllowInsecureLoopback(true), got %q", ErrInsecureScheme, normHost)
+		}
+		u.Scheme = "http"
+	} else {
+		u.Scheme = "https"
 	}
 	if port := u.Port(); port != "" {
 		if strings.Contains(normHost, ":") {
@@ -69,10 +96,21 @@ func ValidateHTTPSURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+func isLoopbackHost(normHost string) bool {
+	return normHost == "localhost" || normHost == "127.0.0.1" || normHost == "::1"
+}
+
 // ValidateEndpointURL enforces strict UCP endpoint rules: HTTPS-only, no userinfo,
 // no trailing slash, no query string, no fragment, and lowercase ASCII Punycode hostname.
 func ValidateEndpointURL(raw string) (*url.URL, error) {
-	u, err := ValidateHTTPSURL(raw)
+	return ValidateEndpointURLWithOptions(raw, URLValidationOptions{})
+}
+
+// ValidateEndpointURLWithOptions enforces UCP endpoint rules (no userinfo, no
+// trailing slash, no query string, no fragment, lowercase ASCII Punycode hostname)
+// with the scheme policy configured in opts.
+func ValidateEndpointURLWithOptions(raw string, opts URLValidationOptions) (*url.URL, error) {
+	u, err := ValidateURLWithOptions(raw, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -90,12 +128,24 @@ func ValidateEndpointURL(raw string) (*url.URL, error) {
 
 // ValidateContinueURL enforces HTTPS and no userinfo on embedded checkout continue_url values.
 func ValidateContinueURL(raw string) (*url.URL, error) {
-	return ValidateHTTPSURL(raw)
+	return ValidateContinueURLWithOptions(raw, URLValidationOptions{})
+}
+
+// ValidateContinueURLWithOptions validates embedded checkout continue_url values
+// under the scheme policy configured in opts without allowing userinfo.
+func ValidateContinueURLWithOptions(raw string, opts URLValidationOptions) (*url.URL, error) {
+	return ValidateURLWithOptions(raw, opts)
 }
 
 // EndpointURL builds the /.well-known/ucp URL for a merchant base URL.
 func EndpointURL(baseURL string) (*url.URL, error) {
-	u, err := ValidateHTTPSURL(baseURL)
+	return EndpointURLWithOptions(baseURL, URLValidationOptions{})
+}
+
+// EndpointURLWithOptions builds the /.well-known/ucp URL for a merchant base URL
+// under the scheme policy configured in opts.
+func EndpointURLWithOptions(baseURL string, opts URLValidationOptions) (*url.URL, error) {
+	u, err := ValidateURLWithOptions(baseURL, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -109,6 +159,41 @@ func EndpointURL(baseURL string) (*url.URL, error) {
 	u.Path = path
 	u.RawPath = ""
 	return u, nil
+}
+
+const maxTelemetryURLLen = 512
+
+// ScrubURLForTelemetry removes any URL userinfo credentials and truncates the
+// resulting string to at most 512 bytes on a valid UTF-8 boundary.
+func ScrubURLForTelemetry(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	scrubbed := raw
+	if u, err := url.Parse(raw); err == nil && u != nil {
+		if u.User != nil {
+			u.User = nil
+			scrubbed = u.String()
+		}
+	} else if idx := strings.Index(raw, "://"); idx >= 0 {
+		rest := raw[idx+3:]
+		endAuth := strings.IndexAny(rest, "/?#")
+		auth := rest
+		if endAuth >= 0 {
+			auth = rest[:endAuth]
+		}
+		if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+			scrubbed = raw[:idx+3] + rest[at+1:]
+		}
+	}
+	if len(scrubbed) <= maxTelemetryURLLen {
+		return scrubbed
+	}
+	cut := maxTelemetryURLLen
+	for cut > 0 && !utf8.RuneStart(scrubbed[cut]) {
+		cut--
+	}
+	return scrubbed[:cut]
 }
 
 // NormalizeHostASCII converts a domain name (or IP literal) to canonical

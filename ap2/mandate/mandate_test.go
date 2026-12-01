@@ -249,3 +249,210 @@ func TestMandateValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestMandateBuilderSettersAndComprehensiveValidation(t *testing.T) {
+	t.Parallel()
+
+	if !(mandate.PaymentInstrument{}).IsZero() {
+		t.Fatal("zero PaymentInstrument.IsZero() = false")
+	}
+	if (mandate.PaymentInstrument{ID: "x"}).IsZero() {
+		t.Fatal("non-zero PaymentInstrument.IsZero() = true")
+	}
+	if !(mandate.Constraints{}).IsZero() {
+		t.Fatal("zero Constraints.IsZero() = false")
+	}
+	if (mandate.Constraints{RequiresHumanApproval: true}).IsZero() {
+		t.Fatal("non-zero Constraints.IsZero() = true")
+	}
+
+	item := mandate.LineItem{
+		SKU:       "SKU-1",
+		Name:      "Coffee",
+		Quantity:  1,
+		UnitPrice: mandate.Money{AmountMinor: 1200, Currency: "USD"},
+	}
+	c := mandate.Constraints{
+		MaxAmount:             mandate.Money{AmountMinor: 5000, Currency: "USD"},
+		AllowedMerchants:      []string{"merchant.example.com"},
+		AllowedInstruments:    []string{"card_1"},
+		AllowedSKUs:           []string{"SKU-1"},
+		ExpiresAt:             1750003600,
+		RequiresHumanApproval: false,
+	}
+
+	oc, err := mandate.NewOpenCheckoutMandateBuilder().
+		MandateID("mnd_oc_full").
+		Issuer("did:web:user.example").
+		Subject("agent:shopper").
+		PromptSummary("Buy coffee").
+		Constraints(c).
+		AllowedSKUs("SKU-1", "SKU-2").
+		AddCartItem(item).
+		IssuedAt(1750000000).
+		NotBefore(1750000010).
+		ExpiresAt(1750003600).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenCheckoutMandate full Build() failed: %v", err)
+	}
+	if oc.PromptSummary != "Buy coffee" || len(oc.CartItems) != 1 || len(oc.Constraints.AllowedSKUs) != 2 {
+		t.Fatalf("unexpected OpenCheckoutMandate: %+v", oc)
+	}
+
+	cc, err := mandate.NewClosedCheckoutMandateBuilder().
+		MandateID("mnd_cc_full").
+		CheckoutID("chk_1").
+		MerchantID("merchant.example.com").
+		CheckoutHash("chk_hash").
+		OpenCheckoutMandateHash("oc_hash").
+		Total(mandate.Money{AmountMinor: 1200, Currency: "USD"}).
+		AddLineItem(item).
+		ShippingAddress("123 Main St").
+		IssuedAt(1750000000).
+		NotBefore(1750000010).
+		ExpiresAt(1750003600).
+		Build()
+	if err != nil {
+		t.Fatalf("ClosedCheckoutMandate full Build() failed: %v", err)
+	}
+	if cc.OpenCheckoutMandateHash != "oc_hash" || cc.ShippingAddress != "123 Main St" {
+		t.Fatalf("unexpected ClosedCheckoutMandate: %+v", cc)
+	}
+
+	op, err := mandate.NewOpenPaymentMandateBuilder().
+		MandateID("mnd_op_full").
+		Issuer("did:web:user.example").
+		Subject("agent:shopper").
+		PayerID("payer_1").
+		Constraints(c).
+		IssuedAt(1750000000).
+		NotBefore(1750000010).
+		ExpiresAt(1750003600).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPaymentMandate full Build() failed: %v", err)
+	}
+	if op.PayerID != "payer_1" || op.Issuer != "did:web:user.example" || op.Subject != "agent:shopper" {
+		t.Fatalf("unexpected OpenPaymentMandate: %+v", op)
+	}
+
+	cp, err := mandate.NewClosedPaymentMandateBuilder().
+		MandateID("mnd_cp_full").
+		MerchantID("merchant.example.com").
+		CheckoutMandateHash("cc_hash").
+		OpenPaymentMandateHash("op_hash").
+		Amount(mandate.Money{AmountMinor: 1200, Currency: "USD"}).
+		Instrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+		PayerID("payer_1").
+		IssuedAt(1750000000).
+		NotBefore(1750000010).
+		ExpiresAt(1750003600).
+		Build()
+	if err != nil {
+		t.Fatalf("ClosedPaymentMandate full Build() failed: %v", err)
+	}
+	if cp.OpenPaymentMandateHash != "op_hash" || cp.PayerID != "payer_1" {
+		t.Fatalf("unexpected ClosedPaymentMandate: %+v", cp)
+	}
+
+	invalidCases := []struct {
+		name string
+		fn   func() error
+	}{
+		{"nil_oc", func() error { return (*mandate.OpenCheckoutMandate)(nil).Validate() }},
+		{"nil_cc", func() error { return (*mandate.ClosedCheckoutMandate)(nil).Validate() }},
+		{"nil_op", func() error { return (*mandate.OpenPaymentMandate)(nil).Validate() }},
+		{"nil_cp", func() error { return (*mandate.ClosedPaymentMandate)(nil).Validate() }},
+		{"oc_missing_id", func() error { return (&mandate.OpenCheckoutMandate{MandateType: mandate.TypeOpenCheckout}).Validate() }},
+		{"op_missing_id", func() error { return (&mandate.OpenPaymentMandate{MandateType: mandate.TypeOpenPayment}).Validate() }},
+		{"cc_missing_id", func() error { return (&mandate.ClosedCheckoutMandate{MandateType: mandate.TypeClosedCheckout}).Validate() }},
+		{"cc_missing_checkout_id", func() error {
+			return (&mandate.ClosedCheckoutMandate{MandateType: mandate.TypeClosedCheckout, MandateID: "m1"}).Validate()
+		}},
+		{"cc_missing_merchant", func() error {
+			return (&mandate.ClosedCheckoutMandate{MandateType: mandate.TypeClosedCheckout, MandateID: "m1", CheckoutID: "c1"}).Validate()
+		}},
+		{"cc_bad_total", func() error {
+			return (&mandate.ClosedCheckoutMandate{
+				MandateType: mandate.TypeClosedCheckout, MandateID: "m1", CheckoutID: "c1", MerchantID: "m", CheckoutHash: "h",
+				Total: mandate.Money{AmountMinor: -1, Currency: "USD"},
+			}).Validate()
+		}},
+		{"cc_bad_line_item", func() error {
+			return (&mandate.ClosedCheckoutMandate{
+				MandateType: mandate.TypeClosedCheckout, MandateID: "m1", CheckoutID: "c1", MerchantID: "m", CheckoutHash: "h",
+				Total:     mandate.Money{AmountMinor: 100, Currency: "USD"},
+				LineItems: []mandate.LineItem{{SKU: "S1", Quantity: 0, UnitPrice: mandate.Money{AmountMinor: 100, Currency: "USD"}}},
+			}).Validate()
+		}},
+		{"oc_bad_cart_item", func() error {
+			return (&mandate.OpenCheckoutMandate{
+				MandateType: mandate.TypeOpenCheckout, MandateID: "m1",
+				CartItems: []mandate.LineItem{{SKU: ""}},
+			}).Validate()
+		}},
+		{"oc_bad_cart_item_price", func() error {
+			return (&mandate.OpenCheckoutMandate{
+				MandateType: mandate.TypeOpenCheckout, MandateID: "m1",
+				CartItems: []mandate.LineItem{{SKU: "S1", Quantity: 1, UnitPrice: mandate.Money{Currency: "bad"}}},
+			}).Validate()
+		}},
+		{"cp_missing_id", func() error { return (&mandate.ClosedPaymentMandate{MandateType: mandate.TypeClosedPayment}).Validate() }},
+		{"cp_missing_merchant", func() error {
+			return (&mandate.ClosedPaymentMandate{MandateType: mandate.TypeClosedPayment, MandateID: "m1"}).Validate()
+		}},
+		{"cp_missing_chk_hash", func() error {
+			return (&mandate.ClosedPaymentMandate{MandateType: mandate.TypeClosedPayment, MandateID: "m1", MerchantID: "m"}).Validate()
+		}},
+		{"cp_bad_amount", func() error {
+			return (&mandate.ClosedPaymentMandate{
+				MandateType: mandate.TypeClosedPayment, MandateID: "m1", MerchantID: "m", CheckoutMandateHash: "h",
+				Amount: mandate.Money{AmountMinor: 100, Currency: "bad"},
+			}).Validate()
+		}},
+		{"cp_missing_instrument_id", func() error {
+			return (&mandate.ClosedPaymentMandate{
+				MandateType: mandate.TypeClosedPayment, MandateID: "m1", MerchantID: "m", CheckoutMandateHash: "h",
+				Amount: mandate.Money{AmountMinor: 100, Currency: "USD"},
+			}).Validate()
+		}},
+		{"cp_missing_instrument_type", func() error {
+			return (&mandate.ClosedPaymentMandate{
+				MandateType: mandate.TypeClosedPayment, MandateID: "m1", MerchantID: "m", CheckoutMandateHash: "h",
+				Amount:     mandate.Money{AmountMinor: 100, Currency: "USD"},
+				Instrument: mandate.PaymentInstrument{ID: "card_1"},
+			}).Validate()
+		}},
+		{"constraints_zero_max_amount_with_currency", func() error {
+			return mandate.Constraints{MaxAmount: mandate.Money{AmountMinor: 0, Currency: "USD"}}.Validate()
+		}},
+		{"constraints_bad_max_amount", func() error {
+			return mandate.Constraints{MaxAmount: mandate.Money{AmountMinor: -5, Currency: "USD"}}.Validate()
+		}},
+		{"constraints_empty_merchant", func() error {
+			return mandate.Constraints{AllowedMerchants: []string{""}}.Validate()
+		}},
+		{"constraints_empty_instrument", func() error {
+			return mandate.Constraints{AllowedInstruments: []string{""}}.Validate()
+		}},
+		{"constraints_empty_sku", func() error {
+			return mandate.Constraints{AllowedSKUs: []string{""}}.Validate()
+		}},
+		{"constraints_negative_exp", func() error {
+			return mandate.Constraints{ExpiresAt: -1}.Validate()
+		}},
+		{"negative_issued_at", func() error {
+			return (&mandate.OpenPaymentMandate{MandateType: mandate.TypeOpenPayment, MandateID: "m1", IssuedAt: -1}).Validate()
+		}},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := tc.fn(); !errors.Is(err, mandate.ErrInvalidMandate) {
+				t.Fatalf("%s: got %v, want ErrInvalidMandate", tc.name, err)
+			}
+		})
+	}
+}

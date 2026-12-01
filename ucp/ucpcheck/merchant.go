@@ -4,7 +4,9 @@
 package ucpcheck
 
 import (
+	"cmp"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -16,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
@@ -50,15 +53,24 @@ const (
 type Option func(*serverOptions)
 
 type serverOptions struct {
-	baseURL           string
-	hook              telemetry.Hook
-	fetcher           *discovery.Fetcher
-	agentResolver     transport.AgentProfileResolver
-	signingKeyID      string
-	signingKey        *ecdsa.PrivateKey
-	requireSignatures bool
-	requireUCPAgent   bool
-	clock             func() time.Time
+	baseURL               string
+	hook                  telemetry.Hook
+	fetcher               *discovery.Fetcher
+	agentResolver         transport.AgentProfileResolver
+	signingKeyID          string
+	signingKey            *ecdsa.PrivateKey
+	signer                crypto.Signer
+	signerSet             bool
+	supportedVersions     []string
+	capabilities          []string
+	capabilitiesSet       bool
+	handlers              *transport.Handlers
+	ap2Enabled            bool
+	ap2Config             ap2bridge.CheckoutMiddlewareConfig
+	requireSignatures     bool
+	requireUCPAgent       bool
+	allowInsecureLoopback bool
+	clock                 func() time.Time
 }
 
 // WithBaseURL overrides the merchant base URL advertised in /.well-known/ucp
@@ -87,6 +99,66 @@ func WithSigningKey(keyID string, priv *ecdsa.PrivateKey) Option {
 	return func(o *serverOptions) {
 		o.signingKeyID = keyID
 		o.signingKey = priv
+		o.signer = nil
+		o.signerSet = false
+	}
+}
+
+// WithSigner sets a P-256 [crypto.Signer] (such as KMS or HSM) and keyID
+// advertised in signing_keys, validating and caching its *ecdsa.PublicKey via
+// [signing.ValidateP256Signer].
+func WithSigner(keyID string, signer crypto.Signer) Option {
+	return func(o *serverOptions) {
+		o.signingKeyID = keyID
+		o.signer = signer
+		o.signerSet = true
+		o.signingKey = nil
+	}
+}
+
+// WithSupportedVersions configures the ordered UCP specification versions
+// advertised and negotiated by the server (most preferred or primary first).
+func WithSupportedVersions(versions ...string) Option {
+	return func(o *serverOptions) {
+		for _, v := range versions {
+			trimmed := strings.TrimSpace(v)
+			if trimmed != "" && !slices.Contains(o.supportedVersions, trimmed) {
+				o.supportedVersions = append(o.supportedVersions, trimmed)
+			}
+		}
+	}
+}
+
+// WithCapabilities restricts the server to the listed UCP capability IDs
+// (for example, [schema.CapabilityCheckoutID] or [schema.CapabilityCatalogID])
+// so /.well-known/ucp, REST routes, and MCP tools/list reflect a partial-capability server.
+func WithCapabilities(capabilityIDs ...string) Option {
+	return func(o *serverOptions) {
+		o.capabilitiesSet = true
+		o.capabilities = append([]string(nil), capabilityIDs...)
+	}
+}
+
+// WithHandlers overrides the capability-scoped [transport.Handlers] mounted on
+// REST and MCP endpoints, advertising only implemented capabilities in /.well-known/ucp.
+func WithHandlers(h transport.Handlers) Option {
+	return func(o *serverOptions) {
+		cp := h
+		o.handlers = &cp
+	}
+}
+
+// WithAP2 enables or disables optional AP2 mandate completion middleware via [ap2bridge.WrapCheckoutService].
+func WithAP2(enabled bool) Option {
+	return func(o *serverOptions) { o.ap2Enabled = enabled }
+}
+
+// WithAP2Config enables and configures optional AP2 mandate completion middleware
+// via [ap2bridge.WrapCheckoutService].
+func WithAP2Config(cfg ap2bridge.CheckoutMiddlewareConfig) Option {
+	return func(o *serverOptions) {
+		o.ap2Enabled = true
+		o.ap2Config = cfg
 	}
 }
 
@@ -98,6 +170,11 @@ func WithRequireSignatures(required bool) Option {
 // WithRequireUCPAgent configures whether UCP-Agent resolution is required (default true).
 func WithRequireUCPAgent(required bool) Option {
 	return func(o *serverOptions) { o.requireUCPAgent = required }
+}
+
+// WithAllowInsecureLoopback permits plain HTTP loopback URLs on localhost, 127.0.0.1, and [::1].
+func WithAllowInsecureLoopback(allow bool) Option {
+	return func(o *serverOptions) { o.allowInsecureLoopback = allow }
 }
 
 // WithClock overrides the clock used for timestamps and telemetry.
@@ -114,10 +191,14 @@ func WithClock(clock func() time.Time) Option {
 // [transport.ServiceWrapper].
 type Server struct {
 	baseURL      string
+	versions     []string
 	profile      *discovery.Profile
+	profiles     []*discovery.Profile
 	etag         string
 	signingKeyID string
 	signingKey   *ecdsa.PrivateKey
+	signer       crypto.Signer
+	pubKey       *ecdsa.PublicKey
 	merchant     *Merchant
 	wrapper      *transport.ServiceWrapper
 	restHandler  http.Handler
@@ -138,42 +219,114 @@ func NewServer(opts ...Option) (*Server, error) {
 			opt(&cfg)
 		}
 	}
-	u, err := discovery.ValidateEndpointURL(cfg.baseURL)
+	urlOpts := discovery.URLValidationOptions{AllowInsecureLoopback: cfg.allowInsecureLoopback}
+	u, err := discovery.ValidateEndpointURLWithOptions(cfg.baseURL, urlOpts)
 	if err != nil {
 		return nil, fmt.Errorf("ucpcheck: invalid baseURL %q: %w", cfg.baseURL, err)
 	}
 	cfg.baseURL = u.String()
 
-	if cfg.signingKey == nil {
+	var rawSigner crypto.Signer
+	switch {
+	case cfg.signerSet:
+		rawSigner = cfg.signer
+	case cfg.signingKey != nil:
+		rawSigner = cfg.signingKey
+	default:
 		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return nil, fmt.Errorf("ucpcheck: generating merchant signing key: %w", err)
 		}
 		cfg.signingKey = priv
+		rawSigner = priv
+	}
+	cachedSigner, err := signing.ValidateP256Signer(rawSigner)
+	if err != nil {
+		return nil, fmt.Errorf("ucpcheck: invalid merchant signer: %w", err)
+	}
+	pubKey := cachedSigner.PublicKey()
+	if cfg.signingKey == nil {
+		if ecPriv, ok := rawSigner.(*ecdsa.PrivateKey); ok {
+			cfg.signingKey = ecPriv
+		}
 	}
 	if cfg.signingKeyID == "" {
 		cfg.signingKeyID = "ucpcheck-merchant-k1"
 	}
 
-	jwk, err := signing.ECDSAPublicKeyToJWK(cfg.signingKeyID, &cfg.signingKey.PublicKey)
+	jwk, err := signing.ECDSAPublicKeyToJWK(cfg.signingKeyID, pubKey)
 	if err != nil {
 		return nil, err
 	}
 
-	profile := buildMerchantProfile(cfg.baseURL, jwk)
-	if err := discovery.VerifyProfileAuthorities(profile); err != nil {
-		return nil, fmt.Errorf("ucpcheck: internal profile authority check failed: %w", err)
+	versions := slices.Clone(cfg.supportedVersions)
+	if len(versions) == 0 {
+		versions = []string{schema.SpecVersion}
 	}
 
 	merchant := NewMerchant(cfg.baseURL, cfg.clock)
+	handlers := transport.Handlers{
+		Catalog:  merchant,
+		Location: merchant,
+		Cart:     merchant,
+		Checkout: merchant,
+	}
+	if cfg.handlers != nil {
+		handlers = *cfg.handlers
+	} else if cfg.capabilitiesSet {
+		handlers = filterHandlersByCapabilities(merchant, cfg.capabilities)
+	}
+
+	var sharedSessionStore transport.CheckoutSessionStore
+	if cfg.ap2Enabled && handlers.Checkout != nil {
+		ap2Cfg := cfg.ap2Config
+		if ap2Cfg.MerchantSigner == nil {
+			ap2Cfg.MerchantSigner = cachedSigner
+		}
+		if ap2Cfg.MerchantKeyID == "" {
+			ap2Cfg.MerchantKeyID = cfg.signingKeyID
+		}
+		if ap2Cfg.ExpectedMerchantID == "" {
+			ap2Cfg.ExpectedMerchantID = cfg.baseURL
+		}
+		if ap2Cfg.Telemetry == nil {
+			ap2Cfg.Telemetry = cfg.hook
+		}
+		if ap2Cfg.VerifyOptions.Clock == nil {
+			ap2Cfg.VerifyOptions.Clock = cfg.clock
+		}
+		if ap2Cfg.CheckoutSessionStore == nil {
+			ap2Cfg.CheckoutSessionStore = transport.NewMemoryCheckoutSessionStore(0, 0, cfg.clock)
+		}
+		sharedSessionStore = ap2Cfg.CheckoutSessionStore
+		wrappedCheckout, err := ap2bridge.WrapCheckoutService(handlers.Checkout, ap2Cfg)
+		if err != nil {
+			return nil, fmt.Errorf("ucpcheck: wiring ap2bridge checkout middleware: %w", err)
+		}
+		handlers.Checkout = wrappedCheckout
+	}
+
+	profiles := make([]*discovery.Profile, 0, len(versions))
+	for _, ver := range versions {
+		profile := buildMerchantProfileForVersion(cfg.baseURL, ver, jwk, handlers, cfg.capabilitiesSet, cfg.capabilities)
+		if err := discovery.VerifyProfileAuthoritiesWithOptions(profile, urlOpts); err != nil {
+			return nil, fmt.Errorf("ucpcheck: internal profile authority check failed: %w", err)
+		}
+		profiles = append(profiles, profile)
+	}
+	primaryProfile := profiles[0]
 
 	wrapperOpts := []transport.WrapperOption{
-		transport.WithMerchantProfile(profile),
+		transport.WithServerProfiles(profiles...),
 		transport.WithMerchantURL(cfg.baseURL),
 		transport.WithTelemetryHook(cfg.hook),
 		transport.WithClock(cfg.clock),
 		transport.WithRequireUCPAgent(cfg.requireUCPAgent),
 		transport.WithAllowedOrigins([]string{"https://agent.example"}),
+		transport.WithAllowInsecureLoopback(cfg.allowInsecureLoopback),
+	}
+	if sharedSessionStore != nil {
+		wrapperOpts = append(wrapperOpts, transport.WithCheckoutSessionStore(sharedSessionStore))
 	}
 	if cfg.fetcher != nil {
 		wrapperOpts = append(wrapperOpts, transport.WithProfileFetcher(cfg.fetcher))
@@ -182,7 +335,7 @@ func NewServer(opts ...Option) (*Server, error) {
 		wrapperOpts = append(wrapperOpts, transport.WithAgentProfileResolver(cfg.agentResolver))
 	}
 
-	wrapper := transport.NewServiceWrapper(merchant, wrapperOpts...)
+	wrapper := transport.NewServiceWrapperFromHandlers(handlers, wrapperOpts...)
 	restHandler := rest.NewHandlerFromWrapper(
 		wrapper,
 		rest.WithBasePath("/ucp"),
@@ -196,10 +349,14 @@ func NewServer(opts ...Option) (*Server, error) {
 
 	s := &Server{
 		baseURL:      cfg.baseURL,
-		profile:      profile,
-		etag:         `"ucpcheck-2026-08-25-v1"`,
+		versions:     versions,
+		profile:      primaryProfile,
+		profiles:     profiles,
+		etag:         fmt.Sprintf("%q", "ucpcheck-"+primaryProfile.UCP.Version+"-v1"),
 		signingKeyID: cfg.signingKeyID,
 		signingKey:   cfg.signingKey,
+		signer:       cachedSigner,
+		pubKey:       pubKey,
 		merchant:     merchant,
 		wrapper:      wrapper,
 		restHandler:  restHandler,
@@ -232,6 +389,18 @@ func (s *Server) MCPHandler() http.Handler { return s.mcpHandler }
 // Profile returns a deep copy of the advertised merchant discovery profile.
 func (s *Server) Profile() *discovery.Profile { return discovery.CloneProfile(s.profile) }
 
+// Profiles returns deep copies of all versioned merchant discovery profiles.
+func (s *Server) Profiles() []*discovery.Profile {
+	out := make([]*discovery.Profile, len(s.profiles))
+	for i, p := range s.profiles {
+		out[i] = discovery.CloneProfile(p)
+	}
+	return out
+}
+
+// SupportedVersions returns a copy of the UCP specification versions configured on s.
+func (s *Server) SupportedVersions() []string { return slices.Clone(s.versions) }
+
 // RESTEndpoint returns the merchant's REST base URL.
 func (s *Server) RESTEndpoint() string { return s.baseURL + "/ucp" }
 
@@ -241,108 +410,187 @@ func (s *Server) MCPEndpoint() string { return s.baseURL + "/mcp" }
 // SigningKeyID returns the merchant's advertised signing key ID.
 func (s *Server) SigningKeyID() string { return s.signingKeyID }
 
-// SigningKey returns the merchant's P-256 private signing key.
+// SigningKey returns the merchant's P-256 private signing key, or nil when
+// configured with an external [crypto.Signer] via [WithSigner].
 func (s *Server) SigningKey() *ecdsa.PrivateKey { return s.signingKey }
 
+// SigningPublicKey returns the cached P-256 public verification key.
+func (s *Server) SigningPublicKey() *ecdsa.PublicKey { return s.pubKey }
+
+// Signer returns the validated P-256 [crypto.Signer] configured on s.
+func (s *Server) Signer() crypto.Signer { return s.signer }
+
 func (s *Server) handleWellKnown(w http.ResponseWriter, r *http.Request) {
+	prof := s.profile
+	etag := s.etag
+	if reqVer := strings.TrimSpace(r.URL.Query().Get("version")); reqVer != "" {
+		for _, candidate := range s.profiles {
+			if candidate != nil && candidate.UCP.Version == reqVer {
+				prof = candidate
+				etag = fmt.Sprintf("%q", "ucpcheck-"+candidate.UCP.Version+"-v1")
+				break
+			}
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "max-age=60")
-	w.Header().Set("ETag", s.etag)
-	if r.Header.Get("If-None-Match") == s.etag {
+	w.Header().Set("ETag", etag)
+	if r.Header.Get("If-None-Match") == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(s.profile)
+	_ = json.NewEncoder(w).Encode(prof)
 }
 
-func buildMerchantProfile(baseURL string, jwk discovery.SigningKey) *discovery.Profile {
-	return &discovery.Profile{
+func filterHandlersByCapabilities(merchant *Merchant, caps []string) transport.Handlers {
+	var h transport.Handlers
+	if slices.Contains(caps, schema.CapabilityCatalogID) {
+		h.Catalog = merchant
+	}
+	if slices.Contains(caps, schema.CapabilityLocationID) {
+		h.Location = merchant
+	}
+	if slices.Contains(caps, schema.CapabilityCartID) {
+		h.Cart = merchant
+	}
+	if slices.Contains(caps, schema.CapabilityCheckoutID) {
+		h.Checkout = merchant
+	}
+	return h
+}
+
+func buildMerchantProfileForVersion(
+	baseURL string,
+	version string,
+	jwk discovery.SigningKey,
+	handlers transport.Handlers,
+	capabilitiesSet bool,
+	requestedCaps []string,
+) *discovery.Profile {
+	ver := cmp.Or(strings.TrimSpace(version), schema.SpecVersion)
+	allCaps := []discovery.Capability{
+		{
+			Name:    schema.CapabilityCheckoutID,
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/checkout",
+			Schema:  "https://ucp.dev/" + ver + "/schemas/checkout.schema.json",
+		},
+		{
+			Name:    schema.CapabilityCartID,
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/cart",
+			Schema:  "https://ucp.dev/" + ver + "/schemas/cart.schema.json",
+		},
+		{
+			Name:    schema.CapabilityCatalogID,
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/catalog",
+			Schema:  "https://ucp.dev/" + ver + "/schemas/catalog.schema.json",
+		},
+		{
+			Name:    schema.CapabilityLocationID,
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/location",
+			Schema:  "https://ucp.dev/" + ver + "/schemas/location.schema.json",
+		},
+		{
+			Name:    schema.CapabilityOrderID,
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/order",
+			Schema:  "https://ucp.dev/" + ver + "/schemas/order.schema.json",
+		},
+		{
+			Name:    schema.DiscountExtensionID,
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/discount",
+			Schema:  "https://ucp.dev/" + ver + "/schemas/discount.schema.json",
+			Extends: []string{schema.CapabilityCheckoutID},
+		},
+		{
+			Name:    schema.LoyaltyExtensionID,
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/loyalty",
+			Schema:  "https://ucp.dev/" + ver + "/schemas/loyalty.schema.json",
+			Extends: []string{schema.CapabilityCheckoutID},
+		},
+		{
+			Name:    schema.AP2MandateExtensionID,
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/ap2-mandate",
+			Extends: []string{schema.CapabilityCheckoutID},
+		},
+	}
+
+	var caps []discovery.Capability
+	for _, c := range allCaps {
+		include := false
+		switch c.Name {
+		case schema.CapabilityCatalogID:
+			include = handlers.Catalog != nil
+		case schema.CapabilityLocationID:
+			include = handlers.Location != nil
+		case schema.CapabilityCartID:
+			include = handlers.Cart != nil
+		case schema.CapabilityCheckoutID:
+			include = handlers.Checkout != nil
+		case schema.CapabilityOrderID:
+			if capabilitiesSet {
+				include = slices.Contains(requestedCaps, schema.CapabilityOrderID) || handlers.Checkout != nil
+			} else {
+				include = handlers.Checkout != nil
+			}
+		default:
+			// Checkout extensions
+			if capabilitiesSet {
+				include = handlers.Checkout != nil && slices.Contains(requestedCaps, c.Name)
+			} else {
+				include = handlers.Checkout != nil
+			}
+		}
+		if include {
+			caps = append(caps, c)
+		}
+	}
+
+	prof := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
+			Version: ver,
 			Services: map[string]discovery.ServiceEntry{
 				transport.DefaultShoppingService: {
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/overview",
+					Version: ver,
+					Spec:    "https://ucp.dev/" + ver + "/specification/overview",
 					REST: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+						Schema:   "https://ucp.dev/" + ver + "/services/shopping/rest.openapi.json",
 						Endpoint: baseURL + "/ucp",
 					},
 					MCP: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
+						Schema:   "https://ucp.dev/" + ver + "/services/shopping/mcp.openrpc.json",
 						Endpoint: baseURL + "/mcp",
 					},
 					A2A: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/a2a.agent.json",
+						Schema:   "https://ucp.dev/" + ver + "/services/shopping/a2a.agent.json",
 						Endpoint: baseURL + "/a2a",
 					},
 					Embedded: &schema.TransportBinding{
-						Schema:         "https://ucp.dev/2026-08-25/services/shopping/embedded.json",
+						Schema:         "https://ucp.dev/" + ver + "/services/shopping/embedded.json",
 						ContinueURL:    baseURL + "/embedded/checkout",
 						AllowedOrigins: []string{"https://agent.example"},
 					},
 				},
 			},
-			Capabilities: []discovery.Capability{
-				{
-					Name:    schema.CapabilityCheckoutID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/checkout.schema.json",
-				},
-				{
-					Name:    schema.CapabilityCartID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/cart",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/cart.schema.json",
-				},
-				{
-					Name:    schema.CapabilityCatalogID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/catalog.schema.json",
-				},
-				{
-					Name:    schema.CapabilityLocationID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/location",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/location.schema.json",
-				},
-				{
-					Name:    schema.CapabilityOrderID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/order",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/order.schema.json",
-				},
-				{
-					Name:    schema.DiscountExtensionID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/discount",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/discount.schema.json",
-					Extends: []string{schema.CapabilityCheckoutID},
-				},
-				{
-					Name:    schema.LoyaltyExtensionID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/loyalty",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/loyalty.schema.json",
-					Extends: []string{schema.CapabilityCheckoutID},
-				},
-				{
-					Name:    schema.AP2MandateExtensionID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
-					Extends: []string{schema.CapabilityCheckoutID},
-				},
-			},
+			Capabilities: caps,
 		},
 		SigningKeys: []discovery.SigningKey{jwk},
-		Payment: &discovery.PaymentConfig{
+	}
+	if handlers.Checkout != nil {
+		prof.Payment = &discovery.PaymentConfig{
 			Handlers: []discovery.PaymentHandlerRef{
 				{ID: "card", Name: "com.example.card", Version: "1.0"},
-				{ID: "ap2_mandate", Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion},
+				{ID: "ap2_mandate", Name: schema.AP2MandateExtensionID, Version: ver},
 			},
-		},
+		}
 	}
+	return prof
 }
 
 type promoRule struct {
@@ -880,7 +1128,7 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 			return nil, &schema.RecoverableError{
 				Code:      "payment_declined",
 				Severity:  "recoverable",
-				Message:   "Declined card 4111-1111-1111-1234 for alice@example.com phone 555-867-5309",
+				Message:   "Declined card 4111-1111-1111-1111 for alice@example.com phone 555-867-5309",
 				Path:      "$.payment_data",
 				Retryable: true,
 			}

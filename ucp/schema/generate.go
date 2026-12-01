@@ -2,4 +2,4 @@
 // JSON Schema snapshots along with lossless extension helpers.
 package schema
 
-//go:generate go run ../internal/cmd/ucpgen -spec ../spec -out .
+//go:generate go run ../internal/cmd/ucpgen -spec ../spec/2026-08-25 -spec-root ../spec -out .

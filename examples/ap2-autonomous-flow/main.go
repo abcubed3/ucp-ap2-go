@@ -142,7 +142,7 @@ func RunAt(ctx context.Context, now time.Time) (*Result, error) {
 
 	obs := &eventRecorder{}
 	verifyNow := now.Add(1 * time.Minute)
-	summary, err := verify.VerifyAutonomous(verify.AutonomousInput{
+	summary, err := verify.VerifyAutonomousContext(ctx, verify.AutonomousInput{
 		OpenCheckoutVDC:    extractedMandates.OpenCheckoutMandate,
 		OpenPaymentVDC:     extractedMandates.OpenPaymentMandate,
 		ClosedCheckoutVDC:  extractedMandates.ClosedCheckoutMandate,
@@ -156,7 +156,6 @@ func RunAt(ctx context.Context, now time.Time) (*Result, error) {
 	}, verify.VerifyOptions{
 		Clock:    func() time.Time { return verifyNow },
 		Observer: obs,
-		Context:  ctx,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("verifying autonomous mandate chain: %w", err)
@@ -265,30 +264,21 @@ func buildUserOpenMandates(
 	if err != nil {
 		return "", "", fmt.Errorf("building OpenCheckoutMandate: %w", err)
 	}
-	ocClaims, err := vdc.ClaimsMap(oc)
-	if err != nil {
-		return "", "", fmt.Errorf("mapping OpenCheckoutMandate claims: %w", err)
-	}
-	ocClaims["jti"] = "jti_open_chk_001"
-	ocClaims["iat"] = nbf
-	ocClaims["nbf"] = nbf
-	ocClaims["exp"] = exp
-	ocSDJWT, err := vdc.IssueSDJWT(userPriv, ocClaims, vdc.IssueOptions{
+	openCheckout, err := vdc.IssueOpenCheckoutMandate(userPriv, oc, vdc.MandateIssueOptions{
 		KeyID:               "user-p256-k1",
+		JTI:                 "jti_open_chk_001",
 		CNF:                 agentJWK,
 		SelectivelyDisclose: []string{"constraints"},
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: agentPriv,
+			Audience:     merchantID,
+			Nonce:        nonce,
+			IssuedAt:     nbf,
+			KeyID:        "agent-ed-k1",
+		},
 	})
 	if err != nil {
 		return "", "", fmt.Errorf("issuing OpenCheckoutMandate SD-JWT: %w", err)
-	}
-	openCheckout, err := vdc.AttachKeyBinding(ocSDJWT, agentPriv, vdc.KeyBindingOptions{
-		Audience: merchantID,
-		Nonce:    nonce,
-		IssuedAt: nbf,
-		KeyID:    "agent-ed-k1",
-	})
-	if err != nil {
-		return "", "", fmt.Errorf("attaching kb+jwt to OpenCheckoutMandate: %w", err)
 	}
 
 	op, err := mandate.NewOpenPaymentMandateBuilder().
@@ -306,30 +296,21 @@ func buildUserOpenMandates(
 	if err != nil {
 		return "", "", fmt.Errorf("building OpenPaymentMandate: %w", err)
 	}
-	opClaims, err := vdc.ClaimsMap(op)
-	if err != nil {
-		return "", "", fmt.Errorf("mapping OpenPaymentMandate claims: %w", err)
-	}
-	opClaims["jti"] = "jti_open_pay_001"
-	opClaims["iat"] = nbf
-	opClaims["nbf"] = nbf
-	opClaims["exp"] = exp
-	opSDJWT, err := vdc.IssueSDJWT(userPriv, opClaims, vdc.IssueOptions{
+	openPayment, err := vdc.IssueOpenPaymentMandate(userPriv, op, vdc.MandateIssueOptions{
 		KeyID:               "user-p256-k1",
+		JTI:                 "jti_open_pay_001",
 		CNF:                 agentJWK,
 		SelectivelyDisclose: []string{"constraints", "payer_id"},
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: agentPriv,
+			Audience:     merchantID,
+			Nonce:        nonce,
+			IssuedAt:     nbf,
+			KeyID:        "agent-ed-k1",
+		},
 	})
 	if err != nil {
 		return "", "", fmt.Errorf("issuing OpenPaymentMandate SD-JWT: %w", err)
-	}
-	openPayment, err := vdc.AttachKeyBinding(opSDJWT, agentPriv, vdc.KeyBindingOptions{
-		Audience: merchantID,
-		Nonce:    nonce,
-		IssuedAt: nbf,
-		KeyID:    "agent-ed-k1",
-	})
-	if err != nil {
-		return "", "", fmt.Errorf("attaching kb+jwt to OpenPaymentMandate: %w", err)
 	}
 	return openCheckout, openPayment, nil
 }
@@ -359,16 +340,9 @@ func buildAgentClosedMandates(
 	if err != nil {
 		return "", "", fmt.Errorf("building ClosedCheckoutMandate: %w", err)
 	}
-	ccClaims, err := vdc.ClaimsMap(cc)
-	if err != nil {
-		return "", "", fmt.Errorf("mapping ClosedCheckoutMandate claims: %w", err)
-	}
-	ccClaims["jti"] = "jti_closed_chk_001"
-	ccClaims["iat"] = nbf
-	ccClaims["nbf"] = nbf
-	ccClaims["exp"] = exp
-	closedCheckout, err := vdc.IssueSDJWT(agentPriv, ccClaims, vdc.IssueOptions{
+	closedCheckout, err := vdc.IssueClosedCheckoutMandate(agentPriv, cc, vdc.MandateIssueOptions{
 		KeyID:      "agent-ed-k1",
+		JTI:        "jti_closed_chk_001",
 		IncludeJWK: true,
 	})
 	if err != nil {
@@ -395,16 +369,9 @@ func buildAgentClosedMandates(
 	if err != nil {
 		return "", "", fmt.Errorf("building ClosedPaymentMandate: %w", err)
 	}
-	cpClaims, err := vdc.ClaimsMap(cp)
-	if err != nil {
-		return "", "", fmt.Errorf("mapping ClosedPaymentMandate claims: %w", err)
-	}
-	cpClaims["jti"] = "jti_closed_pay_001"
-	cpClaims["iat"] = nbf
-	cpClaims["nbf"] = nbf
-	cpClaims["exp"] = exp
-	closedPayment, err := vdc.IssueSDJWT(agentPriv, cpClaims, vdc.IssueOptions{
+	closedPayment, err := vdc.IssueClosedPaymentMandate(agentPriv, cp, vdc.MandateIssueOptions{
 		KeyID:      "agent-ed-k1",
+		JTI:        "jti_closed_pay_001",
 		IncludeJWK: true,
 	})
 	if err != nil {

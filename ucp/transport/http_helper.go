@@ -13,9 +13,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
@@ -37,15 +39,17 @@ const DefaultMaxResponseBytes int64 = 4 << 20
 
 // HTTPClientConfig configures shared outbound HTTP behavior for REST and MCP clients.
 type HTTPClientConfig struct {
-	HTTPClient           *http.Client
-	AllowPrivateNetworks bool
-	AgentProfileURL      string
-	SigningKeyID         string
-	SigningKey           *ecdsa.PrivateKey
-	SigningSigner        crypto.Signer
-	Clock                func() time.Time
-	TelemetryHook        telemetry.Hook
-	RetryBackoffs        []time.Duration
+	HTTPClient            *http.Client
+	AllowPrivateNetworks  bool
+	AllowInsecureLoopback bool
+	NegotiatedVersion     string
+	AgentProfileURL       string
+	SigningKeyID          string
+	SigningKey            *ecdsa.PrivateKey
+	SigningSigner         crypto.Signer
+	Clock                 func() time.Time
+	TelemetryHook         telemetry.Hook
+	RetryBackoffs         []time.Duration
 	// JitterFunc optionally applies jitter to retry backoff delays (nil keeps exact delays for deterministic tests).
 	JitterFunc       func(time.Duration) time.Duration
 	RequestTimeout   time.Duration
@@ -72,13 +76,21 @@ func (c *HTTPClientConfig) Normalize() {
 	if c.MaxResponseBytes <= 0 {
 		c.MaxResponseBytes = DefaultMaxResponseBytes
 	}
-	c.HTTPClient = BuildSafeHTTPClient(c.HTTPClient, c.AllowPrivateNetworks)
+	c.HTTPClient = BuildSafeHTTPClientWithOptions(c.HTTPClient, c.AllowPrivateNetworks, c.AllowInsecureLoopback)
 }
 
 // BuildSafeHTTPClient clones customClient (or creates a default client with
 // SSRF dial controls unless allowPrivate is true) and enforces redirect blocking.
 // Custom clients without an explicit DialContext also retain SSRF dial controls.
 func BuildSafeHTTPClient(customClient *http.Client, allowPrivate bool) *http.Client {
+	return BuildSafeHTTPClientWithOptions(customClient, allowPrivate, false)
+}
+
+// BuildSafeHTTPClientWithOptions clones customClient (or creates a default
+// client) and enforces redirect blocking and SSRF dial controls. When
+// allowLoopback is true and allowPrivate is false, loopback IPs (127.0.0.1, ::1)
+// are permitted while RFC 1918, link-local, and CGNAT ranges remain blocked.
+func BuildSafeHTTPClientWithOptions(customClient *http.Client, allowPrivate, allowLoopback bool) *http.Client {
 	rejectRedirects := func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
@@ -87,7 +99,11 @@ func BuildSafeHTTPClient(customClient *http.Client, allowPrivate bool) *http.Cli
 		KeepAlive: 30 * time.Second,
 	}
 	if !allowPrivate {
-		dialer.Control = discovery.SSRFDialControl
+		if allowLoopback {
+			dialer.Control = loopbackOnlyDialControl
+		} else {
+			dialer.Control = discovery.SSRFDialControl
+		}
 	}
 	defaultTransport := &http.Transport{
 		DialContext:           dialer.DialContext,
@@ -128,6 +144,17 @@ func BuildSafeHTTPClient(customClient *http.Client, allowPrivate bool) *http.Cli
 	}
 }
 
+func loopbackOnlyDialControl(network, address string, rc syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	if addr, pErr := netip.ParseAddr(host); pErr == nil && addr.Unmap().IsLoopback() {
+		return nil
+	}
+	return discovery.SSRFDialControl(network, address, rc)
+}
+
 // IsRetryableStatus reports whether statusCode should trigger backoff retry.
 func IsRetryableStatus(statusCode int) bool {
 	switch statusCode {
@@ -160,16 +187,19 @@ func DoHTTPWithRetry(
 	buildReq func(ctx context.Context) (*http.Request, error),
 ) (int, http.Header, []byte, error) {
 	start := cfg.Clock()
+	spanCtx, endSpan := telemetry.StartTransportCall(ctx, cfg.TelemetryHook, "client", string(transportKind), operation)
 	ev := telemetry.TransportEvent{
-		Role:      "client",
-		Transport: string(transportKind),
-		Operation: operation,
+		Role:        "client",
+		Transport:   string(transportKind),
+		Operation:   operation,
+		SpecVersion: cfg.NegotiatedVersion,
 	}
 	defer func() {
 		ev.Duration = cfg.Clock().Sub(start)
-		cfg.TelemetryHook.OnTransportCall(ctx, ev)
+		endSpan(ev)
 	}()
 
+	urlOpts := discovery.URLValidationOptions{AllowInsecureLoopback: cfg.AllowInsecureLoopback}
 	maxAttempts := 1 + len(cfg.RetryBackoffs)
 	var lastStatus int
 	var lastHeader http.Header
@@ -177,15 +207,15 @@ func DoHTTPWithRetry(
 	var lastErr error
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
+		if err := spanCtx.Err(); err != nil {
 			ev.Err = err
 			return 0, nil, nil, err
 		}
 
-		reqCtx := ctx
+		reqCtx := spanCtx
 		var cancel context.CancelFunc
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline && cfg.RequestTimeout > 0 {
-			reqCtx, cancel = context.WithTimeout(ctx, cfg.RequestTimeout)
+		if _, hasDeadline := spanCtx.Deadline(); !hasDeadline && cfg.RequestTimeout > 0 {
+			reqCtx, cancel = context.WithTimeout(spanCtx, cfg.RequestTimeout)
 		}
 
 		req, err := buildReq(reqCtx)
@@ -200,7 +230,7 @@ func DoHTTPWithRetry(
 			req.Host = req.URL.Host
 		}
 		if cfg.AgentProfileURL != "" && req.Header.Get("UCP-Agent") == "" {
-			hdr, err := signing.FormatUCPAgent(cfg.AgentProfileURL)
+			hdr, err := signing.FormatUCPAgentWithOptions(cfg.AgentProfileURL, cfg.NegotiatedVersion, cfg.AllowInsecureLoopback)
 			if err != nil {
 				if cancel != nil {
 					cancel()
@@ -210,6 +240,7 @@ func DoHTTPWithRetry(
 			}
 			req.Header.Set("UCP-Agent", hdr)
 		}
+		telemetry.InjectHTTP(reqCtx, cfg.TelemetryHook, req.Header)
 		if cfg.SigningSigner != nil || cfg.SigningKey != nil {
 			if err := signing.SignRequest(req, signing.SignOptions{
 				KeyID:      cfg.SigningKeyID,
@@ -269,7 +300,7 @@ func DoHTTPWithRetry(
 						ev.RecoverableDecline = true
 						ev.DeclineCode = code
 					}
-				} else if rec, ok, recErr := TryDecodeRecoverableError(body); ok {
+				} else if rec, ok, recErr := TryDecodeRecoverableErrorWithOptions(body, urlOpts); ok {
 					if recErr != nil {
 						ev.Err = recErr
 						return resp.StatusCode, resp.Header, body, recErr
@@ -292,7 +323,7 @@ func DoHTTPWithRetry(
 			if cfg.JitterFunc != nil {
 				delay = cfg.JitterFunc(delay)
 			}
-			if err := sleepWithContext(ctx, delay); err != nil {
+			if err := sleepWithContext(spanCtx, delay); err != nil {
 				ev.Err = err
 				return lastStatus, lastHeader, lastBody, err
 			}
@@ -346,7 +377,13 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 // TryDecodeRecoverableError detects and decodes a UCP RecoverableError JSON
 // payload returned with HTTP 200 OK or an MCP tool result.
 func TryDecodeRecoverableError(data []byte) (*RecoverableError, bool, error) {
-	trimmed := bytes.TrimSpace(data)
+	return TryDecodeRecoverableErrorWithOptions(data, discovery.URLValidationOptions{})
+}
+
+// TryDecodeRecoverableErrorWithOptions detects and decodes a UCP RecoverableError
+// JSON payload, validating any embedded continue_url with opts.
+func TryDecodeRecoverableErrorWithOptions(raw []byte, opts discovery.URLValidationOptions) (*RecoverableError, bool, error) {
+	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, false, nil
 	}
@@ -366,7 +403,7 @@ func TryDecodeRecoverableError(data []byte) (*RecoverableError, bool, error) {
 		return nil, true, fmt.Errorf("%w: decoding recoverable error: %w", ErrInvalidRequest, err)
 	}
 	if rec.ContinueURL != "" {
-		if _, err := ValidateContinueURL(rec.ContinueURL); err != nil {
+		if _, err := ValidateContinueURLWithOptions(rec.ContinueURL, opts); err != nil {
 			return nil, true, err
 		}
 	}
@@ -395,6 +432,10 @@ func DecodeHTTPError(statusCode int, body []byte) error {
 	switch code {
 	case "ap2_session_lock_violation":
 		cause = ErrSessionLocked
+	case "ap2_session_state_unknown":
+		cause = ErrAP2SessionStateUnknown
+	case "idempotency_mismatch":
+		cause = ErrIdempotencyMismatch
 	case "unsupported_capability":
 		cause = ErrUnsupportedCapability
 	}
@@ -404,7 +445,14 @@ func DecodeHTTPError(statusCode int, body []byte) error {
 // DecodeCheckoutResponse unmarshals raw into *schema.Checkout, handling
 // RecoverableError payloads and validating any embedded continue_url.
 func DecodeCheckoutResponse(raw []byte) (*schema.Checkout, error) {
-	if rec, ok, err := TryDecodeRecoverableError(raw); ok {
+	return DecodeCheckoutResponseWithOptions(raw, discovery.URLValidationOptions{})
+}
+
+// DecodeCheckoutResponseWithOptions unmarshals raw into *schema.Checkout,
+// handling RecoverableError payloads and validating embedded continue_url values
+// using opts.
+func DecodeCheckoutResponseWithOptions(raw []byte, opts discovery.URLValidationOptions) (*schema.Checkout, error) {
+	if rec, ok, err := TryDecodeRecoverableErrorWithOptions(raw, opts); ok {
 		if err != nil {
 			return nil, err
 		}
@@ -414,7 +462,7 @@ func DecodeCheckoutResponse(raw []byte) (*schema.Checkout, error) {
 	if err := json.Unmarshal(raw, &chk); err != nil {
 		return nil, fmt.Errorf("%w: decoding checkout: %w", ErrInvalidRequest, err)
 	}
-	if err := validateCheckoutContinueURLs(&chk); err != nil {
+	if err := validateCheckoutContinueURLsWithOptions(&chk, opts); err != nil {
 		return nil, err
 	}
 	return &chk, nil
@@ -422,7 +470,13 @@ func DecodeCheckoutResponse(raw []byte) (*schema.Checkout, error) {
 
 // DecodeJSONOrRecoverable decodes raw into *T unless raw represents a UCP RecoverableError.
 func DecodeJSONOrRecoverable[T any](raw []byte) (*T, error) {
-	if rec, ok, err := TryDecodeRecoverableError(raw); ok {
+	return DecodeJSONOrRecoverableWithOptions[T](raw, discovery.URLValidationOptions{})
+}
+
+// DecodeJSONOrRecoverableWithOptions decodes raw into *T unless raw represents
+// a UCP RecoverableError, validating any recoverable continue_url with opts.
+func DecodeJSONOrRecoverableWithOptions[T any](raw []byte, opts discovery.URLValidationOptions) (*T, error) {
+	if rec, ok, err := TryDecodeRecoverableErrorWithOptions(raw, opts); ok {
 		if err != nil {
 			return nil, err
 		}
@@ -440,6 +494,8 @@ func WriteJSONError(w http.ResponseWriter, err error) {
 	status := HTTPStatusForError(err)
 	code := "internal_error"
 	switch {
+	case errors.Is(err, ErrAP2SessionStateUnknown):
+		code = "ap2_session_state_unknown"
 	case errors.Is(err, ErrSessionLocked):
 		code = "ap2_session_lock_violation"
 	case errors.Is(err, ErrMissingUCPAgent), errors.Is(err, signing.ErrMalformedUCPAgent):
@@ -452,10 +508,14 @@ func WriteJSONError(w http.ResponseWriter, err error) {
 		code = "capacity_exceeded"
 	case errors.Is(err, ErrNotFound):
 		code = "not_found"
+	case errors.Is(err, ErrIdempotencyMismatch):
+		code = "idempotency_mismatch"
 	case errors.Is(err, ErrConflict):
 		code = "conflict"
 	case errors.Is(err, ErrUnauthorized):
 		code = "unauthorized"
+	case errors.Is(err, ErrUnprocessable):
+		code = "unprocessable_entity"
 	case errors.Is(err, ErrInvalidRequest):
 		code = "invalid_request"
 	}
@@ -475,6 +535,42 @@ func WriteJSONError(w http.ResponseWriter, err error) {
 	_, _ = w.Write(body)
 }
 
+type verifiedAgentContextKey struct{}
+
+type verifiedAgentInfo struct {
+	agentURL   string
+	profile    *discovery.Profile
+	keyID      string
+	reqVersion string
+}
+
+// ContextWithVerifiedAgent attaches verified UCP-Agent metadata to ctx so
+// downstream [EnvelopeEngine] calls reuse the resolved profile without refetching.
+func ContextWithVerifiedAgent(ctx context.Context, agentURL string, profile *discovery.Profile, keyID string, reqVersion string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, verifiedAgentContextKey{}, verifiedAgentInfo{
+		agentURL:   agentURL,
+		profile:    profile,
+		keyID:      keyID,
+		reqVersion: reqVersion,
+	})
+}
+
+// VerifiedAgentFromContext extracts verified UCP-Agent metadata stored by
+// [ContextWithVerifiedAgent].
+func VerifiedAgentFromContext(ctx context.Context) (agentURL string, profile *discovery.Profile, keyID string, reqVersion string, ok bool) {
+	if ctx == nil {
+		return "", nil, "", "", false
+	}
+	info, ok := ctx.Value(verifiedAgentContextKey{}).(verifiedAgentInfo)
+	if !ok {
+		return "", nil, "", "", false
+	}
+	return info.agentURL, info.profile, info.keyID, info.reqVersion, true
+}
+
 // VerifyInboundHTTPRequest verifies an inbound HTTP request's RFC 9421 signature
 // when verifyOpts is configured, resolving keys from agentProf if no
 // explicit Resolver or PublicKey is set.
@@ -487,4 +583,43 @@ func VerifyInboundHTTPRequest(r *http.Request, verifyOpts *signing.VerifyOptions
 		opts.Resolver = signing.ProfileKeyResolver(agentProf)
 	}
 	return signing.VerifyRequest(r, opts)
+}
+
+// VerifyInboundHTTPRequestWithTelemetry runs [VerifyInboundHTTPRequest] and emits
+// a [telemetry.SignatureRejectEvent] to hook if verification fails.
+func VerifyInboundHTTPRequestWithTelemetry(r *http.Request, verifyOpts *signing.VerifyOptions, agentProf *discovery.Profile, transportKind TransportKind, op string, hook telemetry.Hook) (*signing.VerifyResult, error) {
+	res, err := VerifyInboundHTTPRequest(r, verifyOpts, agentProf)
+	if err != nil && r != nil {
+		keyID := extractSignatureKeyID(r.Header)
+		telemetry.RecordSignatureReject(r.Context(), hook, telemetry.SignatureRejectEvent{
+			Transport:  string(transportKind),
+			Operation:  op,
+			ReasonCode: signing.ErrorCode(err),
+			KeyID:      keyID,
+			Err:        err,
+		})
+	}
+	return res, err
+}
+
+func extractSignatureKeyID(h http.Header) string {
+	if h == nil {
+		return ""
+	}
+	sigIn := strings.Join(h.Values("Signature-Input"), ", ")
+	if strings.TrimSpace(sigIn) == "" {
+		return ""
+	}
+	dict, err := signing.ParseDictionary(sigIn)
+	if err != nil {
+		return ""
+	}
+	for _, m := range dict.Members {
+		for _, p := range m.Params {
+			if p.Key == "keyid" && p.HasVal && p.Value.Kind == signing.KindString {
+				return p.Value.Str
+			}
+		}
+	}
+	return ""
 }

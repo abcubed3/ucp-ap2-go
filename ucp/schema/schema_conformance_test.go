@@ -1,9 +1,12 @@
 package schema_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/internal/schematest"
@@ -13,6 +16,9 @@ import (
 func TestGenerateIdempotent(t *testing.T) {
 	if schema.SpecVersion != "2026-08-25" {
 		t.Fatalf("SpecVersion = %q, want %q", schema.SpecVersion, "2026-08-25")
+	}
+	if !slices.Equal(schema.SupportedSpecVersions, []string{"2026-08-25"}) {
+		t.Fatalf("SupportedSpecVersions = %v, want [2026-08-25]", schema.SupportedSpecVersions)
 	}
 	entries, err := os.ReadDir(".")
 	if err != nil {
@@ -39,7 +45,7 @@ func TestGenerateIdempotent(t *testing.T) {
 
 func loadSchema(t *testing.T, name string) *schematest.Schema {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "spec", "schemas", name))
+	raw, err := os.ReadFile(filepath.Join("..", "spec", "2026-08-25", "schemas", name))
 	if err != nil {
 		t.Fatalf("reading schema %s: %v", name, err)
 	}
@@ -386,8 +392,8 @@ func TestExtensionsUnknownKeysPreserved(t *testing.T) {
 	if err := json.Unmarshal(wire, &chk); err != nil {
 		t.Fatalf("Unmarshal Checkout: %v", err)
 	}
-	if string(chk.RawJSON) != string(wire) {
-		t.Fatalf("Checkout.RawJSON mismatch:\ngot:  %s\nwant: %s", chk.RawJSON, wire)
+	if string(chk.WireJSON()) != string(wire) {
+		t.Fatalf("Checkout.WireJSON() mismatch:\ngot:  %s\nwant: %s", chk.WireJSON(), wire)
 	}
 	if _, ok := chk.Extensions["com.example.custom_ext"]; !ok {
 		t.Fatal("missing unknown extension key com.example.custom_ext")
@@ -513,3 +519,585 @@ func TestValidateKnownExtensionsInExtensionsMap(t *testing.T) {
 		})
 	}
 }
+
+type syntheticTestCodec struct {
+	version string
+}
+
+func (c syntheticTestCodec) Version() string { return c.version }
+func (c syntheticTestCodec) DecodeRequest(_ string, raw []byte, dst any) error {
+	return json.Unmarshal(raw, dst)
+}
+func (c syntheticTestCodec) EncodeResponse(_ string, src any) ([]byte, error) {
+	return json.Marshal(src)
+}
+
+func TestVersionCodecRegistry(t *testing.T) {
+	def := schema.DefaultCodecRegistry()
+	codec, ok := def.Codec(schema.SpecVersion)
+	if !ok || codec == nil {
+		t.Fatalf("DefaultCodecRegistry().Codec(%q) not found", schema.SpecVersion)
+	}
+	if codec.Version() != schema.SpecVersion {
+		t.Fatalf("codec.Version() = %q, want %q", codec.Version(), schema.SpecVersion)
+	}
+
+	var req schema.CreateCheckoutRequest
+	if err := codec.DecodeRequest("create_checkout", []byte(`{"currency":"USD"}`), &req); err != nil {
+		t.Fatalf("DecodeRequest(create_checkout): %v", err)
+	}
+	if req.Currency != "USD" {
+		t.Fatalf("req.Currency = %q, want USD", req.Currency)
+	}
+	// Empty request body is a no-op decode.
+	var emptyReq schema.CompleteCheckoutRequest
+	if err := codec.DecodeRequest("complete_checkout", nil, &emptyReq); err != nil {
+		t.Fatalf("DecodeRequest(empty): %v", err)
+	}
+	if err := codec.DecodeRequest("create_checkout", []byte(`{}`), nil); err == nil {
+		t.Fatal("expected error for nil decode target")
+	}
+
+	encoded, err := codec.EncodeResponse("create_checkout", &req)
+	if err != nil {
+		t.Fatalf("EncodeResponse: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"currency":"USD"`) {
+		t.Fatalf("unexpected EncodeResponse output: %s", encoded)
+	}
+	nilEncoded, err := codec.EncodeResponse("cancel_cart", nil)
+	if err != nil || nilEncoded != nil {
+		t.Fatalf("EncodeResponse(nil) = (%s, %v), want (nil, nil)", nilEncoded, err)
+	}
+
+	custom := schema.NewCodecRegistry()
+	if _, ok := custom.Codec("2026-08-25"); ok {
+		t.Fatal("expected empty NewCodecRegistry()")
+	}
+	custom.Register(syntheticTestCodec{version: "2026-11-15"})
+	c2, ok := custom.Codec("2026-11-15")
+	if !ok || c2.Version() != "2026-11-15" {
+		t.Fatalf("Codec(2026-11-15) = (%v, %v), want registered", c2, ok)
+	}
+}
+
+func TestParseAndSpliceTopLevelFields(t *testing.T) {
+	raw := []byte(`{"id":"chk_1","status":"ready_for_complete","com.vendor.meta":{"precision":1.000,"z":1,"a":2},"legacy_flag":true}`)
+
+	env, err := schema.ParseTopLevelEnvelope(raw)
+	if err != nil {
+		t.Fatalf("ParseTopLevelEnvelope: %v", err)
+	}
+	if string(env["id"]) != `"chk_1"` {
+		t.Fatalf("env[id] = %s, want %q", env["id"], `"chk_1"`)
+	}
+
+	spliced, err := schema.SpliceTopLevelFields(
+		raw,
+		map[string]json.RawMessage{
+			"ucp":   json.RawMessage(`{"version":"2026-08-25","session_id":"sess_1"}`),
+			"ap2":   json.RawMessage(`{"merchant_authorization":"sig"}`),
+			"order": json.RawMessage(`{"id":"ord_1","status":"confirmed"}`),
+		},
+		"legacy_flag",
+	)
+	if err != nil {
+		t.Fatalf("SpliceTopLevelFields: %v", err)
+	}
+
+	env2, err := schema.ParseTopLevelEnvelope(spliced)
+	if err != nil {
+		t.Fatalf("ParseTopLevelEnvelope(spliced): %v", err)
+	}
+	if _, exists := env2["legacy_flag"]; exists {
+		t.Fatal("expected legacy_flag to be removed")
+	}
+	// Unknown merchant field must retain exact raw JSON representation byte-for-byte.
+	if string(env2["com.vendor.meta"]) != `{"precision":1.000,"z":1,"a":2}` {
+		t.Fatalf("com.vendor.meta altered: %s", env2["com.vendor.meta"])
+	}
+	for _, k := range []string{"ucp", "ap2", "order"} {
+		if _, ok := env2[k]; !ok {
+			t.Fatalf("missing spliced key %q", k)
+		}
+	}
+
+	// Reject non-objects, invalid JSON, and invalid field updates.
+	if _, err := schema.ParseTopLevelEnvelope([]byte(`[]`)); err == nil {
+		t.Fatal("expected ParseTopLevelEnvelope to reject array")
+	}
+	if _, err := schema.SpliceTopLevelFields([]byte(`{"a":1} trailing`), nil); err == nil {
+		t.Fatal("expected SpliceTopLevelFields to reject trailing JSON")
+	}
+	if _, err := schema.SpliceTopLevelFields(raw, map[string]json.RawMessage{"ucp": json.RawMessage(`{bad`)}); err == nil {
+		t.Fatal("expected SpliceTopLevelFields to reject invalid update JSON")
+	}
+}
+
+func TestCheckoutMutationFreshness(t *testing.T) {
+	wire := []byte(`{"id":"chk_fresh","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[],"com.vendor.tag":"v1"}`)
+	var chk schema.Checkout
+	if err := json.Unmarshal(wire, &chk); err != nil {
+		t.Fatalf("Unmarshal Checkout: %v", err)
+	}
+	if !bytes.Equal(chk.WireJSON(), wire) {
+		t.Fatalf("WireJSON() mismatch")
+	}
+
+	// Mutate struct fields + extensions after UnmarshalJSON; MarshalJSON must reflect new values.
+	chk.Status = "completed"
+	chk.OrderID = "ord_fresh"
+	chk.Extensions["com.vendor.tag"] = json.RawMessage(`"v2"`)
+
+	out, err := json.Marshal(chk)
+	if err != nil {
+		t.Fatalf("Marshal Checkout: %v", err)
+	}
+	env, err := schema.ParseTopLevelEnvelope(out)
+	if err != nil {
+		t.Fatalf("ParseTopLevelEnvelope: %v", err)
+	}
+	if string(env["status"]) != `"completed"` {
+		t.Fatalf("status = %s, want \"completed\"", env["status"])
+	}
+	if string(env["order_id"]) != `"ord_fresh"` {
+		t.Fatalf("order_id = %s, want \"ord_fresh\"", env["order_id"])
+	}
+	if string(env["com.vendor.tag"]) != `"v2"` {
+		t.Fatalf("com.vendor.tag = %s, want \"v2\"", env["com.vendor.tag"])
+	}
+
+	// Defensive copy on WireJSON / SetWireJSON / ClearWireJSON.
+	w := chk.WireJSON()
+	w[0] = '?'
+	if !bytes.Equal(chk.WireJSON(), wire) {
+		t.Fatal("WireJSON returned non-cloned slice")
+	}
+	replacement := []byte(`{"id":"chk_2"}`)
+	chk.SetWireJSON(replacement)
+	replacement[0] = '?'
+	if string(chk.WireJSON()) != `{"id":"chk_2"}` {
+		t.Fatalf("SetWireJSON did not clone input: %s", chk.WireJSON())
+	}
+	chk.ClearWireJSON()
+	if chk.WireJSON() != nil {
+		t.Fatalf("ClearWireJSON did not clear wireJSON: %v", chk.WireJSON())
+	}
+
+	// Nil receiver guards on Checkout WireJSON helpers.
+	var nilChk *schema.Checkout
+	if nilChk.WireJSON() != nil {
+		t.Fatal("nil Checkout.WireJSON() should return nil")
+	}
+	nilChk.SetWireJSON([]byte(`{}`))
+	nilChk.ClearWireJSON()
+}
+
+func TestExtensionsAndCodecEdgeCases(t *testing.T) {
+	// RecoverableError.Error() nil vs non-nil.
+	var nilErr *schema.RecoverableError
+	if got := nilErr.Error(); got != "<nil>" {
+		t.Fatalf("nil RecoverableError.Error() = %q, want <nil>", got)
+	}
+	errVal := &schema.RecoverableError{Code: "c", Severity: "recoverable", Message: "m"}
+	if got := errVal.Error(); !strings.Contains(got, "c") || !strings.Contains(got, "recoverable") {
+		t.Fatalf("RecoverableError.Error() = %q", got)
+	}
+
+	// EncodeExtension / DecodeExtension / CloneExtensions.
+	var ext map[string]json.RawMessage
+	if err := schema.EncodeExtension(&ext, "k", nil); err != nil {
+		t.Fatalf("EncodeExtension(nil on nil map): %v", err)
+	}
+	if err := schema.EncodeExtension(&ext, "k", make(chan int)); err == nil {
+		t.Fatal("EncodeExtension(chan) expected error")
+	}
+	if err := schema.EncodeExtension(&ext, "com.test", map[string]int{"a": 1}); err != nil {
+		t.Fatalf("EncodeExtension: %v", err)
+	}
+	var decoded map[string]int
+	ok, err := schema.DecodeExtension(ext, "com.test", &decoded)
+	if err != nil || !ok || decoded["a"] != 1 {
+		t.Fatalf("DecodeExtension = (%v, %v, %v)", decoded, ok, err)
+	}
+	if ok, err := schema.DecodeExtension(ext, "missing", &decoded); err != nil || ok {
+		t.Fatalf("DecodeExtension(missing) = (%v, %v), want (false, nil)", ok, err)
+	}
+	ext["bad"] = json.RawMessage(`{not-json`)
+	if ok, err := schema.DecodeExtension(ext, "bad", &decoded); err == nil || !ok {
+		t.Fatalf("DecodeExtension(bad) = (%v, %v), want (true, err)", ok, err)
+	}
+
+	cloned := schema.CloneExtensions(ext)
+	cloned["com.test"][0] = '?'
+	if ext["com.test"][0] == '?' {
+		t.Fatal("CloneExtensions did not deep-clone values")
+	}
+	if schema.CloneExtensions(nil) != nil {
+		t.Fatal("CloneExtensions(nil) should return nil")
+	}
+	if err := schema.EncodeExtension(&ext, "com.test", nil); err != nil {
+		t.Fatalf("EncodeExtension(nil delete): %v", err)
+	}
+	if _, exists := ext["com.test"]; exists {
+		t.Fatal("EncodeExtension(nil) should delete key")
+	}
+
+	// marshalWithExtensions error and edge cases (whitespace extension, known key ignored, empty base `{}`).
+	rs := schema.RiskSignals{
+		Extensions: map[string]json.RawMessage{
+			"ip_address": json.RawMessage(`"1.2.3.4"`), // known key skipped
+			"empty":      json.RawMessage("   "),       // whitespace skipped
+			"com.a":      json.RawMessage(`1`),
+			"com.b":      json.RawMessage(`2`),
+		},
+	}
+	b, err := json.Marshal(rs)
+	if err != nil {
+		t.Fatalf("Marshal RiskSignals with extensions: %v", err)
+	}
+	if string(b) != `{"com.a":1,"com.b":2}` {
+		t.Fatalf("RiskSignals JSON = %s, want {\"com.a\":1,\"com.b\":2}", b)
+	}
+	rsBad := schema.RiskSignals{Extensions: map[string]json.RawMessage{"com.bad": json.RawMessage(`{bad`)}}
+	if _, err := json.Marshal(rsBad); err == nil {
+		t.Fatal("expected Marshal error for invalid JSON in Extensions")
+	}
+
+	// ParseTopLevelEnvelope and SpliceTopLevelFields edge cases.
+	for _, bad := range []string{"", "null", "[]", `{bad`, `{"a":1} trailing`} {
+		if _, err := schema.ParseTopLevelEnvelope([]byte(bad)); err == nil && bad != `{"a":1} trailing` {
+			t.Fatalf("ParseTopLevelEnvelope(%q) expected error", bad)
+		}
+	}
+	for _, bad := range []string{"", "[]", `{bad`, `{1:2}`, `{"a":`, `{"a":1`, `{"a":1} trailing`} {
+		if _, err := schema.SpliceTopLevelFields([]byte(bad), map[string]json.RawMessage{"x": json.RawMessage(`1`)}); err == nil {
+			t.Fatalf("SpliceTopLevelFields(%q) expected error", bad)
+		}
+	}
+	noop, err := schema.SpliceTopLevelFields([]byte(`{"a":1,"a":2}`), nil)
+	if err != nil || string(noop) != `{"a":1,"a":2}` {
+		t.Fatalf("SpliceTopLevelFields noop = (%s, %v)", noop, err)
+	}
+	dupSpliced, err := schema.SpliceTopLevelFields([]byte(`{"a":1,"a":2}`), map[string]json.RawMessage{"b": json.RawMessage(`3`)})
+	if err != nil || string(dupSpliced) != `{"a":2,"b":3}` {
+		t.Fatalf("SpliceTopLevelFields duplicate key = (%s, %v)", dupSpliced, err)
+	}
+
+	// Extension getters/setters across Cart, Checkout, Order, CreateCheckoutRequest.
+	disc := &schema.DiscountsExtension{Codes: []string{"SAVE10"}}
+	loy := &schema.LoyaltyExtension{PointsEarned: 50}
+	discRaw, _ := json.Marshal(disc)
+	loyRaw, _ := json.Marshal(loy)
+
+	var nilCart *schema.Cart
+	if d, ok, err := nilCart.DiscountsExtension(); d != nil || ok || err != nil {
+		t.Fatalf("nil Cart.DiscountsExtension = (%v, %v, %v)", d, ok, err)
+	}
+	if l, ok, err := nilCart.LoyaltyExtension(); l != nil || ok || err != nil {
+		t.Fatalf("nil Cart.LoyaltyExtension = (%v, %v, %v)", l, ok, err)
+	}
+	cart := &schema.Cart{Extensions: map[string]json.RawMessage{
+		schema.DiscountExtensionID: discRaw,
+		schema.LoyaltyExtensionID:  loyRaw,
+	}}
+	if d, ok, err := cart.DiscountsExtension(); err != nil || !ok || len(d.Codes) != 1 {
+		t.Fatalf("cart.DiscountsExtension = (%v, %v, %v)", d, ok, err)
+	}
+	if l, ok, err := cart.LoyaltyExtension(); err != nil || !ok || l.PointsEarned != 50 {
+		t.Fatalf("cart.LoyaltyExtension = (%v, %v, %v)", l, ok, err)
+	}
+	cart.SetDiscountsExtension(disc)
+	cart.SetLoyaltyExtension(loy)
+	if d, ok, err := cart.DiscountsExtension(); err != nil || !ok || d != disc {
+		t.Fatalf("cart.DiscountsExtension (typed) = (%v, %v, %v)", d, ok, err)
+	}
+	if l, ok, err := cart.LoyaltyExtension(); err != nil || !ok || l != loy {
+		t.Fatalf("cart.LoyaltyExtension (typed) = (%v, %v, %v)", l, ok, err)
+	}
+
+	var nilOrder *schema.Order
+	if d, ok, err := nilOrder.DiscountsExtension(); d != nil || ok || err != nil {
+		t.Fatalf("nil Order.DiscountsExtension = (%v, %v, %v)", d, ok, err)
+	}
+	if l, ok, err := nilOrder.LoyaltyExtension(); l != nil || ok || err != nil {
+		t.Fatalf("nil Order.LoyaltyExtension = (%v, %v, %v)", l, ok, err)
+	}
+	ord := &schema.Order{Extensions: map[string]json.RawMessage{
+		schema.DiscountExtensionID: discRaw,
+		schema.LoyaltyExtensionID:  loyRaw,
+	}}
+	if d, ok, err := ord.DiscountsExtension(); err != nil || !ok || len(d.Codes) != 1 {
+		t.Fatalf("ord.DiscountsExtension = (%v, %v, %v)", d, ok, err)
+	}
+	if l, ok, err := ord.LoyaltyExtension(); err != nil || !ok || l.PointsEarned != 50 {
+		t.Fatalf("ord.LoyaltyExtension = (%v, %v, %v)", l, ok, err)
+	}
+	ord.SetDiscountsExtension(disc)
+	ord.SetLoyaltyExtension(loy)
+
+	var nilReq *schema.CreateCheckoutRequest
+	if d, ok, err := nilReq.DiscountsExtension(); d != nil || ok || err != nil {
+		t.Fatalf("nil CreateCheckoutRequest.DiscountsExtension = (%v, %v, %v)", d, ok, err)
+	}
+	if l, ok, err := nilReq.LoyaltyExtension(); l != nil || ok || err != nil {
+		t.Fatalf("nil CreateCheckoutRequest.LoyaltyExtension = (%v, %v, %v)", l, ok, err)
+	}
+	req := &schema.CreateCheckoutRequest{Extensions: map[string]json.RawMessage{
+		schema.DiscountExtensionID: discRaw,
+		schema.LoyaltyExtensionID:  loyRaw,
+	}}
+	if d, ok, err := req.DiscountsExtension(); err != nil || !ok || len(d.Codes) != 1 {
+		t.Fatalf("req.DiscountsExtension = (%v, %v, %v)", d, ok, err)
+	}
+	if l, ok, err := req.LoyaltyExtension(); err != nil || !ok || l.PointsEarned != 50 {
+		t.Fatalf("req.LoyaltyExtension = (%v, %v, %v)", l, ok, err)
+	}
+	req.SetDiscountsExtension(disc)
+	req.SetLoyaltyExtension(loy)
+
+	chk := &schema.Checkout{Extensions: map[string]json.RawMessage{
+		schema.DiscountExtensionID: discRaw,
+		schema.LoyaltyExtensionID:  loyRaw,
+	}}
+	chk.SetDiscountsExtension(disc)
+	chk.SetLoyaltyExtension(loy)
+	var nilChk *schema.Checkout
+	if d, ok, err := nilChk.DiscountsExtension(); d != nil || ok || err != nil {
+		t.Fatalf("nil Checkout.DiscountsExtension = (%v, %v, %v)", d, ok, err)
+	}
+	if l, ok, err := nilChk.LoyaltyExtension(); l != nil || ok || err != nil {
+		t.Fatalf("nil Checkout.LoyaltyExtension = (%v, %v, %v)", l, ok, err)
+	}
+
+	// CodecRegistry nil/empty edge cases.
+	var nilReg *schema.CodecRegistry
+	nilReg.Register(syntheticTestCodec{version: "v"})
+	if _, ok := nilReg.Codec("v"); ok {
+		t.Fatal("nil CodecRegistry.Codec should return false")
+	}
+	var zeroReg schema.CodecRegistry
+	zeroReg.Register(nil)
+	zeroReg.Register(syntheticTestCodec{version: "   "})
+	zeroReg.Register(syntheticTestCodec{version: "2026-10-01"})
+	if c, ok := zeroReg.Codec("2026-10-01"); !ok || c.Version() != "2026-10-01" {
+		t.Fatalf("zeroReg.Codec = (%v, %v)", c, ok)
+	}
+}
+
+func TestAllSchemaTypesJSONRoundTripAndErrors(t *testing.T) {
+	// Exercise MarshalJSON and UnmarshalJSON (valid + extension preservation + null + invalid JSON)
+	// across every generated type implementing json.Marshaler/Unmarshaler.
+	targets := []struct {
+		name string
+		make func() any
+	}{
+		{"Cart", func() any { return &schema.Cart{} }},
+		{"CreateCartRequest", func() any { return &schema.CreateCartRequest{} }},
+		{"UpdateCartRequest", func() any { return &schema.UpdateCartRequest{} }},
+		{"CatalogItem", func() any { return &schema.CatalogItem{} }},
+		{"CatalogSearchRequest", func() any { return &schema.CatalogSearchRequest{} }},
+		{"CatalogSearchResponse", func() any { return &schema.CatalogSearchResponse{} }},
+		{"Checkout", func() any { return &schema.Checkout{} }},
+		{"CompleteCheckoutRequest", func() any { return &schema.CompleteCheckoutRequest{} }},
+		{"CreateCheckoutRequest", func() any { return &schema.CreateCheckoutRequest{} }},
+		{"PaymentInstrument", func() any { return &schema.PaymentInstrument{} }},
+		{"RiskSignals", func() any { return &schema.RiskSignals{} }},
+		{"UpdateCheckoutRequest", func() any { return &schema.UpdateCheckoutRequest{} }},
+		{"CapabilityMeta", func() any { return &schema.CapabilityMeta{} }},
+		{"LineItem", func() any { return &schema.LineItem{} }},
+		{"UCPMeta", func() any { return &schema.UCPMeta{} }},
+		{"DiscountsExtension", func() any { return &schema.DiscountsExtension{} }},
+		{"RecoverableError", func() any { return &schema.RecoverableError{} }},
+		{"Fulfillment", func() any { return &schema.Fulfillment{} }},
+		{"Location", func() any { return &schema.Location{} }},
+		{"LocationSearchRequest", func() any { return &schema.LocationSearchRequest{} }},
+		{"LocationSearchResponse", func() any { return &schema.LocationSearchResponse{} }},
+		{"LoyaltyAccount", func() any { return &schema.LoyaltyAccount{} }},
+		{"LoyaltyExtension", func() any { return &schema.LoyaltyExtension{} }},
+		{"LoyaltyRedemption", func() any { return &schema.LoyaltyRedemption{} }},
+		{"Order", func() any { return &schema.Order{} }},
+		{"Profile", func() any { return &schema.Profile{} }},
+		{"ProfileUCPMeta", func() any { return &schema.ProfileUCPMeta{} }},
+	}
+
+	for _, tc := range targets {
+		t.Run(tc.name, func(t *testing.T) {
+			v := tc.make()
+			if err := json.Unmarshal([]byte(`{"com.vendor.ext":{"ok":true}}`), v); err != nil {
+				t.Fatalf("Unmarshal valid with ext: %v", err)
+			}
+			b, err := json.Marshal(v)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			if !strings.Contains(string(b), `"com.vendor.ext"`) {
+				t.Fatalf("Marshal lost extension: %s", b)
+			}
+			if err := json.Unmarshal([]byte(`null`), v); err != nil {
+				t.Fatalf("Unmarshal null: %v", err)
+			}
+			if err := json.Unmarshal([]byte(`{not-json`), v); err == nil {
+				t.Fatal("Unmarshal invalid JSON expected error")
+			}
+		})
+	}
+}
+
+func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
+	// Nil receiver checks for all Validate() implementations.
+	nilValidators := []interface{ Validate() error }{
+		(*schema.Cart)(nil),
+		(*schema.CreateCartRequest)(nil),
+		(*schema.UpdateCartRequest)(nil),
+		(*schema.CatalogItem)(nil),
+		(*schema.CatalogSearchRequest)(nil),
+		(*schema.CatalogSearchResponse)(nil),
+		(*schema.Buyer)(nil),
+		(*schema.Checkout)(nil),
+		(*schema.CheckoutMessage)(nil),
+		(*schema.CompleteCheckoutRequest)(nil),
+		(*schema.CreateCheckoutRequest)(nil),
+		(*schema.PaymentBlock)(nil),
+		(*schema.PaymentInstrument)(nil),
+		(*schema.RiskSignals)(nil),
+		(*schema.UpdateCheckoutRequest)(nil),
+		(*schema.AppliedDiscount)(nil),
+		(*schema.CapabilityMeta)(nil),
+		(*schema.LineItem)(nil),
+		(*schema.LineItemInput)(nil),
+		(*schema.Money)(nil),
+		(*schema.PaymentHandlerRef)(nil),
+		(*schema.PostalAddress)(nil),
+		(*schema.Total)(nil),
+		(*schema.UCPMeta)(nil),
+		(*schema.DiscountAllocation)(nil),
+		(*schema.DiscountsExtension)(nil),
+		(*schema.RecoverableError)(nil),
+		(*schema.Fulfillment)(nil),
+		(*schema.FulfillmentOption)(nil),
+		(*schema.Location)(nil),
+		(*schema.LocationSearchRequest)(nil),
+		(*schema.LocationSearchResponse)(nil),
+		(*schema.LoyaltyAccount)(nil),
+		(*schema.LoyaltyExtension)(nil),
+		(*schema.LoyaltyRedemption)(nil),
+		(*schema.Order)(nil),
+		(*schema.PaymentConfig)(nil),
+		(*schema.Profile)(nil),
+		(*schema.ProfileUCPMeta)(nil),
+		(*schema.ServiceEntry)(nil),
+		(*schema.SigningKey)(nil),
+		(*schema.TransportBinding)(nil),
+	}
+	for _, nv := range nilValidators {
+		if err := nv.Validate(); err == nil {
+			t.Fatalf("%T.Validate() on nil expected error", nv)
+		}
+	}
+
+	badExt := map[string]json.RawMessage{
+		schema.DiscountExtensionID: json.RawMessage(`{"codes": 123}`),
+		schema.LoyaltyExtensionID:  json.RawMessage(`{"points_earned": "bad"}`),
+	}
+	badMoney := schema.Money{Amount: -1, Currency: "us"}
+	badMoney2 := schema.Money{Amount: 0, Currency: "USDD"}
+	badLineItem := schema.LineItem{}
+	badLineItemIn := schema.LineItemInput{UnitPrice: &badMoney}
+	badTotal := schema.Total{Type: "bogus"}
+	badUCP := schema.UCPMeta{Capabilities: []schema.CapabilityMeta{{Name: "x"}}, Extensions: badExt}
+	badDisc := &schema.DiscountsExtension{Codes: []string{""}, Applied: []schema.AppliedDiscount{{Amount: -1, Method: "bad", Allocations: []schema.DiscountAllocation{{Target: "bad", Amount: -1}}}}}
+	badLoy := &schema.LoyaltyExtension{PointsEarned: -1, Account: &schema.LoyaltyAccount{PointsBalance: -1, CurrencyValue: &badMoney}, Redemptions: []schema.LoyaltyRedemption{{Status: "bad", DiscountAmount: &badMoney}}}
+	badFul := &schema.Fulfillment{Methods: []string{"teleport"}, Options: []schema.FulfillmentOption{{Cost: badMoney}}, Destination: &schema.PostalAddress{Country: "U"}, Extensions: badExt}
+	badRisk := &schema.RiskSignals{SessionRiskScore: ptrInt64(-1), Extensions: badExt}
+	badRiskHi := &schema.RiskSignals{SessionRiskScore: ptrInt64(101)}
+	badPay := &schema.PaymentBlock{Handlers: []schema.PaymentHandlerRef{{}}, Instruments: []schema.PaymentInstrument{{Extensions: badExt}}}
+	badOrder := &schema.Order{UCP: &badUCP, Status: "bad", Currency: "U", LineItems: []schema.LineItem{badLineItem}, Totals: []schema.Total{badTotal}, Fulfillment: badFul, Discounts: badDisc, Loyalty: badLoy, Extensions: badExt}
+
+	invalidCases := []struct {
+		name string
+		v    interface{ Validate() error }
+	}{
+		{"Money empty/bad", &badMoney},
+		{"Money maxLen", &badMoney2},
+		{"Money required", &schema.Money{}},
+		{"PostalAddress empty", &schema.PostalAddress{}},
+		{"PostalAddress minLen", &schema.PostalAddress{Country: "U"}},
+		{"PostalAddress maxLen+pattern", &schema.PostalAddress{Country: "USA"}},
+		{"Total empty", &schema.Total{}},
+		{"Total bad enum", &badTotal},
+		{"LineItemInput", &badLineItemIn},
+		{"LineItem", &schema.LineItem{UnitPrice: badMoney, TotalPrice: badMoney, Extensions: badExt}},
+		{"CapabilityMeta empty", &schema.CapabilityMeta{Extends: []string{"ab"}, Extensions: badExt}},
+		{"CapabilityMeta minLen+pattern", &schema.CapabilityMeta{Name: "ab", Version: "1"}},
+		{"UCPMeta", &badUCP},
+		{"AppliedDiscount", &schema.AppliedDiscount{Amount: -1, Method: "bad", Allocations: []schema.DiscountAllocation{{}}}},
+		{"DiscountAllocation", &schema.DiscountAllocation{Target: "bad", Amount: -1}},
+		{"DiscountsExtension", &schema.DiscountsExtension{Codes: []string{""}, Applied: []schema.AppliedDiscount{{}}, Extensions: badExt}},
+		{"RecoverableError empty", &schema.RecoverableError{Extensions: badExt}},
+		{"RecoverableError bad severity", &schema.RecoverableError{Code: "c", Severity: "fatal", Message: "m"}},
+		{"Fulfillment", badFul},
+		{"FulfillmentOption", &schema.FulfillmentOption{Cost: badMoney}},
+		{"CatalogItem", &schema.CatalogItem{Price: badMoney, QuantityAvailable: -1, LocationIDs: []string{""}, Extensions: badExt}},
+		{"CatalogSearchRequest low", &schema.CatalogSearchRequest{Limit: -1, Extensions: badExt}},
+		{"CatalogSearchRequest high", &schema.CatalogSearchRequest{Limit: 101}},
+		{"CatalogSearchResponse", &schema.CatalogSearchResponse{UCP: &badUCP, Items: []schema.CatalogItem{{}}, Total: -1, Extensions: badExt}},
+		{"Location", &schema.Location{Address: schema.PostalAddress{Country: "12"}, Extensions: badExt}},
+		{"LocationSearchRequest low", &schema.LocationSearchRequest{Country: "U", Latitude: ptrFloat64(-91), Longitude: ptrFloat64(-181), RadiusMeters: -1, Limit: -1, Extensions: badExt}},
+		{"LocationSearchRequest high", &schema.LocationSearchRequest{Country: "USA", Latitude: ptrFloat64(91), Longitude: ptrFloat64(181), Limit: 101}},
+		{"LocationSearchResponse", &schema.LocationSearchResponse{UCP: &badUCP, Locations: []schema.Location{{}}, Extensions: badExt}},
+		{"LoyaltyAccount", &schema.LoyaltyAccount{PointsBalance: -1, CurrencyValue: &badMoney, Extensions: badExt}},
+		{"LoyaltyExtension", &schema.LoyaltyExtension{Account: &schema.LoyaltyAccount{}, Redemptions: []schema.LoyaltyRedemption{{}}, PointsEarned: -1, Extensions: badExt}},
+		{"LoyaltyRedemption", &schema.LoyaltyRedemption{DiscountAmount: &badMoney, Status: "bad", Extensions: badExt}},
+		{"Cart empty", &schema.Cart{UCP: &badUCP, LineItems: []schema.LineItem{badLineItem}, Totals: []schema.Total{badTotal}, Discounts: badDisc, Loyalty: badLoy, Extensions: badExt}},
+		{"Cart bad currency/status", &schema.Cart{ID: "c", Status: "bad", Currency: "US"}},
+		{"Cart long currency", &schema.Cart{ID: "c", Status: "active", Currency: "USDD"}},
+		{"CreateCartRequest empty", &schema.CreateCartRequest{DiscountCodes: []string{""}, Discounts: badDisc, Loyalty: badLoy, Extensions: badExt}},
+		{"CreateCartRequest bad currency", &schema.CreateCartRequest{Currency: "US", LineItems: []schema.LineItemInput{badLineItemIn}}},
+		{"CreateCartRequest long currency", &schema.CreateCartRequest{Currency: "USDD"}},
+		{"UpdateCartRequest", &schema.UpdateCartRequest{LineItems: []schema.LineItemInput{badLineItemIn}, DiscountCodes: []string{""}, Discounts: badDisc, Loyalty: badLoy, Extensions: badExt}},
+		{"CheckoutMessage empty", &schema.CheckoutMessage{}},
+		{"CheckoutMessage bad enums", &schema.CheckoutMessage{Type: "bad", Code: "c", Severity: "bad", Message: "m"}},
+		{"CompleteCheckoutRequest", &schema.CompleteCheckoutRequest{PaymentData: &schema.PaymentInstrument{}, RiskSignals: badRisk, Extensions: badExt}},
+		{"CreateCheckoutRequest empty", &schema.CreateCheckoutRequest{LineItems: []schema.LineItemInput{badLineItemIn}, Fulfillment: badFul, Payment: badPay, Discounts: badDisc, Loyalty: badLoy, RiskSignals: badRisk, Extensions: badExt}},
+		{"CreateCheckoutRequest bad currency", &schema.CreateCheckoutRequest{Currency: "U"}},
+		{"CreateCheckoutRequest long currency", &schema.CreateCheckoutRequest{Currency: "USDD"}},
+		{"UpdateCheckoutRequest", &schema.UpdateCheckoutRequest{LineItems: []schema.LineItemInput{badLineItemIn}, Fulfillment: badFul, Payment: badPay, Discounts: badDisc, Loyalty: badLoy, RiskSignals: badRisk, Extensions: badExt}},
+		{"RiskSignals hi", badRiskHi},
+		{"Checkout", &schema.Checkout{UCP: &badUCP, Currency: "USDD", LineItems: []schema.LineItem{badLineItem}, Totals: []schema.Total{badTotal}, Fulfillment: badFul, Payment: badPay, Discounts: badDisc, Loyalty: badLoy, Order: badOrder, Messages: []schema.CheckoutMessage{{}}, Extensions: badExt}},
+		{"Checkout short currency", &schema.Checkout{ID: "1", Status: "completed", Currency: "U"}},
+		{"Order", badOrder},
+		{"Order short currency", &schema.Order{ID: "1", Status: "confirmed", Currency: "U"}},
+		{"Order empty", &schema.Order{}},
+		{"PaymentConfig", &schema.PaymentConfig{Handlers: []schema.PaymentHandlerRef{{}}}},
+		{"Profile", &schema.Profile{SigningKeys: []schema.SigningKey{{}}, Payment: &schema.PaymentConfig{Handlers: []schema.PaymentHandlerRef{{}}}, Extensions: badExt}},
+		{"ProfileUCPMeta", &schema.ProfileUCPMeta{Services: map[string]schema.ServiceEntry{"s": {}}, Capabilities: []schema.CapabilityMeta{{}}, Extensions: badExt}},
+		{"ServiceEntry", &schema.ServiceEntry{REST: &schema.TransportBinding{AllowedOrigins: []string{""}}, MCP: &schema.TransportBinding{AllowedOrigins: []string{""}}, A2A: &schema.TransportBinding{AllowedOrigins: []string{""}}, Embedded: &schema.TransportBinding{AllowedOrigins: []string{""}}}},
+		{"SigningKey bad kty", &schema.SigningKey{Kty: "BAD"}},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.v.Validate(); err == nil {
+				t.Fatalf("%s: expected Validate() error, got nil", tc.name)
+			}
+		})
+	}
+
+	// Valid instances that were previously 0% covered.
+	validInstances := []interface{ Validate() error }{
+		&schema.Buyer{FirstName: "Ada"},
+		&schema.CheckoutMessage{Type: "info", Code: "ok", Severity: "recoverable", Message: "hi"},
+		&schema.CatalogSearchResponse{Items: []schema.CatalogItem{{ID: "i", Title: "t", Price: schema.Money{Amount: 100, Currency: "USD"}}}, Total: 1},
+		&schema.LocationSearchResponse{Locations: []schema.Location{{ID: "l", Name: "n", Address: schema.PostalAddress{Country: "US"}}}},
+		&schema.PaymentConfig{Handlers: []schema.PaymentHandlerRef{{ID: "h", Name: "n"}}},
+	}
+	for _, vi := range validInstances {
+		if err := vi.Validate(); err != nil {
+			t.Fatalf("%T.Validate() unexpected error: %v", vi, err)
+		}
+	}
+}
+
+func ptrInt64(v int64) *int64       { return &v }
+func ptrFloat64(v float64) *float64 { return &v }

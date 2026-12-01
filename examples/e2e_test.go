@@ -1,12 +1,20 @@
 package examples_test
 
 import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,14 +22,17 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/examples/agent"
 	"github.com/abcubed3/ucp-ap2-go/examples/merchant"
 	"github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
+	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy"
 	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -140,6 +151,7 @@ func runE2EForTransport(t *testing.T, kind transport.TransportKind) *agent.Check
 	if err != nil {
 		t.Fatalf("merchant.NewServer: %v", err)
 	}
+	t.Cleanup(func() { _ = mSrv.Close() })
 	merchantHandler = mSrv
 
 	now := time.Now().UTC()
@@ -177,6 +189,11 @@ func runE2EForTransport(t *testing.T, kind transport.TransportKind) *agent.Check
 	})
 	if err != nil {
 		t.Fatalf("RunAutonomousCheckout(%s): %v", kind, err)
+	}
+
+	// Flush async order.created webhook delivery before inspecting acks, events, and spans.
+	if err := mSrv.FlushWebhooks(t.Context()); err != nil {
+		t.Fatalf("mSrv.FlushWebhooks: %v", err)
 	}
 
 	// 1. Verify discovery + ETag 304 caching hit count (cold + warm hit + 304 = 2 HTTP hits).
@@ -253,6 +270,474 @@ func runE2EForTransport(t *testing.T, kind transport.TransportKind) *agent.Check
 	assertReplayRejected(t, kind, runner, res)
 
 	return res
+}
+
+func TestEndToEndProxyFrontingMerchantRESTMCPAndSSE(t *testing.T) {
+	t.Parallel()
+
+	const (
+		merchantURL = "https://merchant.example"
+		proxyURL    = "https://proxy.example"
+		agentURL    = "https://agent.example"
+	)
+
+	for _, kind := range []transport.TransportKind{transport.TransportREST, transport.TransportMCP} {
+		t.Run(string(kind), func(t *testing.T) {
+			var merchantHandler http.Handler
+			var proxyHandler http.Handler
+			var agentHandler http.Handler
+			testSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Host {
+				case "merchant.example":
+					merchantHandler.ServeHTTP(w, r)
+				case "proxy.example":
+					proxyHandler.ServeHTTP(w, r)
+				case "agent.example":
+					agentHandler.ServeHTTP(w, r)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			httpClient := testSrv.Client()
+
+			userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				t.Fatalf("GenerateKey(user): %v", err)
+			}
+			userJWK, err := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+			if err != nil {
+				t.Fatalf("JWKFromPublicKey(user): %v", err)
+			}
+
+			runner, err := agent.NewRunner(
+				agent.WithBaseURL(agentURL),
+				agent.WithHTTPClient(httpClient),
+			)
+			if err != nil {
+				t.Fatalf("agent.NewRunner: %v", err)
+			}
+			agentHandler = runner
+
+			mFetcher := discovery.NewFetcher(discovery.WithHTTPClient(httpClient))
+			mSrv, err := merchant.NewServer(
+				merchant.WithBaseURL(merchantURL),
+				merchant.WithUserPublicKey(userJWK),
+				merchant.WithAgentPublicKey(runner.AP2PublicJWK()),
+				merchant.WithProfileFetcher(mFetcher),
+				merchant.WithHTTPClient(httpClient),
+				merchant.WithRequireSignatures(false),
+			)
+			if err != nil {
+				t.Fatalf("merchant.NewServer: %v", err)
+			}
+			t.Cleanup(func() { _ = mSrv.Close() })
+			merchantHandler = wrapMerchantMCPWithOptionalSSE(mSrv)
+
+			pFetcher := discovery.NewFetcher(discovery.WithHTTPClient(httpClient))
+			ap2ProxyCfg := ap2bridge.CheckoutMiddlewareConfig{
+				ExpectedMerchantID: mSrv.MerchantID(),
+				ExpectedAudience:   mSrv.MerchantID(),
+				TenantID:           mSrv.MerchantID(),
+				ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+					return userJWK, runner.AP2PublicJWK(), nil
+				},
+			}
+			restProxy, err := proxy.NewRESTProxyHandler(
+				mSrv.RESTEndpoint(),
+				proxy.WithBasePath("/ucp"),
+				proxy.WithHTTPClient(httpClient),
+				proxy.WithRequireSignatures(true),
+				proxy.WithAP2Config(ap2ProxyCfg),
+				proxy.WithWrapperOptions(
+					transport.WithMerchantProfile(mSrv.Profile()),
+					transport.WithMerchantURL(proxyURL),
+					transport.WithProfileFetcher(pFetcher),
+				),
+			)
+			if err != nil {
+				t.Fatalf("NewRESTProxyHandler: %v", err)
+			}
+			mcpProxy, err := proxy.NewMCPProxyHandler(
+				mSrv.MCPEndpoint(),
+				proxy.WithHTTPClient(httpClient),
+				proxy.WithRequireSignatures(true),
+				proxy.WithRequireMCPSession(true),
+				proxy.WithAP2Config(ap2ProxyCfg),
+				proxy.WithWrapperOptions(
+					transport.WithMerchantProfile(mSrv.Profile()),
+					transport.WithMerchantURL(proxyURL),
+					transport.WithProfileFetcher(pFetcher),
+				),
+			)
+			if err != nil {
+				t.Fatalf("NewMCPProxyHandler: %v", err)
+			}
+
+			proxyProf := mSrv.Profile()
+			entry := proxyProf.UCP.Services[transport.DefaultShoppingService]
+			entry.REST = &schema.TransportBinding{
+				Schema:   entry.REST.Schema,
+				Endpoint: proxyURL + "/ucp",
+			}
+			entry.MCP = &schema.TransportBinding{
+				Schema:   entry.MCP.Schema,
+				Endpoint: proxyURL + "/mcp",
+			}
+			proxyProf.UCP.Services[transport.DefaultShoppingService] = entry
+
+			pMux := http.NewServeMux()
+			pMux.HandleFunc("GET /.well-known/ucp", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "max-age=60")
+				_ = json.NewEncoder(w).Encode(proxyProf)
+			})
+			pMux.Handle("/ucp/", restProxy)
+			pMux.Handle("/mcp", mcpProxy)
+			proxyHandler = pMux
+
+			now := time.Now().UTC()
+			delegated, err := agent.DelegateOpenMandates(userPriv, runner.AP2PublicJWK(), agent.DelegationRequest{
+				Issuer:             "did:web:buyer.example",
+				Subject:            "agent:proxy-e2e",
+				PayerID:            "usr_alice_01",
+				MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+				AllowedMerchants:   []string{mSrv.MerchantID()},
+				AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
+				AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
+				IssuedAt:           now.Unix(),
+				NotBefore:          now.Unix(),
+				ExpiresAt:          now.Add(1 * time.Hour).Unix(),
+			})
+			if err != nil {
+				t.Fatalf("DelegateOpenMandates: %v", err)
+			}
+
+			res, err := runner.RunAutonomousCheckout(t.Context(), agent.CheckoutConfig{
+				MerchantURL:        proxyURL,
+				MerchantID:         mSrv.MerchantID(),
+				Transport:          kind,
+				OpenCheckoutVDC:    delegated.OpenCheckoutVDC,
+				OpenPaymentVDC:     delegated.OpenPaymentVDC,
+				ProcessorPublicKey: mSrv.ProcessorPublicKey(),
+			})
+			if err != nil {
+				t.Fatalf("RunAutonomousCheckout via proxy(%s): %v", kind, err)
+			}
+			if err := mSrv.FlushWebhooks(t.Context()); err != nil {
+				t.Fatalf("mSrv.FlushWebhooks: %v", err)
+			}
+			if res.CompletedCheckout.Status != "completed" || res.VerifiedReceipts.Checkout.Total.AmountMinor != 6160 {
+				t.Fatalf("unexpected proxy checkout result: %+v", res.CompletedCheckout)
+			}
+			if len(mSrv.WebhookAcks()) != 1 || len(runner.ReceivedWebhooks()) != 1 {
+				t.Fatalf("expected 1 webhook ack and 1 received webhook, got acks=%d events=%d",
+					len(mSrv.WebhookAcks()), len(runner.ReceivedWebhooks()))
+			}
+		})
+	}
+}
+
+func TestEndToEndProxyMCPSSEFrontingMerchant(t *testing.T) {
+	t.Parallel()
+
+	const (
+		merchantURL = "https://merchant.example"
+		proxyURL    = "https://proxy.example"
+		agentURL    = "https://agent.example"
+	)
+
+	var merchantHandler http.Handler
+	var proxyHandler http.Handler
+	var agentHandler http.Handler
+	testSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Host {
+		case "merchant.example":
+			merchantHandler.ServeHTTP(w, r)
+		case "proxy.example":
+			proxyHandler.ServeHTTP(w, r)
+		case "agent.example":
+			agentHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	httpClient := testSrv.Client()
+
+	agentHTTPPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent-http): %v", err)
+	}
+	runner, err := agent.NewRunner(
+		agent.WithBaseURL(agentURL),
+		agent.WithHTTPKey("agent-http-k1", agentHTTPPriv),
+		agent.WithHTTPClient(httpClient),
+	)
+	if err != nil {
+		t.Fatalf("agent.NewRunner: %v", err)
+	}
+	agentHandler = runner
+
+	mFetcher := discovery.NewFetcher(discovery.WithHTTPClient(httpClient))
+	mSrv, err := merchant.NewServer(
+		merchant.WithBaseURL(merchantURL),
+		merchant.WithProfileFetcher(mFetcher),
+		merchant.WithHTTPClient(httpClient),
+		merchant.WithRequireSignatures(false),
+	)
+	if err != nil {
+		t.Fatalf("merchant.NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = mSrv.Close() })
+	merchantHandler = wrapMerchantMCPWithOptionalSSE(mSrv)
+
+	pFetcher := discovery.NewFetcher(discovery.WithHTTPClient(httpClient))
+	mcpProxy, err := proxy.NewMCPProxyHandler(
+		mSrv.MCPEndpoint(),
+		proxy.WithHTTPClient(httpClient),
+		proxy.WithRequireSignatures(true),
+		proxy.WithRequireMCPSession(true),
+		proxy.WithWrapperOptions(
+			transport.WithMerchantProfile(mSrv.Profile()),
+			transport.WithMerchantURL(proxyURL),
+			transport.WithProfileFetcher(pFetcher),
+		),
+	)
+	if err != nil {
+		t.Fatalf("NewMCPProxyHandler: %v", err)
+	}
+	proxyHandler = mcpProxy
+
+	doSignedMCP := func(sid string, streamSSE bool, body string) *http.Response {
+		req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodPost, proxyURL+"/mcp", strings.NewReader(body))
+		if reqErr != nil {
+			t.Fatalf("NewRequest: %v", reqErr)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("UCP-Agent", `profile="`+runner.ProfileURL()+`"`)
+		if sid != "" {
+			req.Header.Set(mcp.HeaderSessionID, sid)
+		}
+		if streamSSE {
+			req.Header.Set("X-Stream-SSE", "true")
+		}
+		if sErr := signing.SignRequest(req, signing.SignOptions{
+			KeyID:      "agent-http-k1",
+			PrivateKey: agentHTTPPriv,
+		}); sErr != nil {
+			t.Fatalf("SignRequest: %v", sErr)
+		}
+		resp, doErr := httpClient.Do(req)
+		if doErr != nil {
+			t.Fatalf("POST /mcp: %v", doErr)
+		}
+		return resp
+	}
+
+	initResp := doSignedMCP("", false, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"sse-test","version":"1.0"}}}`)
+	sid := initResp.Header.Get(mcp.HeaderSessionID)
+	_ = initResp.Body.Close()
+	if initResp.StatusCode != http.StatusOK || sid == "" {
+		t.Fatalf("SSE MCP initialize = (%d, sid=%q)", initResp.StatusCode, sid)
+	}
+
+	createBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD","line_items":[{"item_id":"sku_espresso","quantity":2}]}}}`
+	sseResp := doSignedMCP(sid, true, createBody)
+	defer func() { _ = sseResp.Body.Close() }()
+	if sseResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(sseResp.Body)
+		t.Fatalf("SSE create_checkout status = %d: %s", sseResp.StatusCode, b)
+	}
+	if !strings.Contains(sseResp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("expected text/event-stream Content-Type, got %q", sseResp.Header.Get("Content-Type"))
+	}
+	rawSSE, err := io.ReadAll(sseResp.Body)
+	if err != nil {
+		t.Fatalf("reading SSE stream: %v", err)
+	}
+	if !bytes.Contains(rawSSE, []byte(`"notifications/progress"`)) {
+		t.Fatalf("expected progress notification frame in SSE stream:\n%s", rawSSE)
+	}
+	if !bytes.Contains(rawSSE, []byte("data: [DONE]")) {
+		t.Fatalf("expected [DONE] frame in SSE stream:\n%s", rawSSE)
+	}
+	var resultData []byte
+	sc := bufio.NewScanner(bytes.NewReader(rawSSE))
+	for sc.Scan() {
+		line := sc.Text()
+		if rest, ok := strings.CutPrefix(line, "data:"); ok {
+			trimmed := strings.TrimSpace(rest)
+			if strings.Contains(trimmed, `"structuredContent"`) {
+				resultData = []byte(trimmed)
+			}
+		}
+	}
+	var rpcResp mcp.RPCResponse
+	if err := json.Unmarshal(resultData, &rpcResp); err != nil {
+		t.Fatalf("unmarshaling SSE result frame: %v (%s)", err, resultData)
+	}
+	var toolOut struct {
+		StructuredContent json.RawMessage `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(rpcResp.Result, &toolOut); err != nil {
+		t.Fatalf("unmarshaling tool result: %v", err)
+	}
+	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(mSrv.MerchantPublicKey(), toolOut.StructuredContent); err != nil {
+		t.Fatalf("VerifyMerchantAuthorizationRaw on SSE result: %v", err)
+	}
+}
+
+func TestEndToEndLocalhostLoopbackRESTAndMCP(t *testing.T) {
+	t.Parallel()
+
+	userPriv, userJWK, err := merchant.DemoUserKey()
+	if err != nil {
+		t.Fatalf("DemoUserKey: %v", err)
+	}
+
+	ln, merchantBaseURL, _, err := merchant.ListenLoopback(t.Context(), "127.0.0.1:0", false)
+	if err != nil {
+		t.Fatalf("ListenLoopback: %v", err)
+	}
+
+	mSrv, err := merchant.NewServer(
+		merchant.WithBaseURL(merchantBaseURL),
+		merchant.WithUserPublicKey(userJWK),
+		merchant.WithAllowInsecureLoopback(true),
+		merchant.WithRequireSignatures(true),
+	)
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("merchant.NewServer: %v", err)
+	}
+	httpMerchant := &http.Server{Handler: mSrv, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = httpMerchant.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = httpMerchant.Shutdown(context.Background())
+		_ = mSrv.Close()
+	})
+
+	lc := net.ListenConfig{}
+	agentLn, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("agent Listen: %v", err)
+	}
+	agentBaseURL := "http://" + agentLn.Addr().String()
+
+	runner, err := agent.NewRunner(
+		agent.WithBaseURL(agentBaseURL),
+		agent.WithAllowInsecureLoopback(true),
+	)
+	if err != nil {
+		_ = agentLn.Close()
+		t.Fatalf("agent.NewRunner: %v", err)
+	}
+	httpAgent := &http.Server{Handler: runner, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = httpAgent.Serve(agentLn) }()
+	t.Cleanup(func() { _ = httpAgent.Shutdown(context.Background()) })
+
+	now := time.Now().UTC()
+	delegated, err := agent.DelegateOpenMandates(userPriv, runner.AP2PublicJWK(), agent.DelegationRequest{
+		Issuer:             "did:web:buyer.example",
+		Subject:            "agent:loopback-e2e",
+		PayerID:            "usr_alice_01",
+		MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+		AllowedMerchants:   []string{mSrv.MerchantID()},
+		AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
+		AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
+		IssuedAt:           now.Unix(),
+		NotBefore:          now.Unix(),
+		ExpiresAt:          now.Add(1 * time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("DelegateOpenMandates: %v", err)
+	}
+
+	for _, kind := range []transport.TransportKind{transport.TransportREST, transport.TransportMCP} {
+		res, err := runner.RunAutonomousCheckout(t.Context(), agent.CheckoutConfig{
+			MerchantURL:     merchantBaseURL,
+			MerchantID:      mSrv.MerchantID(),
+			Transport:       kind,
+			OpenCheckoutVDC: delegated.OpenCheckoutVDC,
+			OpenPaymentVDC:  delegated.OpenPaymentVDC,
+		})
+		if err != nil {
+			t.Fatalf("loopback RunAutonomousCheckout(%s): %v", kind, err)
+		}
+		if res.CompletedCheckout.Status != "completed" || res.VerifiedReceipts.Checkout.Total.AmountMinor != 6160 {
+			t.Fatalf("unexpected loopback result (%s): %+v", kind, res.CompletedCheckout)
+		}
+	}
+
+	if err := mSrv.FlushWebhooks(t.Context()); err != nil {
+		t.Fatalf("mSrv.FlushWebhooks: %v", err)
+	}
+	waitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	events, err := runner.WaitForWebhooks(waitCtx, 2)
+	if err != nil || len(events) != 2 {
+		t.Fatalf("WaitForWebhooks = (%d events, %v), want 2", len(events), err)
+	}
+	if len(mSrv.WebhookAcks()) != 2 {
+		t.Fatalf("WebhookAcks = %d, want 2", len(mSrv.WebhookAcks()))
+	}
+}
+
+func TestMerchantWithCustomSigner(t *testing.T) {
+	t.Parallel()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	customSigner := &delegatingP256Signer{inner: priv}
+
+	mSrv, err := merchant.NewServer(
+		merchant.WithBaseURL("http://127.0.0.1:8080"),
+		merchant.WithAllowInsecureLoopback(true),
+		merchant.WithSigner("kms-es256-k1", customSigner),
+	)
+	if err != nil {
+		t.Fatalf("merchant.NewServer(WithSigner): %v", err)
+	}
+	t.Cleanup(func() { _ = mSrv.Close() })
+	if !mSrv.MerchantPublicKey().Equal(&priv.PublicKey) {
+		t.Fatal("MerchantPublicKey did not match custom crypto.Signer public key")
+	}
+}
+
+type delegatingP256Signer struct {
+	inner crypto.Signer
+}
+
+func (d *delegatingP256Signer) Public() crypto.PublicKey { return d.inner.Public() }
+func (d *delegatingP256Signer) Sign(r io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	return d.inner.Sign(r, digest, opts)
+}
+
+func wrapMerchantMCPWithOptionalSSE(mSrv *merchant.Server) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mcp" && r.Method == http.MethodPost && r.Header.Get("X-Stream-SSE") == "true" {
+			rec := httptest.NewRecorder()
+			mSrv.ServeHTTP(rec, r)
+			for k, vals := range rec.Header() {
+				if strings.EqualFold(k, "Content-Type") || strings.EqualFold(k, "Content-Length") {
+					continue
+				}
+				w.Header()[k] = vals
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(rec.Code)
+			_, _ = io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\n\n")
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			_, _ = io.WriteString(w, "data: "+strings.TrimSpace(rec.Body.String())+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
+		mSrv.ServeHTTP(w, r)
+	})
 }
 
 func assertTelemetryRecorded(
@@ -351,7 +836,7 @@ func assertTelemetryRecorded(
 		t.Fatalf("missing metric %s", ucpotel.MetricDiscoveryCacheHits)
 	}
 	cacheSum, ok := cacheHits.Data.(metricdata.Sum[int64])
-	if !ok || sumInt64(cacheSum.DataPoints) < 2 {
+	if !ok || sumInt64(cacheSum.DataPoints) < 1 {
 		t.Fatalf("unexpected %s sum: %+v", ucpotel.MetricDiscoveryCacheHits, cacheHits.Data)
 	}
 	hasRevalDP := false
@@ -363,6 +848,15 @@ func assertTelemetryRecorded(
 	}
 	if !hasRevalDP {
 		t.Fatalf("missing ucp.revalidated=true datapoint in %s", ucpotel.MetricDiscoveryCacheHits)
+	}
+
+	discRequests, ok := findMetric(rm, ucpotel.MetricDiscoveryRequests)
+	if !ok {
+		t.Fatalf("missing metric %s", ucpotel.MetricDiscoveryRequests)
+	}
+	discReqSum, ok := discRequests.Data.(metricdata.Sum[int64])
+	if !ok || sumInt64(discReqSum.DataPoints) < 2 {
+		t.Fatalf("unexpected %s sum: %+v", ucpotel.MetricDiscoveryRequests, discRequests.Data)
 	}
 
 	for _, metricName := range []string{ucpotel.MetricClientDuration, ucpotel.MetricServerDuration} {
@@ -408,10 +902,19 @@ func assertReplayRejected(
 	if err != nil {
 		t.Fatalf("NewCommerceClient(replay): %v", err)
 	}
+	if closer, ok := client.(io.Closer); ok {
+		defer func() { _ = closer.Close() }()
+	}
 	replayCtx := transport.WithIdempotencyKey(t.Context(), "replay-attempt-"+string(kind))
 	_, err = client.CompleteCheckout(replayCtx, res.CompletedCheckout.ID, res.CompleteRequest)
-	if !errors.Is(err, transport.ErrConflict) {
-		t.Fatalf("replay CompleteCheckout(%s) err = %v, want ErrConflict", kind, err)
+	var stErr *transport.StatusError
+	if !errors.As(err, &stErr) || stErr.StatusCode != http.StatusConflict {
+		t.Fatalf("replay CompleteCheckout(%s) err = %v, want HTTP 409 Conflict", kind, err)
+	}
+	if !errors.Is(err, transport.ErrConflict) &&
+		!errors.Is(err, transport.ErrAP2SessionStateUnknown) &&
+		!errors.Is(err, transport.ErrSessionLocked) {
+		t.Fatalf("replay CompleteCheckout(%s) err = %v, want conflict/session-lock sentinel", kind, err)
 	}
 }
 

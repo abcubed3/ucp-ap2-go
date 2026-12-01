@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
 )
 
 // ConformanceOutcome summarizes deterministic outcomes from [RunConformanceSuite]
@@ -141,7 +144,7 @@ func RunConformanceSuite(t *testing.T, client transport.CommerceClient, profile 
 		t.Fatalf("CompleteCheckout(recoverable) err = %v, want RecoverableError", err)
 	}
 	out.DeclineCode = recErr.Code
-	for _, pii := range []string{"alice@example.com", "555-867-5309", "4111-1111-1111-1234"} {
+	for _, pii := range []string{"alice@example.com", "555-867-5309", "4111-1111-1111-1111"} {
 		if strings.Contains(recErr.Error(), pii) || strings.Contains(recErr.Message, pii) {
 			t.Fatalf("recoverable error leaked buyer PII %q: %q", pii, recErr.Error())
 		}
@@ -261,4 +264,167 @@ func RunLiveSmoke(ctx context.Context, baseURL string, opts ...discovery.Option)
 		return fmt.Errorf("live smoke: no supported UCP shopping transports declared")
 	}
 	return nil
+}
+
+// ExpectedOperationsForProfile returns the sorted list of standard UCP
+// commerce operation names corresponding to the capabilities declared in
+// profile's /.well-known/ucp metadata.
+func ExpectedOperationsForProfile(profile *discovery.Profile) []string {
+	if profile == nil {
+		return nil
+	}
+	has := make(map[string]bool, len(profile.UCP.Capabilities))
+	for _, c := range profile.UCP.Capabilities {
+		has[c.Name] = true
+	}
+	var ops []string
+	if has[schema.CapabilityCatalogID] {
+		ops = append(ops, transport.OpSearchCatalog, transport.OpLookupCatalogItem)
+	}
+	if has[schema.CapabilityLocationID] {
+		ops = append(ops, transport.OpSearchLocations, transport.OpLookupLocation)
+	}
+	if has[schema.CapabilityCartID] {
+		ops = append(ops, transport.OpCreateCart, transport.OpGetCart, transport.OpUpdateCart, transport.OpCancelCart)
+	}
+	if has[schema.CapabilityCheckoutID] {
+		ops = append(ops,
+			transport.OpCreateCheckout,
+			transport.OpGetCheckout,
+			transport.OpUpdateCheckout,
+			transport.OpCompleteCheckout,
+			transport.OpCancelCheckout,
+		)
+	}
+	slices.Sort(ops)
+	return ops
+}
+
+// AssertPartialCapabilityConformance verifies that a partial-capability server's
+// MCP tools/list response and mounted REST routes strictly match the capability
+// list advertised in profile (/.well-known/ucp). Undeclared capabilities must
+// be omitted from MCP tools/list and return HTTP 404 on REST endpoints.
+func AssertPartialCapabilityConformance(t *testing.T, profile *discovery.Profile, restClient *rest.Client, mcpClient *mcp.Client) {
+	t.Helper()
+	if profile == nil {
+		t.Fatal("AssertPartialCapabilityConformance: profile is nil")
+	}
+	ctx := t.Context()
+	expectedOps := ExpectedOperationsForProfile(profile)
+
+	if mcpClient != nil {
+		tools, err := mcpClient.ListTools(ctx)
+		if err != nil {
+			t.Fatalf("MCP ListTools: %v", err)
+		}
+		gotTools := make([]string, len(tools))
+		for i, tool := range tools {
+			gotTools[i] = tool.Name
+		}
+		slices.Sort(gotTools)
+		if !slices.Equal(gotTools, expectedOps) {
+			t.Fatalf("MCP tools/list mismatch with /.well-known/ucp capabilities:\ngot:  %v\nwant: %v", gotTools, expectedOps)
+		}
+	}
+
+	if restClient == nil {
+		return
+	}
+	hasCap := func(capID string) bool {
+		for _, c := range profile.UCP.Capabilities {
+			if c.Name == capID {
+				return true
+			}
+		}
+		return false
+	}
+
+	if hasCap(schema.CapabilityCatalogID) {
+		if _, err := restClient.SearchCatalogPage(ctx, &schema.CatalogSearchRequest{Limit: 1}); err != nil {
+			t.Fatalf("REST SearchCatalogPage on catalog-enabled server: %v", err)
+		}
+	} else {
+		_, err := restClient.SearchCatalogPage(ctx, &schema.CatalogSearchRequest{Limit: 1})
+		assertRESTRouteUnmounted(t, transport.OpSearchCatalog, err)
+		_, err = restClient.LookupCatalogItem(ctx, "sku_espresso")
+		assertRESTRouteUnmounted(t, transport.OpLookupCatalogItem, err)
+	}
+
+	if hasCap(schema.CapabilityLocationID) {
+		if _, err := restClient.SearchLocationsPage(ctx, &schema.LocationSearchRequest{Limit: 1}); err != nil {
+			t.Fatalf("REST SearchLocationsPage on location-enabled server: %v", err)
+		}
+	} else {
+		_, err := restClient.SearchLocationsPage(ctx, &schema.LocationSearchRequest{Limit: 1})
+		assertRESTRouteUnmounted(t, transport.OpSearchLocations, err)
+		_, err = restClient.LookupLocation(ctx, "loc_nyc")
+		assertRESTRouteUnmounted(t, transport.OpLookupLocation, err)
+	}
+
+	probeItems := []schema.LineItemInput{{
+		ItemID:    "sku_probe",
+		Title:     "Probe Item",
+		Quantity:  1,
+		UnitPrice: &schema.Money{Amount: 1000, Currency: "USD"},
+	}}
+
+	if hasCap(schema.CapabilityCartID) {
+		cart, err := restClient.CreateCart(ctx, &schema.CreateCartRequest{
+			Currency:  "USD",
+			LineItems: probeItems,
+		})
+		if err != nil {
+			t.Fatalf("REST CreateCart on cart-enabled server: %v", err)
+		}
+		if _, err := restClient.GetCart(ctx, cart.ID); err != nil {
+			t.Fatalf("REST GetCart on cart-enabled server: %v", err)
+		}
+		if _, err := restClient.CancelCart(ctx, cart.ID); err != nil {
+			t.Fatalf("REST CancelCart on cart-enabled server: %v", err)
+		}
+	} else {
+		_, err := restClient.CreateCart(ctx, &schema.CreateCartRequest{Currency: "USD", LineItems: probeItems})
+		assertRESTRouteUnmounted(t, transport.OpCreateCart, err)
+		_, err = restClient.GetCart(ctx, "probe_missing")
+		assertRESTRouteUnmounted(t, transport.OpGetCart, err)
+		_, err = restClient.UpdateCart(ctx, "probe_missing", &schema.UpdateCartRequest{LineItems: probeItems})
+		assertRESTRouteUnmounted(t, transport.OpUpdateCart, err)
+		_, err = restClient.CancelCart(ctx, "probe_missing")
+		assertRESTRouteUnmounted(t, transport.OpCancelCart, err)
+	}
+
+	if hasCap(schema.CapabilityCheckoutID) {
+		chk, err := restClient.CreateCheckout(ctx, &schema.CreateCheckoutRequest{
+			Currency:  "USD",
+			LineItems: probeItems,
+		})
+		if err != nil {
+			t.Fatalf("REST CreateCheckout on checkout-enabled server: %v", err)
+		}
+		if _, err := restClient.GetCheckout(ctx, chk.ID); err != nil {
+			t.Fatalf("REST GetCheckout on checkout-enabled server: %v", err)
+		}
+		if _, err := restClient.CancelCheckout(ctx, chk.ID); err != nil {
+			t.Fatalf("REST CancelCheckout on checkout-enabled server: %v", err)
+		}
+	} else {
+		_, err := restClient.CreateCheckout(ctx, &schema.CreateCheckoutRequest{Currency: "USD", LineItems: probeItems})
+		assertRESTRouteUnmounted(t, transport.OpCreateCheckout, err)
+		_, err = restClient.GetCheckout(ctx, "probe_missing")
+		assertRESTRouteUnmounted(t, transport.OpGetCheckout, err)
+		_, err = restClient.UpdateCheckout(ctx, "probe_missing", &schema.UpdateCheckoutRequest{LineItems: probeItems})
+		assertRESTRouteUnmounted(t, transport.OpUpdateCheckout, err)
+		_, err = restClient.CompleteCheckout(ctx, "probe_missing", &schema.CompleteCheckoutRequest{})
+		assertRESTRouteUnmounted(t, transport.OpCompleteCheckout, err)
+		_, err = restClient.CancelCheckout(ctx, "probe_missing")
+		assertRESTRouteUnmounted(t, transport.OpCancelCheckout, err)
+	}
+}
+
+func assertRESTRouteUnmounted(t *testing.T, op string, err error) {
+	t.Helper()
+	var stErr *transport.StatusError
+	if !errors.As(err, &stErr) || stErr.StatusCode != http.StatusNotFound {
+		t.Fatalf("REST %s on unimplemented capability returned %v, want HTTP 404 StatusError", op, err)
+	}
 }

@@ -1,0 +1,150 @@
+# ucp — Universal Commerce Protocol (`2026-08-25`) Go SDK
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/abcubed3/ucp-ap2-go/ucp.svg)](https://pkg.go.dev/github.com/abcubed3/ucp-ap2-go/ucp)
+
+Pure-Go SDK for the **Universal Commerce Protocol (UCP `2026-08-25`)**, including capability-split REST and MCP Streamable HTTP transports, an HTTP/MCP/SSE reverse-proxy gateway, multi-version specification negotiation, and the consolidated `ucp/ap2bridge` middleware.
+
+## Install
+
+Requires **Go 1.27+**:
+
+```sh
+go get github.com/abcubed3/ucp-ap2-go/ucp@v0.1.0
+```
+
+Direct dependencies of `github.com/abcubed3/ucp-ap2-go/ucp`:
+* `github.com/abcubed3/ucp-ap2-go/ap2 v0.1.0` (stdlib-only)
+* `github.com/modelcontextprotocol/go-sdk v1.8.0`
+
+## Package Map
+
+| Package | Purpose |
+| --- | --- |
+| `github.com/abcubed3/ucp-ap2-go/ucp` | Exports `SpecVersion = "2026-08-25"` and `SupportedSpecVersions()` |
+| `github.com/abcubed3/ucp-ap2-go/ucp/spec` | Versioned embedded JSON Schema Draft 2020-12 snapshots (`2026-08-25/`) and `Registry` (`DefaultRegistry()`, `ValidateOperationRequest`, `ValidateOperationResponse`) |
+| `github.com/abcubed3/ucp-ap2-go/ucp/schema` | Generated canonical UCP structs (`Catalog`, `Location`, `Cart`, `Checkout`, `Order`, `Discounts`, `Loyalty`, `RecoverableError`), `WireJSON`/`SetWireJSON`/`ClearWireJSON`, `SpliceTopLevelFields`, and `VersionCodec` / `CodecRegistry` |
+| `github.com/abcubed3/ucp-ap2-go/ucp/discovery` | SSRF-hardened `/.well-known/ucp` `Fetcher` (256-entry ETag/TTL LRU cache, singleflight, `64`-slot semaphore, `256`-entry `15s` negative cache), IDNA Punycode `VerifyAuthority`, and `ScrubURLForTelemetry` |
+| `github.com/abcubed3/ucp-ap2-go/ucp/negotiate` | Ordered multi-version `IntersectMultiContext` indexed by `CapabilityKey{Name, Version}`, cycle-checked DAG extension resolution, and fail-closed AP2 session locking |
+| `github.com/abcubed3/ucp-ap2-go/ucp/signing` | RFC 8941 `UCP-Agent` (`ParseUCPAgentWithOptions`, `FormatUCPAgentWithVersion`), RFC 9421 `ecdsa-p256-sha256` signatures, RFC 9530 `Content-Digest`, mTLS, and `ValidateP256Signer` (`CachedP256Signer`) |
+| `github.com/abcubed3/ucp-ap2-go/ucp/transport` | Inverted raw-JSON `EnvelopeEngine`, `ServiceWrapper`, capability-split `Handlers`, `BuildMerchantProfile`, `CheckoutSessionStore` & `IdempotencyStore` SPIs, `HTTPStatusForError`, and `SanitizeMessage` |
+| `github.com/abcubed3/ucp-ap2-go/ucp/transport/rest` | UCP REST `Client` and dynamic route-filtering `http.Handler` (`NewHandlerFromHandlers`, `NewHandlerFromWrapper`) |
+| `github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp` | Official `go-sdk` MCP Streamable HTTP `Client`, `NewHandlerFromHandlers`, `NewServerWithOptions` (`WithOmitDuplicateTextContent`), and `mcp.SessionStore` (`Stateless: true` mode) |
+| `github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy` | HTTP, MCP, and `http.Flusher`-preserving SSE reverse-proxy handlers (`NewRESTProxyHandler`, `NewMCPProxyHandler`) |
+| `github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge` | `WrapCheckoutService`, `WrapEnvelopeHandler`, `SignCheckout` / `SignCheckoutRaw`, `VerifyCompletion`, `AttachReceipts` / `AttachReceiptsRaw`, `VerifyReceipts` / `VerifyReceiptsRaw`, `RedemptionStore` / `RedemptionGuard`, and `ucp` ↔ `ap2` converters |
+| `github.com/abcubed3/ucp-ap2-go/ucp/webhooks` | RFC 9421 signed Order Lifecycle `Sender` (`4` attempts) and `NewReceiverHandler` with `DeduplicationStore` |
+| `github.com/abcubed3/ucp-ap2-go/ucp/telemetry` | Zero-dependency `Hook`, `SpanHook`, `PropagationHook`, and `EventHook` interfaces |
+| `github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck` | In-memory reference merchant and protocol conformance test suite |
+
+---
+
+## Partial-Capability Go Server Setup
+
+Implement only the capability interfaces your merchant offers (`CatalogService`, `LocationService`, `CartService`, `CheckoutService`) inside `transport.Handlers`, derive a matching `/.well-known/ucp` profile with `transport.BuildMerchantProfile`, and mount REST and/or MCP handlers:
+
+```go
+handlers := transport.Handlers{
+	Checkout: myCheckoutSvc, // omit Catalog, Location, and Cart
+}
+
+prof, err := transport.BuildMerchantProfile(
+	"https://merchant.example",
+	ucp.SpecVersion,
+	handlers,
+	transport.WithProfileRESTEndpoint("https://merchant.example/ucp"),
+	transport.WithProfileMCPEndpoint("https://merchant.example/mcp"),
+	transport.WithProfileSigningKeys(merchantSigningJWK),
+)
+if err != nil {
+	return err
+}
+
+wrapper := transport.NewServiceWrapperFromHandlers(
+	handlers,
+	transport.WithMerchantProfile(prof),
+	// For local http://127.0.0.1 / http://localhost dev only:
+	// transport.WithAllowInsecureLoopback(true),
+)
+
+restHandler := rest.NewHandlerFromWrapper(wrapper, rest.WithBasePath("/ucp"), rest.WithRequireSignatures(true))
+mcpHandler := mcp.NewHandlerFromWrapper(wrapper, mcp.WithRequireSignatures(true), mcp.WithOmitDuplicateTextContent(true))
+```
+
+Both `rest.NewHandlerFromHandlers` / `rest.NewHandlerFromWrapper` and `mcp.NewHandlerFromHandlers` / `mcp.NewHandlerFromWrapper` inspect `wrapper.SupportedOperations()`:
+* Unimplemented REST routes (e.g. `POST /carts`) are never registered (`404`/`405`).
+* Unimplemented MCP tools are omitted from `tools/list`.
+* `mcp.WithOmitDuplicateTextContent(true)` avoids duplicating large JSON strings in `TextContent` when `StructuredContent` is returned.
+
+See [../docs/merchant-server-guide.md](../docs/merchant-server-guide.md) for the full server guide.
+
+---
+
+## Reverse-Proxy Gateway (`ucp/transport/proxy`)
+
+Place `proxy.NewRESTProxyHandler` and `proxy.NewMCPProxyHandler` in front of existing Python, Node.js, Java, or Ruby merchant backends without rewriting them in Go:
+
+```go
+restProxy, err := proxy.NewRESTProxyHandler(
+	"https://backend.internal.example",
+	proxy.WithBasePath("/ucp"),
+	proxy.WithRequireSignatures(true),
+	proxy.WithWrapperOptions(
+		transport.WithServerProfiles(prof20261115, prof20260825),
+		transport.WithCheckoutSessionStore(redisCheckoutStore),
+		transport.WithIdempotencyStore(redisIdempotencyStore),
+	),
+	proxy.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{
+		MerchantSigner:       kmsSigner,
+		MerchantKeyID:        "merch-k1",
+		ExpectedMerchantID:   "https://merchant.example",
+		ExpectedAudience:     "https://merchant.example",
+		CheckoutSessionStore: redisCheckoutStore,
+		RedemptionStore:      pgRedemptionStore,
+		ResolveTrustAnchors:  resolveBuyerJWK,
+		IssueReceipts:        issueReceipts,
+	}),
+)
+
+mcpProxy, err := proxy.NewMCPProxyHandler(
+	"https://backend.internal.example/mcp",
+	proxy.WithMCPSessionStore(redisMCPSessionStore),
+	proxy.WithRequireSignatures(true),
+	proxy.WithAP2Config(ap2Cfg),
+)
+```
+
+Key proxy behaviors:
+* Verifies inbound RFC 9421 + `Content-Digest` signatures, then strips verified `Signature` and `Signature-Input` headers before forwarding upstream.
+* Injects `UCP-Negotiated-Version`, `UCP-Session-Id`, and W3C `traceparent`/`tracestate` headers upstream.
+* Splices `"ucp"` and `"ap2"` onto checkout JSON (and MCP `structuredContent` or SSE `data:` frames) while preserving custom upstream JSON fields byte-for-byte, and strips invalidated upstream `Content-Length`, `Content-Digest`, and `ETag` headers.
+
+See [../docs/gateway-proxy-guide.md](../docs/gateway-proxy-guide.md) for full proxy deployment details.
+
+---
+
+## UCP / AP2 Bridge (`ucp/ap2bridge`)
+
+Wrap typed Go `CheckoutService` implementations (`ap2bridge.WrapCheckoutService`) or raw `EnvelopeHandler` backends (`ap2bridge.WrapEnvelopeHandler`) with `ap2bridge.CheckoutMiddlewareConfig`:
+
+* Passes non-AP2 checkouts through untouched while rejecting unsolicited `"ap2"` blocks with `ap2bridge.ErrAP2NotNegotiated`.
+* Populates `"ucp"` metadata and signs `ap2.merchant_authorization` (`SignCheckout` / `SignCheckoutRaw`) on pre-completion turns, persisting a bounded `CheckoutSessionRecord` (`CheckoutHash`, `TotalAmount`, `Currency`, `ExpiresAt`).
+* On `CompleteCheckout`, verifies Direct or Autonomous mandates (`VerifyCompletion` using `ExpectedCheckoutDigest` + `ExpectedTotal` fast-path), acquires an atomic two-phase `RedemptionStore.Reserve` lease (`Commit` on success, `Release` on error), and attaches signed receipts (`AttachReceipts` / `AttachReceiptsRaw`).
+* Exports `ToAP2Money`, `FromAP2Money`, `SigningKeyToJWK`, `JWKToSigningKey`, and `ToAP2PaymentInstrument` converters.
+
+---
+
+## Multi-Version Negotiation (`ucp/negotiate` & `ucp/spec`)
+
+Servers can declare an ordered slice of supported UCP version profiles (most preferred first). `signing.ParseUCPAgentWithOptions` preserves optional `version="YYYY-MM-DD"` members/parameters, and `negotiate.IntersectMultiContext` selects the matching server version while indexing capabilities by `CapabilityKey{Name, Version}`:
+
+```go
+session, err := negotiate.IntersectMultiContext(
+	ctx,
+	[]*discovery.Profile{profile20261115, profile20260825},
+	agentProfile,
+	negotiate.WithRequestedVersion(agentHeader.Version),
+)
+```
+
+Raw-JSON requests and responses can be validated against any registered version via `spec.DefaultRegistry().ValidateOperationRequest(version, op, raw)` / `ValidateOperationResponse`, and typed Go handlers can register `schema.VersionCodec` translators in `schema.CodecRegistry`.
+
+See [ucp/example_test.go](example_test.go) for runnable GoDoc examples across all of these APIs.

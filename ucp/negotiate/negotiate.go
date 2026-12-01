@@ -4,6 +4,7 @@
 package negotiate
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -25,7 +26,15 @@ var (
 	ErrExtensionCycle = errors.New("negotiate: cyclic extension dependency detected")
 	// ErrAP2SessionLockViolation indicates an attempt to downgrade or drop dev.ucp.common.payment.ap2_mandate.
 	ErrAP2SessionLockViolation = errors.New("negotiate: AP2 session security lock violation")
+	// ErrAP2SessionStateUnknown indicates prior AP2 session lock state could not be verified.
+	ErrAP2SessionStateUnknown = errors.New("negotiate: AP2 session lock state unknown")
 )
+
+// CapabilityKey uniquely identifies a capability entry by name and version.
+type CapabilityKey struct {
+	Name    string
+	Version string
+}
 
 // NegotiatedSession captures the intersected capabilities and extensions for a
 // merchant-agent interaction.
@@ -83,10 +92,11 @@ func (s *NegotiatedSession) ToUCPMeta(sessionID string) *schema.UCPMeta {
 type Option func(*config)
 
 type config struct {
-	hook         telemetry.Hook
-	merchantURL  string
-	agentProfile string
-	clock        func() time.Time
+	hook             telemetry.Hook
+	merchantURL      string
+	agentProfile     string
+	requestedVersion string
+	clock            func() time.Time
 }
 
 // WithTelemetryHook attaches a [telemetry.Hook] to receive negotiation events.
@@ -102,6 +112,12 @@ func WithMerchantURL(u string) Option {
 // WithAgentProfileURL attaches the agent profile URL for telemetry reporting.
 func WithAgentProfileURL(u string) Option {
 	return func(c *config) { c.agentProfile = u }
+}
+
+// WithRequestedVersion sets an explicit UCP specification version hint (e.g. from
+// the UCP-Agent header) used during multi-version server profile selection.
+func WithRequestedVersion(version string) Option {
+	return func(c *config) { c.requestedVersion = version }
 }
 
 // WithClock overrides the clock used for telemetry duration measurement.
@@ -122,24 +138,18 @@ func Intersect(merchant, agent *discovery.Profile) (*NegotiatedSession, error) {
 // IntersectContext computes the server-selected capability and extension
 // intersection while emitting telemetry via any configured [telemetry.Hook].
 func IntersectContext(ctx context.Context, merchant, agent *discovery.Profile, opts ...Option) (*NegotiatedSession, error) {
-	cfg := config{
-		hook:  telemetry.Nop(),
-		clock: time.Now,
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
-
+	cfg := newConfig(opts...)
 	start := cfg.clock()
+	merchantURL := discovery.ScrubURLForTelemetry(cfg.merchantURL)
+	agentProfile := discovery.ScrubURLForTelemetry(cfg.agentProfile)
+	_, endSpan := telemetry.StartNegotiate(ctx, cfg.hook, merchantURL, agentProfile)
 	ev := telemetry.NegotiateEvent{
-		MerchantURL:  cfg.merchantURL,
-		AgentProfile: cfg.agentProfile,
+		MerchantURL:  merchantURL,
+		AgentProfile: agentProfile,
 	}
 	defer func() {
 		ev.Duration = cfg.clock().Sub(start)
-		cfg.hook.OnNegotiate(ctx, ev)
+		endSpan(ev)
 	}()
 
 	if merchant == nil || agent == nil {
@@ -151,7 +161,88 @@ func IntersectContext(ctx context.Context, merchant, agent *discovery.Profile, o
 		ev.Err = err
 		return nil, err
 	}
+	if cfg.requestedVersion != "" && merchant.UCP.Version != cfg.requestedVersion {
+		err := fmt.Errorf("%w: merchant=%q requested=%q", ErrVersionMismatch, merchant.UCP.Version, cfg.requestedVersion)
+		ev.Err = err
+		return nil, err
+	}
 
+	return intersectProfiles(merchant, agent, &ev)
+}
+
+// IntersectMultiContext selects the first profile in serverProfiles matching the
+// requested UCP-Agent version hint (when non-empty) or agent.UCP.Version, then
+// computes the capability and extension DAG intersection while emitting telemetry.
+func IntersectMultiContext(ctx context.Context, serverProfiles []*discovery.Profile, agent *discovery.Profile, opts ...Option) (*NegotiatedSession, error) {
+	cfg := newConfig(opts...)
+	start := cfg.clock()
+	merchantURL := discovery.ScrubURLForTelemetry(cfg.merchantURL)
+	agentProfile := discovery.ScrubURLForTelemetry(cfg.agentProfile)
+	_, endSpan := telemetry.StartNegotiate(ctx, cfg.hook, merchantURL, agentProfile)
+	ev := telemetry.NegotiateEvent{
+		MerchantURL:  merchantURL,
+		AgentProfile: agentProfile,
+	}
+	defer func() {
+		ev.Duration = cfg.clock().Sub(start)
+		endSpan(ev)
+	}()
+
+	if len(serverProfiles) == 0 || agent == nil {
+		ev.Err = ErrNilProfile
+		return nil, ErrNilProfile
+	}
+
+	var nonNil []*discovery.Profile
+	versions := make([]string, 0, len(serverProfiles))
+	for _, sp := range serverProfiles {
+		if sp != nil {
+			nonNil = append(nonNil, sp)
+			versions = append(versions, sp.UCP.Version)
+		}
+	}
+	if len(nonNil) == 0 {
+		ev.Err = ErrNilProfile
+		return nil, ErrNilProfile
+	}
+
+	targetVersion := cmp.Or(cfg.requestedVersion, agent.UCP.Version)
+	if targetVersion == "" {
+		err := fmt.Errorf("%w: server=%v agent=%q requested=%q", ErrVersionMismatch, versions, agent.UCP.Version, cfg.requestedVersion)
+		ev.Err = err
+		return nil, err
+	}
+
+	var selected *discovery.Profile
+	for _, sp := range nonNil {
+		if sp.UCP.Version == targetVersion {
+			selected = sp
+			break
+		}
+	}
+	if selected == nil {
+		err := fmt.Errorf("%w: server=%v target=%q", ErrVersionMismatch, versions, targetVersion)
+		ev.Err = err
+		return nil, err
+	}
+
+	return intersectProfiles(selected, agent, &ev)
+}
+
+func newConfig(opts ...Option) config {
+	cfg := config{
+		hook:  telemetry.Nop(),
+		clock: time.Now,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
+func intersectProfiles(merchant, agent *discovery.Profile, ev *telemetry.NegotiateEvent) (*NegotiatedSession, error) {
 	if err := detectCycles(merchant.UCP.Capabilities); err != nil {
 		ev.Err = err
 		return nil, err
@@ -161,31 +252,30 @@ func IntersectContext(ctx context.Context, merchant, agent *discovery.Profile, o
 		return nil, err
 	}
 
-	agentMap := make(map[string]discovery.Capability, len(agent.UCP.Capabilities))
+	agentMap := make(map[CapabilityKey]discovery.Capability, len(agent.UCP.Capabilities))
 	for _, ac := range agent.UCP.Capabilities {
-		agentMap[ac.Name] = ac
+		agentMap[CapabilityKey{Name: ac.Name, Version: ac.Version}] = ac
 	}
 
-	candidates := make(map[string]discovery.Capability)
+	candidates := make(map[CapabilityKey]discovery.Capability)
 	for _, mc := range merchant.UCP.Capabilities {
-		ac, ok := agentMap[mc.Name]
-		if !ok || ac.Version != mc.Version {
-			continue
+		key := CapabilityKey{Name: mc.Name, Version: mc.Version}
+		if _, ok := agentMap[key]; ok {
+			candidates[key] = mc
 		}
-		candidates[mc.Name] = mc
 	}
 
 	// Prune any extension whose declared parents are not all active.
-	active := make(map[string]discovery.Capability, len(candidates))
+	active := make(map[CapabilityKey]discovery.Capability, len(candidates))
 	for k, v := range candidates {
 		active[k] = v
 	}
 	for {
 		changed := false
-		for name, c := range active {
+		for key, c := range active {
 			for _, parent := range c.Extends {
-				if _, ok := active[parent]; !ok {
-					delete(active, name)
+				if !hasActiveParent(active, parent, c.Version) {
+					delete(active, key)
 					changed = true
 					break
 				}
@@ -197,42 +287,73 @@ func IntersectContext(ctx context.Context, merchant, agent *discovery.Profile, o
 	}
 
 	caps := make([]discovery.Capability, 0, len(active))
-	var rootCaps []string
-	var extCaps []string
 	for _, c := range active {
 		caps = append(caps, c)
-		if len(c.Extends) == 0 {
-			rootCaps = append(rootCaps, c.Name)
-		} else {
-			extCaps = append(extCaps, c.Name)
-		}
 	}
 	slices.SortFunc(caps, func(a, b discovery.Capability) int {
-		return strings.Compare(a.Name, b.Name)
+		return cmp.Or(strings.Compare(a.Name, b.Name), strings.Compare(a.Version, b.Version))
 	})
+
+	capMap := make(map[string]discovery.Capability, len(caps))
+	var rootCaps []string
+	var extCaps []string
+	seenRoot := make(map[string]struct{}, len(caps))
+	seenExt := make(map[string]struct{}, len(caps))
+	for _, c := range caps {
+		if existing, exists := capMap[c.Name]; !exists || existing.Version != merchant.UCP.Version {
+			capMap[c.Name] = c
+		}
+		if len(c.Extends) == 0 {
+			if _, ok := seenRoot[c.Name]; !ok {
+				seenRoot[c.Name] = struct{}{}
+				rootCaps = append(rootCaps, c.Name)
+			}
+		} else {
+			if _, ok := seenExt[c.Name]; !ok {
+				seenExt[c.Name] = struct{}{}
+				extCaps = append(extCaps, c.Name)
+			}
+		}
+	}
 	slices.Sort(rootCaps)
 	slices.Sort(extCaps)
 
-	_, ap2Locked := active[schema.AP2MandateExtensionID]
+	_, ap2Locked := capMap[schema.AP2MandateExtensionID]
 	session := &NegotiatedSession{
 		Version:            merchant.UCP.Version,
 		Capabilities:       caps,
-		CapabilityMap:      active,
+		CapabilityMap:      capMap,
 		ActiveCapabilities: rootCaps,
 		ActiveExtensions:   extCaps,
 		AP2Locked:          ap2Locked,
 	}
 
+	ev.SpecVersion = session.Version
 	ev.ActiveCapabilities = slices.Clone(rootCaps)
 	ev.ActiveExtensions = slices.Clone(extCaps)
 	ev.AP2Locked = ap2Locked
 	return session, nil
 }
 
+func hasActiveParent(active map[CapabilityKey]discovery.Capability, parentName, childVersion string) bool {
+	if _, ok := active[CapabilityKey{Name: parentName, Version: childVersion}]; ok {
+		return true
+	}
+	for k := range active {
+		if k.Name == parentName {
+			return true
+		}
+	}
+	return false
+}
+
 func detectCycles(caps []discovery.Capability) error {
-	graph := make(map[string][]string, len(caps))
+	graph := make(map[CapabilityKey][]string, len(caps))
+	byName := make(map[string][]CapabilityKey, len(caps))
 	for _, c := range caps {
-		graph[c.Name] = c.Extends
+		k := CapabilityKey{Name: c.Name, Version: c.Version}
+		graph[k] = c.Extends
+		byName[c.Name] = append(byName[c.Name], k)
 	}
 
 	const (
@@ -240,20 +361,29 @@ func detectCycles(caps []discovery.Capability) error {
 		visiting  uint8 = 1
 		visited   uint8 = 2
 	)
-	state := make(map[string]uint8, len(caps))
+	state := make(map[CapabilityKey]uint8, len(caps))
 
-	var dfs func(node string) error
-	dfs = func(node string) error {
+	var dfs func(node CapabilityKey) error
+	dfs = func(node CapabilityKey) error {
 		switch state[node] {
 		case visiting:
-			return fmt.Errorf("%w: cycle involving %q", ErrExtensionCycle, node)
+			return fmt.Errorf("%w: cycle involving %q", ErrExtensionCycle, node.Name)
 		case visited:
 			return nil
 		}
 		state[node] = visiting
-		for _, parent := range graph[node] {
-			if err := dfs(parent); err != nil {
-				return err
+		for _, parentName := range graph[node] {
+			exact := CapabilityKey{Name: parentName, Version: node.Version}
+			if _, ok := graph[exact]; ok {
+				if err := dfs(exact); err != nil {
+					return err
+				}
+				continue
+			}
+			for _, pk := range byName[parentName] {
+				if err := dfs(pk); err != nil {
+					return err
+				}
 			}
 		}
 		state[node] = visited
@@ -261,8 +391,9 @@ func detectCycles(caps []discovery.Capability) error {
 	}
 
 	for _, c := range caps {
-		if state[c.Name] == unvisited {
-			if err := dfs(c.Name); err != nil {
+		k := CapabilityKey{Name: c.Name, Version: c.Version}
+		if state[k] == unvisited {
+			if err := dfs(k); err != nil {
 				return err
 			}
 		}
@@ -282,4 +413,17 @@ func EnforceSessionLock(prev, next *NegotiatedSession) error {
 		}
 	}
 	return nil
+}
+
+// EnforceSessionLockStrict enforces [EnforceSessionLock] when prevKnown is true
+// and fails closed with [ErrAP2SessionStateUnknown] when prior session state is
+// unknown (!prevKnown) while curr requests or carries AP2 capabilities.
+func EnforceSessionLockStrict(prev *NegotiatedSession, prevKnown bool, curr *NegotiatedSession) error {
+	if !prevKnown {
+		if curr != nil && (curr.AP2Locked || curr.HasCapability(schema.AP2MandateExtensionID)) {
+			return fmt.Errorf("%w: prior session lock state unknown for AP2-enabled request", ErrAP2SessionStateUnknown)
+		}
+		return nil
+	}
+	return EnforceSessionLock(prev, curr)
 }

@@ -1,0 +1,821 @@
+package transport
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+)
+
+// OperationEnvelope carries a transport-agnostic inbound UCP operation
+// request and negotiated protocol metadata through [EnvelopeEngine].
+type OperationEnvelope struct {
+	Operation   string
+	ResourceID  string
+	SpecVersion string
+	Meta        RequestMeta
+	Session     *negotiate.NegotiatedSession
+	RawRequest  json.RawMessage
+}
+
+// RawCallResult captures the raw JSON response, HTTP status, headers, and any
+// scrubbed recoverable decline produced by an [EnvelopeHandler].
+type RawCallResult struct {
+	StatusCode  int
+	Headers     http.Header
+	RawBody     json.RawMessage
+	Recoverable *schema.RecoverableError
+}
+
+// EnvelopeHandler executes a validated and negotiated [OperationEnvelope] and
+// returns raw wire bytes without requiring Go struct conversion.
+type EnvelopeHandler interface {
+	HandleEnvelope(ctx context.Context, env *OperationEnvelope) (*RawCallResult, error)
+}
+
+// MerchantProfileResolver dynamically resolves the server's supported UCP
+// profiles and canonical merchant identifier for an inbound request.
+type MerchantProfileResolver func(ctx context.Context, headers http.Header, meta RequestMeta) (profiles []*discovery.Profile, merchantID string, err error)
+
+// CheckoutStateResolver looks up persisted checkout session lock/digest state
+// from an authoritative store or upstream when [CheckoutSessionStore.Get] misses.
+type CheckoutStateResolver func(ctx context.Context, key SessionKey) (CheckoutSessionRecord, bool, error)
+
+// EnvelopeEngine enforces shared UCP protocol invariants around an
+// [EnvelopeHandler]: UCP-Agent verification, multi-version negotiation,
+// AP2 session lock enforcement (fail-closed on cache miss), JCS-hashed
+// idempotency leasing, shallow checkout JSON splicing, and PII scrubbing.
+type EnvelopeEngine struct {
+	handler EnvelopeHandler
+	cfg     wrapperConfig
+}
+
+// NewEnvelopeEngine constructs an [*EnvelopeEngine] wrapping h.
+func NewEnvelopeEngine(h EnvelopeHandler, opts ...WrapperOption) *EnvelopeEngine {
+	cfg := defaultWrapperConfig()
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	cfg.normalize()
+	return &EnvelopeEngine{
+		handler: h,
+		cfg:     cfg,
+	}
+}
+
+// HandleEnvelope enforces UCP protocol checks, executes the underlying
+// [EnvelopeHandler], and applies post-processing to raw JSON responses.
+func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvelope) (*RawCallResult, error) {
+	if env == nil {
+		return nil, fmt.Errorf("%w: nil operation envelope", ErrInvalidRequest)
+	}
+	op := cmp.Or(env.Operation, env.Meta.Operation)
+	resID := cmp.Or(env.ResourceID, env.Meta.ResourceID)
+	env.Operation = op
+	env.Meta.Operation = op
+	env.ResourceID = resID
+	env.Meta.ResourceID = resID
+	if len(env.RawRequest) == 0 && len(env.Meta.RawRequest) > 0 {
+		env.RawRequest = env.Meta.RawRequest
+	} else if len(env.Meta.RawRequest) == 0 && len(env.RawRequest) > 0 {
+		env.Meta.RawRequest = env.RawRequest
+	}
+
+	transportName := cmp.Or(string(env.Meta.Transport), string(TransportREST))
+	start := e.cfg.clock()
+	spanCtx, endSpan := telemetry.StartTransportCall(ctx, e.cfg.hook, "server", transportName, op)
+	ev := telemetry.TransportEvent{
+		Role:        "server",
+		Transport:   transportName,
+		Operation:   op,
+		SpecVersion: env.SpecVersion,
+	}
+	defer func() {
+		ev.Duration = e.cfg.clock().Sub(start)
+		endSpan(ev)
+	}()
+
+	if e.handler == nil {
+		err := fmt.Errorf("%w: nil merchant service", ErrInvalidRequest)
+		ev.StatusCode = HTTPStatusForError(err)
+		ev.Err = err
+		return nil, err
+	}
+
+	profiles, merchantID, err := e.resolveMerchantProfiles(spanCtx, env.Meta)
+	if err != nil {
+		ev.StatusCode = HTTPStatusForError(err)
+		ev.Err = err
+		return nil, err
+	}
+
+	agentURL, agentProf, reqVersion, err := e.resolveAgentProfile(spanCtx, env.Meta)
+	if err != nil {
+		ev.StatusCode = HTTPStatusForError(err)
+		ev.Err = err
+		return nil, err
+	}
+
+	var session *negotiate.NegotiatedSession
+	if len(profiles) > 0 && agentProf != nil {
+		session, err = negotiate.IntersectMultiContext(
+			spanCtx,
+			profiles,
+			agentProf,
+			negotiate.WithTelemetryHook(e.cfg.hook),
+			negotiate.WithMerchantURL(e.cfg.merchantURL),
+			negotiate.WithAgentProfileURL(agentURL),
+			negotiate.WithRequestedVersion(reqVersion),
+			negotiate.WithClock(e.cfg.clock),
+		)
+		if err != nil {
+			ev.StatusCode = HTTPStatusForError(err)
+			ev.Err = err
+			return nil, err
+		}
+		if hasAnyCapabilities(profiles) && len(session.Capabilities) == 0 {
+			err = fmt.Errorf("%w: no mutually supported UCP capabilities", ErrUnsupportedCapability)
+			ev.StatusCode = HTTPStatusForError(err)
+			ev.Err = err
+			return nil, err
+		}
+		if reqCap := requiredCapabilityForOperation(op); reqCap != "" && !session.HasCapability(reqCap) {
+			err = fmt.Errorf("%w: operation %s requires capability %s", ErrUnsupportedCapability, op, reqCap)
+			ev.StatusCode = HTTPStatusForError(err)
+			ev.Err = err
+			return nil, err
+		}
+	}
+
+	env.Session = session
+	if session != nil && session.Version != "" {
+		env.SpecVersion = session.Version
+	} else if env.SpecVersion == "" {
+		switch {
+		case reqVersion != "":
+			env.SpecVersion = reqVersion
+		case len(profiles) > 0 && profiles[0] != nil && profiles[0].UCP.Version != "":
+			env.SpecVersion = profiles[0].UCP.Version
+		default:
+			env.SpecVersion = schema.SpecVersion
+		}
+	}
+	ev.SpecVersion = env.SpecVersion
+
+	if e.cfg.specRegistry != nil {
+		if err := e.cfg.specRegistry.ValidateOperationRequest(env.SpecVersion, op, env.RawRequest); err != nil {
+			vErr := fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+			ev.StatusCode = HTTPStatusForError(vErr)
+			ev.Err = vErr
+			return nil, vErr
+		}
+	}
+
+	if isCheckoutLockCheckOp(op) && resID != "" {
+		if err := e.enforceCheckoutSessionLock(spanCtx, merchantID, resID, op, env.RawRequest, session); err != nil {
+			ev.StatusCode = HTTPStatusForError(err)
+			ev.Err = err
+			return nil, err
+		}
+	}
+
+	var ucpMeta *schema.UCPMeta
+	if session != nil {
+		ucpMeta = session.ToUCPMeta(resID)
+	}
+
+	callCtx := ContextWithCall(spanCtx, &CallContext{
+		Transport:       env.Meta.Transport,
+		Operation:       op,
+		ResourceID:      resID,
+		AgentProfileURL: agentURL,
+		AgentProfile:    agentProf,
+		Session:         session,
+		UCPMeta:         ucpMeta,
+		IdempotencyKey:  env.Meta.IdempotencyKey,
+	})
+
+	var idemLease *IdempotencyLease
+	idemCommitted := false
+	if isMutatingOperation(op) && env.Meta.IdempotencyKey != "" {
+		reqHash, hashErr := HashCanonicalRequest(env.RawRequest)
+		if hashErr != nil {
+			ev.StatusCode = HTTPStatusForError(hashErr)
+			ev.Err = hashErr
+			return nil, hashErr
+		}
+		idemKey := IdempotencyKey{
+			MerchantID: merchantID,
+			AgentScope: cmp.Or(agentURL, env.Meta.AgentProfileHeader),
+			Operation:  op,
+			ResourceID: resID,
+			Key:        env.Meta.IdempotencyKey,
+		}
+		lease, cached, acqErr := e.cfg.idempotencyStore.Acquire(spanCtx, idemKey, reqHash, e.cfg.idempotencyLeaseTTL)
+		if acqErr != nil {
+			ev.StatusCode = HTTPStatusForError(acqErr)
+			ev.Err = acqErr
+			return nil, acqErr
+		}
+		if cached != nil {
+			res := rawCallResultFromCached(cached)
+			ev.StatusCode = cmp.Or(res.StatusCode, http.StatusOK)
+			ev.CacheOutcome = telemetry.CacheOutcomeHit
+			if res.Recoverable != nil {
+				ev.RecoverableDecline = true
+				ev.DeclineCode = res.Recoverable.Code
+			}
+			return res, nil
+		}
+		idemLease = lease
+		defer func() {
+			if idemLease != nil && !idemCommitted {
+				_ = e.cfg.idempotencyStore.Abort(context.WithoutCancel(spanCtx), idemLease)
+			}
+		}()
+	}
+
+	urlOpts := discovery.URLValidationOptions{AllowInsecureLoopback: e.cfg.allowInsecureLoopback}
+	res, err := e.handler.HandleEnvelope(callCtx, env)
+	if err != nil {
+		if recRes, ok, recErr := handleRecoverableRaw(err, ucpMeta, urlOpts); ok {
+			if recErr != nil {
+				ev.StatusCode = HTTPStatusForError(recErr)
+				ev.Err = recErr
+				return nil, recErr
+			}
+			ev.StatusCode = http.StatusOK
+			ev.RecoverableDecline = true
+			ev.DeclineCode = recRes.Recoverable.Code
+			if idemLease != nil {
+				if cErr := e.cfg.idempotencyStore.Complete(spanCtx, idemLease, cachedResponseFromRaw(recRes), e.cfg.idempotencyRecordTTL); cErr == nil {
+					idemCommitted = true
+				}
+			}
+			return recRes, nil
+		}
+		ev.StatusCode = HTTPStatusForError(err)
+		ev.Err = err
+		return nil, err
+	}
+
+	if res == nil {
+		err = fmt.Errorf("%w: nil envelope result returned by handler", ErrInvalidRequest)
+		ev.StatusCode = http.StatusInternalServerError
+		ev.Err = err
+		return nil, err
+	}
+
+	if res.Recoverable != nil {
+		sanitized := SanitizeRecoverableError(res.Recoverable)
+		if sanitized.ContinueURL != "" {
+			if _, urlErr := ValidateContinueURLWithOptions(sanitized.ContinueURL, urlOpts); urlErr != nil {
+				ev.StatusCode = HTTPStatusForError(urlErr)
+				ev.Err = urlErr
+				return nil, urlErr
+			}
+		}
+		res.Recoverable = sanitized
+		if len(bytes.TrimSpace(res.RawBody)) == 0 {
+			if ucpMeta != nil {
+				_ = schema.EncodeExtension(&sanitized.Extensions, "ucp", ucpMeta)
+			}
+			raw, mErr := json.Marshal(sanitized)
+			if mErr != nil {
+				ev.StatusCode = http.StatusInternalServerError
+				ev.Err = mErr
+				return nil, fmt.Errorf("transport: marshaling recoverable error: %w", mErr)
+			}
+			res.RawBody = raw
+		}
+		res.StatusCode = cmp.Or(res.StatusCode, http.StatusOK)
+		ev.StatusCode = res.StatusCode
+		ev.RecoverableDecline = true
+		ev.DeclineCode = sanitized.Code
+		if idemLease != nil {
+			if cErr := e.cfg.idempotencyStore.Complete(spanCtx, idemLease, cachedResponseFromRaw(res), e.cfg.idempotencyRecordTTL); cErr == nil {
+				idemCommitted = true
+			}
+		}
+		return res, nil
+	}
+
+	if isCheckoutOperation(op) {
+		if err := e.processCheckoutResponse(spanCtx, merchantID, resID, op, res, session, urlOpts); err != nil {
+			ev.StatusCode = HTTPStatusForError(err)
+			ev.Err = err
+			return nil, err
+		}
+	}
+
+	status := res.StatusCode
+	if status == 0 {
+		if op == OpCreateCart || op == OpCreateCheckout {
+			status = http.StatusCreated
+		} else {
+			status = http.StatusOK
+		}
+		res.StatusCode = status
+	}
+	ev.StatusCode = status
+
+	if idemLease != nil {
+		if cErr := e.cfg.idempotencyStore.Complete(spanCtx, idemLease, cachedResponseFromRaw(res), e.cfg.idempotencyRecordTTL); cErr == nil {
+			idemCommitted = true
+		}
+	}
+	return res, nil
+}
+
+func (e *EnvelopeEngine) resolveMerchantProfiles(ctx context.Context, meta RequestMeta) ([]*discovery.Profile, string, error) {
+	if e.cfg.merchantProfileResolver != nil {
+		profiles, merchantID, err := e.cfg.merchantProfileResolver(ctx, meta.Headers, meta)
+		if err != nil {
+			return nil, "", err
+		}
+		if merchantID == "" {
+			merchantID = normalizeMerchantID(e.cfg.merchantURL)
+		}
+		return profiles, merchantID, nil
+	}
+	return e.cfg.serverProfiles, normalizeMerchantID(e.cfg.merchantURL), nil
+}
+
+func (e *EnvelopeEngine) resolveAgentProfile(ctx context.Context, meta RequestMeta) (string, *discovery.Profile, string, error) {
+	urlOpts := discovery.URLValidationOptions{AllowInsecureLoopback: e.cfg.allowInsecureLoopback}
+	if verifiedURL, verifiedProf, _, verifiedVer, ok := VerifiedAgentFromContext(ctx); ok && verifiedURL != "" {
+		if meta.AgentProfileURL != "" {
+			u, err := discovery.ValidateURLWithOptions(meta.AgentProfileURL, urlOpts)
+			if err != nil {
+				return "", nil, "", fmt.Errorf("%w: invalid agent profile URL: %w", signing.ErrMalformedUCPAgent, err)
+			}
+			if u.String() != verifiedURL {
+				return "", nil, "", fmt.Errorf("%w: conflicting UCP-Agent and _meta.ucp.profile values", ErrInvalidRequest)
+			}
+		}
+		if verifiedProf != nil {
+			return verifiedURL, verifiedProf, verifiedVer, nil
+		}
+		prof, err := e.fetchAgentProfile(ctx, verifiedURL)
+		if err != nil {
+			return "", nil, "", err
+		}
+		return verifiedURL, prof, verifiedVer, nil
+	}
+
+	agentURL, reqVersion, err := extractAgentProfileURLWithOptions(meta, e.cfg.allowInsecureLoopback)
+	if err != nil {
+		return "", nil, "", err
+	}
+	if agentURL == "" {
+		if e.cfg.requireAgent {
+			return "", nil, "", ErrMissingUCPAgent
+		}
+		return "", nil, reqVersion, nil
+	}
+	prof, err := e.fetchAgentProfile(ctx, agentURL)
+	if err != nil {
+		return "", nil, "", err
+	}
+	return agentURL, prof, reqVersion, nil
+}
+
+func (e *EnvelopeEngine) fetchAgentProfile(ctx context.Context, agentURL string) (*discovery.Profile, error) {
+	if e.cfg.agentResolver != nil {
+		prof, err := e.cfg.agentResolver(ctx, agentURL)
+		if err != nil {
+			return nil, fmt.Errorf("%w: resolving agent profile: %w", ErrInvalidRequest, err)
+		}
+		if prof == nil {
+			return nil, fmt.Errorf("%w: resolved nil agent profile", ErrInvalidRequest)
+		}
+		return prof, nil
+	}
+	if e.cfg.fetcher == nil {
+		return nil, fmt.Errorf("%w: no profile fetcher configured", ErrInvalidRequest)
+	}
+	prof, err := e.cfg.fetcher.FetchProfile(ctx, agentURL)
+	if err != nil {
+		return nil, fmt.Errorf("%w: fetching agent profile: %w", ErrInvalidRequest, err)
+	}
+	return prof, nil
+}
+
+func (e *EnvelopeEngine) enforceCheckoutSessionLock(
+	ctx context.Context,
+	merchantID string,
+	checkoutID string,
+	op string,
+	rawReq json.RawMessage,
+	session *negotiate.NegotiatedSession,
+) error {
+	key := SessionKey{MerchantID: merchantID, CheckoutID: checkoutID}
+	rec, found, err := e.cfg.checkoutSessionStore.Get(ctx, key)
+	if err != nil {
+		return err
+	}
+	if !found && e.cfg.checkoutStateResolver != nil {
+		rec, found, err = e.cfg.checkoutStateResolver(ctx, key)
+		if err != nil {
+			return err
+		}
+	}
+	if found {
+		prev := rec.Session
+		if rec.AP2Locked {
+			if prev == nil {
+				prev = &negotiate.NegotiatedSession{AP2Locked: true}
+			} else if !prev.AP2Locked {
+				cp := *prev
+				cp.AP2Locked = true
+				prev = &cp
+			}
+		}
+		return negotiate.EnforceSessionLock(prev, session)
+	}
+
+	// Fail closed on UpdateCheckout and CompleteCheckout cache misses when AP2 is active or present in payload.
+	if op == OpUpdateCheckout || op == OpCompleteCheckout {
+		if rawHasTopLevelKey(rawReq, "ap2") {
+			return fmt.Errorf("%w: prior session lock state unknown for AP2-enabled request", ErrAP2SessionStateUnknown)
+		}
+		if err := negotiate.EnforceSessionLockStrict(nil, false, session); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *EnvelopeEngine) processCheckoutResponse(
+	ctx context.Context,
+	merchantID string,
+	resourceID string,
+	op string,
+	res *RawCallResult,
+	session *negotiate.NegotiatedSession,
+	urlOpts discovery.URLValidationOptions,
+) error {
+	top, err := schema.ParseTopLevelEnvelope(res.RawBody)
+	if err != nil {
+		return fmt.Errorf("%w: invalid checkout JSON response: %w", ErrInvalidRequest, err)
+	}
+
+	checkoutID := cmp.Or(decodeJSONString(top["id"]), resourceID)
+	status := decodeJSONString(top["status"])
+	currency := decodeJSONString(top["currency"])
+	expiresAtStr := decodeJSONString(top["expires_at"])
+
+	if contURL := decodeJSONString(top["continue_url"]); contURL != "" {
+		if _, err := ValidateContinueURLWithOptions(contURL, urlOpts); err != nil {
+			return err
+		}
+	}
+
+	var spliceUpdates map[string]json.RawMessage
+	if rawMsgs, hasMsgs := top["messages"]; hasMsgs && isNonNullJSON(rawMsgs) {
+		var msgs []schema.CheckoutMessage
+		if err := json.Unmarshal(rawMsgs, &msgs); err != nil {
+			return fmt.Errorf("%w: invalid checkout messages: %w", ErrInvalidRequest, err)
+		}
+		changed := false
+		for i := range msgs {
+			if msgs[i].ContinueURL != "" {
+				if _, err := ValidateContinueURLWithOptions(msgs[i].ContinueURL, urlOpts); err != nil {
+					return fmt.Errorf("messages[%d].continue_url: %w", i, err)
+				}
+			}
+			clean := SanitizeMessage(msgs[i].Message)
+			if clean != msgs[i].Message {
+				msgs[i].Message = clean
+				changed = true
+			}
+		}
+		if changed {
+			b, mErr := json.Marshal(msgs)
+			if mErr != nil {
+				return fmt.Errorf("transport: marshaling sanitized messages: %w", mErr)
+			}
+			if spliceUpdates == nil {
+				spliceUpdates = make(map[string]json.RawMessage, 2)
+			}
+			spliceUpdates["messages"] = b
+		}
+	}
+
+	var existingUCP *schema.UCPMeta
+	if rawUCP, hasUCP := top["ucp"]; hasUCP && isNonNullJSON(rawUCP) {
+		var ucpMeta schema.UCPMeta
+		if err := json.Unmarshal(rawUCP, &ucpMeta); err != nil {
+			return fmt.Errorf("%w: invalid checkout ucp metadata: %w", ErrInvalidRequest, err)
+		}
+		if session != nil && ucpMeta.Version != "" && ucpMeta.Version != session.Version {
+			return fmt.Errorf("%w: response ucp.version %q does not match negotiated %q", negotiate.ErrVersionMismatch, ucpMeta.Version, session.Version)
+		}
+		existingUCP = &ucpMeta
+	} else if session != nil {
+		ucpMeta := session.ToUCPMeta(checkoutID)
+		ucpBytes, mErr := json.Marshal(ucpMeta)
+		if mErr != nil {
+			return fmt.Errorf("transport: marshaling ucp metadata: %w", mErr)
+		}
+		if spliceUpdates == nil {
+			spliceUpdates = make(map[string]json.RawMessage, 2)
+		}
+		spliceUpdates["ucp"] = ucpBytes
+		existingUCP = ucpMeta
+	}
+
+	if len(spliceUpdates) > 0 {
+		spliced, sErr := schema.SpliceTopLevelFields(res.RawBody, spliceUpdates)
+		if sErr != nil {
+			return fmt.Errorf("transport: splicing checkout fields: %w", sErr)
+		}
+		res.RawBody = spliced
+	}
+
+	if checkoutID == "" {
+		return nil
+	}
+
+	key := SessionKey{MerchantID: merchantID, CheckoutID: checkoutID}
+	isTerminal := op == OpCompleteCheckout || op == OpCancelCheckout || status == "completed" || status == "canceled"
+	if isTerminal {
+		return e.cfg.checkoutSessionStore.Delete(ctx, key)
+	}
+
+	recSession := resolveSessionFromMeta(checkoutID, session, existingUCP)
+	if recSession == nil {
+		return nil
+	}
+
+	totalAmount := extractTotalAmount(top["totals"])
+	checkoutHash, err := jcs.DigestSHA256Base64URLExcluding(res.RawBody, "ap2")
+	if err != nil {
+		return fmt.Errorf("%w: computing checkout JCS digest: %w", ErrInvalidRequest, err)
+	}
+
+	now := e.cfg.clock()
+	expiresAt := now.Add(e.cfg.defaultSessionTTL)
+	if expiresAtStr != "" {
+		if parsedExp, pErr := time.Parse(time.RFC3339Nano, expiresAtStr); pErr == nil {
+			expiresAt = parsedExp.Add(e.cfg.sessionTTLSkew)
+		}
+	}
+
+	ap2Locked := recSession.AP2Locked || recSession.HasCapability(schema.AP2MandateExtensionID)
+	return e.cfg.checkoutSessionStore.UpsertAndLock(ctx, key, CheckoutSessionRecord{
+		Session:      recSession,
+		AP2Locked:    ap2Locked,
+		CheckoutHash: checkoutHash,
+		TotalAmount:  totalAmount,
+		Currency:     currency,
+		ExpiresAt:    expiresAt,
+	})
+}
+
+func extractAgentProfileURLWithOptions(meta RequestMeta, allowLoopback bool) (string, string, error) {
+	var headerURL string
+	var reqVersion string
+	if meta.AgentProfileHeader != "" {
+		parsed, err := signing.ParseUCPAgentWithOptions(meta.AgentProfileHeader, allowLoopback)
+		if err != nil {
+			return "", "", err
+		}
+		headerURL = parsed.Profile
+		reqVersion = parsed.Version
+	}
+	var metaURL string
+	if meta.AgentProfileURL != "" {
+		u, err := discovery.ValidateURLWithOptions(meta.AgentProfileURL, discovery.URLValidationOptions{
+			AllowInsecureLoopback: allowLoopback,
+		})
+		if err != nil {
+			return "", "", fmt.Errorf("%w: invalid agent profile URL: %w", signing.ErrMalformedUCPAgent, err)
+		}
+		metaURL = u.String()
+	}
+	if headerURL != "" && metaURL != "" && headerURL != metaURL {
+		return "", "", fmt.Errorf("%w: conflicting UCP-Agent and _meta.ucp.profile values", ErrInvalidRequest)
+	}
+	return cmp.Or(headerURL, metaURL), reqVersion, nil
+}
+
+func normalizeMerchantID(merchantURL string) string {
+	trimmed := strings.TrimSpace(merchantURL)
+	if trimmed == "" {
+		return ""
+	}
+	if u, err := discovery.ValidateURLWithOptions(trimmed, discovery.URLValidationOptions{AllowInsecureLoopback: true}); err == nil {
+		return strings.TrimRight(u.String(), "/")
+	}
+	return trimmed
+}
+
+func hasAnyCapabilities(profiles []*discovery.Profile) bool {
+	for _, p := range profiles {
+		if p != nil && len(p.UCP.Capabilities) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isCheckoutOperation(op string) bool {
+	switch op {
+	case OpCreateCheckout, OpGetCheckout, OpUpdateCheckout, OpCompleteCheckout, OpCancelCheckout:
+		return true
+	default:
+		return false
+	}
+}
+
+func isCheckoutLockCheckOp(op string) bool {
+	switch op {
+	case OpGetCheckout, OpUpdateCheckout, OpCompleteCheckout, OpCancelCheckout:
+		return true
+	default:
+		return false
+	}
+}
+
+func isMutatingOperation(op string) bool {
+	switch op {
+	case OpCreateCart, OpUpdateCart, OpCancelCart,
+		OpCreateCheckout, OpUpdateCheckout, OpCompleteCheckout, OpCancelCheckout:
+		return true
+	default:
+		return false
+	}
+}
+
+func rawHasTopLevelKey(raw json.RawMessage, key string) bool {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return false
+	}
+	top, err := schema.ParseTopLevelEnvelope(raw)
+	if err != nil {
+		return false
+	}
+	v, ok := top[key]
+	return ok && isNonNullJSON(v)
+}
+
+func isNonNullJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func decodeJSONString(raw json.RawMessage) string {
+	if !isNonNullJSON(raw) {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return ""
+	}
+	return s
+}
+
+func extractTotalAmount(rawTotals json.RawMessage) int64 {
+	if !isNonNullJSON(rawTotals) {
+		return 0
+	}
+	var totals []schema.Total
+	if err := json.Unmarshal(rawTotals, &totals); err != nil {
+		return 0
+	}
+	for _, t := range totals {
+		if t.Type == "total" {
+			return t.Amount
+		}
+	}
+	return 0
+}
+
+func resolveSessionFromMeta(checkoutID string, session *negotiate.NegotiatedSession, ucpMeta *schema.UCPMeta) *negotiate.NegotiatedSession {
+	if session != nil {
+		return session
+	}
+	if ucpMeta == nil {
+		return nil
+	}
+	for _, c := range ucpMeta.Capabilities {
+		if c.Name == schema.AP2MandateExtensionID {
+			capMap := make(map[string]discovery.Capability, len(ucpMeta.Capabilities))
+			for _, uc := range ucpMeta.Capabilities {
+				capMap[uc.Name] = uc
+			}
+			return &negotiate.NegotiatedSession{
+				Version:       ucpMeta.Version,
+				Capabilities:  slices.Clone(ucpMeta.Capabilities),
+				CapabilityMap: capMap,
+				AP2Locked:     true,
+				SessionID:     cmp.Or(ucpMeta.SessionID, checkoutID),
+			}
+		}
+	}
+	return nil
+}
+
+func handleRecoverableRaw(err error, ucpMeta *schema.UCPMeta, urlOpts discovery.URLValidationOptions) (*RawCallResult, bool, error) {
+	var tRec *RecoverableError
+	var sRec *schema.RecoverableError
+	switch {
+	case errors.As(err, &tRec) && tRec != nil:
+		if tRec.Raw != nil {
+			sRec = tRec.Raw
+		} else {
+			sRec = &schema.RecoverableError{
+				Code:        tRec.Code,
+				Severity:    tRec.Severity,
+				Message:     tRec.Message,
+				Path:        tRec.Path,
+				Retryable:   tRec.Retryable,
+				ContinueURL: tRec.ContinueURL,
+			}
+		}
+	case errors.As(err, &sRec) && sRec != nil:
+	default:
+		return nil, false, nil
+	}
+
+	sanitized := SanitizeRecoverableError(sRec)
+	if sanitized.ContinueURL != "" {
+		if _, urlErr := ValidateContinueURLWithOptions(sanitized.ContinueURL, urlOpts); urlErr != nil {
+			return nil, true, urlErr
+		}
+	}
+	if ucpMeta != nil {
+		_ = schema.EncodeExtension(&sanitized.Extensions, "ucp", ucpMeta)
+	}
+	raw, mErr := json.Marshal(sanitized)
+	if mErr != nil {
+		return nil, true, fmt.Errorf("transport: marshaling recoverable error: %w", mErr)
+	}
+	return &RawCallResult{
+		StatusCode:  http.StatusOK,
+		RawBody:     raw,
+		Recoverable: sanitized,
+	}, true, nil
+}
+
+func rawCallResultFromCached(cached *CachedResponse) *RawCallResult {
+	var hdrs http.Header
+	if len(cached.Headers) > 0 {
+		hdrs = make(http.Header, len(cached.Headers))
+		for k, v := range cached.Headers {
+			hdrs.Set(k, v)
+		}
+	}
+	var rec *schema.RecoverableError
+	if cached.Recoverable != nil {
+		cp := *cached.Recoverable
+		cp.Extensions = schema.CloneExtensions(cached.Recoverable.Extensions)
+		rec = &cp
+	}
+	return &RawCallResult{
+		StatusCode:  cached.StatusCode,
+		Headers:     hdrs,
+		RawBody:     slices.Clone(cached.Body),
+		Recoverable: rec,
+	}
+}
+
+func cachedResponseFromRaw(res *RawCallResult) CachedResponse {
+	var hdrs map[string]string
+	if len(res.Headers) > 0 {
+		hdrs = make(map[string]string, len(res.Headers))
+		for k, vals := range res.Headers {
+			if len(vals) > 0 {
+				hdrs[k] = vals[0]
+			}
+		}
+	}
+	var rec *schema.RecoverableError
+	if res.Recoverable != nil {
+		cp := *res.Recoverable
+		cp.Extensions = schema.CloneExtensions(res.Recoverable.Extensions)
+		rec = &cp
+	}
+	return CachedResponse{
+		StatusCode:  cmp.Or(res.StatusCode, http.StatusOK),
+		Body:        slices.Clone(res.RawBody),
+		Headers:     hdrs,
+		Recoverable: rec,
+	}
+}

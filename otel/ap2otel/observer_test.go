@@ -1,0 +1,479 @@
+package ap2otel_test
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	ap2telemetry "github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
+	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
+)
+
+// --- API-only trace & metric spies (zero otel/sdk imports) ---
+
+type recordedSpan struct {
+	Name         string
+	SpanContext  trace.SpanContext
+	ParentSpanID trace.SpanID
+	StartTime    time.Time
+	EndTime      time.Time
+	Ended        bool
+	Attributes   map[attribute.Key]attribute.Value
+	StatusCode   codes.Code
+	StatusDesc   string
+	Errors       []error
+}
+
+type spyTracerProvider struct {
+	tracenoop.TracerProvider
+	mu    sync.Mutex
+	seq   atomic.Uint64
+	spans []*recordedSpan
+}
+
+func (p *spyTracerProvider) Tracer(string, ...trace.TracerOption) trace.Tracer {
+	return &spyTracer{tp: p}
+}
+
+func (p *spyTracerProvider) recorded() []*recordedSpan {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]*recordedSpan, len(p.spans))
+	copy(out, p.spans)
+	return out
+}
+
+type spyTracer struct {
+	tracenoop.Tracer
+	tp *spyTracerProvider
+}
+
+func (t *spyTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
+	cfg := trace.NewSpanStartConfig(opts...)
+	parentSC := trace.SpanContextFromContext(ctx)
+
+	n := t.tp.seq.Add(1)
+	var traceID trace.TraceID
+	if !cfg.NewRoot() && parentSC.IsValid() {
+		traceID = parentSC.TraceID()
+	} else {
+		traceID[0] = 0x0a
+		traceID[15] = byte(n)
+	}
+	var spanID trace.SpanID
+	spanID[0] = 0x0b
+	spanID[7] = byte(n)
+
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		TraceFlags: trace.FlagsSampled,
+	})
+
+	attrs := make(map[attribute.Key]attribute.Value, len(cfg.Attributes()))
+	for _, kv := range cfg.Attributes() {
+		attrs[kv.Key] = kv.Value
+	}
+
+	rec := &recordedSpan{
+		Name:         name,
+		SpanContext:  sc,
+		ParentSpanID: parentSC.SpanID(),
+		StartTime:    cfg.Timestamp(),
+		Attributes:   attrs,
+	}
+	t.tp.mu.Lock()
+	t.tp.spans = append(t.tp.spans, rec)
+	t.tp.mu.Unlock()
+
+	sp := &spySpan{tp: t.tp, rec: rec}
+	return trace.ContextWithSpan(ctx, sp), sp
+}
+
+type spySpan struct {
+	tracenoop.Span
+	tp  *spyTracerProvider
+	rec *recordedSpan
+}
+
+func (s *spySpan) SpanContext() trace.SpanContext { return s.rec.SpanContext }
+func (s *spySpan) IsRecording() bool              { return !s.rec.Ended }
+func (s *spySpan) TracerProvider() trace.TracerProvider {
+	return s.tp
+}
+
+func (s *spySpan) SetAttributes(kv ...attribute.KeyValue) {
+	s.tp.mu.Lock()
+	defer s.tp.mu.Unlock()
+	for _, a := range kv {
+		s.rec.Attributes[a.Key] = a.Value
+	}
+}
+
+func (s *spySpan) SetStatus(code codes.Code, desc string) {
+	s.tp.mu.Lock()
+	defer s.tp.mu.Unlock()
+	s.rec.StatusCode = code
+	s.rec.StatusDesc = desc
+}
+
+func (s *spySpan) RecordError(err error, _ ...trace.EventOption) {
+	if err == nil {
+		return
+	}
+	s.tp.mu.Lock()
+	defer s.tp.mu.Unlock()
+	s.rec.Errors = append(s.rec.Errors, err)
+}
+
+func (s *spySpan) End(opts ...trace.SpanEndOption) {
+	cfg := trace.NewSpanEndConfig(opts...)
+	s.tp.mu.Lock()
+	defer s.tp.mu.Unlock()
+	s.rec.EndTime = cfg.Timestamp()
+	s.rec.Ended = true
+}
+
+type recordedInt64Point struct {
+	Value int64
+	Attrs attribute.Set
+}
+
+type recordedFloat64Point struct {
+	Value float64
+	Attrs attribute.Set
+}
+
+type spyMeterProvider struct {
+	metricnoop.MeterProvider
+	mu         sync.Mutex
+	counters   map[string]*spyInt64Counter
+	histograms map[string]*spyFloat64Histogram
+}
+
+func newSpyMeterProvider() *spyMeterProvider {
+	return &spyMeterProvider{
+		counters:   make(map[string]*spyInt64Counter),
+		histograms: make(map[string]*spyFloat64Histogram),
+	}
+}
+
+func (p *spyMeterProvider) Meter(string, ...metric.MeterOption) metric.Meter {
+	return &spyMeter{mp: p}
+}
+
+type spyMeter struct {
+	metricnoop.Meter
+	mp *spyMeterProvider
+}
+
+func (m *spyMeter) Int64Counter(name string, opts ...metric.Int64CounterOption) (metric.Int64Counter, error) {
+	cfg := metric.NewInt64CounterConfig(opts...)
+	m.mp.mu.Lock()
+	defer m.mp.mu.Unlock()
+	c := &spyInt64Counter{name: name, unit: cfg.Unit(), mp: m.mp}
+	m.mp.counters[name] = c
+	return c, nil
+}
+
+func (m *spyMeter) Float64Histogram(name string, opts ...metric.Float64HistogramOption) (metric.Float64Histogram, error) {
+	cfg := metric.NewFloat64HistogramConfig(opts...)
+	m.mp.mu.Lock()
+	defer m.mp.mu.Unlock()
+	h := &spyFloat64Histogram{name: name, unit: cfg.Unit(), mp: m.mp}
+	m.mp.histograms[name] = h
+	return h, nil
+}
+
+type spyInt64Counter struct {
+	metricnoop.Int64Counter
+	name   string
+	unit   string
+	mp     *spyMeterProvider
+	points []recordedInt64Point
+}
+
+func (c *spyInt64Counter) Add(_ context.Context, incr int64, opts ...metric.AddOption) {
+	cfg := metric.NewAddConfig(opts)
+	c.mp.mu.Lock()
+	defer c.mp.mu.Unlock()
+	c.points = append(c.points, recordedInt64Point{Value: incr, Attrs: cfg.Attributes()})
+}
+
+type spyFloat64Histogram struct {
+	metricnoop.Float64Histogram
+	name   string
+	unit   string
+	mp     *spyMeterProvider
+	points []recordedFloat64Point
+}
+
+func (h *spyFloat64Histogram) Record(_ context.Context, val float64, opts ...metric.RecordOption) {
+	cfg := metric.NewRecordConfig(opts)
+	h.mp.mu.Lock()
+	defer h.mp.mu.Unlock()
+	h.points = append(h.points, recordedFloat64Point{Value: val, Attrs: cfg.Attributes()})
+}
+
+// --- Tests ---
+
+func TestObserverStartVerifyActiveSpanParentingAndClock(t *testing.T) {
+	t.Parallel()
+
+	tp := &spyTracerProvider{}
+	mp := newSpyMeterProvider()
+
+	t0 := time.Unix(1750000100, 0).UTC()
+	tick := 0
+	obs := ap2otel.NewObserver(
+		ap2otel.WithTracerProvider(tp),
+		ap2otel.WithMeterProvider(mp),
+		ap2otel.WithInstrumentationName("custom.ap2otel"),
+		ap2otel.WithInstrumentationVersion("0.1.0"),
+		ap2otel.WithClock(func() time.Time {
+			ts := t0.Add(time.Duration(tick) * 35 * time.Millisecond)
+			tick++
+			return ts
+		}),
+	)
+
+	// Start an outer parent span to verify active parent-child propagation.
+	parentCtx, parentSpan := tp.Tracer("parent").Start(t.Context(), "http.server", trace.WithTimestamp(t0))
+
+	verifyCtx, endVerify := ap2telemetry.StartVerify(parentCtx, obs, ap2telemetry.ModeAutonomous)
+
+	// Active span in verifyCtx must be the newly started ap2.verify.chain span.
+	activeSC := trace.SpanContextFromContext(verifyCtx)
+	if !activeSC.IsValid() {
+		t.Fatal("expected valid active SpanContext inside verifyCtx")
+	}
+	if activeSC.TraceID() != parentSpan.SpanContext().TraceID() {
+		t.Fatalf("verify traceID = %s, want parent traceID %s", activeSC.TraceID(), parentSpan.SpanContext().TraceID())
+	}
+	if activeSC.SpanID() == parentSpan.SpanContext().SpanID() {
+		t.Fatal("verify spanID should differ from parent spanID")
+	}
+
+	// Simulate a nested child span started inside verifyCtx.
+	_, childSpan := tp.Tracer("child").Start(verifyCtx, "kms.verify", trace.WithTimestamp(t0.Add(10*time.Millisecond)))
+	childSpan.End(trace.WithTimestamp(t0.Add(20 * time.Millisecond)))
+
+	endVerify(ap2telemetry.VerifyEvent{
+		Mode:    ap2telemetry.ModeAutonomous,
+		Outcome: ap2telemetry.OutcomeSuccess,
+	})
+	// Calling endVerify twice must be a safe no-op.
+	endVerify(ap2telemetry.VerifyEvent{Outcome: ap2telemetry.OutcomeFailure})
+
+	parentSpan.End(trace.WithTimestamp(t0.Add(50 * time.Millisecond)))
+
+	spans := tp.recorded()
+	if len(spans) != 3 {
+		t.Fatalf("recorded spans = %d, want 3", len(spans))
+	}
+	vSpan := spans[1]
+	cSpan := spans[2]
+	if vSpan.Name != ap2otel.SpanVerifyChain {
+		t.Fatalf("verify span name = %q, want %q", vSpan.Name, ap2otel.SpanVerifyChain)
+	}
+	if vSpan.ParentSpanID != parentSpan.SpanContext().SpanID() {
+		t.Fatalf("verify parentSpanID = %s, want %s", vSpan.ParentSpanID, parentSpan.SpanContext().SpanID())
+	}
+	if cSpan.ParentSpanID != vSpan.SpanContext.SpanID() {
+		t.Fatalf("child parentSpanID = %s, want verify spanID %s", cSpan.ParentSpanID, vSpan.SpanContext.SpanID())
+	}
+	if !vSpan.StartTime.Equal(t0) || !vSpan.EndTime.Equal(t0.Add(35*time.Millisecond)) {
+		t.Fatalf("verify span timestamps = [%v, %v], want [%v, %v]", vSpan.StartTime, vSpan.EndTime, t0, t0.Add(35*time.Millisecond))
+	}
+	if vSpan.StatusCode != codes.Ok {
+		t.Fatalf("verify span status = %v, want Ok", vSpan.StatusCode)
+	}
+
+	totalCounter := mp.counters[ap2otel.MetricVerifyTotal]
+	if totalCounter == nil || totalCounter.unit != "{verification}" {
+		t.Fatalf("unexpected verify total counter: %+v", totalCounter)
+	}
+	if len(totalCounter.points) != 1 || totalCounter.points[0].Value != 1 {
+		t.Fatalf("unexpected verify total points: %+v", totalCounter.points)
+	}
+	durHist := mp.histograms[ap2otel.MetricVerifyDuration]
+	if durHist == nil || durHist.unit != "s" {
+		t.Fatalf("unexpected verify duration histogram: %+v", durHist)
+	}
+	if len(durHist.points) != 1 || durHist.points[0].Value != 0.035 {
+		t.Fatalf("unexpected verify duration points: %+v", durHist.points)
+	}
+	for _, set := range []attribute.Set{totalCounter.points[0].Attrs, durHist.points[0].Attrs} {
+		if v, ok := set.Value("ap2.mode"); !ok || v.AsString() != ap2telemetry.ModeAutonomous {
+			t.Fatalf("missing ap2.mode=autonomous: %v", set)
+		}
+		if v, ok := set.Value("ap2.outcome"); !ok || v.AsString() != ap2telemetry.OutcomeSuccess {
+			t.Fatalf("missing ap2.outcome=success: %v", set)
+		}
+		if v, ok := set.Value("ap2.error_code"); !ok || v.AsString() != "" {
+			t.Fatalf("missing empty ap2.error_code: %v", set)
+		}
+	}
+}
+
+func TestObserverBoundedErrorCodeAndVerifyDirectContext(t *testing.T) {
+	t.Parallel()
+
+	tp := &spyTracerProvider{}
+	mp := newSpyMeterProvider()
+	fixedNow := time.Unix(1750000200, 0).UTC()
+
+	obs := ap2otel.NewObserver(
+		ap2otel.WithTracerProvider(tp),
+		ap2otel.WithMeterProvider(mp),
+		ap2otel.WithClock(func() time.Time { return fixedNow }),
+	)
+
+	// 1. Untrusted / unbounded ErrCode must be bucketed to "other".
+	_, endUnbounded := ap2telemetry.StartVerify(nil, obs, ap2telemetry.ModeDirect) //nolint:staticcheck // testing nil context fallback
+	endUnbounded(ap2telemetry.VerifyEvent{
+		Outcome:  ap2telemetry.OutcomeFailure,
+		ErrCode:  "untrusted_user_secret_12345",
+		Err:      errors.New("bad token"),
+		Duration: 12 * time.Millisecond,
+	})
+
+	// 2. Empty ErrCode with typed verify error derives canonical bounded code.
+	obs.OnVerify(t.Context(), ap2telemetry.VerifyEvent{
+		Mode:     ap2telemetry.ModeAutonomous,
+		Err:      verify.ErrBudgetExceeded,
+		Duration: 8 * time.Millisecond,
+	})
+
+	// 3. Real verify.VerifyDirectContext integration under a parent span.
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(): %v", err)
+	}
+	userJWK, err := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey(): %v", err)
+	}
+	now := time.Unix(1750000000, 0)
+	payload := []byte(`{"currency":"USD","id":"chk_1","total":{"amount_minor":1500,"currency":"USD"}}`)
+	sum := sha256.Sum256(payload)
+	cc, err := mandate.NewClosedCheckoutMandateBuilder().
+		MandateID("mnd_cc").
+		CheckoutID("chk_1").
+		MerchantID("merchant.example.com").
+		CheckoutHash(base64.RawURLEncoding.EncodeToString(sum[:])).
+		Total(mandate.Money{AmountMinor: 1500, Currency: "USD"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("Build(cc): %v", err)
+	}
+	ccToken, err := vdc.IssueClosedCheckoutMandate(userPriv, cc, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueClosedCheckoutMandate(): %v", err)
+	}
+	cp, err := mandate.NewClosedPaymentMandateBuilder().
+		MandateID("mnd_cp").
+		MerchantID("merchant.example.com").
+		CheckoutMandateHash(vdc.DigestToken(ccToken)).
+		Amount(mandate.Money{AmountMinor: 1500, Currency: "USD"}).
+		Instrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("Build(cp): %v", err)
+	}
+	cpToken, err := vdc.IssueClosedPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueClosedPaymentMandate(): %v", err)
+	}
+
+	outerCtx, outerSpan := tp.Tracer("gateway").Start(t.Context(), "checkout.complete")
+	if _, err := verify.VerifyDirectContext(outerCtx, verify.DirectInput{
+		ClosedCheckoutVDC:  ccToken,
+		ClosedPaymentVDC:   cpToken,
+		CheckoutPayload:    payload,
+		UserPublicKey:      userJWK,
+		ExpectedMerchantID: "merchant.example.com",
+	}, verify.VerifyOptions{
+		Clock:    func() time.Time { return now.Add(time.Minute) },
+		Observer: obs,
+	}); err != nil {
+		t.Fatalf("VerifyDirectContext(): %v", err)
+	}
+	outerSpan.End()
+
+	spans := tp.recorded()
+	if len(spans) != 4 {
+		t.Fatalf("recorded spans = %d, want 4", len(spans))
+	}
+	if spans[0].Attributes["ap2.error_code"].AsString() != "other" {
+		t.Fatalf("unbounded error code = %q, want %q", spans[0].Attributes["ap2.error_code"].AsString(), "other")
+	}
+	if spans[0].StatusCode != codes.Error || len(spans[0].Errors) != 1 {
+		t.Fatalf("expected error status and recorded error on span 0: %+v", spans[0])
+	}
+	if spans[1].Attributes["ap2.error_code"].AsString() != "budget_exceeded" {
+		t.Fatalf("derived error code = %q, want %q", spans[1].Attributes["ap2.error_code"].AsString(), "budget_exceeded")
+	}
+	if !spans[1].StartTime.Equal(fixedNow.Add(-8*time.Millisecond)) || !spans[1].EndTime.Equal(fixedNow) {
+		t.Fatalf("OnVerify timestamps = [%v, %v], want [%v, %v]", spans[1].StartTime, spans[1].EndTime, fixedNow.Add(-8*time.Millisecond), fixedNow)
+	}
+	if spans[3].ParentSpanID != outerSpan.SpanContext().SpanID() {
+		t.Fatalf("VerifyDirectContext span parent = %s, want %s", spans[3].ParentSpanID, outerSpan.SpanContext().SpanID())
+	}
+
+	points := mp.counters[ap2otel.MetricVerifyTotal].points
+	if len(points) != 3 {
+		t.Fatalf("metric points = %d, want 3", len(points))
+	}
+	if v, _ := points[0].Attrs.Value("ap2.error_code"); v.AsString() != "other" {
+		t.Fatalf("metric point 0 error_code = %q, want other", v.AsString())
+	}
+	if v, _ := points[1].Attrs.Value("ap2.error_code"); v.AsString() != "budget_exceeded" {
+		t.Fatalf("metric point 1 error_code = %q, want budget_exceeded", v.AsString())
+	}
+	if v, _ := points[2].Attrs.Value("ap2.outcome"); v.AsString() != ap2telemetry.OutcomeSuccess {
+		t.Fatalf("metric point 2 outcome = %q, want success", v.AsString())
+	}
+}
+
+func ExampleNewObserver() {
+	fixed := time.Unix(1750000000, 0).UTC()
+	obs := ap2otel.NewObserver(
+		ap2otel.WithTracerProvider(tracenoop.NewTracerProvider()),
+		ap2otel.WithMeterProvider(metricnoop.NewMeterProvider()),
+		ap2otel.WithClock(func() time.Time { return fixed }),
+	)
+
+	ctx, endVerify := ap2telemetry.StartVerify(context.Background(), obs, ap2telemetry.ModeDirect)
+	endVerify(ap2telemetry.VerifyEvent{
+		Mode:     ap2telemetry.ModeDirect,
+		Outcome:  ap2telemetry.OutcomeSuccess,
+		Duration: 10 * time.Millisecond,
+	})
+
+	fmt.Println(ctx != nil)
+	// Output:
+	// true
+}

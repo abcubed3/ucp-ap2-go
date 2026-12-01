@@ -82,4 +82,85 @@ func TestA2ADataPartMandateAndReceiptRoundTrip(t *testing.T) {
 	if _, err := a2a.ExtractMandateBundle(badPart); !errors.Is(err, a2a.ErrInvalidDataPart) {
 		t.Fatalf("missing metadata: got %v, want ErrInvalidDataPart", err)
 	}
+
+	// Support ExtensionURI as metadata key directly.
+	altMetaPart := &a2a.DataPart{
+		Type:     a2a.PartTypeData,
+		Data:     receiptPart.Data,
+		Metadata: map[string]any{a2a.ExtensionURI: true},
+	}
+	if got, err := a2a.ExtractReceiptBundle(altMetaPart); err != nil || got.CheckoutReceipt != receiptBundle.CheckoutReceipt {
+		t.Fatalf("ExtractReceiptBundle(altMeta) = %+v, err=%v", got, err)
+	}
+}
+
+func TestA2AErrorCases(t *testing.T) {
+	t.Parallel()
+
+	if _, err := a2a.EmbedMandateBundle(a2a.MandateBundle{}); !errors.Is(err, a2a.ErrInvalidBundle) {
+		t.Fatalf("empty MandateBundle: got %v, want ErrInvalidBundle", err)
+	}
+	if _, err := a2a.EmbedMandateBundle(a2a.MandateBundle{
+		Mode:                  "invalid_mode",
+		ClosedCheckoutMandate: "cc",
+	}); !errors.Is(err, a2a.ErrInvalidBundle) {
+		t.Fatalf("invalid Mode: got %v, want ErrInvalidBundle", err)
+	}
+	if _, err := a2a.EmbedReceiptBundle(a2a.ReceiptBundle{}); !errors.Is(err, a2a.ErrInvalidBundle) {
+		t.Fatalf("empty ReceiptBundle: got %v, want ErrInvalidBundle", err)
+	}
+
+	validMeta := map[string]any{a2a.MetadataExtensionKey: a2a.ExtensionURI}
+	if _, err := a2a.ExtractMandateBundle(nil); !errors.Is(err, a2a.ErrInvalidDataPart) {
+		t.Fatalf("nil DataPart: got %v, want ErrInvalidDataPart", err)
+	}
+	if _, err := a2a.ExtractMandateBundle(&a2a.DataPart{Type: "text", Metadata: validMeta}); !errors.Is(err, a2a.ErrInvalidDataPart) {
+		t.Fatalf("wrong type: got %v, want ErrInvalidDataPart", err)
+	}
+	if _, err := a2a.ExtractMandateBundle(&a2a.DataPart{Type: a2a.PartTypeData, Metadata: validMeta}); !errors.Is(err, a2a.ErrInvalidDataPart) {
+		t.Fatalf("nil Data: got %v, want ErrInvalidDataPart", err)
+	}
+	if _, err := a2a.ExtractMandateBundle(&a2a.DataPart{
+		Type:     a2a.PartTypeData,
+		Metadata: validMeta,
+		Data:     map[string]any{"other": 1},
+	}); !errors.Is(err, a2a.ErrInvalidDataPart) {
+		t.Fatalf("missing key: got %v, want ErrInvalidDataPart", err)
+	}
+	if _, err := a2a.ExtractMandateBundle(&a2a.DataPart{
+		Type:     a2a.PartTypeData,
+		Metadata: validMeta,
+		Data:     map[string]any{"mandate_bundle": map[string]any{}},
+	}); !errors.Is(err, a2a.ErrInvalidBundle) {
+		t.Fatalf("empty extracted mandate bundle: got %v, want ErrInvalidBundle", err)
+	}
+	if _, err := a2a.ExtractMandateBundle(&a2a.DataPart{
+		Type:     a2a.PartTypeData,
+		Metadata: validMeta,
+		Data:     map[string]any{"mandate_bundle": "not-an-object"},
+	}); !errors.Is(err, a2a.ErrInvalidBundle) {
+		t.Fatalf("malformed mandate bundle: got %v, want ErrInvalidBundle", err)
+	}
+
+	if _, err := a2a.ExtractReceiptBundle(&a2a.DataPart{
+		Type:     a2a.PartTypeData,
+		Metadata: validMeta,
+		Data:     map[string]any{"receipt_bundle": map[string]any{}},
+	}); !errors.Is(err, a2a.ErrInvalidBundle) {
+		t.Fatalf("empty extracted receipt bundle: got %v, want ErrInvalidBundle", err)
+	}
+	if _, err := a2a.ExtractReceiptBundle(&a2a.DataPart{
+		Type:     a2a.PartTypeData,
+		Metadata: validMeta,
+		Data:     map[string]any{"receipt_bundle": "not-an-object"},
+	}); !errors.Is(err, a2a.ErrInvalidBundle) {
+		t.Fatalf("malformed receipt bundle: got %v, want ErrInvalidBundle", err)
+	}
+	if _, err := a2a.ExtractReceiptBundle(&a2a.DataPart{
+		Type:     a2a.PartTypeData,
+		Metadata: map[string]any{"extension_uri": "https://other.example"},
+		Data:     map[string]any{"receipt_bundle": map[string]any{"checkout_receipt": "x"}},
+	}); !errors.Is(err, a2a.ErrInvalidDataPart) {
+		t.Fatalf("wrong extension uri: got %v, want ErrInvalidDataPart", err)
+	}
 }

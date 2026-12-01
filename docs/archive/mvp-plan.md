@@ -1,3 +1,7 @@
+> **Archived Document:** This file preserves the initial MVP design and implementation plan for historical context. Some module paths and details (such as the former standalone `ap2bridge` module, now consolidated into `ucp/ap2bridge`) have since evolved. For the current `v0.1.0` architecture and getting-started guide, see [README.md](../../README.md) and [docs/architecture.md](../architecture.md).
+
+---
+
 # Design & Implementation Plan: `ucp-ap2-go` — Pure-Go SDKs for UCP & AP2
 
 ## 1. Problem Statement, Goals & Non-Goals

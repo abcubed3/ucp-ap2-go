@@ -1,0 +1,72 @@
+name: Bug Report
+description: Report a bug or protocol conformance issue in ucp-ap2-go
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in `ucp-ap2-go`. Please share your environment and protocol versions so we can reproduce it quickly.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened, and what did you expect instead?
+      placeholder: Concise summary of the failure, error message, or unexpected wire behavior.
+    validations:
+      required: true
+
+  - type: input
+    id: go-version
+    attributes:
+      label: Go Version
+      description: Output of `go version` (Go 1.27+ is required).
+      placeholder: "go1.27.0 darwin/arm64"
+    validations:
+      required: true
+
+  - type: textarea
+    id: module-versions
+    attributes:
+      label: Module Versions (`ap2`, `ucp`, `otel`)
+      description: Versions from `go.mod` / `go list -m` for the affected modules.
+      placeholder: |
+        github.com/abcubed3/ucp-ap2-go/ap2 v0.1.0
+        github.com/abcubed3/ucp-ap2-go/ucp v0.1.0
+        github.com/abcubed3/ucp-ap2-go/otel v0.1.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Transport
+      description: Which transport or execution path is involved?
+      options:
+        - rest
+        - mcp
+        - proxy
+        - standalone ap2 (no UCP transport)
+        - webhooks
+        - multiple / other
+    validations:
+      required: true
+
+  - type: input
+    id: spec-versions
+    attributes:
+      label: UCP / AP2 Spec Versions
+      description: Target specification versions in use (e.g., UCP `2026-08-25`, AP2 `v0.2`).
+      placeholder: "UCP 2026-08-25 / AP2 v0.2"
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction
+      description: Steps, test case, or redacted wire payload that reproduces the issue (never include private keys, PII, or payment credentials).
+      render: go
+    validations:
+      required: true

@@ -1,0 +1,37 @@
+{
+  "targets": {
+    "ucp": {
+      "repository": "https://github.com/Universal-Commerce-Protocol/ucp",
+      "spec_version": "2026-08-25",
+      "git_ref": "v2026-08-25",
+      "commit_sha": "87dd4b1fcff9105d68173120897237fa784c74ef",
+      "tarball_sha256": "fe293c0e345c9535da217bdce7f59463067dc67920a9c02152faf74cb37ce7f3",
+      "runtime_image": "python:3.12-slim",
+      "server_cmd": [
+        "python",
+        "-m",
+        "ucp_reference.server",
+        "--port",
+        "8443"
+      ],
+      "client_cmd": [
+        "python",
+        "-m",
+        "ucp_reference.conformance"
+      ]
+    },
+    "ap2": {
+      "repository": "https://github.com/google-agentic-commerce/AP2",
+      "spec_version": "v0.2",
+      "git_ref": "v0.2.0",
+      "commit_sha": "b4587ac1d055888a73b4b21750973cffba961793",
+      "tarball_sha256": "526288baea429019db3f4a7ccb8aad15d629b8c760db3f30ec511d32a53b0d47",
+      "runtime_image": "python:3.12-slim",
+      "verify_cmd": [
+        "python",
+        "-m",
+        "ap2.conformance"
+      ]
+    }
+  }
+}

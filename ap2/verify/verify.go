@@ -18,28 +18,32 @@ import (
 // DirectInput contains the mandates, checkout payload, and trust anchor for
 // verifying a human-present AP2 Direct flow.
 type DirectInput struct {
-	ClosedCheckoutVDC  string
-	ClosedPaymentVDC   string
-	CheckoutPayload    []byte
-	UserPublicKey      *vdc.JWK
-	ExpectedMerchantID string
-	ExpectedAudience   string
-	ExpectedNonce      string
+	ClosedCheckoutVDC      string
+	ClosedPaymentVDC       string
+	CheckoutPayload        []byte
+	ExpectedCheckoutDigest string
+	ExpectedTotal          *mandate.Money
+	UserPublicKey          *vdc.JWK
+	ExpectedMerchantID     string
+	ExpectedAudience       string
+	ExpectedNonce          string
 }
 
 // AutonomousInput contains the Open/Closed mandate chain, checkout payload, and
 // trust anchor for verifying a delegated AP2 Autonomous flow.
 type AutonomousInput struct {
-	OpenCheckoutVDC    string
-	OpenPaymentVDC     string
-	ClosedCheckoutVDC  string
-	ClosedPaymentVDC   string
-	CheckoutPayload    []byte
-	UserPublicKey      *vdc.JWK
-	AgentPublicKey     *vdc.JWK
-	ExpectedMerchantID string
-	ExpectedAudience   string
-	ExpectedNonce      string
+	OpenCheckoutVDC        string
+	OpenPaymentVDC         string
+	ClosedCheckoutVDC      string
+	ClosedPaymentVDC       string
+	CheckoutPayload        []byte
+	ExpectedCheckoutDigest string
+	ExpectedTotal          *mandate.Money
+	UserPublicKey          *vdc.JWK
+	AgentPublicKey         *vdc.JWK
+	ExpectedMerchantID     string
+	ExpectedAudience       string
+	ExpectedNonce          string
 }
 
 // VerifyOptions configures pure, deterministic mandate verification.
@@ -97,13 +101,24 @@ type VerifiedSummary struct {
 // ClosedCheckoutMandate and ClosedPaymentMandate pair.
 //
 //nolint:revive // VerifyDirect name is required by the AP2 SDK specification.
-func VerifyDirect(input DirectInput, opts VerifyOptions) (summary *VerifiedSummary, err error) {
+func VerifyDirect(input DirectInput, opts VerifyOptions) (*VerifiedSummary, error) {
+	return VerifyDirectContext(opts.Context, input, opts)
+}
+
+// VerifyDirectContext performs pure, stateless verification of a human-present
+// Direct ClosedCheckoutMandate and ClosedPaymentMandate pair under ctx,
+// propagating active spans through [telemetry.StartVerify].
+//
+//nolint:revive // VerifyDirectContext name is required by the AP2 SDK specification.
+func VerifyDirectContext(ctx context.Context, input DirectInput, opts VerifyOptions) (summary *VerifiedSummary, err error) {
 	clk := opts.Clock
 	if clk == nil {
 		clk = time.Now
 	}
 	now := clk()
-	defer emitVerifyTelemetry(opts, telemetry.ModeDirect, clk, now, &err)
+	ctx = effectiveContext(ctx, opts.Context)
+	_, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeDirect)
+	defer finishVerifySpan(endSpan, telemetry.ModeDirect, clk, now, &err)
 
 	userPub, err := validateRootPublicKey(input.UserPublicKey)
 	if err != nil {
@@ -125,7 +140,14 @@ func VerifyDirect(input DirectInput, opts VerifyOptions) (summary *VerifiedSumma
 	}
 
 	if err := verifyCheckoutAndPaymentBinding(
-		input.CheckoutPayload, input.ClosedCheckoutVDC, input.ExpectedMerchantID, closedCheckout, closedPayment, opts.AllowMissingCheckoutPayload,
+		input.CheckoutPayload,
+		input.ExpectedCheckoutDigest,
+		input.ExpectedTotal,
+		input.ClosedCheckoutVDC,
+		input.ExpectedMerchantID,
+		closedCheckout,
+		closedPayment,
+		opts.AllowMissingCheckoutPayload,
 	); err != nil {
 		return nil, err
 	}
@@ -156,13 +178,24 @@ func VerifyDirect(input DirectInput, opts VerifyOptions) (summary *VerifiedSumma
 // budget caps, merchant/instrument constraints, and checkout/payment digests.
 //
 //nolint:revive // VerifyAutonomous name is required by the AP2 SDK specification.
-func VerifyAutonomous(input AutonomousInput, opts VerifyOptions) (summary *VerifiedSummary, err error) {
+func VerifyAutonomous(input AutonomousInput, opts VerifyOptions) (*VerifiedSummary, error) {
+	return VerifyAutonomousContext(opts.Context, input, opts)
+}
+
+// VerifyAutonomousContext performs pure, stateless verification of a delegated
+// AP2 Autonomous mandate chain under ctx, propagating active spans through
+// [telemetry.StartVerify].
+//
+//nolint:revive // VerifyAutonomousContext name is required by the AP2 SDK specification.
+func VerifyAutonomousContext(ctx context.Context, input AutonomousInput, opts VerifyOptions) (summary *VerifiedSummary, err error) {
 	clk := opts.Clock
 	if clk == nil {
 		clk = time.Now
 	}
 	now := clk()
-	defer emitVerifyTelemetry(opts, telemetry.ModeAutonomous, clk, now, &err)
+	ctx = effectiveContext(ctx, opts.Context)
+	_, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
+	defer finishVerifySpan(endSpan, telemetry.ModeAutonomous, clk, now, &err)
 
 	userPub, err := validateRootPublicKey(input.UserPublicKey)
 	if err != nil {
@@ -228,7 +261,14 @@ func VerifyAutonomous(input AutonomousInput, opts VerifyOptions) (summary *Verif
 	}
 
 	if err := verifyCheckoutAndPaymentBinding(
-		input.CheckoutPayload, input.ClosedCheckoutVDC, input.ExpectedMerchantID, closedCheckout, closedPayment, opts.AllowMissingCheckoutPayload,
+		input.CheckoutPayload,
+		input.ExpectedCheckoutDigest,
+		input.ExpectedTotal,
+		input.ClosedCheckoutVDC,
+		input.ExpectedMerchantID,
+		closedCheckout,
+		closedPayment,
+		opts.AllowMissingCheckoutPayload,
 	); err != nil {
 		return nil, err
 	}
@@ -269,14 +309,17 @@ func VerifyAutonomous(input AutonomousInput, opts VerifyOptions) (summary *Verif
 	}, nil
 }
 
-func emitVerifyTelemetry(opts VerifyOptions, mode string, clk func() time.Time, start time.Time, errPtr *error) {
-	if opts.Observer == nil {
-		return
+func effectiveContext(primary, fallback context.Context) context.Context {
+	if primary != nil {
+		return primary
 	}
-	ctx := opts.Context
-	if ctx == nil {
-		ctx = context.Background()
+	if fallback != nil {
+		return fallback
 	}
+	return context.Background()
+}
+
+func finishVerifySpan(endSpan func(telemetry.VerifyEvent), mode string, clk func() time.Time, start time.Time, errPtr *error) {
 	ev := telemetry.VerifyEvent{
 		Mode:     mode,
 		Outcome:  telemetry.OutcomeSuccess,
@@ -285,8 +328,9 @@ func emitVerifyTelemetry(opts VerifyOptions, mode string, clk func() time.Time, 
 	if *errPtr != nil {
 		ev.Outcome = telemetry.OutcomeFailure
 		ev.ErrCode = ErrorCode(*errPtr)
+		ev.Err = *errPtr
 	}
-	opts.Observer.OnVerify(ctx, ev)
+	endSpan(ev)
 }
 
 func validateRootPublicKey(jwk *vdc.JWK) (crypto.PublicKey, error) {
@@ -472,6 +516,8 @@ func checkMandateExpiration(claims map[string]any, expiresAt int64, allowMissing
 
 func verifyCheckoutAndPaymentBinding(
 	checkoutPayload []byte,
+	expectedCheckoutDigest string,
+	expectedTotal *mandate.Money,
 	closedCheckoutVDC string,
 	expectedMerchantID string,
 	closedCheckout *mandate.ClosedCheckoutMandate,
@@ -479,8 +525,8 @@ func verifyCheckoutAndPaymentBinding(
 	allowMissingPayload bool,
 ) error {
 	if len(checkoutPayload) == 0 {
-		if !allowMissingPayload {
-			return fmt.Errorf("%w: checkout payload is required to verify checkout_hash", ErrCheckoutDigestMismatch)
+		if !allowMissingPayload && (expectedCheckoutDigest == "" || expectedTotal == nil) {
+			return fmt.Errorf("%w: checkout payload or expected checkout digest/total is required", ErrMissingCheckoutBinding)
 		}
 	} else {
 		digest, err := jcs.DigestSHA256Base64URL(checkoutPayload)
@@ -490,6 +536,10 @@ func verifyCheckoutAndPaymentBinding(
 		if !equalDigest(digest, closedCheckout.CheckoutHash) {
 			return fmt.Errorf("%w: checkout payload digest %q != mandate checkout_hash %q", ErrCheckoutDigestMismatch, digest, closedCheckout.CheckoutHash)
 		}
+	}
+
+	if err := verifyExpectedDigestAndTotal(expectedCheckoutDigest, expectedTotal, closedCheckout, closedPayment); err != nil {
+		return err
 	}
 
 	if closedCheckout.MerchantID != closedPayment.MerchantID {
@@ -511,6 +561,36 @@ func verifyCheckoutAndPaymentBinding(
 			closedPayment.Amount.AmountMinor, closedPayment.Amount.Currency,
 			closedCheckout.Total.AmountMinor, closedCheckout.Total.Currency,
 		)
+	}
+	return nil
+}
+
+func verifyExpectedDigestAndTotal(
+	expectedCheckoutDigest string,
+	expectedTotal *mandate.Money,
+	closedCheckout *mandate.ClosedCheckoutMandate,
+	closedPayment *mandate.ClosedPaymentMandate,
+) error {
+	if expectedCheckoutDigest != "" && !equalDigest(closedCheckout.CheckoutHash, expectedCheckoutDigest) {
+		return fmt.Errorf("%w: mandate checkout_hash %q != expected %q", ErrCheckoutDigestMismatch, closedCheckout.CheckoutHash, expectedCheckoutDigest)
+	}
+	if expectedTotal != nil {
+		if closedCheckout.Total != *expectedTotal {
+			return fmt.Errorf(
+				"%w: checkout total %d %s != expected %d %s",
+				ErrCheckoutDigestMismatch,
+				closedCheckout.Total.AmountMinor, closedCheckout.Total.Currency,
+				expectedTotal.AmountMinor, expectedTotal.Currency,
+			)
+		}
+		if closedPayment.Amount != *expectedTotal {
+			return fmt.Errorf(
+				"%w: payment amount %d %s != expected %d %s",
+				ErrPaymentBindingMismatch,
+				closedPayment.Amount.AmountMinor, closedPayment.Amount.Currency,
+				expectedTotal.AmountMinor, expectedTotal.Currency,
+			)
+		}
 	}
 	return nil
 }

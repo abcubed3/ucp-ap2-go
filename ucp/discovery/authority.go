@@ -74,8 +74,15 @@ func isValidCapabilityIdentifier(id string) bool {
 }
 
 // VerifyProfileAuthorities verifies all service bindings, endpoint URLs, and
-// capability/extension authority declarations on p.
+// capability/extension authority declarations on p using strict HTTPS-only URL rules.
 func VerifyProfileAuthorities(p *Profile) error {
+	return VerifyProfileAuthoritiesWithOptions(p, URLValidationOptions{})
+}
+
+// VerifyProfileAuthoritiesWithOptions verifies all service bindings, endpoint URLs,
+// and capability/extension authority declarations on p. Service endpoint and
+// continue_url values honor opts, while spec and schema authority URLs remain HTTPS-only.
+func VerifyProfileAuthoritiesWithOptions(p *Profile, opts URLValidationOptions) error {
 	if p == nil {
 		return errors.New("discovery: nil profile")
 	}
@@ -97,12 +104,12 @@ func VerifyProfileAuthorities(p *Profile) error {
 				continue
 			}
 			if b.Endpoint != "" {
-				if _, err := ValidateEndpointURL(b.Endpoint); err != nil {
+				if _, err := ValidateEndpointURLWithOptions(b.Endpoint, opts); err != nil {
 					return fmt.Errorf("service %q endpoint: %w", svcName, err)
 				}
 			}
 			if b.ContinueURL != "" {
-				if _, err := ValidateContinueURL(b.ContinueURL); err != nil {
+				if _, err := ValidateContinueURLWithOptions(b.ContinueURL, opts); err != nil {
 					return fmt.Errorf("service %q continue_url: %w", svcName, err)
 				}
 			}

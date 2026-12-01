@@ -50,6 +50,12 @@ const (
 	DefaultMaxBodyBytes int64 = 1 << 20
 	// DefaultRequestTimeout caps individual profile fetches without a caller deadline.
 	DefaultRequestTimeout = 10 * time.Second
+	// DefaultMaxConcurrentFetches caps concurrent outbound network discovery fetches.
+	DefaultMaxConcurrentFetches = 64
+	// DefaultNegativeCacheMaxEntries caps entries in the negative-cache ring buffer.
+	DefaultNegativeCacheMaxEntries = 256
+	// DefaultNegativeCacheTTL is the default TTL for cached discovery errors.
+	DefaultNegativeCacheTTL = 15 * time.Second
 )
 
 var (
@@ -107,6 +113,14 @@ func IsBlockedAddr(addr netip.Addr) bool {
 
 // SSRFDialControl rejects socket connections to blocked private/loopback/link-local IPs.
 func SSRFDialControl(_, address string, _ syscall.RawConn) error {
+	return checkDialAddress(address, false)
+}
+
+func loopbackOnlyDialControl(_, address string, _ syscall.RawConn) error {
+	return checkDialAddress(address, true)
+}
+
+func checkDialAddress(address string, allowLoopback bool) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		host = address
@@ -115,8 +129,15 @@ func SSRFDialControl(_, address string, _ syscall.RawConn) error {
 	if err != nil {
 		return fmt.Errorf("%w: invalid address %q", ErrSSRFBlocked, address)
 	}
-	if IsBlockedAddr(addr) {
-		return fmt.Errorf("%w: %s", ErrSSRFBlocked, addr.Unmap())
+	unmapped := addr.Unmap()
+	if allowLoopback && unmapped.IsLoopback() {
+		return nil
+	}
+	if IsBlockedAddr(unmapped) {
+		if unmapped.IsLoopback() {
+			return fmt.Errorf("%w: %s (use WithAllowInsecureLoopback(true) for local loopback or WithAllowPrivateNetworks(true) for private networks)", ErrSSRFBlocked, unmapped)
+		}
+		return fmt.Errorf("%w: %s (use WithAllowPrivateNetworks(true) to permit private or non-public network targets)", ErrSSRFBlocked, unmapped)
 	}
 	return nil
 }
@@ -127,6 +148,38 @@ type Option func(*Fetcher)
 // WithAllowPrivateNetworks permits loopback and private network targets (for local testing).
 func WithAllowPrivateNetworks(allow bool) Option {
 	return func(f *Fetcher) { f.allowPrivate = allow }
+}
+
+// WithAllowInsecureLoopback permits plain HTTP discovery strictly on localhost,
+// 127.0.0.1, and [::1] and permits loopback dial targets while keeping RFC 1918
+// and other private ranges blocked unless [WithAllowPrivateNetworks](true) is set.
+func WithAllowInsecureLoopback(allow bool) Option {
+	return func(f *Fetcher) { f.allowInsecureLoopback = allow }
+}
+
+// WithMaxConcurrentFetches caps concurrent outbound network fetches (default 64).
+func WithMaxConcurrentFetches(n int) Option {
+	return func(f *Fetcher) {
+		if n > 0 {
+			f.maxConcurrentFetches = n
+		}
+	}
+}
+
+// WithNegativeCache configures the isolated negative-cache ring buffer
+// (default 256 entries, 15s TTL). Passing maxEntries <= 0 disables negative caching.
+func WithNegativeCache(maxEntries int, ttl time.Duration) Option {
+	return func(f *Fetcher) {
+		if maxEntries <= 0 {
+			f.disableNegCache = true
+			return
+		}
+		f.disableNegCache = false
+		f.negCacheMaxEntries = maxEntries
+		if ttl > 0 {
+			f.negCacheTTL = ttl
+		}
+	}
 }
 
 // WithMaxBodyBytes sets the maximum /.well-known/ucp response size in bytes.
@@ -199,17 +252,24 @@ type inflightFetch struct {
 
 // Fetcher fetches, validates, and caches merchant /.well-known/ucp profiles.
 type Fetcher struct {
-	allowPrivate    bool
-	maxBodyBytes    int64
-	requestTimeout  time.Duration
-	cacheMaxEntries int
-	cacheDefaultTTL time.Duration
-	disableCache    bool
-	clock           func() time.Time
-	customClient    *http.Client
-	client          *http.Client
-	cache           *profileCache
-	hook            telemetry.Hook
+	allowPrivate          bool
+	allowInsecureLoopback bool
+	maxBodyBytes          int64
+	requestTimeout        time.Duration
+	maxConcurrentFetches  int
+	cacheMaxEntries       int
+	cacheDefaultTTL       time.Duration
+	disableCache          bool
+	negCacheMaxEntries    int
+	negCacheTTL           time.Duration
+	disableNegCache       bool
+	clock                 func() time.Time
+	customClient          *http.Client
+	client                *http.Client
+	cache                 *profileCache
+	negCache              *negativeCache
+	sem                   chan struct{}
+	hook                  telemetry.Hook
 
 	inflightMu sync.Mutex
 	inflight   map[string]*inflightFetch
@@ -218,13 +278,16 @@ type Fetcher struct {
 // NewFetcher constructs an SSRF-hardened /.well-known/ucp discovery fetcher.
 func NewFetcher(opts ...Option) *Fetcher {
 	f := &Fetcher{
-		maxBodyBytes:    DefaultMaxBodyBytes,
-		requestTimeout:  DefaultRequestTimeout,
-		cacheMaxEntries: DefaultCacheMaxEntries,
-		cacheDefaultTTL: DefaultCacheTTL,
-		clock:           time.Now,
-		hook:            telemetry.Nop(),
-		inflight:        make(map[string]*inflightFetch),
+		maxBodyBytes:         DefaultMaxBodyBytes,
+		requestTimeout:       DefaultRequestTimeout,
+		maxConcurrentFetches: DefaultMaxConcurrentFetches,
+		cacheMaxEntries:      DefaultCacheMaxEntries,
+		cacheDefaultTTL:      DefaultCacheTTL,
+		negCacheMaxEntries:   DefaultNegativeCacheMaxEntries,
+		negCacheTTL:          DefaultNegativeCacheTTL,
+		clock:                time.Now,
+		hook:                 telemetry.Nop(),
+		inflight:             make(map[string]*inflightFetch),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -233,9 +296,19 @@ func NewFetcher(opts ...Option) *Fetcher {
 	}
 	if !f.disableCache {
 		f.cache = newProfileCache(f.cacheMaxEntries, f.cacheDefaultTTL, f.clock)
+		if !f.disableNegCache && f.negCacheMaxEntries > 0 && f.negCacheTTL > 0 {
+			f.negCache = newNegativeCache(f.negCacheMaxEntries, f.negCacheTTL, f.clock)
+		}
+	}
+	if f.maxConcurrentFetches > 0 {
+		f.sem = make(chan struct{}, f.maxConcurrentFetches)
 	}
 	f.client = f.buildHTTPClient()
 	return f
+}
+
+func (f *Fetcher) urlValidationOpts() URLValidationOptions {
+	return URLValidationOptions{AllowInsecureLoopback: f.allowInsecureLoopback}
 }
 
 func (f *Fetcher) buildHTTPClient() *http.Client {
@@ -247,7 +320,11 @@ func (f *Fetcher) buildHTTPClient() *http.Client {
 		KeepAlive: 30 * time.Second,
 	}
 	if !f.allowPrivate {
-		dialer.Control = SSRFDialControl
+		if f.allowInsecureLoopback {
+			dialer.Control = loopbackOnlyDialControl
+		} else {
+			dialer.Control = SSRFDialControl
+		}
 	}
 	defaultTransport := &http.Transport{
 		DialContext:           dialer.DialContext,
@@ -302,13 +379,27 @@ func (f *Fetcher) CacheLen() int {
 // for baseURL, coalescing concurrent misses/revalidations for the same URL.
 func (f *Fetcher) FetchProfile(ctx context.Context, baseURL string) (*Profile, error) {
 	start := f.clock()
-	ev := telemetry.DiscoveryEvent{BaseURL: baseURL}
+	scrubbedBase := ScrubURLForTelemetry(baseURL)
+	ctx, endSpan := telemetry.StartDiscovery(ctx, f.hook, scrubbedBase)
+	ev := telemetry.DiscoveryEvent{BaseURL: scrubbedBase}
 	defer func() {
 		ev.Duration = f.clock().Sub(start)
-		f.hook.OnDiscovery(ctx, ev)
+		if ev.CacheOutcome == "" {
+			switch {
+			case ev.Err != nil:
+				ev.CacheOutcome = telemetry.CacheOutcomeError
+			case ev.Revalidated:
+				ev.CacheOutcome = telemetry.CacheOutcomeRevalidated
+			case ev.CacheHit:
+				ev.CacheOutcome = telemetry.CacheOutcomeHit
+			default:
+				ev.CacheOutcome = telemetry.CacheOutcomeMiss
+			}
+		}
+		endSpan(ev)
 	}()
 
-	endpointURL, err := EndpointURL(baseURL)
+	endpointURL, err := EndpointURLWithOptions(baseURL, f.urlValidationOpts())
 	if err != nil {
 		ev.Err = err
 		return nil, err
@@ -322,10 +413,23 @@ func (f *Fetcher) FetchProfile(ctx context.Context, baseURL string) (*Profile, e
 			if fresh {
 				ev.CacheHit = true
 				ev.StatusCode = http.StatusOK
+				ev.CacheOutcome = telemetry.CacheOutcomeHit
+				if ent.profile != nil {
+					ev.SpecVersion = ent.profile.UCP.Version
+				}
 				return ent.profile, nil
 			}
 			staleETag = ent.etag
 			staleProfile = ent.profile
+		}
+	}
+
+	if f.negCache != nil {
+		if negStatus, hit, negErr := f.negCache.get(cacheKey); hit {
+			ev.StatusCode = negStatus
+			ev.Err = negErr
+			ev.CacheOutcome = telemetry.CacheOutcomeNegativeHit
+			return nil, negErr
 		}
 	}
 
@@ -341,6 +445,9 @@ func (f *Fetcher) FetchProfile(ctx context.Context, baseURL string) (*Profile, e
 			ev.Revalidated = call.reval
 			ev.CacheHit = call.reval
 			ev.Err = call.err
+			if call.profile != nil {
+				ev.SpecVersion = call.profile.UCP.Version
+			}
 			if call.err != nil {
 				return nil, call.err
 			}
@@ -368,13 +475,28 @@ func (f *Fetcher) FetchProfile(ctx context.Context, baseURL string) (*Profile, e
 	ev.Revalidated = revalidated
 	ev.CacheHit = revalidated
 	ev.Err = err
+	if prof != nil {
+		ev.SpecVersion = prof.UCP.Version
+	}
 	if err != nil {
+		if f.negCache != nil && ctx.Err() == nil {
+			f.negCache.put(cacheKey, statusCode, err)
+		}
 		return nil, err
 	}
 	return cloneProfile(prof), nil
 }
 
 func (f *Fetcher) fetchNetwork(ctx context.Context, cacheKey, staleETag string, staleProfile *Profile) (*Profile, int, bool, error) {
+	if f.sem != nil {
+		select {
+		case f.sem <- struct{}{}:
+			defer func() { <-f.sem }()
+		case <-ctx.Done():
+			return nil, 0, false, ctx.Err()
+		}
+	}
+
 	reqCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline && f.requestTimeout > 0 {
 		var cancel context.CancelFunc
@@ -390,10 +512,11 @@ func (f *Fetcher) fetchNetwork(ctx context.Context, cacheKey, staleETag string, 
 	if staleETag != "" {
 		req.Header.Set("If-None-Match", staleETag)
 	}
+	telemetry.InjectHTTP(reqCtx, f.hook, req.Header)
 
 	resp, err := f.client.Do(req) // #nosec G107,G704 -- URL validated by DiscoveryEndpoint and dialer hardened by SSRFDialControl
 	if err != nil {
-		return nil, 0, false, fmt.Errorf("discovery: fetching %s: %w", cacheKey, err)
+		return nil, 0, false, fmt.Errorf("discovery: fetching %s: %w", ScrubURLForTelemetry(cacheKey), err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -440,7 +563,7 @@ func (f *Fetcher) fetchNetwork(ctx context.Context, cacheKey, staleETag string, 
 	if err := json.Unmarshal(body, &profile); err != nil {
 		return nil, resp.StatusCode, false, fmt.Errorf("discovery: decoding profile: %w", err)
 	}
-	if err := VerifyProfileAuthorities(&profile); err != nil {
+	if err := VerifyProfileAuthoritiesWithOptions(&profile, f.urlValidationOpts()); err != nil {
 		return nil, resp.StatusCode, false, err
 	}
 
@@ -522,4 +645,73 @@ func cloneBinding(b *TransportBinding) *TransportBinding {
 	cp := *b
 	cp.AllowedOrigins = slices.Clone(b.AllowedOrigins)
 	return &cp
+}
+
+type negCacheEntry struct {
+	key        string
+	statusCode int
+	err        error
+	expiresAt  time.Time
+}
+
+type negativeCache struct {
+	mu      sync.Mutex
+	ttl     time.Duration
+	clock   func() time.Time
+	entries []negCacheEntry
+	index   map[string]int
+	head    int
+}
+
+func newNegativeCache(maxEntries int, ttl time.Duration, clock func() time.Time) *negativeCache {
+	if clock == nil {
+		clock = time.Now
+	}
+	return &negativeCache{
+		ttl:     ttl,
+		clock:   clock,
+		entries: make([]negCacheEntry, maxEntries),
+		index:   make(map[string]int, maxEntries),
+	}
+}
+
+func (c *negativeCache) get(key string) (int, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	idx, ok := c.index[key]
+	if !ok {
+		return 0, false, nil
+	}
+	ent := c.entries[idx]
+	if !c.clock().Before(ent.expiresAt) {
+		delete(c.index, key)
+		c.entries[idx] = negCacheEntry{}
+		return 0, false, nil
+	}
+	return ent.statusCode, true, ent.err
+}
+
+func (c *negativeCache) put(key string, statusCode int, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	expiresAt := c.clock().Add(c.ttl)
+	if idx, ok := c.index[key]; ok {
+		c.entries[idx].statusCode = statusCode
+		c.entries[idx].err = err
+		c.entries[idx].expiresAt = expiresAt
+		return
+	}
+	if old := c.entries[c.head]; old.key != "" {
+		delete(c.index, old.key)
+	}
+	c.entries[c.head] = negCacheEntry{
+		key:        key,
+		statusCode: statusCode,
+		err:        err,
+		expiresAt:  expiresAt,
+	}
+	c.index[key] = c.head
+	c.head = (c.head + 1) % len(c.entries)
 }

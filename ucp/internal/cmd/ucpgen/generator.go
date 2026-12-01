@@ -16,12 +16,18 @@ import (
 	"strings"
 )
 
-// LockFile captures the pinned UCP specification version and schema SHA-256 digests.
+// LockFileEntry records the SHA-256 digest of a tracked specification file.
+type LockFileEntry struct {
+	SHA256 string `json:"sha256"`
+}
+
+// LockFile captures the pinned UCP specification version and file SHA-256 digests.
 type LockFile struct {
-	SpecVersion string            `json:"spec_version"`
-	Repository  string            `json:"repository"`
-	Ref         string            `json:"ref"`
-	Schemas     map[string]string `json:"schemas"`
+	Spec       string                   `json:"spec"`
+	Version    string                   `json:"version"`
+	Repository string                   `json:"repository"`
+	Ref        string                   `json:"ref"`
+	Files      map[string]LockFileEntry `json:"files"`
 }
 
 type orderedProps struct {
@@ -99,32 +105,55 @@ type defRecord struct {
 	rootIn   []string
 }
 
-// Generate reads ucp-lock.json and schemas/*.schema.json under specDir, verifies
+// Generate reads lock.json and schemas/*.schema.json under specDir, verifies
 // SHA-256 checksums, and emits deterministic *_gen.go files into outDir.
 func Generate(specDir, outDir string) error {
+	return GenerateWithSpecRoot(specDir, filepath.Dir(filepath.Clean(specDir)), outDir)
+}
+
+// GenerateWithSpecRoot reads lock.json and schemas/*.schema.json under specDir,
+// discovers all versioned lockfiles under specRoot, verifies SHA-256 checksums,
+// and emits deterministic *_gen.go files into outDir.
+func GenerateWithSpecRoot(specDir, specRoot, outDir string) error {
 	rootFS, err := os.OpenRoot(specDir)
 	if err != nil {
 		return fmt.Errorf("opening spec dir: %w", err)
 	}
 	defer func() { _ = rootFS.Close() }()
 
-	lockBytes, err := rootFS.ReadFile("ucp-lock.json")
+	lockBytes, err := rootFS.ReadFile("lock.json")
 	if err != nil {
-		return fmt.Errorf("reading ucp-lock.json: %w", err)
+		return fmt.Errorf("reading lock.json: %w", err)
 	}
 	var lock LockFile
 	if err := json.Unmarshal(lockBytes, &lock); err != nil {
-		return fmt.Errorf("parsing ucp-lock.json: %w", err)
+		return fmt.Errorf("parsing lock.json: %w", err)
 	}
-	if lock.SpecVersion == "" {
-		return errors.New("ucp-lock.json missing spec_version")
+	if lock.Version == "" {
+		return errors.New("lock.json missing version")
+	}
+	if lock.Spec != "" && lock.Spec != "UCP" {
+		return fmt.Errorf("lock.json spec = %q, want %q", lock.Spec, "UCP")
+	}
+
+	schemaPaths := make([]string, 0, len(lock.Files))
+	for _, relPath := range slices.Sorted(maps.Keys(lock.Files)) {
+		if strings.HasPrefix(relPath, "schemas/") && strings.HasSuffix(relPath, ".schema.json") {
+			schemaPaths = append(schemaPaths, relPath)
+		}
+	}
+	if len(schemaPaths) == 0 {
+		return errors.New("lock.json contains no schemas/*.schema.json entries")
 	}
 
 	defs := make(map[string]*defRecord)
-	schemaStems := make([]string, 0, len(lock.Schemas))
+	schemaStems := make([]string, 0, len(schemaPaths))
 
-	for _, relPath := range slices.Sorted(maps.Keys(lock.Schemas)) {
-		wantSum := lock.Schemas[relPath]
+	for _, relPath := range schemaPaths {
+		wantSum := strings.ToLower(strings.TrimSpace(lock.Files[relPath].SHA256))
+		if wantSum == "" {
+			return fmt.Errorf("lock.json missing sha256 for %s", relPath)
+		}
 		raw, err := rootFS.ReadFile(relPath)
 		if err != nil {
 			return fmt.Errorf("reading %s: %w", relPath, err)
@@ -182,8 +211,9 @@ func Generate(specDir, outDir string) error {
 		filesMap[owner] = append(filesMap[owner], rec)
 	}
 
+	supportedVersions := discoverSpecVersions(specRoot, lock.Version)
 	outputs := make(map[string][]byte)
-	verSrc, err := formatGo(renderVersionFile(lock.SpecVersion))
+	verSrc, err := formatGo(renderVersionFile(lock.Version, supportedVersions))
 	if err != nil {
 		return fmt.Errorf("formatting version_gen.go: %w", err)
 	}
@@ -231,12 +261,57 @@ func formatGo(src string) ([]byte, error) {
 	return format.Source([]byte(src))
 }
 
-func renderVersionFile(version string) string {
+func discoverSpecVersions(specRoot, fallbackVersion string) []string {
+	versions := map[string]struct{}{
+		fallbackVersion: {},
+	}
+	if specRoot == "" {
+		return []string{fallbackVersion}
+	}
+	entries, err := os.ReadDir(specRoot)
+	if err != nil {
+		return []string{fallbackVersion}
+	}
+	rootFS, err := os.OpenRoot(specRoot)
+	if err != nil {
+		return []string{fallbackVersion}
+	}
+	defer func() { _ = rootFS.Close() }()
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		raw, err := rootFS.ReadFile(filepath.Join(entry.Name(), "lock.json"))
+		if err != nil {
+			continue
+		}
+		var sub LockFile
+		if err := json.Unmarshal(raw, &sub); err != nil {
+			continue
+		}
+		if sub.Version != "" && (sub.Spec == "" || sub.Spec == "UCP") {
+			versions[sub.Version] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(versions))
+}
+
+func renderVersionFile(version string, supportedVersions []string) string {
 	var b strings.Builder
 	b.WriteString("// Code generated by ucpgen; DO NOT EDIT.\n\n")
 	b.WriteString("package schema\n\n")
 	fmt.Fprintf(&b, "// SpecVersion is the pinned UCP specification version for generated models.\n")
-	fmt.Fprintf(&b, "const SpecVersion = %q\n", version)
+	fmt.Fprintf(&b, "const SpecVersion = %q\n\n", version)
+	b.WriteString("// SupportedSpecVersions lists all UCP specification versions discovered under spec-root.\n")
+	b.WriteString("var SupportedSpecVersions = []string{")
+	for i, v := range supportedVersions {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "%q", v)
+	}
+	b.WriteString("}\n")
 	return b.String()
 }
 
@@ -308,13 +383,17 @@ func renderStruct(body, patterns *strings.Builder, imps *importTracker, name str
 		body.WriteString("\tExtensions map[string]json.RawMessage `json:\"-\"`\n")
 	}
 	if s.RawJSON {
-		imps.add("encoding/json")
-		body.WriteString("\tRawJSON json.RawMessage `json:\"-\"`\n")
+		body.WriteString("\twireJSON []byte\n")
 	}
 	body.WriteString("}\n\n")
 
 	if s.Extensible {
 		renderExtensibleMethods(body, imps, name, s)
+	} else if s.RawJSON {
+		renderNonExtensibleRawJSONUnmarshal(body, imps, name)
+	}
+	if s.RawJSON {
+		renderRawJSONAccessors(body, imps, name)
 	}
 	renderValidateMethod(body, patterns, imps, name, s, reqSet)
 }
@@ -346,9 +425,46 @@ func renderExtensibleMethods(body *strings.Builder, imps *importTracker, name st
 	body.WriteString("\t}\n")
 	fmt.Fprintf(body, "\t*v = %s(a)\n", name)
 	if s.RawJSON {
-		body.WriteString("\tv.RawJSON = slices.Clone(data)\n")
+		body.WriteString("\tv.wireJSON = slices.Clone(data)\n")
 	}
 	body.WriteString("\treturn nil\n")
+	body.WriteString("}\n\n")
+}
+
+func renderNonExtensibleRawJSONUnmarshal(body *strings.Builder, imps *importTracker, name string) {
+	imps.add("encoding/json")
+	imps.add("slices")
+	fmt.Fprintf(body, "// UnmarshalJSON implements json.Unmarshaler while recording wireJSON.\n")
+	fmt.Fprintf(body, "func (v *%s) UnmarshalJSON(data []byte) error {\n", name)
+	fmt.Fprintf(body, "\ttype alias %s\n", name)
+	body.WriteString("\tvar a alias\n")
+	body.WriteString("\tif err := json.Unmarshal(data, &a); err != nil {\n")
+	body.WriteString("\t\treturn err\n")
+	body.WriteString("\t}\n")
+	fmt.Fprintf(body, "\t*v = %s(a)\n", name)
+	body.WriteString("\tv.wireJSON = slices.Clone(data)\n")
+	body.WriteString("\treturn nil\n")
+	body.WriteString("}\n\n")
+}
+
+func renderRawJSONAccessors(body *strings.Builder, imps *importTracker, name string) {
+	imps.add("slices")
+	fmt.Fprintf(body, "// WireJSON returns a defensive clone of the raw JSON wire bytes recorded during UnmarshalJSON or SetWireJSON.\n")
+	fmt.Fprintf(body, "func (v *%s) WireJSON() []byte {\n", name)
+	body.WriteString("\tif v == nil {\n\t\treturn nil\n\t}\n")
+	body.WriteString("\treturn slices.Clone(v.wireJSON)\n")
+	body.WriteString("}\n\n")
+
+	fmt.Fprintf(body, "// SetWireJSON stores a defensive clone of raw as the raw JSON wire bytes.\n")
+	fmt.Fprintf(body, "func (v *%s) SetWireJSON(raw []byte) {\n", name)
+	body.WriteString("\tif v == nil {\n\t\treturn\n\t}\n")
+	body.WriteString("\tv.wireJSON = slices.Clone(raw)\n")
+	body.WriteString("}\n\n")
+
+	fmt.Fprintf(body, "// ClearWireJSON clears any recorded raw JSON wire bytes.\n")
+	fmt.Fprintf(body, "func (v *%s) ClearWireJSON() {\n", name)
+	body.WriteString("\tif v == nil {\n\t\treturn\n\t}\n")
+	body.WriteString("\tv.wireJSON = nil\n")
 	body.WriteString("}\n\n")
 }
 
@@ -651,13 +767,19 @@ func lowerFirst(s string) string {
 // VerifyGeneratedMatchesDir checks whether running Generate into a temporary directory
 // produces byte-for-byte identical *_gen.go files as already present in targetDir.
 func VerifyGeneratedMatchesDir(specDir, targetDir string) error {
+	return VerifyGeneratedMatchesDirWithSpecRoot(specDir, filepath.Dir(filepath.Clean(specDir)), targetDir)
+}
+
+// VerifyGeneratedMatchesDirWithSpecRoot checks whether running GenerateWithSpecRoot
+// into a temporary directory produces byte-for-byte identical *_gen.go files as targetDir.
+func VerifyGeneratedMatchesDirWithSpecRoot(specDir, specRoot, targetDir string) error {
 	tmp, err := os.MkdirTemp("", "ucpgen-verify-*")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
 
-	if err := Generate(specDir, tmp); err != nil {
+	if err := GenerateWithSpecRoot(specDir, specRoot, tmp); err != nil {
 		return err
 	}
 

@@ -2,6 +2,7 @@ package vdc_test
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -10,11 +11,16 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 )
 
 func TestES256DERToP1363RoundTrip(t *testing.T) {
@@ -454,5 +460,462 @@ func BenchmarkIssueVerifySDJWT(b *testing.B) {
 		if _, err := vdc.ParseAndVerifySDJWT(withKB, opts); err != nil {
 			b.Fatalf("ParseAndVerifySDJWT: %v", err)
 		}
+	}
+}
+
+type countingSigner struct {
+	inner    crypto.Signer
+	pubCalls atomic.Int64
+}
+
+func (c *countingSigner) Public() crypto.PublicKey {
+	c.pubCalls.Add(1)
+	return c.inner.Public()
+}
+
+func (c *countingSigner) Sign(rng io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	return c.inner.Sign(rng, digest, opts)
+}
+
+func TestNewCachedPublicKeySigner(t *testing.T) {
+	t.Parallel()
+
+	p256Priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(P256): %v", err)
+	}
+	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		signer  crypto.Signer
+		wantAlg string
+	}{
+		{name: "P256", signer: p256Priv, wantAlg: vdc.AlgES256},
+		{name: "Ed25519", signer: edPriv, wantAlg: vdc.AlgEdDSA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cs := &countingSigner{inner: tc.signer}
+			cached, err := vdc.NewCachedPublicKeySigner(cs)
+			if err != nil {
+				t.Fatalf("NewCachedPublicKeySigner() failed: %v", err)
+			}
+			if got := cs.pubCalls.Load(); got != 1 {
+				t.Fatalf("Public() calls after init = %d, want 1", got)
+			}
+			if cached.Algorithm() != tc.wantAlg {
+				t.Fatalf("Algorithm() = %q, want %q", cached.Algorithm(), tc.wantAlg)
+			}
+			jwk := cached.JWK()
+			if jwk == nil {
+				t.Fatal("JWK() returned nil")
+			}
+			jwk.Kid = "mutated-local-copy"
+			if cached.JWK().Kid != "" {
+				t.Fatal("JWK() did not return a defensive copy")
+			}
+
+			for i := range 10 {
+				tok, err := vdc.SignJWS(cached, vdc.JWSHeader{Typ: "JWT"}, []byte(`{"n":`+string(rune('0'+i))+`}`))
+				if err != nil {
+					t.Fatalf("SignJWS(%d) failed: %v", i, err)
+				}
+				if _, err := vdc.VerifyJWS(cached.Public(), tok, vdc.JWSVerifyOptions{ExpectedTyp: "JWT"}); err != nil {
+					t.Fatalf("VerifyJWS(%d) failed: %v", i, err)
+				}
+			}
+			if got := cs.pubCalls.Load(); got != 1 {
+				t.Fatalf("Public() calls after 10 signatures = %d, want 1", got)
+			}
+
+			// Wrapping a CachedPublicKeySigner is idempotent and does not re-call inner.Public().
+			wrappedAgain, err := vdc.NewCachedPublicKeySigner(cached)
+			if err != nil {
+				t.Fatalf("re-wrapping CachedPublicKeySigner failed: %v", err)
+			}
+			if wrappedAgain != cached || cs.pubCalls.Load() != 1 {
+				t.Fatalf("re-wrap unexpected state: same=%v calls=%d", wrappedAgain == cached, cs.pubCalls.Load())
+			}
+		})
+	}
+
+	// P-384 must fail eagerly at NewCachedPublicKeySigner construction.
+	p384Priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(P384): %v", err)
+	}
+	if _, err := vdc.NewCachedPublicKeySigner(p384Priv); !errors.Is(err, vdc.ErrAlgDisallowed) || !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("P-384 signer error = %v, want ErrAlgDisallowed + ErrInvalidJWK", err)
+	}
+
+	// Nil and typed-nil signers must return ErrSignatureInvalid without panicking.
+	if _, err := vdc.NewCachedPublicKeySigner(nil); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("nil signer error = %v, want ErrSignatureInvalid", err)
+	}
+	var typedNil *vdc.CachedPublicKeySigner
+	if _, err := vdc.NewCachedPublicKeySigner(typedNil); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("typed-nil signer error = %v, want ErrSignatureInvalid", err)
+	}
+	if typedNil.Public() != nil || typedNil.Algorithm() != "" || typedNil.JWK() != nil {
+		t.Fatal("nil CachedPublicKeySigner getters should return zero values")
+	}
+	if _, err := typedNil.Sign(rand.Reader, make([]byte, 32), nil); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("nil CachedPublicKeySigner.Sign() error = %v, want ErrSignatureInvalid", err)
+	}
+}
+
+func TestIssueTypedMandatesAndVerifyAutonomous(t *testing.T) {
+	t.Parallel()
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	userSigner, err := vdc.NewCachedPublicKeySigner(userPriv)
+	if err != nil {
+		t.Fatalf("NewCachedPublicKeySigner(user): %v", err)
+	}
+	userJWK := userSigner.JWK()
+
+	_, agentPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey(agent): %v", err)
+	}
+	agentSigner, err := vdc.NewCachedPublicKeySigner(agentPriv)
+	if err != nil {
+		t.Fatalf("NewCachedPublicKeySigner(agent): %v", err)
+	}
+	agentJWK := agentSigner.JWK()
+
+	now := time.Unix(1750000000, 0)
+	iat := now.Unix()
+	nbf := now.Unix()
+	exp := now.Add(30 * time.Minute).Unix()
+	merchantID := "merchant.example.com"
+	checkoutPayload := []byte(`{"id":"chk_typed_1","total":{"amount_minor":14900,"currency":"USD"}}`)
+	checkoutHash, err := jcs.DigestSHA256Base64URL(checkoutPayload)
+	if err != nil {
+		t.Fatalf("DigestSHA256Base64URL(): %v", err)
+	}
+
+	oc, err := mandate.NewOpenCheckoutMandateBuilder().
+		MandateID("mnd_oc_typed").
+		Issuer("did:web:user.example").
+		Subject("agent:assistant").
+		MaxAmount(mandate.Money{AmountMinor: 20000, Currency: "USD"}).
+		AllowedMerchants(merchantID).
+		AllowedSKUs("SKU-1").
+		IssuedAt(iat).
+		NotBefore(nbf).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenCheckoutMandate Build(): %v", err)
+	}
+
+	// Missing HolderSigner in KeyBindingOptions must wrap ErrMissingKeyBinding.
+	if _, err := vdc.IssueOpenCheckoutMandate(userSigner, oc, vdc.MandateIssueOptions{
+		CNF: agentJWK,
+		KeyBinding: &vdc.KeyBindingOptions{
+			Audience: merchantID,
+			Nonce:    "nonce-typed",
+			IssuedAt: iat,
+		},
+	}); !errors.Is(err, vdc.ErrMissingKeyBinding) {
+		t.Fatalf("nil HolderSigner error = %v, want ErrMissingKeyBinding", err)
+	}
+
+	// Nil mandate must fail validation cleanly.
+	if _, err := vdc.IssueOpenCheckoutMandate(userSigner, nil, vdc.MandateIssueOptions{}); !errors.Is(err, mandate.ErrInvalidMandate) {
+		t.Fatalf("nil OpenCheckoutMandate error = %v, want ErrInvalidMandate", err)
+	}
+
+	openChkVDC, err := vdc.IssueOpenCheckoutMandate(userSigner, oc, vdc.MandateIssueOptions{
+		IncludeJWK:          true,
+		Audience:            merchantID,
+		SelectivelyDisclose: []string{"constraints"},
+		CNF:                 agentJWK,
+		KeyBinding: &vdc.KeyBindingOptions{
+			Audience:     merchantID,
+			Nonce:        "nonce-typed",
+			IssuedAt:     iat,
+			HolderSigner: agentSigner,
+		},
+	})
+	if err != nil {
+		t.Fatalf("IssueOpenCheckoutMandate() failed: %v", err)
+	}
+
+	parsedOC, err := vdc.ParseAndVerifySDJWT(openChkVDC, vdc.VerifySDJWTOptions{
+		IssuerKey:         userSigner.Public(),
+		Now:               now,
+		RequireKeyBinding: true,
+		ExpectedAudience:  merchantID,
+		ExpectedNonce:     "nonce-typed",
+	})
+	if err != nil {
+		t.Fatalf("ParseAndVerifySDJWT(openChk) failed: %v", err)
+	}
+	if parsedOC.Header.JWK == nil || !parsedOC.Header.JWK.Equal(userJWK) {
+		t.Fatalf("openChk Header.JWK = %+v, want %+v", parsedOC.Header.JWK, userJWK)
+	}
+	if parsedOC.Claims["jti"] != "mnd_oc_typed" ||
+		parsedOC.Claims["iss"] != "did:web:user.example" ||
+		parsedOC.Claims["sub"] != "agent:assistant" ||
+		parsedOC.Claims["aud"] != merchantID {
+		t.Fatalf("unexpected openChk registered claims: %+v", parsedOC.Claims)
+	}
+	if !parsedOC.CNF.Equal(agentJWK) {
+		t.Fatalf("openChk cnf = %+v, want %+v", parsedOC.CNF, agentJWK)
+	}
+
+	op, err := mandate.NewOpenPaymentMandateBuilder().
+		MandateID("mnd_op_typed").
+		Issuer("did:web:user.example").
+		Subject("agent:assistant").
+		PayerID("payer_typed").
+		MaxAmount(mandate.Money{AmountMinor: 20000, Currency: "USD"}).
+		AllowedMerchants(merchantID).
+		AllowedInstruments("card_1").
+		IssuedAt(iat).
+		NotBefore(nbf).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPaymentMandate Build(): %v", err)
+	}
+	openPayVDC, err := vdc.IssueOpenPaymentMandate(userSigner, op, vdc.MandateIssueOptions{
+		IncludeJWK:          true,
+		JTI:                 "jti_op_custom",
+		Issuer:              "https://wallet.example",
+		Subject:             "agent:override",
+		Audience:            merchantID,
+		SelectivelyDisclose: []string{"constraints", "payer_id"},
+		KeyBinding: &vdc.KeyBindingOptions{
+			Audience:     merchantID,
+			Nonce:        "nonce-typed",
+			IssuedAt:     iat,
+			HolderSigner: agentSigner,
+		},
+	})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandate() failed: %v", err)
+	}
+	parsedOP, err := vdc.ParseAndVerifySDJWT(openPayVDC, vdc.VerifySDJWTOptions{
+		IssuerKey:         userSigner.Public(),
+		Now:               now,
+		RequireKeyBinding: true,
+		ExpectedAudience:  merchantID,
+		ExpectedNonce:     "nonce-typed",
+	})
+	if err != nil {
+		t.Fatalf("ParseAndVerifySDJWT(openPay) failed: %v", err)
+	}
+	if parsedOP.Claims["jti"] != "jti_op_custom" ||
+		parsedOP.Claims["iss"] != "https://wallet.example" ||
+		parsedOP.Claims["sub"] != "agent:override" ||
+		!parsedOP.CNF.Equal(agentJWK) {
+		t.Fatalf("unexpected openPay overrides: claims=%+v cnf=%+v", parsedOP.Claims, parsedOP.CNF)
+	}
+
+	cc, err := mandate.NewClosedCheckoutMandateBuilder().
+		MandateID("mnd_cc_typed").
+		CheckoutID("chk_typed_1").
+		MerchantID(merchantID).
+		CheckoutHash(checkoutHash).
+		OpenCheckoutMandateHash(vdc.DigestToken(openChkVDC)).
+		Total(mandate.Money{AmountMinor: 14900, Currency: "USD"}).
+		AddLineItem(mandate.LineItem{
+			SKU:       "SKU-1",
+			Quantity:  1,
+			UnitPrice: mandate.Money{AmountMinor: 14900, Currency: "USD"},
+		}).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("ClosedCheckoutMandate Build(): %v", err)
+	}
+	closedChkVDC, err := vdc.IssueClosedCheckoutMandate(agentSigner, cc, vdc.MandateIssueOptions{
+		IncludeJWK: true,
+	})
+	if err != nil {
+		t.Fatalf("IssueClosedCheckoutMandate() failed: %v", err)
+	}
+	parsedCC, err := vdc.ParseAndVerifySDJWT(closedChkVDC, vdc.VerifySDJWTOptions{
+		IssuerKey: agentSigner.Public(),
+		Now:       now,
+	})
+	if err != nil {
+		t.Fatalf("ParseAndVerifySDJWT(closedChk) failed: %v", err)
+	}
+	if _, hasIAT := parsedCC.Claims["iat"]; hasIAT {
+		t.Fatal("iat should be omitted when IssuedAt == 0")
+	}
+	if _, hasNBF := parsedCC.Claims["nbf"]; hasNBF {
+		t.Fatal("nbf should be omitted when NotBefore == 0")
+	}
+	if _, hasISS := parsedCC.Claims["iss"]; hasISS {
+		t.Fatal("iss should be omitted on closed mandate when opts.Issuer is empty")
+	}
+	if _, hasSUB := parsedCC.Claims["sub"]; hasSUB {
+		t.Fatal("sub should be omitted on closed mandate when opts.Subject is empty")
+	}
+	if _, hasAUD := parsedCC.Claims["aud"]; hasAUD {
+		t.Fatal("aud should be omitted when opts.Audience is empty")
+	}
+
+	cp, err := mandate.NewClosedPaymentMandateBuilder().
+		MandateID("mnd_cp_typed").
+		MerchantID(merchantID).
+		CheckoutMandateHash(vdc.DigestToken(closedChkVDC)).
+		OpenPaymentMandateHash(vdc.DigestToken(openPayVDC)).
+		Amount(mandate.Money{AmountMinor: 14900, Currency: "USD"}).
+		Instrument(mandate.PaymentInstrument{ID: "card_1", Type: "card", Last4: "4242"}).
+		IssuedAt(iat).
+		NotBefore(nbf).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("ClosedPaymentMandate Build(): %v", err)
+	}
+	closedPayVDC, err := vdc.IssueClosedPaymentMandate(agentSigner, cp, vdc.MandateIssueOptions{
+		IncludeJWK: true,
+	})
+	if err != nil {
+		t.Fatalf("IssueClosedPaymentMandate() failed: %v", err)
+	}
+
+	summary, err := verify.VerifyAutonomous(verify.AutonomousInput{
+		OpenCheckoutVDC:    openChkVDC,
+		OpenPaymentVDC:     openPayVDC,
+		ClosedCheckoutVDC:  closedChkVDC,
+		ClosedPaymentVDC:   closedPayVDC,
+		CheckoutPayload:    checkoutPayload,
+		UserPublicKey:      userJWK,
+		AgentPublicKey:     agentJWK,
+		ExpectedMerchantID: merchantID,
+		ExpectedAudience:   merchantID,
+		ExpectedNonce:      "nonce-typed",
+	}, verify.VerifyOptions{
+		Clock: func() time.Time { return now.Add(30 * time.Second) },
+	})
+	if err != nil {
+		t.Fatalf("VerifyAutonomous() failed: %v", err)
+	}
+	if summary.ClosedCheckoutMandateID != "mnd_cc_typed" || summary.OpenPaymentJTI != "jti_op_custom" {
+		t.Fatalf("unexpected VerifiedSummary: %+v", summary)
+	}
+
+	// Nil/invalid mandate inputs for the other 3 Issue*Mandate helpers.
+	if _, err := vdc.IssueOpenPaymentMandate(userSigner, nil, vdc.MandateIssueOptions{}); !errors.Is(err, mandate.ErrInvalidMandate) {
+		t.Fatalf("nil OpenPaymentMandate = %v, want ErrInvalidMandate", err)
+	}
+	if _, err := vdc.IssueClosedCheckoutMandate(agentSigner, nil, vdc.MandateIssueOptions{}); !errors.Is(err, mandate.ErrInvalidMandate) {
+		t.Fatalf("nil ClosedCheckoutMandate = %v, want ErrInvalidMandate", err)
+	}
+	if _, err := vdc.IssueClosedPaymentMandate(agentSigner, nil, vdc.MandateIssueOptions{}); !errors.Is(err, mandate.ErrInvalidMandate) {
+		t.Fatalf("nil ClosedPaymentMandate = %v, want ErrInvalidMandate", err)
+	}
+}
+
+func TestJWKAndJWSErrorPaths(t *testing.T) {
+	t.Parallel()
+
+	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(P256): %v", err)
+	}
+	edPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+
+	if _, err := vdc.JWKFromPublicKey((*ecdsa.PublicKey)(nil)); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("nil *ecdsa.PublicKey: %v", err)
+	}
+	if _, err := vdc.JWKFromPublicKey(ed25519.PublicKey([]byte{1, 2, 3})); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("short ed25519 key: %v", err)
+	}
+	if _, err := vdc.JWKFromPublicKey("not-a-key"); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("unsupported key type: %v", err)
+	}
+
+	var nilJWK *vdc.JWK
+	if _, err := nilJWK.PublicKey(); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("nilJWK.PublicKey: %v", err)
+	}
+	if _, err := nilJWK.Algorithm(); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("nilJWK.Algorithm: %v", err)
+	}
+	if nilJWK.Equal(&vdc.JWK{}) {
+		t.Fatal("nilJWK.Equal should be false")
+	}
+
+	p256JWK, _ := vdc.JWKFromPublicKey(&p256.PublicKey)
+	edJWK, _ := vdc.JWKFromPublicKey(edPub)
+	if p256JWK.Equal(edJWK) {
+		t.Fatal("P-256 JWK should not equal Ed25519 JWK")
+	}
+	otherEd := *edJWK
+	otherEd.X = "AAAA"
+	if edJWK.Equal(&otherEd) {
+		t.Fatal("different Ed25519 X should not be equal")
+	}
+	badOKP := *edJWK
+	badOKP.Y = "unexpected"
+	if _, err := badOKP.PublicKey(); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("OKP with Y should fail: %v", err)
+	}
+	badCoords := &vdc.JWK{Kty: "EC", Crv: "P-256", X: "bad=b64", Y: p256JWK.Y}
+	if _, err := badCoords.PublicKey(); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("bad P-256 X: %v", err)
+	}
+	badY := &vdc.JWK{Kty: "EC", Crv: "P-256", X: p256JWK.X, Y: "short"}
+	if _, err := badY.PublicKey(); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("bad P-256 Y: %v", err)
+	}
+	unsupportedJWK := &vdc.JWK{Kty: "RSA", Crv: "RS256", X: "abc"}
+	if _, err := unsupportedJWK.Algorithm(); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("unsupported Algorithm: %v", err)
+	}
+	if _, err := unsupportedJWK.Thumbprint(); !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("unsupported Thumbprint: %v", err)
+	}
+
+	// JWS / Detached JWS / DER error branches.
+	if _, err := vdc.SignJWS(nil, vdc.JWSHeader{}, []byte(`{}`)); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("SignJWS(nil): %v", err)
+	}
+	if _, err := vdc.SignDetachedJWS(nil, vdc.JWSHeader{}, []byte(`{}`)); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("SignDetachedJWS(nil): %v", err)
+	}
+	if _, err := vdc.VerifyJWS(&p256.PublicKey, "only.two", vdc.JWSVerifyOptions{}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("2-part JWS: %v", err)
+	}
+	if _, err := vdc.VerifyJWS(&p256.PublicKey, ".e30.sig", vdc.JWSVerifyOptions{}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("empty hdr JWS: %v", err)
+	}
+	if _, err := vdc.VerifyDetachedJWS(&p256.PublicKey, "hdr.nonempty.sig", []byte("x"), vdc.JWSVerifyOptions{}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("nonempty detached payload: %v", err)
+	}
+	if _, err := vdc.VerifyDetachedJWS(&p256.PublicKey, "..sig", []byte("x"), vdc.JWSVerifyOptions{}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("empty detached header: %v", err)
+	}
+	tok, _ := vdc.SignJWS(p256, vdc.JWSHeader{Typ: "JWT"}, []byte(`{"a":1}`))
+	if _, err := vdc.VerifyJWS(nil, tok, vdc.JWSVerifyOptions{}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("nil pub without AllowEmbeddedJWK: %v", err)
+	}
+	if _, err := vdc.ES256DERToP1363([]byte{0x01, 0x02}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("bad DER: %v", err)
+	}
+	if _, err := vdc.ES256P1363ToDER([]byte{1, 2, 3}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("bad P1363 length: %v", err)
+	}
+	if _, err := vdc.ES256P1363ToDER(make([]byte, 64)); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("all-zero P1363: %v", err)
 	}
 }

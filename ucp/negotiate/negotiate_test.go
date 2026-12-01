@@ -1,12 +1,14 @@
 package negotiate
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 )
 
 func makeProfile(caps ...discovery.Capability) *discovery.Profile {
@@ -149,5 +151,163 @@ func TestAP2SessionSecurityLock(t *testing.T) {
 	}
 	if err := EnforceSessionLock(prev, nextDowngraded); !errors.Is(err, ErrAP2SessionLockViolation) {
 		t.Fatalf("EnforceSessionLock(downgrade) err = %v, want ErrAP2SessionLockViolation", err)
+	}
+}
+
+type negCtxKey struct{}
+
+type negSpanHookSpy struct {
+	telemetry.NopHook
+	events  []telemetry.NegotiateEvent
+	started bool
+}
+
+func (s *negSpanHookSpy) StartNegotiate(ctx context.Context, _, _ string) (context.Context, func(telemetry.NegotiateEvent)) {
+	s.started = true
+	return context.WithValue(ctx, negCtxKey{}, "neg-span"), func(ev telemetry.NegotiateEvent) {
+		s.events = append(s.events, ev)
+	}
+}
+
+func (s *negSpanHookSpy) StartDiscovery(ctx context.Context, _ string) (context.Context, func(telemetry.DiscoveryEvent)) {
+	return ctx, func(telemetry.DiscoveryEvent) {}
+}
+
+func (s *negSpanHookSpy) StartTransportCall(ctx context.Context, _, _, _ string) (context.Context, func(telemetry.TransportEvent)) {
+	return ctx, func(telemetry.TransportEvent) {}
+}
+
+func (s *negSpanHookSpy) StartWebhook(ctx context.Context, _, _ string) (context.Context, func(telemetry.WebhookEvent)) {
+	return ctx, func(telemetry.WebhookEvent) {}
+}
+
+func (s *negSpanHookSpy) StartAP2Bridge(ctx context.Context, _, _ string) (context.Context, func(telemetry.AP2BridgeEvent)) {
+	return ctx, func(telemetry.AP2BridgeEvent) {}
+}
+
+func TestIntersectMultiContextCapabilityKeyAndExtends(t *testing.T) {
+	const vNew = "2026-11-15"
+	const vOld = "2026-08-25"
+
+	srvNew := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: vNew,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCheckoutID, Version: vNew},
+				// Extension shares version vNew and falls back across versions if parent is vOld.
+				{Name: schema.DiscountExtensionID, Version: vNew, Extends: []string{schema.CapabilityCheckoutID}},
+				{Name: schema.LoyaltyExtensionID, Version: vOld, Extends: []string{schema.CapabilityCheckoutID}},
+			},
+		},
+	}
+	srvOld := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: vOld,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCheckoutID, Version: vOld},
+				{Name: schema.DiscountExtensionID, Version: vOld, Extends: []string{schema.CapabilityCheckoutID}},
+			},
+		},
+	}
+
+	// Agent declares both vNew and vOld entries for the same capability name;
+	// CapabilityKey{Name, Version} must prevent map key collisions.
+	agentMulti := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: vOld,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCheckoutID, Version: vNew},
+				{Name: schema.CapabilityCheckoutID, Version: vOld},
+				{Name: schema.DiscountExtensionID, Version: vNew, Extends: []string{schema.CapabilityCheckoutID}},
+				{Name: schema.DiscountExtensionID, Version: vOld, Extends: []string{schema.CapabilityCheckoutID}},
+				{Name: schema.LoyaltyExtensionID, Version: vOld, Extends: []string{schema.CapabilityCheckoutID}},
+			},
+		},
+	}
+
+	hook := &negSpanHookSpy{}
+
+	// 1. Default selection uses agent.UCP.Version ("2026-08-25").
+	sessOld, err := IntersectMultiContext(
+		t.Context(),
+		[]*discovery.Profile{srvNew, srvOld},
+		agentMulti,
+		WithTelemetryHook(hook),
+		WithMerchantURL("https://user:pass@merchant.example"),
+		WithAgentProfileURL("https://agent.example/profile"),
+	)
+	if err != nil {
+		t.Fatalf("IntersectMultiContext(vOld): %v", err)
+	}
+	if sessOld.Version != vOld {
+		t.Fatalf("sessOld.Version = %q, want %q", sessOld.Version, vOld)
+	}
+	if !sessOld.HasCapability(schema.DiscountExtensionID) || sessOld.CapabilityMap[schema.DiscountExtensionID].Version != vOld {
+		t.Fatalf("expected vOld discount capability in CapabilityMap: %+v", sessOld.CapabilityMap)
+	}
+	if !hook.started || len(hook.events) != 1 || hook.events[0].SpecVersion != vOld || hook.events[0].MerchantURL != "https://merchant.example" {
+		t.Fatalf("unexpected StartNegotiate telemetry: started=%v events=%+v", hook.started, hook.events)
+	}
+
+	// 2. WithRequestedVersion overrides agent.UCP.Version to select vNew ("2026-11-15").
+	sessNew, err := IntersectMultiContext(
+		t.Context(),
+		[]*discovery.Profile{srvNew, srvOld},
+		agentMulti,
+		WithRequestedVersion(vNew),
+		WithTelemetryHook(hook),
+	)
+	if err != nil {
+		t.Fatalf("IntersectMultiContext(WithRequestedVersion vNew): %v", err)
+	}
+	if sessNew.Version != vNew {
+		t.Fatalf("sessNew.Version = %q, want %q", sessNew.Version, vNew)
+	}
+	if !sessNew.HasCapability(schema.DiscountExtensionID) || sessNew.CapabilityMap[schema.DiscountExtensionID].Version != vNew {
+		t.Fatalf("expected vNew discount capability in CapabilityMap: %+v", sessNew.CapabilityMap)
+	}
+	// Loyalty (vOld) extends Checkout (active at vNew) via cross-version parent fallback.
+	if !sessNew.HasCapability(schema.LoyaltyExtensionID) {
+		t.Fatalf("expected loyalty extension via cross-version parent resolution: %+v", sessNew.Capabilities)
+	}
+
+	// 3. Unsupported requested version fails with ErrVersionMismatch.
+	if _, err := IntersectMultiContext(
+		t.Context(),
+		[]*discovery.Profile{srvNew, srvOld},
+		agentMulti,
+		WithRequestedVersion("2025-01-01"),
+	); !errors.Is(err, ErrVersionMismatch) {
+		t.Fatalf("IntersectMultiContext(unsupported) err = %v, want ErrVersionMismatch", err)
+	}
+}
+
+func TestEnforceSessionLockStrict(t *testing.T) {
+	ap2Sess := &NegotiatedSession{
+		Version:       schema.SpecVersion,
+		AP2Locked:     true,
+		CapabilityMap: map[string]discovery.Capability{schema.AP2MandateExtensionID: {Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion}},
+	}
+	noAP2Sess := &NegotiatedSession{
+		Version:       schema.SpecVersion,
+		AP2Locked:     false,
+		CapabilityMap: map[string]discovery.Capability{schema.CapabilityCheckoutID: {Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion}},
+	}
+
+	// Unknown prior state with AP2-capable current session must fail closed with ErrAP2SessionStateUnknown.
+	if err := EnforceSessionLockStrict(nil, false, ap2Sess); !errors.Is(err, ErrAP2SessionStateUnknown) {
+		t.Fatalf("EnforceSessionLockStrict(nil, false, ap2) err = %v, want ErrAP2SessionStateUnknown", err)
+	}
+	// Unknown prior state without AP2 capabilities is allowed.
+	if err := EnforceSessionLockStrict(nil, false, noAP2Sess); err != nil {
+		t.Fatalf("EnforceSessionLockStrict(nil, false, noAP2) err = %v", err)
+	}
+	// Known prior AP2-locked state rejects downgrade with ErrAP2SessionLockViolation.
+	if err := EnforceSessionLockStrict(ap2Sess, true, noAP2Sess); !errors.Is(err, ErrAP2SessionLockViolation) {
+		t.Fatalf("EnforceSessionLockStrict(ap2, true, noAP2) err = %v, want ErrAP2SessionLockViolation", err)
+	}
+	// Known prior AP2-locked state allows continuing with AP2.
+	if err := EnforceSessionLockStrict(ap2Sess, true, ap2Sess); err != nil {
+		t.Fatalf("EnforceSessionLockStrict(ap2, true, ap2) err = %v", err)
 	}
 }

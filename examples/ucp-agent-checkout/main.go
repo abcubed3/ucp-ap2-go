@@ -1,37 +1,36 @@
-// Command ucp-agent-checkout demonstrates an autonomous UCP 2026-08-25 + AP2 v0.2
-// shopping agent performing cached /.well-known/ucp discovery (with ETag
-// revalidation), capability + Discounts/Loyalty negotiation, cart-to-checkout
+// Command ucp-agent-checkout runs an autonomous UCP 2026-08-25 + AP2 v0.2
+// shopping agent against a live merchant server (defaulting to
+// http://127.0.0.1:8080), performing cached /.well-known/ucp discovery (with
+// ETag revalidation), capability + Discounts/Loyalty negotiation, cart-to-checkout
 // conversion, VerifyMerchantAuthorization, AP2 Autonomous Open->Closed Mandate
-// completion, CheckoutReceipt/PaymentReceipt verification, signed order.created
-// webhook acknowledgment, and OpenTelemetry span/metric recording.
+// completion, CheckoutReceipt/PaymentReceipt verification, bounded-wait signed
+// order.created webhook receipt, and OpenTelemetry stdout export.
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
-	"io"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/examples/agent"
 	"github.com/abcubed3/ucp-ap2-go/examples/merchant"
-	"github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func main() {
@@ -42,8 +41,26 @@ func main() {
 }
 
 func run(ctx context.Context) error {
-	transportFlag := flag.String("transport", "both", "Transport to execute: rest, mcp, or both")
+	var (
+		merchantFlag   = flag.String("merchant", "http://"+merchant.DefaultLoopbackAddr, "Target merchant base URL")
+		merchantIDFlag = flag.String("merchant-id", "", "Expected AP2 merchant ID (defaults to -merchant)")
+		listenFlag     = flag.String("listen", "127.0.0.1:0", "Local loopback listen address for agent profile & webhook receiver")
+		transportFlag  = flag.String("transport", "both", "Transport to execute: rest, mcp, or both")
+		webhookWait    = flag.Duration("webhook-wait", 5*time.Second, "Bounded wait duration for inbound order.created webhooks")
+	)
 	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	merchantURL := strings.TrimSuffix(strings.TrimSpace(*merchantFlag), "/")
+	if merchantURL == "" {
+		return errors.New("-merchant is required")
+	}
+	merchantID := strings.TrimSpace(*merchantIDFlag)
+	if merchantID == "" {
+		merchantID = merchantURL
+	}
 
 	var kinds []transport.TransportKind
 	switch *transportFlag {
@@ -57,39 +74,33 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("unsupported -transport %q (expected rest, mcp, or both)", *transportFlag)
 	}
 
-	const (
-		merchantURL = "https://merchant.example"
-		agentURL    = "https://agent.example"
-	)
-
-	spanExporter := tracetest.NewInMemoryExporter()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExporter))
+	traceExp, err := stdouttrace.New(stdouttrace.WithWriter(os.Stdout))
+	if err != nil {
+		return fmt.Errorf("initializing stdout trace exporter: %w", err)
+	}
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(traceExp))
 	defer func() { _ = tp.Shutdown(context.Background()) }()
 
 	metricReader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
 	defer func() { _ = mp.Shutdown(context.Background()) }()
 
-	ap2Obs := ap2otel.NewObserver(
-		ap2otel.WithTracerProvider(tp),
-		ap2otel.WithMeterProvider(mp),
-	)
 	ucpHook := ucpotel.NewHook(
 		ucpotel.WithTracerProvider(tp),
 		ucpotel.WithMeterProvider(mp),
 	)
 
-	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return fmt.Errorf("generating user key: %w", err)
-	}
-	userJWK, err := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+	userPriv, _, err := merchant.DemoUserKey()
 	if err != nil {
 		return err
 	}
 
-	router := &hostRouter{hosts: make(map[string]http.Handler)}
-	httpClient := &http.Client{Transport: router}
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(ctx, "tcp", *listenFlag)
+	if err != nil {
+		return fmt.Errorf("listening on %s: %w", *listenFlag, err)
+	}
+	agentURL := "http://" + ln.Addr().String()
 
 	var discMu sync.Mutex
 	discNow := time.Now().UTC().Add(-65 * time.Second)
@@ -101,34 +112,29 @@ func run(ctx context.Context) error {
 
 	runner, err := agent.NewRunner(
 		agent.WithBaseURL(agentURL),
-		agent.WithHTTPClient(httpClient),
+		agent.WithAllowInsecureLoopback(true),
 		agent.WithUCPHook(ucpHook),
 		agent.WithDiscoveryClock(discClock),
 	)
 	if err != nil {
+		_ = ln.Close()
 		return err
 	}
 
-	mFetcher := discovery.NewFetcher(
-		discovery.WithHTTPClient(httpClient),
-		discovery.WithTelemetryHook(ucpHook),
-	)
-	mSrv, err := merchant.NewServer(
-		merchant.WithBaseURL(merchantURL),
-		merchant.WithUserPublicKey(userJWK),
-		merchant.WithAgentPublicKey(runner.AP2PublicJWK()),
-		merchant.WithProfileFetcher(mFetcher),
-		merchant.WithHTTPClient(httpClient),
-		merchant.WithAP2Observer(ap2Obs),
-		merchant.WithUCPHook(ucpHook),
-		merchant.WithRequireSignatures(true),
-	)
-	if err != nil {
-		return err
+	agentHTTP := &http.Server{
+		Handler:           runner,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
 	}
-
-	router.hosts["merchant.example"] = mSrv
-	router.hosts["agent.example"] = runner
+	go func() {
+		_ = agentHTTP.Serve(ln)
+	}()
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = agentHTTP.Shutdown(shutdownCtx)
+	}()
 
 	now := time.Now().UTC()
 	delegated, err := agent.DelegateOpenMandates(userPriv, runner.AP2PublicJWK(), agent.DelegationRequest{
@@ -136,7 +142,7 @@ func run(ctx context.Context) error {
 		Subject:            "agent:autonomous-shopper",
 		PayerID:            "usr_alice_01",
 		MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
-		AllowedMerchants:   []string{mSrv.MerchantID()},
+		AllowedMerchants:   []string{merchantID},
 		AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 		AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
 		IssuedAt:           now.Unix(),
@@ -149,15 +155,14 @@ func run(ctx context.Context) error {
 
 	for i, kind := range kinds {
 		res, err := runner.RunAutonomousCheckout(ctx, agent.CheckoutConfig{
-			MerchantURL:        merchantURL,
-			MerchantID:         mSrv.MerchantID(),
-			Transport:          kind,
-			OpenCheckoutVDC:    delegated.OpenCheckoutVDC,
-			OpenPaymentVDC:     delegated.OpenPaymentVDC,
-			ProcessorPublicKey: mSrv.ProcessorPublicKey(),
-			ItemID:             "sku_espresso",
-			Quantity:           4,
-			DiscountCodes:      []string{"SAVE10"},
+			MerchantURL:     merchantURL,
+			MerchantID:      merchantID,
+			Transport:       kind,
+			OpenCheckoutVDC: delegated.OpenCheckoutVDC,
+			OpenPaymentVDC:  delegated.OpenPaymentVDC,
+			ItemID:          "sku_espresso",
+			Quantity:        4,
+			DiscountCodes:   []string{"SAVE10"},
 			BeforeRevalidate: func() {
 				if i == 0 {
 					discMu.Lock()
@@ -171,7 +176,7 @@ func run(ctx context.Context) error {
 		}
 
 		fmt.Printf(
-			"Completed [%s] checkout=%s order=%s total=%d %s loyalty_earned=%d receipt_txn=%s well_known_hits=%d webhooks=%d\n",
+			"Completed [%s] checkout=%s order=%s total=%d %s loyalty_earned=%d receipt_txn=%s\n",
 			kind,
 			res.CompletedCheckout.ID,
 			res.CompletedCheckout.Order.ID,
@@ -179,55 +184,27 @@ func run(ctx context.Context) error {
 			res.VerifiedReceipts.Checkout.Total.Currency,
 			res.CompletedCheckout.Loyalty.PointsEarned,
 			res.VerifiedReceipts.Payment.TransactionID,
-			mSrv.WellKnownHits(),
-			len(runner.ReceivedWebhooks()),
 		)
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, *webhookWait)
+	events, waitErr := runner.WaitForWebhooks(waitCtx, len(kinds))
+	waitCancel()
+	if waitErr != nil {
+		return fmt.Errorf("waiting for %d order.created webhooks (received %d): %w", len(kinds), len(events), waitErr)
+	}
+	for _, ev := range events {
+		fmt.Printf("Webhook received: event_id=%s type=%s order=%s checkout=%s\n",
+			ev.EventID, ev.EventType, ev.OrderID, ev.CheckoutID)
 	}
 
 	var rm metricdata.ResourceMetrics
 	if err := metricReader.Collect(ctx, &rm); err != nil {
 		return fmt.Errorf("collecting OpenTelemetry metrics: %w", err)
 	}
-	fmt.Printf("Telemetry recorded: spans=%d scope_metrics=%d\n", len(spanExporter.GetSpans()), len(rm.ScopeMetrics))
+	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"otel_metrics_scopes": len(rm.ScopeMetrics),
+		"webhooks_received":   len(events),
+	})
 	return nil
 }
-
-type hostRouter struct {
-	hosts map[string]http.Handler
-}
-
-func (hr *hostRouter) RoundTrip(req *http.Request) (*http.Response, error) {
-	h, ok := hr.hosts[req.URL.Host]
-	if !ok {
-		return nil, fmt.Errorf("no handler registered for host %q", req.URL.Host)
-	}
-	cloned := req.Clone(req.Context())
-	if cloned.Host == "" {
-		cloned.Host = req.URL.Host
-	}
-	if cloned.RequestURI == "" {
-		cloned.RequestURI = req.URL.RequestURI()
-	}
-	rec := &responseRecorder{
-		header: make(http.Header),
-		status: http.StatusOK,
-	}
-	h.ServeHTTP(rec, cloned)
-	return &http.Response{
-		StatusCode: rec.status,
-		Status:     fmt.Sprintf("%d %s", rec.status, http.StatusText(rec.status)),
-		Header:     rec.header.Clone(),
-		Body:       io.NopCloser(bytes.NewReader(rec.body.Bytes())),
-		Request:    cloned,
-	}, nil
-}
-
-type responseRecorder struct {
-	header http.Header
-	status int
-	body   bytes.Buffer
-}
-
-func (r *responseRecorder) Header() http.Header         { return r.header }
-func (r *responseRecorder) WriteHeader(statusCode int)  { r.status = statusCode }
-func (r *responseRecorder) Write(p []byte) (int, error) { return r.body.Write(p) }

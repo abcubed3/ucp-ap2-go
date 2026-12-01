@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 )
 
 func sampleValidProfile(version string) Profile {
@@ -362,4 +364,333 @@ func TestResponseBodyLimitEnforced(t *testing.T) {
 	if _, err := f.FetchProfile(t.Context(), "https://merchant.example"); !errors.Is(err, ErrResponseTooLarge) {
 		t.Fatalf("FetchProfile(oversize) err = %v, want ErrResponseTooLarge", err)
 	}
+}
+
+func TestLoopbackURLValidationAndActionableErrors(t *testing.T) {
+	loopbackOpts := URLValidationOptions{AllowInsecureLoopback: true}
+
+	for _, valid := range []string{
+		"http://127.0.0.1:8080/ucp",
+		"http://localhost:8080/ucp",
+		"http://[::1]:8080/ucp",
+	} {
+		if _, err := ValidateEndpointURLWithOptions(valid, loopbackOpts); err != nil {
+			t.Fatalf("ValidateEndpointURLWithOptions(%q, loopback=true) err = %v", valid, err)
+		}
+		if _, err := ValidateContinueURLWithOptions(valid+"?step=1", loopbackOpts); err != nil {
+			t.Fatalf("ValidateContinueURLWithOptions(%q, loopback=true) err = %v", valid, err)
+		}
+		if _, err := EndpointURLWithOptions(valid, loopbackOpts); err != nil {
+			t.Fatalf("EndpointURLWithOptions(%q, loopback=true) err = %v", valid, err)
+		}
+	}
+
+	// Non-loopback HTTP targets must still be rejected even when AllowInsecureLoopback is true.
+	for _, rejected := range []string{
+		"http://10.0.0.1:8080/ucp",
+		"http://192.168.1.50:8080/ucp",
+		"http://merchant.example.com/ucp",
+	} {
+		_, err := ValidateEndpointURLWithOptions(rejected, loopbackOpts)
+		if !errors.Is(err, ErrInsecureScheme) {
+			t.Fatalf("ValidateEndpointURLWithOptions(%q, loopback=true) err = %v, want ErrInsecureScheme", rejected, err)
+		}
+		if !strings.Contains(err.Error(), "WithAllowInsecureLoopback(true)") {
+			t.Fatalf("error %q should mention WithAllowInsecureLoopback(true)", err.Error())
+		}
+	}
+
+	// Default strict HTTPS rejection must guide callers to WithAllowInsecureLoopback(true).
+	_, strictErr := ValidateHTTPSURL("http://127.0.0.1:8080/ucp")
+	if !errors.Is(strictErr, ErrInsecureScheme) || !strings.Contains(strictErr.Error(), "WithAllowInsecureLoopback(true)") {
+		t.Fatalf("ValidateHTTPSURL(loopback) err = %v, want ErrInsecureScheme naming WithAllowInsecureLoopback(true)", strictErr)
+	}
+
+	// SSRF dial control errors must name WithAllowInsecureLoopback(true) / WithAllowPrivateNetworks(true).
+	if err := SSRFDialControl("tcp", "127.0.0.1:443", nil); !errors.Is(err, ErrSSRFBlocked) || !strings.Contains(err.Error(), "WithAllowInsecureLoopback(true)") {
+		t.Fatalf("SSRFDialControl(loopback) err = %v, want ErrSSRFBlocked naming WithAllowInsecureLoopback(true)", err)
+	}
+	if err := SSRFDialControl("tcp", "10.0.0.1:443", nil); !errors.Is(err, ErrSSRFBlocked) || !strings.Contains(err.Error(), "WithAllowPrivateNetworks(true)") {
+		t.Fatalf("SSRFDialControl(10.0.0.1) err = %v, want ErrSSRFBlocked naming WithAllowPrivateNetworks(true)", err)
+	}
+	if err := loopbackOnlyDialControl("tcp", "127.0.0.1:8080", nil); err != nil {
+		t.Fatalf("loopbackOnlyDialControl(127.0.0.1) err = %v", err)
+	}
+	if err := loopbackOnlyDialControl("tcp", "10.0.0.1:8080", nil); !errors.Is(err, ErrSSRFBlocked) || !strings.Contains(err.Error(), "WithAllowPrivateNetworks(true)") {
+		t.Fatalf("loopbackOnlyDialControl(10.0.0.1) err = %v, want ErrSSRFBlocked naming WithAllowPrivateNetworks(true)", err)
+	}
+
+	// VerifyProfileAuthoritiesWithOptions allows loopback endpoints/continue_url while keeping authority URLs HTTPS-only.
+	prof := sampleValidProfile("2026-08-25")
+	svc := prof.UCP.Services["dev.ucp.shopping"]
+	svc.REST.Endpoint = "http://127.0.0.1:8080/ucp"
+	svc.REST.ContinueURL = "http://localhost:8080/continue"
+	prof.UCP.Services["dev.ucp.shopping"] = svc
+
+	if err := VerifyProfileAuthorities(&prof); !errors.Is(err, ErrInsecureScheme) {
+		t.Fatalf("VerifyProfileAuthorities(loopback endpoint) err = %v, want ErrInsecureScheme", err)
+	}
+	if err := VerifyProfileAuthoritiesWithOptions(&prof, loopbackOpts); err != nil {
+		t.Fatalf("VerifyProfileAuthoritiesWithOptions(loopback) err = %v", err)
+	}
+	svc.Spec = "http://localhost:8080/spec"
+	prof.UCP.Services["dev.ucp.shopping"] = svc
+	if err := VerifyProfileAuthoritiesWithOptions(&prof, loopbackOpts); !errors.Is(err, ErrAuthorityMismatch) {
+		t.Fatalf("VerifyProfileAuthoritiesWithOptions(http spec) err = %v, want ErrAuthorityMismatch", err)
+	}
+}
+
+func TestScrubURLForTelemetry(t *testing.T) {
+	if got := ScrubURLForTelemetry(""); got != "" {
+		t.Fatalf("ScrubURLForTelemetry(\"\") = %q", got)
+	}
+	if got := ScrubURLForTelemetry("https://secret:pass@merchant.example.com/ucp?a=1"); got != "https://merchant.example.com/ucp?a=1" {
+		t.Fatalf("ScrubURLForTelemetry(userinfo) = %q", got)
+	}
+	if got := ScrubURLForTelemetry("https://user:pass@bad host/ucp"); got != "https://bad host/ucp" {
+		t.Fatalf("ScrubURLForTelemetry(malformed userinfo) = %q", got)
+	}
+	longURL := "https://merchant.example.com/" + strings.Repeat("a", 600)
+	scrubbed := ScrubURLForTelemetry(longURL)
+	if len(scrubbed) != 512 {
+		t.Fatalf("len(ScrubURLForTelemetry(long)) = %d, want 512", len(scrubbed))
+	}
+}
+
+type discoverySpanHookSpy struct {
+	telemetry.NopHook
+	mu       sync.Mutex
+	events   []telemetry.DiscoveryEvent
+	injected atomic.Int32
+}
+
+type discCtxKey struct{}
+
+func (s *discoverySpanHookSpy) StartDiscovery(ctx context.Context, _ string) (context.Context, func(telemetry.DiscoveryEvent)) {
+	return context.WithValue(ctx, discCtxKey{}, "active"), func(ev telemetry.DiscoveryEvent) {
+		s.mu.Lock()
+		s.events = append(s.events, ev)
+		s.mu.Unlock()
+	}
+}
+
+func (s *discoverySpanHookSpy) StartNegotiate(ctx context.Context, _, _ string) (context.Context, func(telemetry.NegotiateEvent)) {
+	return ctx, func(telemetry.NegotiateEvent) {}
+}
+
+func (s *discoverySpanHookSpy) StartTransportCall(ctx context.Context, _, _, _ string) (context.Context, func(telemetry.TransportEvent)) {
+	return ctx, func(telemetry.TransportEvent) {}
+}
+
+func (s *discoverySpanHookSpy) StartWebhook(ctx context.Context, _, _ string) (context.Context, func(telemetry.WebhookEvent)) {
+	return ctx, func(telemetry.WebhookEvent) {}
+}
+
+func (s *discoverySpanHookSpy) StartAP2Bridge(ctx context.Context, _, _ string) (context.Context, func(telemetry.AP2BridgeEvent)) {
+	return ctx, func(telemetry.AP2BridgeEvent) {}
+}
+
+func (s *discoverySpanHookSpy) ExtractHTTP(ctx context.Context, _ http.Header) context.Context {
+	return ctx
+}
+
+func (s *discoverySpanHookSpy) InjectHTTP(ctx context.Context, h http.Header) {
+	if ctx.Value(discCtxKey{}) == "active" {
+		s.injected.Add(1)
+		h.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	}
+}
+
+func (s *discoverySpanHookSpy) ExtractMeta(ctx context.Context, _ map[string]any) context.Context {
+	return ctx
+}
+
+func (s *discoverySpanHookSpy) InjectMeta(context.Context, map[string]any) {}
+
+func TestFetcherLoopbackAndTelemetrySpanPropagation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hook := &discoverySpanHookSpy{}
+		var seenTraceparent atomic.Value
+
+		const loopbackBase = "http://127.0.0.1:8080"
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenTraceparent.Store(r.Header.Get("traceparent"))
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "max-age=60")
+			prof := sampleValidProfile("2026-08-25")
+			svc := prof.UCP.Services["dev.ucp.shopping"]
+			svc.REST.Endpoint = loopbackBase + "/ucp"
+			prof.UCP.Services["dev.ucp.shopping"] = svc
+			_ = json.NewEncoder(w).Encode(prof)
+		}))
+
+		f := NewFetcher(
+			WithHTTPClient(srv.Client()),
+			WithClock(time.Now),
+			WithAllowInsecureLoopback(true),
+			WithTelemetryHook(hook),
+		)
+		prof, err := f.FetchProfile(t.Context(), loopbackBase)
+		if err != nil {
+			t.Fatalf("FetchProfile(loopback) err = %v", err)
+		}
+		if prof.UCP.Version != "2026-08-25" {
+			t.Fatalf("Version = %q, want 2026-08-25", prof.UCP.Version)
+		}
+		if hook.injected.Load() != 1 || seenTraceparent.Load() != "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" {
+			t.Fatalf("expected traceparent injection under active span; injected=%d tp=%v", hook.injected.Load(), seenTraceparent.Load())
+		}
+
+		// Verify userinfo scrubbing on error event.
+		if _, err := f.FetchProfile(t.Context(), "https://alice:secret@merchant.example.com"); !errors.Is(err, ErrUserinfoDisallowed) {
+			t.Fatalf("FetchProfile(userinfo) err = %v, want ErrUserinfoDisallowed", err)
+		}
+
+		hook.mu.Lock()
+		defer hook.mu.Unlock()
+		if len(hook.events) != 2 {
+			t.Fatalf("discovery events = %d, want 2", len(hook.events))
+		}
+		if hook.events[0].CacheOutcome != telemetry.CacheOutcomeMiss || hook.events[0].SpecVersion != "2026-08-25" {
+			t.Fatalf("event[0] = %+v", hook.events[0])
+		}
+		if strings.Contains(hook.events[1].BaseURL, "secret") || hook.events[1].CacheOutcome != telemetry.CacheOutcomeError {
+			t.Fatalf("event[1] leaked credentials or wrong outcome: %+v", hook.events[1])
+		}
+	})
+
+	// Verify Fetcher with AllowInsecureLoopback(true) still blocks RFC 1918 dial targets.
+	fNoCustom := NewFetcher(
+		WithAllowInsecureLoopback(true),
+		WithRequestTimeout(2*time.Second),
+		WithCacheDefaultTTL(time.Minute),
+		WithNegativeCache(0, 0),
+	)
+	if _, err := fNoCustom.FetchProfile(t.Context(), "https://10.0.0.1:8443"); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("FetchProfile(10.0.0.1 with loopback-only) err = %v, want ErrSSRFBlocked", err)
+	}
+
+	if _, err := ValidateContinueURL("https://merchant.example/continue"); err != nil {
+		t.Fatalf("ValidateContinueURL err = %v", err)
+	}
+	if u, err := EndpointURL("https://merchant.example"); err != nil || u.Path != "/.well-known/ucp" {
+		t.Fatalf("EndpointURL = (%v, %v)", u, err)
+	}
+	p := sampleValidProfile("2026-08-25")
+	if CloneProfile(&p) == nil || CloneProfile(nil) != nil {
+		t.Fatal("CloneProfile check failed")
+	}
+}
+
+func TestFetcherMaxConcurrentFetchesBoundedAndNegativeCacheIsolationSynctest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var inFlight atomic.Int32
+		var maxSeen atomic.Int32
+		gate := make(chan struct{})
+
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.Host, "valid") {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "max-age=120")
+				_ = json.NewEncoder(w).Encode(sampleValidProfile("2026-08-25"))
+				return
+			}
+			cur := inFlight.Add(1)
+			for {
+				prev := maxSeen.Load()
+				if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			<-gate
+			inFlight.Add(-1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+
+		hook := &discoverySpanHookSpy{}
+		const maxConc = 16
+		f := NewFetcher(
+			WithHTTPClient(srv.Client()),
+			WithClock(time.Now),
+			WithMaxConcurrentFetches(maxConc),
+			WithCacheMaxEntries(8),
+			WithNegativeCache(16, 15*time.Second),
+			WithTelemetryHook(hook),
+		)
+
+		// 1. Populate valid LRU cache.
+		for i := range 8 {
+			if _, err := f.FetchProfile(t.Context(), fmt.Sprintf("https://valid-%d.example", i)); err != nil {
+				t.Fatalf("valid fetch %d: %v", i, err)
+			}
+		}
+		if f.CacheLen() != 8 {
+			t.Fatalf("CacheLen = %d, want 8", f.CacheLen())
+		}
+
+		// 2. Launch 200 concurrent distinct tarpit URLs; semaphore must bound concurrency <= maxConc.
+		var wg sync.WaitGroup
+		for i := range 200 {
+			wg.Go(func() {
+				_, _ = f.FetchProfile(t.Context(), fmt.Sprintf("https://tarpit-%03d.example", i))
+			})
+		}
+		synctest.Wait()
+		if got := maxSeen.Load(); got > maxConc {
+			close(gate)
+			wg.Wait()
+			t.Fatalf("max concurrent network fetches = %d, exceeded cap %d", got, maxConc)
+		}
+		close(gate)
+		wg.Wait()
+
+		// 3. Valid LRU entries must NOT be evicted by negative-cache flood.
+		if f.CacheLen() != 8 {
+			t.Fatalf("CacheLen after tarpit flood = %d, want 8", f.CacheLen())
+		}
+		for i := range 8 {
+			if _, err := f.FetchProfile(t.Context(), fmt.Sprintf("https://valid-%d.example", i)); err != nil {
+				t.Fatalf("valid entry %d lost after tarpit flood: %v", i, err)
+			}
+		}
+
+		// 4. Negative cache hit for recent failure returns error without hitting network, then expires after 15s.
+		var negCalls atomic.Int32
+		srvNeg := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			negCalls.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		fNeg := NewFetcher(
+			WithHTTPClient(srvNeg.Client()),
+			WithClock(time.Now),
+			WithNegativeCache(16, 15*time.Second),
+			WithTelemetryHook(hook),
+		)
+		if _, err := fNeg.FetchProfile(t.Context(), "https://neg-target.example"); !errors.Is(err, ErrUnexpectedStatus) {
+			t.Fatalf("first negative fetch err = %v, want ErrUnexpectedStatus", err)
+		}
+		if negCalls.Load() != 1 {
+			t.Fatalf("negCalls = %d, want 1", negCalls.Load())
+		}
+		beforeHit := len(hook.events)
+		if _, err := fNeg.FetchProfile(t.Context(), "https://neg-target.example"); !errors.Is(err, ErrUnexpectedStatus) {
+			t.Fatalf("negative cache hit err = %v, want ErrUnexpectedStatus", err)
+		}
+		if negCalls.Load() != 1 {
+			t.Fatalf("negative cache hit should not hit network; negCalls = %d", negCalls.Load())
+		}
+		if got := hook.events[beforeHit].CacheOutcome; got != telemetry.CacheOutcomeNegativeHit {
+			t.Fatalf("CacheOutcome = %q, want %q", got, telemetry.CacheOutcomeNegativeHit)
+		}
+
+		time.Sleep(16 * time.Second)
+		beforeRetry := len(hook.events)
+		_, _ = fNeg.FetchProfile(t.Context(), "https://neg-target.example")
+		if negCalls.Load() != 2 {
+			t.Fatalf("after TTL expiry expected network retry; negCalls = %d", negCalls.Load())
+		}
+		if got := hook.events[beforeRetry].CacheOutcome; got != telemetry.CacheOutcomeError {
+			t.Fatalf("CacheOutcome after TTL expiry = %q, want %q", got, telemetry.CacheOutcomeError)
+		}
+	})
 }

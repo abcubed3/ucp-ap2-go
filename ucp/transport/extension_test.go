@@ -3,18 +3,31 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 )
 
@@ -29,12 +42,20 @@ func (s *stubA2ACommerceClient) SearchCatalog(_ context.Context, _ *schema.Catal
 	}
 }
 
+func (s *stubA2ACommerceClient) SearchCatalogPage(_ context.Context, _ *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error) {
+	return &schema.CatalogSearchResponse{Items: []schema.CatalogItem{*s.item}, Total: 1}, nil
+}
+
 func (s *stubA2ACommerceClient) LookupCatalogItem(_ context.Context, _ string) (*schema.CatalogItem, error) {
 	return s.item, nil
 }
 
 func (s *stubA2ACommerceClient) SearchLocations(_ context.Context, _ *schema.LocationSearchRequest) iter.Seq2[*schema.Location, error] {
 	return func(func(*schema.Location, error) bool) {}
+}
+
+func (s *stubA2ACommerceClient) SearchLocationsPage(_ context.Context, _ *schema.LocationSearchRequest) (*schema.LocationSearchResponse, error) {
+	return &schema.LocationSearchResponse{}, nil
 }
 
 func (s *stubA2ACommerceClient) LookupLocation(_ context.Context, id string) (*schema.Location, error) {
@@ -466,8 +487,8 @@ func TestServiceWrapperRefreshesStaleCheckoutRawJSON(t *testing.T) {
 	}`), &stored); err != nil {
 		t.Fatalf("Unmarshal initial checkout: %v", err)
 	}
-	if len(stored.RawJSON) == 0 {
-		t.Fatal("expected non-empty initial stored.RawJSON")
+	if len(stored.WireJSON()) == 0 {
+		t.Fatal("expected non-empty initial stored.WireJSON()")
 	}
 
 	svc := &stubMerchantSvc{chk: &stored}
@@ -483,8 +504,8 @@ func TestServiceWrapperRefreshesStaleCheckoutRawJSON(t *testing.T) {
 		AgentProfileHeader: `profile="https://agent.example/.well-known/ucp"`,
 	}
 
-	// 1. Stored checkout had UCP == nil; prepareSession/executeCheckoutCall injects UCP
-	// and must refresh RawBody/RawJSON so "ucp" is emitted on the wire.
+	// 1. Stored checkout had UCP == nil; ServiceWrapper populates UCP and marshals
+	// freshly so "ucp" is emitted on the wire and recorded in WireJSON().
 	res1, err := wrapper.CreateCheckout(ctx, meta, &schema.CreateCheckoutRequest{Currency: "USD"})
 	if err != nil {
 		t.Fatalf("CreateCheckout: %v", err)
@@ -492,8 +513,11 @@ func TestServiceWrapperRefreshesStaleCheckoutRawJSON(t *testing.T) {
 	if !bytes.Contains(res1.RawBody, []byte(`"ucp"`)) {
 		t.Fatalf("expected injected ucp meta in wire RawBody, got %s", res1.RawBody)
 	}
+	if !bytes.Equal(stored.WireJSON(), res1.RawBody) {
+		t.Fatalf("stored.WireJSON() mismatch:\ngot:  %s\nwant: %s", stored.WireJSON(), res1.RawBody)
+	}
 
-	// 2. Mutate stored.Status without clearing stored.RawJSON; wire output must emit updated status.
+	// 2. Mutate stored.Status without clearing stored.WireJSON(); wire output must emit updated status.
 	stored.Status = "canceled"
 	res2, err := wrapper.CancelCheckout(ctx, meta, "chk_raw_1")
 	if err != nil {
@@ -506,10 +530,14 @@ func TestServiceWrapperRefreshesStaleCheckoutRawJSON(t *testing.T) {
 	if wireChk.Status != "canceled" {
 		t.Fatalf("wire status = %q, want canceled (raw=%s)", wireChk.Status, res2.RawBody)
 	}
+	if !bytes.Equal(stored.WireJSON(), res2.RawBody) {
+		t.Fatalf("stored.WireJSON() after CancelCheckout mismatch:\ngot:  %s\nwant: %s", stored.WireJSON(), res2.RawBody)
+	}
 
-	// 3. Verify non-stale signed RawJSON with detached ap2.merchant_authorization is preserved verbatim.
+	// 3. Verify signed checkout with pre-populated ucp, com.vendor.extra, and detached
+	// ap2.merchant_authorization preserves RFC 8785 JCS canonical equivalence and extensions.
 	var signedChk schema.Checkout
-	signedWire := []byte(`{"id":"chk_raw_2","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","session_id":"chk_raw_2","capabilities":[{"name":"dev.ucp.shopping.checkout","version":"2026-08-25","spec":"https://ucp.dev/spec/checkout"}]},"line_items":[],"totals":[{"type":"total","amount":500}],"ap2":{"merchant_authorization":"hdr..sig"}}`)
+	signedWire := []byte(`{"id":"chk_raw_2","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","session_id":"chk_raw_2","capabilities":[{"name":"dev.ucp.shopping.checkout","version":"2026-08-25","spec":"https://ucp.dev/spec/checkout"}]},"line_items":[],"totals":[{"type":"total","amount":500}],"com.vendor.extra":{"loyalty_tier":"gold"},"ap2":{"merchant_authorization":"hdr..sig"}}`)
 	if err := json.Unmarshal(signedWire, &signedChk); err != nil {
 		t.Fatalf("Unmarshal signedWire: %v", err)
 	}
@@ -518,8 +546,26 @@ func TestServiceWrapperRefreshesStaleCheckoutRawJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCheckout(signed): %v", err)
 	}
-	if !bytes.Equal(res3.RawBody, signedWire) {
-		t.Fatalf("expected non-stale signed RawJSON preserved verbatim:\ngot:  %s\nwant: %s", res3.RawBody, signedWire)
+	gotCanonExcl, err := jcs.CanonicalizeExcluding(res3.RawBody, "ap2")
+	if err != nil {
+		t.Fatalf("CanonicalizeExcluding(got): %v", err)
+	}
+	wantCanonExcl, err := jcs.CanonicalizeExcluding(signedWire, "ap2")
+	if err != nil {
+		t.Fatalf("CanonicalizeExcluding(want): %v", err)
+	}
+	if !bytes.Equal(gotCanonExcl, wantCanonExcl) {
+		t.Fatalf("JCS canonical equivalence excluding ap2 failed:\ngot:  %s\nwant: %s", gotCanonExcl, wantCanonExcl)
+	}
+	top, err := schema.ParseTopLevelEnvelope(res3.RawBody)
+	if err != nil {
+		t.Fatalf("ParseTopLevelEnvelope: %v", err)
+	}
+	if _, ok := top["com.vendor.extra"]; !ok {
+		t.Fatalf("expected com.vendor.extra preserved, got %s", res3.RawBody)
+	}
+	if !bytes.Contains(top["ap2"], []byte(`"hdr..sig"`)) {
+		t.Fatalf("expected ap2.merchant_authorization preserved, got %s", res3.RawBody)
 	}
 }
 
@@ -549,11 +595,12 @@ func TestServiceWrapperBoundedSessionLRUEvictsUnlockedFirst(t *testing.T) {
 		},
 	}
 
+	store := NewMemoryCheckoutSessionStore(3, DefaultSessionTTL, time.Now)
 	svc := &stubMerchantSvc{}
 	wrapper := NewServiceWrapper(
 		svc,
 		WithMerchantProfile(merchantProf),
-		WithMaxSessions(3),
+		WithCheckoutSessionStore(store),
 		WithAgentProfileResolver(func(_ context.Context, profileURL string) (*discovery.Profile, error) {
 			if strings.Contains(profileURL, "ap2") {
 				return agentAP2, nil
@@ -595,15 +642,17 @@ func TestServiceWrapperBoundedSessionLRUEvictsUnlockedFirst(t *testing.T) {
 	// Creating a 4th session must evict chk_plain_2 (unlocked) rather than chk_locked_1 (AP2-locked)!
 	createSession("chk_locked_2", "https://agent-ap2.example/.well-known/ucp")
 
-	wrapper.sessionMu.Lock()
-	totalSessions := len(wrapper.sessionMap)
-	_, hasLocked1 := wrapper.sessionMap["chk_locked_1"]
-	_, hasPlain1 := wrapper.sessionMap["chk_plain_1"]
-	_, hasPlain2 := wrapper.sessionMap["chk_plain_2"]
-	wrapper.sessionMu.Unlock()
-
-	if totalSessions != 3 {
-		t.Fatalf("sessionMap len = %d, want 3", totalSessions)
+	_, hasLocked1, err := store.Get(ctx, SessionKey{CheckoutID: "chk_locked_1"})
+	if err != nil {
+		t.Fatalf("store.Get(chk_locked_1): %v", err)
+	}
+	_, hasPlain1, err := store.Get(ctx, SessionKey{CheckoutID: "chk_plain_1"})
+	if err != nil {
+		t.Fatalf("store.Get(chk_plain_1): %v", err)
+	}
+	_, hasPlain2, err := store.Get(ctx, SessionKey{CheckoutID: "chk_plain_2"})
+	if err != nil {
+		t.Fatalf("store.Get(chk_plain_2): %v", err)
 	}
 	if !hasLocked1 || !hasPlain1 || hasPlain2 {
 		t.Fatalf("unexpected eviction state: hasLocked1=%v hasPlain1=%v hasPlain2=%v", hasLocked1, hasPlain1, hasPlain2)
@@ -635,13 +684,1482 @@ func TestServiceWrapperBoundedSessionLRUEvictsUnlockedFirst(t *testing.T) {
 		t.Fatalf("CreateCheckout(chk_locked_4 when full of AP2 locks) err = %v, want ErrCapacityExceeded", err)
 	}
 
-	wrapper.sessionMu.Lock()
-	_, stillLocked1 := wrapper.sessionMap["chk_locked_1"]
-	_, stillLocked2 := wrapper.sessionMap["chk_locked_2"]
-	_, stillLocked3 := wrapper.sessionMap["chk_locked_3"]
-	_, hasLocked4 := wrapper.sessionMap["chk_locked_4"]
-	wrapper.sessionMu.Unlock()
+	_, stillLocked1, _ := store.Get(ctx, SessionKey{CheckoutID: "chk_locked_1"})
+	_, stillLocked2, _ := store.Get(ctx, SessionKey{CheckoutID: "chk_locked_2"})
+	_, stillLocked3, _ := store.Get(ctx, SessionKey{CheckoutID: "chk_locked_3"})
+	_, hasLocked4, _ := store.Get(ctx, SessionKey{CheckoutID: "chk_locked_4"})
 	if !stillLocked1 || !stillLocked2 || !stillLocked3 || hasLocked4 {
 		t.Fatalf("unexpected all-locked state: l1=%v l2=%v l3=%v l4=%v", stillLocked1, stillLocked2, stillLocked3, hasLocked4)
 	}
+}
+
+func TestServiceWrapperTenThousandSequentialAP2Checkouts(t *testing.T) {
+	ctx := t.Context()
+	merchantProf := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
+				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"},
+			},
+		},
+	}
+	agentProf := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version:      schema.SpecVersion,
+			Capabilities: merchantProf.UCP.Capabilities,
+		},
+	}
+
+	svc := &stubMerchantSvc{}
+	wrapper := NewServiceWrapper(
+		svc,
+		WithMerchantProfile(merchantProf),
+		WithMaxSessions(128),
+		WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+			return agentProf, nil
+		}),
+	)
+	meta := RequestMeta{
+		Transport:          TransportREST,
+		AgentProfileHeader: `profile="https://agent-ap2.example/.well-known/ucp"`,
+	}
+
+	for i := range 10000 {
+		id := fmt.Sprintf("chk_seq_%d", i)
+		svc.chk = &schema.Checkout{
+			ID:       id,
+			Status:   "ready_for_complete",
+			Currency: "USD",
+			Totals:   []schema.Total{{Type: "total", Amount: 1000}},
+		}
+		if _, err := wrapper.CreateCheckout(ctx, meta, &schema.CreateCheckoutRequest{Currency: "USD"}); err != nil {
+			t.Fatalf("CreateCheckout(%d): %v", i, err)
+		}
+		svc.chk = &schema.Checkout{
+			ID:       id,
+			Status:   "completed",
+			Currency: "USD",
+			Totals:   []schema.Total{{Type: "total", Amount: 1000}},
+		}
+		if _, err := wrapper.CompleteCheckout(ctx, meta, id, &schema.CompleteCheckoutRequest{}); err != nil {
+			t.Fatalf("CompleteCheckout(%d): %v", i, err)
+		}
+	}
+}
+
+func TestEnvelopeEngineFailClosedOnAP2CacheMissAndResolver(t *testing.T) {
+	ctx := t.Context()
+	merchantProf := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
+				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"},
+			},
+		},
+	}
+	agentProf := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version:      schema.SpecVersion,
+			Capabilities: merchantProf.UCP.Capabilities,
+		},
+	}
+
+	svc := &stubMerchantSvc{
+		chk: &schema.Checkout{
+			ID:       "chk_miss_1",
+			Status:   "completed",
+			Currency: "USD",
+			Totals:   []schema.Total{{Type: "total", Amount: 1000}},
+		},
+	}
+	meta := RequestMeta{
+		Transport:          TransportREST,
+		AgentProfileHeader: `profile="https://agent-ap2.example/.well-known/ucp"`,
+	}
+
+	// Without CheckoutStateResolver, cache miss on CompleteCheckout must fail closed with ErrAP2SessionStateUnknown (409).
+	wrapper := NewServiceWrapper(
+		svc,
+		WithMerchantProfile(merchantProf),
+		WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+			return agentProf, nil
+		}),
+	)
+	if _, err := wrapper.CompleteCheckout(ctx, meta, "chk_miss_1", &schema.CompleteCheckoutRequest{}); !errors.Is(err, ErrAP2SessionStateUnknown) {
+		t.Fatalf("CompleteCheckout(cache miss) err = %v, want ErrAP2SessionStateUnknown", err)
+	} else if got := HTTPStatusForError(err); got != http.StatusConflict {
+		t.Fatalf("HTTPStatusForError(ErrAP2SessionStateUnknown) = %d, want 409", got)
+	}
+
+	// With CheckoutStateResolver returning the locked state, completion succeeds.
+	resolvedWrapper := NewServiceWrapper(
+		svc,
+		WithMerchantProfile(merchantProf),
+		WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+			return agentProf, nil
+		}),
+		WithCheckoutStateResolver(func(_ context.Context, key SessionKey) (CheckoutSessionRecord, bool, error) {
+			if key.CheckoutID == "chk_miss_1" {
+				return CheckoutSessionRecord{AP2Locked: true}, true, nil
+			}
+			return CheckoutSessionRecord{}, false, nil
+		}),
+	)
+	if _, err := resolvedWrapper.CompleteCheckout(ctx, meta, "chk_miss_1", &schema.CompleteCheckoutRequest{}); err != nil {
+		t.Fatalf("CompleteCheckout(with CheckoutStateResolver): %v", err)
+	}
+}
+
+type checkoutOnlySvc struct {
+	chk *schema.Checkout
+}
+
+func (c *checkoutOnlySvc) CreateCheckout(context.Context, *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
+	return c.chk, nil
+}
+func (c *checkoutOnlySvc) GetCheckout(context.Context, string) (*schema.Checkout, error) {
+	return c.chk, nil
+}
+func (c *checkoutOnlySvc) UpdateCheckout(context.Context, string, *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
+	return c.chk, nil
+}
+func (c *checkoutOnlySvc) CompleteCheckout(context.Context, string, *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+	return c.chk, nil
+}
+func (c *checkoutOnlySvc) CancelCheckout(context.Context, string) (*schema.Checkout, error) {
+	return c.chk, nil
+}
+
+func TestPartialHandlersAndBuildMerchantProfile(t *testing.T) {
+	handlers := Handlers{
+		Checkout: &checkoutOnlySvc{
+			chk: &schema.Checkout{
+				ID:       "chk_partial_1",
+				Status:   "ready_for_complete",
+				Currency: "USD",
+				Totals:   []schema.Total{{Type: "total", Amount: 500}},
+			},
+		},
+	}
+
+	prof, err := BuildMerchantProfile(
+		"http://127.0.0.1:8080",
+		schema.SpecVersion,
+		handlers,
+		WithProfileRESTEndpoint("http://127.0.0.1:8080/ucp"),
+		WithProfileAllowInsecureLoopback(true),
+	)
+	if err != nil {
+		t.Fatalf("BuildMerchantProfile: %v", err)
+	}
+	if len(prof.UCP.Capabilities) != 1 || prof.UCP.Capabilities[0].Name != schema.CapabilityCheckoutID {
+		t.Fatalf("unexpected capabilities: %+v", prof.UCP.Capabilities)
+	}
+
+	wrapper := NewServiceWrapperFromHandlers(
+		handlers,
+		WithMerchantProfile(prof),
+		WithAllowInsecureLoopback(true),
+		WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+			return prof, nil
+		}),
+	)
+
+	ops := wrapper.SupportedOperations()
+	if len(ops) != 5 || !ops[OpCreateCheckout] || ops[OpCreateCart] || ops[OpSearchCatalog] {
+		t.Fatalf("unexpected SupportedOperations: %v", ops)
+	}
+
+	meta := RequestMeta{
+		Transport:          TransportREST,
+		AgentProfileHeader: `profile="http://127.0.0.1:9090/.well-known/ucp"`,
+	}
+	if _, err := wrapper.CreateCheckout(t.Context(), meta, &schema.CreateCheckoutRequest{Currency: "USD"}); err != nil {
+		t.Fatalf("CreateCheckout on checkout-only handler: %v", err)
+	}
+	if _, err := wrapper.CreateCart(t.Context(), meta, &schema.CreateCartRequest{
+		Currency:  "USD",
+		LineItems: []schema.LineItemInput{{ItemID: "sku_1", Quantity: 1}},
+	}); !errors.Is(err, ErrUnsupportedCapability) {
+		t.Fatalf("CreateCart on checkout-only handler err = %v, want ErrUnsupportedCapability", err)
+	}
+}
+
+func TestSanitizeMessageLuhnPANPreservesTimestampsAndOrderIDs(t *testing.T) {
+	msg := "Order ord_1234567890123456 at 1732991234567 failed for card 4111-1111-1111-1111 and non-luhn 4111-1111-1111-1112"
+	got := SanitizeMessage(msg)
+
+	if strings.Contains(got, "4111-1111-1111-1111") {
+		t.Fatalf("Luhn-valid PAN was not redacted: %q", got)
+	}
+	if !strings.Contains(got, "1732991234567") {
+		t.Fatalf("13-digit Unix timestamp was erroneously redacted: %q", got)
+	}
+	if !strings.Contains(got, "ord_1234567890123456") {
+		t.Fatalf("order ID was erroneously redacted: %q", got)
+	}
+	if !strings.Contains(got, "4111-1111-1111-1112") {
+		t.Fatalf("non-Luhn number was erroneously redacted: %q", got)
+	}
+}
+
+func TestIdempotencyStoreJCSWhitespaceInvariance(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryIdempotencyStore(16, time.Now)
+
+	key := IdempotencyKey{
+		MerchantID: "https://merchant.example",
+		AgentScope: "https://agent.example/.well-known/ucp",
+		Operation:  OpCreateCheckout,
+		Key:        "idem-jcs-1",
+	}
+
+	reqCompact := []byte(`{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]}`)
+	reqSpaced := []byte("{\n  \"line_items\": [\n    { \"quantity\": 1, \"item_id\": \"sku_1\" }\n  ],\n  \"currency\": \"USD\"\n}")
+	reqDifferent := []byte(`{"currency":"EUR","line_items":[{"item_id":"sku_1","quantity":1}]}`)
+
+	hash1, err := HashCanonicalRequest(reqCompact)
+	if err != nil {
+		t.Fatalf("HashCanonicalRequest(compact): %v", err)
+	}
+	hash2, err := HashCanonicalRequest(reqSpaced)
+	if err != nil {
+		t.Fatalf("HashCanonicalRequest(spaced): %v", err)
+	}
+	if hash1 != hash2 {
+		t.Fatalf("JCS hashes differed across key order/whitespace: %x vs %x", hash1, hash2)
+	}
+
+	emptyHash, err := HashCanonicalRequest(nil)
+	if err != nil {
+		t.Fatalf("HashCanonicalRequest(nil): %v", err)
+	}
+	if emptyHash != sha256.Sum256(nil) {
+		t.Fatalf("empty request hash = %x, want sha256(nil)", emptyHash)
+	}
+
+	lease, cached, err := store.Acquire(ctx, key, hash1, 30*time.Second)
+	if err != nil || lease == nil || cached != nil {
+		t.Fatalf("initial Acquire = (%v, %v, %v)", lease, cached, err)
+	}
+
+	// Concurrent in-flight Acquire with same hash returns ErrConflict.
+	if _, _, err := store.Acquire(ctx, key, hash2, 30*time.Second); !errors.Is(err, ErrConflict) {
+		t.Fatalf("in-flight Acquire err = %v, want ErrConflict", err)
+	}
+
+	if err := store.Complete(ctx, lease, CachedResponse{
+		StatusCode: http.StatusCreated,
+		Body:       json.RawMessage(`{"id":"chk_1"}`),
+	}, time.Minute); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+
+	// Replay with whitespace/key-reordered equivalent payload returns cached response.
+	lease2, cached2, err := store.Acquire(ctx, key, hash2, 30*time.Second)
+	if err != nil || lease2 != nil || cached2 == nil || cached2.StatusCode != http.StatusCreated {
+		t.Fatalf("replay Acquire = (%v, %v, %v)", lease2, cached2, err)
+	}
+
+	// Replay with semantically different payload returns ErrIdempotencyMismatch.
+	hashDiff, _ := HashCanonicalRequest(reqDifferent)
+	if _, _, err := store.Acquire(ctx, key, hashDiff, 30*time.Second); !errors.Is(err, ErrIdempotencyMismatch) {
+		t.Fatalf("mismatched Acquire err = %v, want ErrIdempotencyMismatch", err)
+	}
+
+	// Abort releases an in-flight lease cleanly, and expired leases can be re-acquired.
+	now := time.Unix(1_700_000_000, 0)
+	clockStore := NewMemoryIdempotencyStore(2, func() time.Time { return now })
+	keyAbort := IdempotencyKey{Operation: OpCreateCart, Key: "abort-1"}
+	leaseAbort, _, err := clockStore.Acquire(ctx, keyAbort, hash1, 10*time.Second)
+	if err != nil {
+		t.Fatalf("Acquire(abort): %v", err)
+	}
+	if err := clockStore.Abort(ctx, leaseAbort); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	leaseReacq, _, err := clockStore.Acquire(ctx, keyAbort, hash1, 10*time.Second)
+	if err != nil || leaseReacq == nil {
+		t.Fatalf("Acquire after Abort = (%v, %v)", leaseReacq, err)
+	}
+	// Advance clock past lease expiry -> new caller takes over lease.
+	now = now.Add(11 * time.Second)
+	leaseTakeover, _, err := clockStore.Acquire(ctx, keyAbort, hash1, 10*time.Second)
+	if err != nil || leaseTakeover == nil || leaseTakeover.Token == leaseReacq.Token {
+		t.Fatalf("Acquire after expiry = (%v, %v)", leaseTakeover, err)
+	}
+	// Stale lease Complete returns ErrConflict.
+	if err := clockStore.Complete(ctx, leaseReacq, CachedResponse{StatusCode: 200}, time.Minute); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale Complete err = %v, want ErrConflict", err)
+	}
+	// Fill capacity=2 with in-flight leases -> 3rd Acquire returns ErrCapacityExceeded.
+	if _, _, err := clockStore.Acquire(ctx, IdempotencyKey{Operation: OpCreateCart, Key: "k2"}, hash1, time.Minute); err != nil {
+		t.Fatalf("Acquire(k2): %v", err)
+	}
+	if _, _, err := clockStore.Acquire(ctx, IdempotencyKey{Operation: OpCreateCart, Key: "k3"}, hash1, time.Minute); !errors.Is(err, ErrCapacityExceeded) {
+		t.Fatalf("Acquire(k3 full in-flight) err = %v, want ErrCapacityExceeded", err)
+	}
+	// Complete takeover and verify k3 evicts completed entry once expired/completed.
+	if err := clockStore.Complete(ctx, leaseTakeover, CachedResponse{StatusCode: 201}, time.Minute); err != nil {
+		t.Fatalf("Complete(takeover): %v", err)
+	}
+	if _, _, err := clockStore.Acquire(ctx, IdempotencyKey{Operation: OpCreateCart, Key: "k3"}, hash1, time.Minute); err != nil {
+		t.Fatalf("Acquire(k3 after completion): %v", err)
+	}
+}
+
+func TestCheckoutSessionStoreTTLExpiryAndUpgrade(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(1_700_000_000, 0)
+	store := NewMemoryCheckoutSessionStore(2, 30*time.Second, func() time.Time { return now })
+	k1 := SessionKey{MerchantID: "m1", CheckoutID: "c1"}
+	k2 := SessionKey{MerchantID: "m1", CheckoutID: "c2"}
+	k3 := SessionKey{MerchantID: "m1", CheckoutID: "c3"}
+
+	if err := store.UpsertAndLock(ctx, k1, CheckoutSessionRecord{AP2Locked: false}); err != nil {
+		t.Fatalf("Upsert(k1 unlocked): %v", err)
+	}
+	// Upgrade unlocked -> locked succeeds.
+	if err := store.UpsertAndLock(ctx, k1, CheckoutSessionRecord{AP2Locked: true}); err != nil {
+		t.Fatalf("Upsert(k1 upgrade to locked): %v", err)
+	}
+	// Downgrade locked -> unlocked fails with ErrAP2SessionLockViolation.
+	if err := store.UpsertAndLock(ctx, k1, CheckoutSessionRecord{AP2Locked: false}); !errors.Is(err, negotiate.ErrAP2SessionLockViolation) {
+		t.Fatalf("Upsert(k1 downgrade) err = %v, want ErrAP2SessionLockViolation", err)
+	}
+	if err := store.UpsertAndLock(ctx, k2, CheckoutSessionRecord{AP2Locked: true, ExpiresAt: now.Add(5 * time.Second)}); err != nil {
+		t.Fatalf("Upsert(k2): %v", err)
+	}
+	// Advance 10s so k2 expires while k1 (30s TTL) remains valid.
+	now = now.Add(10 * time.Second)
+	if _, found, err := store.Get(ctx, k2); err != nil || found {
+		t.Fatalf("Get(expired k2) = (%v, %v), want false", found, err)
+	}
+	// Inserting k3 succeeds because expired k2 is purged, and Delete removes k1.
+	if err := store.UpsertAndLock(ctx, k3, CheckoutSessionRecord{AP2Locked: true}); err != nil {
+		t.Fatalf("Upsert(k3): %v", err)
+	}
+	if err := store.Delete(ctx, k1); err != nil {
+		t.Fatalf("Delete(k1): %v", err)
+	}
+	if _, found, _ := store.Get(ctx, k1); found {
+		t.Fatal("expected k1 deleted")
+	}
+}
+
+func TestHTTPHelpersRetryDecodingAndVerifiedContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 1. BuildSafeHTTPClientWithOptions & loopbackOnlyDialControl
+		cDefault := BuildSafeHTTPClient(nil, false)
+		if !errors.Is(cDefault.CheckRedirect(nil, nil), http.ErrUseLastResponse) {
+			t.Fatal("expected redirect blocking")
+		}
+		if err := loopbackOnlyDialControl("tcp", "127.0.0.1:8080", nil); err != nil {
+			t.Fatalf("loopbackOnlyDialControl(127.0.0.1): %v", err)
+		}
+		if err := loopbackOnlyDialControl("tcp", "10.0.0.1:8080", nil); !errors.Is(err, discovery.ErrSSRFBlocked) {
+			t.Fatalf("loopbackOnlyDialControl(10.0.0.1) err = %v, want ErrSSRFBlocked", err)
+		}
+		customNilTr := BuildSafeHTTPClientWithOptions(&http.Client{}, false, true)
+		if customNilTr.Transport == nil {
+			t.Fatal("expected Transport populated on custom client")
+		}
+		customTr := BuildSafeHTTPClientWithOptions(&http.Client{Transport: &http.Transport{}}, false, false)
+		if customTr.Transport.(*http.Transport).DialContext == nil {
+			t.Fatal("expected SSRF DialContext injected")
+		}
+
+		// 2. ParseRetryAfter variants
+		now := time.Now()
+		if _, ok := ParseRetryAfter("", now); ok {
+			t.Fatal("empty Retry-After should be false")
+		}
+		if _, ok := ParseRetryAfter("-5", now); ok {
+			t.Fatal("negative Retry-After should be false")
+		}
+		if d, ok := ParseRetryAfter("120", now); !ok || d != 30*time.Second {
+			t.Fatalf("ParseRetryAfter(120) = (%v, %v), want 30s", d, ok)
+		}
+		httpDate := now.Add(5 * time.Second).UTC().Format(http.TimeFormat)
+		if d, ok := ParseRetryAfter(httpDate, now); !ok || d <= 0 || d > 30*time.Second {
+			t.Fatalf("ParseRetryAfter(HTTP-date) = (%v, %v)", d, ok)
+		}
+
+		// 3. DoHTTPWithRetry: retry 429 -> 200, redirect blocked, oversized body, ClassifyDecline.
+		priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		var attempts int
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts++
+			switch r.URL.Path {
+			case "/retry":
+				if attempts == 1 {
+					w.Header().Set("Retry-After", "1")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write([]byte(`{"code":"rate_limited","message":"slow"}`))
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":"chk_ok","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[]}`))
+			case "/redirect":
+				w.Header().Set("Location", "https://evil.example/")
+				w.WriteHeader(http.StatusFound)
+			case "/big":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(strings.Repeat("a", 64)))
+			case "/decline":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":"payment_declined","severity":"recoverable","message":"Card declined","continue_url":"http://127.0.0.1:8080/cont"}`))
+			}
+		}))
+
+		hook := &spyHook{}
+		cfg := HTTPClientConfig{
+			HTTPClient:            srv.Client(),
+			AllowInsecureLoopback: true,
+			NegotiatedVersion:     schema.SpecVersion,
+			AgentProfileURL:       "http://127.0.0.1:9000/.well-known/ucp",
+			SigningKeyID:          "k1",
+			SigningKey:            priv,
+			Clock:                 time.Now,
+			TelemetryHook:         hook,
+			MaxResponseBytes:      32,
+			RetryBackoffs:         []time.Duration{10 * time.Millisecond},
+			JitterFunc:            func(d time.Duration) time.Duration { return d },
+		}
+		cfg.Normalize()
+
+		// Big response fails MaxResponseBytes.
+		if _, _, _, err := DoHTTPWithRetry(t.Context(), &cfg, TransportREST, OpGetCheckout, func(ctx context.Context) (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8080/big", nil)
+		}); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("big body err = %v, want ErrInvalidRequest", err)
+		}
+
+		// Increase MaxResponseBytes for remaining checks.
+		cfg.MaxResponseBytes = 4096
+		status, _, body, err := DoHTTPWithRetry(t.Context(), &cfg, TransportREST, OpGetCheckout, func(ctx context.Context) (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8080/retry", nil)
+		})
+		if err != nil || status != http.StatusOK || !bytes.Contains(body, []byte("chk_ok")) {
+			t.Fatalf("retry DoHTTPWithRetry = (%d, %s, %v)", status, body, err)
+		}
+
+		// Redirect is blocked.
+		if _, _, _, err := DoHTTPWithRetry(t.Context(), &cfg, TransportREST, OpGetCheckout, func(ctx context.Context) (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8080/redirect", nil)
+		}); !errors.Is(err, discovery.ErrRedirectBlocked) {
+			t.Fatalf("redirect err = %v, want ErrRedirectBlocked", err)
+		}
+
+		// Recoverable decline with loopback continue_url succeeds with AllowInsecureLoopback.
+		if _, _, _, err := DoHTTPWithRetry(t.Context(), &cfg, TransportREST, OpCompleteCheckout, func(ctx context.Context) (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:8080/decline", nil)
+		}); err != nil {
+			t.Fatalf("decline DoHTTPWithRetry: %v", err)
+		}
+
+		// Custom ClassifyDecline callback.
+		cfg.ClassifyDecline = func([]byte) (bool, string) { return true, "custom_code" }
+		if _, _, _, err := DoHTTPWithRetry(t.Context(), &cfg, TransportREST, OpCompleteCheckout, func(ctx context.Context) (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:8080/retry", nil)
+		}); err != nil {
+			t.Fatalf("ClassifyDecline DoHTTPWithRetry: %v", err)
+		}
+
+		// 4. Decoders, WriteJSONError, ContextWithVerifiedAgent, VerifyInboundHTTPRequestWithTelemetry.
+		if _, _, err := TryDecodeRecoverableError([]byte(`not json`)); err != nil {
+			t.Fatalf("non-JSON TryDecodeRecoverableError unexpected err: %v", err)
+		}
+		if _, err := DecodeCheckoutResponse([]byte(`{"code":"declined","severity":"recoverable","message":"bad","continue_url":"http://127.0.0.1/c"}`)); !errors.Is(err, ErrInvalidContinueURL) {
+			t.Fatalf("DecodeCheckoutResponse(http loopback without opts) err = %v, want ErrInvalidContinueURL", err)
+		}
+		if _, err := DecodeCheckoutResponseWithOptions([]byte(`{"code":"declined","severity":"recoverable","message":"bad","continue_url":"http://127.0.0.1/c"}`), discovery.URLValidationOptions{AllowInsecureLoopback: true}); !errors.Is(err, ErrRecoverableDecline) {
+			t.Fatalf("DecodeCheckoutResponseWithOptions err = %v, want ErrRecoverableDecline", err)
+		}
+		if out, err := DecodeJSONOrRecoverable[schema.Cart]([]byte(`{"id":"c1","status":"active","currency":"USD","line_items":[],"totals":[]}`)); err != nil || out.ID != "c1" {
+			t.Fatalf("DecodeJSONOrRecoverable = (%+v, %v)", out, err)
+		}
+		if decErr := DecodeHTTPError(http.StatusConflict, []byte(`{"code":"ap2_session_state_unknown","message":"missing"}`)); !errors.Is(decErr, ErrAP2SessionStateUnknown) {
+			t.Fatalf("DecodeHTTPError = %v, want ErrAP2SessionStateUnknown", decErr)
+		}
+		if decErr := DecodeHTTPError(http.StatusConflict, []byte(`{"code":"idempotency_mismatch","message":"diff"}`)); !errors.Is(decErr, ErrIdempotencyMismatch) {
+			t.Fatalf("DecodeHTTPError = %v, want ErrIdempotencyMismatch", decErr)
+		}
+
+		for _, errCase := range []error{
+			ErrAP2SessionStateUnknown,
+			ErrSessionLocked,
+			ErrMissingUCPAgent,
+			ErrInvalidContinueURL,
+			ErrUnsupportedCapability,
+			ErrCapacityExceeded,
+			ErrNotFound,
+			ErrIdempotencyMismatch,
+			ErrConflict,
+			ErrUnauthorized,
+			ErrUnprocessable,
+			ErrInvalidRequest,
+			NewStatusError(http.StatusBadGateway, "upstream_502", "bad gateway", nil),
+		} {
+			rec := httptest.NewRecorder()
+			WriteJSONError(rec, errCase)
+			if rec.Code != HTTPStatusForError(errCase) {
+				t.Fatalf("WriteJSONError(%v) status = %d, want %d", errCase, rec.Code, HTTPStatusForError(errCase))
+			}
+		}
+
+		if _, _, _, _, ok := VerifiedAgentFromContext(nil); ok { //nolint:staticcheck // testing nil context handling
+			t.Fatal("nil context should not have verified agent")
+		}
+		vCtx := ContextWithVerifiedAgent(t.Context(), "https://agent.example/.well-known/ucp", &discovery.Profile{}, "kid-1", "2026-08-25")
+		aURL, aProf, aKid, aVer, ok := VerifiedAgentFromContext(vCtx)
+		if !ok || aURL != "https://agent.example/.well-known/ucp" || aProf == nil || aKid != "kid-1" || aVer != "2026-08-25" {
+			t.Fatalf("VerifiedAgentFromContext = (%q, %v, %q, %q, %v)", aURL, aProf, aKid, aVer, ok)
+		}
+
+		badReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://merchant.example/ucp", strings.NewReader(`{}`))
+		badReq.Header.Set("Signature-Input", `sig1=("@method");keyid="bad-k1"`)
+		rejSpy := &sigRejectSpy{}
+		if _, err := VerifyInboundHTTPRequestWithTelemetry(badReq, &signing.VerifyOptions{RequireContentDigest: true}, nil, TransportREST, OpCreateCheckout, rejSpy); !errors.Is(err, signing.ErrMissingSignature) {
+			t.Fatalf("VerifyInboundHTTPRequestWithTelemetry err = %v, want ErrMissingSignature", err)
+		}
+		if len(rejSpy.events) != 1 || rejSpy.events[0].KeyID != "bad-k1" {
+			t.Fatalf("expected SignatureRejectEvent with KeyID bad-k1, got %+v", rejSpy.events)
+		}
+	})
+}
+
+type sigRejectSpy struct {
+	telemetry.NopHook
+	events []telemetry.SignatureRejectEvent
+}
+
+func (s *sigRejectSpy) OnSignatureReject(_ context.Context, ev telemetry.SignatureRejectEvent) {
+	s.events = append(s.events, ev)
+}
+
+func TestErrorsAndStatusMappingExhaustive(t *testing.T) {
+	// RecoverableError & StatusError methods
+	var nilRec *RecoverableError
+	if nilRec.Error() != "<nil>" || nilRec.Unwrap() != nil {
+		t.Fatal("nil RecoverableError methods unexpected")
+	}
+	r := NewRecoverableError(nil)
+	if !errors.Is(r, ErrRecoverableDecline) || r.Unwrap() != nil {
+		t.Fatal("NewRecoverableError(nil) mismatch")
+	}
+	var nilSt *StatusError
+	if nilSt.Error() != "<nil>" || nilSt.Unwrap() != nil {
+		t.Fatal("nil StatusError methods unexpected")
+	}
+	if s := NewStatusError(502, "", "", ErrConflict); !strings.Contains(s.Error(), "502") || !errors.Is(s, ErrConflict) {
+		t.Fatalf("StatusError = %q", s.Error())
+	}
+	if s := NewStatusError(500, "", "", nil); s.Error() != "transport HTTP 500" {
+		t.Fatalf("StatusError minimal = %q", s.Error())
+	}
+
+	cases := []struct {
+		err  error
+		want int
+	}{
+		{nil, http.StatusOK},
+		{NewStatusError(http.StatusTeapot, "teapot", "short", nil), http.StatusTeapot},
+		{ErrCapacityExceeded, http.StatusServiceUnavailable},
+		{ErrNotFound, http.StatusNotFound},
+		{ErrSessionLocked, http.StatusConflict},
+		{ErrAP2SessionStateUnknown, http.StatusConflict},
+		{ErrConflict, http.StatusConflict},
+		{ErrIdempotencyMismatch, http.StatusConflict},
+		{ErrUnauthorized, http.StatusUnauthorized},
+		{signing.ErrMissingSignature, http.StatusUnauthorized},
+		{verify.ErrSignatureInvalid, http.StatusUnauthorized},
+		{verify.ErrExpired, http.StatusUnauthorized},
+		{verify.ErrNotYetValid, http.StatusUnauthorized},
+		{verify.ErrAlgDisallowed, http.StatusUnauthorized},
+		{verify.ErrCritUnsupported, http.StatusUnauthorized},
+		{verify.ErrCNFKeyMismatch, http.StatusUnauthorized},
+		{verify.ErrDisclosureTampered, http.StatusUnauthorized},
+		{vdc.ErrSignatureInvalid, http.StatusUnauthorized},
+		{vdc.ErrExpired, http.StatusUnauthorized},
+		{vdc.ErrNotYetValid, http.StatusUnauthorized},
+		{vdc.ErrAlgDisallowed, http.StatusUnauthorized},
+		{vdc.ErrCritUnsupported, http.StatusUnauthorized},
+		{vdc.ErrCNFKeyMismatch, http.StatusUnauthorized},
+		{vdc.ErrDisclosureTampered, http.StatusUnauthorized},
+		{vdc.ErrMissingKeyBinding, http.StatusUnauthorized},
+		{mandate.ErrInvalidMandate, http.StatusBadRequest},
+		{vdc.ErrInvalidJWK, http.StatusBadRequest},
+		{verify.ErrMissingCheckoutBinding, http.StatusBadRequest},
+		{ErrUnprocessable, http.StatusUnprocessableEntity},
+		{verify.ErrCheckoutDigestMismatch, http.StatusUnprocessableEntity},
+		{verify.ErrPaymentBindingMismatch, http.StatusUnprocessableEntity},
+		{verify.ErrBudgetExceeded, http.StatusUnprocessableEntity},
+		{verify.ErrMerchantDisallowed, http.StatusUnprocessableEntity},
+		{verify.ErrInstrumentDisallowed, http.StatusUnprocessableEntity},
+		{verify.ErrHumanApprovalRequired, http.StatusUnprocessableEntity},
+		{errors.New("boom"), http.StatusInternalServerError},
+	}
+	for _, tc := range cases {
+		if got := HTTPStatusForError(tc.err); got != tc.want {
+			t.Fatalf("HTTPStatusForError(%v) = %d, want %d", tc.err, got, tc.want)
+		}
+	}
+
+	if !errors.Is(sentinelForHTTPStatus(http.StatusNotFound), ErrNotFound) ||
+		!errors.Is(sentinelForHTTPStatus(http.StatusUnauthorized), ErrUnauthorized) ||
+		!errors.Is(sentinelForHTTPStatus(http.StatusConflict), ErrConflict) ||
+		!errors.Is(sentinelForHTTPStatus(http.StatusUnprocessableEntity), ErrUnprocessable) ||
+		!errors.Is(sentinelForHTTPStatus(http.StatusServiceUnavailable), ErrCapacityExceeded) ||
+		!errors.Is(sentinelForHTTPStatus(http.StatusBadRequest), ErrInvalidRequest) ||
+		sentinelForHTTPStatus(http.StatusInternalServerError) != nil {
+		t.Fatal("sentinelForHTTPStatus mismatch")
+	}
+}
+
+type rawEnvelopeFunc func(ctx context.Context, env *OperationEnvelope) (*RawCallResult, error)
+
+func (f rawEnvelopeFunc) HandleEnvelope(ctx context.Context, env *OperationEnvelope) (*RawCallResult, error) {
+	return f(ctx, env)
+}
+
+func TestEnvelopeWrapperAllOperationsAndOptions(t *testing.T) {
+	ctx := t.Context()
+	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	jwk, _ := signing.ECDSAPublicKeyToJWK("m-k1", &priv.PublicKey)
+
+	svc := &stubMerchantSvc{
+		chk: &schema.Checkout{
+			ID:       "chk_full_1",
+			Status:   "ready_for_complete",
+			Currency: "USD",
+			Totals:   []schema.Total{{Type: "total", Amount: 1000}},
+		},
+	}
+	handlers := Handlers{Catalog: svc, Location: svc, Cart: svc, Checkout: svc}
+
+	profV1, err := BuildMerchantProfile(
+		"https://merchant.example",
+		schema.SpecVersion,
+		handlers,
+		WithProfileSigningKeys(jwk),
+		WithProfilePaymentHandlers(discovery.PaymentHandlerRef{ID: "card", Name: "Card"}),
+		WithProfileExtensions(discovery.Capability{
+			Name:    schema.AP2MandateExtensionID,
+			Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
+			Extends: []string{schema.CapabilityCheckoutID},
+		}),
+		WithProfileRESTEndpoint("https://merchant.example/ucp"),
+		WithProfileMCPEndpoint("https://merchant.example/mcp"),
+	)
+	if err != nil {
+		t.Fatalf("BuildMerchantProfile: %v", err)
+	}
+	profV2 := discovery.CloneProfile(profV1)
+	profV2.UCP.Version = "2027-01-15"
+
+	var sawCallCtx bool
+	wrapper := NewServiceWrapper(
+		svc,
+		WithServerProfiles(profV1, profV2),
+		WithMerchantURL("https://merchant.example"),
+		WithSpecRegistry(spec.DefaultRegistry()),
+		WithCodecRegistry(schema.DefaultCodecRegistry()),
+		WithIdempotencyStore(NewMemoryIdempotencyStore(32, time.Now)),
+		WithRequireUCPAgent(true),
+		WithAllowedOrigins([]string{"https://agent.example"}),
+		WithClock(time.Now),
+		WithMaxIdempotencyEntries(64),
+		WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+			return profV1, nil
+		}),
+	)
+	if wrapper.Service() != svc || wrapper.Clock() == nil || wrapper.TelemetryHook() == nil || wrapper.AllowInsecureLoopback() || !wrapper.AP2Enabled() {
+		t.Fatal("ServiceWrapper accessors unexpected")
+	}
+
+	meta := RequestMeta{
+		Transport:          TransportREST,
+		AgentProfileHeader: `profile="https://agent.example/.well-known/ucp", version="2026-08-25"`,
+		IdempotencyKey:     "idem-op-1",
+	}
+	// Exercise remaining ServiceWrapper methods + context helpers.
+	ctxWithIdem := WithIdempotencyKey(ctx, "ctx-idem-1")
+	if IdempotencyKeyFromContext(ctxWithIdem) != "ctx-idem-1" || IdempotencyKeyFromContext(nil) != "" { //nolint:staticcheck // testing nil context handling
+		t.Fatal("IdempotencyKeyFromContext mismatch")
+	}
+	if _, err := wrapper.SearchCatalogPage(ctx, meta, nil); err != nil {
+		t.Fatalf("SearchCatalogPage: %v", err)
+	}
+	if _, err := wrapper.LookupCatalogItem(ctx, meta, "sku_1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("LookupCatalogItem err = %v, want ErrNotFound", err)
+	}
+	if _, err := wrapper.SearchLocations(ctx, meta, nil); err != nil {
+		t.Fatalf("SearchLocations: %v", err)
+	}
+	if _, err := wrapper.LookupLocation(ctx, meta, "loc_1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("LookupLocation err = %v, want ErrNotFound", err)
+	}
+	if _, err := wrapper.GetCart(ctx, meta, "c1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetCart err = %v, want ErrNotFound", err)
+	}
+	if _, err := wrapper.UpdateCart(ctx, meta, "c1", &schema.UpdateCartRequest{}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateCart err = %v, want ErrNotFound", err)
+	}
+	if _, err := wrapper.CancelCart(ctx, meta, "c1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("CancelCart err = %v, want ErrNotFound", err)
+	}
+	if _, err := wrapper.CreateCheckout(ctx, meta, &schema.CreateCheckoutRequest{Currency: "USD"}); err != nil {
+		t.Fatalf("CreateCheckout: %v", err)
+	}
+	if _, err := wrapper.UpdateCheckout(ctx, meta, "chk_full_1", &schema.UpdateCheckoutRequest{}); err != nil {
+		t.Fatalf("UpdateCheckout: %v", err)
+	}
+	// Replay CreateCheckout with same IdempotencyKey hits IdempotencyStore cache.
+	if res, err := wrapper.CreateCheckout(ctx, meta, &schema.CreateCheckoutRequest{Currency: "USD"}); err != nil || res.Value == nil || res.Value.ID != "chk_full_1" {
+		t.Fatalf("CreateCheckout replay = (%+v, %v)", res, err)
+	}
+
+	// Test NewEnvelopeWrapper with MerchantProfileResolver, raw splice, and preserved signed ucp+ap2.
+	signedRaw := []byte(`{"id":"chk_env_1","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","session_id":"chk_env_1","capabilities":[{"name":"dev.ucp.shopping.checkout","version":"2026-08-25","spec":"https://ucp.dev/spec/checkout"}]},"totals":[{"type":"total","amount":900}],"com.vendor.extra":{"flag":true},"ap2":{"merchant_authorization":"hdr..sig"}}`)
+	unsignRaw := []byte(`{"id":"chk_env_2","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":900}],"messages":[{"type":"warning","code":"card_warn","message":"Card 4111-1111-1111-1111 failed"}],"com.vendor.extra":{"flag":true}}`)
+	var returnBody []byte
+	envWrap := NewEnvelopeWrapper(
+		rawEnvelopeFunc(func(callCtx context.Context, _ *OperationEnvelope) (*RawCallResult, error) {
+			if call, ok := CallFromContext(callCtx); ok && call.Session != nil {
+				sawCallCtx = true
+			}
+			return &RawCallResult{RawBody: slices.Clone(returnBody)}, nil
+		}),
+		WithMerchantProfileResolver(func(context.Context, http.Header, RequestMeta) ([]*discovery.Profile, string, error) {
+			return []*discovery.Profile{profV1}, "merchant-custom-id", nil
+		}),
+		WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+			return profV1, nil
+		}),
+	)
+	if len(envWrap.SupportedOperations()) != 13 {
+		t.Fatalf("envWrap SupportedOperations len = %d, want 13", len(envWrap.SupportedOperations()))
+	}
+
+	// Case A: pre-signed "ucp" + "ap2.merchant_authorization" preserved byte-for-byte.
+	returnBody = signedRaw
+	resA, err := envWrap.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation: OpCreateCheckout,
+		Meta:      RequestMeta{Transport: TransportREST, AgentProfileHeader: `profile="https://agent.example/.well-known/ucp"`},
+		RawRequest: json.RawMessage(`{"currency":"USD"}`),
+	})
+	if err != nil || !sawCallCtx || !bytes.Equal(resA.RawBody, signedRaw) {
+		t.Fatalf("envWrap signed preservation = (saw=%v, err=%v, body=%s)", sawCallCtx, err, resA.RawBody)
+	}
+
+	// Case B: missing "ucp" is spliced, PII in messages scrubbed, "com.vendor.extra" preserved.
+	returnBody = unsignRaw
+	resB, err := envWrap.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation: OpCreateCheckout,
+		Meta:      RequestMeta{Transport: TransportREST, AgentProfileHeader: `profile="https://agent.example/.well-known/ucp"`},
+		RawRequest: json.RawMessage(`{"currency":"USD"}`),
+	})
+	if err != nil {
+		t.Fatalf("envWrap splice: %v", err)
+	}
+	if !bytes.Contains(resB.RawBody, []byte(`"ucp"`)) || !bytes.Contains(resB.RawBody, []byte(`"com.vendor.extra"`)) || bytes.Contains(resB.RawBody, []byte(`4111-1111-1111-1111`)) {
+		t.Fatalf("unexpected spliced body: %s", resB.RawBody)
+	}
+
+	// Case C: UpdateCheckout with "ap2" in RawRequest on unknown session fails closed even without AP2 capability.
+	if _, err := envWrap.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation:  OpUpdateCheckout,
+		ResourceID: "chk_unknown_ap2",
+		Meta:       RequestMeta{Transport: TransportREST, AgentProfileHeader: `profile="https://agent.example/.well-known/ucp"`},
+		RawRequest: json.RawMessage(`{"ap2":{"checkout_mandate":"jwt"}}`),
+	}); !errors.Is(err, ErrAP2SessionStateUnknown) {
+		t.Fatalf("UpdateCheckout with ap2 payload on cache miss err = %v, want ErrAP2SessionStateUnknown", err)
+	}
+}
+
+func TestTransportRegistryGenericAdapterAndDefaultEmbedded(t *testing.T) {
+	ctx := t.Context()
+	prof := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Services: map[string]discovery.ServiceEntry{
+				DefaultShoppingService: {
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/overview",
+					REST: &schema.TransportBinding{
+						Schema:   "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+						Endpoint: "https://shop.merchant.example/ucp",
+					},
+					Embedded: &schema.TransportBinding{
+						Schema:      "https://ucp.dev/2026-08-25/services/shopping/embedded.json",
+						ContinueURL: "https://shop.merchant.example/embedded",
+					},
+				},
+			},
+		},
+	}
+
+	reg := NewTransportRegistry()
+	if err := reg.Register(DefaultShoppingService, &stubGenericAdapter{}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	client, _, err := reg.Bind(ctx, TransportREST, prof, "")
+	if err != nil || client == nil {
+		t.Fatalf("Bind = (%v, %v)", client, err)
+	}
+	desc, err := reg.ResolveEmbedded(ctx, prof, "", &schema.Checkout{ID: "chk_def_1"})
+	if err != nil || desc.ContinueURL != "https://shop.merchant.example/embedded" || desc.SessionID != "chk_def_1" {
+		t.Fatalf("default ResolveEmbedded = (%+v, %v)", desc, err)
+	}
+}
+
+type stubGenericAdapter struct{}
+
+func (s *stubGenericAdapter) Kind() TransportKind { return TransportREST }
+func (s *stubGenericAdapter) Bind(context.Context, string, *schema.TransportBinding, *discovery.Profile) (CommerceClient, error) {
+	return &stubA2ACommerceClient{item: &schema.CatalogItem{ID: "x"}}, nil
+}
+
+func TestTypedEnvelopeAdapterAll13OpsAndEdgeCases(t *testing.T) {
+	ctx := t.Context()
+	item := &schema.CatalogItem{ID: "sku_1", Title: "Coffee", Price: schema.Money{Amount: 500, Currency: "USD"}}
+	loc := &schema.Location{ID: "loc_1", Name: "HQ", Address: schema.PostalAddress{Country: "US"}}
+	cart := &schema.Cart{
+		ID: "cart_1", Status: "active", Currency: "USD",
+		LineItems: []schema.LineItem{{ID: "li_1", ItemID: "sku_1", Title: "Coffee", Quantity: 1, UnitPrice: item.Price, TotalPrice: item.Price}},
+		Totals:    []schema.Total{{Type: "total", Amount: 500}},
+	}
+	chk := &schema.Checkout{
+		ID: "chk_typed_1", Status: "ready_for_complete", Currency: "USD",
+		ContinueURL: "https://shop.example/cont",
+		Totals:      []schema.Total{{Type: "total", Amount: 500}},
+	}
+	fullSvc := &fullStubMerchant{item: item, loc: loc, cart: cart, chk: chk}
+
+	prof, err := BuildMerchantProfile(
+		"https://shop.example",
+		schema.SpecVersion,
+		Handlers{Catalog: fullSvc, Location: fullSvc, Cart: fullSvc, Checkout: fullSvc},
+		WithProfileRESTEndpoint("https://shop.example/ucp"),
+	)
+	if err != nil {
+		t.Fatalf("BuildMerchantProfile: %v", err)
+	}
+	// Add AP2 extension to profile for session lock coverage.
+	prof.UCP.Capabilities = append(prof.UCP.Capabilities, discovery.Capability{
+		Name:    schema.AP2MandateExtensionID,
+		Version: schema.SpecVersion,
+		Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
+		Extends: []string{schema.CapabilityCheckoutID},
+	})
+
+	wrapper := NewServiceWrapper(
+		fullSvc,
+		WithMerchantProfile(prof),
+		WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+			return prof, nil
+		}),
+	)
+
+	// Exercise ResolveAgentProfile & ResolveAgentProfileWithVersion directly.
+	meta := RequestMeta{
+		Transport:          TransportREST,
+		AgentProfileHeader: `profile="https://agent.example/.well-known/ucp", version="2026-08-25"`,
+	}
+	if u, p, err := wrapper.ResolveAgentProfile(ctx, meta); err != nil || u == "" || p == nil {
+		t.Fatalf("ResolveAgentProfile = (%q, %v, %v)", u, p, err)
+	}
+
+	// Exercise HandleEnvelope directly across all 13 operations (decoding raw JSON via CodecRegistry).
+	ops := []struct {
+		op    string
+		id    string
+		body  string
+		idem  string
+	}{
+		{OpSearchCatalog, "", `{"query":"coffee"}`, ""},
+		{OpLookupCatalogItem, "sku_1", ``, ""},
+		{OpSearchLocations, "", `{"country":"US"}`, ""},
+		{OpLookupLocation, "loc_1", ``, ""},
+		{OpCreateCart, "", `{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]}`, "idem-c1"},
+		{OpGetCart, "cart_1", ``, ""},
+		{OpUpdateCart, "cart_1", `{"line_items":[{"item_id":"sku_1","quantity":2}]}`, "idem-u1"},
+		{OpCancelCart, "cart_1", ``, "idem-x1"},
+		{OpCreateCheckout, "", `{"currency":"USD"}`, "idem-chk1"},
+		{OpGetCheckout, "chk_typed_1", ``, ""},
+		{OpUpdateCheckout, "chk_typed_1", `{}`, "idem-chku1"},
+		{OpCompleteCheckout, "chk_typed_1", `{}`, "idem-chkc1"},
+		{OpCancelCheckout, "chk_typed_1", ``, "idem-chkx1"},
+	}
+	for _, tc := range ops {
+		m := meta
+		m.IdempotencyKey = tc.idem
+		res, err := wrapper.HandleEnvelope(ctx, &OperationEnvelope{
+			Operation:  tc.op,
+			ResourceID: tc.id,
+			Meta:       m,
+			RawRequest: json.RawMessage(tc.body),
+		})
+		if err != nil {
+			t.Fatalf("HandleEnvelope(%s): %v", tc.op, err)
+		}
+		if len(res.RawBody) == 0 {
+			t.Fatalf("HandleEnvelope(%s) empty RawBody", tc.op)
+		}
+	}
+
+	// Exercise invalid raw JSON, nil service wrapper, and ContinueURL validation errors.
+	if _, err := wrapper.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation: OpCreateCart, Meta: meta, RawRequest: json.RawMessage(`{bad`),
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("invalid JSON CreateCart err = %v, want ErrInvalidRequest", err)
+	}
+	if _, err := wrapper.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation: "unknown_op", Meta: meta,
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("unknown op err = %v, want ErrInvalidRequest", err)
+	}
+
+	// Test VerifiedAgentFromContext reuse, conflict, and fallback fetch in EnvelopeEngine.
+	vCtx := ContextWithVerifiedAgent(ctx, "https://agent.example/.well-known/ucp", prof, "k1", schema.SpecVersion)
+	if _, err := wrapper.HandleEnvelope(vCtx, &OperationEnvelope{
+		Operation: OpSearchCatalog,
+		Meta:      RequestMeta{Transport: TransportMCP, AgentProfileURL: "https://other.example/.well-known/ucp"},
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("conflicting VerifiedAgent vs _meta.ucp.profile err = %v, want ErrInvalidRequest", err)
+	}
+	if _, err := wrapper.HandleEnvelope(vCtx, &OperationEnvelope{
+		Operation: OpSearchCatalog,
+		Meta:      RequestMeta{Transport: TransportMCP, AgentProfileURL: "https://agent.example/.well-known/ucp"},
+	}); err != nil {
+		t.Fatalf("matching VerifiedAgent reuse err = %v", err)
+	}
+	vCtxNilProf := ContextWithVerifiedAgent(ctx, "https://agent.example/.well-known/ucp", nil, "k1", "")
+	if _, err := wrapper.HandleEnvelope(vCtxNilProf, &OperationEnvelope{
+		Operation: OpSearchCatalog,
+	}); err != nil {
+		t.Fatalf("VerifiedAgent nil prof fallback fetch err = %v", err)
+	}
+
+	// Test nil/missing agent, resolver errors, and raw RecoverableError + headers caching.
+	noAgentWrap := NewEnvelopeWrapper(
+		rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
+			return &RawCallResult{
+				StatusCode: http.StatusOK,
+				Headers:    http.Header{"X-Custom": []string{"v1"}},
+				Recoverable: &schema.RecoverableError{
+					Code: "decline", Severity: "recoverable", Message: "Declined ada@example.com",
+				},
+			}, nil
+		}),
+		WithRequireUCPAgent(false),
+	)
+	idemMeta := RequestMeta{Transport: TransportREST, IdempotencyKey: "idem-rec-1"}
+	r1, err := noAgentWrap.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout, Meta: idemMeta, RawRequest: json.RawMessage(`{"currency":"USD"}`)})
+	if err != nil || r1.Recoverable == nil || strings.Contains(r1.Recoverable.Message, "ada@example.com") {
+		t.Fatalf("raw recoverable = (%+v, %v)", r1, err)
+	}
+	// Replay hits cache and reconstructs headers + recoverable via rawCallResultFromCached.
+	r2, err := noAgentWrap.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout, Meta: idemMeta, RawRequest: json.RawMessage(`{"currency":"USD"}`)})
+	if err != nil || r2.Recoverable == nil || r2.Headers.Get("X-Custom") != "v1" {
+		t.Fatalf("cached recoverable = (%+v, %v)", r2, err)
+	}
+
+	// Test resolveSessionFromMeta without merchantProfile when response carries ucp AP2 capability,
+	// and version mismatch when merchantProfile is configured.
+	noProfWrap := NewEnvelopeWrapper(
+		rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
+			return &RawCallResult{
+				RawBody: json.RawMessage(`{"id":"chk_meta_1","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","capabilities":[{"name":"dev.ucp.common.payment.ap2_mandate","version":"2026-08-25"}]},"totals":[{"type":"total","amount":100}]}`),
+			}, nil
+		}),
+		WithRequireUCPAgent(false),
+	)
+	if _, err := noProfWrap.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout}); err != nil {
+		t.Fatalf("resolveSessionFromMeta CreateCheckout: %v", err)
+	}
+	// Version mismatch on raw checkout response.
+	mismatchWrap := NewEnvelopeWrapper(
+		rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
+			return &RawCallResult{
+				RawBody: json.RawMessage(`{"id":"chk_mm","status":"ready_for_complete","currency":"USD","ucp":{"version":"2099-01-01"}}`),
+			}, nil
+		}),
+		WithMerchantProfile(prof),
+		WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) { return prof, nil }),
+	)
+	if _, err := mismatchWrap.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout, Meta: meta}); !errors.Is(err, negotiate.ErrVersionMismatch) {
+		t.Fatalf("version mismatch err = %v, want ErrVersionMismatch", err)
+	}
+
+	// Test ValidateContinueURL + GenerateIdempotencyKey + DoHTTPWithRetry exhaustion & cancel.
+	if _, err := ValidateContinueURL("http://insecure.example"); !errors.Is(err, ErrInvalidContinueURL) {
+		t.Fatalf("ValidateContinueURL(http) err = %v", err)
+	}
+	if k, err := GenerateIdempotencyKey(); err != nil || len(k) != 32 {
+		t.Fatalf("GenerateIdempotencyKey = (%q, %v)", k, err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		srv503 := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		cfg := HTTPClientConfig{
+			HTTPClient:            srv503.Client(),
+			AllowInsecureLoopback: true,
+			Clock:                 time.Now,
+			RetryBackoffs:         []time.Duration{5 * time.Millisecond},
+		}
+		cfg.Normalize()
+		if _, _, _, err := DoHTTPWithRetry(t.Context(), &cfg, TransportREST, OpGetCheckout, func(c context.Context) (*http.Request, error) {
+			return http.NewRequestWithContext(c, http.MethodGet, "http://127.0.0.1:8080/x", nil)
+		}); !errors.Is(err, ErrRetryExhausted) {
+			t.Fatalf("503 exhaustion err = %v, want ErrRetryExhausted", err)
+		}
+
+		// Canceled context aborts sleepWithContext.
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		cfg.RetryBackoffs = []time.Duration{time.Second}
+		go func() {
+			time.Sleep(10 * time.Millisecond)
+			cancel()
+		}()
+		if _, _, _, err := DoHTTPWithRetry(cancelCtx, &cfg, TransportREST, OpGetCheckout, func(c context.Context) (*http.Request, error) {
+			return http.NewRequestWithContext(c, http.MethodGet, "http://127.0.0.1:8080/x", nil)
+		}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled retry err = %v, want context.Canceled", err)
+		}
+	})
+}
+
+type fullStubMerchant struct {
+	item *schema.CatalogItem
+	loc  *schema.Location
+	cart *schema.Cart
+	chk  *schema.Checkout
+}
+
+func (f *fullStubMerchant) SearchCatalog(context.Context, *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error) {
+	return &schema.CatalogSearchResponse{Items: []schema.CatalogItem{*f.item}, Total: 1}, nil
+}
+func (f *fullStubMerchant) LookupCatalogItem(context.Context, string) (*schema.CatalogItem, error) {
+	return f.item, nil
+}
+func (f *fullStubMerchant) SearchLocations(context.Context, *schema.LocationSearchRequest) (*schema.LocationSearchResponse, error) {
+	return &schema.LocationSearchResponse{Locations: []schema.Location{*f.loc}}, nil
+}
+func (f *fullStubMerchant) LookupLocation(context.Context, string) (*schema.Location, error) {
+	return f.loc, nil
+}
+func (f *fullStubMerchant) CreateCart(context.Context, *schema.CreateCartRequest) (*schema.Cart, error) {
+	return f.cart, nil
+}
+func (f *fullStubMerchant) GetCart(context.Context, string) (*schema.Cart, error) {
+	return f.cart, nil
+}
+func (f *fullStubMerchant) UpdateCart(context.Context, string, *schema.UpdateCartRequest) (*schema.Cart, error) {
+	return f.cart, nil
+}
+func (f *fullStubMerchant) CancelCart(context.Context, string) (*schema.Cart, error) {
+	return f.cart, nil
+}
+func (f *fullStubMerchant) CreateCheckout(context.Context, *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
+	return f.chk, nil
+}
+func (f *fullStubMerchant) GetCheckout(context.Context, string) (*schema.Checkout, error) {
+	return f.chk, nil
+}
+func (f *fullStubMerchant) UpdateCheckout(context.Context, string, *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
+	return f.chk, nil
+}
+func (f *fullStubMerchant) CompleteCheckout(context.Context, string, *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+	cp := *f.chk
+	cp.Status = "completed"
+	return &cp, nil
+}
+func (f *fullStubMerchant) CancelCheckout(context.Context, string) (*schema.Checkout, error) {
+	cp := *f.chk
+	cp.Status = "canceled"
+	return &cp, nil
+}
+
+func TestTransportValidationErrorPathsAndDiscoveryFetcher(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. ServiceWrapper nil & empty-ID / nil-request validation paths.
+	var nilWrap *ServiceWrapper
+	if _, err := nilWrap.HandleEnvelope(ctx, &OperationEnvelope{}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("nilWrap.HandleEnvelope err = %v", err)
+	}
+	if _, _, err := nilWrap.ResolveAgentProfile(ctx, RequestMeta{}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("nilWrap.ResolveAgentProfile err = %v", err)
+	}
+	if nilWrap.Service() != nil || nilWrap.AllowInsecureLoopback() || nilWrap.AP2Enabled() || len(nilWrap.SupportedOperations()) != 0 {
+		t.Fatal("nil ServiceWrapper accessors unexpected")
+	}
+	emptyWrap := NewServiceWrapper(nil)
+	if len(emptyWrap.SupportedOperations()) != 0 {
+		t.Fatalf("emptyWrap SupportedOperations = %v", emptyWrap.SupportedOperations())
+	}
+	if _, err := emptyWrap.CreateCheckout(ctx, RequestMeta{}, &schema.CreateCheckoutRequest{Currency: "USD"}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("emptyWrap.CreateCheckout err = %v", err)
+	}
+
+	// Partial handler error paths via HandleEnvelope.
+	partial := NewServiceWrapperFromHandlers(Handlers{Checkout: &checkoutOnlySvc{}})
+	for _, op := range []string{OpSearchCatalog, OpLookupCatalogItem, OpSearchLocations, OpLookupLocation, OpCreateCart, OpGetCart, OpUpdateCart, OpCancelCart} {
+		if _, err := partial.HandleEnvelope(ctx, &OperationEnvelope{
+			Operation: op,
+			ResourceID: "x",
+			Meta: RequestMeta{AgentProfileHeader: `profile="https://agent.example/.well-known/ucp"`},
+		}); !errors.Is(err, ErrUnsupportedCapability) {
+			// Without agent profile resolver it fails before adapter unless requireAgent=false.
+			_ = err
+		}
+	}
+	partialOpen := NewServiceWrapperFromHandlers(Handlers{Checkout: &checkoutOnlySvc{}}, WithRequireUCPAgent(false))
+	for _, op := range []string{OpSearchCatalog, OpLookupCatalogItem, OpSearchLocations, OpLookupLocation, OpCreateCart, OpGetCart, OpUpdateCart, OpCancelCart} {
+		if _, err := partialOpen.HandleEnvelope(ctx, &OperationEnvelope{Operation: op, ResourceID: "x"}); !errors.Is(err, ErrUnsupportedCapability) {
+			t.Fatalf("partialOpen.HandleEnvelope(%s) err = %v, want ErrUnsupportedCapability", op, err)
+		}
+	}
+	noCheckoutOpen := NewServiceWrapperFromHandlers(Handlers{Catalog: &fullStubMerchant{}}, WithRequireUCPAgent(false))
+	for _, op := range []string{OpCreateCheckout, OpGetCheckout, OpUpdateCheckout, OpCompleteCheckout, OpCancelCheckout} {
+		if _, err := noCheckoutOpen.HandleEnvelope(ctx, &OperationEnvelope{Operation: op, ResourceID: "x"}); !errors.Is(err, ErrUnsupportedCapability) {
+			t.Fatalf("noCheckoutOpen.HandleEnvelope(%s) err = %v, want ErrUnsupportedCapability", op, err)
+		}
+	}
+
+	// Nil/empty validation on typed ServiceWrapper methods.
+	w := NewServiceWrapper(&fullStubMerchant{
+		item: &schema.CatalogItem{ID: "i1", Title: "T", Price: schema.Money{Amount: 100, Currency: "USD"}},
+		loc:  &schema.Location{ID: "l1", Name: "L", Address: schema.PostalAddress{Country: "US"}},
+		cart: &schema.Cart{ID: "c1", Status: "active", Currency: "USD"},
+		chk:  &schema.Checkout{ID: "k1", Status: "ready_for_complete", Currency: "USD"},
+	}, WithRequireUCPAgent(false))
+
+	if _, err := w.LookupCatalogItem(ctx, RequestMeta{}, ""); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("LookupCatalogItem('') err = %v", err)
+	}
+	if _, err := w.LookupLocation(ctx, RequestMeta{}, ""); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("LookupLocation('') err = %v", err)
+	}
+	if _, err := w.CreateCart(ctx, RequestMeta{}, nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("CreateCart(nil) err = %v", err)
+	}
+	if _, err := w.GetCart(ctx, RequestMeta{}, ""); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("GetCart('') err = %v", err)
+	}
+	if _, err := w.UpdateCart(ctx, RequestMeta{}, "", nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("UpdateCart('', nil) err = %v", err)
+	}
+	if _, err := w.CancelCart(ctx, RequestMeta{}, ""); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("CancelCart('') err = %v", err)
+	}
+	if _, err := w.CreateCheckout(ctx, RequestMeta{}, nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("CreateCheckout(nil) err = %v", err)
+	}
+	if _, err := w.GetCheckout(ctx, RequestMeta{}, ""); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("GetCheckout('') err = %v", err)
+	}
+	if _, err := w.UpdateCheckout(ctx, RequestMeta{}, "", nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("UpdateCheckout('', nil) err = %v", err)
+	}
+	if _, err := w.CompleteCheckout(ctx, RequestMeta{}, "", nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("CompleteCheckout('', nil) err = %v", err)
+	}
+	if _, err := w.CancelCheckout(ctx, RequestMeta{}, ""); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("CancelCheckout('') err = %v", err)
+	}
+
+	// Checkout continue_url & messages[0].continue_url validation.
+	if err := validateCheckoutContinueURLs(&schema.Checkout{ContinueURL: "http://bad.example"}); !errors.Is(err, ErrInvalidContinueURL) {
+		t.Fatalf("validateCheckoutContinueURLs err = %v", err)
+	}
+	if err := validateCheckoutContinueURLs(&schema.Checkout{Messages: []schema.CheckoutMessage{{ContinueURL: "http://bad.example"}}}); !errors.Is(err, ErrInvalidContinueURL) {
+		t.Fatalf("validateCheckoutContinueURLs(message) err = %v", err)
+	}
+
+	// 2. Fetcher-backed ResolveAgentProfile inside synctest & resolver error paths.
+	synctest.Test(t, func(t *testing.T) {
+		prof := &discovery.Profile{
+			UCP: discovery.ProfileUCPMeta{
+				Version: schema.SpecVersion,
+				Capabilities: []discovery.Capability{
+					{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+				},
+			},
+		}
+		profBytes, _ := json.Marshal(prof)
+		profSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(profBytes)
+		}))
+		fetcher := discovery.NewFetcher(discovery.WithHTTPClient(profSrv.Client()), discovery.WithAllowInsecureLoopback(true))
+		fw := NewServiceWrapper(&fullStubMerchant{item: &schema.CatalogItem{ID: "i1"}}, WithProfileFetcher(fetcher), WithAllowInsecureLoopback(true))
+		if _, gotProf, err := fw.ResolveAgentProfile(t.Context(), RequestMeta{
+			AgentProfileURL: "http://127.0.0.1:9000/.well-known/ucp",
+		}); err != nil || gotProf == nil {
+			t.Fatalf("fetcher ResolveAgentProfile = (%v, %v)", gotProf, err)
+		}
+	})
+
+	// Resolver returning error / nil profile, conflicting UCP-Agent vs _meta.ucp.profile.
+	errWrap := NewServiceWrapper(&fullStubMerchant{}, WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+		return nil, errors.New("resolver failed")
+	}))
+	if _, _, err := errWrap.ResolveAgentProfile(ctx, RequestMeta{AgentProfileHeader: `profile="https://a.example/.well-known/ucp"`}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("resolver error err = %v", err)
+	}
+	nilProfWrap := NewServiceWrapper(&fullStubMerchant{}, WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+		return nil, nil
+	}))
+	if _, _, err := nilProfWrap.ResolveAgentProfile(ctx, RequestMeta{AgentProfileHeader: `profile="https://a.example/.well-known/ucp"`}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("nil profile err = %v", err)
+	}
+	if _, _, err := nilProfWrap.ResolveAgentProfile(ctx, RequestMeta{
+		AgentProfileHeader: `profile="https://a.example/.well-known/ucp"`,
+		AgentProfileURL:    "https://b.example/.well-known/ucp",
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("conflicting agent profile err = %v", err)
+	}
+
+	// 3. Extension / TransportRegistry error paths.
+	var nilDesc *EmbeddedHandoffDescriptor
+	if err := nilDesc.Validate(); !errors.Is(err, ErrInvalidContinueURL) {
+		t.Fatalf("nil EmbeddedHandoffDescriptor err = %v", err)
+	}
+	if err := (&EmbeddedHandoffDescriptor{ContinueURL: "https://shop.example/c", AllowedOrigins: []string{""}}).Validate(); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("empty origin err = %v", err)
+	}
+	if err := (&EmbeddedHandoffDescriptor{ContinueURL: "https://shop.example/c", AllowedOrigins: []string{"http://bad.example"}}).Validate(); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("http origin err = %v", err)
+	}
+	if _, err := DiscoverServiceBindings(nil, ""); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("DiscoverServiceBindings(nil) err = %v", err)
+	}
+	if _, err := DiscoverServiceBindings(&discovery.Profile{}, ""); !errors.Is(err, ErrUnsupportedTransport) {
+		t.Fatalf("DiscoverServiceBindings(missing svc) err = %v", err)
+	}
+	var nilReg *TransportRegistry
+	if _, _, err := nilReg.ResolveA2A(ctx, nil, ""); !errors.Is(err, ErrUnsupportedTransport) {
+		t.Fatalf("nilReg.ResolveA2A err = %v", err)
+	}
+	reg := NewTransportRegistry()
+	if err := reg.Register("", nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("Register(nil) err = %v", err)
+	}
+	if err := reg.RegisterA2A("", nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("RegisterA2A(nil) err = %v", err)
+	}
+	if err := reg.RegisterEmbedded("", nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("RegisterEmbedded(nil) err = %v", err)
+	}
+	// Bind & ResolveA2A & ResolveEmbedded error branches.
+	prof, err := BuildMerchantProfile("https://shop.merchant.example", "", Handlers{Checkout: &fullStubMerchant{}}, WithProfileRESTEndpoint("https://shop.merchant.example/ucp"))
+	if err != nil {
+		t.Fatalf("BuildMerchantProfile err = %v", err)
+	}
+	if _, _, err := reg.Bind(ctx, TransportMCP, prof, ""); !errors.Is(err, ErrUnsupportedTransport) {
+		t.Fatalf("Bind(missing mcp) err = %v", err)
+	}
+	if _, _, err := reg.Bind(ctx, TransportREST, prof, ""); !errors.Is(err, ErrUnsupportedTransport) {
+		t.Fatalf("Bind(no adapter) err = %v", err)
+	}
+	if _, _, err := reg.ResolveA2A(ctx, prof, ""); !errors.Is(err, ErrUnsupportedTransport) {
+		t.Fatalf("ResolveA2A(missing a2a) err = %v", err)
+	}
+	profA2A := discovery.CloneProfile(prof)
+	ent := profA2A.UCP.Services[DefaultShoppingService]
+	ent.A2A = &schema.TransportBinding{
+		Schema:   "https://ucp.dev/2026-08-25/services/shopping/a2a.agent.json",
+		Endpoint: "https://shop.merchant.example/a2a",
+	}
+	profA2A.UCP.Services[DefaultShoppingService] = ent
+	if _, _, err := reg.ResolveA2A(ctx, profA2A, ""); !errors.Is(err, ErrUnsupportedTransport) {
+		t.Fatalf("ResolveA2A(no adapter) err = %v", err)
+	}
+	_ = reg.Register(DefaultShoppingService, &stubA2AGenericAdapter{})
+	if c, _, err := reg.ResolveA2A(ctx, profA2A, ""); err != nil || c == nil {
+		t.Fatalf("ResolveA2A(generic fallback) = (%v, %v)", c, err)
+	}
+	if _, err := DiscoverServiceBindings(&discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Services: map[string]discovery.ServiceEntry{
+				DefaultShoppingService: {
+					Version: schema.SpecVersion,
+					Spec:    "https://other.example/spec",
+				},
+			},
+		},
+	}, ""); !errors.Is(err, discovery.ErrAuthorityMismatch) {
+		t.Fatalf("DiscoverServiceBindings(bad spec authority) err = %v", err)
+	}
+	if _, err := DiscoverServiceBindings(&discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Services: map[string]discovery.ServiceEntry{
+				DefaultShoppingService: {
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/overview",
+					REST:    &schema.TransportBinding{Endpoint: "http://127.0.0.1:8080/ucp"},
+				},
+			},
+		},
+	}, ""); !errors.Is(err, discovery.ErrInsecureScheme) {
+		t.Fatalf("DiscoverServiceBindings(http endpoint) err = %v", err)
+	}
+
+	// SpecRegistry request validation failure & CheckoutStateResolver error in EnvelopeEngine.
+	specWrap := NewEnvelopeWrapper(
+		rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
+			return &RawCallResult{RawBody: json.RawMessage(`{}`)}, nil
+		}),
+		WithSpecRegistry(spec.DefaultRegistry()),
+		WithRequireUCPAgent(false),
+		WithCheckoutStateResolver(func(context.Context, SessionKey) (CheckoutSessionRecord, bool, error) {
+			return CheckoutSessionRecord{}, false, errors.New("db down")
+		}),
+		WithMerchantProfileResolver(func(context.Context, http.Header, RequestMeta) ([]*discovery.Profile, string, error) {
+			return nil, "", nil
+		}),
+	)
+	if _, err := specWrap.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation:  OpCreateCart,
+		RawRequest: json.RawMessage(`{"currency":"USD"}`),
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("SpecRegistry invalid CreateCart err = %v, want ErrInvalidRequest", err)
+	}
+	if _, err := specWrap.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation:  OpCompleteCheckout,
+		ResourceID: "chk_db_down",
+		RawRequest: json.RawMessage(`{}`),
+	}); err == nil {
+		t.Fatal("expected CheckoutStateResolver error")
+	}
+	badProfWrap := NewEnvelopeWrapper(
+		rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) { return nil, nil }),
+		WithMerchantProfileResolver(func(context.Context, http.Header, RequestMeta) ([]*discovery.Profile, string, error) {
+			return nil, "", errors.New("profile resolver boom")
+		}),
+	)
+	if _, err := badProfWrap.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpSearchCatalog}); err == nil {
+		t.Fatal("expected MerchantProfileResolver error")
+	}
+}
+
+type stubA2AGenericAdapter struct{}
+
+func (s *stubA2AGenericAdapter) Kind() TransportKind { return TransportA2A }
+
+func TestCoverageGapDecodeAndWrapperHelpers(t *testing.T) {
+	ctx := t.Context()
+
+	// DecodeCheckoutResponseWithOptions branches.
+	recRaw := []byte(`{"code":"auth_required","severity":"recoverable","message":"need auth"}`)
+	if _, err := DecodeCheckoutResponseWithOptions(recRaw, discovery.URLValidationOptions{}); err == nil {
+		t.Fatal("expected RecoverableError from DecodeCheckoutResponseWithOptions")
+	}
+	badRecRaw := []byte(`{"code":"auth_required","severity":"recoverable","message":"need auth","continue_url":"http://insecure.example/x"}`)
+	if _, err := DecodeCheckoutResponseWithOptions(badRecRaw, discovery.URLValidationOptions{}); !errors.Is(err, ErrInvalidContinueURL) {
+		t.Fatalf("bad recoverable continue_url err = %v", err)
+	}
+	if _, err := DecodeCheckoutResponseWithOptions([]byte(`{`), discovery.URLValidationOptions{}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("invalid json err = %v", err)
+	}
+	badChkRaw := []byte(`{"id":"chk_1","status":"requires_escalation","currency":"USD","continue_url":"http://insecure.example/c","line_items":[],"totals":[]}`)
+	if _, err := DecodeCheckoutResponseWithOptions(badChkRaw, discovery.URLValidationOptions{}); !errors.Is(err, ErrInvalidContinueURL) {
+		t.Fatalf("bad checkout continue_url err = %v", err)
+	}
+
+	// DecodeJSONOrRecoverableWithOptions branches.
+	if _, err := DecodeJSONOrRecoverableWithOptions[schema.Cart](recRaw, discovery.URLValidationOptions{}); err == nil {
+		t.Fatal("expected RecoverableError from DecodeJSONOrRecoverableWithOptions")
+	}
+	if _, err := DecodeJSONOrRecoverableWithOptions[schema.Cart](badRecRaw, discovery.URLValidationOptions{}); !errors.Is(err, ErrInvalidContinueURL) {
+		t.Fatalf("bad rec url err = %v", err)
+	}
+	if _, err := DecodeJSONOrRecoverableWithOptions[schema.Cart]([]byte(`{`), discovery.URLValidationOptions{}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("bad json err = %v", err)
+	}
+	if c, err := DecodeJSONOrRecoverableWithOptions[schema.Cart]([]byte(`{"id":"cart_1"}`), discovery.URLValidationOptions{}); err != nil || c.ID != "cart_1" {
+		t.Fatalf("DecodeJSONOrRecoverableWithOptions valid = (%+v, %v)", c, err)
+	}
+
+	// handleRecoverableRaw branches via EnvelopeWrapper.
+	recWrap1 := NewEnvelopeWrapper(rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
+		return nil, &RecoverableError{
+			Code:        "escalate",
+			Severity:    "recoverable",
+			Message:     "bad continue url",
+			ContinueURL: "http://insecure.example/c",
+		}
+	}), WithRequireUCPAgent(false))
+	if _, err := recWrap1.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout}); !errors.Is(err, ErrInvalidContinueURL) {
+		t.Fatalf("handleRecoverableRaw invalid continue_url err = %v", err)
+	}
+	recWrap2 := NewEnvelopeWrapper(rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
+		return nil, &schema.RecoverableError{
+			Code:     "escalate",
+			Severity: "recoverable",
+			Message:  "ok",
+		}
+	}), WithRequireUCPAgent(false))
+	if res, err := recWrap2.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout}); err != nil || res.StatusCode != http.StatusOK || res.Recoverable == nil {
+		t.Fatalf("handleRecoverableRaw schema.RecoverableError = (%+v, %v)", res, err)
+	}
+
+	// ServiceWrapper nil/helper/validation paths.
+	var nilWrap *ServiceWrapper
+	if nilWrap.TelemetryHook() == nil || nilWrap.Clock() == nil || len(nilWrap.SupportedOperations()) != 0 || nilWrap.AllowInsecureLoopback() || nilWrap.AP2Enabled() {
+		t.Fatal("expected nil ServiceWrapper getters to return safe defaults")
+	}
+	fullWrap := NewServiceWrapper(&fullStubMerchant{
+		chk: &schema.Checkout{ID: "chk_miss", Status: "incomplete", Currency: "USD"},
+	}, WithRequireUCPAgent(false))
+	if len(fullWrap.SupportedOperations()) == 0 || fullWrap.Clock() == nil {
+		t.Fatal("expected non-empty SupportedOperations and non-nil Clock")
+	}
+	meta := RequestMeta{}
+	if _, err := fullWrap.CreateCart(ctx, meta, nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("CreateCart(nil) err = %v", err)
+	}
+	if _, err := fullWrap.UpdateCart(ctx, meta, "", nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("UpdateCart(empty id) err = %v", err)
+	}
+	if _, err := fullWrap.CreateCheckout(ctx, meta, nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("CreateCheckout(nil) err = %v", err)
+	}
+	if _, err := fullWrap.UpdateCheckout(ctx, meta, "", nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("UpdateCheckout(empty id) err = %v", err)
+	}
+	if _, err := fullWrap.CompleteCheckout(ctx, meta, "", nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("CompleteCheckout(empty id) err = %v", err)
+	}
+	if _, err := fullWrap.CancelCheckout(ctx, meta, ""); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("CancelCheckout(empty id) err = %v", err)
+	}
+	if res, err := fullWrap.CompleteCheckout(ctx, meta, "chk_miss", nil); err != nil || res == nil || res.Value == nil || res.Value.Status != "completed" {
+		t.Fatalf("CompleteCheckout(nil req) = (%+v, %v)", res, err)
+	}
+
+	// ContextWithVerifiedAgent(nil) and WriteJSONError sentinel branches.
+	vCtx := ContextWithVerifiedAgent(nil, "https://agent.example/ucp", nil, "k1", schema.SpecVersion) //nolint:staticcheck // testing nil context handling
+	if u, _, kid, ver, ok := VerifiedAgentFromContext(vCtx); !ok || u != "https://agent.example/ucp" || kid != "k1" || ver != schema.SpecVersion {
+		t.Fatalf("VerifiedAgentFromContext = (%q, %q, %q, %v)", u, kid, ver, ok)
+	}
+	if _, _, _, _, ok := VerifiedAgentFromContext(nil); ok { //nolint:staticcheck // testing nil context handling
+		t.Fatal("VerifiedAgentFromContext(nil) expected false")
+	}
+	for _, e := range []error{ErrMissingUCPAgent, ErrInvalidContinueURL, ErrUnsupportedCapability, ErrCapacityExceeded} {
+		rec := httptest.NewRecorder()
+		WriteJSONError(rec, e)
+		if rec.Code == 0 || rec.Body.Len() == 0 {
+			t.Fatalf("WriteJSONError(%v) empty response", e)
+		}
+	}
+}
+func (s *stubA2AGenericAdapter) Bind(context.Context, string, *schema.TransportBinding, *discovery.Profile) (CommerceClient, error) {
+	return &stubA2ACommerceClient{item: &schema.CatalogItem{ID: "a2a"}}, nil
 }

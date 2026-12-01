@@ -53,7 +53,7 @@ type Checkout struct {
 	Messages    []CheckoutMessage          `json:"messages,omitzero"`
 	ExpiresAt   string                     `json:"expires_at,omitzero"`
 	Extensions  map[string]json.RawMessage `json:"-"`
-	RawJSON     json.RawMessage            `json:"-"`
+	wireJSON    []byte
 }
 
 var checkoutKnownKeys = map[string]struct{}{
@@ -89,8 +89,32 @@ func (v *Checkout) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*v = Checkout(a)
-	v.RawJSON = slices.Clone(data)
+	v.wireJSON = slices.Clone(data)
 	return nil
+}
+
+// WireJSON returns a defensive clone of the raw JSON wire bytes recorded during UnmarshalJSON or SetWireJSON.
+func (v *Checkout) WireJSON() []byte {
+	if v == nil {
+		return nil
+	}
+	return slices.Clone(v.wireJSON)
+}
+
+// SetWireJSON stores a defensive clone of raw as the raw JSON wire bytes.
+func (v *Checkout) SetWireJSON(raw []byte) {
+	if v == nil {
+		return
+	}
+	v.wireJSON = slices.Clone(raw)
+}
+
+// ClearWireJSON clears any recorded raw JSON wire bytes.
+func (v *Checkout) ClearWireJSON() {
+	if v == nil {
+		return
+	}
+	v.wireJSON = nil
 }
 
 // Validate checks schema constraints on Checkout.

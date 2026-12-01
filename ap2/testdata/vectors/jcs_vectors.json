@@ -1,0 +1,62 @@
+{
+  "spec": "RFC8785",
+  "vectors": [
+    {
+      "name": "utf16_code_unit_sort",
+      "input": "{\"\":1,\"𐀀\":2,\"b\":3,\"a\":4,\"a_2\":5}",
+      "expected_canonical": "{\"a\":4,\"a_2\":5,\"b\":3,\"𐀀\":2,\"\":1}",
+      "expected_sha256_b64url": "xe1maLFxdJROKF3yTkqnGudEUu4tl7PS13946Y0XEMQ"
+    },
+    {
+      "name": "rfc8785_appendix_b",
+      "input": "{\"\\r\":\"cr\",\"\\u0080\":\"u80\",\"ö\":\"o-umlaut\",\"דּ\":\"hebrew\",\"😀\":\"grin\",\"1\":\"one\"}",
+      "expected_canonical": "{\"\\r\":\"cr\",\"1\":\"one\",\"\":\"u80\",\"ö\":\"o-umlaut\",\"😀\":\"grin\",\"דּ\":\"hebrew\"}",
+      "expected_sha256_b64url": "Uyq1Hitfk93I_yRHN_VmW4hXh4-PhxVm-yS0cKAoJRc"
+    },
+    {
+      "name": "ecmascript_number_boundaries",
+      "input": "{\"negzero\":-0.0,\"zero\":0.00,\"small1\":1e-6,\"small2\":1e-7,\"big20\":1e20,\"big21\":1e21,\"max_safe_int\":9007199254740991,\"frac\":333333333.33333329,\"tiny\":5e-324,\"neg\":-1.500}",
+      "expected_canonical": "{\"big20\":100000000000000000000,\"big21\":1e+21,\"frac\":333333333.3333333,\"max_safe_int\":9007199254740991,\"neg\":-1.5,\"negzero\":0,\"small1\":0.000001,\"small2\":1e-7,\"tiny\":5e-324,\"zero\":0}",
+      "expected_sha256_b64url": "J0suPTcnLORi4pRJgeMOSA1j6JccaV7mW5K8HpdlW8U"
+    },
+    {
+      "name": "string_escaping_and_surrogate_pair",
+      "input": "{\"ctrl\":\"\\u0000\\u0008\\u0009\\u000a\\u000c\\u000d\\u001f\",\"emoji\":\"\\uD83D\\uDE00\",\"slash\":\"a\\/b\",\"quote\":\"\\\"\\\\\"}",
+      "expected_canonical": "{\"ctrl\":\"\\u0000\\b\\t\\n\\f\\r\\u001f\",\"emoji\":\"😀\",\"quote\":\"\\\"\\\\\",\"slash\":\"a/b\"}",
+      "expected_sha256_b64url": "GN1CnOhjLKgqgEIp9ubxK7sZDggUORnJpzEB6HOHPyk"
+    },
+    {
+      "name": "top_level_ap2_exclusion",
+      "input": "{\"z\":1,\"ap2\":{\"merchant_authorization\":\"hdr..sig\"},\"nested\":{\"ap2\":\"preserve-nested\",\"b\":2,\"a\":1}}",
+      "exclude_top_level_key": "ap2",
+      "expected_canonical": "{\"nested\":{\"a\":1,\"ap2\":\"preserve-nested\",\"b\":2},\"z\":1}",
+      "expected_sha256_b64url": "e1QZHXCGZMIwuwtVwIuk_hcoKu9t8xer9BorWHMkQW4"
+    },
+    {
+      "name": "reject_duplicate_escaped_key",
+      "input": "{\"a\":1,\"\\u0061\":2}",
+      "expected_error": "duplicate_key"
+    },
+    {
+      "name": "reject_duplicate_excluded_key",
+      "input": "{\"ap2\":1,\"ap2\":2}",
+      "exclude_top_level_key": "ap2",
+      "expected_error": "duplicate_key"
+    },
+    {
+      "name": "reject_lone_surrogate",
+      "input": "{\"s\":\"\\uD800\"}",
+      "expected_error": "invalid_json"
+    },
+    {
+      "name": "reject_leading_zero",
+      "input": "{\"n\":01}",
+      "expected_error": "invalid_number"
+    },
+    {
+      "name": "reject_overflow_number",
+      "input": "{\"n\":1e400}",
+      "expected_error": "invalid_number"
+    }
+  ]
+}

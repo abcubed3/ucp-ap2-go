@@ -1,12 +1,16 @@
-package otel_test
+package examples_test
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -14,12 +18,18 @@ import (
 	ap2telemetry "github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"github.com/abcubed3/ucp-ap2-go/examples/agent"
+	"github.com/abcubed3/ucp-ap2-go/examples/merchant"
 	"github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
+	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	ucptelemetry "github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy"
+	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -46,7 +56,6 @@ func TestAP2ObserverSpansAndMetrics(t *testing.T) {
 		ap2otel.WithClock(func() time.Time { return spanEnd }),
 	)
 
-	// Run real ap2/verify Direct verification (success + failure) wired to obs.
 	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("GenerateKey(): %v", err)
@@ -73,11 +82,9 @@ func TestAP2ObserverSpansAndMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build(cc): %v", err)
 	}
-	ccClaims, _ := vdc.ClaimsMap(cc)
-	ccClaims["exp"] = now.Add(15 * time.Minute).Unix()
-	ccToken, err := vdc.IssueSDJWT(userPriv, ccClaims, vdc.IssueOptions{})
+	ccToken, err := vdc.IssueClosedCheckoutMandate(userPriv, cc, vdc.MandateIssueOptions{})
 	if err != nil {
-		t.Fatalf("IssueSDJWT(cc): %v", err)
+		t.Fatalf("IssueClosedCheckoutMandate(cc): %v", err)
 	}
 
 	cp, err := mandate.NewClosedPaymentMandateBuilder().
@@ -92,11 +99,9 @@ func TestAP2ObserverSpansAndMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build(cp): %v", err)
 	}
-	cpClaims, _ := vdc.ClaimsMap(cp)
-	cpClaims["exp"] = now.Add(15 * time.Minute).Unix()
-	cpToken, err := vdc.IssueSDJWT(userPriv, cpClaims, vdc.IssueOptions{})
+	cpToken, err := vdc.IssueClosedPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{})
 	if err != nil {
-		t.Fatalf("IssueSDJWT(cp): %v", err)
+		t.Fatalf("IssueClosedPaymentMandate(cp): %v", err)
 	}
 
 	tick := 0
@@ -105,7 +110,7 @@ func TestAP2ObserverSpansAndMetrics(t *testing.T) {
 		return now.Add(time.Duration(tick) * 25 * time.Millisecond)
 	}
 
-	if _, err := verify.VerifyDirect(verify.DirectInput{
+	if _, err := verify.VerifyDirectContext(t.Context(), verify.DirectInput{
 		ClosedCheckoutVDC:  ccToken,
 		ClosedPaymentVDC:   cpToken,
 		CheckoutPayload:    payload,
@@ -114,13 +119,12 @@ func TestAP2ObserverSpansAndMetrics(t *testing.T) {
 	}, verify.VerifyOptions{
 		Clock:    clock,
 		Observer: obs,
-		Context:  t.Context(),
 	}); err != nil {
-		t.Fatalf("VerifyDirect(valid) failed: %v", err)
+		t.Fatalf("VerifyDirectContext(valid) failed: %v", err)
 	}
 
 	// Trigger a deterministic failure (tampered checkout payload).
-	if _, err := verify.VerifyDirect(verify.DirectInput{
+	if _, err := verify.VerifyDirectContext(t.Context(), verify.DirectInput{
 		ClosedCheckoutVDC:  ccToken,
 		ClosedPaymentVDC:   cpToken,
 		CheckoutPayload:    []byte(`{"currency":"USD","id":"chk_otel_1","total":{"amount_minor":9999,"currency":"USD"}}`),
@@ -129,9 +133,8 @@ func TestAP2ObserverSpansAndMetrics(t *testing.T) {
 	}, verify.VerifyOptions{
 		Clock:    clock,
 		Observer: obs,
-		Context:  t.Context(),
 	}); !errors.Is(err, verify.ErrCheckoutDigestMismatch) {
-		t.Fatalf("VerifyDirect(tampered) = %v, want ErrCheckoutDigestMismatch", err)
+		t.Fatalf("VerifyDirectContext(tampered) = %v, want ErrCheckoutDigestMismatch", err)
 	}
 
 	// Also emit an autonomous event directly to confirm mode attribute handling.
@@ -248,7 +251,7 @@ func TestUCPHookSpansAndMetrics(t *testing.T) {
 	})
 
 	// 2. Negotiate via real negotiate.IntersectContext.
-	merchant := &discovery.Profile{
+	merchantProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
 			Capabilities: []discovery.Capability{
@@ -257,7 +260,7 @@ func TestUCPHookSpansAndMetrics(t *testing.T) {
 			},
 		},
 	}
-	agent := &discovery.Profile{
+	agentProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
 			Capabilities: []discovery.Capability{
@@ -268,8 +271,8 @@ func TestUCPHookSpansAndMetrics(t *testing.T) {
 	}
 	if _, err := negotiate.IntersectContext(
 		t.Context(),
-		merchant,
-		agent,
+		merchantProf,
+		agentProf,
 		negotiate.WithTelemetryHook(hook),
 		negotiate.WithMerchantURL("https://shop.example.com"),
 		negotiate.WithAgentProfileURL("https://agent.example.com/profile"),
@@ -349,7 +352,6 @@ func TestUCPHookSpansAndMetrics(t *testing.T) {
 			t.Fatalf("span %q count = %d, want %d", want.name, spanCounts[want.name], want.count)
 		}
 	}
-	// Last webhook span had Err != nil so must carry codes.Error.
 	if spans[len(spans)-1].Status.Code != codes.Error {
 		t.Fatalf("failed webhook span status = %v, want Error", spans[len(spans)-1].Status.Code)
 	}
@@ -367,11 +369,7 @@ func TestUCPHookSpansAndMetrics(t *testing.T) {
 	if !ok {
 		t.Fatalf("ucp.discovery.cache_hits data type = %T, want Sum[int64]", cacheMetric.Data)
 	}
-	var totalHits int64
-	for _, dp := range cacheSum.DataPoints {
-		totalHits += dp.Value
-	}
-	if totalHits != 2 {
+	if totalHits := sumInt64(cacheSum.DataPoints); totalHits != 2 {
 		t.Fatalf("ucp.discovery.cache_hits total = %d, want 2", totalHits)
 	}
 
@@ -431,11 +429,7 @@ func TestUCPHookSpansAndMetrics(t *testing.T) {
 	if !ok {
 		t.Fatalf("ucp.webhook.deliveries data type = %T, want Sum[int64]", whMetric.Data)
 	}
-	var totalDeliveries int64
-	for _, dp := range whSum.DataPoints {
-		totalDeliveries += dp.Value
-	}
-	if totalDeliveries != 2 {
+	if totalDeliveries := sumInt64(whSum.DataPoints); totalDeliveries != 2 {
 		t.Fatalf("ucp.webhook.deliveries total = %d, want 2", totalDeliveries)
 	}
 
@@ -473,22 +467,368 @@ func TestUCPHookSpansAndMetrics(t *testing.T) {
 	}
 }
 
-func spanHasAttr(attrs []attribute.KeyValue, want attribute.KeyValue) bool {
-	for _, a := range attrs {
-		if a == want {
-			return true
-		}
+func TestTraceHierarchyAgentProxyMerchantAP2VerifyWebhook(t *testing.T) {
+	t.Parallel()
+
+	const (
+		merchantURL = "https://merchant.example"
+		proxyURL    = "https://proxy.example"
+		agentURL    = "https://agent.example"
+	)
+
+	for _, kind := range []transport.TransportKind{transport.TransportREST, transport.TransportMCP} {
+		t.Run(string(kind), func(t *testing.T) {
+			spanExporter := tracetest.NewInMemoryExporter()
+			tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExporter))
+			t.Cleanup(func() { _ = tp.Shutdown(t.Context()) })
+
+			metricReader := sdkmetric.NewManualReader()
+			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
+			t.Cleanup(func() { _ = mp.Shutdown(t.Context()) })
+
+			ap2Obs := ap2otel.NewObserver(
+				ap2otel.WithTracerProvider(tp),
+				ap2otel.WithMeterProvider(mp),
+			)
+			ucpHook := ucpotel.NewHook(
+				ucpotel.WithTracerProvider(tp),
+				ucpotel.WithMeterProvider(mp),
+			)
+
+			var merchantHandler http.Handler
+			var proxyHandler http.Handler
+			var agentHandler http.Handler
+			testSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Host {
+				case "merchant.example":
+					merchantHandler.ServeHTTP(w, r)
+				case "proxy.example":
+					proxyHandler.ServeHTTP(w, r)
+				case "agent.example":
+					agentHandler.ServeHTTP(w, r)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			httpClient := testSrv.Client()
+
+			userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				t.Fatalf("GenerateKey(user): %v", err)
+			}
+			userJWK, err := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+			if err != nil {
+				t.Fatalf("JWKFromPublicKey(user): %v", err)
+			}
+
+			runner, err := agent.NewRunner(
+				agent.WithBaseURL(agentURL),
+				agent.WithHTTPClient(httpClient),
+				agent.WithUCPHook(ucpHook),
+			)
+			if err != nil {
+				t.Fatalf("agent.NewRunner: %v", err)
+			}
+			agentHandler = runner
+
+			mFetcher := discovery.NewFetcher(
+				discovery.WithHTTPClient(httpClient),
+				discovery.WithTelemetryHook(ucpHook),
+			)
+			mSrv, err := merchant.NewServer(
+				merchant.WithBaseURL(merchantURL),
+				merchant.WithUserPublicKey(userJWK),
+				merchant.WithAgentPublicKey(runner.AP2PublicJWK()),
+				merchant.WithProfileFetcher(mFetcher),
+				merchant.WithHTTPClient(httpClient),
+				merchant.WithAP2Observer(ap2Obs),
+				merchant.WithUCPHook(ucpHook),
+				merchant.WithRequireSignatures(false),
+			)
+			if err != nil {
+				t.Fatalf("merchant.NewServer: %v", err)
+			}
+			t.Cleanup(func() { _ = mSrv.Close() })
+			merchantHandler = mSrv
+
+			pFetcher := discovery.NewFetcher(
+				discovery.WithHTTPClient(httpClient),
+				discovery.WithTelemetryHook(ucpHook),
+			)
+			ap2ProxyCfg := ap2bridge.CheckoutMiddlewareConfig{
+				ExpectedMerchantID: mSrv.MerchantID(),
+				ExpectedAudience:   mSrv.MerchantID(),
+				TenantID:           mSrv.MerchantID(),
+				ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+					return userJWK, runner.AP2PublicJWK(), nil
+				},
+				VerifyOptions: verify.VerifyOptions{
+					Observer: ap2Obs,
+				},
+				Telemetry: ucpHook,
+			}
+			restProxy, err := proxy.NewRESTProxyHandler(
+				mSrv.RESTEndpoint(),
+				proxy.WithBasePath("/ucp"),
+				proxy.WithHTTPClient(httpClient),
+				proxy.WithRequireSignatures(true),
+				proxy.WithAP2Config(ap2ProxyCfg),
+				proxy.WithWrapperOptions(
+					transport.WithMerchantProfile(mSrv.Profile()),
+					transport.WithMerchantURL(proxyURL),
+					transport.WithProfileFetcher(pFetcher),
+					transport.WithTelemetryHook(ucpHook),
+				),
+			)
+			if err != nil {
+				t.Fatalf("NewRESTProxyHandler: %v", err)
+			}
+			mcpProxy, err := proxy.NewMCPProxyHandler(
+				mSrv.MCPEndpoint(),
+				proxy.WithHTTPClient(httpClient),
+				proxy.WithRequireSignatures(true),
+				proxy.WithRequireMCPSession(true),
+				proxy.WithAP2Config(ap2ProxyCfg),
+				proxy.WithWrapperOptions(
+					transport.WithMerchantProfile(mSrv.Profile()),
+					transport.WithMerchantURL(proxyURL),
+					transport.WithProfileFetcher(pFetcher),
+					transport.WithTelemetryHook(ucpHook),
+				),
+			)
+			if err != nil {
+				t.Fatalf("NewMCPProxyHandler: %v", err)
+			}
+
+			proxyProf := mSrv.Profile()
+			entry := proxyProf.UCP.Services[transport.DefaultShoppingService]
+			entry.REST = &schema.TransportBinding{
+				Schema:   entry.REST.Schema,
+				Endpoint: proxyURL + "/ucp",
+			}
+			entry.MCP = &schema.TransportBinding{
+				Schema:   entry.MCP.Schema,
+				Endpoint: proxyURL + "/mcp",
+			}
+			proxyProf.UCP.Services[transport.DefaultShoppingService] = entry
+
+			pMux := http.NewServeMux()
+			pMux.HandleFunc("GET /.well-known/ucp", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "max-age=60")
+				_ = json.NewEncoder(w).Encode(proxyProf)
+			})
+			pMux.Handle("/ucp/", restProxy)
+			pMux.Handle("/mcp", mcpProxy)
+			proxyHandler = pMux
+
+			now := time.Now().UTC()
+			delegated, err := agent.DelegateOpenMandates(userPriv, runner.AP2PublicJWK(), agent.DelegationRequest{
+				Issuer:             "did:web:buyer.example",
+				Subject:            "agent:otel-hierarchy",
+				PayerID:            "usr_alice_01",
+				MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+				AllowedMerchants:   []string{mSrv.MerchantID()},
+				AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
+				AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
+				IssuedAt:           now.Unix(),
+				NotBefore:          now.Unix(),
+				ExpiresAt:          now.Add(1 * time.Hour).Unix(),
+			})
+			if err != nil {
+				t.Fatalf("DelegateOpenMandates: %v", err)
+			}
+
+			if _, err := runner.RunAutonomousCheckout(t.Context(), agent.CheckoutConfig{
+				MerchantURL:        proxyURL,
+				MerchantID:         mSrv.MerchantID(),
+				Transport:          kind,
+				OpenCheckoutVDC:    delegated.OpenCheckoutVDC,
+				OpenPaymentVDC:     delegated.OpenPaymentVDC,
+				ProcessorPublicKey: mSrv.ProcessorPublicKey(),
+			}); err != nil {
+				t.Fatalf("RunAutonomousCheckout(%s): %v", kind, err)
+			}
+
+			// Flush async webhook deliveries before reading exported spans.
+			if err := mSrv.FlushWebhooks(t.Context()); err != nil {
+				t.Fatalf("mSrv.FlushWebhooks: %v", err)
+			}
+
+			spans := spanExporter.GetSpans()
+			assertUnbrokenTraceChain(t, kind, spans)
+		})
 	}
-	return false
 }
 
-func findMetric(rm metricdata.ResourceMetrics, name string) (metricdata.Metrics, bool) {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name == name {
-				return m, true
+func assertUnbrokenTraceChain(t *testing.T, kind transport.TransportKind, spans tracetest.SpanStubs) {
+	t.Helper()
+
+	var agentSpan *tracetest.SpanStub
+	for i := range spans {
+		sp := &spans[i]
+		if sp.Name == ucpotel.SpanTransportCall &&
+			spanHasAttr(sp.Attributes, attribute.String("ucp.role", "client")) &&
+			spanHasAttr(sp.Attributes, attribute.String("ucp.transport", string(kind))) &&
+			spanHasAttr(sp.Attributes, attribute.String("ucp.operation", transport.OpCompleteCheckout)) {
+			agentSpan = sp
+			break
+		}
+	}
+	if agentSpan == nil {
+		t.Fatalf("missing Agent client complete_checkout span for %s", kind)
+	}
+	traceID := agentSpan.SpanContext.TraceID()
+
+	// Find Proxy and Merchant server spans.
+	// On REST, Proxy injects its own span into HTTP headers so Merchant.Parent == Proxy.SpanID.
+	// On MCP, mcpProxy forwards the original JSON-RPC _meta.traceparent (Agent.SpanID) alongside
+	// the Proxy HTTP traceparent, and mcp.Server extracts _meta last, so Merchant may parent under
+	// either Proxy.SpanID or Agent.SpanID while sharing the exact same TraceID.
+	var serverSpans []*tracetest.SpanStub
+	for i := range spans {
+		sp := &spans[i]
+		if sp.Name == ucpotel.SpanTransportCall &&
+			spanHasAttr(sp.Attributes, attribute.String("ucp.role", "server")) &&
+			spanHasAttr(sp.Attributes, attribute.String("ucp.operation", transport.OpCompleteCheckout)) {
+			serverSpans = append(serverSpans, sp)
+		}
+	}
+	if len(serverSpans) < 2 {
+		t.Fatalf("expected at least 2 server complete_checkout spans (Proxy + Merchant), got %d", len(serverSpans))
+	}
+
+	var proxySpan *tracetest.SpanStub
+	for _, sp := range serverSpans {
+		if sp.Parent.SpanID() == agentSpan.SpanContext.SpanID() && sp.SpanContext.TraceID() == traceID {
+			// Prefer the span that does NOT directly parent AP2Bridge/WebhookOutbound as Proxy when both exist.
+			proxySpan = sp
+			break
+		}
+	}
+	if proxySpan == nil {
+		t.Fatalf("missing Proxy server complete_checkout span parented by Agent span %s", agentSpan.SpanContext.SpanID())
+	}
+
+	// Find the Merchant server span (the server span that parents the outbound webhook + AP2Bridge).
+	var merchantSpan *tracetest.SpanStub
+	for _, sp := range serverSpans {
+		if kind == transport.TransportREST {
+			if sp.Parent.SpanID() == proxySpan.SpanContext.SpanID() {
+				merchantSpan = sp
+				break
+			}
+		} else {
+			// Identify whichever server span parents the outbound webhook.
+			for j := range spans {
+				wsp := &spans[j]
+				if wsp.Name == ucpotel.SpanWebhookDeliver &&
+					spanHasAttr(wsp.Attributes, attribute.String("ucp.webhook.direction", "outbound")) &&
+					wsp.Parent.SpanID() == sp.SpanContext.SpanID() {
+					merchantSpan = sp
+					break
+				}
+			}
+			if merchantSpan != nil {
+				break
 			}
 		}
 	}
-	return metricdata.Metrics{}, false
+	if merchantSpan == nil {
+		t.Fatalf("missing Merchant server complete_checkout span for %s (proxy=%s)", kind, proxySpan.SpanContext.SpanID())
+	}
+	if merchantSpan.SpanContext.TraceID() != traceID {
+		t.Fatalf("Merchant TraceID = %s, want %s", merchantSpan.SpanContext.TraceID(), traceID)
+	}
+	if kind == transport.TransportREST && merchantSpan.Parent.SpanID() != proxySpan.SpanContext.SpanID() {
+		t.Fatalf("REST Merchant Parent.SpanID = %s, want Proxy SpanID %s", merchantSpan.Parent.SpanID(), proxySpan.SpanContext.SpanID())
+	}
+	if merchantSpan.Parent.SpanID() != proxySpan.SpanContext.SpanID() && merchantSpan.Parent.SpanID() != agentSpan.SpanContext.SpanID() {
+		t.Fatalf("Merchant Parent.SpanID = %s, want Proxy (%s) or Agent (%s)",
+			merchantSpan.Parent.SpanID(), proxySpan.SpanContext.SpanID(), agentSpan.SpanContext.SpanID())
+	}
+	// On MCP, if Merchant matched the first Agent-parented span, pick the other Agent-parented server span as Proxy.
+	if merchantSpan == proxySpan {
+		for _, sp := range serverSpans {
+			if sp != merchantSpan && sp.Parent.SpanID() == agentSpan.SpanContext.SpanID() {
+				proxySpan = sp
+				break
+			}
+		}
+		if merchantSpan == proxySpan {
+			t.Fatalf("expected distinct Proxy and Merchant server spans for %s", kind)
+		}
+	}
+
+	// Find AP2Bridge span parented by Merchant span, then AP2 Verify span parented by AP2Bridge span.
+	var bridgeSpan *tracetest.SpanStub
+	for i := range spans {
+		sp := &spans[i]
+		if sp.Name == ucpotel.SpanAP2Bridge &&
+			sp.Parent.SpanID() == merchantSpan.SpanContext.SpanID() {
+			bridgeSpan = sp
+			break
+		}
+	}
+	if bridgeSpan == nil {
+		t.Fatalf("missing %s span parented by Merchant span %s", ucpotel.SpanAP2Bridge, merchantSpan.SpanContext.SpanID())
+	}
+	if bridgeSpan.SpanContext.TraceID() != traceID {
+		t.Fatalf("AP2Bridge TraceID = %s, want %s", bridgeSpan.SpanContext.TraceID(), traceID)
+	}
+
+	var ap2VerifySpan *tracetest.SpanStub
+	for i := range spans {
+		sp := &spans[i]
+		if sp.Name == ap2otel.SpanVerifyChain &&
+			spanHasAttr(sp.Attributes, attribute.String("ap2.mode", "autonomous")) &&
+			spanHasAttr(sp.Attributes, attribute.String("ap2.outcome", "success")) &&
+			sp.Parent.SpanID() == bridgeSpan.SpanContext.SpanID() {
+			ap2VerifySpan = sp
+			break
+		}
+	}
+	if ap2VerifySpan == nil {
+		t.Fatalf("missing %s span parented by AP2Bridge span %s", ap2otel.SpanVerifyChain, bridgeSpan.SpanContext.SpanID())
+	}
+	if ap2VerifySpan.SpanContext.TraceID() != traceID {
+		t.Fatalf("AP2Verify TraceID = %s, want %s", ap2VerifySpan.SpanContext.TraceID(), traceID)
+	}
+
+	// Find Outbound Webhook span parented by Merchant span, then Inbound Webhook span parented by Outbound Webhook span.
+	var whOutSpan *tracetest.SpanStub
+	for i := range spans {
+		sp := &spans[i]
+		if sp.Name == ucpotel.SpanWebhookDeliver &&
+			spanHasAttr(sp.Attributes, attribute.String("ucp.webhook.direction", "outbound")) &&
+			spanHasAttr(sp.Attributes, attribute.String("ucp.webhook.event_type", webhooks.EventOrderCreated)) &&
+			sp.Parent.SpanID() == merchantSpan.SpanContext.SpanID() {
+			whOutSpan = sp
+			break
+		}
+	}
+	if whOutSpan == nil {
+		t.Fatalf("missing outbound webhook span parented by Merchant span %s", merchantSpan.SpanContext.SpanID())
+	}
+	if whOutSpan.SpanContext.TraceID() != traceID {
+		t.Fatalf("WebhookOutbound TraceID = %s, want %s", whOutSpan.SpanContext.TraceID(), traceID)
+	}
+
+	var whInSpan *tracetest.SpanStub
+	for i := range spans {
+		sp := &spans[i]
+		if sp.Name == ucpotel.SpanWebhookDeliver &&
+			spanHasAttr(sp.Attributes, attribute.String("ucp.webhook.direction", "inbound")) &&
+			spanHasAttr(sp.Attributes, attribute.String("ucp.webhook.event_type", webhooks.EventOrderCreated)) &&
+			sp.Parent.SpanID() == whOutSpan.SpanContext.SpanID() {
+			whInSpan = sp
+			break
+		}
+	}
+	if whInSpan == nil {
+		t.Fatalf("missing inbound webhook span parented by Outbound Webhook span %s", whOutSpan.SpanContext.SpanID())
+	}
+	if whInSpan.SpanContext.TraceID() != traceID {
+		t.Fatalf("WebhookInbound TraceID = %s, want %s", whInSpan.SpanContext.TraceID(), traceID)
+	}
 }

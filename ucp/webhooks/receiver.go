@@ -16,7 +16,27 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 )
 
-const defaultDedupCap = 1024
+const (
+	defaultDedupCap       = 1024
+	defaultDedupLeaseTTL  = 30 * time.Second
+	defaultDedupRecordTTL = 24 * time.Hour
+)
+
+// ErrDeduplicationInFlight indicates another worker or replica currently holds
+// the active processing lease for this webhook event.
+var ErrDeduplicationInFlight = errors.New("webhooks: event processing in flight")
+
+// EventLease represents an exclusive processing lease for a single webhook event.
+type EventLease interface {
+	MarkProcessed(ctx context.Context, ttl time.Duration) error
+	Release(ctx context.Context) error
+}
+
+// DeduplicationStore coordinates atomic event-level deduplication across
+// concurrent deliveries and multiple receiver instances.
+type DeduplicationStore interface {
+	TryAcquire(ctx context.Context, scope, eventID string, leaseTTL time.Duration) (lease EventLease, acquired bool, err error)
+}
 
 // HandlerFunc processes a verified, deduplicated inbound webhook [Event].
 type HandlerFunc func(ctx context.Context, event Event) error
@@ -79,7 +99,7 @@ func WithMaxBodyBytes(n int64) ReceiverOption {
 }
 
 // WithDeduplicationCap configures the bounded LRU capacity for EventID
-// deduplication (0 disables deduplication; default 1024).
+// deduplication (0 disables default in-memory deduplication; default 1024).
 func WithDeduplicationCap(n int) ReceiverOption {
 	return func(r *receiver) {
 		if n >= 0 {
@@ -88,22 +108,28 @@ func WithDeduplicationCap(n int) ReceiverOption {
 	}
 }
 
-type receiver struct {
-	fn           HandlerFunc
-	resolver     signing.KeyResolver
-	publicKey    *ecdsa.PublicKey
-	clock        func() time.Time
-	maxAge       time.Duration
-	clockSkew    time.Duration
-	hasClockSkew bool
-	hook         telemetry.Hook
-	maxBodyBytes int64
-	dedupCap     int
+// WithDeduplicationStore configures a custom [DeduplicationStore] (such as a
+// shared Redis or SQL store) for cross-instance webhook deduplication.
+func WithDeduplicationStore(store DeduplicationStore) ReceiverOption {
+	return func(r *receiver) {
+		r.dedupStore = store
+	}
+}
 
-	mu       sync.Mutex
-	seenMap  map[string]*list.Element
-	seenLRU  *list.List
-	inFlight map[string]chan struct{}
+type receiver struct {
+	fn             HandlerFunc
+	resolver       signing.KeyResolver
+	publicKey      *ecdsa.PublicKey
+	clock          func() time.Time
+	maxAge         time.Duration
+	clockSkew      time.Duration
+	hasClockSkew   bool
+	hook           telemetry.Hook
+	maxBodyBytes   int64
+	dedupCap       int
+	dedupLeaseTTL  time.Duration
+	dedupRecordTTL time.Duration
+	dedupStore     DeduplicationStore
 }
 
 // NewReceiverHandler constructs an [http.Handler] that verifies RFC 9421
@@ -112,34 +138,41 @@ type receiver struct {
 // [telemetry.Hook.OnWebhook] events, and responds with HTTP 200 OK [Ack].
 func NewReceiverHandler(fn HandlerFunc, opts ...ReceiverOption) http.Handler {
 	r := &receiver{
-		fn:           fn,
-		clock:        time.Now,
-		maxAge:       DefaultMaxSignatureAge,
-		clockSkew:    signing.DefaultClockSkew,
-		hook:         telemetry.Nop(),
-		maxBodyBytes: DefaultMaxBodyBytes,
-		dedupCap:     defaultDedupCap,
-		seenMap:      make(map[string]*list.Element),
-		seenLRU:      list.New(),
-		inFlight:     make(map[string]chan struct{}),
+		fn:             fn,
+		clock:          time.Now,
+		maxAge:         DefaultMaxSignatureAge,
+		clockSkew:      signing.DefaultClockSkew,
+		hook:           telemetry.Nop(),
+		maxBodyBytes:   DefaultMaxBodyBytes,
+		dedupCap:       defaultDedupCap,
+		dedupLeaseTTL:  defaultDedupLeaseTTL,
+		dedupRecordTTL: defaultDedupRecordTTL,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(r)
 		}
 	}
+	if r.dedupStore == nil && r.dedupCap > 0 {
+		r.dedupStore = newMemoryDeduplicationStore(r.dedupCap, r.clock)
+	}
 	return r
 }
 
 func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	start := r.clock()
+	ctx := telemetry.ExtractHTTP(req.Context(), r.hook, req.Header)
+	spanCtx, endSpan := telemetry.StartWebhook(ctx, r.hook, "inbound", "")
+	if spanCtx != req.Context() {
+		req = req.WithContext(spanCtx)
+	}
 	ev := telemetry.WebhookEvent{
 		Direction: "inbound",
 		Attempt:   1,
 	}
 	defer func() {
 		ev.Duration = r.clock().Sub(start)
-		r.hook.OnWebhook(req.Context(), ev)
+		endSpan(ev)
 	}()
 
 	if req.Method != http.MethodPost {
@@ -213,16 +246,28 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	now := r.clock().UTC()
-	var release func(bool)
-	if r.dedupCap > 0 {
-		dup, rel, err := r.acquireDedup(req.Context(), event.EventID)
+	var lease EventLease
+	if r.dedupStore != nil {
+		var acquired bool
+		var err error
+		lease, acquired, err = r.dedupStore.TryAcquire(req.Context(), event.MerchantID, event.EventID, r.dedupLeaseTTL)
 		if err != nil {
-			ev.StatusCode = http.StatusRequestTimeout
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				ev.StatusCode = http.StatusRequestTimeout
+				ev.Err = err
+				writeErrorJSON(w, http.StatusRequestTimeout, "request_canceled", "request canceled while waiting for duplicate event")
+				return
+			}
+			ev.StatusCode = http.StatusServiceUnavailable
 			ev.Err = err
-			writeErrorJSON(w, http.StatusRequestTimeout, "request_canceled", "request canceled while waiting for duplicate event")
+			if errors.Is(err, ErrDeduplicationInFlight) {
+				writeErrorJSON(w, http.StatusServiceUnavailable, "deduplication_in_flight", err.Error())
+			} else {
+				writeErrorJSON(w, http.StatusServiceUnavailable, "deduplication_unavailable", "deduplication store unavailable")
+			}
 			return
 		}
-		if dup {
+		if !acquired {
 			ev.StatusCode = http.StatusOK
 			writeAck(w, Ack{
 				Status:     "accepted",
@@ -232,13 +277,12 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			})
 			return
 		}
-		release = rel
 	}
 
-	succeeded := false
+	marked := false
 	defer func() {
-		if release != nil {
-			release(succeeded)
+		if lease != nil && !marked {
+			_ = lease.Release(context.WithoutCancel(req.Context()))
 		}
 	}()
 
@@ -251,7 +295,11 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	succeeded = true
+	if lease != nil {
+		if mErr := lease.MarkProcessed(context.WithoutCancel(req.Context()), r.dedupRecordTTL); mErr == nil {
+			marked = true
+		}
+	}
 	ev.StatusCode = http.StatusOK
 	writeAck(w, Ack{
 		Status:     "accepted",
@@ -260,55 +308,194 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	})
 }
 
-func (r *receiver) acquireDedup(ctx context.Context, eventID string) (bool, func(bool), error) {
-	for {
-		r.mu.Lock()
-		if elem, ok := r.seenMap[eventID]; ok {
-			r.seenLRU.MoveToFront(elem)
-			r.mu.Unlock()
-			return true, nil, nil
-		}
-		if ch, busy := r.inFlight[eventID]; busy {
-			r.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return false, nil, ctx.Err()
-			case <-ch:
-				continue
-			}
-		}
-		ch := make(chan struct{})
-		r.inFlight[eventID] = ch
-		r.mu.Unlock()
+type dedupKey struct {
+	scope   string
+	eventID string
+}
 
-		release := func(succeeded bool) {
-			r.mu.Lock()
-			if succeeded {
-				r.markSeenLocked(eventID)
-			}
-			delete(r.inFlight, eventID)
-			close(ch)
-			r.mu.Unlock()
-		}
-		return false, release, nil
+type dedupEntry struct {
+	key            dedupKey
+	token          uint64
+	processed      bool
+	leaseExpiresAt time.Time
+	expiresAt      time.Time
+	done           chan struct{}
+	lruElem        *list.Element
+}
+
+type memoryDeduplicationStore struct {
+	mu         sync.Mutex
+	maxEntries int
+	clock      func() time.Time
+	nextToken  uint64
+	entries    map[dedupKey]*dedupEntry
+	lru        *list.List
+}
+
+func newMemoryDeduplicationStore(maxEntries int, clock func() time.Time) *memoryDeduplicationStore {
+	if maxEntries <= 0 {
+		maxEntries = defaultDedupCap
+	}
+	if clock == nil {
+		clock = time.Now
+	}
+	return &memoryDeduplicationStore{
+		maxEntries: maxEntries,
+		clock:      clock,
+		entries:    make(map[dedupKey]*dedupEntry),
+		lru:        list.New(),
 	}
 }
 
-func (r *receiver) markSeenLocked(eventID string) {
-	if elem, ok := r.seenMap[eventID]; ok {
-		r.seenLRU.MoveToFront(elem)
-		return
+func (s *memoryDeduplicationStore) TryAcquire(ctx context.Context, scope, eventID string, leaseTTL time.Duration) (EventLease, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
-	if r.seenLRU.Len() >= r.dedupCap {
-		if back := r.seenLRU.Back(); back != nil {
-			if old, ok := back.Value.(string); ok {
-				delete(r.seenMap, old)
+	if leaseTTL <= 0 {
+		leaseTTL = defaultDedupLeaseTTL
+	}
+	key := dedupKey{scope: scope, eventID: eventID}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+
+		s.mu.Lock()
+		now := s.clock()
+		if ent, ok := s.entries[key]; ok {
+			switch {
+			case ent.processed:
+				if !ent.expiresAt.IsZero() && !now.Before(ent.expiresAt) {
+					s.removeLocked(ent)
+				} else {
+					s.lru.MoveToFront(ent.lruElem)
+					s.mu.Unlock()
+					return nil, false, nil
+				}
+			case !ent.leaseExpiresAt.IsZero() && !now.Before(ent.leaseExpiresAt):
+				s.removeLocked(ent)
+			default:
+				ch := ent.done
+				s.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return nil, false, ctx.Err()
+				case <-ch:
+					continue
+				}
 			}
-			r.seenLRU.Remove(back)
+		}
+
+		if len(s.entries) >= s.maxEntries {
+			s.evictExpiredLocked(now)
+		}
+		if len(s.entries) >= s.maxEntries {
+			if !s.evictOldestProcessedLocked(now) {
+				s.mu.Unlock()
+				return nil, false, ErrDeduplicationInFlight
+			}
+		}
+
+		s.nextToken++
+		tok := s.nextToken
+		ent := &dedupEntry{
+			key:            key,
+			token:          tok,
+			leaseExpiresAt: now.Add(leaseTTL),
+			done:           make(chan struct{}),
+		}
+		ent.lruElem = s.lru.PushFront(ent)
+		s.entries[key] = ent
+		s.mu.Unlock()
+
+		return &memoryEventLease{
+			store: s,
+			key:   key,
+			token: tok,
+		}, true, nil
+	}
+}
+
+func (s *memoryDeduplicationStore) removeLocked(ent *dedupEntry) {
+	delete(s.entries, ent.key)
+	if ent.lruElem != nil {
+		s.lru.Remove(ent.lruElem)
+		ent.lruElem = nil
+	}
+	if ent.done != nil {
+		close(ent.done)
+		ent.done = nil
+	}
+}
+
+func (s *memoryDeduplicationStore) evictExpiredLocked(now time.Time) {
+	for el := s.lru.Back(); el != nil; {
+		prev := el.Prev()
+		if ent, ok := el.Value.(*dedupEntry); ok {
+			if (ent.processed && !ent.expiresAt.IsZero() && !now.Before(ent.expiresAt)) ||
+				(!ent.processed && !ent.leaseExpiresAt.IsZero() && !now.Before(ent.leaseExpiresAt)) {
+				s.removeLocked(ent)
+			}
+		}
+		el = prev
+	}
+}
+
+func (s *memoryDeduplicationStore) evictOldestProcessedLocked(now time.Time) bool {
+	for el := s.lru.Back(); el != nil; el = el.Prev() {
+		ent, ok := el.Value.(*dedupEntry)
+		if !ok {
+			continue
+		}
+		if ent.processed || (!ent.leaseExpiresAt.IsZero() && !now.Before(ent.leaseExpiresAt)) {
+			s.removeLocked(ent)
+			return true
 		}
 	}
-	elem := r.seenLRU.PushFront(eventID)
-	r.seenMap[eventID] = elem
+	return false
+}
+
+type memoryEventLease struct {
+	store *memoryDeduplicationStore
+	key   dedupKey
+	token uint64
+}
+
+func (l *memoryEventLease) MarkProcessed(ctx context.Context, ttl time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ttl <= 0 {
+		ttl = defaultDedupRecordTTL
+	}
+
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+
+	ent, ok := l.store.entries[l.key]
+	if !ok || ent.token != l.token {
+		return nil
+	}
+	ent.processed = true
+	ent.expiresAt = l.store.clock().Add(ttl)
+	l.store.lru.MoveToFront(ent.lruElem)
+	if ent.done != nil {
+		close(ent.done)
+		ent.done = nil
+	}
+	return nil
+}
+
+func (l *memoryEventLease) Release(_ context.Context) error {
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+
+	ent, ok := l.store.entries[l.key]
+	if ok && !ent.processed && ent.token == l.token {
+		l.store.removeLocked(ent)
+	}
+	return nil
 }
 
 func writeAck(w http.ResponseWriter, ack Ack) {

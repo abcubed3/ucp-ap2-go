@@ -1101,3 +1101,428 @@ func BenchmarkVerifyAutonomous(b *testing.B) {
 		}
 	}
 }
+
+type spanCtxKey string
+
+const verifySpanCtxKey spanCtxKey = "verify-span"
+
+type spanTestObserver struct {
+	startedCtx  context.Context
+	startedMode string
+	events      []telemetry.VerifyEvent
+	sawSpanKey  any
+}
+
+func (s *spanTestObserver) OnVerify(_ context.Context, ev telemetry.VerifyEvent) {
+	s.events = append(s.events, ev)
+}
+
+func (s *spanTestObserver) StartVerify(ctx context.Context, mode string) (context.Context, func(telemetry.VerifyEvent)) {
+	s.startedCtx = ctx
+	s.startedMode = mode
+	child := context.WithValue(ctx, verifySpanCtxKey, "active-"+mode)
+	return child, func(ev telemetry.VerifyEvent) {
+		s.sawSpanKey = child.Value(verifySpanCtxKey)
+		s.events = append(s.events, ev)
+	}
+}
+
+func TestVerifyDirectAndAutonomousDigestFastPath(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1750000000, 0)
+	fx := buildAutonomousFixture(t, now)
+	checkoutHash, err := jcs.DigestSHA256Base64URL(fx.checkout)
+	if err != nil {
+		t.Fatalf("DigestSHA256Base64URL(): %v", err)
+	}
+	expectedTotal := mandate.Money{AmountMinor: 19900, Currency: "USD"}
+
+	// Also build a Direct pair signed by userPriv matching the same checkout payload.
+	dirCC, err := mandate.NewClosedCheckoutMandateBuilder().
+		MandateID("mnd_dir_fp_cc").
+		CheckoutID("chk_auto_1").
+		MerchantID(fx.merchantID).
+		CheckoutHash(checkoutHash).
+		Total(expectedTotal).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("ClosedCheckoutMandate Build(): %v", err)
+	}
+	dirCCTok, err := vdc.IssueClosedCheckoutMandate(fx.userPriv, dirCC, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueClosedCheckoutMandate(): %v", err)
+	}
+	dirCP, err := mandate.NewClosedPaymentMandateBuilder().
+		MandateID("mnd_dir_fp_cp").
+		MerchantID(fx.merchantID).
+		CheckoutMandateHash(vdc.DigestToken(dirCCTok)).
+		Amount(expectedTotal).
+		Instrument(mandate.PaymentInstrument{ID: "card_visa_4242", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("ClosedPaymentMandate Build(): %v", err)
+	}
+	dirCPTok, err := vdc.IssueClosedPaymentMandate(fx.userPriv, dirCP, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueClosedPaymentMandate(): %v", err)
+	}
+
+	parentKey := spanCtxKey("trace-parent")
+	parentCtx := context.WithValue(t.Context(), parentKey, "parent-123")
+
+	t.Run("DirectFastPathAndSpanObserver", func(t *testing.T) {
+		t.Parallel()
+		obs := &spanTestObserver{}
+		summary, err := verify.VerifyDirectContext(parentCtx, verify.DirectInput{
+			ClosedCheckoutVDC:      dirCCTok,
+			ClosedPaymentVDC:       dirCPTok,
+			ExpectedCheckoutDigest: checkoutHash,
+			ExpectedTotal:          &expectedTotal,
+			UserPublicKey:          fx.userJWK,
+			ExpectedMerchantID:     fx.merchantID,
+		}, verify.VerifyOptions{
+			Clock:    func() time.Time { return now.Add(30 * time.Second) },
+			Observer: obs,
+		})
+		if err != nil {
+			t.Fatalf("VerifyDirectContext() fast-path failed: %v", err)
+		}
+		if summary.CheckoutHash != checkoutHash || summary.Total != expectedTotal {
+			t.Fatalf("unexpected summary: %+v", summary)
+		}
+		if obs.startedMode != telemetry.ModeDirect || obs.startedCtx.Value(parentKey) != "parent-123" {
+			t.Fatalf("SpanObserver did not receive parent context: mode=%q ctxVal=%v", obs.startedMode, obs.startedCtx.Value(parentKey))
+		}
+		if obs.sawSpanKey != "active-direct" || len(obs.events) != 1 || obs.events[0].Outcome != telemetry.OutcomeSuccess {
+			t.Fatalf("unexpected SpanObserver finish state: saw=%v events=%+v", obs.sawSpanKey, obs.events)
+		}
+	})
+
+	t.Run("AutonomousFastPathAndSpanObserver", func(t *testing.T) {
+		t.Parallel()
+		obs := &spanTestObserver{}
+		summary, err := verify.VerifyAutonomousContext(parentCtx, verify.AutonomousInput{
+			OpenCheckoutVDC:        fx.openChk,
+			OpenPaymentVDC:         fx.openPay,
+			ClosedCheckoutVDC:      fx.closedChk,
+			ClosedPaymentVDC:       fx.closedPay,
+			ExpectedCheckoutDigest: checkoutHash,
+			ExpectedTotal:          &expectedTotal,
+			UserPublicKey:          fx.userJWK,
+			AgentPublicKey:         fx.agentJWK,
+			ExpectedMerchantID:     fx.merchantID,
+			ExpectedAudience:       fx.merchantID,
+			ExpectedNonce:          "nonce-1",
+		}, verify.VerifyOptions{
+			Clock:    func() time.Time { return now.Add(30 * time.Second) },
+			Observer: obs,
+		})
+		if err != nil {
+			t.Fatalf("VerifyAutonomousContext() fast-path failed: %v", err)
+		}
+		if summary.CheckoutHash != checkoutHash || summary.Total != expectedTotal {
+			t.Fatalf("unexpected summary: %+v", summary)
+		}
+		if obs.startedMode != telemetry.ModeAutonomous || obs.startedCtx.Value(parentKey) != "parent-123" {
+			t.Fatalf("SpanObserver did not receive parent context: mode=%q ctxVal=%v", obs.startedMode, obs.startedCtx.Value(parentKey))
+		}
+		if len(obs.events) != 1 || obs.events[0].Outcome != telemetry.OutcomeSuccess || obs.events[0].Err != nil {
+			t.Fatalf("unexpected SpanObserver events: %+v", obs.events)
+		}
+	})
+
+	t.Run("FastPathNegativeCases", func(t *testing.T) {
+		t.Parallel()
+		opts := verify.VerifyOptions{Clock: func() time.Time { return now.Add(30 * time.Second) }}
+		baseAuto := func() verify.AutonomousInput {
+			return verify.AutonomousInput{
+				OpenCheckoutVDC:        fx.openChk,
+				OpenPaymentVDC:         fx.openPay,
+				ClosedCheckoutVDC:      fx.closedChk,
+				ClosedPaymentVDC:       fx.closedPay,
+				ExpectedCheckoutDigest: checkoutHash,
+				ExpectedTotal:          &expectedTotal,
+				UserPublicKey:          fx.userJWK,
+				AgentPublicKey:         fx.agentJWK,
+				ExpectedMerchantID:     fx.merchantID,
+				ExpectedAudience:       fx.merchantID,
+				ExpectedNonce:          "nonce-1",
+			}
+		}
+
+		// 1. Tampered ExpectedCheckoutDigest -> ErrCheckoutDigestMismatch (not ErrMissingCheckoutBinding).
+		in := baseAuto()
+		in.ExpectedCheckoutDigest = "tampered_digest_value_12345"
+		_, err := verify.VerifyAutonomousContext(t.Context(), in, opts)
+		if !errors.Is(err, verify.ErrCheckoutDigestMismatch) || errors.Is(err, verify.ErrMissingCheckoutBinding) {
+			t.Fatalf("tampered digest: got %v, want ErrCheckoutDigestMismatch (not ErrMissingCheckoutBinding)", err)
+		}
+		if code := verify.ErrorCode(err); code != "checkout_digest_mismatch" {
+			t.Fatalf("ErrorCode = %q, want checkout_digest_mismatch", code)
+		}
+
+		// 2. Checkout total mismatch against ExpectedTotal -> ErrCheckoutDigestMismatch.
+		in = baseAuto()
+		wrongTotal := mandate.Money{AmountMinor: 19901, Currency: "USD"}
+		in.ExpectedTotal = &wrongTotal
+		_, err = verify.VerifyAutonomousContext(t.Context(), in, opts)
+		if !errors.Is(err, verify.ErrCheckoutDigestMismatch) {
+			t.Fatalf("checkout total mismatch: got %v, want ErrCheckoutDigestMismatch", err)
+		}
+
+		// 3. Payment amount mismatch against ExpectedTotal -> ErrPaymentBindingMismatch.
+		// Issue a pair where ClosedCheckout.Total == 19900 (matches ExpectedTotal)
+		// while ClosedPayment.Amount == 19800.
+		badCP, err := mandate.NewClosedPaymentMandateBuilder().
+			MandateID("mnd_bad_pay_amt").
+			MerchantID(fx.merchantID).
+			CheckoutMandateHash(vdc.DigestToken(fx.closedChk)).
+			OpenPaymentMandateHash(vdc.DigestToken(fx.openPay)).
+			Amount(mandate.Money{AmountMinor: 19800, Currency: "USD"}).
+			Instrument(mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card"}).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(15 * time.Minute).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("ClosedPaymentMandate Build(): %v", err)
+		}
+		badCPTok, err := vdc.IssueClosedPaymentMandate(fx.agentPriv, badCP, vdc.MandateIssueOptions{})
+		if err != nil {
+			t.Fatalf("IssueClosedPaymentMandate(): %v", err)
+		}
+		in = baseAuto()
+		in.ClosedPaymentVDC = badCPTok
+		_, err = verify.VerifyAutonomousContext(t.Context(), in, opts)
+		if !errors.Is(err, verify.ErrPaymentBindingMismatch) {
+			t.Fatalf("payment amount mismatch: got %v, want ErrPaymentBindingMismatch", err)
+		}
+
+		// 4. Missing ExpectedTotal (with nil CheckoutPayload) -> ErrMissingCheckoutBinding + ErrCheckoutDigestMismatch.
+		in = baseAuto()
+		in.ExpectedTotal = nil
+		obs := &spanTestObserver{}
+		optsWithObs := verify.VerifyOptions{Clock: opts.Clock, Observer: obs}
+		_, err = verify.VerifyAutonomousContext(t.Context(), in, optsWithObs)
+		if !errors.Is(err, verify.ErrMissingCheckoutBinding) || !errors.Is(err, verify.ErrCheckoutDigestMismatch) {
+			t.Fatalf("missing ExpectedTotal: got %v, want ErrMissingCheckoutBinding & ErrCheckoutDigestMismatch", err)
+		}
+		if code := verify.ErrorCode(err); code != "missing_checkout_binding" {
+			t.Fatalf("ErrorCode = %q, want missing_checkout_binding", code)
+		}
+		if len(obs.events) != 1 || obs.events[0].ErrCode != "missing_checkout_binding" || !errors.Is(obs.events[0].Err, verify.ErrMissingCheckoutBinding) {
+			t.Fatalf("SpanObserver did not record ErrMissingCheckoutBinding: %+v", obs.events)
+		}
+
+		// 5. Missing ExpectedCheckoutDigest in Direct mode -> ErrMissingCheckoutBinding.
+		_, err = verify.VerifyDirectContext(t.Context(), verify.DirectInput{
+			ClosedCheckoutVDC:  dirCCTok,
+			ClosedPaymentVDC:   dirCPTok,
+			ExpectedTotal:      &expectedTotal,
+			UserPublicKey:      fx.userJWK,
+			ExpectedMerchantID: fx.merchantID,
+		}, opts)
+		if !errors.Is(err, verify.ErrMissingCheckoutBinding) {
+			t.Fatalf("direct missing ExpectedCheckoutDigest: got %v, want ErrMissingCheckoutBinding", err)
+		}
+
+		// 6. AllowMissingCheckoutPayload opts out cleanly when both digest and total are omitted.
+		allowOpts := verify.VerifyOptions{
+			Clock:                       opts.Clock,
+			AllowMissingCheckoutPayload: true,
+		}
+		if _, err := verify.VerifyDirectContext(t.Context(), verify.DirectInput{
+			ClosedCheckoutVDC:  dirCCTok,
+			ClosedPaymentVDC:   dirCPTok,
+			UserPublicKey:      fx.userJWK,
+			ExpectedMerchantID: fx.merchantID,
+		}, allowOpts); err != nil {
+			t.Fatalf("AllowMissingCheckoutPayload=true failed: %v", err)
+		}
+	})
+}
+
+func TestVerifyErrorCodesAndConstraintEdgeBranches(t *testing.T) {
+	t.Parallel()
+
+	if code := verify.ErrorCode(nil); code != "" {
+		t.Fatalf("ErrorCode(nil) = %q, want empty", code)
+	}
+	if code := verify.ErrorCode(errors.New("unmapped")); code != "verification_error" {
+		t.Fatalf("ErrorCode(unmapped) = %q, want verification_error", code)
+	}
+
+	now := time.Unix(1750000000, 0)
+	fx := buildAutonomousFixture(t, now)
+	opts := verify.VerifyOptions{Clock: func() time.Time { return now.Add(time.Minute) }}
+
+	// Nil UserPublicKey fails closed in both Direct and Autonomous modes.
+	if _, err := verify.VerifyDirectContext(t.Context(), verify.DirectInput{
+		ClosedCheckoutVDC: fx.closedChk,
+		ClosedPaymentVDC:  fx.closedPay,
+		CheckoutPayload:   fx.checkout,
+	}, opts); !errors.Is(err, verify.ErrSignatureInvalid) {
+		t.Fatalf("nil UserPublicKey direct: got %v, want ErrSignatureInvalid", err)
+	}
+	if _, err := verify.VerifyAutonomousContext(t.Context(), verify.AutonomousInput{
+		OpenCheckoutVDC:   fx.openChk,
+		OpenPaymentVDC:    fx.openPay,
+		ClosedCheckoutVDC: fx.closedChk,
+		ClosedPaymentVDC:  fx.closedPay,
+		CheckoutPayload:   fx.checkout,
+	}, opts); !errors.Is(err, verify.ErrSignatureInvalid) {
+		t.Fatalf("nil UserPublicKey autonomous: got %v, want ErrSignatureInvalid", err)
+	}
+
+	// OpenPayment requiring human approval -> ErrHumanApprovalRequired.
+	opHuman, err := mandate.NewOpenPaymentMandateBuilder().
+		MandateID("mnd_op_human").
+		Constraints(mandate.Constraints{
+			MaxAmount:             mandate.Money{AmountMinor: 25000, Currency: "USD"},
+			AllowedMerchants:      []string{fx.merchantID},
+			AllowedInstruments:    []string{"tokenized_card"},
+			RequiresHumanApproval: true,
+		}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(30 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPaymentMandate Build: %v", err)
+	}
+	opHumanTok, err := vdc.IssueOpenPaymentMandate(fx.userPriv, opHuman, vdc.MandateIssueOptions{
+		CNF: fx.agentJWK,
+		KeyBinding: &vdc.KeyBindingOptions{
+			Audience:     fx.merchantID,
+			Nonce:        "nonce-1",
+			IssuedAt:     now.Unix(),
+			HolderSigner: fx.agentPriv,
+		},
+	})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandate: %v", err)
+	}
+	cpForHuman, err := mandate.NewClosedPaymentMandateBuilder().
+		MandateID("mnd_cp_human").
+		MerchantID(fx.merchantID).
+		CheckoutMandateHash(vdc.DigestToken(fx.closedChk)).
+		OpenPaymentMandateHash(vdc.DigestToken(opHumanTok)).
+		Amount(mandate.Money{AmountMinor: 19900, Currency: "USD"}).
+		Instrument(mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(30 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("ClosedPaymentMandate Build: %v", err)
+	}
+	cpForHumanTok, err := vdc.IssueClosedPaymentMandate(fx.agentPriv, cpForHuman, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueClosedPaymentMandate: %v", err)
+	}
+	if _, err := verify.VerifyAutonomousContext(t.Context(), verify.AutonomousInput{
+		OpenCheckoutVDC:    fx.openChk,
+		OpenPaymentVDC:     opHumanTok,
+		ClosedCheckoutVDC:  fx.closedChk,
+		ClosedPaymentVDC:   cpForHumanTok,
+		CheckoutPayload:    fx.checkout,
+		UserPublicKey:      fx.userJWK,
+		ExpectedMerchantID: fx.merchantID,
+		ExpectedAudience:   fx.merchantID,
+		ExpectedNonce:      "nonce-1",
+	}, opts); !errors.Is(err, verify.ErrHumanApprovalRequired) {
+		t.Fatalf("RequiresHumanApproval payment: got %v, want ErrHumanApprovalRequired", err)
+	}
+
+	// ClosedCheckout missing line_items when AllowedSKUs is set -> ErrMerchantDisallowed.
+	chkHash, _ := jcs.DigestSHA256Base64URL(fx.checkout)
+	ccNoItems, err := mandate.NewClosedCheckoutMandateBuilder().
+		MandateID("mnd_cc_no_items").
+		CheckoutID("chk_auto_1").
+		MerchantID(fx.merchantID).
+		CheckoutHash(chkHash).
+		OpenCheckoutMandateHash(vdc.DigestToken(fx.openChk)).
+		Total(mandate.Money{AmountMinor: 19900, Currency: "USD"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(30 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("ClosedCheckoutMandate Build: %v", err)
+	}
+	ccNoItemsTok, err := vdc.IssueClosedCheckoutMandate(fx.agentPriv, ccNoItems, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueClosedCheckoutMandate: %v", err)
+	}
+	cpNoItems, err := mandate.NewClosedPaymentMandateBuilder().
+		MandateID("mnd_cp_no_items").
+		MerchantID(fx.merchantID).
+		CheckoutMandateHash(vdc.DigestToken(ccNoItemsTok)).
+		OpenPaymentMandateHash(vdc.DigestToken(fx.openPay)).
+		Amount(mandate.Money{AmountMinor: 19900, Currency: "USD"}).
+		Instrument(mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(30 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("ClosedPaymentMandate Build: %v", err)
+	}
+	cpNoItemsTok, err := vdc.IssueClosedPaymentMandate(fx.agentPriv, cpNoItems, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueClosedPaymentMandate: %v", err)
+	}
+	if _, err := verify.VerifyAutonomousContext(t.Context(), verify.AutonomousInput{
+		OpenCheckoutVDC:    fx.openChk,
+		OpenPaymentVDC:     fx.openPay,
+		ClosedCheckoutVDC:  ccNoItemsTok,
+		ClosedPaymentVDC:   cpNoItemsTok,
+		CheckoutPayload:    fx.checkout,
+		UserPublicKey:      fx.userJWK,
+		ExpectedMerchantID: fx.merchantID,
+		ExpectedAudience:   fx.merchantID,
+		ExpectedNonce:      "nonce-1",
+	}, opts); !errors.Is(err, verify.ErrMerchantDisallowed) {
+		t.Fatalf("missing line_items with allowed_skus: got %v, want ErrMerchantDisallowed", err)
+	}
+
+	// AllowMissingExpiration allows mandates without exp/expires_at.
+	ccNoExp, err := mandate.NewClosedCheckoutMandateBuilder().
+		MandateID("mnd_dir_no_exp_cc").
+		CheckoutID("chk_auto_1").
+		MerchantID(fx.merchantID).
+		CheckoutHash(chkHash).
+		Total(mandate.Money{AmountMinor: 19900, Currency: "USD"}).
+		Build()
+	if err != nil {
+		t.Fatalf("Build(ccNoExp): %v", err)
+	}
+	ccNoExpTok, _ := vdc.IssueClosedCheckoutMandate(fx.userPriv, ccNoExp, vdc.MandateIssueOptions{})
+	cpNoExp, err := mandate.NewClosedPaymentMandateBuilder().
+		MandateID("mnd_dir_no_exp_cp").
+		MerchantID(fx.merchantID).
+		CheckoutMandateHash(vdc.DigestToken(ccNoExpTok)).
+		Amount(mandate.Money{AmountMinor: 19900, Currency: "USD"}).
+		Instrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+		Build()
+	if err != nil {
+		t.Fatalf("Build(cpNoExp): %v", err)
+	}
+	cpNoExpTok, _ := vdc.IssueClosedPaymentMandate(fx.userPriv, cpNoExp, vdc.MandateIssueOptions{})
+	noExpSummary, err := verify.VerifyDirectContext(nil, verify.DirectInput{ //nolint:staticcheck // Intentionally verifying nil-context fallback.
+		ClosedCheckoutVDC:  ccNoExpTok,
+		ClosedPaymentVDC:   cpNoExpTok,
+		CheckoutPayload:    fx.checkout,
+		UserPublicKey:      fx.userJWK,
+		ExpectedMerchantID: fx.merchantID,
+	}, verify.VerifyOptions{
+		Clock:                  func() time.Time { return now },
+		AllowMissingExpiration: true,
+	})
+	if err != nil {
+		t.Fatalf("AllowMissingExpiration=true failed: %v", err)
+	}
+	if !noExpSummary.ClosedCheckoutExpiresAt.IsZero() {
+		t.Fatalf("expected zero ClosedCheckoutExpiresAt, got %v", noExpSummary.ClosedCheckoutExpiresAt)
+	}
+}

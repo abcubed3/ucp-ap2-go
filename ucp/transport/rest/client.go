@@ -18,6 +18,7 @@ import (
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 )
@@ -33,6 +34,18 @@ func WithHTTPClient(client *http.Client) ClientOption {
 // WithAllowPrivateNetworks permits loopback and private network targets for local testing.
 func WithAllowPrivateNetworks(allow bool) ClientOption {
 	return func(c *Client) { c.cfg.AllowPrivateNetworks = allow }
+}
+
+// WithAllowInsecureLoopback permits plain HTTP targets strictly on localhost,
+// 127.0.0.1, and [::1] for local development while keeping private networks blocked.
+func WithAllowInsecureLoopback(allow bool) ClientOption {
+	return func(c *Client) { c.cfg.AllowInsecureLoopback = allow }
+}
+
+// WithNegotiatedVersion attaches a negotiated UCP version hint to outbound
+// UCP-Agent headers and transport telemetry events.
+func WithNegotiatedVersion(version string) ClientOption {
+	return func(c *Client) { c.cfg.NegotiatedVersion = version }
 }
 
 // WithAgentProfileURL sets the UCP-Agent profile URL sent on outbound requests.
@@ -99,33 +112,60 @@ type Client struct {
 var _ transport.CommerceClient = (*Client)(nil)
 
 // NewClient constructs a UCP REST client bound to endpoint (validated with
-// [discovery.ValidateEndpointURL]: HTTPS-only, no trailing slash, no userinfo,
-// no query/fragment).
+// [discovery.ValidateEndpointURLWithOptions]: HTTPS-only unless
+// [WithAllowInsecureLoopback] is enabled, no trailing slash, no userinfo,
+// no query/fragment). Any configured signer is eagerly validated to be ECDSA P-256.
 func NewClient(endpoint string, opts ...ClientOption) (*Client, error) {
-	u, err := discovery.ValidateEndpointURL(endpoint)
-	if err != nil {
-		return nil, fmt.Errorf("rest: invalid endpoint %q: %w", endpoint, err)
-	}
-	c := &Client{
-		endpoint: u.String(),
-	}
+	c := &Client{}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
 	}
+	urlOpts := discovery.URLValidationOptions{
+		AllowInsecureLoopback: c.cfg.AllowInsecureLoopback,
+	}
+	u, err := discovery.ValidateEndpointURLWithOptions(endpoint, urlOpts)
+	if err != nil {
+		return nil, fmt.Errorf("rest: invalid endpoint %q: %w", endpoint, err)
+	}
+	c.endpoint = u.String()
 	if c.cfg.AgentProfileURL != "" {
-		au, err := discovery.ValidateHTTPSURL(c.cfg.AgentProfileURL)
+		au, err := discovery.ValidateURLWithOptions(c.cfg.AgentProfileURL, urlOpts)
 		if err != nil {
 			return nil, fmt.Errorf("rest: invalid agent profile URL %q: %w", c.cfg.AgentProfileURL, err)
 		}
 		c.cfg.AgentProfileURL = au.String()
+	}
+	if c.cfg.SigningSigner != nil {
+		cached, err := signing.ValidateP256Signer(c.cfg.SigningSigner)
+		if err != nil {
+			return nil, fmt.Errorf("rest: invalid signer: %w", err)
+		}
+		c.cfg.SigningSigner = cached
+	}
+	if c.cfg.SigningKey != nil {
+		if _, err := signing.ValidateP256Signer(c.cfg.SigningKey); err != nil {
+			return nil, fmt.Errorf("rest: invalid signing key: %w", err)
+		}
 	}
 	c.cfg.Normalize()
 	return c, nil
 }
 
 const maxPaginationPages = 1000
+
+// SearchCatalogPage fetches a single page of catalog results from POST /catalog/search.
+func (c *Client) SearchCatalogPage(ctx context.Context, req *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error) {
+	if c == nil {
+		return nil, errors.New("rest: nil client")
+	}
+	var curReq schema.CatalogSearchRequest
+	if req != nil {
+		curReq = *req
+	}
+	return doJSON[schema.CatalogSearchResponse](ctx, c, http.MethodPost, "/catalog/search", transport.OpSearchCatalog, &curReq, false)
+}
 
 // SearchCatalog iterates across paginated results from POST /catalog/search.
 func (c *Client) SearchCatalog(ctx context.Context, req *schema.CatalogSearchRequest) iter.Seq2[*schema.CatalogItem, error] {
@@ -139,7 +179,7 @@ func (c *Client) SearchCatalog(ctx context.Context, req *schema.CatalogSearchReq
 			seenCursors[curReq.Cursor] = struct{}{}
 		}
 		for range maxPaginationPages {
-			resp, err := doJSON[schema.CatalogSearchResponse](ctx, c, http.MethodPost, "/catalog/search", transport.OpSearchCatalog, &curReq, false)
+			resp, err := c.SearchCatalogPage(ctx, &curReq)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -170,6 +210,18 @@ func (c *Client) LookupCatalogItem(ctx context.Context, id string) (*schema.Cata
 	return doJSON[schema.CatalogItem](ctx, c, http.MethodGet, "/catalog/items/"+url.PathEscape(id), transport.OpLookupCatalogItem, nil, false)
 }
 
+// SearchLocationsPage fetches a single page of location results from POST /locations/search.
+func (c *Client) SearchLocationsPage(ctx context.Context, req *schema.LocationSearchRequest) (*schema.LocationSearchResponse, error) {
+	if c == nil {
+		return nil, errors.New("rest: nil client")
+	}
+	var curReq schema.LocationSearchRequest
+	if req != nil {
+		curReq = *req
+	}
+	return doJSON[schema.LocationSearchResponse](ctx, c, http.MethodPost, "/locations/search", transport.OpSearchLocations, &curReq, false)
+}
+
 // SearchLocations iterates across paginated results from POST /locations/search.
 func (c *Client) SearchLocations(ctx context.Context, req *schema.LocationSearchRequest) iter.Seq2[*schema.Location, error] {
 	return func(yield func(*schema.Location, error) bool) {
@@ -182,7 +234,7 @@ func (c *Client) SearchLocations(ctx context.Context, req *schema.LocationSearch
 			seenCursors[curReq.Cursor] = struct{}{}
 		}
 		for range maxPaginationPages {
-			resp, err := doJSON[schema.LocationSearchResponse](ctx, c, http.MethodPost, "/locations/search", transport.OpSearchLocations, &curReq, false)
+			resp, err := c.SearchLocationsPage(ctx, &curReq)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -288,12 +340,16 @@ func (c *Client) CancelCheckout(ctx context.Context, id string) (*schema.Checkou
 	return c.doCheckout(ctx, http.MethodPost, "/checkout-sessions/"+url.PathEscape(id)+"/cancel", transport.OpCancelCheckout, nil, true)
 }
 
+func (c *Client) urlOpts() discovery.URLValidationOptions {
+	return discovery.URLValidationOptions{AllowInsecureLoopback: c.cfg.AllowInsecureLoopback}
+}
+
 func (c *Client) doCheckout(ctx context.Context, method, path, op string, reqBody any, mutating bool) (*schema.Checkout, error) {
 	raw, err := c.doRaw(ctx, method, path, op, reqBody, mutating)
 	if err != nil {
 		return nil, err
 	}
-	return transport.DecodeCheckoutResponse(raw)
+	return transport.DecodeCheckoutResponseWithOptions(raw, c.urlOpts())
 }
 
 func doJSON[T any](ctx context.Context, c *Client, method, path, op string, reqBody any, mutating bool) (*T, error) {
@@ -301,7 +357,7 @@ func doJSON[T any](ctx context.Context, c *Client, method, path, op string, reqB
 	if err != nil {
 		return nil, err
 	}
-	return transport.DecodeJSONOrRecoverable[T](raw)
+	return transport.DecodeJSONOrRecoverableWithOptions[T](raw, c.urlOpts())
 }
 
 func (c *Client) doRaw(ctx context.Context, method, path, op string, reqBody any, mutating bool) ([]byte, error) {

@@ -5,9 +5,11 @@ package ap2otel
 import (
 	"cmp"
 	"context"
+	"sync"
 	"time"
 
 	ap2telemetry "github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -84,8 +86,11 @@ type observer struct {
 	clock          func() time.Time
 }
 
-// NewObserver constructs an [ap2telemetry.Observer] emitting span "ap2.verify.chain"
-// and metrics "ap2.verify.total" and "ap2.verify.duration" (unit "s").
+var _ ap2telemetry.SpanObserver = (*observer)(nil)
+
+// NewObserver constructs an [ap2telemetry.Observer] (also implementing
+// [ap2telemetry.SpanObserver]) emitting span "ap2.verify.chain" and metrics
+// "ap2.verify.total" and "ap2.verify.duration" (unit "s").
 func NewObserver(opts ...Option) ap2telemetry.Observer {
 	cfg := config{
 		tp:    otel.GetTracerProvider(),
@@ -135,6 +140,30 @@ func NewObserver(opts ...Option) ap2telemetry.Observer {
 	}
 }
 
+// StartVerify starts an active "ap2.verify.chain" span in ctx before mandate
+// verification runs and returns a callback that ends the span and records
+// "ap2.verify.total" and "ap2.verify.duration".
+func (o *observer) StartVerify(ctx context.Context, mode string) (context.Context, func(ap2telemetry.VerifyEvent)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := o.now()
+	spanCtx, span := o.tracer.Start(
+		ctx,
+		SpanVerifyChain,
+		trace.WithTimestamp(start),
+		trace.WithAttributes(attribute.String("ap2.mode", mode)),
+	)
+
+	var once sync.Once
+	return spanCtx, func(ev ap2telemetry.VerifyEvent) {
+		once.Do(func() {
+			end := o.now()
+			o.finishSpanAndRecord(spanCtx, span, ev, mode, start, end)
+		})
+	}
+}
+
 // OnVerify emits an "ap2.verify.chain" span and increments "ap2.verify.total"
 // and "ap2.verify.duration" measurements.
 func (o *observer) OnVerify(ctx context.Context, ev ap2telemetry.VerifyEvent) {
@@ -143,28 +172,63 @@ func (o *observer) OnVerify(ctx context.Context, ev ap2telemetry.VerifyEvent) {
 	}
 
 	dur := max(ev.Duration, 0)
-	var end time.Time
-	if o.clock != nil {
-		end = o.clock()
-	} else {
-		end = time.Now()
-	}
+	end := o.now()
 	start := end.Add(-dur)
 
-	attrs := []attribute.KeyValue{
-		attribute.String("ap2.mode", ev.Mode),
-		attribute.String("ap2.outcome", ev.Outcome),
-		attribute.String("ap2.error_code", ev.ErrCode),
-	}
-
-	_, span := o.tracer.Start(
+	spanCtx, span := o.tracer.Start(
 		ctx,
 		SpanVerifyChain,
 		trace.WithTimestamp(start),
-		trace.WithAttributes(attrs...),
+		trace.WithAttributes(attribute.String("ap2.mode", ev.Mode)),
 	)
-	if ev.Outcome == ap2telemetry.OutcomeFailure || ev.ErrCode != "" {
-		span.SetStatus(codes.Error, cmp.Or(ev.ErrCode, "verification failed"))
+	o.finishSpanAndRecord(spanCtx, span, ev, ev.Mode, start, end)
+}
+
+func (o *observer) finishSpanAndRecord(
+	ctx context.Context,
+	span trace.Span,
+	ev ap2telemetry.VerifyEvent,
+	fallbackMode string,
+	start time.Time,
+	end time.Time,
+) {
+	mode := cmp.Or(ev.Mode, fallbackMode)
+	dur := ev.Duration
+	if dur <= 0 {
+		dur = max(end.Sub(start), 0)
+	}
+
+	rawCode := ev.ErrCode
+	if rawCode == "" && ev.Err != nil {
+		rawCode = verify.ErrorCode(ev.Err)
+	}
+	errCode := boundedErrorCode(rawCode)
+
+	outcome := ev.Outcome
+	if outcome == "" {
+		if ev.Err != nil || errCode != "" {
+			outcome = ap2telemetry.OutcomeFailure
+		} else {
+			outcome = ap2telemetry.OutcomeSuccess
+		}
+	}
+
+	attrs := []attribute.KeyValue{
+		attribute.String("ap2.mode", mode),
+		attribute.String("ap2.outcome", outcome),
+		attribute.String("ap2.error_code", errCode),
+	}
+	span.SetAttributes(attrs...)
+
+	if ev.Err != nil {
+		span.RecordError(ev.Err)
+	}
+	if outcome == ap2telemetry.OutcomeFailure || ev.Err != nil || errCode != "" {
+		desc := errCode
+		if desc == "" && ev.Err != nil {
+			desc = ev.Err.Error()
+		}
+		span.SetStatus(codes.Error, cmp.Or(desc, "verification failed"))
 	} else {
 		span.SetStatus(codes.Ok, "")
 	}
@@ -176,5 +240,36 @@ func (o *observer) OnVerify(ctx context.Context, ev ap2telemetry.VerifyEvent) {
 	}
 	if o.verifyDuration != nil {
 		o.verifyDuration.Record(ctx, dur.Seconds(), attrOpt)
+	}
+}
+
+func (o *observer) now() time.Time {
+	if o.clock != nil {
+		return o.clock()
+	}
+	return time.Now()
+}
+
+func boundedErrorCode(code string) string {
+	switch code {
+	case "",
+		"alg_disallowed",
+		"crit_unsupported",
+		"cnf_key_mismatch",
+		"signature_invalid",
+		"expired",
+		"not_yet_valid",
+		"missing_checkout_binding",
+		"checkout_digest_mismatch",
+		"payment_binding_mismatch",
+		"budget_exceeded",
+		"merchant_disallowed",
+		"instrument_disallowed",
+		"disclosure_tampered",
+		"human_approval_required",
+		"verification_error":
+		return code
+	default:
+		return "other"
 	}
 }

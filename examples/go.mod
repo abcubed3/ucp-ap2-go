@@ -3,11 +3,11 @@ module github.com/abcubed3/ucp-ap2-go/examples
 go 1.27
 
 require (
-	github.com/abcubed3/ucp-ap2-go/ap2 v0.0.0
-	github.com/abcubed3/ucp-ap2-go/ap2bridge v0.0.0
+	github.com/abcubed3/ucp-ap2-go/ap2 v0.1.0
 	github.com/abcubed3/ucp-ap2-go/otel v0.0.0
-	github.com/abcubed3/ucp-ap2-go/ucp v0.0.0
+	github.com/abcubed3/ucp-ap2-go/ucp v0.1.0
 	go.opentelemetry.io/otel v1.47.0
+	go.opentelemetry.io/otel/exporters/stdout/stdouttrace v1.47.0
 	go.opentelemetry.io/otel/sdk v1.47.0
 	go.opentelemetry.io/otel/sdk/metric v1.47.0
 )
@@ -34,7 +34,6 @@ require (
 
 replace (
 	github.com/abcubed3/ucp-ap2-go/ap2 => ../ap2
-	github.com/abcubed3/ucp-ap2-go/ap2bridge => ../ap2bridge
 	github.com/abcubed3/ucp-ap2-go/otel => ../otel
 	github.com/abcubed3/ucp-ap2-go/ucp => ../ucp
 )

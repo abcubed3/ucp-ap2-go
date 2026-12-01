@@ -7,6 +7,9 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
@@ -34,16 +37,20 @@ var (
 	ErrUnauthorized = errors.New("transport: unauthorized")
 	// ErrSessionLocked indicates an attempt to downgrade or drop dev.ucp.common.payment.ap2_mandate.
 	ErrSessionLocked = negotiate.ErrAP2SessionLockViolation
+	// ErrAP2SessionStateUnknown indicates prior AP2 session lock state could not be verified.
+	ErrAP2SessionStateUnknown = negotiate.ErrAP2SessionStateUnknown
 	// ErrRetryExhausted indicates all transient HTTP retry attempts failed.
 	ErrRetryExhausted = errors.New("transport: retry attempts exhausted")
 	// ErrCapacityExceeded indicates a bounded fail-closed security table (such as AP2 session locks) is full.
 	ErrCapacityExceeded = errors.New("transport: capacity exceeded")
+	// ErrUnprocessable indicates a semantically invalid request or mandate verification failure (HTTP 422).
+	ErrUnprocessable = errors.New("transport: unprocessable entity")
 )
 
 var (
 	emailPattern      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	panPattern        = regexp.MustCompile(`(?:\d[ -]?){13,19}`)
-	phonePattern      = regexp.MustCompile(`(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}`)
+	panPattern        = regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`)
+	phonePattern      = regexp.MustCompile(`(?:\+\d{1,3}[\s.-]?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}|\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}|\b\d{10})\b`)
 	urlUserinfoRegexp = regexp.MustCompile(`https?://[^/\s@]+@`)
 )
 
@@ -103,7 +110,7 @@ func SanitizeRecoverableError(rec *schema.RecoverableError) *schema.RecoverableE
 }
 
 // SanitizeMessage redacts common buyer PII patterns (emails, phone numbers,
-// payment card numbers, and URL userinfo credentials) from s.
+// Luhn-valid payment card numbers, and URL userinfo credentials) from s.
 func SanitizeMessage(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -111,9 +118,46 @@ func SanitizeMessage(s string) string {
 	}
 	s = urlUserinfoRegexp.ReplaceAllString(s, "https://[REDACTED]@")
 	s = emailPattern.ReplaceAllString(s, "[REDACTED]")
-	s = panPattern.ReplaceAllString(s, "[REDACTED]")
+	s = panPattern.ReplaceAllStringFunc(s, func(m string) string {
+		if passesLuhn(m) {
+			return "[REDACTED]"
+		}
+		return m
+	})
 	s = phonePattern.ReplaceAllString(s, "[REDACTED]")
 	return s
+}
+
+func passesLuhn(s string) bool {
+	var digits [19]int
+	n := 0
+	for i := range len(s) {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			if n >= len(digits) {
+				return false
+			}
+			digits[n] = int(c - '0')
+			n++
+		}
+	}
+	if n < 13 || n > 19 {
+		return false
+	}
+	sum := 0
+	dbl := false
+	for i := n - 1; i >= 0; i-- {
+		d := digits[i]
+		if dbl {
+			d *= 2
+			if d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+		dbl = !dbl
+	}
+	return sum%10 == 0
 }
 
 // Error implements error without exposing buyer PII.
@@ -197,14 +241,31 @@ func HTTPStatusForError(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, ErrSessionLocked),
 		errors.Is(err, negotiate.ErrAP2SessionLockViolation),
-		errors.Is(err, ErrConflict):
+		errors.Is(err, ErrAP2SessionStateUnknown),
+		errors.Is(err, ErrConflict),
+		errors.Is(err, ErrIdempotencyMismatch):
 		return http.StatusConflict
 	case errors.Is(err, ErrUnauthorized),
 		errors.Is(err, signing.ErrMissingSignature),
 		errors.Is(err, signing.ErrInvalidSignature),
 		errors.Is(err, signing.ErrSignatureExpired),
 		errors.Is(err, signing.ErrKeyNotFound),
-		errors.Is(err, signing.ErrUnsupportedAlgorithm):
+		errors.Is(err, signing.ErrUnsupportedAlgorithm),
+		errors.Is(err, verify.ErrSignatureInvalid),
+		errors.Is(err, verify.ErrExpired),
+		errors.Is(err, verify.ErrNotYetValid),
+		errors.Is(err, verify.ErrAlgDisallowed),
+		errors.Is(err, verify.ErrCritUnsupported),
+		errors.Is(err, verify.ErrCNFKeyMismatch),
+		errors.Is(err, verify.ErrDisclosureTampered),
+		errors.Is(err, vdc.ErrSignatureInvalid),
+		errors.Is(err, vdc.ErrExpired),
+		errors.Is(err, vdc.ErrNotYetValid),
+		errors.Is(err, vdc.ErrAlgDisallowed),
+		errors.Is(err, vdc.ErrCritUnsupported),
+		errors.Is(err, vdc.ErrCNFKeyMismatch),
+		errors.Is(err, vdc.ErrDisclosureTampered),
+		errors.Is(err, vdc.ErrMissingKeyBinding):
 		return http.StatusUnauthorized
 	case errors.Is(err, ErrMissingUCPAgent),
 		errors.Is(err, signing.ErrMalformedUCPAgent),
@@ -218,8 +279,19 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, negotiate.ErrNilProfile),
 		errors.Is(err, discovery.ErrInvalidURL),
 		errors.Is(err, discovery.ErrInsecureScheme),
-		errors.Is(err, discovery.ErrUserinfoDisallowed):
+		errors.Is(err, discovery.ErrUserinfoDisallowed),
+		errors.Is(err, mandate.ErrInvalidMandate),
+		errors.Is(err, vdc.ErrInvalidJWK),
+		errors.Is(err, verify.ErrMissingCheckoutBinding):
 		return http.StatusBadRequest
+	case errors.Is(err, ErrUnprocessable),
+		errors.Is(err, verify.ErrCheckoutDigestMismatch),
+		errors.Is(err, verify.ErrPaymentBindingMismatch),
+		errors.Is(err, verify.ErrBudgetExceeded),
+		errors.Is(err, verify.ErrMerchantDisallowed),
+		errors.Is(err, verify.ErrInstrumentDisallowed),
+		errors.Is(err, verify.ErrHumanApprovalRequired):
+		return http.StatusUnprocessableEntity
 	default:
 		return http.StatusInternalServerError
 	}
@@ -233,7 +305,11 @@ func sentinelForHTTPStatus(statusCode int) error {
 		return ErrUnauthorized
 	case http.StatusConflict:
 		return ErrConflict
-	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+	case http.StatusUnprocessableEntity:
+		return ErrUnprocessable
+	case http.StatusServiceUnavailable:
+		return ErrCapacityExceeded
+	case http.StatusBadRequest:
 		return ErrInvalidRequest
 	default:
 		return nil

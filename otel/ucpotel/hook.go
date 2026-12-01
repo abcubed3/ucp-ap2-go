@@ -1,16 +1,24 @@
-// Package ucpotel adapts ucp/telemetry.Hook events into OpenTelemetry spans
-// and metrics.
+// Package ucpotel adapts ucp/telemetry.Hook, SpanHook, PropagationHook, and
+// EventHook events into OpenTelemetry spans, metrics, and W3C trace context
+// propagation.
 package ucpotel
 
 import (
 	"context"
+	"net/http"
+	"strings"
+	"sync"
 	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	ucptelemetry "github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -22,22 +30,28 @@ const (
 	SpanNegotiateIntersect = "ucp.negotiate.intersect"
 	SpanTransportCall      = "ucp.transport.call"
 	SpanWebhookDeliver     = "ucp.webhook.deliver"
+	SpanAP2Bridge          = "ucp.ap2bridge.complete"
 
-	MetricDiscoveryCacheHits = "ucp.discovery.cache_hits"
-	MetricClientDuration     = "ucp.client.duration"
-	MetricServerDuration     = "ucp.server.duration"
-	MetricWebhookDeliveries  = "ucp.webhook.deliveries"
+	MetricDiscoveryCacheHits   = "ucp.discovery.cache_hits"
+	MetricDiscoveryRequests    = "ucp.discovery.requests"
+	MetricClientDuration       = "ucp.client.duration"
+	MetricServerDuration       = "ucp.server.duration"
+	MetricWebhookDeliveries    = "ucp.webhook.deliveries"
+	MetricSignatureRejections  = "ucp.signature.rejections"
+	MetricMCPSessions          = "ucp.mcp.sessions"
+	MetricAP2BridgeCompletions = "ucp.ap2bridge.completions"
 )
 
 // Option configures a UCP OpenTelemetry hook created by [NewHook].
 type Option func(*config)
 
 type config struct {
-	tp      trace.TracerProvider
-	mp      metric.MeterProvider
-	name    string
-	version string
-	clock   func() time.Time
+	tp         trace.TracerProvider
+	mp         metric.MeterProvider
+	propagator propagation.TextMapPropagator
+	name       string
+	version    string
+	clock      func() time.Time
 }
 
 // WithTracerProvider configures the [trace.TracerProvider] used to emit spans.
@@ -54,6 +68,17 @@ func WithMeterProvider(mp metric.MeterProvider) Option {
 	return func(c *config) {
 		if mp != nil {
 			c.mp = mp
+		}
+	}
+}
+
+// WithPropagator configures the [propagation.TextMapPropagator] used by
+// [ucptelemetry.PropagationHook] methods (defaults deterministically to
+// [propagation.TraceContext]).
+func WithPropagator(p propagation.TextMapPropagator) Option {
+	return func(c *config) {
+		if p != nil {
+			c.propagator = p
 		}
 	}
 }
@@ -83,24 +108,36 @@ func WithClock(clock func() time.Time) Option {
 }
 
 type hook struct {
-	tracer             trace.Tracer
-	discoveryCacheHits metric.Int64Counter
-	clientDuration     metric.Float64Histogram
-	serverDuration     metric.Float64Histogram
-	webhookDeliveries  metric.Int64Counter
-	clock              func() time.Time
+	tracer               trace.Tracer
+	propagator           propagation.TextMapPropagator
+	discoveryCacheHits   metric.Int64Counter
+	discoveryRequests    metric.Int64Counter
+	clientDuration       metric.Float64Histogram
+	serverDuration       metric.Float64Histogram
+	webhookDeliveries    metric.Int64Counter
+	signatureRejections  metric.Int64Counter
+	mcpSessions          metric.Int64Counter
+	ap2BridgeCompletions metric.Int64Counter
+	clock                func() time.Time
 }
 
-// NewHook constructs a [ucptelemetry.Hook] emitting spans "ucp.discovery.fetch",
-// "ucp.negotiate.intersect", "ucp.transport.call", and "ucp.webhook.deliver"
-// along with metrics "ucp.discovery.cache_hits", "ucp.client.duration" (unit "s"),
-// "ucp.server.duration" (unit "s"), and "ucp.webhook.deliveries".
+var (
+	_ ucptelemetry.Hook            = (*hook)(nil)
+	_ ucptelemetry.SpanHook        = (*hook)(nil)
+	_ ucptelemetry.PropagationHook = (*hook)(nil)
+	_ ucptelemetry.EventHook       = (*hook)(nil)
+)
+
+// NewHook constructs a [ucptelemetry.Hook] (also implementing
+// [ucptelemetry.SpanHook], [ucptelemetry.PropagationHook], and
+// [ucptelemetry.EventHook]) emitting UCP spans and metrics.
 func NewHook(opts ...Option) ucptelemetry.Hook {
 	cfg := config{
-		tp:    otel.GetTracerProvider(),
-		mp:    otel.GetMeterProvider(),
-		name:  DefaultInstrumentationName,
-		clock: time.Now,
+		tp:         otel.GetTracerProvider(),
+		mp:         otel.GetMeterProvider(),
+		propagator: propagation.TraceContext{},
+		name:       DefaultInstrumentationName,
+		clock:      time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -118,67 +155,172 @@ func NewHook(opts ...Option) ucptelemetry.Hook {
 	tracer := cfg.tp.Tracer(cfg.name, tracerOpts...)
 	meter := cfg.mp.Meter(cfg.name, meterOpts...)
 
-	discoveryCacheHits, err := meter.Int64Counter(
+	discoveryCacheHits := mustCounter(meter.Int64Counter(
 		MetricDiscoveryCacheHits,
 		metric.WithDescription("Total UCP discovery profile cache hits"),
 		metric.WithUnit("{hit}"),
-	)
-	if err != nil {
-		otel.Handle(err)
-	}
-
-	clientDuration, err := meter.Float64Histogram(
+	))
+	discoveryRequests := mustCounter(meter.Int64Counter(
+		MetricDiscoveryRequests,
+		metric.WithDescription("Total UCP discovery profile fetch requests"),
+		metric.WithUnit("{request}"),
+	))
+	clientDuration := mustHistogram(meter.Float64Histogram(
 		MetricClientDuration,
 		metric.WithDescription("Duration of client-side UCP transport operation calls"),
 		metric.WithUnit("s"),
-	)
-	if err != nil {
-		otel.Handle(err)
-	}
-
-	serverDuration, err := meter.Float64Histogram(
+	))
+	serverDuration := mustHistogram(meter.Float64Histogram(
 		MetricServerDuration,
 		metric.WithDescription("Duration of server-side UCP transport operation calls"),
 		metric.WithUnit("s"),
-	)
-	if err != nil {
-		otel.Handle(err)
-	}
-
-	webhookDeliveries, err := meter.Int64Counter(
+	))
+	webhookDeliveries := mustCounter(meter.Int64Counter(
 		MetricWebhookDeliveries,
 		metric.WithDescription("Total UCP order lifecycle webhook delivery events"),
 		metric.WithUnit("{delivery}"),
-	)
-	if err != nil {
-		otel.Handle(err)
-	}
+	))
+	signatureRejections := mustCounter(meter.Int64Counter(
+		MetricSignatureRejections,
+		metric.WithDescription("Total inbound UCP signature and pre-handler rejections"),
+		metric.WithUnit("{rejection}"),
+	))
+	mcpSessions := mustCounter(meter.Int64Counter(
+		MetricMCPSessions,
+		metric.WithDescription("Total MCP session lifecycle events"),
+		metric.WithUnit("{event}"),
+	))
+	ap2BridgeCompletions := mustCounter(meter.Int64Counter(
+		MetricAP2BridgeCompletions,
+		metric.WithDescription("Total AP2 bridge completions"),
+		metric.WithUnit("{completion}"),
+	))
 
 	return &hook{
-		tracer:             tracer,
-		discoveryCacheHits: discoveryCacheHits,
-		clientDuration:     clientDuration,
-		serverDuration:     serverDuration,
-		webhookDeliveries:  webhookDeliveries,
-		clock:              cfg.clock,
+		tracer:               tracer,
+		propagator:           cfg.propagator,
+		discoveryCacheHits:   discoveryCacheHits,
+		discoveryRequests:    discoveryRequests,
+		clientDuration:       clientDuration,
+		serverDuration:       serverDuration,
+		webhookDeliveries:    webhookDeliveries,
+		signatureRejections:  signatureRejections,
+		mcpSessions:          mcpSessions,
+		ap2BridgeCompletions: ap2BridgeCompletions,
+		clock:                cfg.clock,
 	}
 }
 
-// OnDiscovery records a "ucp.discovery.fetch" span and increments
-// "ucp.discovery.cache_hits" when ev.CacheHit is true.
-func (h *hook) OnDiscovery(ctx context.Context, ev ucptelemetry.DiscoveryEvent) {
-	ctx, start, end := h.spanBounds(ctx, ev.Duration)
-	_, span := h.tracer.Start(
+func mustCounter(c metric.Int64Counter, err error) metric.Int64Counter {
+	if err != nil {
+		otel.Handle(err)
+	}
+	return c
+}
+
+func mustHistogram(h metric.Float64Histogram, err error) metric.Float64Histogram {
+	if err != nil {
+		otel.Handle(err)
+	}
+	return h
+}
+
+// ExtractHTTP extracts distributed trace context from HTTP headers into ctx.
+func (h *hook) ExtractHTTP(ctx context.Context, hdr http.Header) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(hdr) == 0 {
+		return ctx
+	}
+	return h.propagator.Extract(ctx, propagation.HeaderCarrier(hdr))
+}
+
+// InjectHTTP injects distributed trace context from ctx into HTTP headers.
+func (h *hook) InjectHTTP(ctx context.Context, hdr http.Header) {
+	if hdr == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	h.propagator.Inject(ctx, propagation.HeaderCarrier(hdr))
+}
+
+// ExtractMeta extracts distributed trace context from an MCP _meta map into ctx.
+func (h *hook) ExtractMeta(ctx context.Context, meta map[string]any) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(meta) == 0 {
+		return ctx
+	}
+	return h.propagator.Extract(ctx, metaCarrier(meta))
+}
+
+// InjectMeta injects distributed trace context from ctx into an MCP _meta map.
+func (h *hook) InjectMeta(ctx context.Context, meta map[string]any) {
+	if meta == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	h.propagator.Inject(ctx, metaCarrier(meta))
+}
+
+// StartDiscovery starts an active "ucp.discovery.fetch" span in ctx and returns
+// a callback that finishes the span and records discovery metrics.
+func (h *hook) StartDiscovery(ctx context.Context, baseURL string) (context.Context, func(ucptelemetry.DiscoveryEvent)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := h.now()
+	scrubbedBase := discovery.ScrubURLForTelemetry(baseURL)
+	spanCtx, span := h.tracer.Start(
 		ctx,
 		SpanDiscoveryFetch,
 		trace.WithTimestamp(start),
-		trace.WithAttributes(
-			attribute.String("ucp.base_url", ev.BaseURL),
-			attribute.Bool("ucp.cache_hit", ev.CacheHit),
-			attribute.Bool("ucp.revalidated", ev.Revalidated),
-			attribute.Int("ucp.status_code", ev.StatusCode),
-		),
+		trace.WithAttributes(attribute.String("ucp.base_url", scrubbedBase)),
 	)
+
+	var once sync.Once
+	return spanCtx, func(ev ucptelemetry.DiscoveryEvent) {
+		once.Do(func() {
+			if ev.BaseURL == "" {
+				ev.BaseURL = baseURL
+			}
+			h.finishDiscovery(spanCtx, span, ev, h.now())
+		})
+	}
+}
+
+// OnDiscovery records a "ucp.discovery.fetch" span and discovery metrics.
+func (h *hook) OnDiscovery(ctx context.Context, ev ucptelemetry.DiscoveryEvent) {
+	ctx, start, end := h.spanBounds(ctx, ev.Duration)
+	scrubbedBase := discovery.ScrubURLForTelemetry(ev.BaseURL)
+	spanCtx, span := h.tracer.Start(
+		ctx,
+		SpanDiscoveryFetch,
+		trace.WithTimestamp(start),
+		trace.WithAttributes(attribute.String("ucp.base_url", scrubbedBase)),
+	)
+	h.finishDiscovery(spanCtx, span, ev, end)
+}
+
+func (h *hook) finishDiscovery(ctx context.Context, span trace.Span, ev ucptelemetry.DiscoveryEvent, end time.Time) {
+	outcome := discoveryCacheOutcome(ev)
+	attrs := []attribute.KeyValue{
+		attribute.String("ucp.base_url", discovery.ScrubURLForTelemetry(ev.BaseURL)),
+		attribute.Bool("ucp.cache_hit", ev.CacheHit),
+		attribute.Bool("ucp.revalidated", ev.Revalidated),
+		attribute.String("ucp.cache.outcome", outcome),
+		attribute.Int("ucp.status_code", ev.StatusCode),
+	}
+	if ev.SpecVersion != "" {
+		attrs = append(attrs, attribute.String("ucp.version", ev.SpecVersion))
+	}
+	span.SetAttributes(attrs...)
 	finishSpan(span, ev.Err, end)
 
 	if ev.CacheHit && h.discoveryCacheHits != nil {
@@ -187,6 +329,44 @@ func (h *hook) OnDiscovery(ctx context.Context, ev ucptelemetry.DiscoveryEvent) 
 			1,
 			metric.WithAttributes(attribute.Bool("ucp.revalidated", ev.Revalidated)),
 		)
+	}
+	if h.discoveryRequests != nil {
+		h.discoveryRequests.Add(
+			ctx,
+			1,
+			metric.WithAttributes(attribute.String("ucp.cache.outcome", outcome)),
+		)
+	}
+}
+
+// StartNegotiate starts an active "ucp.negotiate.intersect" span in ctx and
+// returns a callback that finishes the span.
+func (h *hook) StartNegotiate(ctx context.Context, merchantURL, agentProfile string) (context.Context, func(ucptelemetry.NegotiateEvent)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := h.now()
+	spanCtx, span := h.tracer.Start(
+		ctx,
+		SpanNegotiateIntersect,
+		trace.WithTimestamp(start),
+		trace.WithAttributes(
+			attribute.String("ucp.merchant_url", discovery.ScrubURLForTelemetry(merchantURL)),
+			attribute.String("ucp.agent_profile", discovery.ScrubURLForTelemetry(agentProfile)),
+		),
+	)
+
+	var once sync.Once
+	return spanCtx, func(ev ucptelemetry.NegotiateEvent) {
+		once.Do(func() {
+			if ev.MerchantURL == "" {
+				ev.MerchantURL = merchantURL
+			}
+			if ev.AgentProfile == "" {
+				ev.AgentProfile = agentProfile
+			}
+			h.finishNegotiate(span, ev, h.now())
+		})
 	}
 }
 
@@ -198,14 +378,64 @@ func (h *hook) OnNegotiate(ctx context.Context, ev ucptelemetry.NegotiateEvent) 
 		SpanNegotiateIntersect,
 		trace.WithTimestamp(start),
 		trace.WithAttributes(
-			attribute.String("ucp.merchant_url", ev.MerchantURL),
-			attribute.String("ucp.agent_profile", ev.AgentProfile),
-			attribute.Bool("ucp.ap2_locked", ev.AP2Locked),
-			attribute.StringSlice("ucp.active_capabilities", ev.ActiveCapabilities),
-			attribute.StringSlice("ucp.active_extensions", ev.ActiveExtensions),
+			attribute.String("ucp.merchant_url", discovery.ScrubURLForTelemetry(ev.MerchantURL)),
+			attribute.String("ucp.agent_profile", discovery.ScrubURLForTelemetry(ev.AgentProfile)),
 		),
 	)
+	h.finishNegotiate(span, ev, end)
+}
+
+func (h *hook) finishNegotiate(span trace.Span, ev ucptelemetry.NegotiateEvent, end time.Time) {
+	attrs := []attribute.KeyValue{
+		attribute.String("ucp.merchant_url", discovery.ScrubURLForTelemetry(ev.MerchantURL)),
+		attribute.String("ucp.agent_profile", discovery.ScrubURLForTelemetry(ev.AgentProfile)),
+		attribute.Bool("ucp.ap2_locked", ev.AP2Locked),
+		attribute.StringSlice("ucp.active_capabilities", ev.ActiveCapabilities),
+		attribute.StringSlice("ucp.active_extensions", ev.ActiveExtensions),
+	}
+	if ev.SpecVersion != "" {
+		attrs = append(attrs, attribute.String("ucp.version", ev.SpecVersion))
+	}
+	if ev.CacheOutcome != "" {
+		attrs = append(attrs, attribute.String("ucp.cache.outcome", boundedCacheOutcome(ev.CacheOutcome)))
+	}
+	span.SetAttributes(attrs...)
 	finishSpan(span, ev.Err, end)
+}
+
+// StartTransportCall starts an active "ucp.transport.call" span in ctx and
+// returns a callback that finishes the span and records duration metrics.
+func (h *hook) StartTransportCall(ctx context.Context, role, transportName, op string) (context.Context, func(ucptelemetry.TransportEvent)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := h.now()
+	spanCtx, span := h.tracer.Start(
+		ctx,
+		SpanTransportCall,
+		trace.WithTimestamp(start),
+		trace.WithAttributes(
+			attribute.String("ucp.role", role),
+			attribute.String("ucp.transport", transportName),
+			attribute.String("ucp.operation", op),
+		),
+	)
+
+	var once sync.Once
+	return spanCtx, func(ev ucptelemetry.TransportEvent) {
+		once.Do(func() {
+			if ev.Role == "" {
+				ev.Role = role
+			}
+			if ev.Transport == "" {
+				ev.Transport = transportName
+			}
+			if ev.Operation == "" {
+				ev.Operation = op
+			}
+			h.finishTransportCall(spanCtx, span, ev, start, h.now())
+		})
+	}
 }
 
 // OnTransportCall records a "ucp.transport.call" span and records
@@ -213,7 +443,7 @@ func (h *hook) OnNegotiate(ctx context.Context, ev ucptelemetry.NegotiateEvent) 
 // (when ev.Role != "server") in seconds.
 func (h *hook) OnTransportCall(ctx context.Context, ev ucptelemetry.TransportEvent) {
 	ctx, start, end := h.spanBounds(ctx, ev.Duration)
-	_, span := h.tracer.Start(
+	spanCtx, span := h.tracer.Start(
 		ctx,
 		SpanTransportCall,
 		trace.WithTimestamp(start),
@@ -221,19 +451,41 @@ func (h *hook) OnTransportCall(ctx context.Context, ev ucptelemetry.TransportEve
 			attribute.String("ucp.role", ev.Role),
 			attribute.String("ucp.transport", ev.Transport),
 			attribute.String("ucp.operation", ev.Operation),
-			attribute.Int("ucp.status_code", ev.StatusCode),
-			attribute.Bool("ucp.recoverable_decline", ev.RecoverableDecline),
-			attribute.String("ucp.decline_code", ev.DeclineCode),
 		),
 	)
+	h.finishTransportCall(spanCtx, span, ev, start, end)
+}
+
+func (h *hook) finishTransportCall(ctx context.Context, span trace.Span, ev ucptelemetry.TransportEvent, start, end time.Time) {
+	attrs := []attribute.KeyValue{
+		attribute.String("ucp.role", ev.Role),
+		attribute.String("ucp.transport", ev.Transport),
+		attribute.String("ucp.operation", ev.Operation),
+		attribute.Int("ucp.status_code", ev.StatusCode),
+		attribute.Bool("ucp.recoverable_decline", ev.RecoverableDecline),
+		attribute.String("ucp.decline_code", ev.DeclineCode),
+	}
+	if ev.SpecVersion != "" {
+		attrs = append(attrs, attribute.String("ucp.version", ev.SpecVersion))
+	}
+	if ev.CacheOutcome != "" {
+		attrs = append(attrs, attribute.String("ucp.cache.outcome", boundedCacheOutcome(ev.CacheOutcome)))
+	}
+	span.SetAttributes(attrs...)
 	finishSpan(span, ev.Err, end)
 
+	dur := ev.Duration
+	if dur <= 0 {
+		dur = max(end.Sub(start), 0)
+	}
 	durOpt := metric.WithAttributes(
 		attribute.String("ucp.transport", ev.Transport),
 		attribute.String("ucp.operation", ev.Operation),
 		attribute.Bool("ucp.recoverable_decline", ev.RecoverableDecline),
+		attribute.Int("ucp.status_code", ev.StatusCode),
+		attribute.String("ucp.version", ev.SpecVersion),
 	)
-	durSec := max(ev.Duration.Seconds(), 0)
+	durSec := max(dur.Seconds(), 0)
 	if ev.Role == "server" {
 		if h.serverDuration != nil {
 			h.serverDuration.Record(ctx, durSec, durOpt)
@@ -243,21 +495,60 @@ func (h *hook) OnTransportCall(ctx context.Context, ev ucptelemetry.TransportEve
 	}
 }
 
+// StartWebhook starts an active "ucp.webhook.deliver" span in ctx and returns a
+// callback that finishes the span and increments "ucp.webhook.deliveries".
+func (h *hook) StartWebhook(ctx context.Context, direction, eventType string) (context.Context, func(ucptelemetry.WebhookEvent)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := h.now()
+	spanCtx, span := h.tracer.Start(
+		ctx,
+		SpanWebhookDeliver,
+		trace.WithTimestamp(start),
+		trace.WithAttributes(
+			attribute.String("ucp.webhook.direction", direction),
+			attribute.String("ucp.webhook.event_type", eventType),
+		),
+	)
+
+	var once sync.Once
+	return spanCtx, func(ev ucptelemetry.WebhookEvent) {
+		once.Do(func() {
+			if ev.Direction == "" {
+				ev.Direction = direction
+			}
+			if ev.EventType == "" {
+				ev.EventType = eventType
+			}
+			h.finishWebhook(spanCtx, span, ev, h.now())
+		})
+	}
+}
+
 // OnWebhook records a "ucp.webhook.deliver" span and increments
 // "ucp.webhook.deliveries".
 func (h *hook) OnWebhook(ctx context.Context, ev ucptelemetry.WebhookEvent) {
 	ctx, start, end := h.spanBounds(ctx, ev.Duration)
-	_, span := h.tracer.Start(
+	spanCtx, span := h.tracer.Start(
 		ctx,
 		SpanWebhookDeliver,
 		trace.WithTimestamp(start),
 		trace.WithAttributes(
 			attribute.String("ucp.webhook.direction", ev.Direction),
-			attribute.String("ucp.webhook.event_id", ev.EventID),
 			attribute.String("ucp.webhook.event_type", ev.EventType),
-			attribute.Int("ucp.webhook.attempt", ev.Attempt),
-			attribute.Int("ucp.status_code", ev.StatusCode),
 		),
+	)
+	h.finishWebhook(spanCtx, span, ev, end)
+}
+
+func (h *hook) finishWebhook(ctx context.Context, span trace.Span, ev ucptelemetry.WebhookEvent, end time.Time) {
+	span.SetAttributes(
+		attribute.String("ucp.webhook.direction", ev.Direction),
+		attribute.String("ucp.webhook.event_id", ev.EventID),
+		attribute.String("ucp.webhook.event_type", ev.EventType),
+		attribute.Int("ucp.webhook.attempt", ev.Attempt),
+		attribute.Int("ucp.status_code", ev.StatusCode),
 	)
 	finishSpan(span, ev.Err, end)
 
@@ -279,6 +570,171 @@ func (h *hook) OnWebhook(ctx context.Context, ev ucptelemetry.WebhookEvent) {
 	}
 }
 
+// StartAP2Bridge starts an active "ucp.ap2bridge.complete" span in ctx and
+// returns a callback that finishes the span and increments
+// "ucp.ap2bridge.completions".
+func (h *hook) StartAP2Bridge(ctx context.Context, op, mode string) (context.Context, func(ucptelemetry.AP2BridgeEvent)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := h.now()
+	spanCtx, span := h.tracer.Start(
+		ctx,
+		SpanAP2Bridge,
+		trace.WithTimestamp(start),
+		trace.WithAttributes(
+			attribute.String("ucp.operation", op),
+			attribute.String("ucp.mode", mode),
+		),
+	)
+
+	var once sync.Once
+	return spanCtx, func(ev ucptelemetry.AP2BridgeEvent) {
+		once.Do(func() {
+			if ev.Operation == "" {
+				ev.Operation = op
+			}
+			if ev.Mode == "" {
+				ev.Mode = mode
+			}
+			h.finishAP2Bridge(spanCtx, span, ev, h.now())
+		})
+	}
+}
+
+// OnAP2Bridge records a "ucp.ap2bridge.complete" span and increments
+// "ucp.ap2bridge.completions".
+func (h *hook) OnAP2Bridge(ctx context.Context, ev ucptelemetry.AP2BridgeEvent) {
+	ctx, start, end := h.spanBounds(ctx, ev.Duration)
+	spanCtx, span := h.tracer.Start(
+		ctx,
+		SpanAP2Bridge,
+		trace.WithTimestamp(start),
+		trace.WithAttributes(
+			attribute.String("ucp.operation", ev.Operation),
+			attribute.String("ucp.mode", ev.Mode),
+		),
+	)
+	h.finishAP2Bridge(spanCtx, span, ev, end)
+}
+
+func (h *hook) finishAP2Bridge(ctx context.Context, span trace.Span, ev ucptelemetry.AP2BridgeEvent, end time.Time) {
+	outcome := boundedAP2Outcome(ev)
+	reason := boundedAP2Reason(ev.ReasonCode, ev.Err)
+	span.SetAttributes(
+		attribute.String("ucp.operation", ev.Operation),
+		attribute.String("ucp.mode", ev.Mode),
+		attribute.String("ucp.outcome", outcome),
+		attribute.String("ucp.reason", reason),
+	)
+	finishSpan(span, ev.Err, end)
+
+	if h.ap2BridgeCompletions != nil {
+		h.ap2BridgeCompletions.Add(
+			ctx,
+			1,
+			metric.WithAttributes(
+				attribute.String("ucp.outcome", outcome),
+				attribute.String("ucp.reason", reason),
+			),
+		)
+	}
+}
+
+// OnSignatureReject increments "ucp.signature.rejections" with bounded
+// attribute "ucp.reject.reason".
+func (h *hook) OnSignatureReject(ctx context.Context, ev ucptelemetry.SignatureRejectEvent) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if h.signatureRejections != nil {
+		h.signatureRejections.Add(
+			ctx,
+			1,
+			metric.WithAttributes(
+				attribute.String("ucp.reject.reason", boundedRejectReason(ev.ReasonCode, ev.Err)),
+			),
+		)
+	}
+}
+
+// OnMCPSession increments "ucp.mcp.sessions" with bounded attribute
+// "ucp.mcp.event".
+func (h *hook) OnMCPSession(ctx context.Context, ev ucptelemetry.MCPSessionEvent) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if h.mcpSessions != nil {
+		h.mcpSessions.Add(
+			ctx,
+			1,
+			metric.WithAttributes(
+				attribute.String("ucp.mcp.event", boundedMCPEvent(ev.Event)),
+			),
+		)
+	}
+}
+
+type metaCarrier map[string]any
+
+func (m metaCarrier) Get(key string) string {
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	for k, raw := range m {
+		if strings.EqualFold(k, key) {
+			if v, ok := raw.(string); ok {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func (m metaCarrier) Set(key, value string) {
+	m[key] = value
+}
+
+func (m metaCarrier) Keys() []string {
+	keys := make([]string, 0, len(m))
+	for k, raw := range m {
+		if _, ok := raw.(string); ok {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+func discoveryCacheOutcome(ev ucptelemetry.DiscoveryEvent) string {
+	if ev.CacheOutcome != "" {
+		return boundedCacheOutcome(ev.CacheOutcome)
+	}
+	switch {
+	case ev.Err != nil:
+		return ucptelemetry.CacheOutcomeError
+	case ev.Revalidated:
+		return ucptelemetry.CacheOutcomeRevalidated
+	case ev.CacheHit:
+		return ucptelemetry.CacheOutcomeHit
+	default:
+		return ucptelemetry.CacheOutcomeMiss
+	}
+}
+
+func boundedCacheOutcome(outcome string) string {
+	switch outcome {
+	case "",
+		ucptelemetry.CacheOutcomeHit,
+		ucptelemetry.CacheOutcomeRevalidated,
+		ucptelemetry.CacheOutcomeMiss,
+		ucptelemetry.CacheOutcomeNegativeHit,
+		ucptelemetry.CacheOutcomeError:
+		return outcome
+	default:
+		return "other"
+	}
+}
+
 func boundedWebhookEventType(eventType string) string {
 	switch eventType {
 	case "", "order.created", "order.updated", "order.fulfilled", "order.canceled", "order.refunded":
@@ -288,16 +744,120 @@ func boundedWebhookEventType(eventType string) string {
 	}
 }
 
+func boundedRejectReason(reason string, err error) string {
+	if reason == "" && err != nil {
+		reason = signing.ErrorCode(err)
+	}
+	switch reason {
+	case "",
+		"malformed_ucp_agent",
+		"content_digest_mismatch",
+		"missing_signature",
+		"unsupported_algorithm",
+		"signature_expired",
+		"missing_component",
+		"key_not_found",
+		"invalid_signature",
+		"malformed_sfv",
+		"signing_error",
+		"body_too_large",
+		"malformed_json",
+		"malformed_jsonrpc",
+		"invalid_session",
+		"missing_session",
+		"unknown_session",
+		"session_rejected",
+		"session_mismatch",
+		"session_hijack",
+		"unauthorized",
+		"method_not_allowed",
+		"unsupported_media_type",
+		"invalid_request":
+		return reason
+	default:
+		return "other"
+	}
+}
+
+func boundedMCPEvent(event string) string {
+	switch event {
+	case "",
+		"created",
+		"touched",
+		"validated",
+		"deleted",
+		"expired",
+		"rejected",
+		"not_found",
+		"unauthorized",
+		"hijacked":
+		return event
+	default:
+		return "other"
+	}
+}
+
+func boundedAP2Outcome(ev ucptelemetry.AP2BridgeEvent) string {
+	switch ev.Outcome {
+	case "success", "failure", "error":
+		return ev.Outcome
+	case "":
+		if ev.Err != nil || ev.ReasonCode != "" {
+			return "failure"
+		}
+		return "success"
+	default:
+		return "other"
+	}
+}
+
+func boundedAP2Reason(reason string, err error) string {
+	if reason == "" && err != nil {
+		reason = verify.ErrorCode(err)
+	}
+	switch reason {
+	case "",
+		"alg_disallowed",
+		"crit_unsupported",
+		"cnf_key_mismatch",
+		"signature_invalid",
+		"expired",
+		"not_yet_valid",
+		"missing_checkout_binding",
+		"checkout_digest_mismatch",
+		"payment_binding_mismatch",
+		"budget_exceeded",
+		"merchant_disallowed",
+		"instrument_disallowed",
+		"disclosure_tampered",
+		"human_approval_required",
+		"verification_error",
+		"replay_detected",
+		"cumulative_budget_exceeded",
+		"capacity_exceeded",
+		"session_lock_violation",
+		"session_state_unknown",
+		"ap2_not_negotiated",
+		"missing_mandate",
+		"invalid_mandate":
+		return reason
+	default:
+		return "other"
+	}
+}
+
+func (h *hook) now() time.Time {
+	if h.clock != nil {
+		return h.clock()
+	}
+	return time.Now()
+}
+
 func (h *hook) spanBounds(ctx context.Context, dur time.Duration) (context.Context, time.Time, time.Time) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var end time.Time
-	if h.clock != nil {
-		end = h.clock()
-	} else {
-		end = time.Now()
-	}
+	end := h.now()
 	start := end.Add(-max(dur, 0))
 	return ctx, start, end
 }

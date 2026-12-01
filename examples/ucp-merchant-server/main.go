@@ -1,21 +1,18 @@
 // Command ucp-merchant-server runs a conformant UCP 2026-08-25 merchant server
-// over HTTPS exposing /.well-known/ucp, REST (/ucp/...), and MCP (/mcp)
-// endpoints with Discounts, Loyalty, ap2bridge authorization/verification/receipts,
-// OpenTelemetry instrumentation (ap2otel + ucpotel), and signed order lifecycle webhooks.
+// defaulting to http://127.0.0.1:8080 loopback mode (with optional -tls),
+// exposing /.well-known/ucp, REST (/ucp/...), and MCP (/mcp) endpoints with
+// Discounts, Loyalty, ucp/ap2bridge authorization/verification/receipts,
+// OpenTelemetry stdout export (ap2otel + ucpotel), and asynchronous RFC 9421
+// signed order lifecycle webhooks.
 package main
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -28,7 +25,9 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
@@ -41,11 +40,12 @@ func main() {
 
 func run(ctx context.Context) error {
 	var (
-		addr        = flag.String("addr", "127.0.0.1:8443", "HTTPS listen address")
-		baseURL     = flag.String("base-url", "", "Public HTTPS base URL (defaults to https://<listen-addr>)")
+		addr        = flag.String("addr", merchant.DefaultLoopbackAddr, "Listen address (defaults to 127.0.0.1:8080)")
+		useTLS      = flag.Bool("tls", false, "Serve over HTTPS with an ephemeral localhost TLS certificate")
+		baseURL     = flag.String("base-url", "", "Public base URL (defaults to http(s)://<listen-addr>)")
 		webhookURL  = flag.String("webhook-url", "", "Optional static order.created webhook receiver URL")
 		userJWKJSON = flag.String("user-jwk", "", "Optional trusted buyer root public JWK JSON")
-		allowPriv   = flag.Bool("allow-private", true, "Allow loopback/private network targets for local demos")
+		allowPriv   = flag.Bool("allow-private", false, "Allow private network targets beyond localhost loopback")
 		requireSigs = flag.Bool("require-sigs", true, "Enforce RFC 9421 request signatures on REST/MCP")
 	)
 	flag.Parse()
@@ -55,9 +55,15 @@ func run(ctx context.Context) error {
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 
-	tp := sdktrace.NewTracerProvider()
+	traceExp, err := stdouttrace.New(stdouttrace.WithWriter(os.Stdout))
+	if err != nil {
+		return fmt.Errorf("initializing stdout trace exporter: %w", err)
+	}
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(traceExp))
 	defer func() { _ = tp.Shutdown(context.Background()) }()
-	mp := sdkmetric.NewMeterProvider()
+
+	metricReader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
 	defer func() { _ = mp.Shutdown(context.Background()) }()
 
 	ap2Obs := ap2otel.NewObserver(
@@ -69,29 +75,23 @@ func run(ctx context.Context) error {
 		ucpotel.WithMeterProvider(mp),
 	)
 
-	userJWK, err := parseOrGenerateUserJWK(*userJWKJSON, logger)
+	userJWK, err := parseOrDemoUserJWK(*userJWKJSON, logger)
 	if err != nil {
 		return err
 	}
 
-	tlsCfg, _, err := merchant.NewLocalhostTLS("localhost")
+	ln, detectedBase, _, err := merchant.ListenLoopback(ctx, *addr, *useTLS)
 	if err != nil {
 		return err
 	}
-
-	lc := net.ListenConfig{}
-	ln, err := lc.Listen(ctx, "tcp", *addr)
-	if err != nil {
-		return fmt.Errorf("listening on %s: %w", *addr, err)
-	}
-	tlsLn := tls.NewListener(ln, tlsCfg)
 
 	advertisedBase := strings.TrimSuffix(*baseURL, "/")
 	if advertisedBase == "" {
-		advertisedBase = "https://" + ln.Addr().String()
+		advertisedBase = detectedBase
 	}
 
 	fetcher := discovery.NewFetcher(
+		discovery.WithAllowInsecureLoopback(true),
 		discovery.WithAllowPrivateNetworks(*allowPriv),
 		discovery.WithTelemetryHook(ucpHook),
 	)
@@ -100,6 +100,7 @@ func run(ctx context.Context) error {
 		merchant.WithBaseURL(advertisedBase),
 		merchant.WithUserPublicKey(userJWK),
 		merchant.WithProfileFetcher(fetcher),
+		merchant.WithAllowInsecureLoopback(true),
 		merchant.WithAllowPrivateNetworks(*allowPriv),
 		merchant.WithAP2Observer(ap2Obs),
 		merchant.WithUCPHook(ucpHook),
@@ -111,7 +112,7 @@ func run(ctx context.Context) error {
 
 	mSrv, err := merchant.NewServer(srvOpts...)
 	if err != nil {
-		_ = tlsLn.Close()
+		_ = ln.Close()
 		return err
 	}
 
@@ -127,27 +128,48 @@ func run(ctx context.Context) error {
 	go func() {
 		logger.Info("ucp merchant server listening",
 			"addr", ln.Addr().String(),
+			"tls", *useTLS,
 			"well_known", advertisedBase+"/.well-known/ucp",
 			"rest", mSrv.RESTEndpoint(),
 			"mcp", mSrv.MCPEndpoint(),
 		)
-		if err := httpSrv.Serve(tlsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 		close(errCh)
 	}()
 
+	var runErr error
 	select {
 	case err := <-errCh:
-		return err
+		runErr = err
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return httpSrv.Shutdown(shutdownCtx)
+		runErr = httpSrv.Shutdown(shutdownCtx)
 	}
+
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer flushCancel()
+	if flushErr := mSrv.FlushWebhooks(flushCtx); flushErr != nil && runErr == nil {
+		runErr = flushErr
+	}
+	if closeErr := mSrv.Close(); closeErr != nil && runErr == nil {
+		runErr = closeErr
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := metricReader.Collect(context.Background(), &rm); err == nil {
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"otel_metrics_scopes": len(rm.ScopeMetrics),
+			"well_known_hits":     mSrv.WellKnownHits(),
+			"webhook_acks":        len(mSrv.WebhookAcks()),
+		})
+	}
+	return runErr
 }
 
-func parseOrGenerateUserJWK(raw string, logger *slog.Logger) (*vdc.JWK, error) {
+func parseOrDemoUserJWK(raw string, logger *slog.Logger) (*vdc.JWK, error) {
 	if strings.TrimSpace(raw) != "" {
 		var jwk vdc.JWK
 		if err := json.Unmarshal([]byte(raw), &jwk); err != nil {
@@ -158,14 +180,10 @@ func parseOrGenerateUserJWK(raw string, logger *slog.Logger) (*vdc.JWK, error) {
 		}
 		return &jwk, nil
 	}
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, fmt.Errorf("generating ephemeral demo user key: %w", err)
-	}
-	jwk, err := vdc.JWKFromPublicKey(&priv.PublicKey)
+	_, jwk, err := merchant.DemoUserKey()
 	if err != nil {
 		return nil, err
 	}
-	logger.Warn("no -user-jwk supplied; using ephemeral trust anchor (pass -user-jwk for external agents)")
+	logger.Warn("no -user-jwk supplied; using built-in demo buyer trust anchor (pass -user-jwk for custom agents)")
 	return jwk, nil
 }

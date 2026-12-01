@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +22,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 )
 
@@ -28,18 +31,37 @@ const (
 	defaultMaxSessions  int   = 1024
 )
 
-// ServerOption configures the UCP MCP Streamable HTTP [http.Handler].
+// SessionRecord captures MCP Streamable HTTP session metadata persisted by a [SessionStore].
+type SessionRecord struct {
+	ID              string
+	Owner           string
+	ProtocolVersion string
+	CreatedAt       time.Time
+	ExpiresAt       time.Time
+}
+
+// SessionStore persists and validates MCP Streamable HTTP sessions across
+// requests and server replicas.
+type SessionStore interface {
+	Create(ctx context.Context, rec SessionRecord, ttl time.Duration) error
+	ValidateAndTouch(ctx context.Context, sessionID, owner string, ttl time.Duration) error
+	Delete(ctx context.Context, sessionID, owner string) error
+}
+
+// ServerOption configures the UCP MCP Streamable HTTP [http.Handler] and [*sdkmcp.Server].
 type ServerOption func(*serverConfig)
 
 type serverConfig struct {
-	wrapperOpts         []transport.WrapperOption
-	verifyOpts          *signing.VerifyOptions
-	requireSignatures   bool
-	requireSession      bool
-	maxBodyBytes        int64
-	maxSessions         int
-	sessionTimeout      time.Duration
-	localhostProtection bool
+	wrapperOpts              []transport.WrapperOption
+	verifyOpts               *signing.VerifyOptions
+	requireSignatures        bool
+	requireSession           bool
+	maxBodyBytes             int64
+	maxSessions              int
+	sessionTimeout           time.Duration
+	localhostProtection      bool
+	omitDuplicateTextContent bool
+	sessionStore             SessionStore
 }
 
 // WithWrapperOptions forwards [transport.WrapperOption] values to the underlying
@@ -79,7 +101,7 @@ func WithMaxBodyBytes(n int64) ServerOption {
 	}
 }
 
-// WithMaxSessions bounds the active Mcp-Session-Id LRU cache (default 1024).
+// WithMaxSessions bounds the default in-memory Mcp-Session-Id LRU cache (default 1024).
 func WithMaxSessions(n int) ServerOption {
 	return func(c *serverConfig) {
 		if n > 0 {
@@ -88,8 +110,8 @@ func WithMaxSessions(n int) ServerOption {
 	}
 }
 
-// WithSessionTimeout configures the idle timeout after which the underlying
-// MCP SDK closes inactive Streamable HTTP sessions (0 disables idle timeout).
+// WithSessionTimeout configures the idle timeout after which inactive MCP
+// sessions expire (0 disables idle timeout).
 func WithSessionTimeout(d time.Duration) ServerOption {
 	return func(c *serverConfig) {
 		if d >= 0 {
@@ -104,29 +126,73 @@ func WithLocalhostProtection(enabled bool) ServerOption {
 	return func(c *serverConfig) { c.localhostProtection = enabled }
 }
 
-// NewServer constructs an official [*sdkmcp.Server] pre-registered with all 13
-// UCP 2026-08-25 commerce tools backed by wrapper.
+// WithOmitDuplicateTextContent omits the duplicated JSON string in Content
+// when StructuredContent is returned on MCP tool calls.
+func WithOmitDuplicateTextContent(omit bool) ServerOption {
+	return func(c *serverConfig) { c.omitDuplicateTextContent = omit }
+}
+
+// WithSessionStore injects a pluggable [SessionStore] for multi-replica MCP
+// session lifecycle management.
+func WithSessionStore(store SessionStore) ServerOption {
+	return func(c *serverConfig) { c.sessionStore = store }
+}
+
+// NewServer constructs an official [*sdkmcp.Server] pre-registered with the
+// UCP 2026-08-25 commerce tools supported by wrapper.
 func NewServer(wrapper *transport.ServiceWrapper) *sdkmcp.Server {
+	return NewServerWithOptions(wrapper)
+}
+
+// NewServerWithOptions constructs an official [*sdkmcp.Server] configured with
+// opts and registering only tools for wrapper.SupportedOperations().
+func NewServerWithOptions(wrapper *transport.ServiceWrapper, opts ...ServerOption) *sdkmcp.Server {
+	var cfg serverConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
 	srv := sdkmcp.NewServer(defaultImplementation(), &sdkmcp.ServerOptions{
 		Capabilities: &sdkmcp.ServerCapabilities{
 			Tools: &sdkmcp.ToolCapabilities{ListChanged: false},
 		},
 		SupportedProtocolVersions: []string{ProtocolVersion},
 	})
-	for _, def := range ToolDefinitions() {
+
+	if wrapper == nil {
+		return srv
+	}
+
+	defs := ToolDefinitionsForOperations(wrapper.SupportedOperations(), wrapper.AP2Enabled())
+	hook := wrapper.TelemetryHook()
+	for _, def := range defs {
 		toolName := def.Name
 		srv.AddTool(&sdkmcp.Tool{
 			Name:        def.Name,
 			Description: def.Description,
 			InputSchema: def.InputSchema,
 		}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+			if req != nil && req.Params != nil && len(req.Params.Meta) > 0 {
+				ctx = telemetry.ExtractMeta(ctx, hook, req.Params.Meta)
+			}
 			meta := buildToolRequestMeta(req)
-			rawResult, err := dispatchTool(ctx, wrapper, meta, toolName, req.Params.Arguments)
+			var rawArgs json.RawMessage
+			if req != nil && req.Params != nil {
+				rawArgs = req.Params.Arguments
+			}
+			rawResult, err := dispatchTool(ctx, wrapper, meta, toolName, rawArgs)
 			if err != nil {
 				return nil, &jsonrpc.Error{
 					Code:    int64(mapTransportErrorToRPCCode(err)),
 					Message: transport.SanitizeMessage(err.Error()),
 				}
+			}
+			if cfg.omitDuplicateTextContent {
+				return &sdkmcp.CallToolResult{
+					StructuredContent: json.RawMessage(rawResult),
+				}, nil
 			}
 			return &sdkmcp.CallToolResult{
 				Content: []sdkmcp.Content{
@@ -149,7 +215,21 @@ func NewHandler(svc transport.MerchantService, opts ...ServerOption) http.Handle
 		}
 	}
 	wrapper := transport.NewServiceWrapper(svc, cfg.wrapperOpts...)
-	return newHandler(wrapper, cfg)
+	return newHandler(wrapper, cfg, opts)
+}
+
+// NewHandlerFromHandlers constructs a UCP 2026-08-25 MCP Streamable HTTP
+// [http.Handler] backed by capability-scoped handlers h, advertising only tools
+// implemented in h.
+func NewHandlerFromHandlers(h transport.Handlers, opts ...ServerOption) http.Handler {
+	var cfg serverConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	wrapper := transport.NewServiceWrapperFromHandlers(h, cfg.wrapperOpts...)
+	return newHandler(wrapper, cfg, opts)
 }
 
 // NewHandlerFromWrapper constructs a UCP MCP Streamable HTTP [http.Handler]
@@ -161,12 +241,7 @@ func NewHandlerFromWrapper(wrapper *transport.ServiceWrapper, opts ...ServerOpti
 			opt(&cfg)
 		}
 	}
-	return newHandler(wrapper, cfg)
-}
-
-type sessionEntry struct {
-	id    string
-	owner string
+	return newHandler(wrapper, cfg, opts)
 }
 
 type mcpServer struct {
@@ -177,27 +252,28 @@ type mcpServer struct {
 	requireSignatures bool
 	requireSession    bool
 	maxBodyBytes      int64
-	maxSessions       int
-
-	mu         sync.Mutex
-	sessionMap map[string]*list.Element
-	sessionLRU *list.List
+	sessionTimeout    time.Duration
+	sessionStore      SessionStore
 }
 
-func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handler {
+func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig, opts []ServerOption) http.Handler {
 	if cfg.maxBodyBytes <= 0 {
 		cfg.maxBodyBytes = defaultMaxBodyBytes
 	}
 	if cfg.maxSessions <= 0 {
 		cfg.maxSessions = defaultMaxSessions
 	}
-	sdkServer := NewServer(wrapper)
+	store := cfg.sessionStore
+	if store == nil {
+		store = newMemorySessionStore(cfg.maxSessions, wrapper.Clock())
+	}
+
+	sdkServer := NewServerWithOptions(wrapper, opts...)
 	sdkHandler := sdkmcp.NewStreamableHTTPHandler(
 		func(*http.Request) *sdkmcp.Server { return sdkServer },
 		&sdkmcp.StreamableHTTPOptions{
-			Stateless:                  !cfg.requireSession,
+			Stateless:                  true,
 			JSONResponse:               true,
-			SessionTimeout:             cfg.sessionTimeout,
 			DisableLocalhostProtection: !cfg.localhostProtection,
 			MaxRequestBodyBytes:        cfg.maxBodyBytes,
 		},
@@ -210,13 +286,16 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 		requireSignatures: cfg.requireSignatures,
 		requireSession:    cfg.requireSession,
 		maxBodyBytes:      cfg.maxBodyBytes,
-		maxSessions:       cfg.maxSessions,
-		sessionMap:        make(map[string]*list.Element),
-		sessionLRU:        list.New(),
+		sessionTimeout:    cfg.sessionTimeout,
+		sessionStore:      store,
 	}
 }
 
 func (s *mcpServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ctx := telemetry.ExtractHTTP(r.Context(), s.wrapper.TelemetryHook(), r.Header)
+	if ctx != r.Context() {
+		r = r.WithContext(ctx)
+	}
 	switch r.Method {
 	case http.MethodDelete:
 		s.handleDelete(w, r)
@@ -233,60 +312,80 @@ func (s *mcpServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *mcpServer) handleGet(w http.ResponseWriter, r *http.Request) {
 	var owner string
 	if s.requireSignatures || s.verifyOpts != nil {
-		verifyRes, err := s.verifyRequest(r, false)
+		verifyRes, nextCtx, err := s.verifyRequest(r, false)
 		if err != nil {
 			transport.WriteJSONError(w, err)
 			return
+		}
+		if nextCtx != r.Context() {
+			r = r.WithContext(nextCtx)
 		}
 		owner = sessionOwner(r, verifyRes)
 	}
 	if s.requireSession {
 		sid := r.Header.Get(HeaderSessionID)
-		if err := s.validateSession(sid, owner); err != nil {
+		if err := s.validateSession(r.Context(), sid, owner); err != nil {
 			transport.WriteJSONError(w, err)
 			return
 		}
 	}
-	s.sdkHandler.ServeHTTP(w, r)
+	cloned := cloneRequestWithoutSessionHeader(r, nil)
+	s.sdkHandler.ServeHTTP(w, cloned)
 }
 
 func (s *mcpServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 	var owner string
 	if s.requireSignatures || s.verifyOpts != nil {
-		verifyRes, err := s.verifyRequest(r, false)
+		verifyRes, nextCtx, err := s.verifyRequest(r, false)
 		if err != nil {
 			transport.WriteJSONError(w, err)
 			return
 		}
+		if nextCtx != r.Context() {
+			r = r.WithContext(nextCtx)
+		}
 		owner = sessionOwner(r, verifyRes)
 	}
 	if !s.requireSession {
-		s.sdkHandler.ServeHTTP(w, r)
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	sid := r.Header.Get(HeaderSessionID)
 	if sid == "" {
+		telemetry.RecordMCPSession(r.Context(), s.wrapper.TelemetryHook(), telemetry.MCPSessionEvent{
+			Event:      "delete_rejected",
+			ReasonCode: "missing_session_id",
+			Err:        transport.ErrInvalidRequest,
+		})
 		http.Error(w, "missing Mcp-Session-Id", http.StatusBadRequest)
 		return
 	}
-	s.mu.Lock()
-	elem, ok := s.sessionMap[sid]
-	if ok {
-		entry, _ := elem.Value.(sessionEntry)
-		if entry.owner != "" && entry.owner != owner {
-			s.mu.Unlock()
-			transport.WriteJSONError(w, fmt.Errorf("%w: MCP session belongs to another agent", transport.ErrUnauthorized))
+	err := s.sessionStore.Delete(r.Context(), sid, owner)
+	if err != nil {
+		reason := "session_delete_error"
+		if errors.Is(err, transport.ErrNotFound) {
+			reason = "session_not_found"
+		} else if errors.Is(err, transport.ErrUnauthorized) {
+			reason = "session_owner_mismatch"
+		}
+		telemetry.RecordMCPSession(r.Context(), s.wrapper.TelemetryHook(), telemetry.MCPSessionEvent{
+			Event:      "delete_rejected",
+			SessionID:  sid,
+			ReasonCode: reason,
+			Err:        err,
+		})
+		if errors.Is(err, transport.ErrNotFound) {
+			http.Error(w, "session not found", http.StatusNotFound)
 			return
 		}
-		delete(s.sessionMap, sid)
-		s.sessionLRU.Remove(elem)
-	}
-	s.mu.Unlock()
-	if !ok {
-		http.Error(w, "session not found", http.StatusNotFound)
+		transport.WriteJSONError(w, err)
 		return
 	}
-	s.sdkHandler.ServeHTTP(w, r)
+	telemetry.RecordMCPSession(r.Context(), s.wrapper.TelemetryHook(), telemetry.MCPSessionEvent{
+		Event:     "deleted",
+		SessionID: sid,
+	})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
@@ -297,10 +396,15 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 		err       error
 	)
 	if s.requireSignatures || s.verifyOpts != nil {
-		verifyRes, err = s.verifyRequest(r, true)
+		var nextCtx context.Context
+		verifyRes, nextCtx, err = s.verifyRequest(r, true)
 		if err != nil {
-			transport.WriteJSONError(w, err)
+			reqID := peekRequestID(r, s.maxBodyBytes)
+			writeRPCError(w, transport.HTTPStatusForError(err), reqID, mapTransportErrorToRPCCode(err), err.Error())
 			return
+		}
+		if nextCtx != r.Context() {
+			r = r.WithContext(nextCtx)
 		}
 		owner = sessionOwner(r, verifyRes)
 		if verifyRes != nil {
@@ -327,10 +431,6 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Restore verified body bytes for the underlying MCP SDK handler.
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	r.ContentLength = int64(len(body))
-
 	var req RPCRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeRPCError(w, http.StatusBadRequest, nil, CodeParseError, "invalid JSON-RPC payload")
@@ -341,24 +441,49 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	cloned := cloneRequestWithoutSessionHeader(r, body)
+
 	if !s.requireSession {
-		s.sdkHandler.ServeHTTP(w, r)
+		s.sdkHandler.ServeHTTP(w, cloned)
 		return
 	}
 
 	if req.Method == MethodInitialize {
-		rec := &sessionCaptureWriter{
+		mw := &sessionMintWriter{
 			ResponseWriter: w,
-			onSessionID: func(sid string) {
-				s.registerSession(sid, owner)
+			mint: func() (string, error) {
+				sid, mErr := randomSessionID()
+				if mErr != nil {
+					return "", mErr
+				}
+				now := s.wrapper.Clock()()
+				var exp time.Time
+				if s.sessionTimeout > 0 {
+					exp = now.Add(s.sessionTimeout)
+				}
+				rec := SessionRecord{
+					ID:              sid,
+					Owner:           owner,
+					ProtocolVersion: ProtocolVersion,
+					CreatedAt:       now,
+					ExpiresAt:       exp,
+				}
+				if cErr := s.sessionStore.Create(r.Context(), rec, s.sessionTimeout); cErr != nil {
+					return "", cErr
+				}
+				telemetry.RecordMCPSession(r.Context(), s.wrapper.TelemetryHook(), telemetry.MCPSessionEvent{
+					Event:     "created",
+					SessionID: sid,
+				})
+				return sid, nil
 			},
 		}
-		s.sdkHandler.ServeHTTP(rec, r)
+		s.sdkHandler.ServeHTTP(mw, cloned)
 		return
 	}
 
 	sid := r.Header.Get(HeaderSessionID)
-	if err := s.validateSession(sid, owner); err != nil {
+	if err := s.validateSession(r.Context(), sid, owner); err != nil {
 		switch {
 		case errors.Is(err, transport.ErrNotFound):
 			writeRPCError(w, http.StatusNotFound, req.ID, CodeAppNotFound, err.Error())
@@ -370,13 +495,15 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.sdkHandler.ServeHTTP(w, r)
+	s.sdkHandler.ServeHTTP(w, cloned)
 }
 
-func (s *mcpServer) verifyRequest(r *http.Request, requireDigest bool) (*signing.VerifyResult, error) {
+func (s *mcpServer) verifyRequest(r *http.Request, requireDigest bool) (*signing.VerifyResult, context.Context, error) {
+	ctx := r.Context()
 	opts := signing.VerifyOptions{
 		RequireContentDigest: requireDigest,
 		MaxBodyBytes:         s.maxBodyBytes,
+		Clock:                s.wrapper.Clock(),
 	}
 	if s.verifyOpts != nil {
 		opts = *s.verifyOpts
@@ -384,19 +511,99 @@ func (s *mcpServer) verifyRequest(r *http.Request, requireDigest bool) (*signing
 			opts.RequireContentDigest = false
 		}
 	}
-	var agentProf *discovery.Profile
+	var (
+		agentURL  string
+		agentProf *discovery.Profile
+		reqVer    string
+		err       error
+	)
 	if opts.Resolver == nil && opts.PublicKey == nil {
 		meta := transport.RequestMeta{
 			Transport:          transport.TransportMCP,
 			AgentProfileHeader: r.Header.Get("UCP-Agent"),
+			Headers:            r.Header,
 		}
-		_, prof, err := s.wrapper.ResolveAgentProfile(r.Context(), meta)
+		agentURL, agentProf, reqVer, err = s.wrapper.ResolveAgentProfileWithVersion(ctx, meta)
 		if err != nil {
-			return nil, err
+			telemetry.RecordSignatureReject(ctx, s.wrapper.TelemetryHook(), telemetry.SignatureRejectEvent{
+				Transport:  string(transport.TransportMCP),
+				ReasonCode: signing.ErrorCode(err),
+				Err:        err,
+			})
+			return nil, ctx, err
 		}
-		agentProf = prof
 	}
-	return transport.VerifyInboundHTTPRequest(r, &opts, agentProf)
+	res, err := transport.VerifyInboundHTTPRequestWithTelemetry(r, &opts, agentProf, transport.TransportMCP, "", s.wrapper.TelemetryHook())
+	if err != nil {
+		return nil, ctx, err
+	}
+	var keyID string
+	if res != nil {
+		keyID = res.KeyID
+	}
+	if agentURL != "" || agentProf != nil {
+		ctx = transport.ContextWithVerifiedAgent(ctx, agentURL, agentProf, keyID, reqVer)
+	}
+	return res, ctx, nil
+}
+
+func (s *mcpServer) validateSession(ctx context.Context, sid, owner string) error {
+	if sid == "" {
+		if s.requireSession {
+			telemetry.RecordMCPSession(ctx, s.wrapper.TelemetryHook(), telemetry.MCPSessionEvent{
+				Event:      "rejected",
+				ReasonCode: "missing_session_id",
+				Err:        transport.ErrInvalidRequest,
+			})
+			return fmt.Errorf("%w: missing %s header", transport.ErrInvalidRequest, HeaderSessionID)
+		}
+		return nil
+	}
+	err := s.sessionStore.ValidateAndTouch(ctx, sid, owner, s.sessionTimeout)
+	if err != nil {
+		reason := "session_error"
+		if errors.Is(err, transport.ErrNotFound) {
+			reason = "session_not_found"
+		} else if errors.Is(err, transport.ErrUnauthorized) {
+			reason = "session_owner_mismatch"
+		}
+		telemetry.RecordMCPSession(ctx, s.wrapper.TelemetryHook(), telemetry.MCPSessionEvent{
+			Event:      "rejected",
+			SessionID:  sid,
+			ReasonCode: reason,
+			Err:        err,
+		})
+		return err
+	}
+	return nil
+}
+
+func cloneRequestWithoutSessionHeader(r *http.Request, body []byte) *http.Request {
+	cloned := r.Clone(r.Context())
+	cloned.Header.Del(HeaderSessionID)
+	if body != nil {
+		cloned.Body = io.NopCloser(bytes.NewReader(body))
+		cloned.ContentLength = int64(len(body))
+	}
+	return cloned
+}
+
+func peekRequestID(r *http.Request, maxBodyBytes int64) json.RawMessage {
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	if err != nil || len(data) == 0 || int64(len(data)) > maxBodyBytes {
+		return nil
+	}
+	r.Body = io.NopCloser(bytes.NewReader(data))
+	var probe struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return nil
+	}
+	return probe.ID
 }
 
 func sessionOwner(r *http.Request, verifyRes *signing.VerifyResult) string {
@@ -412,103 +619,170 @@ func sessionOwner(r *http.Request, verifyRes *signing.VerifyResult) string {
 	return ""
 }
 
-func (s *mcpServer) registerSession(sid, owner string) {
-	if sid == "" {
-		return
+func randomSessionID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("mcp: generating session ID: %w", err)
 	}
-	var evictedID string
-	s.mu.Lock()
-	if elem, exists := s.sessionMap[sid]; exists {
-		s.sessionLRU.MoveToFront(elem)
-	} else {
-		if s.sessionLRU.Len() >= s.maxSessions {
-			if back := s.sessionLRU.Back(); back != nil {
-				if evicted, ok := back.Value.(sessionEntry); ok {
-					delete(s.sessionMap, evicted.id)
-					evictedID = evicted.id
-				}
-				s.sessionLRU.Remove(back)
-			}
-		}
-		s.sessionMap[sid] = s.sessionLRU.PushFront(sessionEntry{id: sid, owner: owner})
-	}
-	s.mu.Unlock()
-
-	if evictedID != "" {
-		s.closeSDKSession(evictedID)
-	}
+	return hex.EncodeToString(b[:]), nil
 }
 
-func (s *mcpServer) closeSDKSession(sid string) {
-	if s.sdkServer == nil || sid == "" {
-		return
-	}
-	for sess := range s.sdkServer.Sessions() {
-		if sess.ID() == sid {
-			_ = sess.Close()
-			return
-		}
-	}
-}
-
-func (s *mcpServer) validateSession(sid, owner string) error {
-	if sid == "" {
-		if s.requireSession {
-			return fmt.Errorf("%w: missing %s header", transport.ErrInvalidRequest, HeaderSessionID)
-		}
-		return nil
-	}
-	s.mu.Lock()
-	elem, ok := s.sessionMap[sid]
-	var entry sessionEntry
-	if ok {
-		entry, _ = elem.Value.(sessionEntry)
-		if entry.owner == "" || entry.owner == owner {
-			s.sessionLRU.MoveToFront(elem)
-		}
-	}
-	s.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("%w: unknown MCP session", transport.ErrNotFound)
-	}
-	if entry.owner != "" && entry.owner != owner {
-		return fmt.Errorf("%w: MCP session belongs to another agent", transport.ErrUnauthorized)
-	}
-	return nil
-}
-
-type sessionCaptureWriter struct {
+type sessionMintWriter struct {
 	http.ResponseWriter
-	onSessionID func(string)
-	captured    bool
+	mint       func() (string, error)
+	minted     bool
+	statusCode int
 }
 
-func (w *sessionCaptureWriter) capture() {
-	if w.captured {
+func (w *sessionMintWriter) ensureMinted(statusCode int) {
+	if w.minted {
 		return
 	}
-	w.captured = true
-	if sid := w.Header().Get(HeaderSessionID); sid != "" && w.onSessionID != nil {
-		w.onSessionID(sid)
+	w.minted = true
+	if statusCode >= 200 && statusCode < 300 && w.mint != nil {
+		if sid, err := w.mint(); err == nil && sid != "" {
+			w.Header().Set(HeaderSessionID, sid)
+		}
 	}
 }
 
-func (w *sessionCaptureWriter) WriteHeader(statusCode int) {
-	if statusCode >= 200 && statusCode < 300 {
-		w.capture()
-	}
+func (w *sessionMintWriter) WriteHeader(statusCode int) {
+	w.statusCode = statusCode
+	w.ensureMinted(statusCode)
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
-func (w *sessionCaptureWriter) Write(p []byte) (int, error) {
-	w.capture()
+func (w *sessionMintWriter) Write(p []byte) (int, error) {
+	if w.statusCode == 0 {
+		w.statusCode = http.StatusOK
+	}
+	w.ensureMinted(w.statusCode)
 	return w.ResponseWriter.Write(p)
 }
 
-func (w *sessionCaptureWriter) Flush() {
+func (w *sessionMintWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+type memorySessionEntry struct {
+	rec     SessionRecord
+	lruElem *list.Element
+}
+
+type memorySessionStore struct {
+	mu          sync.Mutex
+	maxSessions int
+	clock       func() time.Time
+	sessions    map[string]*memorySessionEntry
+	lru         *list.List
+}
+
+func newMemorySessionStore(maxSessions int, clock func() time.Time) SessionStore {
+	if maxSessions <= 0 {
+		maxSessions = defaultMaxSessions
+	}
+	if clock == nil {
+		clock = time.Now
+	}
+	return &memorySessionStore{
+		maxSessions: maxSessions,
+		clock:       clock,
+		sessions:    make(map[string]*memorySessionEntry),
+		lru:         list.New(),
+	}
+}
+
+func (s *memorySessionStore) Create(ctx context.Context, rec SessionRecord, ttl time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if rec.ID == "" {
+		return fmt.Errorf("%w: empty MCP session ID", transport.ErrInvalidRequest)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.clock()
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = now
+	}
+	if ttl > 0 && rec.ExpiresAt.IsZero() {
+		rec.ExpiresAt = now.Add(ttl)
+	}
+
+	if ent, exists := s.sessions[rec.ID]; exists {
+		ent.rec = rec
+		s.lru.MoveToFront(ent.lruElem)
+		return nil
+	}
+
+	if s.lru.Len() >= s.maxSessions {
+		if back := s.lru.Back(); back != nil {
+			if evicted, ok := back.Value.(*memorySessionEntry); ok {
+				delete(s.sessions, evicted.rec.ID)
+			}
+			s.lru.Remove(back)
+		}
+	}
+
+	ent := &memorySessionEntry{rec: rec}
+	ent.lruElem = s.lru.PushFront(ent)
+	s.sessions[rec.ID] = ent
+	return nil
+}
+
+func (s *memorySessionStore) ValidateAndTouch(ctx context.Context, sessionID, owner string, ttl time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ent, ok := s.sessions[sessionID]
+	if !ok {
+		return fmt.Errorf("%w: unknown MCP session", transport.ErrNotFound)
+	}
+	now := s.clock()
+	if !ent.rec.ExpiresAt.IsZero() && !now.Before(ent.rec.ExpiresAt) {
+		delete(s.sessions, sessionID)
+		s.lru.Remove(ent.lruElem)
+		return fmt.Errorf("%w: expired MCP session", transport.ErrNotFound)
+	}
+	if ent.rec.Owner != "" && ent.rec.Owner != owner {
+		return fmt.Errorf("%w: MCP session belongs to another agent", transport.ErrUnauthorized)
+	}
+	if ttl > 0 {
+		ent.rec.ExpiresAt = now.Add(ttl)
+	}
+	s.lru.MoveToFront(ent.lruElem)
+	return nil
+}
+
+func (s *memorySessionStore) Delete(ctx context.Context, sessionID, owner string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ent, ok := s.sessions[sessionID]
+	if !ok {
+		return fmt.Errorf("%w: unknown MCP session", transport.ErrNotFound)
+	}
+	now := s.clock()
+	if !ent.rec.ExpiresAt.IsZero() && !now.Before(ent.rec.ExpiresAt) {
+		delete(s.sessions, sessionID)
+		s.lru.Remove(ent.lruElem)
+		return fmt.Errorf("%w: expired MCP session", transport.ErrNotFound)
+	}
+	if ent.rec.Owner != "" && ent.rec.Owner != owner {
+		return fmt.Errorf("%w: MCP session belongs to another agent", transport.ErrUnauthorized)
+	}
+	delete(s.sessions, sessionID)
+	s.lru.Remove(ent.lruElem)
+	return nil
 }
 
 func buildToolRequestMeta(req *sdkmcp.CallToolRequest) transport.RequestMeta {
@@ -521,6 +795,7 @@ func buildToolRequestMeta(req *sdkmcp.CallToolRequest) transport.RequestMeta {
 	if req.Extra != nil && req.Extra.Header != nil {
 		meta.AgentProfileHeader = req.Extra.Header.Get("UCP-Agent")
 		meta.IdempotencyKey = req.Extra.Header.Get("Idempotency-Key")
+		meta.Headers = req.Extra.Header
 	}
 	if req.Params != nil {
 		meta.RawRequest = req.Params.Arguments
@@ -691,28 +966,21 @@ func splitIDAndBody(raw json.RawMessage) (string, []byte, error) {
 }
 
 func mapTransportErrorToRPCCode(err error) int {
-	switch {
-	case errors.Is(err, transport.ErrNotFound):
-		return CodeAppNotFound
-	case errors.Is(err, transport.ErrSessionLocked), errors.Is(err, negotiate.ErrAP2SessionLockViolation):
+	if errors.Is(err, transport.ErrSessionLocked) ||
+		errors.Is(err, negotiate.ErrAP2SessionLockViolation) ||
+		errors.Is(err, transport.ErrAP2SessionStateUnknown) {
 		return CodeAppSessionLock
-	case errors.Is(err, transport.ErrCapacityExceeded):
+	}
+	switch transport.HTTPStatusForError(err) {
+	case http.StatusNotFound:
+		return CodeAppNotFound
+	case http.StatusServiceUnavailable:
 		return CodeAppCapacityExceeded
-	case errors.Is(err, transport.ErrConflict):
+	case http.StatusConflict:
 		return CodeAppConflict
-	case errors.Is(err, transport.ErrUnauthorized),
-		errors.Is(err, signing.ErrMissingSignature),
-		errors.Is(err, signing.ErrInvalidSignature),
-		errors.Is(err, signing.ErrSignatureExpired),
-		errors.Is(err, signing.ErrKeyNotFound):
+	case http.StatusUnauthorized, http.StatusForbidden:
 		return CodeAppUnauthorized
-	case errors.Is(err, transport.ErrInvalidRequest),
-		errors.Is(err, transport.ErrMissingUCPAgent),
-		errors.Is(err, signing.ErrMalformedUCPAgent),
-		errors.Is(err, transport.ErrInvalidContinueURL),
-		errors.Is(err, transport.ErrUnsupportedCapability),
-		errors.Is(err, negotiate.ErrVersionMismatch),
-		errors.Is(err, negotiate.ErrExtensionCycle):
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
 		return CodeInvalidParams
 	default:
 		return CodeInternalError

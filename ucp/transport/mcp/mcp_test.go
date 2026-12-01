@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
@@ -808,6 +810,713 @@ func TestMCPClientRetryAndResignSynctest(t *testing.T) {
 		}
 		if elapsed := time.Since(start); elapsed != time.Second {
 			t.Fatalf("elapsed = %v, want 1s (honoring Retry-After)", elapsed)
+		}
+	})
+}
+
+type sharedTestSessionStore struct {
+	mu      sync.Mutex
+	records map[string]mcp.SessionRecord
+}
+
+func newSharedTestSessionStore() *sharedTestSessionStore {
+	return &sharedTestSessionStore{records: make(map[string]mcp.SessionRecord)}
+}
+
+func (s *sharedTestSessionStore) Create(_ context.Context, rec mcp.SessionRecord, _ time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.records[rec.ID] = rec
+	return nil
+}
+
+func (s *sharedTestSessionStore) ValidateAndTouch(_ context.Context, sessionID, owner string, _ time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[sessionID]
+	if !ok {
+		return transport.ErrNotFound
+	}
+	if rec.Owner != "" && rec.Owner != owner {
+		return transport.ErrUnauthorized
+	}
+	return nil
+}
+
+func (s *sharedTestSessionStore) Delete(_ context.Context, sessionID, owner string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[sessionID]
+	if !ok {
+		return transport.ErrNotFound
+	}
+	if rec.Owner != "" && rec.Owner != owner {
+		return transport.ErrUnauthorized
+	}
+	delete(s.records, sessionID)
+	return nil
+}
+
+type mcpCheckoutOnlySvc struct {
+	chks map[string]schema.Checkout
+	err  error
+}
+
+func (m *mcpCheckoutOnlySvc) CreateCheckout(_ context.Context, req *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	chk := schema.Checkout{
+		ID:       "chk_partial_mcp_1",
+		Status:   "ready_for_complete",
+		Currency: req.Currency,
+		Totals:   []schema.Total{{Type: "total", Amount: 1200}},
+	}
+	m.chks[chk.ID] = chk
+	return &chk, nil
+}
+func (m *mcpCheckoutOnlySvc) GetCheckout(_ context.Context, id string) (*schema.Checkout, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	c, ok := m.chks[id]
+	if !ok {
+		return nil, transport.ErrNotFound
+	}
+	return &c, nil
+}
+func (m *mcpCheckoutOnlySvc) UpdateCheckout(_ context.Context, id string, _ *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	c, ok := m.chks[id]
+	if !ok {
+		return nil, transport.ErrNotFound
+	}
+	return &c, nil
+}
+func (m *mcpCheckoutOnlySvc) CompleteCheckout(_ context.Context, id string, _ *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	c, ok := m.chks[id]
+	if !ok {
+		return nil, transport.ErrNotFound
+	}
+	c.Status = "completed"
+	m.chks[id] = c
+	return &c, nil
+}
+func (m *mcpCheckoutOnlySvc) CancelCheckout(_ context.Context, id string) (*schema.Checkout, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	c, ok := m.chks[id]
+	if !ok {
+		return nil, transport.ErrNotFound
+	}
+	c.Status = "canceled"
+	m.chks[id] = c
+	return &c, nil
+}
+
+func TestMCPTwoReplicaSessionStoreAndHijacking(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		privA, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		privB, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		jwkA, _ := signing.ECDSAPublicKeyToJWK("agent-a", &privA.PublicKey)
+		jwkB, _ := signing.ECDSAPublicKeyToJWK("agent-b", &privB.PublicKey)
+
+		handlers := transport.Handlers{
+			Checkout: &mcpCheckoutOnlySvc{chks: make(map[string]schema.Checkout)},
+		}
+		merchantProf, err := transport.BuildMerchantProfile(
+			"https://merchant.example",
+			schema.SpecVersion,
+			handlers,
+			transport.WithProfileExtensions(discovery.Capability{
+				Name:    schema.AP2MandateExtensionID,
+				Version: schema.SpecVersion,
+				Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
+				Extends: []string{schema.CapabilityCheckoutID},
+			}),
+		)
+		if err != nil {
+			t.Fatalf("BuildMerchantProfile: %v", err)
+		}
+		profA := &discovery.Profile{UCP: merchantProf.UCP, SigningKeys: []discovery.SigningKey{jwkA}}
+		profB := &discovery.Profile{UCP: merchantProf.UCP, SigningKeys: []discovery.SigningKey{jwkB}}
+
+		sharedSessions := newSharedTestSessionStore()
+		sharedCheckouts := transport.NewMemoryCheckoutSessionStore(64, transport.DefaultSessionTTL, time.Now)
+		opts := []mcp.ServerOption{
+			mcp.WithRequireSession(true),
+			mcp.WithRequireSignatures(true),
+			mcp.WithSessionStore(sharedSessions),
+			mcp.WithWrapperOptions(
+				transport.WithMerchantProfile(merchantProf),
+				transport.WithCheckoutSessionStore(sharedCheckouts),
+				transport.WithClock(time.Now),
+				transport.WithAgentProfileResolver(func(_ context.Context, u string) (*discovery.Profile, error) {
+					if strings.Contains(u, "agent-b") {
+						return profB, nil
+					}
+					return profA, nil
+				}),
+			),
+		}
+
+		handlerA := mcp.NewHandlerFromHandlers(handlers, opts...)
+		handlerB := mcp.NewHandlerFromHandlers(handlers, opts...)
+		srvA := httptest.NewTestServer(t, handlerA)
+		srvB := httptest.NewTestServer(t, handlerB)
+
+		// Initialize on Replica A.
+		clientA, err := mcp.NewClient(
+			"https://merchant.example/mcp",
+			mcp.WithHTTPClient(srvA.Client()),
+			mcp.WithAgentProfileURL("https://agent-a.example/.well-known/ucp"),
+			mcp.WithSigningKey("agent-a", privA),
+			mcp.WithClock(time.Now),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(A): %v", err)
+		}
+		defer func() { _ = clientA.Close() }()
+		if _, err := clientA.Initialize(t.Context()); err != nil {
+			t.Fatalf("clientA.Initialize: %v", err)
+		}
+		sid := clientA.SessionID()
+		if sid == "" {
+			t.Fatal("expected non-empty minted Mcp-Session-Id from Replica A")
+		}
+
+		// Agent B tries to hijack sid on Replica B -> 401 + CodeAppUnauthorized JSON-RPC error.
+		hijackReq, _ := http.NewRequestWithContext(
+			t.Context(),
+			http.MethodPost,
+			"https://merchant.example/mcp",
+			strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}`),
+		)
+		hijackReq.Host = "merchant.example"
+		hijackReq.Header.Set("Content-Type", "application/json")
+		hijackReq.Header.Set("Accept", "application/json, text/event-stream")
+		hijackReq.Header.Set(mcp.HeaderSessionID, sid)
+		hijackReq.Header.Set("UCP-Agent", `profile="https://agent-b.example/.well-known/ucp"`)
+		if err := signing.SignRequest(hijackReq, signing.SignOptions{KeyID: "agent-b", PrivateKey: privB, Clock: time.Now}); err != nil {
+			t.Fatalf("SignRequest(hijack): %v", err)
+		}
+		hijackResp, err := srvB.Client().Do(hijackReq)
+		if err != nil {
+			t.Fatalf("Do(hijack on B): %v", err)
+		}
+		var rpcErrResp mcp.RPCResponse
+		_ = json.NewDecoder(hijackResp.Body).Decode(&rpcErrResp)
+		_ = hijackResp.Body.Close()
+		if hijackResp.StatusCode != http.StatusUnauthorized || rpcErrResp.Error == nil || rpcErrResp.Error.Code != mcp.CodeAppUnauthorized {
+			t.Fatalf("hijack on Replica B = (status=%d, rpc=%+v), want 401 / CodeAppUnauthorized", hijackResp.StatusCode, rpcErrResp.Error)
+		}
+
+		// Agent A calls tools/call on Replica B using the session minted by Replica A.
+		callReq, _ := http.NewRequestWithContext(
+			t.Context(),
+			http.MethodPost,
+			"https://merchant.example/mcp",
+			strings.NewReader(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD"}}}`),
+		)
+		callReq.Host = "merchant.example"
+		callReq.Header.Set("Content-Type", "application/json")
+		callReq.Header.Set("Accept", "application/json, text/event-stream")
+		callReq.Header.Set(mcp.HeaderSessionID, sid)
+		callReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+		if err := signing.SignRequest(callReq, signing.SignOptions{KeyID: "agent-a", PrivateKey: privA, Clock: time.Now}); err != nil {
+			t.Fatalf("SignRequest(call on B): %v", err)
+		}
+		callResp, err := srvB.Client().Do(callReq)
+		if err != nil {
+			t.Fatalf("Do(call on B): %v", err)
+		}
+		var rpcCallResp mcp.RPCResponse
+		_ = json.NewDecoder(callResp.Body).Decode(&rpcCallResp)
+		_ = callResp.Body.Close()
+		if callResp.StatusCode != http.StatusOK || rpcCallResp.Error != nil {
+			t.Fatalf("tools/call on Replica B = (status=%d, err=%+v)", callResp.StatusCode, rpcCallResp.Error)
+		}
+
+		// Agent A sends DELETE /mcp to Replica B -> must return 204 No Content without 404/405.
+		delReq, _ := http.NewRequestWithContext(t.Context(), http.MethodDelete, "https://merchant.example/mcp", nil)
+		delReq.Host = "merchant.example"
+		delReq.Header.Set(mcp.HeaderSessionID, sid)
+		delReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+		if err := signing.SignRequest(delReq, signing.SignOptions{KeyID: "agent-a", PrivateKey: privA, Clock: time.Now}); err != nil {
+			t.Fatalf("SignRequest(DELETE on B): %v", err)
+		}
+		delResp, err := srvB.Client().Do(delReq)
+		if err != nil {
+			t.Fatalf("Do(DELETE on B): %v", err)
+		}
+		_ = delResp.Body.Close()
+		if delResp.StatusCode != http.StatusNoContent {
+			t.Fatalf("DELETE on Replica B status = %d, want 204", delResp.StatusCode)
+		}
+	})
+}
+
+func TestMCPPartialToolsListOmitDuplicateTextContentAndErrorParity(t *testing.T) {
+	// 1. Eager Ed25519 signer rejection in mcp.NewClient.
+	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	if _, err := mcp.NewClient("https://merchant.example/mcp", mcp.WithSigner("ed", edPriv)); !errors.Is(err, signing.ErrUnsupportedAlgorithm) {
+		t.Fatalf("NewClient(ed25519) err = %v, want ErrUnsupportedAlgorithm", err)
+	}
+
+	// 2. Partial capability tools/list filtering + AP2 schema hint + WithOmitDuplicateTextContent.
+	chkSvc := &mcpCheckoutOnlySvc{chks: make(map[string]schema.Checkout)}
+	handlers := transport.Handlers{Checkout: chkSvc}
+	merchantProf, err := transport.BuildMerchantProfile(
+		"http://127.0.0.1:8080",
+		schema.SpecVersion,
+		handlers,
+		transport.WithProfileAllowInsecureLoopback(true),
+		transport.WithProfileExtensions(discovery.Capability{
+			Name:    schema.AP2MandateExtensionID,
+			Version: schema.SpecVersion,
+			Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
+			Extends: []string{schema.CapabilityCheckoutID},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("BuildMerchantProfile: %v", err)
+	}
+
+	wrapper := transport.NewServiceWrapperFromHandlers(
+		handlers,
+		transport.WithAllowInsecureLoopback(true),
+		transport.WithMerchantProfile(merchantProf),
+		transport.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+			return merchantProf, nil
+		}),
+	)
+	sdkSrv := mcp.NewServerWithOptions(wrapper, mcp.WithOmitDuplicateTextContent(true))
+	if sdkSrv == nil {
+		t.Fatal("NewServerWithOptions returned nil")
+	}
+
+	handler := mcp.NewHandlerFromWrapper(wrapper, mcp.WithOmitDuplicateTextContent(true), mcp.WithRequireSignatures(true))
+	srv := httptest.NewTestServer(t, handler)
+
+	// Unsigned POST /mcp signature rejection returns JSON-RPC 2.0 error response (401 + CodeAppUnauthorized).
+	unsignedReq, _ := http.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		"http://127.0.0.1:8080/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":42,"method":"tools/list","params":{}}`),
+	)
+	unsignedReq.Header.Set("Content-Type", "application/json")
+	unsignedReq.Header.Set("Accept", "application/json, text/event-stream")
+	unsignedReq.Header.Set("UCP-Agent", `profile="http://127.0.0.1:9090/.well-known/ucp"`)
+	unsignedResp, err := srv.Client().Do(unsignedReq)
+	if err != nil {
+		t.Fatalf("Do(unsigned POST /mcp): %v", err)
+	}
+	var sigRPC mcp.RPCResponse
+	_ = json.NewDecoder(unsignedResp.Body).Decode(&sigRPC)
+	_ = unsignedResp.Body.Close()
+	if unsignedResp.StatusCode != http.StatusUnauthorized || sigRPC.JSONRPC != "2.0" || string(sigRPC.ID) != "42" || sigRPC.Error == nil || sigRPC.Error.Code != mcp.CodeAppUnauthorized {
+		t.Fatalf("unsigned POST /mcp = (status=%d, rpc=%+v), want 401 JSON-RPC CodeAppUnauthorized id=42", unsignedResp.StatusCode, sigRPC)
+	}
+
+	// Signed loopback client verifies tools/list filtering, AP2 hint, omitted duplicate TextContent, and AP2 error parity.
+	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	jwk, _ := signing.ECDSAPublicKeyToJWK("loop-k1", &priv.PublicKey)
+	merchantProf.SigningKeys = []discovery.SigningKey{jwk}
+
+	client, err := mcp.NewClient(
+		"http://127.0.0.1:8080/mcp",
+		mcp.WithAllowInsecureLoopback(true),
+		mcp.WithHTTPClient(srv.Client()),
+		mcp.WithAgentProfileURL("http://127.0.0.1:9090/.well-known/ucp"),
+		mcp.WithSigningKey("loop-k1", priv),
+	)
+	if err != nil {
+		t.Fatalf("NewClient(loopback): %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	tools, err := client.ListTools(t.Context())
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if len(tools) != 5 {
+		t.Fatalf("partial checkout-only tools/list count = %d, want 5", len(tools))
+	}
+	var sawCompleteAP2Hint bool
+	for _, tool := range tools {
+		if tool.Name == mcp.ToolCompleteCheckout && strings.Contains(string(tool.InputSchema), `"ap2"`) {
+			sawCompleteAP2Hint = true
+		}
+	}
+	if !sawCompleteAP2Hint {
+		t.Fatal("expected ap2 hint in complete_checkout InputSchema")
+	}
+
+	// Direct JSON-RPC tools/call verifies Content is omitted while StructuredContent is present.
+	rawCallReq, _ := http.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		"http://127.0.0.1:8080/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD"}}}`),
+	)
+	rawCallReq.Host = "127.0.0.1:8080"
+	rawCallReq.Header.Set("Content-Type", "application/json")
+	rawCallReq.Header.Set("Accept", "application/json, text/event-stream")
+	rawCallReq.Header.Set("UCP-Agent", `profile="http://127.0.0.1:9090/.well-known/ucp"`)
+	if err := signing.SignRequest(rawCallReq, signing.SignOptions{KeyID: "loop-k1", PrivateKey: priv}); err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+	rawCallResp, err := srv.Client().Do(rawCallReq)
+	if err != nil {
+		t.Fatalf("Do(tools/call): %v", err)
+	}
+	var rawRPC mcp.RPCResponse
+	_ = json.NewDecoder(rawCallResp.Body).Decode(&rawRPC)
+	_ = rawCallResp.Body.Close()
+	var callRes struct {
+		Content           []json.RawMessage `json:"content"`
+		StructuredContent json.RawMessage   `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(rawRPC.Result, &callRes); err != nil {
+		t.Fatalf("Unmarshal CallToolResult: %v", err)
+	}
+	if len(callRes.Content) != 0 || len(callRes.StructuredContent) == 0 {
+		t.Fatalf("expected omitted TextContent and non-empty StructuredContent, got %s", rawRPC.Result)
+	}
+
+	// Verify AP2 error code parity over MCP.
+	chkSvc.err = verify.ErrSignatureInvalid
+	if _, err := client.GetCheckout(t.Context(), "chk_1"); !errors.Is(err, transport.ErrUnauthorized) {
+		t.Fatalf("verify.ErrSignatureInvalid over MCP err = %v, want ErrUnauthorized (CodeAppUnauthorized)", err)
+	}
+	chkSvc.err = verify.ErrBudgetExceeded
+	if _, err := client.GetCheckout(t.Context(), "chk_1"); !errors.Is(err, transport.ErrInvalidRequest) {
+		t.Fatalf("verify.ErrBudgetExceeded over MCP err = %v, want ErrInvalidRequest (CodeInvalidParams)", err)
+	}
+	chkSvc.err = transport.ErrAP2SessionStateUnknown
+	if _, err := client.GetCheckout(t.Context(), "chk_1"); !errors.Is(err, transport.ErrSessionLocked) {
+		t.Fatalf("ErrAP2SessionStateUnknown over MCP err = %v, want ErrSessionLocked (CodeAppSessionLock)", err)
+	}
+	chkSvc.err = transport.ErrCapacityExceeded
+	if _, err := client.GetCheckout(t.Context(), "chk_1"); !errors.Is(err, transport.ErrCapacityExceeded) {
+		t.Fatalf("ErrCapacityExceeded over MCP err = %v, want ErrCapacityExceeded (CodeAppCapacityExceeded)", err)
+	}
+}
+
+func TestMCPProtocolServerLifecycleAndValidationEdgeCases(t *testing.T) {
+	// 1. Protocol helpers: RPCError.Error, ToolDefinitions, NewServer.
+	var nilRPC *mcp.RPCError
+	if nilRPC.Error() != "<nil>" {
+		t.Fatalf("nil RPCError = %q", nilRPC.Error())
+	}
+	rpcErr := &mcp.RPCError{Code: mcp.CodeAppBadRequest, Message: "card 4111-1111-1111-1111 failed"}
+	if strings.Contains(rpcErr.Error(), "4111-1111-1111-1111") {
+		t.Fatalf("RPCError leaked PAN: %q", rpcErr.Error())
+	}
+	if len(mcp.ToolDefinitions()) != 13 {
+		t.Fatalf("ToolDefinitions() len = %d, want 13", len(mcp.ToolDefinitions()))
+	}
+	if mcp.ToolDefinitionsForOperations(nil, false) != nil {
+		t.Fatal("ToolDefinitionsForOperations(nil) should be nil")
+	}
+
+	svc := &stubMCPMerchant{
+		items: []schema.CatalogItem{{ID: "sku_1", Title: "Beans", Price: schema.Money{Amount: 500, Currency: "USD"}}},
+		locs:  []schema.Location{{ID: "loc_1", Name: "Store", Address: schema.PostalAddress{Country: "US"}}},
+		carts: make(map[string]schema.Cart),
+		chks:  make(map[string]schema.Checkout),
+	}
+	wrapper := transport.NewServiceWrapper(svc, transport.WithRequireUCPAgent(false))
+	if mcp.NewServer(wrapper) == nil {
+		t.Fatal("NewServer returned nil")
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		// 2. Session TTL expiration, GET /mcp, DELETE edge cases, PUT 405, POST malformed JSON.
+		handler := mcp.NewHandler(
+			svc,
+			mcp.WithRequireSession(true),
+			mcp.WithMaxBodyBytes(1024),
+			mcp.WithSessionTimeout(5*time.Second),
+			mcp.WithLocalhostProtection(false),
+			mcp.WithWrapperOptions(transport.WithRequireUCPAgent(false), transport.WithClock(time.Now)),
+		)
+		srv := httptest.NewTestServer(t, handler)
+
+		client, err := mcp.NewClient(
+			"https://merchant.example/mcp",
+			mcp.WithHTTPClient(srv.Client()),
+			mcp.WithAllowPrivateNetworks(true),
+			mcp.WithNegotiatedVersion(schema.SpecVersion),
+			mcp.WithRetryBackoffs([]time.Duration{5 * time.Millisecond}),
+			mcp.WithRequestTimeout(2*time.Second),
+			mcp.WithEnableStandaloneSSE(false),
+			mcp.WithClock(time.Now),
+		)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		// Exercise SearchCatalogPage and SearchLocationsPage + client input validation.
+		catPage, err := client.SearchCatalogPage(t.Context(), &schema.CatalogSearchRequest{Limit: 1})
+		if err != nil || len(catPage.Items) != 1 {
+			t.Fatalf("SearchCatalogPage = (%+v, %v)", catPage, err)
+		}
+		locPage, err := client.SearchLocationsPage(t.Context(), &schema.LocationSearchRequest{})
+		if err != nil || len(locPage.Locations) != 1 {
+			t.Fatalf("SearchLocationsPage = (%+v, %v)", locPage, err)
+		}
+
+		sid := client.SessionID()
+
+		// GET /mcp with valid session delegates to stateless sdkHandler (returns 405 Method Not Allowed).
+		getReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://merchant.example/mcp", nil)
+		getReq.Header.Set(mcp.HeaderSessionID, sid)
+		getResp, err := srv.Client().Do(getReq)
+		if err != nil {
+			t.Fatalf("Do(GET /mcp): %v", err)
+		}
+		_ = getResp.Body.Close()
+		if getResp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("GET /mcp status = %d, want 405", getResp.StatusCode)
+		}
+
+		// GET /mcp with unknown session returns 404.
+		getBadReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://merchant.example/mcp", nil)
+		getBadReq.Header.Set(mcp.HeaderSessionID, "nonexistent")
+		getBadResp, _ := srv.Client().Do(getBadReq)
+		_ = getBadResp.Body.Close()
+		if getBadResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET /mcp(unknown sid) status = %d, want 404", getBadResp.StatusCode)
+		}
+
+		// PUT /mcp returns 405 with Allow header.
+		putReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, "https://merchant.example/mcp", nil)
+		putResp, _ := srv.Client().Do(putReq)
+		_ = putResp.Body.Close()
+		if putResp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("PUT /mcp status = %d, want 405", putResp.StatusCode)
+		}
+
+		// DELETE /mcp without session header -> 400; unknown session -> 404.
+		delNoSid, _ := http.NewRequestWithContext(t.Context(), http.MethodDelete, "https://merchant.example/mcp", nil)
+		delNoSidResp, _ := srv.Client().Do(delNoSid)
+		_ = delNoSidResp.Body.Close()
+		if delNoSidResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("DELETE(no sid) status = %d, want 400", delNoSidResp.StatusCode)
+		}
+		delUnknown, _ := http.NewRequestWithContext(t.Context(), http.MethodDelete, "https://merchant.example/mcp", nil)
+		delUnknown.Header.Set(mcp.HeaderSessionID, "unknown")
+		delUnknownResp, _ := srv.Client().Do(delUnknown)
+		_ = delUnknownResp.Body.Close()
+		if delUnknownResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("DELETE(unknown) status = %d, want 404", delUnknownResp.StatusCode)
+		}
+
+		// Malformed POST /mcp JSON -> 400 JSON-RPC ParseError, invalid envelope -> 400 InvalidRequest, oversized -> 413.
+		for _, tc := range []struct {
+			body   string
+			status int
+		}{
+			{"", http.StatusBadRequest},
+			{"{bad", http.StatusBadRequest},
+			{`{"jsonrpc":"1.0","id":1,"method":""}`, http.StatusBadRequest},
+			{strings.Repeat("x", 1100), http.StatusRequestEntityTooLarge},
+		} {
+			r, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://merchant.example/mcp", strings.NewReader(tc.body))
+			resp, _ := srv.Client().Do(r)
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.status {
+				t.Fatalf("POST(%q) status = %d, want %d", tc.body[:min(len(tc.body), 16)], resp.StatusCode, tc.status)
+			}
+		}
+
+		// Advance clock past 5s sessionTimeout -> session expires and returns ErrNotFound.
+		time.Sleep(6 * time.Second)
+		if _, err := client.ListTools(t.Context()); !errors.Is(err, transport.ErrNotFound) {
+			t.Fatalf("ListTools after TTL expiry err = %v, want ErrNotFound", err)
+		}
+
+		// Client argument validation checks.
+		if _, err := client.LookupCatalogItem(t.Context(), ""); !errors.Is(err, transport.ErrInvalidRequest) {
+			t.Fatalf("LookupCatalogItem('') err = %v", err)
+		}
+		if _, err := client.LookupLocation(t.Context(), ""); !errors.Is(err, transport.ErrInvalidRequest) {
+			t.Fatalf("LookupLocation('') err = %v", err)
+		}
+		if _, err := client.CreateCart(t.Context(), nil); !errors.Is(err, transport.ErrInvalidRequest) {
+			t.Fatalf("CreateCart(nil) err = %v", err)
+		}
+		if _, err := client.GetCart(t.Context(), ""); !errors.Is(err, transport.ErrInvalidRequest) {
+			t.Fatalf("GetCart('') err = %v", err)
+		}
+		if _, err := client.UpdateCart(t.Context(), "", nil); !errors.Is(err, transport.ErrInvalidRequest) {
+			t.Fatalf("UpdateCart('', nil) err = %v", err)
+		}
+		if _, err := client.CancelCart(t.Context(), ""); !errors.Is(err, transport.ErrInvalidRequest) {
+			t.Fatalf("CancelCart('') err = %v", err)
+		}
+		if _, err := client.CreateCheckout(t.Context(), nil); !errors.Is(err, transport.ErrInvalidRequest) {
+			t.Fatalf("CreateCheckout(nil) err = %v", err)
+		}
+		if _, err := client.GetCheckout(t.Context(), ""); !errors.Is(err, transport.ErrInvalidRequest) {
+			t.Fatalf("GetCheckout('') err = %v", err)
+		}
+		if _, err := client.UpdateCheckout(t.Context(), "", nil); !errors.Is(err, transport.ErrInvalidRequest) {
+			t.Fatalf("UpdateCheckout('', nil) err = %v", err)
+		}
+		if _, err := client.CompleteCheckout(t.Context(), "", nil); !errors.Is(err, transport.ErrInvalidRequest) {
+			t.Fatalf("CompleteCheckout('', nil) err = %v", err)
+		}
+		if _, err := client.CancelCheckout(t.Context(), ""); !errors.Is(err, transport.ErrInvalidRequest) {
+			t.Fatalf("CancelCheckout('') err = %v", err)
+		}
+
+		// DELETE when requireSession is false returns 204.
+		statelessHandler := mcp.NewHandler(svc, mcp.WithRequireSession(false), mcp.WithWrapperOptions(transport.WithRequireUCPAgent(false)))
+		statelessSrv := httptest.NewTestServer(t, statelessHandler)
+		delStateless, _ := http.NewRequestWithContext(t.Context(), http.MethodDelete, "https://merchant.example/mcp", nil)
+		delStatelessResp, err := statelessSrv.Client().Do(delStateless)
+		if err != nil {
+			t.Fatalf("Do(stateless DELETE): %v", err)
+		}
+		_ = delStatelessResp.Body.Close()
+		if delStatelessResp.StatusCode != http.StatusNoContent {
+			t.Fatalf("stateless DELETE status = %d, want 204", delStatelessResp.StatusCode)
+		}
+
+		// Signed GET /mcp with missing/invalid signatures returns 401.
+		signedHandler := mcp.NewHandler(svc, mcp.WithRequireSession(true), mcp.WithRequireSignatures(true), mcp.WithWrapperOptions(transport.WithRequireUCPAgent(false)))
+		signedSrv := httptest.NewTestServer(t, signedHandler)
+		unsignedGet, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://merchant.example/mcp", nil)
+		unsignedGetResp, _ := signedSrv.Client().Do(unsignedGet)
+		_ = unsignedGetResp.Body.Close()
+		if unsignedGetResp.StatusCode != http.StatusBadRequest && unsignedGetResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unsigned GET /mcp status = %d, want 400 or 401", unsignedGetResp.StatusCode)
+		}
+
+		// Text-only Content tool result (no StructuredContent) is decoded cleanly by mcp.Client.
+		textOnlySrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req mcp.RPCRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Method == mcp.MethodNotificationsInitialized {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if req.Method == mcp.MethodInitialize {
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"t","version":"1"}}}`)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"content":[{"type":"text","text":"{\"id\":\"loc_text\",\"name\":\"Text Store\",\"address\":{\"country\":\"US\"}}"}]}}`)
+		}))
+		textClient, err := mcp.NewClient("https://merchant.example/mcp", mcp.WithHTTPClient(textOnlySrv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient(textOnly): %v", err)
+		}
+		defer func() { _ = textClient.Close() }()
+		if loc, err := textClient.LookupLocation(t.Context(), "loc_text"); err != nil || loc.ID != "loc_text" {
+			t.Fatalf("text-only LookupLocation = (%+v, %v)", loc, err)
+		}
+
+		// Exercise dispatchTool invalid-argument and unknown-tool error branches via raw JSON-RPC calls.
+		rawClient := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "err-probe", Version: "1.0"}, nil)
+		rawSess, err := rawClient.Connect(t.Context(), &sdkmcp.StreamableClientTransport{
+			Endpoint:             "https://merchant.example/mcp",
+			HTTPClient:           statelessSrv.Client(),
+			DisableStandaloneSSE: true,
+		}, nil)
+		if err != nil {
+			t.Fatalf("rawClient.Connect: %v", err)
+		}
+		defer func() { _ = rawSess.Close() }()
+		for _, badCall := range []struct {
+			name string
+			args map[string]any
+		}{
+			{"unknown_tool", map[string]any{}},
+			{mcp.ToolLookupCatalogItem, map[string]any{}},
+			{mcp.ToolLookupLocation, map[string]any{"id": ""}},
+			{mcp.ToolGetCart, map[string]any{}},
+			{mcp.ToolUpdateCart, map[string]any{"id": "c1", "line_items": "bad"}},
+			{mcp.ToolCancelCart, map[string]any{}},
+			{mcp.ToolCreateCheckout, map[string]any{"currency": 123}},
+			{mcp.ToolGetCheckout, map[string]any{}},
+			{mcp.ToolUpdateCheckout, map[string]any{"id": "k1", "line_items": "bad"}},
+			{mcp.ToolCompleteCheckout, map[string]any{"id": "k1", "payment_data": "bad"}},
+			{mcp.ToolCancelCheckout, map[string]any{}},
+		} {
+			if _, cErr := rawSess.CallTool(t.Context(), &sdkmcp.CallToolParams{
+				Name:      badCall.name,
+				Arguments: badCall.args,
+			}); cErr == nil {
+				t.Fatalf("expected error for bad tool call %s(%v)", badCall.name, badCall.args)
+			}
+		}
+
+		// Test SearchLocations multi-page pagination & SSE recoverable decline telemetry.
+		var locCalls int
+		locPageSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var req mcp.RPCRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Method == mcp.MethodNotificationsInitialized {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			if req.Method == mcp.MethodInitialize {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"t","version":"1"}}}`)
+				return
+			}
+			if req.Method != mcp.MethodToolsCall {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{}}`)
+				return
+			}
+			locCalls++
+			if locCalls == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"content":[{"type":"text","text":"{\"locations\":[{\"id\":\"loc_p1\",\"name\":\"P1\",\"address\":{\"country\":\"US\"}}],\"next_cursor\":\"p2\"}"}],"structuredContent":{"locations":[{"id":"loc_p1","name":"P1","address":{"country":"US"}}],"next_cursor":"p2"}}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"structuredContent\":{\"locations\":[{\"id\":\"loc_p2\",\"name\":\"P2\",\"address\":{\"country\":\"US\"}}]}}}\n\n")
+		}))
+		locClient, err := mcp.NewClient("https://merchant.example/mcp", mcp.WithHTTPClient(locPageSrv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient(locPage): %v", err)
+		}
+		defer func() { _ = locClient.Close() }()
+		var locIDs []string
+		for l, lErr := range locClient.SearchLocations(t.Context(), &schema.LocationSearchRequest{Limit: 1}) {
+			if lErr != nil {
+				t.Fatalf("SearchLocations: %v", lErr)
+			}
+			locIDs = append(locIDs, l.ID)
+		}
+		if !slices.Equal(locIDs, []string{"loc_p1", "loc_p2"}) {
+			t.Fatalf("SearchLocations IDs = %v, want [loc_p1 loc_p2]", locIDs)
 		}
 	})
 }

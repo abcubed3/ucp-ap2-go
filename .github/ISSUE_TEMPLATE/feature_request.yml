@@ -1,0 +1,46 @@
+name: Feature Request
+description: Propose support for a UCP/AP2 specification capability, transport feature, or ergonomics improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template to request new protocol capabilities, specification updates, or SDK improvements in `ucp-ap2-go`.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem & Proposed Solution
+      description: Describe the use case, the gap in the current SDK, and the behavior or API you would like.
+    validations:
+      required: true
+
+  - type: input
+    id: spec-section
+    attributes:
+      label: Target UCP / AP2 Spec Section
+      description: Link or reference the UCP (`2026-08-25` or newer) or AP2 (`v0.2`) specification section, or relevant RFC.
+      placeholder: "e.g., UCP 2026-08-25 Checkout / AP2 v0.2 Autonomous Mandates / RFC 9421"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: persona
+    attributes:
+      label: Adopter Persona
+      description: Which primary adopter workflow does this target?
+      options:
+        - Gateway / reverse-proxy builder (`ucp/transport/proxy`, raw JSON / SSE, pluggable stores)
+        - Go merchant server developer (`CatalogService` / `LocationService` / `CartService` / `CheckoutService`)
+        - Go shopping agent / client developer (`ucp` client, `ap2` mandate issuance)
+        - Standalone AP2 verifier / A2A / x402 integrator (`ap2`)
+        - Observability & operations (`otel`, CI, conformance)
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives & Compatibility Notes
+      description: Any workarounds considered, multi-version compatibility considerations, or module boundary constraints (e.g., keeping `ap2` stdlib-only).

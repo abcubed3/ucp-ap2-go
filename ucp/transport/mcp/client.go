@@ -43,6 +43,18 @@ func WithAllowPrivateNetworks(allow bool) ClientOption {
 	return func(c *Client) { c.cfg.AllowPrivateNetworks = allow }
 }
 
+// WithAllowInsecureLoopback permits plain HTTP targets strictly on localhost,
+// 127.0.0.1, and [::1] for local development while keeping private networks blocked.
+func WithAllowInsecureLoopback(allow bool) ClientOption {
+	return func(c *Client) { c.cfg.AllowInsecureLoopback = allow }
+}
+
+// WithNegotiatedVersion attaches a negotiated UCP version hint to outbound
+// UCP-Agent headers and transport telemetry events.
+func WithNegotiatedVersion(version string) ClientOption {
+	return func(c *Client) { c.cfg.NegotiatedVersion = version }
+}
+
 // WithAgentProfileURL sets the agent profile URL sent in params._meta.ucp.profile
 // (and UCP-Agent header for RFC 9421 request signing).
 func WithAgentProfileURL(profileURL string) ClientOption {
@@ -130,25 +142,40 @@ type Client struct {
 var _ transport.CommerceClient = (*Client)(nil)
 
 // NewClient constructs a UCP MCP Streamable HTTP client bound to endpoint.
+// Any configured signer is eagerly validated to be ECDSA P-256.
 func NewClient(endpoint string, opts ...ClientOption) (*Client, error) {
-	u, err := discovery.ValidateEndpointURL(endpoint)
-	if err != nil {
-		return nil, fmt.Errorf("mcp: invalid endpoint %q: %w", endpoint, err)
-	}
-	c := &Client{
-		endpoint: u.String(),
-	}
+	c := &Client{}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
 	}
+	urlOpts := discovery.URLValidationOptions{
+		AllowInsecureLoopback: c.cfg.AllowInsecureLoopback,
+	}
+	u, err := discovery.ValidateEndpointURLWithOptions(endpoint, urlOpts)
+	if err != nil {
+		return nil, fmt.Errorf("mcp: invalid endpoint %q: %w", endpoint, err)
+	}
+	c.endpoint = u.String()
 	if c.cfg.AgentProfileURL != "" {
-		au, err := discovery.ValidateHTTPSURL(c.cfg.AgentProfileURL)
+		au, err := discovery.ValidateURLWithOptions(c.cfg.AgentProfileURL, urlOpts)
 		if err != nil {
 			return nil, fmt.Errorf("mcp: invalid agent profile URL %q: %w", c.cfg.AgentProfileURL, err)
 		}
 		c.cfg.AgentProfileURL = au.String()
+	}
+	if c.cfg.SigningSigner != nil {
+		cached, err := signing.ValidateP256Signer(c.cfg.SigningSigner)
+		if err != nil {
+			return nil, fmt.Errorf("mcp: invalid signer: %w", err)
+		}
+		c.cfg.SigningSigner = cached
+	}
+	if c.cfg.SigningKey != nil {
+		if _, err := signing.ValidateP256Signer(c.cfg.SigningKey); err != nil {
+			return nil, fmt.Errorf("mcp: invalid signing key: %w", err)
+		}
 	}
 	c.cfg.Normalize()
 
@@ -290,6 +317,18 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolDefinition, error) {
 	return out, nil
 }
 
+// SearchCatalogPage fetches a single page of catalog results via the search_catalog tool.
+func (c *Client) SearchCatalogPage(ctx context.Context, req *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error) {
+	if c == nil {
+		return nil, errors.New("mcp: nil client")
+	}
+	var curReq schema.CatalogSearchRequest
+	if req != nil {
+		curReq = *req
+	}
+	return callToolJSON[schema.CatalogSearchResponse](ctx, c, ToolSearchCatalog, &curReq, false)
+}
+
 // SearchCatalog iterates across paginated results via the search_catalog tool.
 func (c *Client) SearchCatalog(ctx context.Context, req *schema.CatalogSearchRequest) iter.Seq2[*schema.CatalogItem, error] {
 	return func(yield func(*schema.CatalogItem, error) bool) {
@@ -302,7 +341,7 @@ func (c *Client) SearchCatalog(ctx context.Context, req *schema.CatalogSearchReq
 			seenCursors[curReq.Cursor] = struct{}{}
 		}
 		for range maxPaginationPages {
-			resp, err := callToolJSON[schema.CatalogSearchResponse](ctx, c, ToolSearchCatalog, &curReq, false)
+			resp, err := c.SearchCatalogPage(ctx, &curReq)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -333,6 +372,18 @@ func (c *Client) LookupCatalogItem(ctx context.Context, id string) (*schema.Cata
 	return callToolJSON[schema.CatalogItem](ctx, c, ToolLookupCatalogItem, map[string]string{"id": id}, false)
 }
 
+// SearchLocationsPage fetches a single page of location results via the search_locations tool.
+func (c *Client) SearchLocationsPage(ctx context.Context, req *schema.LocationSearchRequest) (*schema.LocationSearchResponse, error) {
+	if c == nil {
+		return nil, errors.New("mcp: nil client")
+	}
+	var curReq schema.LocationSearchRequest
+	if req != nil {
+		curReq = *req
+	}
+	return callToolJSON[schema.LocationSearchResponse](ctx, c, ToolSearchLocations, &curReq, false)
+}
+
 // SearchLocations iterates across paginated results via the search_locations tool.
 func (c *Client) SearchLocations(ctx context.Context, req *schema.LocationSearchRequest) iter.Seq2[*schema.Location, error] {
 	return func(yield func(*schema.Location, error) bool) {
@@ -345,7 +396,7 @@ func (c *Client) SearchLocations(ctx context.Context, req *schema.LocationSearch
 			seenCursors[curReq.Cursor] = struct{}{}
 		}
 		for range maxPaginationPages {
-			resp, err := callToolJSON[schema.LocationSearchResponse](ctx, c, ToolSearchLocations, &curReq, false)
+			resp, err := c.SearchLocationsPage(ctx, &curReq)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -412,6 +463,10 @@ func (c *Client) CancelCart(ctx context.Context, id string) (*schema.Cart, error
 	return callToolJSON[schema.Cart](ctx, c, ToolCancelCart, map[string]string{"id": id}, true)
 }
 
+func (c *Client) urlOpts() discovery.URLValidationOptions {
+	return discovery.URLValidationOptions{AllowInsecureLoopback: c.cfg.AllowInsecureLoopback}
+}
+
 // CreateCheckout invokes the create_checkout tool.
 func (c *Client) CreateCheckout(ctx context.Context, req *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
 	if req == nil {
@@ -421,7 +476,7 @@ func (c *Client) CreateCheckout(ctx context.Context, req *schema.CreateCheckoutR
 	if err != nil {
 		return nil, err
 	}
-	return transport.DecodeCheckoutResponse(raw)
+	return transport.DecodeCheckoutResponseWithOptions(raw, c.urlOpts())
 }
 
 // GetCheckout invokes the get_checkout tool.
@@ -433,7 +488,7 @@ func (c *Client) GetCheckout(ctx context.Context, id string) (*schema.Checkout, 
 	if err != nil {
 		return nil, err
 	}
-	return transport.DecodeCheckoutResponse(raw)
+	return transport.DecodeCheckoutResponseWithOptions(raw, c.urlOpts())
 }
 
 // UpdateCheckout invokes the update_checkout tool.
@@ -449,7 +504,7 @@ func (c *Client) UpdateCheckout(ctx context.Context, id string, req *schema.Upda
 	if err != nil {
 		return nil, err
 	}
-	return transport.DecodeCheckoutResponse(raw)
+	return transport.DecodeCheckoutResponseWithOptions(raw, c.urlOpts())
 }
 
 // CompleteCheckout invokes the complete_checkout tool.
@@ -468,7 +523,7 @@ func (c *Client) CompleteCheckout(ctx context.Context, id string, req *schema.Co
 	if err != nil {
 		return nil, err
 	}
-	return transport.DecodeCheckoutResponse(raw)
+	return transport.DecodeCheckoutResponseWithOptions(raw, c.urlOpts())
 }
 
 // CancelCheckout invokes the cancel_checkout tool.
@@ -480,7 +535,7 @@ func (c *Client) CancelCheckout(ctx context.Context, id string) (*schema.Checkou
 	if err != nil {
 		return nil, err
 	}
-	return transport.DecodeCheckoutResponse(raw)
+	return transport.DecodeCheckoutResponseWithOptions(raw, c.urlOpts())
 }
 
 func callToolJSON[T any](ctx context.Context, c *Client, toolName string, args any, mutating bool) (*T, error) {
@@ -488,7 +543,32 @@ func callToolJSON[T any](ctx context.Context, c *Client, toolName string, args a
 	if err != nil {
 		return nil, err
 	}
-	return transport.DecodeJSONOrRecoverable[T](raw)
+	return transport.DecodeJSONOrRecoverableWithOptions[T](raw, c.urlOpts())
+}
+
+type transportSpanStateKey struct{}
+
+type transportSpanState struct {
+	mu                 sync.Mutex
+	statusCode         int
+	recoverableDecline bool
+	declineCode        string
+	err                error
+}
+
+func (s *transportSpanState) record(status int, decl bool, declCode string, err error) {
+	s.mu.Lock()
+	if status != 0 {
+		s.statusCode = status
+	}
+	if decl {
+		s.recoverableDecline = true
+		s.declineCode = declCode
+	}
+	if err != nil {
+		s.err = err
+	}
+	s.mu.Unlock()
 }
 
 func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mutating bool) ([]byte, error) {
@@ -513,7 +593,27 @@ func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mut
 		}
 	}
 
-	var meta sdkmcp.Meta
+	start := c.cfg.Clock()
+	spanCtx, endSpan := telemetry.StartTransportCall(ctx, c.cfg.TelemetryHook, "client", string(transport.TransportMCP), toolName)
+	spanState := &transportSpanState{}
+	defer func() {
+		spanState.mu.Lock()
+		ev := telemetry.TransportEvent{
+			Role:               "client",
+			Transport:          string(transport.TransportMCP),
+			Operation:          toolName,
+			SpecVersion:        c.cfg.NegotiatedVersion,
+			StatusCode:         spanState.statusCode,
+			RecoverableDecline: spanState.recoverableDecline,
+			DeclineCode:        spanState.declineCode,
+			Duration:           c.cfg.Clock().Sub(start),
+			Err:                spanState.err,
+		}
+		spanState.mu.Unlock()
+		endSpan(ev)
+	}()
+
+	meta := sdkmcp.Meta{}
 	if c.cfg.AgentProfileURL != "" || idemKey != "" {
 		ucpMeta := make(map[string]any, 2)
 		if c.cfg.AgentProfileURL != "" {
@@ -522,28 +622,39 @@ func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mut
 		if idemKey != "" {
 			ucpMeta["idempotency_key"] = idemKey
 		}
-		meta = sdkmcp.Meta{"ucp": ucpMeta}
+		meta["ucp"] = ucpMeta
+	}
+	telemetry.InjectMeta(spanCtx, c.cfg.TelemetryHook, meta)
+	if len(meta) == 0 {
+		meta = nil
 	}
 
-	callCtx := context.WithValue(ctx, opNameContextKey{}, toolName)
+	callCtx := context.WithValue(spanCtx, opNameContextKey{}, toolName)
+	callCtx = context.WithValue(callCtx, transportSpanStateKey{}, spanState)
 	callRes, err := sess.CallTool(callCtx, &sdkmcp.CallToolParams{
 		Name:      toolName,
 		Arguments: json.RawMessage(rawArgs),
 		Meta:      meta,
 	})
 	if err != nil {
-		return nil, c.normalizeSDKError(sess, err)
+		normErr := c.normalizeSDKError(sess, err)
+		spanState.record(0, false, "", normErr)
+		return nil, normErr
 	}
 
 	payload := extractSDKToolPayload(callRes)
 	if callRes.IsError {
-		if rec, ok, recErr := transport.TryDecodeRecoverableError(payload); ok {
+		if rec, ok, recErr := transport.TryDecodeRecoverableErrorWithOptions(payload, c.urlOpts()); ok {
 			if recErr != nil {
+				spanState.record(0, false, "", recErr)
 				return nil, recErr
 			}
+			spanState.record(http.StatusOK, true, rec.Code, nil)
 			return nil, rec
 		}
-		return nil, transport.NewStatusError(http.StatusBadRequest, "mcp_tool_error", string(payload), transport.ErrInvalidRequest)
+		stErr := transport.NewStatusError(http.StatusBadRequest, "mcp_tool_error", string(payload), transport.ErrInvalidRequest)
+		spanState.record(http.StatusBadRequest, false, "", stErr)
+		return nil, stErr
 	}
 	return payload, nil
 }
@@ -660,16 +771,28 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 		opName = peekRPCMethod(reqBody, origReq.Method)
 	}
 
+	spanState, hasOuterSpan := ctx.Value(transportSpanStateKey{}).(*transportSpanState)
+	spanCtx := ctx
 	ev := telemetry.TransportEvent{
-		Role:      "client",
-		Transport: string(transport.TransportMCP),
-		Operation: opName,
+		Role:        "client",
+		Transport:   string(transport.TransportMCP),
+		Operation:   opName,
+		SpecVersion: rt.cfg.NegotiatedVersion,
+	}
+	var endSpan func(telemetry.TransportEvent)
+	if !hasOuterSpan {
+		spanCtx, endSpan = telemetry.StartTransportCall(ctx, rt.cfg.TelemetryHook, "client", string(transport.TransportMCP), opName)
 	}
 	defer func() {
-		ev.Duration = rt.cfg.Clock().Sub(start)
-		rt.cfg.TelemetryHook.OnTransportCall(ctx, ev)
+		if hasOuterSpan {
+			spanState.record(ev.StatusCode, ev.RecoverableDecline, ev.DeclineCode, ev.Err)
+		} else {
+			ev.Duration = rt.cfg.Clock().Sub(start)
+			endSpan(ev)
+		}
 	}()
 
+	urlOpts := discovery.URLValidationOptions{AllowInsecureLoopback: rt.cfg.AllowInsecureLoopback}
 	maxAttempts := 1 + len(rt.cfg.RetryBackoffs)
 	var (
 		lastResp *http.Response
@@ -677,15 +800,15 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 	)
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
+		if err := spanCtx.Err(); err != nil {
 			ev.Err = err
 			return nil, err
 		}
 
-		reqCtx := ctx
+		reqCtx := spanCtx
 		var cancel context.CancelFunc
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline && rt.cfg.RequestTimeout > 0 {
-			reqCtx, cancel = context.WithTimeout(ctx, rt.cfg.RequestTimeout)
+		if _, hasDeadline := spanCtx.Deadline(); !hasDeadline && rt.cfg.RequestTimeout > 0 {
+			reqCtx, cancel = context.WithTimeout(spanCtx, rt.cfg.RequestTimeout)
 		}
 
 		attemptReq := origReq.Clone(reqCtx)
@@ -702,7 +825,7 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 		}
 
 		if rt.cfg.AgentProfileURL != "" && attemptReq.Header.Get("UCP-Agent") == "" {
-			hdr, err := signing.FormatUCPAgent(rt.cfg.AgentProfileURL)
+			hdr, err := signing.FormatUCPAgentWithOptions(rt.cfg.AgentProfileURL, rt.cfg.NegotiatedVersion, rt.cfg.AllowInsecureLoopback)
 			if err != nil {
 				if cancel != nil {
 					cancel()
@@ -712,6 +835,7 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 			}
 			attemptReq.Header.Set("UCP-Agent", hdr)
 		}
+		telemetry.InjectHTTP(reqCtx, rt.cfg.TelemetryHook, attemptReq.Header)
 		if rt.cfg.SigningSigner != nil || rt.cfg.SigningKey != nil {
 			// Clear any previous signature headers before re-signing on retries.
 			attemptReq.Header.Del("Signature")
@@ -771,7 +895,7 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 
 		if !transport.IsRetryableStatus(resp.StatusCode) {
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				if ok, code := classifyMCPDeclineResponse(resp.Header.Get("Content-Type"), respBody); ok {
+				if ok, code := classifyMCPDeclineResponseWithOptions(resp.Header.Get("Content-Type"), respBody, urlOpts); ok {
 					ev.RecoverableDecline = true
 					ev.DeclineCode = code
 				}
@@ -790,7 +914,7 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 			if rt.cfg.JitterFunc != nil {
 				delay = rt.cfg.JitterFunc(delay)
 			}
-			if err := sleepWithContext(ctx, delay); err != nil {
+			if err := sleepWithContext(spanCtx, delay); err != nil {
 				ev.Err = err
 				return nil, err
 			}

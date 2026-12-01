@@ -1,0 +1,49 @@
+name: Upstream Conformance
+
+on:
+  pull_request:
+    paths:
+      - "ap2/**"
+      - "ucp/spec/**"
+      - "ucp/schema/**"
+      - "ucp/discovery/**"
+      - "ucp/signing/**"
+      - "ucp/negotiate/**"
+      - "ucp/transport/**"
+      - "ucp/ap2bridge/**"
+      - "ucp/webhooks/**"
+      - "ucp/ucpcheck/**"
+      - "ucp/testdata/**"
+      - "conformance/**"
+      - "scripts/run-upstream-conformance.sh"
+      - ".github/workflows/conformance.yml"
+  push:
+    tags:
+      - "ap2/v*"
+      - "ucp/v*"
+      - "otel/v*"
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    name: Bidirectional Upstream UCP & AP2 Conformance
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.27
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - name: Verify Docker is available
+        run: docker info
+
+      - name: Run containerized upstream conformance suite
+        run: ./scripts/run-upstream-conformance.sh

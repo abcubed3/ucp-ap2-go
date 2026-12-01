@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 )
@@ -154,6 +155,140 @@ func CloneExtensions(ext map[string]json.RawMessage) map[string]json.RawMessage 
 		out[k] = bytes.Clone(v)
 	}
 	return out
+}
+
+// ParseTopLevelEnvelope performs a shallow JSON object parse of raw, returning
+// top-level keys mapped to their raw JSON bytes without decoding nested values.
+func ParseTopLevelEnvelope(raw []byte) (map[string]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("schema: expected top-level JSON object")
+	}
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return nil, fmt.Errorf("schema: invalid top-level JSON object: %w", err)
+	}
+	if env == nil {
+		return nil, errors.New("schema: expected top-level JSON object")
+	}
+	return env, nil
+}
+
+// SpliceTopLevelFields applies top-level field removals and updates onto the
+// JSON object in raw while preserving the exact raw bytes of untouched fields.
+func SpliceTopLevelFields(raw []byte, updates map[string]json.RawMessage, removals ...string) ([]byte, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("schema: expected top-level JSON object")
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("schema: invalid top-level JSON object: %w", err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, errors.New("schema: expected top-level JSON object")
+	}
+
+	type kv struct {
+		key string
+		val json.RawMessage
+	}
+	entries := make([]kv, 0, 16)
+	indexByKey := make(map[string]int, 16)
+
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("schema: reading JSON object key: %w", err)
+		}
+		key, ok := kt.(string)
+		if !ok {
+			return nil, errors.New("schema: expected string JSON object key")
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, fmt.Errorf("schema: reading JSON value for %q: %w", key, err)
+		}
+		trimmedVal := bytes.TrimSpace(val)
+		if idx, exists := indexByKey[key]; exists {
+			entries[idx].val = trimmedVal
+		} else {
+			indexByKey[key] = len(entries)
+			entries = append(entries, kv{key: key, val: trimmedVal})
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, fmt.Errorf("schema: closing JSON object: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, errors.New("schema: trailing JSON data after object")
+	}
+
+	if len(updates) == 0 && len(removals) == 0 {
+		return bytes.Clone(raw), nil
+	}
+
+	validatedUpdates := make(map[string]json.RawMessage, len(updates))
+	for k, v := range updates {
+		tv := bytes.TrimSpace(v)
+		if len(tv) == 0 || !json.Valid(tv) {
+			return nil, fmt.Errorf("schema: invalid JSON for top-level field %q", k)
+		}
+		validatedUpdates[k] = tv
+	}
+
+	removeSet := make(map[string]struct{}, len(removals))
+	for _, r := range removals {
+		removeSet[r] = struct{}{}
+	}
+
+	kept := make([]kv, 0, len(entries)+len(validatedUpdates))
+	seen := make(map[string]bool, len(entries)+len(validatedUpdates))
+	for _, entry := range entries {
+		if newVal, hasUpdate := validatedUpdates[entry.key]; hasUpdate {
+			kept = append(kept, kv{key: entry.key, val: newVal})
+			seen[entry.key] = true
+			continue
+		}
+		if _, removed := removeSet[entry.key]; removed {
+			continue
+		}
+		kept = append(kept, entry)
+		seen[entry.key] = true
+	}
+
+	newKeys := make([]string, 0, len(validatedUpdates))
+	for k := range validatedUpdates {
+		if !seen[k] {
+			newKeys = append(newKeys, k)
+		}
+	}
+	slices.Sort(newKeys)
+	for _, k := range newKeys {
+		kept = append(kept, kv{key: k, val: validatedUpdates[k]})
+	}
+
+	var buf bytes.Buffer
+	buf.Grow(len(trimmed) + 64)
+	buf.WriteByte('{')
+	for i, entry := range kept {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		keyJSON, err := json.Marshal(entry.key)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(keyJSON)
+		buf.WriteByte(':')
+		buf.Write(entry.val)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
 }
 
 func validateKnownExtensions(ext map[string]json.RawMessage) error {

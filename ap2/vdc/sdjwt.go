@@ -2,6 +2,7 @@ package vdc
 
 import (
 	"bytes"
+	"cmp"
 	"crypto"
 	"crypto/hmac"
 	"crypto/rand"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 )
 
 const (
@@ -41,10 +43,27 @@ type IssueOptions struct {
 
 // KeyBindingOptions configures RFC 9901 Key Binding JWT attachment.
 type KeyBindingOptions struct {
-	Audience string
-	Nonce    string
-	IssuedAt int64
-	KeyID    string
+	Audience     string
+	Nonce        string
+	IssuedAt     int64
+	KeyID        string
+	HolderSigner crypto.Signer
+}
+
+// MandateIssueOptions configures typed AP2 mandate SD-JWT issuance via
+// [IssueOpenCheckoutMandate], [IssueOpenPaymentMandate],
+// [IssueClosedCheckoutMandate], and [IssueClosedPaymentMandate].
+type MandateIssueOptions struct {
+	Type                string
+	KeyID               string
+	IncludeJWK          bool
+	JTI                 string
+	Issuer              string
+	Subject             string
+	Audience            string
+	SelectivelyDisclose []string
+	CNF                 *JWK
+	KeyBinding          *KeyBindingOptions
 }
 
 // VerifySDJWTOptions configures RFC 9901 SD-JWT verification.
@@ -281,6 +300,137 @@ func AttachKeyBinding(sdJWT string, holderSigner crypto.Signer, opts KeyBindingO
 		return "", err
 	}
 	return sdJWT + kbJWT, nil
+}
+
+type mandateClaimMeta struct {
+	mandateID string
+	issuer    string
+	subject   string
+	issuedAt  int64
+	notBefore int64
+	expiresAt int64
+}
+
+// IssueOpenCheckoutMandate validates m, populates standard JWT registered
+// claims (jti, iat, nbf, exp, iss, sub, aud), issues an RFC 9901 SD-JWT signed
+// by signer, and attaches a kb+jwt signed by opts.KeyBinding.HolderSigner when
+// opts.KeyBinding is non-nil.
+func IssueOpenCheckoutMandate(signer crypto.Signer, m *mandate.OpenCheckoutMandate, opts MandateIssueOptions) (string, error) {
+	if err := m.Validate(); err != nil {
+		return "", err
+	}
+	return issueMandateSDJWT(signer, m, mandateClaimMeta{
+		mandateID: m.MandateID,
+		issuer:    m.Issuer,
+		subject:   m.Subject,
+		issuedAt:  m.IssuedAt,
+		notBefore: m.NotBefore,
+		expiresAt: m.ExpiresAt,
+	}, opts)
+}
+
+// IssueOpenPaymentMandate validates m, populates standard JWT registered
+// claims (jti, iat, nbf, exp, iss, sub, aud), issues an RFC 9901 SD-JWT signed
+// by signer, and attaches a kb+jwt signed by opts.KeyBinding.HolderSigner when
+// opts.KeyBinding is non-nil.
+func IssueOpenPaymentMandate(signer crypto.Signer, m *mandate.OpenPaymentMandate, opts MandateIssueOptions) (string, error) {
+	if err := m.Validate(); err != nil {
+		return "", err
+	}
+	return issueMandateSDJWT(signer, m, mandateClaimMeta{
+		mandateID: m.MandateID,
+		issuer:    m.Issuer,
+		subject:   m.Subject,
+		issuedAt:  m.IssuedAt,
+		notBefore: m.NotBefore,
+		expiresAt: m.ExpiresAt,
+	}, opts)
+}
+
+// IssueClosedCheckoutMandate validates m, populates standard JWT registered
+// claims (jti, iat, nbf, exp, iss, sub, aud), issues an RFC 9901 SD-JWT signed
+// by signer, and attaches a kb+jwt when opts.KeyBinding is non-nil.
+func IssueClosedCheckoutMandate(signer crypto.Signer, m *mandate.ClosedCheckoutMandate, opts MandateIssueOptions) (string, error) {
+	if err := m.Validate(); err != nil {
+		return "", err
+	}
+	return issueMandateSDJWT(signer, m, mandateClaimMeta{
+		mandateID: m.MandateID,
+		issuedAt:  m.IssuedAt,
+		notBefore: m.NotBefore,
+		expiresAt: m.ExpiresAt,
+	}, opts)
+}
+
+// IssueClosedPaymentMandate validates m, populates standard JWT registered
+// claims (jti, iat, nbf, exp, iss, sub, aud), issues an RFC 9901 SD-JWT signed
+// by signer, and attaches a kb+jwt when opts.KeyBinding is non-nil.
+func IssueClosedPaymentMandate(signer crypto.Signer, m *mandate.ClosedPaymentMandate, opts MandateIssueOptions) (string, error) {
+	if err := m.Validate(); err != nil {
+		return "", err
+	}
+	return issueMandateSDJWT(signer, m, mandateClaimMeta{
+		mandateID: m.MandateID,
+		issuedAt:  m.IssuedAt,
+		notBefore: m.NotBefore,
+		expiresAt: m.ExpiresAt,
+	}, opts)
+}
+
+func issueMandateSDJWT(signer crypto.Signer, m any, meta mandateClaimMeta, opts MandateIssueOptions) (string, error) {
+	if signer == nil {
+		return "", fmt.Errorf("%w: nil signer", ErrSignatureInvalid)
+	}
+	if opts.KeyBinding != nil && opts.KeyBinding.HolderSigner == nil {
+		return "", fmt.Errorf("%w: key binding options require HolderSigner", ErrMissingKeyBinding)
+	}
+
+	claims, err := ClaimsMap(m)
+	if err != nil {
+		return "", err
+	}
+	claims["jti"] = cmp.Or(opts.JTI, meta.mandateID)
+	if meta.issuedAt > 0 {
+		claims["iat"] = meta.issuedAt
+	}
+	if meta.notBefore > 0 {
+		claims["nbf"] = meta.notBefore
+	}
+	if meta.expiresAt > 0 {
+		claims["exp"] = meta.expiresAt
+	}
+	if iss := cmp.Or(opts.Issuer, meta.issuer); iss != "" {
+		claims["iss"] = iss
+	}
+	if sub := cmp.Or(opts.Subject, meta.subject); sub != "" {
+		claims["sub"] = sub
+	}
+	if opts.Audience != "" {
+		claims["aud"] = opts.Audience
+	}
+
+	cnf := opts.CNF
+	if cnf == nil && opts.KeyBinding != nil {
+		cnf, err = JWKFromPublicKey(opts.KeyBinding.HolderSigner.Public())
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid HolderSigner public key: %w", ErrCNFKeyMismatch, err)
+		}
+	}
+
+	sdJWT, err := IssueSDJWT(signer, claims, IssueOptions{
+		Type:                opts.Type,
+		KeyID:               opts.KeyID,
+		IncludeJWK:          opts.IncludeJWK,
+		SelectivelyDisclose: opts.SelectivelyDisclose,
+		CNF:                 cnf,
+	})
+	if err != nil {
+		return "", err
+	}
+	if opts.KeyBinding != nil {
+		return AttachKeyBinding(sdJWT, opts.KeyBinding.HolderSigner, *opts.KeyBinding)
+	}
+	return sdJWT, nil
 }
 
 // ParseAndVerifySDJWT verifies an RFC 9901 SD-JWT, validates all headers, signatures,

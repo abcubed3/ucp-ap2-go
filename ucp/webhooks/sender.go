@@ -56,6 +56,12 @@ func WithAllowPrivateNetworks(allow bool) SenderOption {
 	return func(s *Sender) { s.allowPrivate = allow }
 }
 
+// WithAllowInsecureLoopback permits plain HTTP targets strictly on localhost,
+// 127.0.0.1, and [::1] for local development while keeping private networks blocked.
+func WithAllowInsecureLoopback(allow bool) SenderOption {
+	return func(s *Sender) { s.allowLoopback = allow }
+}
+
 // WithClock overrides the clock used for timestamps, signatures, and telemetry.
 func WithClock(clock func() time.Time) SenderOption {
 	return func(s *Sender) {
@@ -107,6 +113,7 @@ type Sender struct {
 	customClient   *http.Client
 	client         *http.Client
 	allowPrivate   bool
+	allowLoopback  bool
 	clock          func() time.Time
 	hook           telemetry.Hook
 	maxAttempts    int
@@ -115,8 +122,9 @@ type Sender struct {
 	maxRespBytes   int64
 }
 
-// NewSender constructs a signed webhook [*Sender].
-func NewSender(opts ...SenderOption) *Sender {
+// NewSender constructs a signed webhook [*Sender], eagerly validating and
+// caching any configured P-256 signing key or [crypto.Signer].
+func NewSender(opts ...SenderOption) (*Sender, error) {
 	s := &Sender{
 		clock:          time.Now,
 		hook:           telemetry.Nop(),
@@ -130,8 +138,20 @@ func NewSender(opts ...SenderOption) *Sender {
 			opt(s)
 		}
 	}
-	s.client = transport.BuildSafeHTTPClient(s.customClient, s.allowPrivate)
-	return s
+	if s.signer != nil {
+		cached, err := signing.ValidateP256Signer(s.signer)
+		if err != nil {
+			return nil, fmt.Errorf("webhooks: invalid signer: %w", err)
+		}
+		s.signer = cached
+	}
+	if s.signingKey != nil {
+		if _, err := signing.ValidateP256Signer(s.signingKey); err != nil {
+			return nil, fmt.Errorf("webhooks: invalid signing key: %w", err)
+		}
+	}
+	s.client = transport.BuildSafeHTTPClientWithOptions(s.customClient, s.allowPrivate, s.allowLoopback)
+	return s, nil
 }
 
 // Deliver signs and POSTs event to targetURL, retrying on HTTP 429 and 5xx
@@ -144,7 +164,9 @@ func (s *Sender) Deliver(ctx context.Context, targetURL string, event Event) (*A
 	if (s.signingKey == nil && s.signer == nil) || s.keyID == "" {
 		return nil, fmt.Errorf("%w: signing key and keyID are required", ErrInvalidWebhookSignature)
 	}
-	u, err := discovery.ValidateHTTPSURL(targetURL)
+	u, err := discovery.ValidateURLWithOptions(targetURL, discovery.URLValidationOptions{
+		AllowInsecureLoopback: s.allowLoopback,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("webhooks: invalid target URL %q: %w", targetURL, err)
 	}
@@ -191,6 +213,7 @@ func (s *Sender) Deliver(ctx context.Context, targetURL string, event Event) (*A
 
 func (s *Sender) deliverOnce(ctx context.Context, target string, event Event, payload []byte, attempt int) (*Ack, bool, time.Duration, error) {
 	start := s.clock()
+	spanCtx, endSpan := telemetry.StartWebhook(ctx, s.hook, "outbound", event.EventType)
 	ev := telemetry.WebhookEvent{
 		Direction: "outbound",
 		EventID:   event.EventID,
@@ -199,13 +222,13 @@ func (s *Sender) deliverOnce(ctx context.Context, target string, event Event, pa
 	}
 	defer func() {
 		ev.Duration = s.clock().Sub(start)
-		s.hook.OnWebhook(ctx, ev)
+		endSpan(ev)
 	}()
 
-	reqCtx := ctx
+	reqCtx := spanCtx
 	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline && s.requestTimeout > 0 {
-		reqCtx, cancel = context.WithTimeout(ctx, s.requestTimeout)
+	if _, hasDeadline := spanCtx.Deadline(); !hasDeadline && s.requestTimeout > 0 {
+		reqCtx, cancel = context.WithTimeout(spanCtx, s.requestTimeout)
 	}
 	if cancel != nil {
 		defer cancel()
@@ -220,6 +243,7 @@ func (s *Sender) deliverOnce(ctx context.Context, target string, event Event, pa
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set(HeaderIdempotencyKey, event.EventID)
+	telemetry.InjectHTTP(reqCtx, s.hook, req.Header)
 
 	if err := signing.SignRequest(req, signing.SignOptions{
 		KeyID:             s.keyID,

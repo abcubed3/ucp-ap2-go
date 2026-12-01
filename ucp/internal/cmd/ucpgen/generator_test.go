@@ -1,22 +1,30 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 )
 
 func TestGenerateDeterministicOutput(t *testing.T) {
-	specDir := filepath.Join("..", "..", "..", "spec")
+	specDir := filepath.Join("..", "..", "..", "spec", "2026-08-25")
+	specRoot := filepath.Join("..", "..", "..", "spec")
 	out1 := t.TempDir()
 	out2 := t.TempDir()
 
-	if err := Generate(specDir, out1); err != nil {
-		t.Fatalf("first Generate() failed: %v", err)
+	if err := GenerateWithSpecRoot(specDir, specRoot, out1); err != nil {
+		t.Fatalf("first GenerateWithSpecRoot() failed: %v", err)
 	}
-	if err := Generate(specDir, out2); err != nil {
-		t.Fatalf("second Generate() failed: %v", err)
+	if err := GenerateWithSpecRoot(specDir, specRoot, out2); err != nil {
+		t.Fatalf("second GenerateWithSpecRoot() failed: %v", err)
 	}
 
 	entries, err := os.ReadDir(out1)
@@ -45,7 +53,126 @@ func TestGenerateDeterministicOutput(t *testing.T) {
 	}
 
 	schemaDir := filepath.Join("..", "..", "..", "schema")
+	if err := VerifyGeneratedMatchesDirWithSpecRoot(specDir, specRoot, schemaDir); err != nil {
+		t.Fatalf("VerifyGeneratedMatchesDirWithSpecRoot() failed: %v", err)
+	}
 	if err := VerifyGeneratedMatchesDir(specDir, schemaDir); err != nil {
 		t.Fatalf("VerifyGeneratedMatchesDir() failed: %v", err)
+	}
+}
+
+func TestGenerateFiltersLockFilesToSchemasOnly(t *testing.T) {
+	tmpRoot := t.TempDir()
+	v1Dir := filepath.Join(tmpRoot, "2026-08-25")
+	v2Dir := filepath.Join(tmpRoot, "2026-11-15")
+	if err := os.MkdirAll(filepath.Join(v1Dir, "schemas"), 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.MkdirAll(v2Dir, 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	sampleSchema := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$ref": "#/$defs/Widget",
+		"$defs": {
+			"Widget": {
+				"type": "object",
+				"required": ["id"],
+				"properties": {
+					"id": { "type": "string" }
+				}
+			}
+		}
+	}`)
+	sum := sha256.Sum256(sampleSchema)
+	if err := os.WriteFile(filepath.Join(v1Dir, "schemas", "widget.schema.json"), sampleSchema, 0o600); err != nil {
+		t.Fatalf("WriteFile schema: %v", err)
+	}
+
+	// Include a non-schema entry in lock.json; ucpgen must filter strictly to schemas/*.schema.json.
+	lockV1 := fmt.Sprintf(`{
+		"spec": "UCP",
+		"version": "2026-08-25",
+		"files": {
+			"schemas/widget.schema.json": { "sha256": %q },
+			"vectors/ignored.json": { "sha256": "deadbeef" }
+		}
+	}`, hex.EncodeToString(sum[:]))
+	if err := os.WriteFile(filepath.Join(v1Dir, "lock.json"), []byte(lockV1), 0o600); err != nil {
+		t.Fatalf("WriteFile lock.json: %v", err)
+	}
+	lockV2 := `{"spec":"UCP","version":"2026-11-15","files":{}}`
+	if err := os.WriteFile(filepath.Join(v2Dir, "lock.json"), []byte(lockV2), 0o600); err != nil {
+		t.Fatalf("WriteFile v2 lock.json: %v", err)
+	}
+
+	outDir := t.TempDir()
+	if err := GenerateWithSpecRoot(v1Dir, tmpRoot, outDir); err != nil {
+		t.Fatalf("GenerateWithSpecRoot() failed: %v", err)
+	}
+	verBytes, err := os.ReadFile(filepath.Join(outDir, "version_gen.go"))
+	if err != nil {
+		t.Fatalf("ReadFile version_gen.go: %v", err)
+	}
+	if !strings.Contains(string(verBytes), `"2026-08-25", "2026-11-15"`) {
+		t.Fatalf("version_gen.go missing discovered versions:\n%s", verBytes)
+	}
+
+	// Tampered schema checksum must still fail.
+	badLock := strings.Replace(lockV1, hex.EncodeToString(sum[:]), strings.Repeat("a", 64), 1)
+	if err := os.WriteFile(filepath.Join(v1Dir, "lock.json"), []byte(badLock), 0o600); err != nil {
+		t.Fatalf("WriteFile bad lock.json: %v", err)
+	}
+	if err := GenerateWithSpecRoot(v1Dir, tmpRoot, t.TempDir()); err == nil {
+		t.Fatal("expected GenerateWithSpecRoot to fail on SHA-256 mismatch")
+	}
+}
+
+func TestCheckoutMutationFreshnessAndDefensiveWireJSON(t *testing.T) {
+	wire := []byte(`{"id":"chk_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[],"com.vendor.note":"keep"}`)
+	var chk schema.Checkout
+	if err := json.Unmarshal(wire, &chk); err != nil {
+		t.Fatalf("Unmarshal Checkout: %v", err)
+	}
+	if !bytes.Equal(chk.WireJSON(), wire) {
+		t.Fatalf("WireJSON() = %s, want %s", chk.WireJSON(), wire)
+	}
+
+	// Mutating returned slice must not alter internal wireJSON.
+	gotSlice := chk.WireJSON()
+	gotSlice[0] = 'X'
+	if !bytes.Equal(chk.WireJSON(), wire) {
+		t.Fatal("mutating slice returned by WireJSON() mutated internal state")
+	}
+
+	// Mutating Checkout fields must serialize fresh JSON, not stale wireJSON.
+	chk.Status = "completed"
+	chk.Currency = "EUR"
+	marshaled, err := json.Marshal(chk)
+	if err != nil {
+		t.Fatalf("Marshal mutated Checkout: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(marshaled, &decoded); err != nil {
+		t.Fatalf("Unmarshal marshaled Checkout: %v", err)
+	}
+	if decoded["status"] != "completed" || decoded["currency"] != "EUR" {
+		t.Fatalf("Marshal emitted stale fields: %s", marshaled)
+	}
+	if decoded["com.vendor.note"] != "keep" {
+		t.Fatalf("Marshal dropped Extensions: %s", marshaled)
+	}
+
+	// SetWireJSON must clone caller input, and ClearWireJSON must reset to nil.
+	custom := []byte(`{"id":"chk_custom"}`)
+	chk.SetWireJSON(custom)
+	custom[2] = 'Z'
+	if string(chk.WireJSON()) != `{"id":"chk_custom"}` {
+		t.Fatalf("SetWireJSON did not clone caller slice: got %s", chk.WireJSON())
+	}
+	chk.ClearWireJSON()
+	if chk.WireJSON() != nil {
+		t.Fatalf("ClearWireJSON() left non-nil WireJSON: %v", chk.WireJSON())
 	}
 }

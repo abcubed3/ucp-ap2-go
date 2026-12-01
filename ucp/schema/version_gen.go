@@ -4,3 +4,6 @@ package schema
 
 // SpecVersion is the pinned UCP specification version for generated models.
 const SpecVersion = "2026-08-25"
+
+// SupportedSpecVersions lists all UCP specification versions discovered under spec-root.
+var SupportedSpecVersions = []string{"2026-08-25"}

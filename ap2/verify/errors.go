@@ -24,6 +24,8 @@ var (
 	ErrCNFKeyMismatch = errors.New("verify: cnf key mismatch")
 	// ErrCheckoutDigestMismatch indicates the checkout payload does not match ClosedCheckoutMandate.CheckoutHash.
 	ErrCheckoutDigestMismatch = errors.New("verify: checkout digest mismatch")
+	// ErrMissingCheckoutBinding indicates neither CheckoutPayload nor ExpectedCheckoutDigest + ExpectedTotal was supplied.
+	ErrMissingCheckoutBinding = fmt.Errorf("%w: missing checkout payload or expected checkout digest/total", ErrCheckoutDigestMismatch)
 	// ErrPaymentBindingMismatch indicates ClosedPaymentMandate does not bind cleanly to ClosedCheckoutMandate.
 	ErrPaymentBindingMismatch = errors.New("verify: payment binding mismatch")
 	// ErrBudgetExceeded indicates checkout total or payment amount exceeds delegated MaxAmount or currency.
@@ -77,6 +79,8 @@ func ErrorCode(err error) string {
 		return "expired"
 	case errors.Is(err, ErrNotYetValid):
 		return "not_yet_valid"
+	case errors.Is(err, ErrMissingCheckoutBinding):
+		return "missing_checkout_binding"
 	case errors.Is(err, ErrCheckoutDigestMismatch):
 		return "checkout_digest_mismatch"
 	case errors.Is(err, ErrPaymentBindingMismatch):

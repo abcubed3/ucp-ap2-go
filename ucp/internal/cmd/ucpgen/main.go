@@ -1,5 +1,5 @@
 // Command ucpgen generates deterministic Go domain structs and validators from
-// UCP 2026-08-25 JSON Schema snapshots and ucp-lock.json.
+// UCP JSON Schema snapshots and lock.json.
 package main
 
 import (
@@ -9,11 +9,12 @@ import (
 )
 
 func main() {
-	specDir := flag.String("spec", "../spec", "path to ucp spec directory containing ucp-lock.json and schemas/")
+	specDir := flag.String("spec", "../spec/2026-08-25", "path to versioned ucp spec directory containing lock.json and schemas/")
+	specRoot := flag.String("spec-root", "../spec", "path to ucp spec root directory containing versioned subdirectories")
 	outDir := flag.String("out", ".", "output directory for generated *_gen.go files")
 	flag.Parse()
 
-	if err := Generate(*specDir, *outDir); err != nil {
+	if err := GenerateWithSpecRoot(*specDir, *specRoot, *outDir); err != nil {
 		fmt.Fprintf(os.Stderr, "ucpgen: %v\n", err)
 		os.Exit(1)
 	}

@@ -6,6 +6,9 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"errors"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,7 +97,7 @@ func TestAP2AutonomousFlowRejectsTamperedA2APayload(t *testing.T) {
 		t.Fatalf("buildAgentClosedMandates: %v", err)
 	}
 
-	_, err = verify.VerifyAutonomous(verify.AutonomousInput{
+	_, err = verify.VerifyAutonomousContext(t.Context(), verify.AutonomousInput{
 		OpenCheckoutVDC:    openChk,
 		OpenPaymentVDC:     openPay,
 		ClosedCheckoutVDC:  closedChk,
@@ -109,6 +112,37 @@ func TestAP2AutonomousFlowRejectsTamperedA2APayload(t *testing.T) {
 		Clock: func() time.Time { return now.Add(time.Minute) },
 	})
 	if !errors.Is(err, verify.ErrCheckoutDigestMismatch) {
-		t.Fatalf("VerifyAutonomous(tampered) = %v, want ErrCheckoutDigestMismatch", err)
+		t.Fatalf("VerifyAutonomousContext(tampered) = %v, want ErrCheckoutDigestMismatch", err)
+	}
+}
+
+func TestAP2AutonomousFlowCLI(t *testing.T) {
+	t.Parallel()
+
+	bin := filepath.Join(t.TempDir(), "ap2-autonomous-flow")
+	buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", bin, ".")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+
+	runCmd := exec.CommandContext(t.Context(), bin)
+	out, err := runCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("CLI exited with error: %v\n%s", err, out)
+	}
+	got := string(out)
+	for _, want := range []string{
+		"AP2 v0.2 Autonomous Flow Verified:",
+		"mode=autonomous",
+		"merchant=merchant.example.com",
+		"checkout=chk_auto_001",
+		"amount=19900 USD",
+		"order=ord_auto_001",
+		"txn=txn_auto_001",
+		"status=captured",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("CLI output missing %q:\n%s", want, got)
+		}
 	}
 }
