@@ -12,13 +12,13 @@ Requires **Go 1.27+**. Install only the module(s) you need:
 
 ```sh
 # Standalone AP2 v0.2 mandates, verification, receipts, and A2A envelopes (stdlib-only)
-go get github.com/abcubed3/ucp-ap2-go/ap2@v0.1.1
+go get github.com/abcubed3/ucp-ap2-go/ap2@v0.1.3
 
 # Full UCP 2026-08-25 client, merchant server, REST/MCP/SSE reverse proxy, and AP2 bridge
-go get github.com/abcubed3/ucp-ap2-go/ucp@v0.1.1
+go get github.com/abcubed3/ucp-ap2-go/ucp@v0.1.3
 
 # Optional OpenTelemetry API adapters (lockstep version with ucp; zero otel/sdk dependency)
-go get github.com/abcubed3/ucp-ap2-go/otel@v0.1.1
+go get github.com/abcubed3/ucp-ap2-go/otel@v0.1.3
 ```
 
 ---
@@ -96,46 +96,19 @@ To run a self-contained AP2 `v0.2` Open-to-Closed mandate delegation, A2A `DataP
 
 ---
 
-## Versioning, Tagging & Releasing
-
-The root [VERSION](VERSION) file and [go.work](go.work) act as the single source of truth for module/Go versions across [Taskfile.yml](Taskfile.yml), [scripts/](scripts/), and [.github/workflows/](.github/workflows/). All `task` commands automatically default `VERSION` from `./VERSION` (override with `VERSION=v0.x.y`):
-
-```sh
-# 1. Inspect or bump ./VERSION, scaffold CHANGELOG.md from git commits, and run verification gates
-task version:show
-task release:prepare COMMIT=true    # bumps patch if current VERSION is tagged, updates CHANGELOG.md, runs release:verify
-
-# Or run individual steps manually:
-task version:bump                   # patch bump (or BUMP=minor|major, DRY_RUN=true)
-task version:set VERSION=v0.1.2
-task changelog:add                  # generates ## [0.1.2] section from commits since last tag
-task release:verify                 # schema codegen, standalone GOWORK=off isolation, race tests
-
-# 2. Add a standalone git tag or publish a full two-wave Go module release (ap2 -> ucp -> otel)
-task tag:add MOD=root PUSH=true
-task release:publish                # local via gh CLI
-task release:workflow               # or trigger .github/workflows/release.yml
-```
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/releasing.md](docs/releasing.md) for the two-wave dependency rules and `go.mod` `retract` runbook.
-
----
-
-## Documentation Index
+## Documentation
 
 - **Module Guides (`pkg.go.dev`):** [ap2/README.md](ap2/README.md) · [ucp/README.md](ucp/README.md) · [otel/README.md](otel/README.md)
-- **Architecture & Operations:**
-  - [docs/architecture.md](docs/architecture.md) — Module topology, inverted `EnvelopeEngine`, and multi-version `ucp/spec` + `VersionCodec`
-  - [docs/merchant-server-guide.md](docs/merchant-server-guide.md) — Partial-capability Go servers, `BuildMerchantProfile`, and `ap2bridge.WrapCheckoutService`
-  - [docs/gateway-proxy-guide.md](docs/gateway-proxy-guide.md) — `ucp/transport/proxy` HTTP/MCP/SSE gateway deployment, header rules, and multi-replica stores
-  - [docs/state-stores.md](docs/state-stores.md) — Five atomic store SPIs and Redis/PostgreSQL/Spanner invariants
-  - [docs/kms-signing.md](docs/kms-signing.md) — Cloud KMS/HSM curve rules, caching wrappers, and per-checkout QPS math
-  - [docs/releasing.md](docs/releasing.md) — Topological two-wave semver releases and `go.mod` `retract` runbook
+- **Guides:**
+  - [docs/merchant-server-guide.md](docs/merchant-server-guide.md) — Building a Go merchant server step by step
+  - [docs/gateway-proxy-guide.md](docs/gateway-proxy-guide.md) — Deploying a UCP + AP2 reverse-proxy gateway in front of non-Go backends
+  - [docs/state-stores.md](docs/state-stores.md) — Scaling across replicas with Redis, PostgreSQL, or Cloud Spanner
+  - [docs/kms-signing.md](docs/kms-signing.md) — Choosing signing keys, caching Cloud KMS signers, and sizing quota
 - **Governance & Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) · [Taskfile.yml](Taskfile.yml) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · [LICENSE](LICENSE)
 
 ---
 
-## Glossary
+## Concepts
 
 | Term | Meaning in `ucp-ap2-go` |
 | --- | --- |

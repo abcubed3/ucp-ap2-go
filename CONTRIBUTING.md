@@ -132,8 +132,10 @@ When updating schemas or conformance vectors:
 | `task release:workflow` | Dispatch [.github/workflows/release.yml](.github/workflows/release.yml) via `gh` |
 | `task release:github` | Create GitHub Releases from [CHANGELOG.md](CHANGELOG.md) for existing remote tags |
 
-> [!CAUTION]
-> **Never delete, overwrite, or force-push a published Go module tag** (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`). See [docs/releasing.md](docs/releasing.md) for the two-wave topological release procedure and `go.mod` `retract` runbook.
+### Release Order & Retractions
+
+1. **Two-wave tag order:** Publish `ap2/v0.x.y` first and wait for `proxy.golang.org` indexing, then tag `ucp/v0.x.y` (pinning `ap2`), wait for indexing, and tag `otel/v0.x.y` at the same semver (automated by `task release:publish` or `./scripts/release.sh`).
+2. **Retractions:** **Never delete, overwrite, or force-push a published Go module tag** (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`), because `sum.golang.org` caches immutable checksums. If a published version has a regression, fix it on `main`, add a `retract v0.x.y // reason` directive to the affected `go.mod` file(s), update `CHANGELOG.md`, and release a forward patch version.
 
 ---
 

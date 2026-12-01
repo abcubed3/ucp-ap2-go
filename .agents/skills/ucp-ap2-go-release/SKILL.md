@@ -20,7 +20,7 @@ Project-specific developer workflow for committing, verifying, versioning, taggi
   2. `ucp/v0.x.y` — requires `ap2 v0.x.y` and `github.com/modelcontextprotocol/go-sdk` only; **zero** `replace` directives.
   3. `otel/v0.x.y` — lockstep with `ucp`; requires `ap2 v0.x.y`, `ucp v0.x.y`, and OpenTelemetry APIs only; **zero** `go.opentelemetry.io/otel/sdk` and **zero** `replace` directives.
   4. `examples` — unpublished/untagged workspace module.
-- **Immutable Go tags**: **Never** delete, overwrite, or force-push published `ap2/v*`, `ucp/v*`, or `otel/v*` tags indexed on `proxy.golang.org` / `sum.golang.org`. Remediate regressions only with a forward patch release + `retract` directives (see [docs/releasing.md](../../../docs/releasing.md)).
+- **Immutable Go tags**: **Never** delete, overwrite, or force-push published `ap2/v*`, `ucp/v*`, or `otel/v*` tags indexed on `proxy.golang.org` / `sum.golang.org`. Remediate regressions only with a forward patch release + `retract` directives (see [CONTRIBUTING.md](../../../CONTRIBUTING.md#release-order--retractions)).
 
 ## Developer Commit Flow
 
@@ -33,6 +33,7 @@ Write commit subjects using Conventional Commits so `task changelog:add` classif
 | `refactor:`, `perf:`, `docs:`, `ci:`, `test:`, `chore:` | `### Changed` | `refactor(proxy): simplify header stripping` |
 
 Reserved prefixes filtered out automatically by `task changelog:add`:
+
 - `chore(ucp): pin ...` and `chore(otel): pin ...` (created by [scripts/release.sh](../../../scripts/release.sh) during Wave 2)
 - `chore(release): prepare ...` (created by `task release:prepare COMMIT=true`)
 
@@ -95,11 +96,14 @@ git push origin main
 Choose **one** of the two release paths:
 
 - **Path A — Local two-wave release (`scripts/release.sh` + `release:smoke` + `gh release create`):**
+
   ```sh
   task release:publish
   # Optional flags: DRAFT=true PRERELEASE=true
   ```
+
 - **Path B — GitHub Actions workflow ([.github/workflows/release.yml](../../../.github/workflows/release.yml)):**
+
   ```sh
   task release:workflow
   gh run watch
