@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/abcubed3/ucp-ap2-go/ap2 v0.1.3
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.0
 )
 
 require (
