@@ -546,6 +546,7 @@ tasks:
           "${MODULE_ROOT}/ap2@${VERSION}" \
           "${MODULE_ROOT}/ucp@${VERSION}" \
           "${MODULE_ROOT}/otel@${VERSION}"
+        GOWORK=off GOPROXY="${proxy_url},direct" go mod tidy
         GOWORK=off go build ./...
 
         mod_list="$(GOWORK=off go list -m all)"
