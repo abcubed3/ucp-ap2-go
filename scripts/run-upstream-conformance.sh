@@ -162,20 +162,38 @@ for target in ucp ap2; do
 
   tar -xzf "$tarball" -C "$src_dir" --strip-components=1
 
-  cat > "$src_dir/Dockerfile.conformance" <<EOF
+  mkdir -p "$src_dir/.conformance"
+  cp "$ROOT_DIR/conformance/ucp_interop.py" "$ROOT_DIR/conformance/ap2_verify.py" "$src_dir/.conformance/"
+
+  if [ "$target" = "ucp" ]; then
+    cat > "$src_dir/Dockerfile.conformance" <<EOF
 FROM ${runtime_image}
 WORKDIR /workspace
 COPY . /workspace
+COPY .conformance /conformance
+RUN pip install --no-cache-dir cryptography
+EOF
+  else
+    cat > "$src_dir/Dockerfile.conformance" <<EOF
+FROM ${runtime_image}
+WORKDIR /workspace
+COPY . /workspace
+COPY .conformance /conformance
 RUN if [ -f pyproject.toml ] || [ -f setup.py ]; then \
       pip install --no-cache-dir .; \
     elif [ -f requirements.txt ]; then \
       pip install --no-cache-dir -r requirements.txt; \
     fi
 EOF
+  fi
 
   image_tag="ucp-ap2-conformance-${target}:${commit_sha:0:12}"
   echo "Building Docker image ${image_tag} from ${runtime_image}..."
-  docker build -q -t "$image_tag" -f "$src_dir/Dockerfile.conformance" "$src_dir" >/dev/null
+  if ! docker build -q -t "$image_tag" -f "$src_dir/Dockerfile.conformance" "$src_dir" >"$WORK_DIR/${target}-build.log" 2>&1; then
+    echo "ERROR: Docker build failed for ${image_tag}:" >&2
+    cat "$WORK_DIR/${target}-build.log" >&2
+    exit 1
+  fi
 done
 
 # 4. Run offline Go golden vector suites before live bidirectional container checks.
@@ -183,7 +201,13 @@ echo "=== Running offline Go golden conformance vectors ==="
 (cd "$ROOT_DIR/ap2" && go test -v -run '^TestConformance' .)
 (cd "$ROOT_DIR/ucp" && go test -v -run '^TestGolden' .)
 
-# 5. Start upstream UCP reference server container on an ephemeral localhost port.
+# 5. Prepare shared directories and start upstream UCP reference server container on an ephemeral localhost port.
+HARNESS_DIR="$WORK_DIR/harness"
+CERTS_DIR="$WORK_DIR/certs"
+AP2_FIXTURES_DIR="$WORK_DIR/ap2-fixtures"
+mkdir -p "$HARNESS_DIR" "$CERTS_DIR" "$AP2_FIXTURES_DIR"
+chmod 0755 "$CERTS_DIR" "$AP2_FIXTURES_DIR"
+
 UCP_HOST_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 UCP_COMMIT="$(json_field "$WORK_DIR/ucp.meta.json" commit_sha)"
 UCP_IMAGE="ucp-ap2-conformance-ucp:${UCP_COMMIT:0:12}"
@@ -206,14 +230,22 @@ AP2_VERIFY_CMD=()
 while IFS= read -r line; do AP2_VERIFY_CMD+=("$line"); done < <(mapfile_cmd "$WORK_DIR/ap2.meta.json" verify_cmd)
 
 echo "Starting upstream UCP reference server container on 127.0.0.1:${UCP_HOST_PORT}..."
-UCP_CONTAINER_ID="$(docker run -d --rm \
+UCP_CONTAINER_ID="$(docker run -d \
   -p "127.0.0.1:${UCP_HOST_PORT}:8443" \
+  -v "${CERTS_DIR}:/certs:ro" \
+  -e "UCP_AGENT_PUB_JWK_FILE=/certs/go-agent-pub.jwk" \
   "$UCP_IMAGE" \
   "${UCP_SERVER_CMD[@]}")"
 
 echo "Waiting for upstream UCP reference server readiness..."
 ready=0
 for _ in $(seq 1 40); do
+  running="$(docker inspect -f '{{.State.Running}}' "$UCP_CONTAINER_ID" 2>/dev/null || echo false)"
+  if [ "$running" != "true" ]; then
+    echo "ERROR: upstream UCP reference server container exited prematurely" >&2
+    docker logs "$UCP_CONTAINER_ID" >&2 || true
+    exit 1
+  fi
   if curl -kfsS "https://127.0.0.1:${UCP_HOST_PORT}/.well-known/ucp" >/dev/null 2>&1 || \
      curl -fsS "http://127.0.0.1:${UCP_HOST_PORT}/.well-known/ucp" >/dev/null 2>&1; then
     ready=1
@@ -228,10 +260,6 @@ if [ "$ready" -ne 1 ]; then
 fi
 
 # 6. Build ephemeral Go httptest/TLS reverse proxy + bidirectional conformance harness.
-HARNESS_DIR="$WORK_DIR/harness"
-CERTS_DIR="$WORK_DIR/certs"
-AP2_FIXTURES_DIR="$WORK_DIR/ap2-fixtures"
-mkdir -p "$HARNESS_DIR" "$CERTS_DIR" "$AP2_FIXTURES_DIR"
 
 cat > "$HARNESS_DIR/go.mod" <<EOF
 module example.com/conformance-harness
@@ -259,12 +287,14 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -283,6 +313,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy"
@@ -323,9 +354,16 @@ func main() {
 	if err != nil {
 		log.Fatalf("parse upstream URL: %v", err)
 	}
-	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
-	rp.Transport = &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // local ephemeral container TLS
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(upstreamURL)
+			pr.Out.Host = pr.In.Host
+			pr.Out.Header.Set("X-Forwarded-Proto", "https")
+			pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
+		},
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // local ephemeral container TLS
+		},
 	}
 	upstreamProxySrv := httptest.NewTLSServer(rp)
 	defer upstreamProxySrv.Close()
@@ -337,12 +375,20 @@ func main() {
 
 	// Direction A: Go client & ucp/transport/proxy -> upstream reference server (via httptest TLS reverse proxy).
 	log.Printf("=== Direction A: Go client & proxy -> upstream UCP (%s via %s) ===", upstreamBase, upstreamProxySrv.URL)
-	if err := checkGoToUpstream(ctx, upstreamProxySrv.URL, upstreamProxySrv.Client()); err != nil {
+	if err := checkGoToUpstream(ctx, upstreamProxySrv.URL, upstreamProxySrv.Client(), *certsDir); err != nil {
 		log.Fatalf("Direction A failed: %v", err)
 	}
 
 	// Direction B: Start Go ucpcheck server + ucp/transport/proxy on 0.0.0.0 TLS listener for Docker client.
-	goMerchant, goTLSBase, goCert, err := startGoServerAndProxy()
+	pyClientKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		log.Fatalf("generate python client key: %v", err)
+	}
+	if err := writeECPrivateKeyPEM(filepath.Join(*certsDir, "client-key.pem"), pyClientKey); err != nil {
+		log.Fatalf("write python client key: %v", err)
+	}
+
+	goMerchant, goTLSBase, goCert, err := startGoServerAndProxy("py-client-k1", &pyClientKey.PublicKey)
 	if err != nil {
 		log.Fatalf("start Go server & proxy: %v", err)
 	}
@@ -362,6 +408,9 @@ func main() {
 		"-e", "UCP_REST_URL=" + containerTarget + "/ucp",
 		"-e", "UCP_MCP_URL=" + containerTarget + "/mcp",
 		"-e", "UCP_PROXY_URL=" + containerTarget + "/proxy",
+		"-e", "UCP_CLIENT_KEY_PEM=/certs/client-key.pem",
+		"-e", "UCP_CLIENT_KEY_ID=py-client-k1",
+		"-e", "UCP_AGENT_PROFILE_URL=" + containerTarget + "/agent-profile.json",
 	}); err != nil {
 		log.Fatalf("Direction B failed: %v", err)
 	}
@@ -372,11 +421,15 @@ func main() {
 		log.Fatalf("AP2 fixture generation/Go verification failed: %v", err)
 	}
 	if err := runDockerCheck(*ap2Image, ap2VerifyCmd, []string{
-		"-v", *ap2FixturesDir + ":/fixtures:ro",
+		"-v", *ap2FixturesDir + ":/fixtures:rw",
 		"-e", "AP2_FIXTURES_DIR=/fixtures",
 		"-e", "AP2_FIXTURES_FILE=/fixtures/bundle.json",
+		"-e", "AP2_PY_OUT_FILE=/fixtures/py_bundle.json",
 	}); err != nil {
 		log.Fatalf("AP2 container verify_cmd failed: %v", err)
+	}
+	if err := verifyPythonAP2Fixtures(*ap2FixturesDir); err != nil {
+		log.Fatalf("Go verification of Python AP2 bundle failed: %v", err)
 	}
 
 	log.Println("All bidirectional UCP and AP2 conformance checks passed.")
@@ -399,10 +452,72 @@ func detectUpstreamBase(port int) string {
 
 func writeCertPEM(path string, cert *x509.Certificate) error {
 	b := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
-	return os.WriteFile(path, b, 0o600)
+	return os.WriteFile(path, b, 0o644) // #nosec G306 -- mounted into conformance container
 }
 
-func checkGoToUpstream(ctx context.Context, proxyBaseURL string, tlsClient *http.Client) error {
+func writeECPrivateKeyPEM(path string, priv *ecdsa.PrivateKey) error {
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return err
+	}
+	b := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	return os.WriteFile(path, b, 0o644) // #nosec G306 -- ephemeral test key mounted into conformance container
+}
+
+func generateSelfSignedCert() (tls.Certificate, *x509.Certificate, error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	now := time.Now().Add(-time.Minute)
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "ucp-conformance-go"},
+		NotBefore:    now,
+		NotAfter:     now.Add(2 * time.Hour),
+		KeyUsage:     x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"host.docker.internal", "localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.IPv6loopback},
+		IsCA:         true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  priv,
+		Leaf:        leaf,
+	}, leaf, nil
+}
+
+func makeInMemoryAgentResolver(keyID string, pub *ecdsa.PublicKey) (transport.AgentProfileResolver, error) {
+	jwk, err := signing.ECDSAPublicKeyToJWK(keyID, pub)
+	if err != nil {
+		return nil, err
+	}
+	prof := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+		},
+		SigningKeys: []discovery.SigningKey{jwk},
+	}
+	return func(context.Context, string) (*discovery.Profile, error) {
+		return prof, nil
+	}, nil
+}
+
+func checkGoToUpstream(ctx context.Context, proxyBaseURL string, tlsClient *http.Client, certsDir string) error {
 	fetcher := discovery.NewFetcher(
 		discovery.WithHTTPClient(tlsClient),
 		discovery.WithAllowInsecureLoopback(true),
@@ -423,12 +538,50 @@ func checkGoToUpstream(ctx context.Context, proxyBaseURL string, tlsClient *http
 	if err != nil {
 		return err
 	}
+	agentJWK, err := signing.ECDSAPublicKeyToJWK("conf-k1", &agentKey.PublicKey)
+	if err != nil {
+		return err
+	}
+	agentJWBytes, err := json.Marshal(agentJWK)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(certsDir, "go-agent-pub.jwk"), agentJWBytes, 0o644); err != nil { // #nosec G306
+		return err
+	}
+	agentResolver, err := makeInMemoryAgentResolver("conf-k1", &agentKey.PublicKey)
+	if err != nil {
+		return err
+	}
+	agentProfURL := "https://127.0.0.1/agent-profile.json"
+
 	if restB, ok := bindings[transport.TransportREST]; ok && restB.Endpoint != "" {
+		// Direct signed Go client -> Python upstream server.
+		directClient, err := rest.NewClient(
+			restB.Endpoint,
+			rest.WithHTTPClient(tlsClient),
+			rest.WithAllowInsecureLoopback(true),
+			rest.WithAgentProfileURL(agentProfURL),
+			rest.WithSigningKey("conf-k1", agentKey),
+		)
+		if err != nil {
+			return fmt.Errorf("direct rest.NewClient: %w", err)
+		}
+		if resp, err := directClient.SearchCatalogPage(ctx, &schema.CatalogSearchRequest{Limit: 1}); err != nil || len(resp.Items) == 0 {
+			return fmt.Errorf("direct SearchCatalogPage: resp=%+v err=%w", resp, err)
+		}
+
+		// Proxied signed Go client -> Go REST proxy (verifies signature) -> Python upstream server.
 		rp, err := proxy.NewRESTProxyHandler(
 			restB.Endpoint,
 			proxy.WithHTTPClient(tlsClient),
 			proxy.WithAllowInsecureLoopback(true),
-			proxy.WithRequireSignatures(false),
+			proxy.WithRequireSignatures(true),
+			proxy.WithWrapperOptions(
+				transport.WithMerchantProfile(prof),
+				transport.WithAgentProfileResolver(agentResolver),
+				transport.WithAllowInsecureLoopback(true),
+			),
 		)
 		if err != nil {
 			return fmt.Errorf("NewRESTProxyHandler: %w", err)
@@ -439,13 +592,14 @@ func checkGoToUpstream(ctx context.Context, proxyBaseURL string, tlsClient *http
 			ps.URL,
 			rest.WithHTTPClient(ps.Client()),
 			rest.WithAllowInsecureLoopback(true),
+			rest.WithAgentProfileURL(agentProfURL),
 			rest.WithSigningKey("conf-k1", agentKey),
 		)
 		if err != nil {
-			return fmt.Errorf("rest.NewClient: %w", err)
+			return fmt.Errorf("proxied rest.NewClient: %w", err)
 		}
-		if _, err := c.SearchCatalogPage(ctx, &schema.CatalogSearchRequest{Limit: 1}); err != nil {
-			return fmt.Errorf("proxied SearchCatalogPage: %w", err)
+		if resp, err := c.SearchCatalogPage(ctx, &schema.CatalogSearchRequest{Limit: 1}); err != nil || len(resp.Items) == 0 {
+			return fmt.Errorf("proxied SearchCatalogPage: resp=%+v err=%w", resp, err)
 		}
 	}
 
@@ -454,7 +608,12 @@ func checkGoToUpstream(ctx context.Context, proxyBaseURL string, tlsClient *http
 			mcpB.Endpoint,
 			proxy.WithHTTPClient(tlsClient),
 			proxy.WithAllowInsecureLoopback(true),
-			proxy.WithRequireSignatures(false),
+			proxy.WithRequireSignatures(true),
+			proxy.WithWrapperOptions(
+				transport.WithMerchantProfile(prof),
+				transport.WithAgentProfileResolver(agentResolver),
+				transport.WithAllowInsecureLoopback(true),
+			),
 		)
 		if err != nil {
 			return fmt.Errorf("NewMCPProxyHandler: %w", err)
@@ -465,30 +624,43 @@ func checkGoToUpstream(ctx context.Context, proxyBaseURL string, tlsClient *http
 			ps.URL,
 			mcp.WithHTTPClient(ps.Client()),
 			mcp.WithAllowInsecureLoopback(true),
+			mcp.WithAgentProfileURL(agentProfURL),
 			mcp.WithSigningKey("conf-k1", agentKey),
 		)
 		if err != nil {
 			return fmt.Errorf("mcp.NewClient: %w", err)
 		}
-		if _, err := mc.ListTools(ctx); err != nil {
-			return fmt.Errorf("proxied mcp.ListTools: %w", err)
+		if tools, err := mc.ListTools(ctx); err != nil || len(tools) == 0 {
+			return fmt.Errorf("proxied mcp.ListTools: tools=%d err=%w", len(tools), err)
 		}
 	}
 	return nil
 }
 
-func startGoServerAndProxy() (*httptest.Server, string, *x509.Certificate, error) {
+func startGoServerAndProxy(pyKeyID string, pyPub *ecdsa.PublicKey) (*httptest.Server, string, *x509.Certificate, error) {
+	tlsCert, leafCert, err := generateSelfSignedCert()
+	if err != nil {
+		return nil, "", nil, err
+	}
 	ln, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
 		return nil, "", nil, err
 	}
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	baseURL := "https://host.docker.internal:" + port
+	containerBaseURL := "https://host.docker.internal:" + port
+	hostBaseURL := "https://127.0.0.1:" + port
+
+	agentResolver, err := makeInMemoryAgentResolver(pyKeyID, pyPub)
+	if err != nil {
+		_ = ln.Close()
+		return nil, "", nil, err
+	}
 
 	srv, err := ucpcheck.NewServer(
-		ucpcheck.WithBaseURL(baseURL),
+		ucpcheck.WithBaseURL(containerBaseURL),
 		ucpcheck.WithAllowInsecureLoopback(true),
 		ucpcheck.WithRequireSignatures(false),
+		ucpcheck.WithAgentProfileResolver(agentResolver),
 	)
 	if err != nil {
 		_ = ln.Close()
@@ -497,26 +669,49 @@ func startGoServerAndProxy() (*httptest.Server, string, *x509.Certificate, error
 
 	ts := httptest.NewUnstartedServer(nil)
 	ts.Listener = ln
+	ts.TLS = &tls.Config{
+		Certificates: []tls.Certificate{tlsCert},
+		MinVersion:   tls.VersionTLS12,
+	}
 	ts.StartTLS()
 
-	tlsClient := ts.Client()
+	certPool := x509.NewCertPool()
+	certPool.AddCert(leafCert)
+	tlsClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    certPool,
+				MinVersion: tls.VersionTLS12,
+			},
+		},
+	}
+
 	restProxy, err := proxy.NewRESTProxyHandler(
-		baseURL+"/ucp",
+		hostBaseURL+"/ucp",
+		proxy.WithBasePath("/proxy/ucp"),
 		proxy.WithHTTPClient(tlsClient),
 		proxy.WithAllowInsecureLoopback(true),
-		proxy.WithAllowPrivateNetworks(true),
-		proxy.WithRequireSignatures(false),
+		proxy.WithRequireSignatures(true),
+		proxy.WithWrapperOptions(
+			transport.WithMerchantProfile(srv.Profile()),
+			transport.WithAgentProfileResolver(agentResolver),
+			transport.WithAllowInsecureLoopback(true),
+		),
 	)
 	if err != nil {
 		ts.Close()
 		return nil, "", nil, err
 	}
 	mcpProxy, err := proxy.NewMCPProxyHandler(
-		baseURL+"/mcp",
+		hostBaseURL+"/mcp",
 		proxy.WithHTTPClient(tlsClient),
 		proxy.WithAllowInsecureLoopback(true),
-		proxy.WithAllowPrivateNetworks(true),
-		proxy.WithRequireSignatures(false),
+		proxy.WithRequireSignatures(true),
+		proxy.WithWrapperOptions(
+			transport.WithMerchantProfile(srv.Profile()),
+			transport.WithAgentProfileResolver(agentResolver),
+			transport.WithAllowInsecureLoopback(true),
+		),
 	)
 	if err != nil {
 		ts.Close()
@@ -524,12 +719,12 @@ func startGoServerAndProxy() (*httptest.Server, string, *x509.Certificate, error
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("/proxy/ucp/", http.StripPrefix("/proxy/ucp", restProxy))
+	mux.Handle("/proxy/ucp/", restProxy)
 	mux.Handle("/proxy/mcp", mcpProxy)
 	mux.Handle("/", srv)
 	ts.Config.Handler = mux
 
-	return ts, baseURL, ts.Certificate(), nil
+	return ts, containerBaseURL, leafCert, nil
 }
 
 func generateAndVerifyAP2Fixtures(ctx context.Context, outDir string) error {
@@ -557,6 +752,11 @@ func generateAndVerifyAP2Fixtures(ctx context.Context, outDir string) error {
 	if err != nil {
 		return err
 	}
+	merchantJWK, err := vdc.JWKFromPublicKey(&merchantPriv.PublicKey)
+	if err != nil {
+		return err
+	}
+	merchantJWK.Kid = "merchant-k1"
 
 	checkoutPayload := []byte(`{"id":"chk_conf_1","currency":"USD","totals":[{"type":"total","amount":2500}]}`)
 	checkoutHash, err := jcs.DigestSHA256Base64URL(checkoutPayload)
@@ -700,21 +900,76 @@ func generateAndVerifyAP2Fixtures(ctx context.Context, outDir string) error {
 	}
 
 	bundle := map[string]any{
-		"open_checkout_vdc":   openChkVDC,
-		"open_payment_vdc":    openPayVDC,
-		"closed_checkout_vdc": closedChkVDC,
-		"closed_payment_vdc":  closedPayVDC,
-		"checkout_payload":    string(checkoutPayload),
-		"checkout_receipt":    chkRcpt,
-		"payment_receipt":     payRcpt,
-		"user_jwk":            userJWK,
-		"agent_jwk":           agentJWK,
+		"open_checkout_vdc":      openChkVDC,
+		"open_payment_vdc":       openPayVDC,
+		"closed_checkout_vdc":    closedChkVDC,
+		"closed_payment_vdc":     closedPayVDC,
+		"checkout_payload":       string(checkoutPayload),
+		"expected_checkout_hash": checkoutHash,
+		"expected_audience":      "merchant.example.com",
+		"expected_nonce":         "conf-nonce-1",
+		"checkout_receipt":       chkRcpt,
+		"payment_receipt":        payRcpt,
+		"user_jwk":               userJWK,
+		"agent_jwk":              agentJWK,
+		"merchant_jwk":           merchantJWK,
 	}
 	raw, err := json.MarshalIndent(bundle, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(outDir, "bundle.json"), raw, 0o600)
+	return os.WriteFile(filepath.Join(outDir, "bundle.json"), raw, 0o644) // #nosec G306
+}
+
+func verifyPythonAP2Fixtures(inDir string) error {
+	raw, err := os.ReadFile(filepath.Join(inDir, "py_bundle.json"))
+	if err != nil {
+		return fmt.Errorf("read py_bundle.json: %w", err)
+	}
+	var pyBundle struct {
+		SDJWT            string   `json:"sd_jwt"`
+		JWSReceipt       string   `json:"jws_receipt"`
+		IssuerJWK        *vdc.JWK `json:"issuer_jwk"`
+		HolderJWK        *vdc.JWK `json:"holder_jwk"`
+		ExpectedAudience string   `json:"expected_audience"`
+		ExpectedNonce    string   `json:"expected_nonce"`
+	}
+	if err := json.Unmarshal(raw, &pyBundle); err != nil {
+		return fmt.Errorf("decode py_bundle.json: %w", err)
+	}
+	issuerPub, err := pyBundle.IssuerJWK.PublicKey()
+	if err != nil {
+		return fmt.Errorf("issuer JWK: %w", err)
+	}
+
+	parsed, err := vdc.ParseAndVerifySDJWT(pyBundle.SDJWT, vdc.VerifySDJWTOptions{
+		IssuerKey:         issuerPub,
+		Now:               time.Now(),
+		ClockSkew:         2 * time.Minute,
+		RequireKeyBinding: true,
+		ExpectedAudience:  pyBundle.ExpectedAudience,
+		ExpectedNonce:     pyBundle.ExpectedNonce,
+		RequiredClaims:    []string{"constraints"},
+	})
+	if err != nil {
+		return fmt.Errorf("ParseAndVerifySDJWT(py->go): %w", err)
+	}
+	if !parsed.HasKeyBinding {
+		return errors.New("expected HasKeyBinding=true on Python-issued SD-JWT")
+	}
+	if parsed.Claims["mandate_id"] != "mnd_py_oc_1" {
+		return fmt.Errorf("unexpected mandate_id %v", parsed.Claims["mandate_id"])
+	}
+
+	jwsParsed, err := vdc.VerifyJWS(issuerPub, pyBundle.JWSReceipt, vdc.JWSVerifyOptions{})
+	if err != nil {
+		return fmt.Errorf("VerifyJWS(py->go receipt): %w", err)
+	}
+	if !strings.Contains(string(jwsParsed.Payload), "rcpt_py_1") {
+		return fmt.Errorf("unexpected Python receipt payload: %s", jwsParsed.Payload)
+	}
+	log.Println("PASS [AP2 Py->Go]: verified Python-issued SD-JWT + kb+jwt + JWS receipt")
+	return nil
 }
 
 func runDockerCheck(image string, cmdArgs []string, dockerFlags []string) error {

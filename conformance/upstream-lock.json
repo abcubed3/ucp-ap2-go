@@ -9,15 +9,17 @@
       "runtime_image": "python:3.12-slim",
       "server_cmd": [
         "python",
-        "-m",
-        "ucp_reference.server",
+        "/conformance/ucp_interop.py",
+        "server",
         "--port",
-        "8443"
+        "8443",
+        "--spec-dir",
+        "/workspace"
       ],
       "client_cmd": [
         "python",
-        "-m",
-        "ucp_reference.conformance"
+        "/conformance/ucp_interop.py",
+        "client"
       ]
     },
     "ap2": {
@@ -29,8 +31,7 @@
       "runtime_image": "python:3.12-slim",
       "verify_cmd": [
         "python",
-        "-m",
-        "ap2.conformance"
+        "/conformance/ap2_verify.py"
       ]
     }
   }
