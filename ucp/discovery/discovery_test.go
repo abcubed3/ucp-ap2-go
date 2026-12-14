@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -691,6 +692,262 @@ func TestFetcherMaxConcurrentFetchesBoundedAndNegativeCacheIsolationSynctest(t *
 		}
 		if got := hook.events[beforeRetry].CacheOutcome; got != telemetry.CacheOutcomeError {
 			t.Fatalf("CacheOutcome after TTL expiry = %q, want %q", got, telemetry.CacheOutcomeError)
+		}
+	})
+}
+
+func TestParseCacheControlMaxAgeOverflowAndBounds(t *testing.T) {
+	maxDur := time.Duration(math.MaxInt64)
+	cases := []struct {
+		name      string
+		header    string
+		hasMaxAge bool
+		wantAge   time.Duration
+		noCache   bool
+		noStore   bool
+	}{
+		{
+			name:      "normal max-age",
+			header:    "public, max-age=60",
+			hasMaxAge: true,
+			wantAge:   60 * time.Second,
+		},
+		{
+			name:      "zero max-age",
+			header:    "max-age=0",
+			hasMaxAge: true,
+			wantAge:   0,
+		},
+		{
+			name:      "quoted max-age",
+			header:    `max-age="120"`,
+			hasMaxAge: true,
+			wantAge:   120 * time.Second,
+		},
+		{
+			name:      "max safe int64 seconds boundary",
+			header:    "max-age=9223372036",
+			hasMaxAge: true,
+			wantAge:   9223372036 * time.Second,
+		},
+		{
+			name:      "duration overflow boundary +1",
+			header:    "max-age=9223372037",
+			hasMaxAge: true,
+			wantAge:   maxDur,
+		},
+		{
+			name:      "duration overflow 10000000000",
+			header:    "max-age=10000000000",
+			hasMaxAge: true,
+			wantAge:   maxDur,
+		},
+		{
+			name:      "int64 ErrRange positive",
+			header:    "max-age=99999999999999999999",
+			hasMaxAge: true,
+			wantAge:   maxDur,
+		},
+		{
+			name:      "100 years",
+			header:    "max-age=3153600000",
+			hasMaxAge: true,
+			wantAge:   3153600000 * time.Second,
+		},
+		{
+			name:      "negative max-age rejected",
+			header:    "max-age=-1",
+			hasMaxAge: false,
+		},
+		{
+			name:      "negative ErrRange rejected",
+			header:    "max-age=-99999999999999999999",
+			hasMaxAge: false,
+		},
+		{
+			name:      "non-numeric rejected",
+			header:    "max-age=99999999999999999999abc",
+			hasMaxAge: false,
+		},
+		{
+			name:      "no-cache with large max-age",
+			header:    "no-cache, max-age=10000000000",
+			hasMaxAge: true,
+			wantAge:   maxDur,
+			noCache:   true,
+		},
+		{
+			name:    "no-store",
+			header:  "no-store",
+			noStore: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseCacheControl(tc.header)
+			if got.hasMaxAge != tc.hasMaxAge || got.maxAge != tc.wantAge || got.noCache != tc.noCache || got.noStore != tc.noStore {
+				t.Fatalf("parseCacheControl(%q) = %+v, want hasMaxAge=%v maxAge=%v noCache=%v noStore=%v",
+					tc.header, got, tc.hasMaxAge, tc.wantAge, tc.noCache, tc.noStore)
+			}
+			if got.maxAge < 0 {
+				t.Fatalf("parseCacheControl(%q) produced negative maxAge %v", tc.header, got.maxAge)
+			}
+		})
+	}
+}
+
+func TestResolveTTLCapsDefaultAndMaxAge(t *testing.T) {
+	fDefault := NewFetcher()
+	if got := fDefault.resolveTTL(parseCacheControl("max-age=10000000000")); got != DefaultCacheMaxTTL {
+		t.Fatalf("resolveTTL(overflow) = %v, want %v", got, DefaultCacheMaxTTL)
+	}
+	if got := fDefault.resolveTTL(parseCacheControl("max-age=99999999999999999999")); got != DefaultCacheMaxTTL {
+		t.Fatalf("resolveTTL(ErrRange) = %v, want %v", got, DefaultCacheMaxTTL)
+	}
+	if got := fDefault.resolveTTL(parseCacheControl("max-age=3153600000")); got != DefaultCacheMaxTTL {
+		t.Fatalf("resolveTTL(100y) = %v, want %v", got, DefaultCacheMaxTTL)
+	}
+	if got := fDefault.resolveTTL(parseCacheControl("max-age=0")); got != 0 {
+		t.Fatalf("resolveTTL(max-age=0) = %v, want 0", got)
+	}
+	if got := fDefault.resolveTTL(parseCacheControl("no-cache, max-age=10000000000")); got != 0 {
+		t.Fatalf("resolveTTL(no-cache) = %v, want 0", got)
+	}
+	if got := fDefault.resolveTTL(cacheDirectives{hasMaxAge: true, maxAge: -5 * time.Second}); got != 0 {
+		t.Fatalf("resolveTTL(negative directive) = %v, want 0", got)
+	}
+
+	// Default TTL larger than DefaultCacheMaxTTL respects cacheMaxTTL consistently.
+	fLargeDefault := NewFetcher(WithCacheDefaultTTL(48 * time.Hour))
+	if got := fLargeDefault.resolveTTL(parseCacheControl("")); got != DefaultCacheMaxTTL {
+		t.Fatalf("resolveTTL(large default without max override) = %v, want %v", got, DefaultCacheMaxTTL)
+	}
+
+	// Custom WithCacheMaxTTL raises or lowers the cap cleanly.
+	fCustomMax := NewFetcher(WithCacheDefaultTTL(48*time.Hour), WithCacheMaxTTL(72*time.Hour))
+	if got := fCustomMax.resolveTTL(parseCacheControl("")); got != 48*time.Hour {
+		t.Fatalf("resolveTTL(48h default with 72h max) = %v, want 48h", got)
+	}
+	if got := fCustomMax.resolveTTL(parseCacheControl("max-age=99999999999999999999")); got != 72*time.Hour {
+		t.Fatalf("resolveTTL(ErrRange with 72h max) = %v, want 72h", got)
+	}
+
+	fLowMax := NewFetcher(WithCacheMaxTTL(2 * time.Minute))
+	if got := fLowMax.resolveTTL(parseCacheControl("")); got != 2*time.Minute {
+		t.Fatalf("resolveTTL(5m default with 2m max) = %v, want 2m", got)
+	}
+}
+
+func TestProfileCacheMaxAgeOverflowAndPinningBoundedSynctest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		startProfileServer := func(t *testing.T, cacheControl string, hits *atomic.Int32) *httptest.Server {
+			t.Helper()
+			return httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Cache-Control", cacheControl)
+				w.Header().Set("ETag", `"v1"`)
+				if r.Header.Get("If-None-Match") == `"v1"` {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(sampleValidProfile("2026-08-25"))
+			}))
+		}
+
+		// 1. Overflow check: max-age=10000000000 must cache cleanly instead of wrapping negative,
+		// and revalidate after DefaultCacheMaxTTL.
+		var overflowHits atomic.Int32
+		overflowSrv := startProfileServer(t, "max-age=10000000000", &overflowHits)
+		overflowFetcher := NewFetcher(
+			WithHTTPClient(overflowSrv.Client()),
+			WithClock(time.Now),
+		)
+		if _, err := overflowFetcher.FetchProfile(t.Context(), "https://overflow.example"); err != nil {
+			t.Fatalf("overflow fetch 1: %v", err)
+		}
+		time.Sleep(1 * time.Second)
+		if _, err := overflowFetcher.FetchProfile(t.Context(), "https://overflow.example"); err != nil {
+			t.Fatalf("overflow fetch 2: %v", err)
+		}
+		if got := overflowHits.Load(); got != 1 {
+			t.Fatalf("overflowHits after 1s = %d, want 1 (cache hit)", got)
+		}
+		time.Sleep(DefaultCacheMaxTTL)
+		if _, err := overflowFetcher.FetchProfile(t.Context(), "https://overflow.example"); err != nil {
+			t.Fatalf("overflow fetch 3: %v", err)
+		}
+		if got := overflowHits.Load(); got != 2 {
+			t.Fatalf("overflowHits after DefaultCacheMaxTTL = %d, want 2 (revalidated)", got)
+		}
+
+		// 2. ErrRange check: max-age=99999999999999999999 must saturate to cacheMaxTTL.
+		var rangeHits atomic.Int32
+		rangeSrv := startProfileServer(t, "max-age=99999999999999999999", &rangeHits)
+		rangeFetcher := NewFetcher(
+			WithHTTPClient(rangeSrv.Client()),
+			WithClock(time.Now),
+		)
+		if _, err := rangeFetcher.FetchProfile(t.Context(), "https://errrange.example"); err != nil {
+			t.Fatalf("errrange fetch 1: %v", err)
+		}
+		time.Sleep(DefaultCacheMaxTTL - time.Second)
+		if _, err := rangeFetcher.FetchProfile(t.Context(), "https://errrange.example"); err != nil {
+			t.Fatalf("errrange fetch 2: %v", err)
+		}
+		if got := rangeHits.Load(); got != 1 {
+			t.Fatalf("rangeHits before DefaultCacheMaxTTL = %d, want 1 (cache hit)", got)
+		}
+		time.Sleep(2 * time.Second)
+		if _, err := rangeFetcher.FetchProfile(t.Context(), "https://errrange.example"); err != nil {
+			t.Fatalf("errrange fetch 3: %v", err)
+		}
+		if got := rangeHits.Load(); got != 2 {
+			t.Fatalf("rangeHits after DefaultCacheMaxTTL = %d, want 2 (revalidated)", got)
+		}
+
+		// 3. Pinning check: max-age=3153600000 (100 years) must expire and revalidate after cacheMaxTTL.
+		var pinHits atomic.Int32
+		pinSrv := startProfileServer(t, "max-age=3153600000", &pinHits)
+		pinFetcher := NewFetcher(
+			WithHTTPClient(pinSrv.Client()),
+			WithClock(time.Now),
+			WithCacheMaxTTL(1*time.Hour),
+		)
+		if _, err := pinFetcher.FetchProfile(t.Context(), "https://pin.example"); err != nil {
+			t.Fatalf("pin fetch 1: %v", err)
+		}
+		time.Sleep(30 * time.Minute)
+		if _, err := pinFetcher.FetchProfile(t.Context(), "https://pin.example"); err != nil {
+			t.Fatalf("pin fetch 2: %v", err)
+		}
+		if got := pinHits.Load(); got != 1 {
+			t.Fatalf("pinHits within custom cacheMaxTTL = %d, want 1 (cache hit)", got)
+		}
+		time.Sleep(30 * 24 * time.Hour)
+		if _, err := pinFetcher.FetchProfile(t.Context(), "https://pin.example"); err != nil {
+			t.Fatalf("pin fetch 3: %v", err)
+		}
+		if got := pinHits.Load(); got != 2 {
+			t.Fatalf("pinHits after cacheMaxTTL = %d, want 2 (revalidated)", got)
+		}
+
+		// 4. max-age=0 must still trigger immediate revalidation.
+		var zeroHits atomic.Int32
+		zeroSrv := startProfileServer(t, "max-age=0", &zeroHits)
+		zeroFetcher := NewFetcher(
+			WithHTTPClient(zeroSrv.Client()),
+			WithClock(time.Now),
+		)
+		if _, err := zeroFetcher.FetchProfile(t.Context(), "https://zero.example"); err != nil {
+			t.Fatalf("zero fetch 1: %v", err)
+		}
+		if _, err := zeroFetcher.FetchProfile(t.Context(), "https://zero.example"); err != nil {
+			t.Fatalf("zero fetch 2: %v", err)
+		}
+		if got := zeroHits.Load(); got != 2 {
+			t.Fatalf("zeroHits with max-age=0 = %d, want 2 (immediate revalidation)", got)
 		}
 	})
 }

@@ -2,6 +2,8 @@ package discovery
 
 import (
 	"container/list"
+	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +15,10 @@ const (
 	DefaultCacheMaxEntries = 256
 	// DefaultCacheTTL is the default fallback TTL when Cache-Control omits max-age.
 	DefaultCacheTTL = 5 * time.Minute
+	// DefaultCacheMaxTTL is the default upper bound on cached profile TTLs.
+	DefaultCacheMaxTTL = 24 * time.Hour
+
+	maxDurationSeconds = math.MaxInt64 / int64(time.Second)
 )
 
 type cacheEntry struct {
@@ -180,13 +186,36 @@ func parseCacheControl(header string) cacheDirectives {
 				continue
 			}
 			val = strings.Trim(strings.TrimSpace(val), `"`)
+			if !isASCIIDigits(val) {
+				continue
+			}
 			secs, err := strconv.ParseInt(val, 10, 64)
-			if err != nil || secs < 0 {
+			if err != nil {
+				if errors.Is(err, strconv.ErrRange) {
+					d.hasMaxAge = true
+					d.maxAge = time.Duration(math.MaxInt64)
+				}
 				continue
 			}
 			d.hasMaxAge = true
-			d.maxAge = time.Duration(secs) * time.Second
+			if secs > maxDurationSeconds {
+				d.maxAge = time.Duration(math.MaxInt64)
+			} else {
+				d.maxAge = time.Duration(secs) * time.Second
+			}
 		}
 	}
 	return d
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
