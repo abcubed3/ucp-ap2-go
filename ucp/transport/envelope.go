@@ -564,6 +564,7 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 	}
 
 	totalAmount := extractTotalAmount(top["totals"])
+	lineItemSKUs := extractLineItemSKUs(top["line_items"])
 	checkoutHash, err := jcs.DigestSHA256Base64URLExcluding(res.RawBody, "ap2")
 	if err != nil {
 		return fmt.Errorf("%w: computing checkout JCS digest: %w", ErrInvalidRequest, err)
@@ -584,6 +585,7 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		CheckoutHash: checkoutHash,
 		TotalAmount:  totalAmount,
 		Currency:     currency,
+		LineItemSKUs: lineItemSKUs,
 		ExpiresAt:    expiresAt,
 	})
 }
@@ -705,6 +707,69 @@ func extractTotalAmount(rawTotals json.RawMessage) int64 {
 		}
 	}
 	return 0
+}
+
+func extractLineItemSKUs(rawLineItems json.RawMessage) []string {
+	if !isNonNullJSON(rawLineItems) {
+		return nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(rawLineItems, &items); err != nil || len(items) == 0 {
+		return nil
+	}
+	skus := make([]string, 0, len(items))
+	for _, rawItem := range items {
+		sku, ok := extractSingleLineItemSKU(rawItem)
+		if !ok {
+			return nil
+		}
+		skus = append(skus, sku)
+	}
+	return skus
+}
+
+func extractSingleLineItemSKU(rawItem json.RawMessage) (string, bool) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(rawItem, &fields); err != nil || fields == nil {
+		return "", false
+	}
+	var candidates []string
+	addCandidate := func(raw json.RawMessage) bool {
+		if !isNonNullJSON(raw) {
+			return true
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil || strings.TrimSpace(s) == "" {
+			return false
+		}
+		candidates = append(candidates, s)
+		return true
+	}
+	if raw, ok := fields["sku"]; ok && !addCandidate(raw) {
+		return "", false
+	}
+	if raw, ok := fields["item_id"]; ok && !addCandidate(raw) {
+		return "", false
+	}
+	if raw, ok := fields["item"]; ok && isNonNullJSON(raw) {
+		var itemObj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &itemObj); err != nil || itemObj == nil {
+			return "", false
+		}
+		if rawID, hasID := itemObj["id"]; hasID && !addCandidate(rawID) {
+			return "", false
+		}
+	}
+	if len(candidates) == 0 {
+		return "", false
+	}
+	sku := candidates[0]
+	for _, other := range candidates[1:] {
+		if other != sku {
+			return "", false
+		}
+	}
+	return sku, true
 }
 
 func resolveSessionFromMeta(checkoutID string, session *negotiate.NegotiatedSession, ucpMeta *schema.UCPMeta) *negotiate.NegotiatedSession {
