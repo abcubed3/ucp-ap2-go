@@ -781,6 +781,7 @@ func transcodeDERToP1363P256(der []byte) ([]byte, error) {
 	return out[:], nil
 }
 
+//nolint:gosec // G602 false positives: length is explicitly bounds-checked (1 <= length <= 33 and 2+length <= len(in)).
 func parseDERUint256(in []byte) ([]byte, []byte, error) {
 	if len(in) < 3 || in[0] != 0x02 {
 		return nil, nil, fmt.Errorf("%w: expected ASN.1 INTEGER", ErrInvalidSignature)

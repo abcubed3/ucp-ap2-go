@@ -37,7 +37,7 @@ def verify_go_bundle(bundle: dict[str, Any]) -> None:
     checkout_payload_obj = json.loads(bundle["checkout_payload"])
     canon_checkout = json.dumps(
         checkout_payload_obj, separators=(",", ":"), sort_keys=True
-    ).encode("utf-8")
+    )
     actual_checkout_hash = compute_sha256_b64url(canon_checkout)
     if actual_checkout_hash != expected_checkout_hash:
         raise AssertionError(
