@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"runtime/debug"
+	"strings"
 	"sync"
 	"testing"
 
@@ -135,14 +137,39 @@ func TestCanonicalizeExcludingTopLevelOnly(t *testing.T) {
 		t.Fatalf("DigestSHA256Base64URLExcluding() = %q, want %q", gotDigest, wantDigest)
 	}
 
-	// Duplicate excluded keys must still be rejected.
+	// Duplicate excluded keys must still be rejected (literal and escaped).
 	if _, err := jcs.CanonicalizeExcluding([]byte(`{"ap2":1,"ap2":2}`), "ap2"); !errors.Is(err, jcs.ErrDuplicateKey) {
 		t.Fatalf("duplicate excluded key: got %v, want ErrDuplicateKey", err)
+	}
+	if _, err := jcs.CanonicalizeExcluding([]byte(`{"ap2":1,"\u0061p2":2}`), "ap2"); !errors.Is(err, jcs.ErrDuplicateKey) {
+		t.Fatalf("escaped duplicate excluded key: got %v, want ErrDuplicateKey", err)
 	}
 
 	// Non-object root must be rejected.
 	if _, err := jcs.CanonicalizeExcluding([]byte(`[1,2,3]`), "ap2"); !errors.Is(err, jcs.ErrInvalidJSON) {
 		t.Fatalf("array root: got %v, want ErrInvalidJSON", err)
+	}
+}
+
+func TestCanonicalizeDepthLimit(t *testing.T) {
+	t.Parallel()
+
+	okArray := []byte(strings.Repeat("[", 512) + strings.Repeat("]", 512))
+	if _, err := jcs.Canonicalize(okArray); err != nil {
+		t.Fatalf("depth 512 array failed: %v", err)
+	}
+	tooDeepArray := []byte(strings.Repeat("[", 513) + strings.Repeat("]", 513))
+	if _, err := jcs.Canonicalize(tooDeepArray); !errors.Is(err, jcs.ErrMaxDepthExceeded) {
+		t.Fatalf("depth 513 array: got %v, want ErrMaxDepthExceeded", err)
+	}
+
+	okObj := []byte(strings.Repeat(`{"a":`, 512) + "1" + strings.Repeat("}", 512))
+	if _, err := jcs.Canonicalize(okObj); err != nil {
+		t.Fatalf("depth 512 object failed: %v", err)
+	}
+	tooDeepObj := []byte(strings.Repeat(`{"a":`, 513) + "1" + strings.Repeat("}", 513))
+	if _, err := jcs.Canonicalize(tooDeepObj); !errors.Is(err, jcs.ErrMaxDepthExceeded) {
+		t.Fatalf("depth 513 object: got %v, want ErrMaxDepthExceeded", err)
 	}
 }
 
@@ -192,11 +219,40 @@ func TestCanonicalizeConcurrentRaceSafe(t *testing.T) {
 	wg.Wait()
 }
 
+var benchmarkPayload = []byte(`{"mandate_id":"mnd_01","merchant_id":"merchant-xyz","total":{"amount_minor":12990,"currency":"USD"},"constraints":{"allowed_merchants":["merchant-xyz"],"max_amount":{"amount_minor":20000,"currency":"USD"}},"items":[{"sku":"sku-1","qty":2,"unit_price":{"amount_minor":6495,"currency":"USD"}}]}`)
+
+func TestCanonicalizeAllocs(t *testing.T) {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "-race" && setting.Value == "true" {
+				t.Skip("skipping allocation count assertion under -race (sync.Pool drops entries)")
+			}
+		}
+	}
+
+	// Warm up sync.Pool entries before measuring steady-state allocations.
+	if _, err := jcs.Canonicalize(benchmarkPayload); err != nil {
+		t.Fatalf("warmup Canonicalize() error = %v", err)
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		out, err := jcs.Canonicalize(benchmarkPayload)
+		if err != nil {
+			t.Fatalf("Canonicalize() error = %v", err)
+		}
+		if len(out) == 0 {
+			t.Fatal("empty output")
+		}
+	})
+	if allocs > 2 {
+		t.Fatalf("Canonicalize() allocs/run = %.1f, want <= 2 (near 1 allocation for returned slice)", allocs)
+	}
+}
+
 func BenchmarkCanonicalize(b *testing.B) {
-	payload := []byte(`{"mandate_id":"mnd_01","merchant_id":"merchant-xyz","total":{"amount_minor":12990,"currency":"USD"},"constraints":{"allowed_merchants":["merchant-xyz"],"max_amount":{"amount_minor":20000,"currency":"USD"}},"items":[{"sku":"sku-1","qty":2,"unit_price":{"amount_minor":6495,"currency":"USD"}}]}`)
 	b.ReportAllocs()
 	for b.Loop() {
-		out, err := jcs.Canonicalize(payload)
+		out, err := jcs.Canonicalize(benchmarkPayload)
 		if err != nil {
 			b.Fatal(err)
 		}
