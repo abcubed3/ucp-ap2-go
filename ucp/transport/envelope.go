@@ -177,13 +177,10 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 	}
 	ev.SpecVersion = env.SpecVersion
 
-	if e.cfg.specRegistry != nil {
-		if err := e.cfg.specRegistry.ValidateOperationRequest(env.SpecVersion, op, env.RawRequest); err != nil {
-			vErr := fmt.Errorf("%w: %w", ErrInvalidRequest, err)
-			ev.StatusCode = HTTPStatusForError(vErr)
-			ev.Err = vErr
-			return nil, vErr
-		}
+	if err := e.validateRequest(env.SpecVersion, op, env.RawRequest); err != nil {
+		ev.StatusCode = HTTPStatusForError(err)
+		ev.Err = err
+		return nil, err
 	}
 
 	if isCheckoutLockCheckOp(op) && resID != "" {
@@ -259,6 +256,11 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 				ev.Err = recErr
 				return nil, recErr
 			}
+			if vErr := e.validateResponse(env.SpecVersion, op, recRes.RawBody); vErr != nil {
+				ev.StatusCode = HTTPStatusForError(vErr)
+				ev.Err = vErr
+				return nil, vErr
+			}
 			ev.StatusCode = http.StatusOK
 			ev.RecoverableDecline = true
 			ev.DeclineCode = recRes.Recoverable.Code
@@ -303,6 +305,11 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 			}
 			res.RawBody = raw
 		}
+		if vErr := e.validateResponse(env.SpecVersion, op, res.RawBody); vErr != nil {
+			ev.StatusCode = HTTPStatusForError(vErr)
+			ev.Err = vErr
+			return nil, vErr
+		}
 		res.StatusCode = cmp.Or(res.StatusCode, http.StatusOK)
 		ev.StatusCode = res.StatusCode
 		ev.RecoverableDecline = true
@@ -323,6 +330,12 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		}
 	}
 
+	if vErr := e.validateResponse(env.SpecVersion, op, res.RawBody); vErr != nil {
+		ev.StatusCode = HTTPStatusForError(vErr)
+		ev.Err = vErr
+		return nil, vErr
+	}
+
 	status := res.StatusCode
 	if status == 0 {
 		if op == OpCreateCart || op == OpCreateCheckout {
@@ -340,6 +353,34 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		}
 	}
 	return res, nil
+}
+
+func (e *EnvelopeEngine) validateRequest(specVersion, op string, raw []byte) error {
+	if e.cfg.specRegistry == nil || e.cfg.wireValidationMode == WireValidationDisabled {
+		return nil
+	}
+	if err := e.cfg.specRegistry.ValidateOperationRequest(specVersion, op, raw); err != nil {
+		if e.cfg.wireValidationMode == WireValidationWarnOnly {
+			return nil
+		}
+		return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	}
+	return nil
+}
+
+func (e *EnvelopeEngine) validateResponse(specVersion, op string, raw []byte) error {
+	if e.cfg.specRegistry == nil ||
+		e.cfg.wireValidationMode == WireValidationDisabled ||
+		e.cfg.wireValidationMode == WireValidationRequestOnly {
+		return nil
+	}
+	if err := e.cfg.specRegistry.ValidateOperationResponse(specVersion, op, raw); err != nil {
+		if e.cfg.wireValidationMode == WireValidationWarnOnly {
+			return nil
+		}
+		return fmt.Errorf("%w: %w", ErrInvalidResponse, err)
+	}
+	return nil
 }
 
 func (e *EnvelopeEngine) resolveMerchantProfiles(ctx context.Context, meta RequestMeta) ([]*discovery.Profile, string, error) {

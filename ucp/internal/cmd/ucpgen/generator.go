@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,11 +11,17 @@ import (
 	"go/format"
 	"io"
 	"maps"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
+
+//go:embed overlay.json
+var defaultOverlayJSON []byte
 
 // LockFileEntry records the SHA-256 digest of a tracked specification file.
 type LockFileEntry struct {
@@ -28,6 +35,84 @@ type LockFile struct {
 	Repository string                   `json:"repository"`
 	Ref        string                   `json:"ref"`
 	Files      map[string]LockFileEntry `json:"files"`
+}
+
+// OverlayConfig externalizes Go-specific code generation hints so wire JSON
+// Schemas remain free of proprietary vendor extensions.
+type OverlayConfig struct {
+	Types map[string]TypeOverlay `json:"types"`
+}
+
+// TypeOverlay declares Go generation hints for a single schema type.
+type TypeOverlay struct {
+	Extensible *bool                      `json:"extensible,omitempty"`
+	RawJSON    *bool                      `json:"raw_json,omitempty"`
+	Properties map[string]PropertyOverlay `json:"properties,omitempty"`
+}
+
+// PropertyOverlay declares Go generation hints for a single struct field.
+type PropertyOverlay struct {
+	GoType  string `json:"go_type,omitempty"`
+	Pointer *bool  `json:"pointer,omitempty"`
+}
+
+type schemaType struct {
+	types []string
+}
+
+func (st *schemaType) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		st.types = nil
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var single string
+		if err := json.Unmarshal(trimmed, &single); err != nil {
+			return err
+		}
+		if single != "" {
+			st.types = []string{single}
+		}
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var list []string
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return err
+		}
+		st.types = list
+		return nil
+	}
+	return fmt.Errorf("expected string or array for JSON Schema type, got %s", string(trimmed))
+}
+
+func (st schemaType) MarshalJSON() ([]byte, error) {
+	switch len(st.types) {
+	case 0:
+		return []byte(`""`), nil
+	case 1:
+		return json.Marshal(st.types[0])
+	default:
+		return json.Marshal(st.types)
+	}
+}
+
+func (st schemaType) primary() string {
+	for _, t := range st.types {
+		if t != "null" {
+			return t
+		}
+	}
+	return ""
+}
+
+func (st schemaType) nullable() bool {
+	return slices.Contains(st.types, "null")
+}
+
+func (st schemaType) isOnlyNull() bool {
+	return len(st.types) == 1 && st.types[0] == "null"
 }
 
 type orderedProps struct {
@@ -72,34 +157,157 @@ func (o *orderedProps) UnmarshalJSON(data []byte) error {
 }
 
 type schemaNode struct {
-	Schema               string                 `json:"$schema"`
-	ID                   string                 `json:"$id"`
-	Title                string                 `json:"title"`
-	Description          string                 `json:"description"`
-	Ref                  string                 `json:"$ref"`
-	Type                 string                 `json:"type"`
-	Format               string                 `json:"format"`
-	Pattern              string                 `json:"pattern"`
-	Enum                 []string               `json:"enum"`
-	MinLength            *int                   `json:"minLength"`
-	MaxLength            *int                   `json:"maxLength"`
-	Minimum              *float64               `json:"minimum"`
-	Maximum              *float64               `json:"maximum"`
-	MinItems             *int                   `json:"minItems"`
-	Required             []string               `json:"required"`
-	Properties           orderedProps           `json:"properties"`
-	Items                *schemaNode            `json:"items"`
-	AdditionalProperties json.RawMessage        `json:"additionalProperties"`
-	Defs                 map[string]*schemaNode `json:"$defs"`
-	GoType               string                 `json:"x-go-type"`
-	GoPointer            bool                   `json:"x-go-pointer"`
-	Extensible           bool                   `json:"x-ucp-extensible"`
-	RawJSON              bool                   `json:"x-ucp-raw-json"`
+	Schema               string                 `json:"$schema,omitempty"`
+	ID                   string                 `json:"$id,omitempty"`
+	Title                string                 `json:"title,omitempty"`
+	Description          string                 `json:"description,omitempty"`
+	Ref                  string                 `json:"$ref,omitempty"`
+	Type                 schemaType             `json:"type,omitempty"`
+	Format               string                 `json:"format,omitempty"`
+	Pattern              string                 `json:"pattern,omitempty"`
+	Enum                 []any                  `json:"enum,omitempty"`
+	MinLength            *int                   `json:"minLength,omitempty"`
+	MaxLength            *int                   `json:"maxLength,omitempty"`
+	Minimum              *float64               `json:"minimum,omitempty"`
+	Maximum              *float64               `json:"maximum,omitempty"`
+	MinItems             *int                   `json:"minItems,omitempty"`
+	Required             []string               `json:"required,omitempty"`
+	Properties           orderedProps           `json:"properties,omitempty"`
+	Items                *schemaNode            `json:"items,omitempty"`
+	AdditionalProperties json.RawMessage        `json:"additionalProperties,omitempty"`
+	AllOf                []*schemaNode          `json:"allOf,omitempty"`
+	OneOf                []*schemaNode          `json:"oneOf,omitempty"`
+	AnyOf                []*schemaNode          `json:"anyOf,omitempty"`
+	Defs                 map[string]*schemaNode `json:"$defs,omitempty"`
+	GoType               string                 `json:"x-go-type,omitempty"`
+	GoPointer            bool                   `json:"x-go-pointer,omitempty"`
+	Extensible           bool                   `json:"x-ucp-extensible,omitempty"`
+	RawJSON              bool                   `json:"x-ucp-raw-json,omitempty"`
+}
+
+type schemaDoc struct {
+	relPath string
+	stem    string
+	baseURI string
+	root    *schemaNode
+}
+
+type bundleIndex struct {
+	docs []*schemaDoc
+	byID map[string]*schemaDoc
+}
+
+func (b *bundleIndex) addDoc(doc *schemaDoc) {
+	b.docs = append(b.docs, doc)
+	if doc.baseURI != "" {
+		b.byID[doc.baseURI] = doc
+	}
+	cleanRel := path.Clean(strings.TrimPrefix(filepath.ToSlash(doc.relPath), "./"))
+	b.byID[cleanRel] = doc
+	base := path.Base(cleanRel)
+	if _, exists := b.byID[base]; !exists {
+		b.byID[base] = doc
+	}
+	if doc.stem != "" {
+		b.byID[doc.stem] = doc
+		b.byID[doc.stem+".schema.json"] = doc
+	}
+}
+
+func (b *bundleIndex) lookupDoc(from *schemaDoc, docRef string) (*schemaDoc, bool) {
+	norm := normalizeRefURI(docRef)
+	if norm == "" {
+		return from, from != nil
+	}
+	if d, ok := b.byID[norm]; ok {
+		return d, true
+	}
+	if from != nil && from.baseURI != "" {
+		if resolved := resolveRefURI(from.baseURI, norm); resolved != "" {
+			if d, ok := b.byID[resolved]; ok {
+				return d, true
+			}
+		}
+	}
+	if from != nil && from.relPath != "" {
+		dir := path.Dir(filepath.ToSlash(from.relPath))
+		rel := path.Clean(path.Join(dir, norm))
+		if d, ok := b.byID[rel]; ok {
+			return d, true
+		}
+	}
+	clean := path.Clean(strings.TrimPrefix(norm, "./"))
+	if d, ok := b.byID[clean]; ok {
+		return d, true
+	}
+	return nil, false
+}
+
+func (b *bundleIndex) resolveRefTarget(from *schemaDoc, ref string) (string, *schemaNode, *schemaDoc, error) {
+	docRef, frag, hasFrag := strings.Cut(ref, "#")
+	targetDoc := from
+	if docRef != "" {
+		resolved, ok := b.lookupDoc(from, docRef)
+		if !ok {
+			return "", nil, nil, fmt.Errorf("unresolved external $ref %q", ref)
+		}
+		targetDoc = resolved
+	}
+	if targetDoc == nil || targetDoc.root == nil {
+		return "", nil, nil, fmt.Errorf("missing target document for $ref %q", ref)
+	}
+	if !hasFrag || frag == "" {
+		if targetDoc.root.Ref != "" {
+			return b.resolveRefTarget(targetDoc, targetDoc.root.Ref)
+		}
+		name := rootTypeName(targetDoc)
+		return name, targetDoc.root, targetDoc, nil
+	}
+	if defName, ok := strings.CutPrefix(frag, "/$defs/"); ok && defName != "" {
+		defNode, exists := targetDoc.root.Defs[defName]
+		if !exists {
+			return "", nil, nil, fmt.Errorf("missing $defs/%s in %s for $ref %q", defName, targetDoc.relPath, ref)
+		}
+		return defName, defNode, targetDoc, nil
+	}
+	return "", nil, nil, fmt.Errorf("unsupported $ref pointer %q", ref)
+}
+
+func rootTypeName(doc *schemaDoc) string {
+	if doc.root != nil && strings.TrimSpace(doc.root.Title) != "" {
+		title := strings.TrimSpace(doc.root.Title)
+		if !strings.ContainsAny(title, " \t/-.") {
+			return title
+		}
+		return goIdentifier(strings.NewReplacer(" ", "_", "-", "_", ".", "_").Replace(title))
+	}
+	return goIdentifier(strings.NewReplacer("-", "_", "/", "_").Replace(doc.stem))
+}
+
+func normalizeRefURI(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	return trimmed
+}
+
+func resolveRefURI(baseURI, ref string) string {
+	baseParsed, err := url.Parse(baseURI)
+	if err != nil {
+		return ref
+	}
+	refParsed, err := url.Parse(ref)
+	if err != nil {
+		return ref
+	}
+	return normalizeRefURI(baseParsed.ResolveReference(refParsed).String())
 }
 
 type defRecord struct {
 	name     string
 	node     *schemaNode
+	doc      *schemaDoc
 	rawCanon string
 	files    []string
 	rootIn   []string
@@ -115,6 +323,15 @@ func Generate(specDir, outDir string) error {
 // discovers all versioned lockfiles under specRoot, verifies SHA-256 checksums,
 // and emits deterministic *_gen.go files into outDir.
 func GenerateWithSpecRoot(specDir, specRoot, outDir string) error {
+	return GenerateWithOverlay(specDir, specRoot, "", outDir)
+}
+
+// GenerateWithOverlay reads lock.json and schemas/*.schema.json under specDir,
+// loads Go-specific generation hints from overlayPath (falling back to
+// <specDir>/ucpgen.overlay.json or the built-in overlay when overlayPath is
+// empty), resolves multi-file Draft 2020-12 references, and emits deterministic
+// *_gen.go files into outDir.
+func GenerateWithOverlay(specDir, specRoot, overlayPath, outDir string) error {
 	rootFS, err := os.OpenRoot(specDir)
 	if err != nil {
 		return fmt.Errorf("opening spec dir: %w", err)
@@ -136,6 +353,11 @@ func GenerateWithSpecRoot(specDir, specRoot, outDir string) error {
 		return fmt.Errorf("lock.json spec = %q, want %q", lock.Spec, "UCP")
 	}
 
+	overlay, err := loadOverlayConfig(rootFS, overlayPath)
+	if err != nil {
+		return err
+	}
+
 	schemaPaths := make([]string, 0, len(lock.Files))
 	for _, relPath := range slices.Sorted(maps.Keys(lock.Files)) {
 		if strings.HasPrefix(relPath, "schemas/") && strings.HasSuffix(relPath, ".schema.json") {
@@ -146,7 +368,9 @@ func GenerateWithSpecRoot(specDir, specRoot, outDir string) error {
 		return errors.New("lock.json contains no schemas/*.schema.json entries")
 	}
 
-	defs := make(map[string]*defRecord)
+	bundle := &bundleIndex{
+		byID: make(map[string]*schemaDoc, len(schemaPaths)*3),
+	}
 	schemaStems := make([]string, 0, len(schemaPaths))
 
 	for _, relPath := range schemaPaths {
@@ -170,34 +394,79 @@ func GenerateWithSpecRoot(specDir, specRoot, outDir string) error {
 
 		stem := strings.TrimSuffix(filepath.Base(relPath), ".schema.json")
 		schemaStems = append(schemaStems, stem)
+		doc := &schemaDoc{
+			relPath: relPath,
+			stem:    stem,
+			baseURI: normalizeRefURI(root.ID),
+			root:    &root,
+		}
+		bundle.addDoc(doc)
+	}
 
-		rootTarget := strings.TrimPrefix(root.Ref, "#/$defs/")
-		for _, defName := range slices.Sorted(maps.Keys(root.Defs)) {
-			def := root.Defs[defName]
-			canonBytes, err := json.Marshal(def)
-			if err != nil {
-				return fmt.Errorf("canonicalizing %s.%s: %w", stem, defName, err)
+	defs := make(map[string]*defRecord)
+	addDef := func(defName string, def *schemaNode, doc *schemaDoc, isRoot bool) error {
+		canonBytes, err := json.Marshal(def)
+		if err != nil {
+			return fmt.Errorf("canonicalizing %s.%s: %w", doc.stem, defName, err)
+		}
+		canonStr := string(canonBytes)
+		rec, exists := defs[defName]
+		if exists {
+			if rec.rawCanon != canonStr {
+				return fmt.Errorf("conflicting $defs/%s across %v and %s", defName, rec.files, doc.stem)
 			}
-			canonStr := string(canonBytes)
-			rec, exists := defs[defName]
-			if exists {
-				if rec.rawCanon != canonStr {
-					return fmt.Errorf("conflicting $defs/%s across %v and %s", defName, rec.files, stem)
-				}
-				rec.files = append(rec.files, stem)
-			} else {
-				rec = &defRecord{
-					name:     defName,
-					node:     def,
-					rawCanon: canonStr,
-					files:    []string{stem},
-				}
-				defs[defName] = rec
+			if !slices.Contains(rec.files, doc.stem) {
+				rec.files = append(rec.files, doc.stem)
 			}
-			if defName == rootTarget {
-				rec.rootIn = append(rec.rootIn, stem)
+		} else {
+			rec = &defRecord{
+				name:     defName,
+				node:     def,
+				doc:      doc,
+				rawCanon: canonStr,
+				files:    []string{doc.stem},
+			}
+			defs[defName] = rec
+		}
+		if isRoot && !slices.Contains(rec.rootIn, doc.stem) {
+			rec.rootIn = append(rec.rootIn, doc.stem)
+		}
+		return nil
+	}
+
+	for _, doc := range bundle.docs {
+		rootTarget := ""
+		if doc.root.Ref != "" {
+			if name, _, _, err := bundle.resolveRefTarget(doc, doc.root.Ref); err == nil {
+				rootTarget = name
 			}
 		}
+		for _, defName := range slices.Sorted(maps.Keys(doc.root.Defs)) {
+			if err := addDef(defName, doc.root.Defs[defName], doc, defName == rootTarget); err != nil {
+				return err
+			}
+		}
+		// Standalone Draft 2020-12 root object schema (without root $ref to $defs).
+		if doc.root.Ref == "" && (doc.root.Type.primary() == "object" || len(doc.root.Properties.order) > 0 || len(doc.root.AllOf) > 0) {
+			name := rootTypeName(doc)
+			if err := addDef(name, doc.root, doc, true); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Flatten allOf composition and apply Go overlay hints onto cloned nodes.
+	resolvedDefs := make(map[string]*defRecord, len(defs))
+	for _, defName := range slices.Sorted(maps.Keys(defs)) {
+		rec := defs[defName]
+		flattened, err := flattenNode(bundle, rec.doc, rec.node, 0)
+		if err != nil {
+			return fmt.Errorf("resolving %s: %w", defName, err)
+		}
+		applyTypeOverlay(defName, flattened, overlay)
+		cp := *rec
+		cp.node = flattened
+		resolvedDefs[defName] = &cp
 	}
 
 	if err := os.MkdirAll(outDir, 0o750); err != nil {
@@ -205,8 +474,8 @@ func GenerateWithSpecRoot(specDir, specRoot, outDir string) error {
 	}
 
 	filesMap := make(map[string][]*defRecord)
-	for _, defName := range slices.Sorted(maps.Keys(defs)) {
-		rec := defs[defName]
+	for _, defName := range slices.Sorted(maps.Keys(resolvedDefs)) {
+		rec := resolvedDefs[defName]
 		owner := chooseOwnerFile(rec, schemaStems)
 		filesMap[owner] = append(filesMap[owner], rec)
 	}
@@ -236,6 +505,250 @@ func GenerateWithSpecRoot(specDir, specRoot, outDir string) error {
 		dst := filepath.Join(outDir, name)
 		if err := os.WriteFile(dst, outputs[name], 0o600); err != nil {
 			return fmt.Errorf("writing %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func loadOverlayConfig(specRootFS *os.Root, overlayPath string) (OverlayConfig, error) {
+	var raw []byte
+	var err error
+	switch {
+	case strings.TrimSpace(overlayPath) != "":
+		raw, err = os.ReadFile(overlayPath)
+		if err != nil {
+			return OverlayConfig{}, fmt.Errorf("reading overlay %s: %w", overlayPath, err)
+		}
+	default:
+		if specOverlay, rErr := specRootFS.ReadFile("ucpgen.overlay.json"); rErr == nil {
+			raw = specOverlay
+		} else {
+			raw = defaultOverlayJSON
+		}
+	}
+	var cfg OverlayConfig
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return cfg, nil
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return OverlayConfig{}, fmt.Errorf("parsing overlay config: %w", err)
+	}
+	return cfg, nil
+}
+
+func applyTypeOverlay(typeName string, node *schemaNode, overlay OverlayConfig) {
+	tOv, ok := overlay.Types[typeName]
+	if !ok || node == nil {
+		return
+	}
+	if tOv.Extensible != nil {
+		node.Extensible = *tOv.Extensible
+	}
+	if tOv.RawJSON != nil {
+		node.RawJSON = *tOv.RawJSON
+	}
+	for propName, pOv := range tOv.Properties {
+		prop, exists := node.Properties.m[propName]
+		if !exists || prop == nil {
+			continue
+		}
+		if pOv.GoType != "" {
+			prop.GoType = pOv.GoType
+		}
+		if pOv.Pointer != nil {
+			prop.GoPointer = *pOv.Pointer
+		}
+	}
+}
+
+func cloneNode(n *schemaNode) *schemaNode {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	cp.Type.types = slices.Clone(n.Type.types)
+	cp.Enum = slices.Clone(n.Enum)
+	cp.Required = slices.Clone(n.Required)
+	cp.AdditionalProperties = slices.Clone(n.AdditionalProperties)
+	if len(n.Properties.order) > 0 {
+		cp.Properties.order = slices.Clone(n.Properties.order)
+		cp.Properties.m = make(map[string]*schemaNode, len(n.Properties.m))
+		for k, v := range n.Properties.m {
+			cp.Properties.m[k] = cloneNode(v)
+		}
+	}
+	if n.Items != nil {
+		cp.Items = cloneNode(n.Items)
+	}
+	if len(n.AllOf) > 0 {
+		cp.AllOf = make([]*schemaNode, len(n.AllOf))
+		for i, sub := range n.AllOf {
+			cp.AllOf[i] = cloneNode(sub)
+		}
+	}
+	if len(n.OneOf) > 0 {
+		cp.OneOf = make([]*schemaNode, len(n.OneOf))
+		for i, sub := range n.OneOf {
+			cp.OneOf[i] = cloneNode(sub)
+		}
+	}
+	if len(n.AnyOf) > 0 {
+		cp.AnyOf = make([]*schemaNode, len(n.AnyOf))
+		for i, sub := range n.AnyOf {
+			cp.AnyOf[i] = cloneNode(sub)
+		}
+	}
+	return &cp
+}
+
+func flattenNode(bundle *bundleIndex, doc *schemaDoc, n *schemaNode, depth int) (*schemaNode, error) {
+	if n == nil {
+		return nil, nil
+	}
+	if depth > 32 {
+		return nil, errors.New("allOf/$ref composition recursion limit exceeded")
+	}
+	out := cloneNode(n)
+	if len(out.AllOf) == 0 {
+		if err := normalizeExternalRefs(bundle, doc, out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+
+	merged := &schemaNode{
+		Title:                out.Title,
+		Description:          out.Description,
+		Type:                 out.Type,
+		AdditionalProperties: out.AdditionalProperties,
+		Extensible:           out.Extensible,
+		RawJSON:              out.RawJSON,
+		GoType:               out.GoType,
+		GoPointer:            out.GoPointer,
+		Properties:           orderedProps{m: make(map[string]*schemaNode)},
+	}
+	reqSeen := make(map[string]bool)
+	appendBranch := func(branch *schemaNode, branchDoc *schemaDoc) error {
+		if branch == nil {
+			return nil
+		}
+		if branch.Ref != "" {
+			_, targetNode, targetDoc, err := bundle.resolveRefTarget(branchDoc, branch.Ref)
+			if err != nil {
+				return err
+			}
+			flatTarget, err := flattenNode(bundle, targetDoc, targetNode, depth+1)
+			if err != nil {
+				return err
+			}
+			if err := normalizeExternalRefs(bundle, targetDoc, flatTarget); err != nil {
+				return err
+			}
+			branch = flatTarget
+		} else if len(branch.AllOf) > 0 {
+			var err error
+			branch, err = flattenNode(bundle, branchDoc, branch, depth+1)
+			if err != nil {
+				return err
+			}
+		}
+		if merged.Type.primary() == "" && branch.Type.primary() != "" {
+			merged.Type = branch.Type
+		}
+		if branch.Extensible {
+			merged.Extensible = true
+		}
+		if branch.RawJSON {
+			merged.RawJSON = true
+		}
+		for _, r := range branch.Required {
+			if !reqSeen[r] {
+				reqSeen[r] = true
+				merged.Required = append(merged.Required, r)
+			}
+		}
+		for _, propName := range branch.Properties.order {
+			prop := cloneNode(branch.Properties.m[propName])
+			if err := normalizeExternalRefs(bundle, branchDoc, prop); err != nil {
+				return err
+			}
+			if _, exists := merged.Properties.m[propName]; !exists {
+				merged.Properties.order = append(merged.Properties.order, propName)
+			}
+			merged.Properties.m[propName] = prop
+		}
+		return nil
+	}
+
+	for _, sub := range out.AllOf {
+		if err := appendBranch(sub, doc); err != nil {
+			return nil, err
+		}
+	}
+	// Merge direct properties/required declared alongside allOf.
+	for _, r := range out.Required {
+		if !reqSeen[r] {
+			reqSeen[r] = true
+			merged.Required = append(merged.Required, r)
+		}
+	}
+	for _, propName := range out.Properties.order {
+		prop := cloneNode(out.Properties.m[propName])
+		if err := normalizeExternalRefs(bundle, doc, prop); err != nil {
+			return nil, err
+		}
+		if _, exists := merged.Properties.m[propName]; !exists {
+			merged.Properties.order = append(merged.Properties.order, propName)
+		}
+		merged.Properties.m[propName] = prop
+	}
+	return merged, nil
+}
+
+func normalizeExternalRefs(bundle *bundleIndex, doc *schemaDoc, n *schemaNode) error {
+	if n == nil {
+		return nil
+	}
+	if n.Ref != "" {
+		name, _, _, err := bundle.resolveRefTarget(doc, n.Ref)
+		if err != nil {
+			return err
+		}
+		n.Ref = "#/$defs/" + name
+	}
+	for _, propName := range n.Properties.order {
+		prop := n.Properties.m[propName]
+		if err := normalizeExternalRefs(bundle, doc, prop); err != nil {
+			return err
+		}
+	}
+	if n.Items != nil {
+		if err := normalizeExternalRefs(bundle, doc, n.Items); err != nil {
+			return err
+		}
+	}
+	if len(n.AdditionalProperties) > 0 {
+		trimmed := bytes.TrimSpace(n.AdditionalProperties)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var sub schemaNode
+			if err := json.Unmarshal(trimmed, &sub); err == nil && sub.Ref != "" {
+				if err := normalizeExternalRefs(bundle, doc, &sub); err != nil {
+					return err
+				}
+				if b, mErr := json.Marshal(&sub); mErr == nil {
+					n.AdditionalProperties = b
+				}
+			}
+		}
+	}
+	for _, sub := range n.OneOf {
+		if err := normalizeExternalRefs(bundle, doc, sub); err != nil {
+			return err
+		}
+	}
+	for _, sub := range n.AnyOf {
+		if err := normalizeExternalRefs(bundle, doc, sub); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -490,12 +1003,38 @@ func renderValidateMethod(body, patterns *strings.Builder, imps *importTracker, 
 	body.WriteString("}\n")
 }
 
+func unwrapNullableUnion(prop *schemaNode) (*schemaNode, bool) {
+	branches := prop.AnyOf
+	if len(branches) == 0 {
+		branches = prop.OneOf
+	}
+	if len(branches) != 2 {
+		return nil, false
+	}
+	if branches[0] != nil && branches[0].Type.isOnlyNull() && branches[1] != nil && !branches[1].Type.isOnlyNull() {
+		return branches[1], true
+	}
+	if branches[1] != nil && branches[1].Type.isOnlyNull() && branches[0] != nil && !branches[0].Type.isOnlyNull() {
+		return branches[0], true
+	}
+	return nil, false
+}
+
 func renderFieldValidation(body, patterns *strings.Builder, imps *importTracker, structName, goName, jsonName string, prop *schemaNode, req bool) {
 	if prop.GoType != "" {
 		return
 	}
+	if inner, isNullUnion := unwrapNullableUnion(prop); isNullUnion {
+		cp := cloneNode(inner)
+		cp.GoPointer = true
+		renderFieldValidation(body, patterns, imps, structName, goName, jsonName, cp, false)
+		return
+	}
+	if len(prop.OneOf) > 0 || len(prop.AnyOf) > 0 {
+		return
+	}
 	if prop.Ref != "" {
-		if req {
+		if req && !prop.GoPointer {
 			imps.add("fmt")
 			fmt.Fprintf(body, "\tif err := v.%s.Validate(); err != nil {\n\t\terrs = append(errs, fmt.Errorf(%q, err))\n\t}\n", goName, jsonName+": %w")
 		} else {
@@ -505,13 +1044,14 @@ func renderFieldValidation(body, patterns *strings.Builder, imps *importTracker,
 		return
 	}
 
-	switch prop.Type {
+	isPtr := prop.GoPointer || prop.Type.nullable()
+	switch prop.Type.primary() {
 	case "string":
-		renderStringValidation(body, patterns, imps, structName, goName, jsonName, prop, req)
+		renderStringValidation(body, patterns, imps, structName, goName, jsonName, prop, req, isPtr)
 	case "integer":
-		renderIntValidation(body, imps, goName, jsonName, prop, req)
+		renderIntValidation(body, imps, goName, jsonName, prop, req, isPtr)
 	case "number":
-		renderFloatValidation(body, imps, goName, jsonName, prop)
+		renderFloatValidation(body, imps, goName, jsonName, prop, isPtr)
 	case "array":
 		if req && prop.MinItems != nil && *prop.MinItems > 0 {
 			imps.add("fmt")
@@ -532,54 +1072,111 @@ func renderFieldValidation(body, patterns *strings.Builder, imps *importTracker,
 	}
 }
 
-func renderStringValidation(body, patterns *strings.Builder, imps *importTracker, structName, goName, jsonName string, prop *schemaNode, req bool) {
+func stringEnumValues(raw []any) []string {
+	var out []string
+	for _, ev := range raw {
+		if s, ok := ev.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func intEnumValues(raw []any) []int64 {
+	var out []int64
+	for _, ev := range raw {
+		switch v := ev.(type) {
+		case float64:
+			if float64(int64(v)) == v {
+				out = append(out, int64(v))
+			}
+		case json.Number:
+			if n, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
+}
+
+func renderStringValidation(body, patterns *strings.Builder, imps *importTracker, structName, goName, jsonName string, prop *schemaNode, req, isPtr bool) {
+	strEnums := stringEnumValues(prop.Enum)
+	hasChecks := len(strEnums) > 0 || prop.Pattern != "" || (prop.MinLength != nil && *prop.MinLength > 1) || (prop.MinLength != nil && *prop.MinLength == 1 && !req) || prop.MaxLength != nil
+
+	if isPtr {
+		if !hasChecks {
+			return
+		}
+		fmt.Fprintf(body, "\tif v.%s != nil && *v.%s != \"\" {\n", goName, goName)
+		valExpr := "*v." + goName
+		writeStringConstraintBody(body, patterns, imps, structName, goName, jsonName, valExpr, strEnums, prop)
+		body.WriteString("\t}\n")
+		return
+	}
+
 	if req {
 		fmt.Fprintf(body, "\tif v.%s == \"\" {\n\t\terrs = append(errs, errors.New(%q))\n\t}\n", goName, jsonName+": required")
 	}
-	hasChecks := len(prop.Enum) > 0 || prop.Pattern != "" || (prop.MinLength != nil && *prop.MinLength > 1) || (prop.MinLength != nil && *prop.MinLength == 1 && !req) || prop.MaxLength != nil
 	if !hasChecks {
 		return
 	}
 	fmt.Fprintf(body, "\tif v.%s != \"\" {\n", goName)
-	if len(prop.Enum) > 0 {
+	valExpr := "v." + goName
+	writeStringConstraintBody(body, patterns, imps, structName, goName, jsonName, valExpr, strEnums, prop)
+	body.WriteString("\t}\n")
+}
+
+func writeStringConstraintBody(body, patterns *strings.Builder, imps *importTracker, structName, goName, jsonName, valExpr string, strEnums []string, prop *schemaNode) {
+	if len(strEnums) > 0 {
 		imps.add("fmt")
-		fmt.Fprintf(body, "\t\tswitch v.%s {\n\t\tcase ", goName)
-		for i, ev := range prop.Enum {
+		fmt.Fprintf(body, "\t\tswitch %s {\n\t\tcase ", valExpr)
+		for i, ev := range strEnums {
 			if i > 0 {
 				body.WriteString(", ")
 			}
 			fmt.Fprintf(body, "%q", ev)
 		}
 		body.WriteString(":\n\t\tdefault:\n")
-		fmt.Fprintf(body, "\t\t\terrs = append(errs, fmt.Errorf(%q, v.%s))\n\t\t}\n", jsonName+": invalid enum value %q", goName)
+		fmt.Fprintf(body, "\t\t\terrs = append(errs, fmt.Errorf(%q, %s))\n\t\t}\n", jsonName+": invalid enum value %q", valExpr)
 	}
 	if prop.MinLength != nil && *prop.MinLength > 0 {
 		imps.add("fmt")
 		imps.add("unicode/utf8")
-		fmt.Fprintf(body, "\t\tif utf8.RuneCountInString(v.%s) < %d {\n\t\t\terrs = append(errs, fmt.Errorf(%q, %d))\n\t\t}\n", goName, *prop.MinLength, jsonName+": minLength is %d", *prop.MinLength)
+		fmt.Fprintf(body, "\t\tif utf8.RuneCountInString(%s) < %d {\n\t\t\terrs = append(errs, fmt.Errorf(%q, %d))\n\t\t}\n", valExpr, *prop.MinLength, jsonName+": minLength is %d", *prop.MinLength)
 	}
 	if prop.MaxLength != nil {
 		imps.add("fmt")
 		imps.add("unicode/utf8")
-		fmt.Fprintf(body, "\t\tif utf8.RuneCountInString(v.%s) > %d {\n\t\t\terrs = append(errs, fmt.Errorf(%q, %d))\n\t\t}\n", goName, *prop.MaxLength, jsonName+": maxLength is %d", *prop.MaxLength)
+		fmt.Fprintf(body, "\t\tif utf8.RuneCountInString(%s) > %d {\n\t\t\terrs = append(errs, fmt.Errorf(%q, %d))\n\t\t}\n", valExpr, *prop.MaxLength, jsonName+": maxLength is %d", *prop.MaxLength)
 	}
 	if prop.Pattern != "" {
 		imps.add("fmt")
 		imps.add("regexp")
 		patName := "pattern" + structName + goName
 		fmt.Fprintf(patterns, "var %s = regexp.MustCompile(%q)\n", patName, prop.Pattern)
-		fmt.Fprintf(body, "\t\tif !%s.MatchString(v.%s) {\n\t\t\terrs = append(errs, fmt.Errorf(%q, v.%s))\n\t\t}\n", patName, goName, jsonName+": value %q does not match pattern", goName)
+		fmt.Fprintf(body, "\t\tif !%s.MatchString(%s) {\n\t\t\terrs = append(errs, fmt.Errorf(%q, %s))\n\t\t}\n", patName, valExpr, jsonName+": value %q does not match pattern", valExpr)
 	}
-	body.WriteString("\t}\n")
 }
 
-func renderIntValidation(body *strings.Builder, imps *importTracker, goName, jsonName string, prop *schemaNode, req bool) {
-	if prop.Minimum == nil && prop.Maximum == nil {
+func renderIntValidation(body *strings.Builder, imps *importTracker, goName, jsonName string, prop *schemaNode, req, isPtr bool) {
+	intEnums := intEnumValues(prop.Enum)
+	if prop.Minimum == nil && prop.Maximum == nil && len(intEnums) == 0 {
 		return
 	}
 	imps.add("fmt")
-	if prop.GoPointer {
+	if isPtr {
 		fmt.Fprintf(body, "\tif v.%s != nil {\n", goName)
+		if len(intEnums) > 0 {
+			fmt.Fprintf(body, "\t\tswitch *v.%s {\n\t\tcase ", goName)
+			for i, ev := range intEnums {
+				if i > 0 {
+					body.WriteString(", ")
+				}
+				fmt.Fprintf(body, "%d", ev)
+			}
+			body.WriteString(":\n\t\tdefault:\n")
+			fmt.Fprintf(body, "\t\t\terrs = append(errs, fmt.Errorf(%q, *v.%s))\n\t\t}\n", jsonName+": invalid enum value %d", goName)
+		}
 		if prop.Minimum != nil {
 			minVal := int64(*prop.Minimum)
 			fmt.Fprintf(body, "\t\tif *v.%s < %d {\n\t\t\terrs = append(errs, fmt.Errorf(%q, %d))\n\t\t}\n", goName, minVal, jsonName+": minimum is %d", minVal)
@@ -592,6 +1189,24 @@ func renderIntValidation(body *strings.Builder, imps *importTracker, goName, jso
 		return
 	}
 
+	if len(intEnums) > 0 {
+		if req {
+			fmt.Fprintf(body, "\tswitch v.%s {\n\tcase ", goName)
+		} else {
+			fmt.Fprintf(body, "\tif v.%s != 0 {\n\t\tswitch v.%s {\n\t\tcase ", goName, goName)
+		}
+		for i, ev := range intEnums {
+			if i > 0 {
+				body.WriteString(", ")
+			}
+			fmt.Fprintf(body, "%d", ev)
+		}
+		body.WriteString(":\n\t\tdefault:\n")
+		fmt.Fprintf(body, "\t\t\terrs = append(errs, fmt.Errorf(%q, v.%s))\n\t\t}\n", jsonName+": invalid enum value %d", goName)
+		if !req {
+			body.WriteString("\t}\n")
+		}
+	}
 	if prop.Minimum != nil {
 		minVal := int64(*prop.Minimum)
 		if req || minVal == 0 {
@@ -606,12 +1221,12 @@ func renderIntValidation(body *strings.Builder, imps *importTracker, goName, jso
 	}
 }
 
-func renderFloatValidation(body *strings.Builder, imps *importTracker, goName, jsonName string, prop *schemaNode) {
+func renderFloatValidation(body *strings.Builder, imps *importTracker, goName, jsonName string, prop *schemaNode, isPtr bool) {
 	if prop.Minimum == nil && prop.Maximum == nil {
 		return
 	}
 	imps.add("fmt")
-	if prop.GoPointer {
+	if isPtr {
 		fmt.Fprintf(body, "\tif v.%s != nil {\n", goName)
 		if prop.Minimum != nil {
 			fmt.Fprintf(body, "\t\tif *v.%s < %v {\n\t\t\terrs = append(errs, fmt.Errorf(%q, %v))\n\t\t}\n", goName, *prop.Minimum, jsonName+": minimum is %v", *prop.Minimum)
@@ -636,16 +1251,17 @@ func renderSliceItemValidation(body *strings.Builder, imps *importTracker, goNam
 		fmt.Fprintf(body, "\tfor i := range v.%s {\n\t\tif err := v.%s[i].Validate(); err != nil {\n\t\t\terrs = append(errs, fmt.Errorf(%q, i, err))\n\t\t}\n\t}\n", goName, goName, jsonName+"[%d]: %w")
 		return
 	}
-	if item.Type == "string" && (len(item.Enum) > 0 || (item.MinLength != nil && *item.MinLength > 0)) {
+	strEnums := stringEnumValues(item.Enum)
+	if item.Type.primary() == "string" && (len(strEnums) > 0 || (item.MinLength != nil && *item.MinLength > 0)) {
 		imps.add("fmt")
 		fmt.Fprintf(body, "\tfor i, elem := range v.%s {\n", goName)
 		if item.MinLength != nil && *item.MinLength > 0 {
 			imps.add("unicode/utf8")
 			fmt.Fprintf(body, "\t\tif utf8.RuneCountInString(elem) < %d {\n\t\t\terrs = append(errs, fmt.Errorf(%q, i, %d))\n\t\t}\n", *item.MinLength, jsonName+"[%d]: minLength is %d", *item.MinLength)
 		}
-		if len(item.Enum) > 0 {
+		if len(strEnums) > 0 {
 			body.WriteString("\t\tswitch elem {\n\t\tcase ")
-			for i, ev := range item.Enum {
+			for i, ev := range strEnums {
 				if i > 0 {
 					body.WriteString(", ")
 				}
@@ -665,25 +1281,41 @@ func resolveGoType(imps *importTracker, prop *schemaNode, req bool) string {
 		}
 		return prop.GoType
 	}
+	if inner, isNullUnion := unwrapNullableUnion(prop); isNullUnion {
+		cp := cloneNode(inner)
+		cp.GoPointer = true
+		return resolveGoType(imps, cp, false)
+	}
+	if len(prop.OneOf) > 0 || len(prop.AnyOf) > 0 {
+		imps.add("encoding/json")
+		return "json.RawMessage"
+	}
 	if prop.Ref != "" {
 		target := strings.TrimPrefix(prop.Ref, "#/$defs/")
-		if req {
+		if req && !prop.GoPointer {
 			return target
 		}
 		return "*" + target
 	}
-	switch prop.Type {
+	isPtr := prop.GoPointer || prop.Type.nullable()
+	switch prop.Type.primary() {
 	case "string":
+		if isPtr {
+			return "*string"
+		}
 		return "string"
 	case "boolean":
+		if isPtr {
+			return "*bool"
+		}
 		return "bool"
 	case "integer":
-		if prop.GoPointer {
+		if isPtr {
 			return "*int64"
 		}
 		return "int64"
 	case "number":
-		if prop.GoPointer {
+		if isPtr {
 			return "*float64"
 		}
 		return "float64"
@@ -773,13 +1405,19 @@ func VerifyGeneratedMatchesDir(specDir, targetDir string) error {
 // VerifyGeneratedMatchesDirWithSpecRoot checks whether running GenerateWithSpecRoot
 // into a temporary directory produces byte-for-byte identical *_gen.go files as targetDir.
 func VerifyGeneratedMatchesDirWithSpecRoot(specDir, specRoot, targetDir string) error {
+	return VerifyGeneratedMatchesDirWithOverlay(specDir, specRoot, "", targetDir)
+}
+
+// VerifyGeneratedMatchesDirWithOverlay checks whether running GenerateWithOverlay
+// into a temporary directory produces byte-for-byte identical *_gen.go files as targetDir.
+func VerifyGeneratedMatchesDirWithOverlay(specDir, specRoot, overlayPath, targetDir string) error {
 	tmp, err := os.MkdirTemp("", "ucpgen-verify-*")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
 
-	if err := GenerateWithSpecRoot(specDir, specRoot, tmp); err != nil {
+	if err := GenerateWithOverlay(specDir, specRoot, overlayPath, tmp); err != nil {
 		return err
 	}
 
@@ -803,18 +1441,26 @@ func VerifyGeneratedMatchesDirWithSpecRoot(specDir, specRoot, targetDir string) 
 		if entry.IsDir() {
 			continue
 		}
-		got, err := tmpRoot.ReadFile(entry.Name())
+		got, err := readRootFile(tmpRoot, entry.Name())
 		if err != nil {
 			return err
 		}
-		want, err := targetRoot.ReadFile(entry.Name())
+		want, err := readRootFile(targetRoot, entry.Name())
 		if err != nil {
-			return fmt.Errorf("missing generated file %s: %w", entry.Name(), err)
+			return fmt.Errorf("missing generated file %s in %s: %w", entry.Name(), targetDir, err)
 		}
 		if !bytes.Equal(got, want) {
-			return fmt.Errorf("generated file %s differs from committed output", entry.Name())
+			return fmt.Errorf("generated file %s differs from committed file in %s", entry.Name(), targetDir)
 		}
 	}
-	_ = io.Discard
 	return nil
+}
+
+func readRootFile(root *os.Root, name string) ([]byte, error) {
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(f)
 }

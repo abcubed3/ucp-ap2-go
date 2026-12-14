@@ -5,34 +5,34 @@
   "ref": "v2026-08-25",
   "files": {
     "schemas/cart.schema.json": {
-      "sha256": "a07d6da872c78f4aff2d5b7476d681c36292b2035f74caa2cf65bd27ff05f809"
+      "sha256": "99c036a73ceb6a10c1556a07407f16f8e3af750936a2adef64f939805c28ae48"
     },
     "schemas/catalog.schema.json": {
-      "sha256": "7887011ef49589a322d22088b92525239344eaab53959ccef48b54a9b0eb1d5b"
+      "sha256": "3f2713912cdc089d3555d6c26dd2e6b83e3d522d05579a4474a1c8de206037db"
     },
     "schemas/checkout.schema.json": {
-      "sha256": "769b4f175e2c1b404aa9feeab2d7166326d5c87810c4b1aa351bec82e93a665b"
+      "sha256": "8ad1d9aa755daedb45bb6f822d21a1ba15927a8731db47bcfcd60b37478f162b"
     },
     "schemas/discount.schema.json": {
-      "sha256": "738736c88b48ca0382657afe7e991e4c2677292ccf7621946e2df8f40eaac84d"
+      "sha256": "a601464be7a7666904570abaf34c99f63f53fba6b5f6c06e4915729e7418fffc"
     },
     "schemas/error.schema.json": {
-      "sha256": "1f4e2fd7bfab61079300f4c6f1c582e608708e3768230e7aadf339195bb44c49"
+      "sha256": "67bdba5d420683982a4562ea8b6967ca2b681b16b19585b95d24b9368c96db2c"
     },
     "schemas/fulfillment.schema.json": {
-      "sha256": "c3c1188c4455e9affce359dfbcb0d8023ea6f9c4fdb4c4e053d04d29a4be5656"
+      "sha256": "dcf65eb17c17ee8e01547d651ad871b7720798c1adf60d385f06e9bb4ad660a7"
     },
     "schemas/location.schema.json": {
-      "sha256": "ed6b7c91bc1366f689883cebc9da9f9ad674f49daa2e6a81c5baa83964ec90fc"
+      "sha256": "cd02f19f43908dae3d0ba1ce5cc995cba91862aaf2ca2a27a0dffa45008a41da"
     },
     "schemas/loyalty.schema.json": {
-      "sha256": "7e6b675af86a75c2470fa6caf9ae7246aca23a9bef9da6c57bd25eb0ae177278"
+      "sha256": "6e9e463f1dad59e7e4636b433197b2ab5b1eb5840fede7a6b75ad8f88b939eec"
     },
     "schemas/order.schema.json": {
-      "sha256": "b856614766f7eb9b877594e11b3d249b4fdc2eaec0ac99e70c138b0b24aac1cc"
+      "sha256": "a13c70edc33746ae6ea8e1bdd1cb599644e16b20a9b825e081ac6df7ed575ff3"
     },
     "schemas/profile.schema.json": {
-      "sha256": "8feb52bac55e9631e104122afe45d2699f72c36a85ccf625604b96d750418196"
+      "sha256": "98c0e7b76f74995773aea88a97d1a75b646847c9f027eecc228d37ba154982c9"
     }
   }
 }

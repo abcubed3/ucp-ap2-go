@@ -176,3 +176,162 @@ func TestCheckoutMutationFreshnessAndDefensiveWireJSON(t *testing.T) {
 		t.Fatalf("ClearWireJSON() left non-nil WireJSON: %v", chk.WireJSON())
 	}
 }
+
+func TestGenerateMultiFileDraft202012AndOverlay(t *testing.T) {
+	tmpRoot := t.TempDir()
+	specDir := filepath.Join(tmpRoot, "2026-10-01")
+	schemasDir := filepath.Join(specDir, "schemas")
+	if err := os.MkdirAll(schemasDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	commonSchema := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$id": "https://ucp.dev/2026-10-01/schemas/common.schema.json",
+		"$defs": {
+			"Money": {
+				"type": "object",
+				"required": ["amount", "currency"],
+				"properties": {
+					"amount": { "type": "integer", "minimum": 0 },
+					"currency": { "type": "string", "minLength": 3, "maxLength": 3 }
+				}
+			},
+			"BaseResource": {
+				"type": "object",
+				"required": ["id"],
+				"properties": {
+					"id": { "type": "string", "minLength": 1 }
+				}
+			}
+		}
+	}`)
+	orderSchema := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$id": "https://ucp.dev/2026-10-01/schemas/order.schema.json",
+		"title": "Order",
+		"allOf": [
+			{ "$ref": "common.schema.json#/$defs/BaseResource" },
+			{
+				"type": "object",
+				"required": ["total", "priority"],
+				"properties": {
+					"total": { "$ref": "https://ucp.dev/2026-10-01/schemas/common.schema.json#/$defs/Money" },
+					"note": { "type": ["string", "null"], "maxLength": 200 },
+					"priority": { "type": "integer", "enum": [1, 2, 3] },
+					"discount": {
+						"anyOf": [
+							{ "$ref": "common.schema.json#/$defs/Money" },
+							{ "type": "null" }
+						]
+					},
+					"payload": {
+						"oneOf": [
+							{ "type": "string" },
+							{ "type": "object" }
+						]
+					},
+					"raw_config": {}
+				}
+			}
+		]
+	}`)
+
+	if err := os.WriteFile(filepath.Join(schemasDir, "common.schema.json"), commonSchema, 0o600); err != nil {
+		t.Fatalf("WriteFile common: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(schemasDir, "order.schema.json"), orderSchema, 0o600); err != nil {
+		t.Fatalf("WriteFile order: %v", err)
+	}
+
+	cSum := sha256.Sum256(commonSchema)
+	oSum := sha256.Sum256(orderSchema)
+	lockJSON := fmt.Sprintf(`{
+		"spec": "UCP",
+		"version": "2026-10-01",
+		"files": {
+			"schemas/common.schema.json": { "sha256": %q },
+			"schemas/order.schema.json": { "sha256": %q }
+		}
+	}`, hex.EncodeToString(cSum[:]), hex.EncodeToString(oSum[:]))
+	if err := os.WriteFile(filepath.Join(specDir, "lock.json"), []byte(lockJSON), 0o600); err != nil {
+		t.Fatalf("WriteFile lock.json: %v", err)
+	}
+
+	overlayPath := filepath.Join(tmpRoot, "custom.overlay.json")
+	overlayJSON := `{
+		"types": {
+			"Order": {
+				"extensible": true,
+				"raw_json": true,
+				"properties": {
+					"raw_config": { "go_type": "json.RawMessage" }
+				}
+			}
+		}
+	}`
+	if err := os.WriteFile(overlayPath, []byte(overlayJSON), 0o600); err != nil {
+		t.Fatalf("WriteFile overlay: %v", err)
+	}
+
+	out1 := t.TempDir()
+	out2 := t.TempDir()
+	if err := GenerateWithOverlay(specDir, tmpRoot, overlayPath, out1); err != nil {
+		t.Fatalf("first GenerateWithOverlay failed: %v", err)
+	}
+	if err := GenerateWithOverlay(specDir, tmpRoot, overlayPath, out2); err != nil {
+		t.Fatalf("second GenerateWithOverlay failed: %v", err)
+	}
+
+	orderGen, err := os.ReadFile(filepath.Join(out1, "order_gen.go"))
+	if err != nil {
+		t.Fatalf("ReadFile order_gen.go: %v", err)
+	}
+	orderGen2, err := os.ReadFile(filepath.Join(out2, "order_gen.go"))
+	if err != nil {
+		t.Fatalf("ReadFile out2/order_gen.go: %v", err)
+	}
+	if !bytes.Equal(orderGen, orderGen2) {
+		t.Fatal("non-deterministic order_gen.go output")
+	}
+
+	normalized := strings.Join(strings.Fields(string(orderGen)), " ")
+	for _, want := range []string{
+		"ID string",
+		"Total Money",
+		"Note *string",
+		"Priority int64",
+		"Discount *Money",
+		"Payload json.RawMessage",
+		"RawConfig json.RawMessage",
+		"Extensions map[string]json.RawMessage",
+		"wireJSON []byte",
+		"case 1, 2, 3:",
+	} {
+		if !strings.Contains(normalized, want) {
+			t.Errorf("generated order_gen.go missing %q:\n%s", want, orderGen)
+		}
+	}
+}
+
+func TestBundledWireSchemasExcludeVendorExtensions(t *testing.T) {
+	schemasDir := filepath.Join("..", "..", "..", "spec", "2026-08-25", "schemas")
+	entries, err := os.ReadDir(schemasDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".schema.json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(schemasDir, e.Name()))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", e.Name(), err)
+		}
+		for _, forbidden := range []string{"x-go-type", "x-go-pointer", "x-ucp-extensible", "x-ucp-raw-json"} {
+			if strings.Contains(string(raw), forbidden) {
+				t.Errorf("%s contains proprietary vendor extension %q", e.Name(), forbidden)
+			}
+		}
+	}
+}

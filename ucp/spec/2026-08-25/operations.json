@@ -1,0 +1,150 @@
+{
+  "version": "2026-08-25",
+  "operations": {
+    "search_catalog": {
+      "request": {
+        "schema": "catalog#/$defs/CatalogSearchRequest",
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "catalog#/$defs/CatalogSearchResponse"
+      }
+    },
+    "lookup_catalog_item": {
+      "request": {
+        "id_only": true,
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "catalog"
+      }
+    },
+    "search_locations": {
+      "request": {
+        "schema": "location#/$defs/LocationSearchRequest",
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "location#/$defs/LocationSearchResponse"
+      }
+    },
+    "lookup_location": {
+      "request": {
+        "id_only": true,
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "location"
+      }
+    },
+    "create_cart": {
+      "request": {
+        "schema": "cart#/$defs/CreateCartRequest"
+      },
+      "response": {
+        "schema": "cart"
+      }
+    },
+    "get_cart": {
+      "request": {
+        "id_only": true,
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "cart"
+      }
+    },
+    "update_cart": {
+      "request": {
+        "schema": "cart#/$defs/UpdateCartRequest"
+      },
+      "response": {
+        "schema": "cart"
+      }
+    },
+    "cancel_cart": {
+      "request": {
+        "id_only": true,
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "cart",
+        "allow_empty": true
+      }
+    },
+    "create_checkout": {
+      "request": {
+        "schema": "checkout#/$defs/CreateCheckoutRequest"
+      },
+      "response": {
+        "schema": "checkout",
+        "error_schema": "error"
+      }
+    },
+    "get_checkout": {
+      "request": {
+        "id_only": true,
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "checkout"
+      }
+    },
+    "update_checkout": {
+      "request": {
+        "schema": "checkout#/$defs/UpdateCheckoutRequest"
+      },
+      "response": {
+        "schema": "checkout",
+        "error_schema": "error"
+      }
+    },
+    "complete_checkout": {
+      "request": {
+        "schema": "checkout#/$defs/CompleteCheckoutRequest",
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "checkout",
+        "error_schema": "error"
+      }
+    },
+    "cancel_checkout": {
+      "request": {
+        "id_only": true,
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "checkout"
+      }
+    },
+    "get_order": {
+      "request": {
+        "id_only": true,
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "order"
+      }
+    },
+    "cancel_order": {
+      "request": {
+        "id_only": true,
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "order",
+        "error_schema": "error"
+      }
+    },
+    "update_order": {
+      "request": {
+        "schema": "order"
+      },
+      "response": {
+        "schema": "order",
+        "error_schema": "error"
+      }
+    }
+  }
+}

@@ -228,13 +228,13 @@ type stubMerchantSvc struct {
 }
 
 func (s *stubMerchantSvc) SearchCatalog(context.Context, *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error) {
-	return &schema.CatalogSearchResponse{}, nil
+	return &schema.CatalogSearchResponse{Items: []schema.CatalogItem{}}, nil
 }
 func (s *stubMerchantSvc) LookupCatalogItem(context.Context, string) (*schema.CatalogItem, error) {
 	return nil, ErrNotFound
 }
 func (s *stubMerchantSvc) SearchLocations(context.Context, *schema.LocationSearchRequest) (*schema.LocationSearchResponse, error) {
-	return &schema.LocationSearchResponse{}, nil
+	return &schema.LocationSearchResponse{Locations: []schema.Location{}}, nil
 }
 func (s *stubMerchantSvc) LookupLocation(context.Context, string) (*schema.Location, error) {
 	return nil, ErrNotFound
@@ -252,19 +252,32 @@ func (s *stubMerchantSvc) CancelCart(context.Context, string) (*schema.Cart, err
 	return nil, ErrNotFound
 }
 func (s *stubMerchantSvc) CreateCheckout(context.Context, *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
-	return s.chk, s.err
+	return normalizeStubCheckout(s.chk), s.err
 }
 func (s *stubMerchantSvc) GetCheckout(context.Context, string) (*schema.Checkout, error) {
-	return s.chk, s.err
+	return normalizeStubCheckout(s.chk), s.err
 }
 func (s *stubMerchantSvc) UpdateCheckout(context.Context, string, *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
-	return s.chk, s.err
+	return normalizeStubCheckout(s.chk), s.err
 }
 func (s *stubMerchantSvc) CompleteCheckout(context.Context, string, *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
-	return s.chk, s.err
+	return normalizeStubCheckout(s.chk), s.err
 }
 func (s *stubMerchantSvc) CancelCheckout(context.Context, string) (*schema.Checkout, error) {
-	return s.chk, s.err
+	return normalizeStubCheckout(s.chk), s.err
+}
+
+func normalizeStubCheckout(chk *schema.Checkout) *schema.Checkout {
+	if chk == nil {
+		return nil
+	}
+	if chk.LineItems == nil {
+		chk.LineItems = []schema.LineItem{}
+	}
+	if chk.Totals == nil {
+		chk.Totals = []schema.Total{}
+	}
+	return chk
 }
 
 func TestServiceWrapperSessionLockAndPIIScrubbing(t *testing.T) {
@@ -817,19 +830,19 @@ type checkoutOnlySvc struct {
 }
 
 func (c *checkoutOnlySvc) CreateCheckout(context.Context, *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
-	return c.chk, nil
+	return normalizeStubCheckout(c.chk), nil
 }
 func (c *checkoutOnlySvc) GetCheckout(context.Context, string) (*schema.Checkout, error) {
-	return c.chk, nil
+	return normalizeStubCheckout(c.chk), nil
 }
 func (c *checkoutOnlySvc) UpdateCheckout(context.Context, string, *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
-	return c.chk, nil
+	return normalizeStubCheckout(c.chk), nil
 }
 func (c *checkoutOnlySvc) CompleteCheckout(context.Context, string, *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
-	return c.chk, nil
+	return normalizeStubCheckout(c.chk), nil
 }
 func (c *checkoutOnlySvc) CancelCheckout(context.Context, string) (*schema.Checkout, error) {
-	return c.chk, nil
+	return normalizeStubCheckout(c.chk), nil
 }
 
 func TestPartialHandlersAndBuildMerchantProfile(t *testing.T) {
@@ -1423,8 +1436,8 @@ func TestEnvelopeWrapperAllOperationsAndOptions(t *testing.T) {
 	}
 
 	// Test NewEnvelopeWrapper with MerchantProfileResolver, raw splice, and preserved signed ucp+ap2.
-	signedRaw := []byte(`{"id":"chk_env_1","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","session_id":"chk_env_1","capabilities":[{"name":"dev.ucp.shopping.checkout","version":"2026-08-25","spec":"https://ucp.dev/spec/checkout"}]},"totals":[{"type":"total","amount":900}],"com.vendor.extra":{"flag":true},"ap2":{"merchant_authorization":"hdr..sig"}}`)
-	unsignRaw := []byte(`{"id":"chk_env_2","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":900}],"messages":[{"type":"warning","code":"card_warn","message":"Card 4111-1111-1111-1111 failed"}],"com.vendor.extra":{"flag":true}}`)
+	signedRaw := []byte(`{"id":"chk_env_1","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","session_id":"chk_env_1","capabilities":[{"name":"dev.ucp.shopping.checkout","version":"2026-08-25","spec":"https://ucp.dev/spec/checkout"}]},"line_items":[],"totals":[{"type":"total","amount":900}],"com.vendor.extra":{"flag":true},"ap2":{"merchant_authorization":"hdr..sig"}}`)
+	unsignRaw := []byte(`{"id":"chk_env_2","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":900}],"messages":[{"type":"warning","code":"card_warn","message":"Card 4111-1111-1111-1111 failed"}],"com.vendor.extra":{"flag":true}}`)
 	var returnBody []byte
 	envWrap := NewEnvelopeWrapper(
 		rawEnvelopeFunc(func(callCtx context.Context, _ *OperationEnvelope) (*RawCallResult, error) {
@@ -1447,8 +1460,8 @@ func TestEnvelopeWrapperAllOperationsAndOptions(t *testing.T) {
 	// Case A: pre-signed "ucp" + "ap2.merchant_authorization" preserved byte-for-byte.
 	returnBody = signedRaw
 	resA, err := envWrap.HandleEnvelope(ctx, &OperationEnvelope{
-		Operation: OpCreateCheckout,
-		Meta:      RequestMeta{Transport: TransportREST, AgentProfileHeader: `profile="https://agent.example/.well-known/ucp"`},
+		Operation:  OpCreateCheckout,
+		Meta:       RequestMeta{Transport: TransportREST, AgentProfileHeader: `profile="https://agent.example/.well-known/ucp"`},
 		RawRequest: json.RawMessage(`{"currency":"USD"}`),
 	})
 	if err != nil || !sawCallCtx || !bytes.Equal(resA.RawBody, signedRaw) {
@@ -1458,8 +1471,8 @@ func TestEnvelopeWrapperAllOperationsAndOptions(t *testing.T) {
 	// Case B: missing "ucp" is spliced, PII in messages scrubbed, "com.vendor.extra" preserved.
 	returnBody = unsignRaw
 	resB, err := envWrap.HandleEnvelope(ctx, &OperationEnvelope{
-		Operation: OpCreateCheckout,
-		Meta:      RequestMeta{Transport: TransportREST, AgentProfileHeader: `profile="https://agent.example/.well-known/ucp"`},
+		Operation:  OpCreateCheckout,
+		Meta:       RequestMeta{Transport: TransportREST, AgentProfileHeader: `profile="https://agent.example/.well-known/ucp"`},
 		RawRequest: json.RawMessage(`{"currency":"USD"}`),
 	})
 	if err != nil {
@@ -1575,10 +1588,10 @@ func TestTypedEnvelopeAdapterAll13OpsAndEdgeCases(t *testing.T) {
 
 	// Exercise HandleEnvelope directly across all 13 operations (decoding raw JSON via CodecRegistry).
 	ops := []struct {
-		op    string
-		id    string
-		body  string
-		idem  string
+		op   string
+		id   string
+		body string
+		idem string
 	}{
 		{OpSearchCatalog, "", `{"query":"coffee"}`, ""},
 		{OpLookupCatalogItem, "sku_1", ``, ""},
@@ -1673,12 +1686,12 @@ func TestTypedEnvelopeAdapterAll13OpsAndEdgeCases(t *testing.T) {
 	noProfWrap := NewEnvelopeWrapper(
 		rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
 			return &RawCallResult{
-				RawBody: json.RawMessage(`{"id":"chk_meta_1","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","capabilities":[{"name":"dev.ucp.common.payment.ap2_mandate","version":"2026-08-25"}]},"totals":[{"type":"total","amount":100}]}`),
+				RawBody: json.RawMessage(`{"id":"chk_meta_1","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","capabilities":[{"name":"dev.ucp.common.payment.ap2_mandate","version":"2026-08-25"}]},"line_items":[],"totals":[{"type":"total","amount":100}]}`),
 			}, nil
 		}),
 		WithRequireUCPAgent(false),
 	)
-	if _, err := noProfWrap.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout}); err != nil {
+	if _, err := noProfWrap.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout, RawRequest: json.RawMessage(`{"currency":"USD"}`)}); err != nil {
 		t.Fatalf("resolveSessionFromMeta CreateCheckout: %v", err)
 	}
 	// Version mismatch on raw checkout response.
@@ -1691,7 +1704,7 @@ func TestTypedEnvelopeAdapterAll13OpsAndEdgeCases(t *testing.T) {
 		WithMerchantProfile(prof),
 		WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) { return prof, nil }),
 	)
-	if _, err := mismatchWrap.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout, Meta: meta}); !errors.Is(err, negotiate.ErrVersionMismatch) {
+	if _, err := mismatchWrap.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout, Meta: meta, RawRequest: json.RawMessage(`{"currency":"USD"}`)}); !errors.Is(err, negotiate.ErrVersionMismatch) {
 		t.Fatalf("version mismatch err = %v, want ErrVersionMismatch", err)
 	}
 
@@ -1754,35 +1767,48 @@ func (f *fullStubMerchant) LookupLocation(context.Context, string) (*schema.Loca
 	return f.loc, nil
 }
 func (f *fullStubMerchant) CreateCart(context.Context, *schema.CreateCartRequest) (*schema.Cart, error) {
-	return f.cart, nil
+	return normalizeStubCart(f.cart), nil
 }
 func (f *fullStubMerchant) GetCart(context.Context, string) (*schema.Cart, error) {
-	return f.cart, nil
+	return normalizeStubCart(f.cart), nil
 }
 func (f *fullStubMerchant) UpdateCart(context.Context, string, *schema.UpdateCartRequest) (*schema.Cart, error) {
-	return f.cart, nil
+	return normalizeStubCart(f.cart), nil
 }
 func (f *fullStubMerchant) CancelCart(context.Context, string) (*schema.Cart, error) {
-	return f.cart, nil
+	return normalizeStubCart(f.cart), nil
 }
 func (f *fullStubMerchant) CreateCheckout(context.Context, *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
-	return f.chk, nil
+	return normalizeStubCheckout(f.chk), nil
 }
 func (f *fullStubMerchant) GetCheckout(context.Context, string) (*schema.Checkout, error) {
-	return f.chk, nil
+	return normalizeStubCheckout(f.chk), nil
 }
 func (f *fullStubMerchant) UpdateCheckout(context.Context, string, *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
-	return f.chk, nil
+	return normalizeStubCheckout(f.chk), nil
 }
 func (f *fullStubMerchant) CompleteCheckout(context.Context, string, *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
-	cp := *f.chk
+	cp := *normalizeStubCheckout(f.chk)
 	cp.Status = "completed"
 	return &cp, nil
 }
 func (f *fullStubMerchant) CancelCheckout(context.Context, string) (*schema.Checkout, error) {
-	cp := *f.chk
+	cp := *normalizeStubCheckout(f.chk)
 	cp.Status = "canceled"
 	return &cp, nil
+}
+
+func normalizeStubCart(c *schema.Cart) *schema.Cart {
+	if c == nil {
+		return nil
+	}
+	if c.LineItems == nil {
+		c.LineItems = []schema.LineItem{}
+	}
+	if c.Totals == nil {
+		c.Totals = []schema.Total{}
+	}
+	return c
 }
 
 func TestTransportValidationErrorPathsAndDiscoveryFetcher(t *testing.T) {
@@ -1811,21 +1837,21 @@ func TestTransportValidationErrorPathsAndDiscoveryFetcher(t *testing.T) {
 	partial := NewServiceWrapperFromHandlers(Handlers{Checkout: &checkoutOnlySvc{}})
 	for _, op := range []string{OpSearchCatalog, OpLookupCatalogItem, OpSearchLocations, OpLookupLocation, OpCreateCart, OpGetCart, OpUpdateCart, OpCancelCart} {
 		if _, err := partial.HandleEnvelope(ctx, &OperationEnvelope{
-			Operation: op,
+			Operation:  op,
 			ResourceID: "x",
-			Meta: RequestMeta{AgentProfileHeader: `profile="https://agent.example/.well-known/ucp"`},
+			Meta:       RequestMeta{AgentProfileHeader: `profile="https://agent.example/.well-known/ucp"`},
 		}); !errors.Is(err, ErrUnsupportedCapability) {
 			// Without agent profile resolver it fails before adapter unless requireAgent=false.
 			_ = err
 		}
 	}
-	partialOpen := NewServiceWrapperFromHandlers(Handlers{Checkout: &checkoutOnlySvc{}}, WithRequireUCPAgent(false))
+	partialOpen := NewServiceWrapperFromHandlers(Handlers{Checkout: &checkoutOnlySvc{}}, WithRequireUCPAgent(false), WithWireValidationMode(WireValidationDisabled))
 	for _, op := range []string{OpSearchCatalog, OpLookupCatalogItem, OpSearchLocations, OpLookupLocation, OpCreateCart, OpGetCart, OpUpdateCart, OpCancelCart} {
 		if _, err := partialOpen.HandleEnvelope(ctx, &OperationEnvelope{Operation: op, ResourceID: "x"}); !errors.Is(err, ErrUnsupportedCapability) {
 			t.Fatalf("partialOpen.HandleEnvelope(%s) err = %v, want ErrUnsupportedCapability", op, err)
 		}
 	}
-	noCheckoutOpen := NewServiceWrapperFromHandlers(Handlers{Catalog: &fullStubMerchant{}}, WithRequireUCPAgent(false))
+	noCheckoutOpen := NewServiceWrapperFromHandlers(Handlers{Catalog: &fullStubMerchant{}}, WithRequireUCPAgent(false), WithWireValidationMode(WireValidationDisabled))
 	for _, op := range []string{OpCreateCheckout, OpGetCheckout, OpUpdateCheckout, OpCompleteCheckout, OpCancelCheckout} {
 		if _, err := noCheckoutOpen.HandleEnvelope(ctx, &OperationEnvelope{Operation: op, ResourceID: "x"}); !errors.Is(err, ErrUnsupportedCapability) {
 			t.Fatalf("noCheckoutOpen.HandleEnvelope(%s) err = %v, want ErrUnsupportedCapability", op, err)
@@ -2096,7 +2122,7 @@ func TestCoverageGapDecodeAndWrapperHelpers(t *testing.T) {
 			ContinueURL: "http://insecure.example/c",
 		}
 	}), WithRequireUCPAgent(false))
-	if _, err := recWrap1.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout}); !errors.Is(err, ErrInvalidContinueURL) {
+	if _, err := recWrap1.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout, RawRequest: json.RawMessage(`{"currency":"USD"}`)}); !errors.Is(err, ErrInvalidContinueURL) {
 		t.Fatalf("handleRecoverableRaw invalid continue_url err = %v", err)
 	}
 	recWrap2 := NewEnvelopeWrapper(rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
@@ -2106,7 +2132,7 @@ func TestCoverageGapDecodeAndWrapperHelpers(t *testing.T) {
 			Message:  "ok",
 		}
 	}), WithRequireUCPAgent(false))
-	if res, err := recWrap2.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout}); err != nil || res.StatusCode != http.StatusOK || res.Recoverable == nil {
+	if res, err := recWrap2.HandleEnvelope(ctx, &OperationEnvelope{Operation: OpCreateCheckout, RawRequest: json.RawMessage(`{"currency":"USD"}`)}); err != nil || res.StatusCode != http.StatusOK || res.Recoverable == nil {
 		t.Fatalf("handleRecoverableRaw schema.RecoverableError = (%+v, %v)", res, err)
 	}
 
@@ -2162,4 +2188,236 @@ func TestCoverageGapDecodeAndWrapperHelpers(t *testing.T) {
 }
 func (s *stubA2AGenericAdapter) Bind(context.Context, string, *schema.TransportBinding, *discovery.Profile) (CommerceClient, error) {
 	return &stubA2ACommerceClient{item: &schema.CatalogItem{ID: "a2a"}}, nil
+}
+
+func TestWireValidationDefaultStrictAndModes(t *testing.T) {
+	ctx := t.Context()
+	validReq := json.RawMessage(`{"currency":"USD"}`)
+	invalidReq := json.RawMessage(`{"currency":123}`)
+	validResp := json.RawMessage(`{"id":"chk_1","status":"incomplete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":100}]}`)
+	invalidResp := json.RawMessage(`{"id":"chk_1","status":"incomplete","currency":"USD","totals":[{"type":"total","amount":100}]}`)
+
+	// 1. Default NewEnvelopeWrapper (no WithSpecRegistry) enforces strict request + response validation
+	// and aborts the idempotency lease when outbound validation fails.
+	calls := 0
+	returnValid := false
+	strictWrap := NewEnvelopeWrapper(rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
+		calls++
+		if returnValid {
+			return &RawCallResult{RawBody: slices.Clone(validResp)}, nil
+		}
+		return &RawCallResult{RawBody: slices.Clone(invalidResp)}, nil
+	}), WithRequireUCPAgent(false))
+
+	if _, err := strictWrap.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation:  OpCreateCheckout,
+		RawRequest: invalidReq,
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("default strict invalid request err = %v, want ErrInvalidRequest", err)
+	}
+	if calls != 0 {
+		t.Fatalf("handler should not be called on invalid request, calls = %d", calls)
+	}
+
+	// Outbound failure must not commit idempotency record.
+	idemMeta := RequestMeta{IdempotencyKey: "idem-strict-1"}
+	if _, err := strictWrap.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation:  OpCreateCheckout,
+		Meta:       idemMeta,
+		RawRequest: validReq,
+	}); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("default strict invalid response err = %v, want ErrInvalidResponse", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 handler call, got %d", calls)
+	}
+
+	// Re-sending same idempotency key after aborted response validation must re-execute handler and succeed.
+	returnValid = true
+	res, err := strictWrap.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation:  OpCreateCheckout,
+		Meta:       idemMeta,
+		RawRequest: validReq,
+	})
+	if err != nil || res == nil || calls != 2 {
+		t.Fatalf("retry after aborted response validation = (%+v, %v, calls=%d)", res, err, calls)
+	}
+	// Replay now hits idempotency cache.
+	if _, err := strictWrap.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation:  OpCreateCheckout,
+		Meta:       idemMeta,
+		RawRequest: validReq,
+	}); err != nil || calls != 2 {
+		t.Fatalf("cached replay after valid commit = (err=%v, calls=%d)", err, calls)
+	}
+
+	// 2. WireValidationRequestOnly: rejects invalid request, permits invalid response.
+	reqOnlyWrap := NewEnvelopeWrapper(rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
+		return &RawCallResult{RawBody: slices.Clone(invalidResp)}, nil
+	}), WithRequireUCPAgent(false), WithWireValidationMode(WireValidationRequestOnly))
+	if _, err := reqOnlyWrap.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation:  OpCreateCheckout,
+		RawRequest: invalidReq,
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("RequestOnly invalid request err = %v, want ErrInvalidRequest", err)
+	}
+	if _, err := reqOnlyWrap.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation:  OpCreateCheckout,
+		RawRequest: validReq,
+	}); err != nil {
+		t.Fatalf("RequestOnly invalid response err = %v, want nil", err)
+	}
+
+	// 3. WireValidationWarnOnly, WireValidationDisabled, and WithSpecRegistry(nil) permit both.
+	for _, tc := range []struct {
+		name string
+		opt  WrapperOption
+	}{
+		{"WarnOnly", WithWireValidationMode(WireValidationWarnOnly)},
+		{"Disabled", WithWireValidationMode(WireValidationDisabled)},
+		{"NilRegistryOptOut", WithSpecRegistry(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := NewEnvelopeWrapper(rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
+				return &RawCallResult{RawBody: slices.Clone(invalidResp)}, nil
+			}), WithRequireUCPAgent(false), tc.opt)
+			if _, err := w.HandleEnvelope(ctx, &OperationEnvelope{
+				Operation:  OpCreateCheckout,
+				RawRequest: invalidReq,
+			}); err != nil {
+				t.Fatalf("%s invalid req+resp err = %v, want nil", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestWireValidationScrubbedRecoverableBeforeIdempotency(t *testing.T) {
+	ctx := t.Context()
+
+	// Valid recoverable error on create_checkout passes response validation and is committed to idempotency cache.
+	recCalls := 0
+	recWrap := NewEnvelopeWrapper(rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
+		recCalls++
+		return nil, &RecoverableError{
+			Code:     "requires_escalation",
+			Severity: "recoverable",
+			Message:  "Card 4111-1111-1111-1111 requires 3DS",
+		}
+	}), WithRequireUCPAgent(false))
+
+	env := &OperationEnvelope{
+		Operation:  OpCreateCheckout,
+		Meta:       RequestMeta{IdempotencyKey: "idem-rec-1"},
+		RawRequest: json.RawMessage(`{"currency":"USD"}`),
+	}
+	res1, err := recWrap.HandleEnvelope(ctx, env)
+	if err != nil || res1 == nil || res1.Recoverable == nil || recCalls != 1 {
+		t.Fatalf("first recoverable call = (%+v, %v, calls=%d)", res1, err, recCalls)
+	}
+	if strings.Contains(res1.Recoverable.Message, "4111-1111-1111-1111") {
+		t.Fatalf("expected scrubbed recoverable message, got %q", res1.Recoverable.Message)
+	}
+	res2, err := recWrap.HandleEnvelope(ctx, env)
+	if err != nil || res2 == nil || res2.Recoverable == nil || recCalls != 1 {
+		t.Fatalf("replayed recoverable call = (%+v, %v, calls=%d)", res2, err, recCalls)
+	}
+
+	// Recoverable error returned on get_checkout (where error response schema is not allowed) fails outbound validation.
+	badRecWrap := NewEnvelopeWrapper(rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
+		return nil, &RecoverableError{
+			Code:     "requires_escalation",
+			Severity: "recoverable",
+			Message:  "unexpected recoverable error on get_checkout",
+		}
+	}), WithRequireUCPAgent(false))
+	if _, err := badRecWrap.HandleEnvelope(ctx, &OperationEnvelope{
+		Operation:  OpGetCheckout,
+		ResourceID: "chk_1",
+	}); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("recoverable error on get_checkout err = %v, want ErrInvalidResponse", err)
+	}
+}
+
+func TestCodecRegistryFailClosedAndOptInFallback(t *testing.T) {
+	ctx := t.Context()
+	const syntheticVersion = "2026-11-15"
+
+	svc := &fullStubMerchant{
+		chk: &schema.Checkout{
+			ID:        "chk_v2",
+			Status:    "incomplete",
+			Currency:  "USD",
+			LineItems: []schema.LineItem{},
+			Totals:    []schema.Total{{Type: "total", Amount: 100}},
+		},
+	}
+	profV2, err := BuildMerchantProfile(
+		"https://shop.example",
+		syntheticVersion,
+		Handlers{Checkout: svc},
+		WithProfileRESTEndpoint("https://shop.example/ucp"),
+	)
+	if err != nil {
+		t.Fatalf("BuildMerchantProfile: %v", err)
+	}
+	meta := RequestMeta{
+		Transport:          TransportREST,
+		AgentProfileHeader: `profile="https://agent.example/.well-known/ucp", version="2026-11-15"`,
+	}
+	env := &OperationEnvelope{
+		Operation:   OpCreateCheckout,
+		SpecVersion: syntheticVersion,
+		Meta:        meta,
+		RawRequest:  json.RawMessage(`{"currency":"USD"}`),
+	}
+
+	// 1. Default behavior: fail closed with ErrUnsupportedCodec when negotiated version has no registered codec.
+	failClosedWrap := NewServiceWrapper(
+		svc,
+		WithMerchantProfile(profV2),
+		WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) { return profV2, nil }),
+		WithWireValidationMode(WireValidationDisabled),
+	)
+	if _, err := failClosedWrap.HandleEnvelope(ctx, env); !errors.Is(err, ErrUnsupportedCodec) {
+		t.Fatalf("unregistered version codec err = %v, want ErrUnsupportedCodec", err)
+	}
+
+	// 2. Explicit opt-in fallback succeeds.
+	fallbackWrap := NewServiceWrapper(
+		svc,
+		WithMerchantProfile(profV2),
+		WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) { return profV2, nil }),
+		WithWireValidationMode(WireValidationDisabled),
+		WithAllowCodecFallback(true),
+	)
+	if res, err := fallbackWrap.HandleEnvelope(ctx, env); err != nil || res == nil {
+		t.Fatalf("WithAllowCodecFallback(true) = (%+v, %v)", res, err)
+	}
+
+	// 3. Registering a VersionCodec for syntheticVersion succeeds without fallback.
+	customCodecs := schema.NewCodecRegistry()
+	customCodecs.Register(stubVersionCodec{version: syntheticVersion})
+	registeredWrap := NewServiceWrapper(
+		svc,
+		WithMerchantProfile(profV2),
+		WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) { return profV2, nil }),
+		WithWireValidationMode(WireValidationDisabled),
+		WithCodecRegistry(customCodecs),
+	)
+	if res, err := registeredWrap.HandleEnvelope(ctx, env); err != nil || res == nil {
+		t.Fatalf("registered custom codec = (%+v, %v)", res, err)
+	}
+}
+
+type stubVersionCodec struct{ version string }
+
+func (c stubVersionCodec) Version() string { return c.version }
+func (c stubVersionCodec) DecodeRequest(_ string, raw []byte, dst any) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, dst)
+}
+func (c stubVersionCodec) EncodeResponse(_ string, src any) ([]byte, error) {
+	return json.Marshal(src)
 }

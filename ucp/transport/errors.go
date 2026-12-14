@@ -29,6 +29,10 @@ var (
 	ErrMissingUCPAgent = errors.New("transport: missing UCP-Agent profile")
 	// ErrInvalidRequest indicates a malformed transport request or schema failure.
 	ErrInvalidRequest = errors.New("transport: invalid request")
+	// ErrInvalidResponse indicates an outbound handler response failed wire schema validation.
+	ErrInvalidResponse = errors.New("transport: invalid response")
+	// ErrUnsupportedCodec indicates no [schema.VersionCodec] is registered for the negotiated UCP version.
+	ErrUnsupportedCodec = errors.New("transport: unsupported version codec")
 	// ErrNotFound indicates the requested catalog item, location, cart, or checkout does not exist.
 	ErrNotFound = errors.New("transport: resource not found")
 	// ErrConflict indicates an idempotency mismatch or state conflict.

@@ -323,3 +323,280 @@ func TestStringFormatNumberArrayAndObjectConstraints(t *testing.T) {
 		})
 	}
 }
+
+func TestMultiDocumentBundleCrossRefResolution(t *testing.T) {
+	docs := map[string][]byte{
+		"common": []byte(`{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"$id": "https://ucp.dev/2026-10-01/schemas/common.schema.json",
+			"$defs": {
+				"Currency": {
+					"type": "string",
+					"pattern": "^[A-Z]{3}$"
+				},
+				"Money": {
+					"type": "object",
+					"required": ["amount", "currency"],
+					"properties": {
+						"amount": { "type": "integer", "minimum": 0 },
+						"currency": { "$ref": "#/$defs/Currency" }
+					},
+					"additionalProperties": false
+				}
+			}
+		}`),
+		"order": []byte(`{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"$id": "https://ucp.dev/2026-10-01/schemas/order.schema.json",
+			"type": "object",
+			"required": ["id", "total", "tax"],
+			"properties": {
+				"id": { "type": "string", "format": "uuid" },
+				"total": { "$ref": "common.schema.json#/$defs/Money" },
+				"tax": { "$ref": "https://ucp.dev/2026-10-01/schemas/common.schema.json#/$defs/Money" }
+			},
+			"additionalProperties": false
+		}`),
+	}
+
+	bundle, err := CompileBundle(docs)
+	if err != nil {
+		t.Fatalf("CompileBundle: %v", err)
+	}
+	orderSchema, ok := bundle.Schema("order")
+	if !ok {
+		t.Fatal("missing order schema in bundle")
+	}
+
+	valid := `{"id":"550e8400-e29b-41d4-a716-446655440000","total":{"amount":1500,"currency":"USD"},"tax":{"amount":120,"currency":"USD"}}`
+	if err := orderSchema.ValidateJSON([]byte(valid)); err != nil {
+		t.Fatalf("valid cross-document payload failed: %v", err)
+	}
+
+	// Chained local $ref inside target document must enforce Currency pattern.
+	badCurrency := `{"id":"550e8400-e29b-41d4-a716-446655440000","total":{"amount":1500,"currency":"usd"},"tax":{"amount":120,"currency":"USD"}}`
+	if err := orderSchema.ValidateJSON([]byte(badCurrency)); err == nil {
+		t.Fatal("expected error for invalid currency via chained cross-doc $ref")
+	}
+
+	// Unresolved remote $ref must fail closed without network calls.
+	remoteBundle, err := CompileBundle(map[string][]byte{
+		"remote": []byte(`{"$ref": "https://example.invalid/never-fetched.json"}`),
+	})
+	if err != nil {
+		t.Fatalf("CompileBundle(remote): %v", err)
+	}
+	remoteSchema, _ := remoteBundle.Schema("remote")
+	if err := remoteSchema.ValidateJSON([]byte(`{}`)); err == nil {
+		t.Fatal("expected unresolved external $ref to fail")
+	}
+}
+
+func TestDraft202012Keywords(t *testing.T) {
+	t.Run("if_then_else", func(t *testing.T) {
+		s, err := Compile([]byte(`{
+			"type": "object",
+			"properties": {
+				"kind": { "type": "string" },
+				"card_last4": { "type": "string", "pattern": "^[0-9]{4}$" },
+				"wallet_id": { "type": "string", "minLength": 1 }
+			},
+			"if": {
+				"properties": { "kind": { "const": "card" } },
+				"required": ["kind"]
+			},
+			"then": { "required": ["card_last4"] },
+			"else": { "required": ["wallet_id"] }
+		}`))
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"kind":"card","card_last4":"4242"}`)); err != nil {
+			t.Fatalf("then branch valid failed: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"kind":"card"}`)); err == nil {
+			t.Fatal("expected then branch failure")
+		}
+		if err := s.ValidateJSON([]byte(`{"kind":"wallet","wallet_id":"w_1"}`)); err != nil {
+			t.Fatalf("else branch valid failed: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"kind":"wallet"}`)); err == nil {
+			t.Fatal("expected else branch failure")
+		}
+	})
+
+	t.Run("dependentRequired", func(t *testing.T) {
+		s, err := Compile([]byte(`{
+			"type": "object",
+			"dependentRequired": {
+				"credit_card": ["billing_address"]
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"name":"Ada"}`)); err != nil {
+			t.Fatalf("trigger absent should pass: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"credit_card":"4242","billing_address":"123 Main"}`)); err != nil {
+			t.Fatalf("dependent present should pass: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"credit_card":"4242"}`)); err == nil {
+			t.Fatal("expected dependentRequired failure")
+		}
+	})
+
+	t.Run("patternProperties", func(t *testing.T) {
+		s, err := Compile([]byte(`{
+			"type": "object",
+			"properties": { "id": { "type": "string" } },
+			"patternProperties": {
+				"^x-": { "type": "integer", "minimum": 1 }
+			},
+			"additionalProperties": false
+		}`))
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"id":"1","x-score":5}`)); err != nil {
+			t.Fatalf("patternProperties valid failed: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"id":"1","x-score":0}`)); err == nil {
+			t.Fatal("expected patternProperties constraint failure")
+		}
+		if err := s.ValidateJSON([]byte(`{"id":"1","other":1}`)); err == nil {
+			t.Fatal("expected additionalProperties failure for non-matching key")
+		}
+		if _, err := Compile([]byte(`{"patternProperties":{"[unclosed":{"type":"string"}}}`)); err == nil {
+			t.Fatal("expected Compile error for invalid patternProperties regex")
+		}
+	})
+
+	t.Run("unevaluatedProperties", func(t *testing.T) {
+		s, err := Compile([]byte(`{
+			"type": "object",
+			"allOf": [
+				{ "properties": { "a": { "type": "string" } } },
+				{ "properties": { "b": { "type": "integer" } } }
+			],
+			"if": { "properties": { "a": { "const": "special" } }, "required": ["a"] },
+			"then": { "properties": { "c": { "type": "boolean" } } },
+			"unevaluatedProperties": false
+		}`))
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"a":"ok","b":2}`)); err != nil {
+			t.Fatalf("allOf evaluated props should pass: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"a":"special","b":2,"c":true}`)); err != nil {
+			t.Fatalf("if/then evaluated prop c should pass: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"a":"ok","b":2,"c":true}`)); err == nil {
+			t.Fatal("expected unevaluatedProperties failure when if branch did not match")
+		}
+		if err := s.ValidateJSON([]byte(`{"a":"ok","b":2,"extra":1}`)); err == nil {
+			t.Fatal("expected unevaluatedProperties failure for extra key")
+		}
+	})
+
+	t.Run("prefixItems_and_items", func(t *testing.T) {
+		s, err := Compile([]byte(`{
+			"type": "array",
+			"prefixItems": [
+				{ "type": "string" },
+				{ "type": "integer" }
+			],
+			"items": { "type": "boolean" }
+		}`))
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`["a", 1, true, false]`)); err != nil {
+			t.Fatalf("prefixItems + trailing items valid failed: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`[1, 1]`)); err == nil {
+			t.Fatal("expected prefixItems[0] type failure")
+		}
+		if err := s.ValidateJSON([]byte(`["a", 1, "not-bool"]`)); err == nil {
+			t.Fatal("expected trailing items type failure")
+		}
+
+		closedTuple, err := Compile([]byte(`{
+			"type": "array",
+			"prefixItems": [{ "type": "string" }],
+			"items": false
+		}`))
+		if err != nil {
+			t.Fatalf("Compile(closedTuple): %v", err)
+		}
+		if err := closedTuple.ValidateJSON([]byte(`["only"]`)); err != nil {
+			t.Fatalf("closedTuple valid failed: %v", err)
+		}
+		if err := closedTuple.ValidateJSON([]byte(`["only", "extra"]`)); err == nil {
+			t.Fatal("expected closedTuple items:false failure")
+		}
+	})
+
+	t.Run("contains_uniqueItems_multipleOf", func(t *testing.T) {
+		s, err := Compile([]byte(`{
+			"type": "object",
+			"properties": {
+				"tags": {
+					"type": "array",
+					"contains": { "type": "string", "const": "primary" },
+					"minContains": 1,
+					"maxContains": 2,
+					"uniqueItems": true
+				},
+				"step": {
+					"type": "number",
+					"multipleOf": 0.1
+				}
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"tags":["a","primary"],"step":0.3}`)); err != nil {
+			t.Fatalf("contains/uniqueItems/multipleOf valid failed: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"tags":["a","b"]}`)); err == nil {
+			t.Fatal("expected contains failure")
+		}
+		if err := s.ValidateJSON([]byte(`{"tags":["primary","primary"]}`)); err == nil {
+			t.Fatal("expected uniqueItems failure")
+		}
+		if err := s.ValidateJSON([]byte(`{"step":0.35}`)); err == nil {
+			t.Fatal("expected multipleOf failure")
+		}
+	})
+
+	t.Run("string_formats_date_uuid_uri_reference", func(t *testing.T) {
+		s, err := Compile([]byte(`{
+			"type": "object",
+			"properties": {
+				"d": { "type": "string", "format": "date" },
+				"u": { "type": "string", "format": "uuid" },
+				"r": { "type": "string", "format": "uri-reference" }
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if err := s.ValidateJSON([]byte(`{"d":"2026-08-25","u":"550e8400-e29b-41d4-a716-446655440000","r":"../schemas/order.schema.json#/$defs/Order"}`)); err != nil {
+			t.Fatalf("valid formats failed: %v", err)
+		}
+		for _, bad := range []string{
+			`{"d":"2026-13-01"}`,
+			`{"d":"2026-08-25T00:00:00Z"}`,
+			`{"u":"not-a-uuid"}`,
+			`{"u":"550e8400-e29b-41d4-a716-44665544000g"}`,
+			`{"r":"http://bad uri with spaces"}`,
+		} {
+			if err := s.ValidateJSON([]byte(bad)); err == nil {
+				t.Fatalf("expected format failure for %s", bad)
+			}
+		}
+	})
+}

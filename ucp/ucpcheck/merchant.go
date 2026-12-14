@@ -22,6 +22,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
@@ -333,6 +334,16 @@ func NewServer(opts ...Option) (*Server, error) {
 	}
 	if cfg.agentResolver != nil {
 		wrapperOpts = append(wrapperOpts, transport.WithAgentProfileResolver(cfg.agentResolver))
+	}
+	supportedSpecVersions := spec.DefaultRegistry().SupportedVersions()
+	for _, ver := range versions {
+		if !slices.Contains(supportedSpecVersions, ver) {
+			wrapperOpts = append(wrapperOpts,
+				transport.WithWireValidationMode(transport.WireValidationDisabled),
+				transport.WithAllowCodecFallback(true),
+			)
+			break
+		}
 	}
 
 	wrapper := transport.NewServiceWrapperFromHandlers(handlers, wrapperOpts...)

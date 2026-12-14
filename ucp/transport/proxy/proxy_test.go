@@ -503,11 +503,11 @@ func TestRESTProxyTwoPodsNonGoBackendCrossVersionAP2AndRollback(t *testing.T) {
 
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/checkout-sessions":
-			writeWithDigestHeaders(http.StatusCreated, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":3500}],"messages":[{"type":"info","message":"Support contact: support@shop.example.com"}],"com.merchant.loyalty_tier":"platinum","custom_score":99.5}`)
+			writeWithDigestHeaders(http.StatusCreated, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}],"messages":[{"type":"info","message":"Support contact: support@shop.example.com"}],"com.merchant.loyalty_tier":"platinum","custom_score":99.5}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/checkout-sessions/chk_py_1":
-			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum"}`)
+			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum"}`)
 		case r.Method == http.MethodPut && r.URL.Path == "/api/checkout-sessions/chk_py_1":
-			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum","updated_flag":true}`)
+			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum","updated_flag":true}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/checkout-sessions/chk_py_1/complete":
 			if fail502.Load() {
 				w.WriteHeader(http.StatusBadGateway)
@@ -519,7 +519,7 @@ func TestRESTProxyTwoPodsNonGoBackendCrossVersionAP2AndRollback(t *testing.T) {
 				writeWithDigestHeaders(http.StatusOK, `{"code":"card_declined","severity":"recoverable","message":"Card 4111-1111-1111-1111 declined for buyer@example.com","retryable":true,"custom_decline_reason":"insufficient_funds"}`)
 				return
 			}
-			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"completed","currency":"USD","totals":[{"type":"total","amount":3500}],"order_id":"ord_py_1","order":{"id":"ord_py_1","checkout_id":"chk_py_1","status":"confirmed","currency":"USD","totals":[{"type":"total","amount":3500}]},"com.merchant.loyalty_tier":"platinum"}`)
+			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"completed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}],"order_id":"ord_py_1","order":{"id":"ord_py_1","checkout_id":"chk_py_1","status":"confirmed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}]},"com.merchant.loyalty_tier":"platinum"}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/checkout-sessions/chk_py_1/cancel":
 			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"canceled","currency":"USD","totals":[{"type":"total","amount":3500}]}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/catalog/search":
@@ -570,6 +570,7 @@ func TestRESTProxyTwoPodsNonGoBackendCrossVersionAP2AndRollback(t *testing.T) {
 			transport.WithTelemetryHook(hook),
 			transport.WithClock(func() time.Time { return fx.now }),
 			transport.WithAgentProfileResolver(agentResolver),
+			transport.WithWireValidationMode(transport.WireValidationDisabled),
 		),
 	}
 
@@ -849,7 +850,7 @@ func TestMCPProxyTwoPodsJSONAndSessionStoreAndRollback(t *testing.T) {
 			}
 			switch params.Name {
 			case mcp.ToolCreateCheckout, mcp.ToolGetCheckout, mcp.ToolUpdateCheckout:
-				writeTool(`{"id":"chk_mcp_py_1","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":4200}],"com.merchant.mcp_tag":"vip"}`)
+				writeTool(`{"id":"chk_mcp_py_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":4200}],"com.merchant.mcp_tag":"vip"}`)
 			case mcp.ToolCompleteCheckout:
 				if fail502.Load() {
 					w.WriteHeader(http.StatusBadGateway)
@@ -861,7 +862,7 @@ func TestMCPProxyTwoPodsJSONAndSessionStoreAndRollback(t *testing.T) {
 					writeTool(`{"code":"card_declined","severity":"recoverable","message":"Card 4111-1111-1111-1111 failed for alice@example.com","retryable":true,"custom_decline":"retry"}`)
 					return
 				}
-				writeTool(`{"id":"chk_mcp_py_1","status":"completed","currency":"USD","totals":[{"type":"total","amount":4200}],"order_id":"ord_py_1","order":{"id":"ord_py_1","checkout_id":"chk_mcp_py_1","status":"confirmed","currency":"USD","totals":[{"type":"total","amount":4200}]},"com.merchant.mcp_tag":"vip"}`)
+				writeTool(`{"id":"chk_mcp_py_1","status":"completed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":4200}],"order_id":"ord_py_1","order":{"id":"ord_py_1","checkout_id":"chk_mcp_py_1","status":"confirmed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":4200}]},"com.merchant.mcp_tag":"vip"}`)
 			case mcp.ToolCancelCheckout:
 				writeTool(`{"id":"chk_mcp_py_1","status":"canceled","currency":"USD","totals":[{"type":"total","amount":4200}]}`)
 			default:
@@ -1191,13 +1192,13 @@ func TestMCPProxySSECheckoutFrameTransformAndUnbufferedGetStreaming(t *testing.T
 			case <-r.Context().Done():
 				return
 			}
-			_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"structuredContent\":{\"id\":\"chk_sse_1\",\"status\":\"ready_for_complete\",\"currency\":\"USD\",\"totals\":[{\"type\":\"total\",\"amount\":2900}],\"com.vendor.sse\":true}}}\n\n")
+			_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"structuredContent\":{\"id\":\"chk_sse_1\",\"status\":\"ready_for_complete\",\"currency\":\"USD\",\"line_items\":[],\"totals\":[{\"type\":\"total\",\"amount\":2900}],\"com.vendor.sse\":true}}}\n\n")
 			flusher.Flush()
 			return
 		}
 
 		// CompleteCheckout SSE response with trailing [DONE] marker.
-		_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"id\\\":\\\"chk_sse_1\\\",\\\"status\\\":\\\"completed\\\",\\\"currency\\\":\\\"USD\\\",\\\"totals\\\":[{\\\"type\\\":\\\"total\\\",\\\"amount\\\":2900}]}\"}],\"structuredContent\":{\"id\":\"chk_sse_1\",\"status\":\"completed\",\"currency\":\"USD\",\"totals\":[{\"type\":\"total\",\"amount\":2900}],\"order_id\":\"ord_py_1\",\"order\":{\"id\":\"ord_py_1\",\"checkout_id\":\"chk_sse_1\",\"status\":\"confirmed\",\"currency\":\"USD\",\"totals\":[{\"type\":\"total\",\"amount\":2900}]},\"com.vendor.sse\":true}}}\n\n")
+		_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"id\\\":\\\"chk_sse_1\\\",\\\"status\\\":\\\"completed\\\",\\\"currency\\\":\\\"USD\\\",\\\"line_items\\\":[],\\\"totals\\\":[{\\\"type\\\":\\\"total\\\",\\\"amount\\\":2900}]}\"}],\"structuredContent\":{\"id\":\"chk_sse_1\",\"status\":\"completed\",\"currency\":\"USD\",\"line_items\":[],\"totals\":[{\"type\":\"total\",\"amount\":2900}],\"order_id\":\"ord_py_1\",\"order\":{\"id\":\"ord_py_1\",\"checkout_id\":\"chk_sse_1\",\"status\":\"confirmed\",\"currency\":\"USD\",\"line_items\":[],\"totals\":[{\"type\":\"total\",\"amount\":2900}]},\"com.vendor.sse\":true}}}\n\n")
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		flusher.Flush()
 	}))
@@ -1737,7 +1738,7 @@ func TestProxyCoverageAndErrorBranches(t *testing.T) {
 			}, nil
 		case 6:
 			// SSE response with 2nd trailing result frame + text-only content[0].text result (no structuredContent).
-			sse := "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"id\\\":\\\"chk_txt_1\\\",\\\"status\\\":\\\"ready_for_complete\\\",\\\"currency\\\":\\\"USD\\\",\\\"totals\\\":[{\\\"type\\\":\\\"total\\\",\\\"amount\\\":100}]}\"}]}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"structuredContent\":{\"id\":\"chk_txt_2\",\"status\":\"ready_for_complete\"}}}\n\n"
+			sse := "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"id\\\":\\\"chk_txt_1\\\",\\\"status\\\":\\\"ready_for_complete\\\",\\\"currency\\\":\\\"USD\\\",\\\"line_items\\\":[],\\\"totals\\\":[{\\\"type\\\":\\\"total\\\",\\\"amount\\\":100}]}\"}]}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"structuredContent\":{\"id\":\"chk_txt_2\",\"status\":\"ready_for_complete\"}}}\n\n"
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -1754,7 +1755,7 @@ func TestProxyCoverageAndErrorBranches(t *testing.T) {
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(`{"id":"chk_1","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":100}]}`)),
+				Body:       io.NopCloser(strings.NewReader(`{"id":"chk_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":100}]}`)),
 			}, nil
 		}
 	})
@@ -1923,7 +1924,7 @@ func TestProxyStripsClientSuppliedUCPMetadataHeaders(t *testing.T) {
 			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`)
 			return
 		}
-		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"id":"chk_mcp_new","status":"incomplete","currency":"USD","totals":[{"type":"total","amount":1000}]}}}`)
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"id":"chk_mcp_new","status":"incomplete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":1000}]}}}`)
 	}))
 
 	restBackend := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1932,10 +1933,10 @@ func TestProxyStripsClientSuppliedUCPMetadataHeaders(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/checkout-sessions":
 			w.WriteHeader(http.StatusCreated)
-			_, _ = io.WriteString(w, `{"id":"chk_rest_new","status":"incomplete","currency":"USD","totals":[{"type":"total","amount":1000}]}`)
+			_, _ = io.WriteString(w, `{"id":"chk_rest_new","status":"incomplete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":1000}]}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/checkout-sessions/chk_existing_1":
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"id":"chk_existing_1","status":"incomplete","currency":"USD","totals":[{"type":"total","amount":1000}]}`)
+			_, _ = io.WriteString(w, `{"id":"chk_existing_1","status":"incomplete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":1000}]}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}

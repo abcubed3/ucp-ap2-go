@@ -52,10 +52,10 @@ type spyAP2TelemetryHook struct {
 	events  []ucptelemetry.AP2BridgeEvent
 }
 
-func (h *spyAP2TelemetryHook) OnDiscovery(context.Context, ucptelemetry.DiscoveryEvent)       {}
-func (h *spyAP2TelemetryHook) OnNegotiate(context.Context, ucptelemetry.NegotiateEvent)       {}
+func (h *spyAP2TelemetryHook) OnDiscovery(context.Context, ucptelemetry.DiscoveryEvent)     {}
+func (h *spyAP2TelemetryHook) OnNegotiate(context.Context, ucptelemetry.NegotiateEvent)     {}
 func (h *spyAP2TelemetryHook) OnTransportCall(context.Context, ucptelemetry.TransportEvent) {}
-func (h *spyAP2TelemetryHook) OnWebhook(context.Context, ucptelemetry.WebhookEvent)           {}
+func (h *spyAP2TelemetryHook) OnWebhook(context.Context, ucptelemetry.WebhookEvent)         {}
 func (h *spyAP2TelemetryHook) OnSignatureReject(context.Context, ucptelemetry.SignatureRejectEvent) {
 }
 func (h *spyAP2TelemetryHook) OnMCPSession(context.Context, ucptelemetry.MCPSessionEvent) {}
@@ -1698,7 +1698,7 @@ func newTestProfiles(t *testing.T, withAP2 bool) (*discovery.Profile, *discovery
 	}
 	merch := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
+			Version:      schema.SpecVersion,
 			Capabilities: append([]discovery.Capability(nil), caps...),
 		},
 	}
@@ -1907,7 +1907,7 @@ func TestWrapEnvelopeHandlerRawAP2AndNonAP2(t *testing.T) {
 			return &transport.RawCallResult{
 				StatusCode: http.StatusCreated,
 				Headers:    hdr,
-				RawBody:    json.RawMessage(`{"id":"chk_env_1","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":7200}],"custom_merchant_field":42.5}`),
+				RawBody:    json.RawMessage(`{"id":"chk_env_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":7200}],"custom_merchant_field":42.5}`),
 			}, nil
 		case transport.OpCompleteCheckout:
 			if downstreamFail.Load() {
@@ -1915,7 +1915,7 @@ func TestWrapEnvelopeHandlerRawAP2AndNonAP2(t *testing.T) {
 			}
 			return &transport.RawCallResult{
 				StatusCode: http.StatusOK,
-				RawBody:    json.RawMessage(`{"id":"chk_env_1","status":"completed","currency":"USD","order_id":"ord_env_1","totals":[{"type":"total","amount":7200}],"order":{"id":"ord_env_1","status":"confirmed","currency":"USD","totals":[{"type":"total","amount":7200}]},"custom_merchant_field":42.5}`),
+				RawBody:    json.RawMessage(`{"id":"chk_env_1","status":"completed","currency":"USD","order_id":"ord_env_1","line_items":[],"totals":[{"type":"total","amount":7200}],"order":{"id":"ord_env_1","status":"confirmed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":7200}]},"custom_merchant_field":42.5}`),
 			}, nil
 		default:
 			return &transport.RawCallResult{StatusCode: http.StatusOK, RawBody: json.RawMessage(`{"id":"chk_env_1","status":"canceled"}`)}, nil
@@ -2506,4 +2506,3 @@ func TestRedemptionGuardReserveErrorPathsAndMiddlewareLifecycle(t *testing.T) {
 		t.Fatalf("expected AP2BridgeEvent with reserve_redemption + replay_detected, got %+v", events)
 	}
 }
-
