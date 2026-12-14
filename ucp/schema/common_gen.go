@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -110,6 +112,16 @@ func (v *CapabilityMeta) Validate() error {
 	}
 	if v.Version == "" {
 		errs = append(errs, errors.New("version: required"))
+	}
+	if v.Spec != "" {
+		if err := validateStringFormat("spec", "uri", v.Spec); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.Schema != "" {
+		if err := validateStringFormat("schema", "uri", v.Schema); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	for i, elem := range v.Extends {
 		if utf8.RuneCountInString(elem) < 3 {
@@ -322,6 +334,56 @@ func (v *PostalAddress) Validate() error {
 	return nil
 }
 
+// ServiceEntry represents the UCP ServiceEntry schema type.
+type ServiceEntry struct {
+	Version  string            `json:"version"`
+	Spec     string            `json:"spec,omitzero"`
+	REST     *TransportBinding `json:"rest,omitzero"`
+	MCP      *TransportBinding `json:"mcp,omitzero"`
+	A2A      *TransportBinding `json:"a2a,omitzero"`
+	Embedded *TransportBinding `json:"embedded,omitzero"`
+}
+
+// Validate checks schema constraints on ServiceEntry.
+func (v *ServiceEntry) Validate() error {
+	if v == nil {
+		return errors.New("ServiceEntry: nil value")
+	}
+	var errs []error
+	if v.Version == "" {
+		errs = append(errs, errors.New("version: required"))
+	}
+	if v.Spec != "" {
+		if err := validateStringFormat("spec", "uri", v.Spec); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.REST != nil {
+		if err := v.REST.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("rest: %w", err))
+		}
+	}
+	if v.MCP != nil {
+		if err := v.MCP.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("mcp: %w", err))
+		}
+	}
+	if v.A2A != nil {
+		if err := v.A2A.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("a2a: %w", err))
+		}
+	}
+	if v.Embedded != nil {
+		if err := v.Embedded.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("embedded: %w", err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
 // Total represents the UCP Total schema type.
 type Total struct {
 	Type        string `json:"type"`
@@ -351,11 +413,52 @@ func (v *Total) Validate() error {
 	return nil
 }
 
+// TransportBinding represents the UCP TransportBinding schema type.
+type TransportBinding struct {
+	Schema         string   `json:"schema,omitzero"`
+	Endpoint       string   `json:"endpoint,omitzero"`
+	ContinueURL    string   `json:"continue_url,omitzero"`
+	AllowedOrigins []string `json:"allowed_origins,omitzero"`
+}
+
+// Validate checks schema constraints on TransportBinding.
+func (v *TransportBinding) Validate() error {
+	if v == nil {
+		return errors.New("TransportBinding: nil value")
+	}
+	var errs []error
+	if v.Schema != "" {
+		if err := validateStringFormat("schema", "uri", v.Schema); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.Endpoint != "" {
+		if err := validateStringFormat("endpoint", "uri", v.Endpoint); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.ContinueURL != "" {
+		if err := validateStringFormat("continue_url", "uri", v.ContinueURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for i, elem := range v.AllowedOrigins {
+		if utf8.RuneCountInString(elem) < 1 {
+			errs = append(errs, fmt.Errorf("allowed_origins[%d]: minLength is %d", i, 1))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
 // UCPMeta represents the UCP UCPMeta schema type.
 type UCPMeta struct {
 	Version      string                     `json:"version"`
 	Profile      string                     `json:"profile,omitzero"`
 	SessionID    string                     `json:"session_id,omitzero"`
+	Services     map[string]ServiceEntry    `json:"services,omitzero"`
 	Capabilities []CapabilityMeta           `json:"capabilities,omitzero"`
 	Extensions   map[string]json.RawMessage `json:"-"`
 }
@@ -364,6 +467,7 @@ var uCPMetaKnownKeys = map[string]struct{}{
 	"version":      {},
 	"profile":      {},
 	"session_id":   {},
+	"services":     {},
 	"capabilities": {},
 }
 
@@ -393,9 +497,20 @@ func (v *UCPMeta) Validate() error {
 	if v.Version == "" {
 		errs = append(errs, errors.New("version: required"))
 	}
+	if v.Profile != "" {
+		if err := validateStringFormat("profile", "uri", v.Profile); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if v.SessionID != "" {
 		if utf8.RuneCountInString(v.SessionID) < 1 {
 			errs = append(errs, fmt.Errorf("session_id: minLength is %d", 1))
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(v.Services)) {
+		elem := v.Services[k]
+		if err := elem.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("services[%q]: %w", k, err))
 		}
 	}
 	for i := range v.Capabilities {

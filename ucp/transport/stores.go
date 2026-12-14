@@ -48,6 +48,7 @@ type CheckoutSessionRecord struct {
 	CheckoutHash string
 	TotalAmount  int64
 	Currency     string
+	LineItemSKUs []string
 	ExpiresAt    time.Time
 }
 
@@ -335,6 +336,7 @@ func isExpired(expiresAt, now time.Time) bool {
 
 func cloneSessionRecord(rec CheckoutSessionRecord) CheckoutSessionRecord {
 	cp := rec
+	cp.LineItemSKUs = slices.Clone(rec.LineItemSKUs)
 	if rec.Session != nil {
 		s := *rec.Session
 		s.Capabilities = slices.Clone(rec.Session.Capabilities)
