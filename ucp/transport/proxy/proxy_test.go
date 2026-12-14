@@ -503,11 +503,11 @@ func TestRESTProxyTwoPodsNonGoBackendCrossVersionAP2AndRollback(t *testing.T) {
 
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/checkout-sessions":
-			writeWithDigestHeaders(http.StatusCreated, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":3500}],"messages":[{"type":"info","message":"Support contact: support@shop.example.com"}],"com.merchant.loyalty_tier":"platinum","custom_score":99.5}`)
+			writeWithDigestHeaders(http.StatusCreated, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}],"totals":[{"type":"total","amount":3500}],"messages":[{"type":"info","message":"Support contact: support@shop.example.com"}],"com.merchant.loyalty_tier":"platinum","custom_score":99.5}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/checkout-sessions/chk_py_1":
-			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum"}`)
+			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}],"totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum"}`)
 		case r.Method == http.MethodPut && r.URL.Path == "/api/checkout-sessions/chk_py_1":
-			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum","updated_flag":true}`)
+			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}],"totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum","updated_flag":true}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/checkout-sessions/chk_py_1/complete":
 			if fail502.Load() {
 				w.WriteHeader(http.StatusBadGateway)
@@ -849,7 +849,7 @@ func TestMCPProxyTwoPodsJSONAndSessionStoreAndRollback(t *testing.T) {
 			}
 			switch params.Name {
 			case mcp.ToolCreateCheckout, mcp.ToolGetCheckout, mcp.ToolUpdateCheckout:
-				writeTool(`{"id":"chk_mcp_py_1","status":"ready_for_complete","currency":"USD","totals":[{"type":"total","amount":4200}],"com.merchant.mcp_tag":"vip"}`)
+				writeTool(`{"id":"chk_mcp_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}],"totals":[{"type":"total","amount":4200}],"com.merchant.mcp_tag":"vip"}`)
 			case mcp.ToolCompleteCheckout:
 				if fail502.Load() {
 					w.WriteHeader(http.StatusBadGateway)
@@ -1191,7 +1191,7 @@ func TestMCPProxySSECheckoutFrameTransformAndUnbufferedGetStreaming(t *testing.T
 			case <-r.Context().Done():
 				return
 			}
-			_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"structuredContent\":{\"id\":\"chk_sse_1\",\"status\":\"ready_for_complete\",\"currency\":\"USD\",\"totals\":[{\"type\":\"total\",\"amount\":2900}],\"com.vendor.sse\":true}}}\n\n")
+			_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"structuredContent\":{\"id\":\"chk_sse_1\",\"status\":\"ready_for_complete\",\"currency\":\"USD\",\"line_items\":[{\"item_id\":\"SKU-1\",\"quantity\":1}],\"totals\":[{\"type\":\"total\",\"amount\":2900}],\"com.vendor.sse\":true}}}\n\n")
 			flusher.Flush()
 			return
 		}

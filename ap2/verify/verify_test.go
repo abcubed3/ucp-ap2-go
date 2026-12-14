@@ -69,7 +69,7 @@ func buildAutonomousFixture(t testing.TB, now time.Time) *autonomousFixture {
 		t.Fatalf("JWKFromPublicKey(agent) failed: %v", err)
 	}
 
-	checkoutPayload := []byte(`{"id":"chk_auto_1","currency":"USD","total":{"amount_minor":19900,"currency":"USD"}}`)
+	checkoutPayload := []byte(`{"id":"chk_auto_1","currency":"USD","line_items":[{"sku":"SKU-HP-1","quantity":1,"unit_price":{"amount_minor":19900,"currency":"USD"}}],"total":{"amount_minor":19900,"currency":"USD"}}`)
 	checkoutHash, err := jcs.DigestSHA256Base64URL(checkoutPayload)
 	if err != nil {
 		t.Fatalf("DigestSHA256Base64URL() failed: %v", err)
@@ -1215,6 +1215,7 @@ func TestVerifyDirectAndAutonomousDigestFastPath(t *testing.T) {
 			ClosedPaymentVDC:       fx.closedPay,
 			ExpectedCheckoutDigest: checkoutHash,
 			ExpectedTotal:          &expectedTotal,
+			ExpectedSKUs:           []string{"SKU-HP-1"},
 			UserPublicKey:          fx.userJWK,
 			AgentPublicKey:         fx.agentJWK,
 			ExpectedMerchantID:     fx.merchantID,
@@ -1799,6 +1800,339 @@ func TestVerifyRejectsSelectivelyDisclosedTimeClaims(t *testing.T) {
 		}, verifyOpts)
 		if !errors.Is(err, verify.ErrExpired) {
 			t.Fatalf("VerifyAutonomous(stripped disclosed exp): got %v, want ErrExpired", err)
+		}
+	})
+}
+
+func TestVerifyAutonomousAllowedSKUsBindingToCheckoutPayload(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1750000000, 0)
+	nbf := now.Unix()
+	exp := now.Add(30 * time.Minute).Unix()
+	merchantID := "merchant.example.com"
+	nonce := "nonce-sku-1"
+	opts := verify.VerifyOptions{
+		Clock: func() time.Time { return now.Add(1 * time.Minute) },
+	}
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	userJWK, err := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey(user): %v", err)
+	}
+	_, agentPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(agentPriv.Public())
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey(agent): %v", err)
+	}
+
+	buildChain := func(t *testing.T, allowedSKUs []string, payload []byte, mandateSKUs []string) (string, string, string, string, string) {
+		t.Helper()
+		ocBuilder := mandate.NewOpenCheckoutMandateBuilder().
+			MandateID("mnd_oc_sku").
+			Issuer("did:web:user.example").
+			Subject("agent:assistant").
+			MaxAmount(mandate.Money{AmountMinor: 5000, Currency: "USD"}).
+			AllowedMerchants(merchantID).
+			IssuedAt(nbf).
+			NotBefore(nbf).
+			ExpiresAt(exp)
+		if len(allowedSKUs) > 0 {
+			ocBuilder.AllowedSKUs(allowedSKUs...)
+		}
+		oc, err := ocBuilder.Build()
+		if err != nil {
+			t.Fatalf("OpenCheckoutMandate Build: %v", err)
+		}
+		ocVDC, err := vdc.IssueOpenCheckoutMandate(userPriv, oc, vdc.MandateIssueOptions{
+			JTI:                 "jti_oc_sku",
+			CNF:                 agentJWK,
+			SelectivelyDisclose: []string{"constraints"},
+			KeyBinding: &vdc.KeyBindingOptions{
+				HolderSigner: agentPriv,
+				Audience:     merchantID,
+				Nonce:        nonce,
+				IssuedAt:     nbf,
+			},
+		})
+		if err != nil {
+			t.Fatalf("IssueOpenCheckoutMandate: %v", err)
+		}
+
+		op, err := mandate.NewOpenPaymentMandateBuilder().
+			MandateID("mnd_op_sku").
+			Issuer("did:web:user.example").
+			Subject("agent:assistant").
+			PayerID("usr_sku").
+			MaxAmount(mandate.Money{AmountMinor: 5000, Currency: "USD"}).
+			AllowedMerchants(merchantID).
+			AllowedInstruments("tokenized_card", "card_4242").
+			IssuedAt(nbf).
+			NotBefore(nbf).
+			ExpiresAt(exp).
+			Build()
+		if err != nil {
+			t.Fatalf("OpenPaymentMandate Build: %v", err)
+		}
+		opVDC, err := vdc.IssueOpenPaymentMandate(userPriv, op, vdc.MandateIssueOptions{
+			JTI:                 "jti_op_sku",
+			CNF:                 agentJWK,
+			SelectivelyDisclose: []string{"constraints"},
+			KeyBinding: &vdc.KeyBindingOptions{
+				HolderSigner: agentPriv,
+				Audience:     merchantID,
+				Nonce:        nonce,
+				IssuedAt:     nbf,
+			},
+		})
+		if err != nil {
+			t.Fatalf("IssueOpenPaymentMandate: %v", err)
+		}
+
+		digest, err := jcs.DigestSHA256Base64URL(payload)
+		if err != nil {
+			t.Fatalf("DigestSHA256Base64URL: %v", err)
+		}
+		ccBuilder := mandate.NewClosedCheckoutMandateBuilder().
+			MandateID("mnd_cc_sku").
+			CheckoutID("chk_sku_1").
+			MerchantID(merchantID).
+			CheckoutHash(digest).
+			OpenCheckoutMandateHash(vdc.DigestToken(ocVDC)).
+			Total(mandate.Money{AmountMinor: 2500, Currency: "USD"}).
+			IssuedAt(nbf).
+			NotBefore(nbf).
+			ExpiresAt(exp)
+		for _, sku := range mandateSKUs {
+			ccBuilder.AddLineItem(mandate.LineItem{
+				SKU:       sku,
+				Quantity:  1,
+				UnitPrice: mandate.Money{AmountMinor: 2500, Currency: "USD"},
+			})
+		}
+		cc, err := ccBuilder.Build()
+		if err != nil {
+			t.Fatalf("ClosedCheckoutMandate Build: %v", err)
+		}
+		ccVDC, err := vdc.IssueClosedCheckoutMandate(agentPriv, cc, vdc.MandateIssueOptions{JTI: "jti_cc_sku"})
+		if err != nil {
+			t.Fatalf("IssueClosedCheckoutMandate: %v", err)
+		}
+
+		cp, err := mandate.NewClosedPaymentMandateBuilder().
+			MandateID("mnd_cp_sku").
+			MerchantID(merchantID).
+			CheckoutMandateHash(vdc.DigestToken(ccVDC)).
+			OpenPaymentMandateHash(vdc.DigestToken(opVDC)).
+			Amount(mandate.Money{AmountMinor: 2500, Currency: "USD"}).
+			Instrument(mandate.PaymentInstrument{ID: "card_4242", Type: "tokenized_card"}).
+			IssuedAt(nbf).
+			NotBefore(nbf).
+			ExpiresAt(exp).
+			Build()
+		if err != nil {
+			t.Fatalf("ClosedPaymentMandate Build: %v", err)
+		}
+		cpVDC, err := vdc.IssueClosedPaymentMandate(agentPriv, cp, vdc.MandateIssueOptions{JTI: "jti_cp_sku"})
+		if err != nil {
+			t.Fatalf("IssueClosedPaymentMandate: %v", err)
+		}
+		return ocVDC, opVDC, ccVDC, cpVDC, digest
+	}
+
+	t.Run("ReproducedProofDisallowedAP2SKURejected", func(t *testing.T) {
+		t.Parallel()
+		forbiddenAP2Payload := []byte(`{"id":"chk_sku_1","currency":"USD","line_items":[{"sku":"SKU-GIFT-CARD","quantity":1,"unit_price":{"amount_minor":2500,"currency":"USD"}}],"total":{"amount_minor":2500,"currency":"USD"}}`)
+		oc1, op1, cc1, cp1, _ := buildChain(t, []string{"SKU-BOOK"}, forbiddenAP2Payload, []string{"SKU-BOOK"})
+
+		_, err := verify.VerifyAutonomous(verify.AutonomousInput{
+			OpenCheckoutVDC:    oc1,
+			OpenPaymentVDC:     op1,
+			ClosedCheckoutVDC:  cc1,
+			ClosedPaymentVDC:   cp1,
+			CheckoutPayload:    forbiddenAP2Payload,
+			UserPublicKey:      userJWK,
+			AgentPublicKey:     agentJWK,
+			ExpectedMerchantID: merchantID,
+			ExpectedAudience:   merchantID,
+			ExpectedNonce:      nonce,
+		}, opts)
+		if !errors.Is(err, verify.ErrMerchantDisallowed) {
+			t.Fatalf("VerifyAutonomous(disallowed SKU) = %v, want ErrMerchantDisallowed", err)
+		}
+	})
+
+	t.Run("UCPItemIDAndNestedItemIDFormats", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name        string
+			payload     string
+			allowed     []string
+			mandateSKUs []string
+			wantErr     error
+		}{
+			{
+				name:        "UCPItemIDAllowed",
+				payload:     `{"id":"chk_sku_1","currency":"USD","line_items":[{"item_id":"SKU-BOOK","quantity":1}],"totals":[{"type":"total","amount":2500}]}`,
+				allowed:     []string{"SKU-BOOK"},
+				mandateSKUs: []string{"SKU-BOOK"},
+			},
+			{
+				name:        "UCPItemIDDisallowed",
+				payload:     `{"id":"chk_sku_1","currency":"USD","line_items":[{"item_id":"SKU-GIFT-CARD","quantity":1}],"totals":[{"type":"total","amount":2500}]}`,
+				allowed:     []string{"SKU-BOOK"},
+				mandateSKUs: []string{"SKU-BOOK"},
+				wantErr:     verify.ErrMerchantDisallowed,
+			},
+			{
+				name:        "UCPNestedItemIDAllowed",
+				payload:     `{"id":"chk_sku_1","currency":"USD","line_items":[{"item":{"id":"SKU-BOOK"},"quantity":1}],"totals":[{"type":"total","amount":2500}]}`,
+				allowed:     []string{"SKU-BOOK"},
+				mandateSKUs: []string{"SKU-BOOK"},
+			},
+			{
+				name:        "UCPNestedItemIDDisallowed",
+				payload:     `{"id":"chk_sku_1","currency":"USD","line_items":[{"item":{"id":"SKU-GIFT-CARD"},"quantity":1}],"totals":[{"type":"total","amount":2500}]}`,
+				allowed:     []string{"SKU-BOOK"},
+				mandateSKUs: []string{"SKU-BOOK"},
+				wantErr:     verify.ErrMerchantDisallowed,
+			},
+			{
+				name:        "MissingLineItemsWhenAllowedSKUsSet",
+				payload:     `{"id":"chk_sku_1","currency":"USD","total":{"amount_minor":2500,"currency":"USD"}}`,
+				allowed:     []string{"SKU-BOOK"},
+				mandateSKUs: []string{"SKU-BOOK"},
+				wantErr:     verify.ErrMerchantDisallowed,
+			},
+			{
+				name:        "EmptyLineItemsWhenAllowedSKUsSet",
+				payload:     `{"id":"chk_sku_1","currency":"USD","line_items":[],"total":{"amount_minor":2500,"currency":"USD"}}`,
+				allowed:     []string{"SKU-BOOK"},
+				mandateSKUs: []string{"SKU-BOOK"},
+				wantErr:     verify.ErrMerchantDisallowed,
+			},
+			{
+				name:        "MalformedLineItemMissingSKU",
+				payload:     `{"id":"chk_sku_1","currency":"USD","line_items":[{"sku":"SKU-BOOK"},{"title":"No SKU"}]}`,
+				allowed:     []string{"SKU-BOOK"},
+				mandateSKUs: []string{"SKU-BOOK"},
+				wantErr:     verify.ErrMerchantDisallowed,
+			},
+			{
+				name:        "ConflictingSKUAndItemID",
+				payload:     `{"id":"chk_sku_1","currency":"USD","line_items":[{"sku":"SKU-BOOK","item_id":"SKU-GIFT-CARD"}]}`,
+				allowed:     []string{"SKU-BOOK"},
+				mandateSKUs: []string{"SKU-BOOK"},
+				wantErr:     verify.ErrMerchantDisallowed,
+			},
+			{
+				name:        "MandateLineItemsSubsetMismatch",
+				payload:     `{"id":"chk_sku_1","currency":"USD","line_items":[{"sku":"SKU-BOOK"},{"sku":"SKU-PEN"}]}`,
+				allowed:     []string{"SKU-BOOK", "SKU-PEN"},
+				mandateSKUs: []string{"SKU-BOOK"},
+				wantErr:     verify.ErrMerchantDisallowed,
+			},
+			{
+				name:        "NoAllowedSKUsAllowsMinimalPayload",
+				payload:     `{"id":"chk_sku_1","currency":"USD","total":{"amount_minor":2500,"currency":"USD"}}`,
+				allowed:     nil,
+				mandateSKUs: nil,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				payloadBytes := []byte(tc.payload)
+				oc, op, cc, cp, _ := buildChain(t, tc.allowed, payloadBytes, tc.mandateSKUs)
+				_, err := verify.VerifyAutonomous(verify.AutonomousInput{
+					OpenCheckoutVDC:    oc,
+					OpenPaymentVDC:     op,
+					ClosedCheckoutVDC:  cc,
+					ClosedPaymentVDC:   cp,
+					CheckoutPayload:    payloadBytes,
+					UserPublicKey:      userJWK,
+					AgentPublicKey:     agentJWK,
+					ExpectedMerchantID: merchantID,
+					ExpectedAudience:   merchantID,
+					ExpectedNonce:      nonce,
+				}, opts)
+				if tc.wantErr == nil {
+					if err != nil {
+						t.Fatalf("VerifyAutonomous() unexpected error: %v", err)
+					}
+					return
+				}
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("VerifyAutonomous() = %v, want %v", err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("FastPathExpectedSKUs", func(t *testing.T) {
+		t.Parallel()
+		payload := []byte(`{"id":"chk_sku_1","currency":"USD","line_items":[{"sku":"SKU-GIFT-CARD","quantity":1}],"total":{"amount_minor":2500,"currency":"USD"}}`)
+		oc, op, cc, cp, digest := buildChain(t, []string{"SKU-BOOK"}, payload, []string{"SKU-BOOK"})
+		total := mandate.Money{AmountMinor: 2500, Currency: "USD"}
+
+		// Missing ExpectedSKUs with empty CheckoutPayload must fail closed.
+		if _, err := verify.VerifyAutonomous(verify.AutonomousInput{
+			OpenCheckoutVDC:        oc,
+			OpenPaymentVDC:         op,
+			ClosedCheckoutVDC:      cc,
+			ClosedPaymentVDC:       cp,
+			ExpectedCheckoutDigest: digest,
+			ExpectedTotal:          &total,
+			UserPublicKey:          userJWK,
+			AgentPublicKey:         agentJWK,
+			ExpectedMerchantID:     merchantID,
+			ExpectedAudience:       merchantID,
+			ExpectedNonce:          nonce,
+		}, opts); !errors.Is(err, verify.ErrMerchantDisallowed) {
+			t.Fatalf("fast-path missing ExpectedSKUs = %v, want ErrMerchantDisallowed", err)
+		}
+
+		// Disallowed ExpectedSKUs must fail closed.
+		if _, err := verify.VerifyAutonomous(verify.AutonomousInput{
+			OpenCheckoutVDC:        oc,
+			OpenPaymentVDC:         op,
+			ClosedCheckoutVDC:      cc,
+			ClosedPaymentVDC:       cp,
+			ExpectedCheckoutDigest: digest,
+			ExpectedTotal:          &total,
+			ExpectedSKUs:           []string{"SKU-GIFT-CARD"},
+			UserPublicKey:          userJWK,
+			AgentPublicKey:         agentJWK,
+			ExpectedMerchantID:     merchantID,
+			ExpectedAudience:       merchantID,
+			ExpectedNonce:          nonce,
+		}, opts); !errors.Is(err, verify.ErrMerchantDisallowed) {
+			t.Fatalf("fast-path disallowed ExpectedSKUs = %v, want ErrMerchantDisallowed", err)
+		}
+
+		// Matching ExpectedSKUs succeeds.
+		if _, err := verify.VerifyAutonomous(verify.AutonomousInput{
+			OpenCheckoutVDC:        oc,
+			OpenPaymentVDC:         op,
+			ClosedCheckoutVDC:      cc,
+			ClosedPaymentVDC:       cp,
+			ExpectedCheckoutDigest: digest,
+			ExpectedTotal:          &total,
+			ExpectedSKUs:           []string{"SKU-BOOK"},
+			UserPublicKey:          userJWK,
+			AgentPublicKey:         agentJWK,
+			ExpectedMerchantID:     merchantID,
+			ExpectedAudience:       merchantID,
+			ExpectedNonce:          nonce,
+		}, opts); err != nil {
+			t.Fatalf("fast-path matching ExpectedSKUs unexpected error: %v", err)
 		}
 	})
 }

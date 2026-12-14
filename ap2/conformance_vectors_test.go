@@ -240,6 +240,7 @@ func TestConformanceSDJWTMandateVectors(t *testing.T) {
 			ClosedPaymentVDC:       a.ClosedPaymentVDC,
 			ExpectedCheckoutDigest: a.CheckoutDigest,
 			ExpectedTotal:          &a.ExpectedTotal,
+			ExpectedSKUs:           []string{"SKU-HP-1"},
 			UserPublicKey:          a.UserJWK,
 			ExpectedMerchantID:     a.MerchantID,
 			ExpectedAudience:       a.ExpectedAudience,
