@@ -515,7 +515,13 @@ func loadOverlayConfig(specRootFS *os.Root, overlayPath string) (OverlayConfig, 
 	var err error
 	switch {
 	case strings.TrimSpace(overlayPath) != "":
-		raw, err = os.ReadFile(overlayPath)
+		cleanPath := filepath.Clean(overlayPath)
+		overlayRoot, openErr := os.OpenRoot(filepath.Dir(cleanPath))
+		if openErr != nil {
+			return OverlayConfig{}, fmt.Errorf("opening overlay dir for %s: %w", overlayPath, openErr)
+		}
+		defer func() { _ = overlayRoot.Close() }()
+		raw, err = overlayRoot.ReadFile(filepath.Base(cleanPath))
 		if err != nil {
 			return OverlayConfig{}, fmt.Errorf("reading overlay %s: %w", overlayPath, err)
 		}
