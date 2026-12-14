@@ -782,15 +782,21 @@ func parseDERUint256(in []byte) ([]byte, []byte, error) {
 		return nil, nil, fmt.Errorf("%w: expected ASN.1 INTEGER", ErrInvalidSignature)
 	}
 	length := int(in[1])
-	rest := in[2:]
-	if length <= 0 || length > 33 || length > len(rest) {
+	body := in[2:]
+	if length <= 0 || length > 33 {
 		return nil, nil, fmt.Errorf("%w: invalid ASN.1 INTEGER length %d", ErrInvalidSignature, length)
 	}
-	val := rest[:length] // #nosec G602 -- bounded by 1 <= length <= len(rest) check above
-	if val[0]&0x80 != 0 { // #nosec G602 -- len(val) == length >= 1
+	if len(body) < length {
+		return nil, nil, fmt.Errorf("%w: invalid ASN.1 INTEGER length %d", ErrInvalidSignature, length)
+	}
+	val := body[:length] // #nosec G602 -- length verified in [1, 33] and <= len(body)
+	if len(val) < 1 {
+		return nil, nil, fmt.Errorf("%w: invalid ASN.1 INTEGER length %d", ErrInvalidSignature, length)
+	}
+	if val[0]&0x80 != 0 {
 		return nil, nil, fmt.Errorf("%w: negative ASN.1 INTEGER", ErrInvalidSignature)
 	}
-	if val[0] == 0x00 { // #nosec G602 -- len(val) == length >= 1
+	if val[0] == 0x00 {
 		if len(val) < 2 || val[1]&0x80 == 0 {
 			return nil, nil, fmt.Errorf("%w: non-minimal ASN.1 INTEGER padding", ErrInvalidSignature)
 		}
@@ -799,7 +805,7 @@ func parseDERUint256(in []byte) ([]byte, []byte, error) {
 	if len(val) > 32 {
 		return nil, nil, fmt.Errorf("%w: ASN.1 INTEGER exceeds 32 bytes", ErrInvalidSignature)
 	}
-	return val, rest[length:], nil // #nosec G602 -- bounded by length <= len(rest) check above
+	return val, body[length:], nil // #nosec G602 -- length verified in [1, 33] and <= len(body)
 }
 
 func verifyECDSAP256(pub *ecdsa.PublicKey, base, sig []byte) error {

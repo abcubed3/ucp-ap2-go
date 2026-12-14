@@ -515,8 +515,6 @@ func makeInMemoryAgentResolver(keyID string, pub *ecdsa.PublicKey) (transport.Ag
 				{Name: schema.CapabilityCartID, Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/cart"},
 				{Name: schema.CapabilityLocationID, Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/location"},
 				{Name: schema.CapabilityOrderID, Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/order"},
-				{Name: schema.DiscountExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/discount", Extends: []string{schema.CapabilityCheckoutID}},
-				{Name: schema.LoyaltyExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/loyalty", Extends: []string{schema.CapabilityCheckoutID}},
 			},
 		},
 		SigningKeys: []discovery.SigningKey{jwk},
