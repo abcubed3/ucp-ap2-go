@@ -4,6 +4,7 @@ package schema
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"regexp"
@@ -34,6 +35,13 @@ var locationKnownKeys = map[string]struct{}{
 	"hours":            {},
 }
 
+type locationAlias Location
+
+type locationUnmarshal struct {
+	locationAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v Location) MarshalJSON() ([]byte, error) {
 	type alias Location
@@ -42,12 +50,25 @@ func (v Location) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *Location) UnmarshalJSON(data []byte) error {
-	type alias Location
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, locationKnownKeys, &a.Extensions); err != nil {
+	var a locationUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = Location(a)
+	*v = Location(a.locationAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *Location) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a locationUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = Location(a.locationAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 
@@ -99,6 +120,13 @@ var locationSearchRequestKnownKeys = map[string]struct{}{
 	"limit":         {},
 }
 
+type locationSearchRequestAlias LocationSearchRequest
+
+type locationSearchRequestUnmarshal struct {
+	locationSearchRequestAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v LocationSearchRequest) MarshalJSON() ([]byte, error) {
 	type alias LocationSearchRequest
@@ -107,12 +135,25 @@ func (v LocationSearchRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LocationSearchRequest) UnmarshalJSON(data []byte) error {
-	type alias LocationSearchRequest
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, locationSearchRequestKnownKeys, &a.Extensions); err != nil {
+	var a locationSearchRequestUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = LocationSearchRequest(a)
+	*v = LocationSearchRequest(a.locationSearchRequestAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *LocationSearchRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a locationSearchRequestUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = LocationSearchRequest(a.locationSearchRequestAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 
@@ -181,6 +222,13 @@ var locationSearchResponseKnownKeys = map[string]struct{}{
 	"next_cursor": {},
 }
 
+type locationSearchResponseAlias LocationSearchResponse
+
+type locationSearchResponseUnmarshal struct {
+	locationSearchResponseAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v LocationSearchResponse) MarshalJSON() ([]byte, error) {
 	type alias LocationSearchResponse
@@ -189,12 +237,25 @@ func (v LocationSearchResponse) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LocationSearchResponse) UnmarshalJSON(data []byte) error {
-	type alias LocationSearchResponse
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, locationSearchResponseKnownKeys, &a.Extensions); err != nil {
+	var a locationSearchResponseUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = LocationSearchResponse(a)
+	*v = LocationSearchResponse(a.locationSearchResponseAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *LocationSearchResponse) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a locationSearchResponseUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = LocationSearchResponse(a.locationSearchResponseAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 

@@ -1,0 +1,320 @@
+package schema_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"testing"
+
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+)
+
+func TestUnmarshalV2NullIsNoOp(t *testing.T) {
+	t.Run("encoding/json_Checkout", func(t *testing.T) {
+		wire := []byte(`{"id":"chk_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[],"com.vendor.flag":true}`)
+		var chk schema.Checkout
+		if err := json.Unmarshal(wire, &chk); err != nil {
+			t.Fatalf("initial Unmarshal: %v", err)
+		}
+		if err := json.Unmarshal([]byte(`  null  `), &chk); err != nil {
+			t.Fatalf("Unmarshal null: %v", err)
+		}
+		if chk.ID != "chk_1" || chk.Status != "ready_for_complete" {
+			t.Fatalf("null mutated Checkout fields: %+v", chk)
+		}
+		if string(chk.Extensions["com.vendor.flag"]) != "true" {
+			t.Fatalf("null mutated Checkout Extensions: %v", chk.Extensions)
+		}
+		if !bytes.Equal(chk.WireJSON(), wire) {
+			t.Fatalf("null mutated Checkout WireJSON: got %s, want %s", chk.WireJSON(), wire)
+		}
+	})
+
+	t.Run("encoding/json/v2_Checkout", func(t *testing.T) {
+		wire := []byte(`{"id":"chk_2","status":"completed","currency":"EUR","line_items":[],"totals":[],"com.vendor.k":"v"}`)
+		var chk schema.Checkout
+		if err := jsonv2.Unmarshal(wire, &chk); err != nil {
+			t.Fatalf("initial jsonv2.Unmarshal: %v", err)
+		}
+		if err := jsonv2.Unmarshal([]byte(`null`), &chk); err != nil {
+			t.Fatalf("jsonv2.Unmarshal null: %v", err)
+		}
+		if chk.ID != "chk_2" || chk.Currency != "EUR" {
+			t.Fatalf("null mutated Checkout fields: %+v", chk)
+		}
+		if string(chk.Extensions["com.vendor.k"]) != `"v"` {
+			t.Fatalf("null mutated Checkout Extensions: %v", chk.Extensions)
+		}
+		if !bytes.Equal(chk.WireJSON(), wire) {
+			t.Fatalf("null mutated Checkout WireJSON: got %s, want %s", chk.WireJSON(), wire)
+		}
+	})
+
+	t.Run("encoding/json/v2_ProfileUCPMeta", func(t *testing.T) {
+		var ucpMeta schema.ProfileUCPMeta
+		ucpMeta.Version = "2026-08-25"
+		if err := jsonv2.Unmarshal([]byte(`null`), &ucpMeta); err != nil {
+			t.Fatalf("jsonv2.Unmarshal null on ProfileUCPMeta: %v", err)
+		}
+		if ucpMeta.Version != "2026-08-25" {
+			t.Fatalf("null mutated ProfileUCPMeta.Version: got %q", ucpMeta.Version)
+		}
+	})
+}
+
+func TestUnmarshalV2DuplicateKeys(t *testing.T) {
+	raw := []byte(`{
+		"id": "chk_first",
+		"id": "chk_second",
+		"status": "incomplete",
+		"status": "completed",
+		"currency": "USD",
+		"line_items": [],
+		"totals": [],
+		"com.vendor.dup": 1,
+		"com.vendor.dup": 2
+	}`)
+
+	for _, tc := range []struct {
+		name      string
+		unmarshal func([]byte, any) error
+	}{
+		{"encoding/json", json.Unmarshal},
+		{"encoding/json/v2", func(b []byte, v any) error {
+			return jsonv2.Unmarshal(b, v, jsontext.AllowDuplicateNames(true))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var chk schema.Checkout
+			if err := tc.unmarshal(raw, &chk); err != nil {
+				t.Fatalf("Unmarshal duplicate keys: %v", err)
+			}
+			if chk.ID != "chk_second" {
+				t.Fatalf("ID = %q, want chk_second", chk.ID)
+			}
+			if chk.Status != "completed" {
+				t.Fatalf("Status = %q, want completed", chk.Status)
+			}
+			if got := string(bytes.TrimSpace(chk.Extensions["com.vendor.dup"])); got != "2" {
+				t.Fatalf("Extensions[com.vendor.dup] = %q, want 2", got)
+			}
+		})
+	}
+}
+
+func TestUnmarshalV2CaseInsensitiveFieldMatching(t *testing.T) {
+	raw := []byte(`{
+		"ID": "chk_ci",
+		"Status": "ready_for_complete",
+		"CURRENCY": "GBP",
+		"Line_Items": [
+			{
+				"ID": "li_1",
+				"ITEM_ID": "item_1",
+				"Title": "Tea",
+				"Quantity": 1,
+				"Unit_Price": {"Amount": 500, "Currency": "GBP"},
+				"Total_Price": {"Amount": 500, "Currency": "GBP"}
+			}
+		],
+		"TOTALS": [{"Type": "total", "Amount": 500}]
+	}`)
+
+	for _, tc := range []struct {
+		name      string
+		unmarshal func([]byte, any) error
+	}{
+		{"encoding/json", json.Unmarshal},
+		{"encoding/json/v2", func(b []byte, v any) error { return jsonv2.Unmarshal(b, v) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var chk schema.Checkout
+			if err := tc.unmarshal(raw, &chk); err != nil {
+				t.Fatalf("Unmarshal case-insensitive: %v", err)
+			}
+			if chk.ID != "chk_ci" || chk.Status != "ready_for_complete" || chk.Currency != "GBP" {
+				t.Fatalf("unexpected top-level fields: %+v", chk)
+			}
+			if len(chk.LineItems) != 1 || chk.LineItems[0].ID != "li_1" || chk.LineItems[0].ItemID != "item_1" {
+				t.Fatalf("unexpected LineItems: %+v", chk.LineItems)
+			}
+			if chk.Extensions != nil {
+				t.Fatalf("expected nil Extensions for case-insensitive known fields, got %v", chk.Extensions)
+			}
+			if chk.LineItems[0].Extensions != nil {
+				t.Fatalf("expected nil nested LineItem Extensions, got %v", chk.LineItems[0].Extensions)
+			}
+		})
+	}
+}
+
+func TestUnmarshalV2NilExtensionsWhenNoUnknownKeys(t *testing.T) {
+	rawChk := benchmarkCheckoutJSON(false)
+	var chk schema.Checkout
+	if err := json.Unmarshal(rawChk, &chk); err != nil {
+		t.Fatalf("Unmarshal Checkout: %v", err)
+	}
+	if chk.Extensions != nil {
+		t.Fatalf("Checkout.Extensions = %v, want nil", chk.Extensions)
+	}
+	if chk.UCP == nil || chk.UCP.Extensions != nil {
+		t.Fatalf("Checkout.UCP.Extensions = %v, want nil", chk.UCP.Extensions)
+	}
+	for i, capMeta := range chk.UCP.Capabilities {
+		if capMeta.Extensions != nil {
+			t.Fatalf("Checkout.UCP.Capabilities[%d].Extensions = %v, want nil", i, capMeta.Extensions)
+		}
+	}
+	for i, li := range chk.LineItems {
+		if li.Extensions != nil {
+			t.Fatalf("Checkout.LineItems[%d].Extensions = %v, want nil", i, li.Extensions)
+		}
+	}
+	if chk.Fulfillment == nil || chk.Fulfillment.Extensions != nil {
+		t.Fatalf("Checkout.Fulfillment.Extensions = %v, want nil", chk.Fulfillment.Extensions)
+	}
+	if chk.Discounts == nil || chk.Discounts.Extensions != nil {
+		t.Fatalf("Checkout.Discounts.Extensions = %v, want nil", chk.Discounts.Extensions)
+	}
+	if chk.Loyalty == nil || chk.Loyalty.Extensions != nil {
+		t.Fatalf("Checkout.Loyalty.Extensions = %v, want nil", chk.Loyalty.Extensions)
+	}
+	if chk.Order == nil || chk.Order.Extensions != nil {
+		t.Fatalf("Checkout.Order.Extensions = %v, want nil", chk.Order.Extensions)
+	}
+
+	rawProfile := benchmarkProfileJSON(false)
+	var p schema.Profile
+	if err := json.Unmarshal(rawProfile, &p); err != nil {
+		t.Fatalf("Unmarshal Profile: %v", err)
+	}
+	if p.Extensions != nil {
+		t.Fatalf("Profile.Extensions = %v, want nil", p.Extensions)
+	}
+	if p.UCP.Extensions != nil {
+		t.Fatalf("Profile.UCP.Extensions = %v, want nil", p.UCP.Extensions)
+	}
+	for i, capMeta := range p.UCP.Capabilities {
+		if capMeta.Extensions != nil {
+			t.Fatalf("Profile.UCP.Capabilities[%d].Extensions = %v, want nil", i, capMeta.Extensions)
+		}
+	}
+}
+
+func TestUnmarshalV2DefensiveCloningOfExtensions(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		unmarshal func([]byte, any) error
+	}{
+		{"encoding/json", json.Unmarshal},
+		{"encoding/json/v2", func(b []byte, v any) error { return jsonv2.Unmarshal(b, v) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := []byte(`{"id":"chk_clone","status":"incomplete","currency":"USD","line_items":[{"id":"li_1","item_id":"i1","title":"T","quantity":1,"unit_price":{"amount":100,"currency":"USD"},"total_price":{"amount":100,"currency":"USD"},"com.vendor.nested":{"secret":"keep"}}],"totals":[],"com.vendor.root":{"note":"original"}}`)
+			var chk schema.Checkout
+			if err := tc.unmarshal(input, &chk); err != nil {
+				t.Fatalf("Unmarshal: %v", err)
+			}
+
+			// Overwrite the entire caller input slice.
+			for i := range input {
+				input[i] = 'X'
+			}
+
+			if got := string(chk.Extensions["com.vendor.root"]); got != `{"note":"original"}` {
+				t.Fatalf("root extension aliased input buffer: got %s", got)
+			}
+			if got := string(chk.LineItems[0].Extensions["com.vendor.nested"]); got != `{"secret":"keep"}` {
+				t.Fatalf("nested extension aliased input buffer: got %s", got)
+			}
+		})
+	}
+}
+
+func TestUnmarshalV2CheckoutWireJSONFromDecoder(t *testing.T) {
+	wire := []byte(`{"id":"chk_v2","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[],"com.vendor.ext":"ok"}`)
+	wrapper := append([]byte(`{"checkout":`), wire...)
+	wrapper = append(wrapper, '}')
+
+	var env struct {
+		Checkout schema.Checkout `json:"checkout"`
+	}
+	if err := jsonv2.Unmarshal(wrapper, &env); err != nil {
+		t.Fatalf("jsonv2.Unmarshal wrapper: %v", err)
+	}
+	if !bytes.Equal(env.Checkout.WireJSON(), wire) {
+		t.Fatalf("WireJSON() = %s, want %s", env.Checkout.WireJSON(), wire)
+	}
+	// Mutating wrapper buffer must not alter recorded wireJSON.
+	for i := range wrapper {
+		wrapper[i] = 'Z'
+	}
+	if !bytes.Equal(env.Checkout.WireJSON(), wire) {
+		t.Fatalf("WireJSON() aliased input buffer: got %s", env.Checkout.WireJSON())
+	}
+}
+
+func TestUnmarshalV2ErrorBehavior(t *testing.T) {
+	cases := []struct {
+		name       string
+		checkoutIn string
+		profileIn  string
+	}{
+		{"malformed", `{not-json`, `{not-json`},
+		{"array", `[]`, `[]`},
+		{"string", `"hello"`, `"hello"`},
+		{"number", `123`, `123`},
+		{"bool", `true`, `true`},
+		{
+			"field_type_mismatch",
+			`{"id":123,"status":"incomplete","currency":"USD","line_items":[],"totals":[]}`,
+			`{"ucp":123}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var chk1 schema.Checkout
+			if err := json.Unmarshal([]byte(tc.checkoutIn), &chk1); err == nil {
+				t.Fatalf("encoding/json.Unmarshal(%s) expected error", tc.checkoutIn)
+			}
+			var chk2 schema.Checkout
+			if err := jsonv2.Unmarshal([]byte(tc.checkoutIn), &chk2); err == nil {
+				t.Fatalf("encoding/json/v2.Unmarshal(%s) expected error", tc.checkoutIn)
+			}
+			var p1 schema.Profile
+			if err := json.Unmarshal([]byte(tc.profileIn), &p1); err == nil {
+				t.Fatalf("encoding/json.Unmarshal(%s) into Profile expected error", tc.profileIn)
+			}
+			var p2 schema.Profile
+			if err := jsonv2.Unmarshal([]byte(tc.profileIn), &p2); err == nil {
+				t.Fatalf("encoding/json/v2.Unmarshal(%s) into Profile expected error", tc.profileIn)
+			}
+		})
+	}
+}
+
+func TestUnmarshalCheckoutSinglePassAllocBudget(t *testing.T) {
+	raw := benchmarkCheckoutJSON(false)
+
+	// Warm up any one-time reflection/type caches.
+	var warm schema.Checkout
+	if err := json.Unmarshal(raw, &warm); err != nil {
+		t.Fatalf("warm Unmarshal: %v", err)
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		var chk schema.Checkout
+		if err := json.Unmarshal(raw, &chk); err != nil {
+			t.Fatalf("Unmarshal: %v", err)
+		}
+	})
+
+	// Baseline double-pass encoding/json decoding required ~311 allocs/run on this
+	// nested Checkout fixture; single-pass json/v2 decoding requires ~86 allocs/run.
+	const maxSinglePassAllocs = 130
+	if allocs > maxSinglePassAllocs {
+		t.Fatalf("Checkout Unmarshal allocs/run = %.0f, exceeds single-pass budget %d (double-unmarshal regression?)", allocs, maxSinglePassAllocs)
+	}
+}

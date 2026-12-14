@@ -400,14 +400,25 @@ func renderStruct(body, patterns *strings.Builder, imps *importTracker, name str
 
 func renderExtensibleMethods(body *strings.Builder, imps *importTracker, name string, s *schemaNode) {
 	imps.add("encoding/json")
+	imps.add("encoding/json/jsontext")
 	if s.RawJSON {
 		imps.add("slices")
 	}
-	knownVar := lowerFirst(name) + "KnownKeys"
+	lowerName := lowerFirst(name)
+	knownVar := lowerName + "KnownKeys"
+	aliasType := lowerName + "Alias"
+	unmarshalType := lowerName + "Unmarshal"
+
 	fmt.Fprintf(body, "var %s = map[string]struct{}{\n", knownVar)
 	for _, propName := range s.Properties.order {
 		fmt.Fprintf(body, "\t%q: {},\n", propName)
 	}
+	body.WriteString("}\n\n")
+
+	fmt.Fprintf(body, "type %s %s\n\n", aliasType, name)
+	fmt.Fprintf(body, "type %s struct {\n", unmarshalType)
+	fmt.Fprintf(body, "\t%s\n", aliasType)
+	body.WriteString("\tExtensions map[string]json.RawMessage `json:\",embed\"`\n")
 	body.WriteString("}\n\n")
 
 	fmt.Fprintf(body, "// MarshalJSON implements json.Marshaler while preserving Extensions.\n")
@@ -418,16 +429,40 @@ func renderExtensibleMethods(body *strings.Builder, imps *importTracker, name st
 
 	fmt.Fprintf(body, "// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.\n")
 	fmt.Fprintf(body, "func (v *%s) UnmarshalJSON(data []byte) error {\n", name)
-	fmt.Fprintf(body, "\ttype alias %s\n", name)
-	body.WriteString("\tvar a alias\n")
-	fmt.Fprintf(body, "\tif err := unmarshalWithExtensions(data, &a, %s, &a.Extensions); err != nil {\n", knownVar)
+	fmt.Fprintf(body, "\tvar a %s\n", unmarshalType)
+	body.WriteString("\tok, err := unmarshalWithExtensions(data, &a, &a.Extensions)\n")
+	body.WriteString("\tif err != nil || !ok {\n")
 	body.WriteString("\t\treturn err\n")
 	body.WriteString("\t}\n")
-	fmt.Fprintf(body, "\t*v = %s(a)\n", name)
+	fmt.Fprintf(body, "\t*v = %s(a.%s)\n", name, aliasType)
+	body.WriteString("\tv.Extensions = a.Extensions\n")
 	if s.RawJSON {
 		body.WriteString("\tv.wireJSON = slices.Clone(data)\n")
 	}
 	body.WriteString("\treturn nil\n")
+	body.WriteString("}\n\n")
+
+	fmt.Fprintf(body, "// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.\n")
+	fmt.Fprintf(body, "func (v *%s) UnmarshalJSONFrom(dec *jsontext.Decoder) error {\n", name)
+	if s.RawJSON {
+		body.WriteString("\tif dec.PeekKind() == 'n' {\n")
+		body.WriteString("\t\treturn dec.SkipValue()\n")
+		body.WriteString("\t}\n")
+		body.WriteString("\traw, err := dec.ReadValue()\n")
+		body.WriteString("\tif err != nil {\n")
+		body.WriteString("\t\treturn err\n")
+		body.WriteString("\t}\n")
+		body.WriteString("\treturn v.UnmarshalJSON(raw)\n")
+	} else {
+		fmt.Fprintf(body, "\tvar a %s\n", unmarshalType)
+		body.WriteString("\tok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)\n")
+		body.WriteString("\tif err != nil || !ok {\n")
+		body.WriteString("\t\treturn err\n")
+		body.WriteString("\t}\n")
+		fmt.Fprintf(body, "\t*v = %s(a.%s)\n", name, aliasType)
+		body.WriteString("\tv.Extensions = a.Extensions\n")
+		body.WriteString("\treturn nil\n")
+	}
 	body.WriteString("}\n\n")
 }
 
