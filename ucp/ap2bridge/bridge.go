@@ -1514,25 +1514,39 @@ func (m *middlewareState) lookupSession(ctx context.Context, checkoutID string) 
 	return transport.CheckoutSessionRecord{}, false, nil
 }
 
-func (m *middlewareState) saveSession(ctx context.Context, checkoutID string, raw []byte, status string, currency string, expiresAtStr string, session *negotiate.NegotiatedSession) error {
+type sessionSaveMeta struct {
+	digest         string
+	totalAmount    int64
+	hasTotalAmount bool
+}
+
+func (m *middlewareState) saveSession(ctx context.Context, checkoutID string, raw []byte, status string, currency string, expiresAtStr string, session *negotiate.NegotiatedSession, meta sessionSaveMeta) error {
 	if checkoutID == "" || m.cfg.CheckoutSessionStore == nil {
 		return nil
 	}
 	if status == "completed" || status == "canceled" {
 		return nil
 	}
-	digest, err := CheckoutDigest(raw)
-	if err != nil {
-		return err
-	}
-	var totalAmount int64
-	if top, err := schema.ParseTopLevelEnvelope(raw); err == nil {
-		totalAmount = extractTotalAmountFromRaw(top["totals"])
-		if currency == "" {
-			currency = decodeJSONString(top["currency"])
+	digest := meta.digest
+	if digest == "" {
+		var err error
+		digest, err = CheckoutDigest(raw)
+		if err != nil {
+			return err
 		}
-		if expiresAtStr == "" {
-			expiresAtStr = decodeJSONString(top["expires_at"])
+	}
+	totalAmount := meta.totalAmount
+	if !meta.hasTotalAmount || currency == "" || expiresAtStr == "" {
+		if top, err := schema.ParseTopLevelEnvelope(raw); err == nil {
+			if !meta.hasTotalAmount {
+				totalAmount = extractTotalAmountFromRaw(top["totals"])
+			}
+			if currency == "" {
+				currency = decodeJSONString(top["currency"])
+			}
+			if expiresAtStr == "" {
+				expiresAtStr = decodeJSONString(top["expires_at"])
+			}
 		}
 	}
 	expiresAt := m.now().Add(transport.DefaultSessionTTL)
@@ -1805,10 +1819,17 @@ func (w *wrappedCheckoutService) signAndSaveCheckout(ctx context.Context, chk *s
 	if chk.UCP == nil && session != nil {
 		chk.UCP = session.ToUCPMeta(chk.ID)
 	}
+	totalAmount, _ := findTotalEntry(chk.Totals)
+	meta := sessionSaveMeta{
+		totalAmount:    totalAmount,
+		hasTotalAmount: true,
+	}
 	if w.state.cachedSigner != nil {
-		if _, err := SignCheckout(w.state.cachedSigner, chk, WithKeyID(w.state.cfg.MerchantKeyID)); err != nil {
+		_, digest, err := signCheckoutWithDigest(w.state.cachedSigner, chk, WithKeyID(w.state.cfg.MerchantKeyID))
+		if err != nil {
 			return MapVerificationError(err)
 		}
+		meta.digest = digest
 	}
 	raw := chk.WireJSON()
 	if len(raw) == 0 {
@@ -1819,7 +1840,7 @@ func (w *wrappedCheckoutService) signAndSaveCheckout(ctx context.Context, chk *s
 		}
 		chk.SetWireJSON(raw)
 	}
-	return w.state.saveSession(ctx, chk.ID, raw, chk.Status, chk.Currency, chk.ExpiresAt, session)
+	return w.state.saveSession(ctx, chk.ID, raw, chk.Status, chk.Currency, chk.ExpiresAt, session, meta)
 }
 
 // WrapEnvelopeHandler wraps a raw [transport.EnvelopeHandler] (such as a proxy
@@ -1909,6 +1930,10 @@ func (w *wrappedEnvelopeHandler) spliceUCPAndSignRaw(ctx context.Context, resour
 	status := decodeJSONString(top["status"])
 	currency := decodeJSONString(top["currency"])
 	expiresAt := decodeJSONString(top["expires_at"])
+	meta := sessionSaveMeta{
+		totalAmount:    extractTotalAmountFromRaw(top["totals"]),
+		hasTotalAmount: true,
+	}
 
 	rawBody := res.RawBody
 	if session != nil && !hasNonNullKey(top, "ucp") {
@@ -1926,16 +1951,17 @@ func (w *wrappedEnvelopeHandler) spliceUCPAndSignRaw(ctx context.Context, resour
 	}
 
 	if w.state.cachedSigner != nil {
-		signed, _, err := SignCheckoutRaw(w.state.cachedSigner, rawBody, WithKeyID(w.state.cfg.MerchantKeyID))
+		signed, _, digest, err := signCheckoutRawWithDigest(w.state.cachedSigner, rawBody, top[AP2BlockKey], true, WithKeyID(w.state.cfg.MerchantKeyID))
 		if err != nil {
 			return MapVerificationError(err)
 		}
 		rawBody = signed
+		meta.digest = digest
 		clearInvalidatedHeaders(res.Headers)
 	}
 
 	res.RawBody = rawBody
-	return w.state.saveSession(ctx, checkoutID, rawBody, status, currency, expiresAt, session)
+	return w.state.saveSession(ctx, checkoutID, rawBody, status, currency, expiresAt, session, meta)
 }
 
 func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env *transport.OperationEnvelope, session *negotiate.NegotiatedSession) (*transport.RawCallResult, error) {
