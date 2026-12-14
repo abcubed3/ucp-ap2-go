@@ -768,7 +768,7 @@ func isValidSFVToken(s string) bool {
 		return false
 	}
 	c0 := s[0]
-	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '*') {
+	if (c0 < 'A' || c0 > 'Z') && (c0 < 'a' || c0 > 'z') && c0 != '*' {
 		return false
 	}
 	for i := 1; i < len(s); i++ {
