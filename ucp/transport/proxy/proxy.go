@@ -1271,6 +1271,9 @@ func buildUpstreamRequest(
 		if isHopByHopHeader(k) || strings.EqualFold(k, "Host") || strings.EqualFold(k, "Content-Length") {
 			continue
 		}
+		if strings.EqualFold(k, headerNegotiatedVersion) || strings.EqualFold(k, headerSessionID) {
+			continue
+		}
 		if sigVerified && (strings.EqualFold(k, "Signature") || strings.EqualFold(k, "Signature-Input")) {
 			continue
 		}
