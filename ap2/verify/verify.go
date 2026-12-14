@@ -235,18 +235,34 @@ func VerifyAutonomousContext(ctx context.Context, input AutonomousInput, opts Ve
 		}
 	}
 
+	var closedAud, closedNonce string
+	if opts.RequireKeyBinding {
+		closedAud = input.ExpectedAudience
+		closedNonce = input.ExpectedNonce
+	}
+
 	ccParsed, closedCheckout, err := parseAndVerifyClosedCheckout(
-		input.ClosedCheckoutVDC, agentPub, false, opts.RequireKeyBinding, now, opts, input.ExpectedAudience, input.ExpectedNonce,
+		input.ClosedCheckoutVDC, agentPub, false, opts.RequireKeyBinding, now, opts, closedAud, closedNonce,
 	)
 	if err != nil {
 		return nil, mapAutonomousAgentKeyError(err)
 	}
+	if !opts.RequireKeyBinding && input.ExpectedAudience != "" {
+		if rawAud, hasAud := ccParsed.Claims["aud"]; hasAud && !audienceMatches(rawAud, input.ExpectedAudience) {
+			return nil, fmt.Errorf("%w: closed checkout aud mismatch", ErrSignatureInvalid)
+		}
+	}
 
 	cpParsed, closedPayment, err := parseAndVerifyClosedPayment(
-		input.ClosedPaymentVDC, agentPub, false, opts.RequireKeyBinding, now, opts, input.ExpectedAudience, input.ExpectedNonce,
+		input.ClosedPaymentVDC, agentPub, false, opts.RequireKeyBinding, now, opts, closedAud, closedNonce,
 	)
 	if err != nil {
 		return nil, mapAutonomousAgentKeyError(err)
+	}
+	if !opts.RequireKeyBinding && input.ExpectedAudience != "" {
+		if rawAud, hasAud := cpParsed.Claims["aud"]; hasAud && !audienceMatches(rawAud, input.ExpectedAudience) {
+			return nil, fmt.Errorf("%w: closed payment aud mismatch", ErrSignatureInvalid)
+		}
 	}
 
 	openCheckoutHash := vdc.DigestToken(input.OpenCheckoutVDC)
@@ -699,4 +715,30 @@ func enforceOpenPaymentConstraints(c mandate.Constraints, cp *mandate.ClosedPaym
 func claimString(claims map[string]any, key string) string {
 	s, _ := claims[key].(string)
 	return s
+}
+
+func audienceMatches(rawAud any, expected string) bool {
+	switch aud := rawAud.(type) {
+	case string:
+		return aud == expected
+	case []any:
+		if len(aud) == 0 {
+			return false
+		}
+		matched := false
+		for _, item := range aud {
+			s, ok := item.(string)
+			if !ok {
+				return false
+			}
+			if s == expected {
+				matched = true
+			}
+		}
+		return matched
+	case []string:
+		return slices.Contains(aud, expected)
+	default:
+		return false
+	}
 }

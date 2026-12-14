@@ -919,3 +919,185 @@ func TestJWKAndJWSErrorPaths(t *testing.T) {
 		t.Fatalf("all-zero P1363: %v", err)
 	}
 }
+
+func TestSDJWTExpectedAudienceAndNonceWithoutKB(t *testing.T) {
+	t.Parallel()
+
+	issuerPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(issuer): %v", err)
+	}
+	_, holderPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(holder): %v", err)
+	}
+	holderJWK, err := vdc.JWKFromPublicKey(holderPriv.Public())
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey(holder): %v", err)
+	}
+	now := time.Unix(1750000000, 0).UTC()
+
+	issue := func(t *testing.T, claims map[string]any, opts vdc.IssueOptions) string {
+		t.Helper()
+		tok, err := vdc.IssueSDJWT(issuerPriv, claims, opts)
+		if err != nil {
+			t.Fatalf("IssueSDJWT(): %v", err)
+		}
+		return tok
+	}
+
+	const (
+		merchantA = "https://merchant-a.example"
+		merchantB = "https://merchant-b.example"
+		nonceOK   = "expected-nonce-123"
+	)
+
+	// 1. Mismatched string aud without kb+jwt must fail closed.
+	audATok := issue(t, map[string]any{"mandate_id": "mnd_aud_a", "aud": merchantA}, vdc.IssueOptions{})
+	if _, err := vdc.ParseAndVerifySDJWT(audATok, vdc.VerifySDJWTOptions{
+		IssuerKey:        &issuerPriv.PublicKey,
+		Now:              now,
+		ExpectedAudience: merchantB,
+	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("mismatched string aud without kb+jwt: got %v, want ErrSignatureInvalid", err)
+	}
+
+	// 2. Matching string aud without kb+jwt succeeds when ExpectedNonce is empty.
+	if _, err := vdc.ParseAndVerifySDJWT(audATok, vdc.VerifySDJWTOptions{
+		IssuerKey:        &issuerPriv.PublicKey,
+		Now:              now,
+		ExpectedAudience: merchantA,
+	}); err != nil {
+		t.Fatalf("matching string aud without kb+jwt failed: %v", err)
+	}
+
+	// 3. RFC 7519 string-array aud: matching succeeds, non-matching fails.
+	audArrTok := issue(t, map[string]any{
+		"mandate_id": "mnd_aud_arr",
+		"aud":        []string{merchantA, merchantB},
+	}, vdc.IssueOptions{})
+	if _, err := vdc.ParseAndVerifySDJWT(audArrTok, vdc.VerifySDJWTOptions{
+		IssuerKey:        &issuerPriv.PublicKey,
+		Now:              now,
+		ExpectedAudience: merchantB,
+	}); err != nil {
+		t.Fatalf("matching array aud without kb+jwt failed: %v", err)
+	}
+	if _, err := vdc.ParseAndVerifySDJWT(audArrTok, vdc.VerifySDJWTOptions{
+		IssuerKey:        &issuerPriv.PublicKey,
+		Now:              now,
+		ExpectedAudience: "https://merchant-c.example",
+	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("mismatched array aud without kb+jwt: got %v, want ErrSignatureInvalid", err)
+	}
+
+	// 4. Malformed aud claim types (non-string array entry, empty array, numeric aud) must fail closed.
+	for _, tc := range []struct {
+		name string
+		aud  any
+	}{
+		{name: "NonStringArrayEntry", aud: []any{merchantA, 42}},
+		{name: "EmptyArray", aud: []any{}},
+		{name: "NumericAud", aud: 12345},
+	} {
+		tok := issue(t, map[string]any{"mandate_id": "mnd_bad_aud", "aud": tc.aud}, vdc.IssueOptions{})
+		if _, err := vdc.ParseAndVerifySDJWT(tok, vdc.VerifySDJWTOptions{
+			IssuerKey:        &issuerPriv.PublicKey,
+			Now:              now,
+			ExpectedAudience: merchantA,
+		}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+			t.Fatalf("malformed aud (%s): got %v, want ErrSignatureInvalid", tc.name, err)
+		}
+	}
+
+	// 5. Missing aud when ExpectedAudience is set and no kb+jwt must fail closed.
+	noAudTok := issue(t, map[string]any{"mandate_id": "mnd_no_aud"}, vdc.IssueOptions{})
+	if _, err := vdc.ParseAndVerifySDJWT(noAudTok, vdc.VerifySDJWTOptions{
+		IssuerKey:        &issuerPriv.PublicKey,
+		Now:              now,
+		ExpectedAudience: merchantA,
+	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("missing aud without kb+jwt: got %v, want ErrSignatureInvalid", err)
+	}
+
+	// 6. ExpectedNonce without kb+jwt: missing or mismatched issuer nonce fails, matching issuer nonce succeeds.
+	if _, err := vdc.ParseAndVerifySDJWT(audATok, vdc.VerifySDJWTOptions{
+		IssuerKey:        &issuerPriv.PublicKey,
+		Now:              now,
+		ExpectedAudience: merchantA,
+		ExpectedNonce:    nonceOK,
+	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("missing nonce without kb+jwt: got %v, want ErrSignatureInvalid", err)
+	}
+	badNonceTok := issue(t, map[string]any{
+		"mandate_id": "mnd_bad_nonce",
+		"aud":        merchantA,
+		"nonce":      "wrong-nonce",
+	}, vdc.IssueOptions{})
+	if _, err := vdc.ParseAndVerifySDJWT(badNonceTok, vdc.VerifySDJWTOptions{
+		IssuerKey:        &issuerPriv.PublicKey,
+		Now:              now,
+		ExpectedAudience: merchantA,
+		ExpectedNonce:    nonceOK,
+	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("mismatched issuer nonce without kb+jwt: got %v, want ErrSignatureInvalid", err)
+	}
+	goodNonceTok := issue(t, map[string]any{
+		"mandate_id": "mnd_good_nonce",
+		"aud":        merchantA,
+		"nonce":      nonceOK,
+	}, vdc.IssueOptions{})
+	if _, err := vdc.ParseAndVerifySDJWT(goodNonceTok, vdc.VerifySDJWTOptions{
+		IssuerKey:        &issuerPriv.PublicKey,
+		Now:              now,
+		ExpectedAudience: merchantA,
+		ExpectedNonce:    nonceOK,
+	}); err != nil {
+		t.Fatalf("matching issuer aud+nonce without kb+jwt failed: %v", err)
+	}
+
+	// 7. Mismatched issuer aud is rejected even when kb+jwt carries a matching aud.
+	issuerAudMismatchSD := issue(t, map[string]any{
+		"mandate_id": "mnd_kb_issuer_aud_mismatch",
+		"aud":        merchantA,
+	}, vdc.IssueOptions{CNF: holderJWK})
+	issuerAudMismatchKB, err := vdc.AttachKeyBinding(issuerAudMismatchSD, holderPriv, vdc.KeyBindingOptions{
+		Audience: merchantB,
+		Nonce:    nonceOK,
+		IssuedAt: now.Unix(),
+	})
+	if err != nil {
+		t.Fatalf("AttachKeyBinding(): %v", err)
+	}
+	if _, err := vdc.ParseAndVerifySDJWT(issuerAudMismatchKB, vdc.VerifySDJWTOptions{
+		IssuerKey:         &issuerPriv.PublicKey,
+		Now:               now,
+		RequireKeyBinding: true,
+		ExpectedAudience:  merchantB,
+		ExpectedNonce:     nonceOK,
+	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("mismatched issuer aud with matching kb+jwt aud: got %v, want ErrSignatureInvalid", err)
+	}
+
+	// 8. Missing issuer aud with matching kb+jwt aud+nonce remains valid (Open mandate pattern).
+	noIssuerAudSD := issue(t, map[string]any{
+		"mandate_id": "mnd_kb_no_issuer_aud",
+	}, vdc.IssueOptions{CNF: holderJWK})
+	noIssuerAudKB, err := vdc.AttachKeyBinding(noIssuerAudSD, holderPriv, vdc.KeyBindingOptions{
+		Audience: merchantB,
+		Nonce:    nonceOK,
+		IssuedAt: now.Unix(),
+	})
+	if err != nil {
+		t.Fatalf("AttachKeyBinding(noIssuerAud): %v", err)
+	}
+	if _, err := vdc.ParseAndVerifySDJWT(noIssuerAudKB, vdc.VerifySDJWTOptions{
+		IssuerKey:         &issuerPriv.PublicKey,
+		Now:               now,
+		RequireKeyBinding: true,
+		ExpectedAudience:  merchantB,
+		ExpectedNonce:     nonceOK,
+	}); err != nil {
+		t.Fatalf("missing issuer aud with matching kb+jwt failed: %v", err)
+	}
+}
