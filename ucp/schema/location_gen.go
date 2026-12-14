@@ -209,6 +209,9 @@ func (v *LocationSearchResponse) Validate() error {
 			errs = append(errs, fmt.Errorf("ucp: %w", err))
 		}
 	}
+	if v.Locations == nil {
+		errs = append(errs, errors.New("locations: required"))
+	}
 	for i := range v.Locations {
 		if err := v.Locations[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("locations[%d]: %w", i, err))

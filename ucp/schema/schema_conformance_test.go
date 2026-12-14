@@ -1101,3 +1101,223 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 
 func ptrInt64(v int64) *int64       { return &v }
 func ptrFloat64(v float64) *float64 { return &v }
+
+func TestUCPMetaServicesRoundTripAndValidation(t *testing.T) {
+	checkoutSchema := loadSchema(t, "checkout.schema.json")
+	profileSchema := loadSchema(t, "profile.schema.json")
+
+	meta := schema.UCPMeta{
+		Version:   schema.SpecVersion,
+		Profile:   "https://merchant.example.com/.well-known/ucp",
+		SessionID: "sess_123",
+		Services: map[string]schema.ServiceEntry{
+			"dev.ucp.shopping": {
+				Version: schema.SpecVersion,
+				Spec:    "https://ucp.dev/2026-08-25/specification/overview",
+				REST: &schema.TransportBinding{
+					Schema:   "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+					Endpoint: "https://merchant.example.com/ucp",
+				},
+			},
+		},
+		Extensions: map[string]json.RawMessage{
+			"com.vendor.trace": json.RawMessage(`"tr_1"`),
+		},
+	}
+
+	b := mustMarshalAndValidate(t, checkoutSchema, "UCPMeta", &meta)
+	if err := profileSchema.ValidateDefJSON("UCPMeta", b); err != nil {
+		t.Fatalf("profileSchema.ValidateDefJSON(UCPMeta): %v", err)
+	}
+
+	var decoded schema.UCPMeta
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatalf("Unmarshal UCPMeta: %v", err)
+	}
+	if err := decoded.Validate(); err != nil {
+		t.Fatalf("decoded UCPMeta.Validate(): %v", err)
+	}
+	svc, ok := decoded.Services["dev.ucp.shopping"]
+	if !ok {
+		t.Fatalf("decoded UCPMeta missing Services[dev.ucp.shopping]: %+v", decoded.Services)
+	}
+	if svc.Version != schema.SpecVersion || svc.REST == nil || svc.REST.Endpoint != "https://merchant.example.com/ucp" {
+		t.Fatalf("unexpected decoded ServiceEntry: %+v", svc)
+	}
+	if _, leaked := decoded.Extensions["services"]; leaked {
+		t.Fatalf("services leaked into UCPMeta.Extensions: %+v", decoded.Extensions)
+	}
+	if string(decoded.Extensions["com.vendor.trace"]) != `"tr_1"` {
+		t.Fatalf("expected extension com.vendor.trace preserved, got %s", decoded.Extensions["com.vendor.trace"])
+	}
+
+	// Invalid ServiceEntry inside UCPMeta.Services must fail Validate().
+	badMeta := schema.UCPMeta{
+		Version: schema.SpecVersion,
+		Services: map[string]schema.ServiceEntry{
+			"dev.ucp.shopping": {
+				Version: schema.SpecVersion,
+				Spec:    "not-a-uri",
+			},
+		},
+	}
+	if err := badMeta.Validate(); err == nil {
+		t.Fatal("expected UCPMeta.Validate() error for invalid ServiceEntry.Spec URI")
+	}
+}
+
+func TestValidateStringFormats(t *testing.T) {
+	t.Run("invalid uri, email, and date-time fail", func(t *testing.T) {
+		cases := []struct {
+			name string
+			v    interface{ Validate() error }
+			want string
+		}{
+			{
+				name: "UCPMeta invalid profile uri",
+				v:    &schema.UCPMeta{Version: schema.SpecVersion, Profile: "not-a-uri"},
+				want: "invalid uri",
+			},
+			{
+				name: "Checkout invalid continue_url uri",
+				v:    &schema.Checkout{ID: "chk_1", Status: "incomplete", Currency: "USD", LineItems: []schema.LineItem{}, Totals: []schema.Total{}, ContinueURL: "://bad"},
+				want: "invalid uri",
+			},
+			{
+				name: "TransportBinding invalid endpoint uri",
+				v:    &schema.TransportBinding{Endpoint: "/relative/path"},
+				want: "invalid uri",
+			},
+			{
+				name: "Order invalid permalink_url uri",
+				v:    &schema.Order{ID: "ord_1", Status: "confirmed", Currency: "USD", LineItems: []schema.LineItem{}, Totals: []schema.Total{}, PermalinkURL: "no-scheme"},
+				want: "invalid uri",
+			},
+			{
+				name: "Buyer invalid email",
+				v:    &schema.Buyer{Email: "not-an-email"},
+				want: "invalid email",
+			},
+			{
+				name: "Checkout invalid expires_at date-time",
+				v:    &schema.Checkout{ID: "chk_1", Status: "incomplete", Currency: "USD", LineItems: []schema.LineItem{}, Totals: []schema.Total{}, ExpiresAt: "2026-08-25"},
+				want: "invalid date-time",
+			},
+			{
+				name: "Cart invalid expires_at date-time",
+				v:    &schema.Cart{ID: "cart_1", Status: "active", Currency: "USD", LineItems: []schema.LineItem{}, Totals: []schema.Total{}, ExpiresAt: "yesterday"},
+				want: "invalid date-time",
+			},
+			{
+				name: "Order invalid created_at date-time",
+				v:    &schema.Order{ID: "ord_1", Status: "confirmed", Currency: "USD", LineItems: []schema.LineItem{}, Totals: []schema.Total{}, CreatedAt: "bad-ts"},
+				want: "invalid date-time",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				err := tc.v.Validate()
+				if err == nil {
+					t.Fatalf("expected error containing %q, got nil", tc.want)
+				}
+				if !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("error = %q, want substring %q", err.Error(), tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("valid and empty optional format fields pass", func(t *testing.T) {
+		valid := []interface{ Validate() error }{
+			&schema.Buyer{},
+			&schema.Buyer{Email: "ada@example.com"},
+			&schema.UCPMeta{Version: schema.SpecVersion},
+			&schema.UCPMeta{Version: schema.SpecVersion, Profile: "https://shop.example.com/.well-known/ucp"},
+			&schema.Checkout{
+				ID:          "chk_1",
+				Status:      "incomplete",
+				Currency:    "USD",
+				LineItems:   []schema.LineItem{},
+				Totals:      []schema.Total{},
+				ContinueURL: "https://shop.example.com/continue",
+				ExpiresAt:   "2026-08-25T12:00:00Z",
+			},
+			&schema.Order{
+				ID:           "ord_1",
+				Status:       "confirmed",
+				Currency:     "USD",
+				LineItems:    []schema.LineItem{},
+				Totals:       []schema.Total{},
+				PermalinkURL: "https://shop.example.com/orders/ord_1",
+				CreatedAt:    "2026-08-25T12:00:00Z",
+				UpdatedAt:    "2026-08-25T12:05:00Z",
+			},
+		}
+		for _, v := range valid {
+			if err := v.Validate(); err != nil {
+				t.Fatalf("%T.Validate() unexpected error: %v", v, err)
+			}
+		}
+	})
+}
+
+func TestValidateRequiredSlicesNilVsEmpty(t *testing.T) {
+	nilCases := []struct {
+		name string
+		v    interface{ Validate() error }
+		want string
+	}{
+		{
+			name: "Checkout nil LineItems",
+			v:    &schema.Checkout{ID: "chk_1", Status: "incomplete", Currency: "USD", Totals: []schema.Total{}},
+			want: "line_items: required",
+		},
+		{
+			name: "Checkout nil Totals",
+			v:    &schema.Checkout{ID: "chk_1", Status: "incomplete", Currency: "USD", LineItems: []schema.LineItem{}},
+			want: "totals: required",
+		},
+		{
+			name: "Cart nil LineItems",
+			v:    &schema.Cart{ID: "cart_1", Status: "active", Currency: "USD", Totals: []schema.Total{}},
+			want: "line_items: required",
+		},
+		{
+			name: "Cart nil Totals",
+			v:    &schema.Cart{ID: "cart_1", Status: "active", Currency: "USD", LineItems: []schema.LineItem{}},
+			want: "totals: required",
+		},
+		{
+			name: "Order nil LineItems",
+			v:    &schema.Order{ID: "ord_1", Status: "confirmed", Currency: "USD", Totals: []schema.Total{}},
+			want: "line_items: required",
+		},
+		{
+			name: "Order nil Totals",
+			v:    &schema.Order{ID: "ord_1", Status: "confirmed", Currency: "USD", LineItems: []schema.LineItem{}},
+			want: "totals: required",
+		},
+	}
+	for _, tc := range nilCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.v.Validate()
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.want)
+			}
+		})
+	}
+
+	emptyValid := []interface{ Validate() error }{
+		&schema.Checkout{ID: "chk_1", Status: "incomplete", Currency: "USD", LineItems: []schema.LineItem{}, Totals: []schema.Total{}},
+		&schema.Cart{ID: "cart_1", Status: "active", Currency: "USD", LineItems: []schema.LineItem{}, Totals: []schema.Total{}},
+		&schema.Order{ID: "ord_1", Status: "confirmed", Currency: "USD", LineItems: []schema.LineItem{}, Totals: []schema.Total{}},
+	}
+	for _, v := range emptyValid {
+		if err := v.Validate(); err != nil {
+			t.Fatalf("%T.Validate() with empty non-nil slices unexpected error: %v", v, err)
+		}
+	}
+}

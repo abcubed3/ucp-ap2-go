@@ -362,8 +362,9 @@ func SignRequest(req *http.Request, opts SignOptions) error {
 // VerifyRequest verifies RFC 9421 Signature-Input and Signature headers (and
 // RFC 9530 Content-Digest when applicable) on req. When RequiredComponents is
 // omitted, it enforces a fail-closed baseline covering @method, @authority,
-// @path, @query (when present), and content-digest (when RequireContentDigest
-// is set or a request body is present).
+// @path, @query (when present), content-digest (when RequireContentDigest
+// is set or a request body is present), and ucp-agent (when UCP-Agent is
+// present).
 func VerifyRequest(req *http.Request, opts VerifyOptions) (*VerifyResult, error) {
 	if req == nil {
 		return nil, errors.New("signing: nil request")
@@ -406,6 +407,9 @@ func VerifyRequest(req *http.Request, opts VerifyOptions) (*VerifyResult, error)
 		}
 		if opts.RequireContentDigest || len(body) > 0 || cdHeader != "" {
 			requiredComps = append(requiredComps, "content-digest")
+		}
+		if strings.TrimSpace(req.Header.Get("UCP-Agent")) != "" {
+			requiredComps = append(requiredComps, "ucp-agent")
 		}
 	} else if opts.RequireContentDigest && len(body) > 0 && !slices.ContainsFunc(requiredComps, func(c string) bool { return strings.EqualFold(c, "content-digest") }) {
 		requiredComps = append(slices.Clone(requiredComps), "content-digest")

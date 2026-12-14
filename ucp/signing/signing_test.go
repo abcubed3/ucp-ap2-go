@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -704,6 +705,64 @@ func TestVerifyRequestRejectsEmptyCoveredComponentsAndInvalidParams(t *testing.T
 	}
 	if pub, err := resolver(t.Context(), "k2"); err != nil || !pub.Equal(&priv2.PublicKey) {
 		t.Fatalf("ProfileKeyResolver(k2) = (%v, %v), want priv2", pub, err)
+	}
+}
+
+func TestVerifyRequestRequiresUCPAgentByDefaultWhenPresent(t *testing.T) {
+	priv := generateTestP256Key(t)
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	agentHeader := `profile="https://agent-a.example/.well-known/ucp"`
+
+	// Signing without "ucp-agent" while UCP-Agent header is present must be rejected by default VerifyRequest.
+	reqUnsignedAgent := httptest.NewRequest(http.MethodPost, "https://merchant.example.com/mcp", bytes.NewReader(body))
+	reqUnsignedAgent.Host = "merchant.example.com"
+	reqUnsignedAgent.Header.Set("UCP-Agent", agentHeader)
+	if err := SignRequest(reqUnsignedAgent, SignOptions{
+		KeyID:             "agent-a-k1",
+		PrivateKey:        priv,
+		Clock:             clock,
+		CoveredComponents: []string{"@method", "@authority", "@path", "content-digest"},
+	}); err != nil {
+		t.Fatalf("SignRequest(omit ucp-agent): %v", err)
+	}
+	if _, err := VerifyRequest(reqUnsignedAgent, VerifyOptions{
+		PublicKey: &priv.PublicKey,
+		Clock:     clock,
+	}); !errors.Is(err, ErrMissingComponent) {
+		t.Fatalf("VerifyRequest(unsigned UCP-Agent) err = %v, want ErrMissingComponent", err)
+	}
+
+	// Explicit custom RequiredComponents omitting "ucp-agent" must continue to be respected.
+	if _, err := VerifyRequest(reqUnsignedAgent, VerifyOptions{
+		PublicKey:          &priv.PublicKey,
+		Clock:              clock,
+		RequiredComponents: []string{"@method", "@authority", "@path", "content-digest"},
+	}); err != nil {
+		t.Fatalf("VerifyRequest(custom RequiredComponents without ucp-agent): %v", err)
+	}
+
+	// Default SignRequest covers "ucp-agent" when present and passes default VerifyRequest.
+	reqSignedAgent := httptest.NewRequest(http.MethodPost, "https://merchant.example.com/mcp", bytes.NewReader(body))
+	reqSignedAgent.Host = "merchant.example.com"
+	reqSignedAgent.Header.Set("UCP-Agent", agentHeader)
+	if err := SignRequest(reqSignedAgent, SignOptions{
+		KeyID:      "agent-a-k1",
+		PrivateKey: priv,
+		Clock:      clock,
+	}); err != nil {
+		t.Fatalf("SignRequest(default): %v", err)
+	}
+	res, err := VerifyRequest(reqSignedAgent, VerifyOptions{
+		PublicKey: &priv.PublicKey,
+		Clock:     clock,
+	})
+	if err != nil {
+		t.Fatalf("VerifyRequest(signed UCP-Agent): %v", err)
+	}
+	if !slices.Contains(res.CoveredComponents, "ucp-agent") {
+		t.Fatalf("CoveredComponents = %v, want ucp-agent included", res.CoveredComponents)
 	}
 }
 
