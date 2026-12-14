@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -77,11 +78,12 @@ type CompletionInput struct {
 	CompleteRequestPayload []byte
 	CheckoutPayload        []byte
 
-	// ExpectedCheckoutDigest and ExpectedTotal enable fast-path completion
-	// verification from bounded cached session state without re-fetching full
-	// checkout JSON payloads.
+	// ExpectedCheckoutDigest, ExpectedTotal, and ExpectedSKUs enable fast-path
+	// completion verification from bounded cached session state without
+	// re-fetching full checkout JSON payloads.
 	ExpectedCheckoutDigest string
 	ExpectedTotal          *mandate.Money
+	ExpectedSKUs           []string
 
 	// AP2 optionally provides the parsed AP2CheckoutBlock directly. When nil,
 	// VerifyCompletion extracts "ap2" from CompleteRequestPayload,
@@ -173,6 +175,7 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *verify.
 			CheckoutPayload:        canonPayload,
 			ExpectedCheckoutDigest: in.ExpectedCheckoutDigest,
 			ExpectedTotal:          in.ExpectedTotal,
+			ExpectedSKUs:           in.ExpectedSKUs,
 			UserPublicKey:          in.UserPublicKey,
 			AgentPublicKey:         in.AgentPublicKey,
 			ExpectedMerchantID:     in.ExpectedMerchantID,
@@ -1515,9 +1518,11 @@ func (m *middlewareState) lookupSession(ctx context.Context, checkoutID string) 
 }
 
 type sessionSaveMeta struct {
-	digest         string
-	totalAmount    int64
-	hasTotalAmount bool
+	digest          string
+	totalAmount     int64
+	hasTotalAmount  bool
+	lineItemSKUs    []string
+	hasLineItemSKUs bool
 }
 
 func (m *middlewareState) saveSession(ctx context.Context, checkoutID string, raw []byte, status string, currency string, expiresAtStr string, session *negotiate.NegotiatedSession, meta sessionSaveMeta) error {
@@ -1536,10 +1541,14 @@ func (m *middlewareState) saveSession(ctx context.Context, checkoutID string, ra
 		}
 	}
 	totalAmount := meta.totalAmount
-	if !meta.hasTotalAmount || currency == "" || expiresAtStr == "" {
+	lineItemSKUs := meta.lineItemSKUs
+	if !meta.hasTotalAmount || !meta.hasLineItemSKUs || currency == "" || expiresAtStr == "" {
 		if top, err := schema.ParseTopLevelEnvelope(raw); err == nil {
 			if !meta.hasTotalAmount {
 				totalAmount = extractTotalAmountFromRaw(top["totals"])
+			}
+			if !meta.hasLineItemSKUs {
+				lineItemSKUs = extractLineItemSKUsFromRaw(top["line_items"])
 			}
 			if currency == "" {
 				currency = decodeJSONString(top["currency"])
@@ -1565,6 +1574,7 @@ func (m *middlewareState) saveSession(ctx context.Context, checkoutID string, ra
 		CheckoutHash: digest,
 		TotalAmount:  totalAmount,
 		Currency:     currency,
+		LineItemSKUs: lineItemSKUs,
 		ExpiresAt:    expiresAt,
 	})
 }
@@ -1746,6 +1756,7 @@ func (w *wrappedCheckoutService) CompleteCheckout(ctx context.Context, id string
 		CompleteRequest:        req,
 		ExpectedCheckoutDigest: rec.CheckoutHash,
 		ExpectedTotal:          expectedTotal,
+		ExpectedSKUs:           rec.LineItemSKUs,
 		UserPublicKey:          userKey,
 		AgentPublicKey:         agentKey,
 		ExpectedMerchantID:     w.state.cfg.ExpectedMerchantID,
@@ -1821,8 +1832,10 @@ func (w *wrappedCheckoutService) signAndSaveCheckout(ctx context.Context, chk *s
 	}
 	totalAmount, _ := findTotalEntry(chk.Totals)
 	meta := sessionSaveMeta{
-		totalAmount:    totalAmount,
-		hasTotalAmount: true,
+		totalAmount:     totalAmount,
+		hasTotalAmount:  true,
+		lineItemSKUs:    extractLineItemSKUsFromSchema(chk.LineItems),
+		hasLineItemSKUs: true,
 	}
 	if w.state.cachedSigner != nil {
 		_, digest, err := signCheckoutWithDigest(w.state.cachedSigner, chk, WithKeyID(w.state.cfg.MerchantKeyID))
@@ -1931,8 +1944,10 @@ func (w *wrappedEnvelopeHandler) spliceUCPAndSignRaw(ctx context.Context, resour
 	currency := decodeJSONString(top["currency"])
 	expiresAt := decodeJSONString(top["expires_at"])
 	meta := sessionSaveMeta{
-		totalAmount:    extractTotalAmountFromRaw(top["totals"]),
-		hasTotalAmount: true,
+		totalAmount:     extractTotalAmountFromRaw(top["totals"]),
+		hasTotalAmount:  true,
+		lineItemSKUs:    extractLineItemSKUsFromRaw(top["line_items"]),
+		hasLineItemSKUs: true,
 	}
 
 	rawBody := res.RawBody
@@ -1993,6 +2008,7 @@ func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env
 		CompleteRequestPayload: env.RawRequest,
 		ExpectedCheckoutDigest: rec.CheckoutHash,
 		ExpectedTotal:          expectedTotal,
+		ExpectedSKUs:           rec.LineItemSKUs,
 		UserPublicKey:          userKey,
 		AgentPublicKey:         agentKey,
 		ExpectedMerchantID:     w.state.cfg.ExpectedMerchantID,
@@ -2165,6 +2181,117 @@ func extractTotalAmountFromRaw(rawTotals json.RawMessage) int64 {
 		return total
 	}
 	return 0
+}
+
+func extractLineItemSKUsFromSchema(items []schema.LineItem) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	skus := make([]string, 0, len(items))
+	for _, item := range items {
+		sku, ok := extractSingleLineItemSKUFromSchema(item)
+		if !ok {
+			return nil
+		}
+		skus = append(skus, sku)
+	}
+	return skus
+}
+
+func extractSingleLineItemSKUFromSchema(item schema.LineItem) (string, bool) {
+	if strings.TrimSpace(item.ItemID) == "" {
+		return "", false
+	}
+	sku := item.ItemID
+	if len(item.Extensions) == 0 {
+		return sku, true
+	}
+	checkCandidate := func(raw json.RawMessage) bool {
+		if !isNonNullJSON(raw) {
+			return true
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil || strings.TrimSpace(s) == "" {
+			return false
+		}
+		return s == sku
+	}
+	if raw, ok := item.Extensions["sku"]; ok && !checkCandidate(raw) {
+		return "", false
+	}
+	if raw, ok := item.Extensions["item"]; ok && isNonNullJSON(raw) {
+		var itemObj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &itemObj); err != nil || itemObj == nil {
+			return "", false
+		}
+		if rawID, hasID := itemObj["id"]; hasID && !checkCandidate(rawID) {
+			return "", false
+		}
+	}
+	return sku, true
+}
+
+func extractLineItemSKUsFromRaw(rawLineItems json.RawMessage) []string {
+	if !isNonNullJSON(rawLineItems) {
+		return nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(rawLineItems, &items); err != nil || len(items) == 0 {
+		return nil
+	}
+	skus := make([]string, 0, len(items))
+	for _, rawItem := range items {
+		sku, ok := extractSingleLineItemSKU(rawItem)
+		if !ok {
+			return nil
+		}
+		skus = append(skus, sku)
+	}
+	return skus
+}
+
+func extractSingleLineItemSKU(rawItem json.RawMessage) (string, bool) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(rawItem, &fields); err != nil || fields == nil {
+		return "", false
+	}
+	var candidates []string
+	addCandidate := func(raw json.RawMessage) bool {
+		if !isNonNullJSON(raw) {
+			return true
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil || strings.TrimSpace(s) == "" {
+			return false
+		}
+		candidates = append(candidates, s)
+		return true
+	}
+	if raw, ok := fields["sku"]; ok && !addCandidate(raw) {
+		return "", false
+	}
+	if raw, ok := fields["item_id"]; ok && !addCandidate(raw) {
+		return "", false
+	}
+	if raw, ok := fields["item"]; ok && isNonNullJSON(raw) {
+		var itemObj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &itemObj); err != nil || itemObj == nil {
+			return "", false
+		}
+		if rawID, hasID := itemObj["id"]; hasID && !addCandidate(rawID) {
+			return "", false
+		}
+	}
+	if len(candidates) == 0 {
+		return "", false
+	}
+	sku := candidates[0]
+	for _, other := range candidates[1:] {
+		if other != sku {
+			return "", false
+		}
+	}
+	return sku, true
 }
 
 func clearInvalidatedHeaders(h http.Header) {

@@ -1,0 +1,27 @@
+package schema
+
+import (
+	"fmt"
+	"net/mail"
+	"net/url"
+	"time"
+)
+
+func validateStringFormat(field, formatName, val string) error {
+	switch formatName {
+	case "uri":
+		u, err := url.Parse(val)
+		if err != nil || u.Scheme == "" {
+			return fmt.Errorf("%s: invalid uri %q", field, val)
+		}
+	case "email":
+		if _, err := mail.ParseAddress(val); err != nil {
+			return fmt.Errorf("%s: invalid email %q", field, val)
+		}
+	case "date-time":
+		if _, err := time.Parse(time.RFC3339, val); err != nil {
+			return fmt.Errorf("%s: invalid date-time %q", field, val)
+		}
+	}
+	return nil
+}
