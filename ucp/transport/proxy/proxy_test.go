@@ -2031,3 +2031,241 @@ func TestMCPProxySessionIsolationAcrossMultiAgentKeyResolver(t *testing.T) {
 		t.Fatalf("Agent A follow-up tools/list status = %d, want 200", followResp.StatusCode)
 	}
 }
+
+func TestProxyStripsClientSuppliedUCPMetadataHeaders(t *testing.T) {
+	t.Parallel()
+
+	fx := newAP2ProxyFixture(t)
+	agentResolver := func(_ context.Context, _ string) (*discovery.Profile, error) {
+		return fx.agentProfA, nil
+	}
+
+	var (
+		mu              sync.Mutex
+		lastUpstreamHdr http.Header
+	)
+	captureHeader := func(r *http.Request) {
+		mu.Lock()
+		lastUpstreamHdr = r.Header.Clone()
+		mu.Unlock()
+	}
+	getCapturedHeader := func() http.Header {
+		mu.Lock()
+		defer mu.Unlock()
+		return lastUpstreamHdr.Clone()
+	}
+
+	headerValuesFold := func(h http.Header, target string) []string {
+		var out []string
+		for k, vals := range h {
+			if strings.EqualFold(k, target) {
+				out = append(out, vals...)
+			}
+		}
+		return out
+	}
+
+	mcpBackend := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captureHeader(r)
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "event: notification\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/ping\"}\n\n")
+			return
+		}
+		var rpcReq mcp.RPCRequest
+		_ = json.NewDecoder(r.Body).Decode(&rpcReq)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if rpcReq.Method == mcp.MethodToolsList {
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"id":"chk_mcp_new","status":"incomplete","currency":"USD","totals":[{"type":"total","amount":1000}]}}}`)
+	}))
+
+	restBackend := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captureHeader(r)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/checkout-sessions":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"id":"chk_rest_new","status":"incomplete","currency":"USD","totals":[{"type":"total","amount":1000}]}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/checkout-sessions/chk_existing_1":
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"chk_existing_1","status":"incomplete","currency":"USD","totals":[{"type":"total","amount":1000}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	mcpHandler, err := proxy.NewMCPProxyHandler(
+		"https://backend.example/mcp",
+		proxy.WithRoundTripper(mcpBackend.Client().Transport),
+		proxy.WithRequireMCPSession(false),
+		proxy.WithWrapperOptions(
+			transport.WithMerchantProfile(fx.merchProfOld),
+			transport.WithAgentProfileResolver(agentResolver),
+		),
+	)
+	if err != nil {
+		t.Fatalf("NewMCPProxyHandler: %v", err)
+	}
+
+	restHandler, err := proxy.NewRESTProxyHandler(
+		"https://backend.example",
+		proxy.WithRoundTripper(restBackend.Client().Transport),
+		proxy.WithWrapperOptions(
+			transport.WithMerchantProfile(fx.merchProfOld),
+			transport.WithAgentProfileResolver(agentResolver),
+		),
+	)
+	if err != nil {
+		t.Fatalf("NewRESTProxyHandler: %v", err)
+	}
+
+	const (
+		spoofedVersion = "1999-01-01-marker"
+		spoofedSession = "spoofed-marker-session"
+		agentHeader    = `profile="https://agent-a.example/.well-known/ucp"`
+		authHeader     = "Bearer test-token"
+		mcpSessionVal  = "mcp-sess-123"
+		idemKeyVal     = "idem-create-1"
+	)
+
+	addForgedHeaders := func(h http.Header) {
+		h.Set("UCP-Negotiated-Version", spoofedVersion)
+		h.Set("UCP-Session-Id", spoofedSession)
+		// Also inject non-canonical mixed-case keys directly to test case-insensitive stripping.
+		h["uCp-nEgOtIaTeD-vErSiOn"] = []string{"1999-02-02-mixed"}
+		h["ucp-session-id"] = []string{"spoofed-mixed-session"}
+	}
+
+	// 1. MCP passthrough: POST /mcp tools/list.
+	t.Run("MCPPassthroughToolsList", func(t *testing.T) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("UCP-Agent", agentHeader)
+		req.Header.Set(mcp.HeaderSessionID, mcpSessionVal)
+		req.Header.Set("Authorization", authHeader)
+		addForgedHeaders(req.Header)
+
+		rec := httptest.NewRecorder()
+		mcpHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /mcp tools/list status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		got := getCapturedHeader()
+		if vals := headerValuesFold(got, "UCP-Negotiated-Version"); len(vals) != 0 {
+			t.Fatalf("expected UCP-Negotiated-Version stripped on MCP tools/list, got %v", vals)
+		}
+		if vals := headerValuesFold(got, "UCP-Session-Id"); len(vals) != 0 {
+			t.Fatalf("expected UCP-Session-Id stripped on MCP tools/list, got %v", vals)
+		}
+		if got.Get("UCP-Agent") != agentHeader || got.Get(mcp.HeaderSessionID) != mcpSessionVal || got.Get("Authorization") != authHeader {
+			t.Fatalf("unrelated headers altered on MCP tools/list: UCP-Agent=%q Mcp-Session-Id=%q Authorization=%q",
+				got.Get("UCP-Agent"), got.Get(mcp.HeaderSessionID), got.Get("Authorization"))
+		}
+	})
+
+	// 2. MCP passthrough: GET /mcp.
+	t.Run("MCPPassthroughGet", func(t *testing.T) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://gateway.example/mcp", nil)
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set(mcp.HeaderSessionID, mcpSessionVal)
+		req.Header.Set("Authorization", authHeader)
+		addForgedHeaders(req.Header)
+
+		rec := httptest.NewRecorder()
+		mcpHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /mcp status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		got := getCapturedHeader()
+		if vals := headerValuesFold(got, "UCP-Negotiated-Version"); len(vals) != 0 {
+			t.Fatalf("expected UCP-Negotiated-Version stripped on GET /mcp, got %v", vals)
+		}
+		if vals := headerValuesFold(got, "UCP-Session-Id"); len(vals) != 0 {
+			t.Fatalf("expected UCP-Session-Id stripped on GET /mcp, got %v", vals)
+		}
+		if got.Get(mcp.HeaderSessionID) != mcpSessionVal || got.Get("Authorization") != authHeader {
+			t.Fatalf("unrelated headers altered on GET /mcp: Mcp-Session-Id=%q Authorization=%q",
+				got.Get(mcp.HeaderSessionID), got.Get("Authorization"))
+		}
+	})
+
+	// 3. REST CreateCheckout: POST /checkout-sessions.
+	t.Run("RESTCreateCheckout", func(t *testing.T) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/checkout-sessions", strings.NewReader(`{"currency":"USD"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("UCP-Agent", agentHeader)
+		req.Header.Set("Idempotency-Key", idemKeyVal)
+		req.Header.Set("Authorization", authHeader)
+		addForgedHeaders(req.Header)
+
+		rec := httptest.NewRecorder()
+		restHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("POST /checkout-sessions status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		got := getCapturedHeader()
+		if vals := headerValuesFold(got, "UCP-Negotiated-Version"); !slices.Equal(vals, []string{schema.SpecVersion}) {
+			t.Fatalf("UCP-Negotiated-Version on REST create = %v, want [%s]", vals, schema.SpecVersion)
+		}
+		if vals := headerValuesFold(got, "UCP-Session-Id"); len(vals) != 0 {
+			t.Fatalf("expected UCP-Session-Id stripped on REST create, got %v", vals)
+		}
+		if got.Get("UCP-Agent") != agentHeader || got.Get("Idempotency-Key") != idemKeyVal || got.Get("Authorization") != authHeader {
+			t.Fatalf("unrelated headers altered on REST create: UCP-Agent=%q Idempotency-Key=%q Authorization=%q",
+				got.Get("UCP-Agent"), got.Get("Idempotency-Key"), got.Get("Authorization"))
+		}
+	})
+
+	// 4. MCP create_checkout: POST /mcp tools/call create_checkout.
+	t.Run("MCPCreateCheckout", func(t *testing.T) {
+		body := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD"},"_meta":{"ucp":{"profile":"https://agent-a.example/.well-known/ucp"}}}}`
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("UCP-Agent", agentHeader)
+		req.Header.Set(mcp.HeaderSessionID, mcpSessionVal)
+		req.Header.Set("Authorization", authHeader)
+		addForgedHeaders(req.Header)
+
+		rec := httptest.NewRecorder()
+		mcpHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /mcp create_checkout status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		got := getCapturedHeader()
+		if vals := headerValuesFold(got, "UCP-Negotiated-Version"); !slices.Equal(vals, []string{schema.SpecVersion}) {
+			t.Fatalf("UCP-Negotiated-Version on MCP create_checkout = %v, want [%s]", vals, schema.SpecVersion)
+		}
+		if vals := headerValuesFold(got, "UCP-Session-Id"); len(vals) != 0 {
+			t.Fatalf("expected UCP-Session-Id stripped on MCP create_checkout, got %v", vals)
+		}
+		if got.Get("UCP-Agent") != agentHeader || got.Get(mcp.HeaderSessionID) != mcpSessionVal || got.Get("Authorization") != authHeader {
+			t.Fatalf("unrelated headers altered on MCP create_checkout: UCP-Agent=%q Mcp-Session-Id=%q Authorization=%q",
+				got.Get("UCP-Agent"), got.Get(mcp.HeaderSessionID), got.Get("Authorization"))
+		}
+	})
+
+	// 5. Existing checkout session: REST GET /checkout-sessions/chk_existing_1 overwrites with gateway values.
+	t.Run("RESTExistingCheckoutSession", func(t *testing.T) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://gateway.example/checkout-sessions/chk_existing_1", nil)
+		req.Header.Set("UCP-Agent", agentHeader)
+		addForgedHeaders(req.Header)
+
+		rec := httptest.NewRecorder()
+		restHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /checkout-sessions/chk_existing_1 status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		got := getCapturedHeader()
+		if vals := headerValuesFold(got, "UCP-Negotiated-Version"); !slices.Equal(vals, []string{schema.SpecVersion}) {
+			t.Fatalf("UCP-Negotiated-Version on REST get = %v, want [%s]", vals, schema.SpecVersion)
+		}
+		if vals := headerValuesFold(got, "UCP-Session-Id"); !slices.Equal(vals, []string{"chk_existing_1"}) {
+			t.Fatalf("UCP-Session-Id on REST get = %v, want [chk_existing_1]", vals)
+		}
+	})
+}

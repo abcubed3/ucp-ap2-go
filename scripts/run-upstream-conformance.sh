@@ -510,10 +510,11 @@ func makeInMemoryAgentResolver(keyID string, pub *ecdsa.PublicKey) (transport.Ag
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
 			Capabilities: []discovery.Capability{
-				{Name: "dev.ucp.shopping.catalog", Version: schema.SpecVersion},
-				{Name: "dev.ucp.shopping.checkout", Version: schema.SpecVersion},
-				{Name: "dev.ucp.shopping.cart", Version: schema.SpecVersion},
-				{Name: "dev.ucp.shopping.order", Version: schema.SpecVersion},
+				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/catalog"},
+				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/checkout"},
+				{Name: schema.CapabilityCartID, Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/cart"},
+				{Name: schema.CapabilityLocationID, Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/location"},
+				{Name: schema.CapabilityOrderID, Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/order"},
 			},
 		},
 		SigningKeys: []discovery.SigningKey{jwk},
