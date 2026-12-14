@@ -8,11 +8,13 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1525,4 +1527,278 @@ func TestVerifyErrorCodesAndConstraintEdgeBranches(t *testing.T) {
 	if !noExpSummary.ClosedCheckoutExpiresAt.IsZero() {
 		t.Fatalf("expected zero ClosedCheckoutExpiresAt, got %v", noExpSummary.ClosedCheckoutExpiresAt)
 	}
+}
+
+func TestVerifyRejectsSelectivelyDisclosedTimeClaims(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1750000000, 0)
+	fx := buildAutonomousFixture(t, now)
+	chkHash, err := jcs.DigestSHA256Base64URL(fx.checkout)
+	if err != nil {
+		t.Fatalf("DigestSHA256Base64URL(): %v", err)
+	}
+
+	craftExternalSDJWT := func(t *testing.T, signer crypto.Signer, baseClaims, disclosedClaims map[string]any, includeDisclosures bool) string {
+		t.Helper()
+		payload := make(map[string]any, len(baseClaims)+2)
+		for k, v := range baseClaims {
+			payload[k] = v
+		}
+		var disclosures []string
+		var digests []string
+		for k, v := range disclosedClaims {
+			discRaw, err := json.Marshal([]any{"salt-" + k, k, v})
+			if err != nil {
+				t.Fatalf("marshal disclosure %q: %v", k, err)
+			}
+			encDisc := base64.RawURLEncoding.EncodeToString(discRaw)
+			disclosures = append(disclosures, encDisc)
+			digests = append(digests, vdc.DigestToken(encDisc))
+		}
+		payload["_sd_alg"] = vdc.HashAlgSHA256
+		payload["_sd"] = digests
+		rawPayload, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		issuerJWS, err := vdc.SignJWS(signer, vdc.JWSHeader{Typ: vdc.DefaultSDJWTTyp}, rawPayload)
+		if err != nil {
+			t.Fatalf("SignJWS(): %v", err)
+		}
+		if !includeDisclosures {
+			return issuerJWS + "~"
+		}
+		return issuerJWS + "~" + strings.Join(disclosures, "~") + "~"
+	}
+
+	// Build a valid Direct ClosedPaymentMandate bound to a given ClosedCheckoutVDC.
+	makeDirectPayment := func(t *testing.T, closedChkVDC string) string {
+		t.Helper()
+		cp, err := mandate.NewClosedPaymentMandateBuilder().
+			MandateID("mnd_dir_sd_cp").
+			MerchantID(fx.merchantID).
+			CheckoutMandateHash(vdc.DigestToken(closedChkVDC)).
+			Amount(mandate.Money{AmountMinor: 19900, Currency: "USD"}).
+			Instrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(15 * time.Minute).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("Build(cp): %v", err)
+		}
+		tok, err := vdc.IssueClosedPaymentMandate(fx.userPriv, cp, vdc.MandateIssueOptions{})
+		if err != nil {
+			t.Fatalf("IssueClosedPaymentMandate(): %v", err)
+		}
+		return tok
+	}
+
+	baseDirectCCClaims := func() map[string]any {
+		return map[string]any{
+			"mandate_type":  mandate.TypeClosedCheckout,
+			"mandate_id":    "mnd_dir_sd_cc",
+			"checkout_id":   "chk_auto_1",
+			"merchant_id":   fx.merchantID,
+			"checkout_hash": chkHash,
+			"total":         map[string]any{"amount_minor": 19900, "currency": "USD"},
+		}
+	}
+
+	verifyOpts := verify.VerifyOptions{Clock: func() time.Time { return now.Add(time.Minute) }}
+
+	t.Run("DirectDisclosedExpiredExp", func(t *testing.T) {
+		t.Parallel()
+		ccTok := craftExternalSDJWT(t, fx.userPriv, baseDirectCCClaims(), map[string]any{
+			"exp": now.Add(-10 * time.Minute).Unix(),
+		}, true)
+		cpTok := makeDirectPayment(t, ccTok)
+		_, err := verify.VerifyDirect(verify.DirectInput{
+			ClosedCheckoutVDC:  ccTok,
+			ClosedPaymentVDC:   cpTok,
+			CheckoutPayload:    fx.checkout,
+			UserPublicKey:      fx.userJWK,
+			ExpectedMerchantID: fx.merchantID,
+		}, verifyOpts)
+		if !errors.Is(err, verify.ErrDisclosureTampered) {
+			t.Fatalf("VerifyDirect(disclosed expired exp): got %v, want ErrDisclosureTampered", err)
+		}
+	})
+
+	t.Run("DirectDisclosedFutureNBF", func(t *testing.T) {
+		t.Parallel()
+		claims := baseDirectCCClaims()
+		claims["exp"] = now.Add(15 * time.Minute).Unix()
+		ccTok := craftExternalSDJWT(t, fx.userPriv, claims, map[string]any{
+			"nbf": now.Add(10 * time.Minute).Unix(),
+		}, true)
+		cpTok := makeDirectPayment(t, ccTok)
+		_, err := verify.VerifyDirect(verify.DirectInput{
+			ClosedCheckoutVDC:  ccTok,
+			ClosedPaymentVDC:   cpTok,
+			CheckoutPayload:    fx.checkout,
+			UserPublicKey:      fx.userJWK,
+			ExpectedMerchantID: fx.merchantID,
+		}, verifyOpts)
+		if !errors.Is(err, verify.ErrDisclosureTampered) {
+			t.Fatalf("VerifyDirect(disclosed future nbf): got %v, want ErrDisclosureTampered", err)
+		}
+	})
+
+	t.Run("DirectStrippedDisclosedExp", func(t *testing.T) {
+		t.Parallel()
+		ccTok := craftExternalSDJWT(t, fx.userPriv, baseDirectCCClaims(), map[string]any{
+			"exp": now.Add(-10 * time.Minute).Unix(),
+		}, false)
+		cpTok := makeDirectPayment(t, ccTok)
+		_, err := verify.VerifyDirect(verify.DirectInput{
+			ClosedCheckoutVDC:  ccTok,
+			ClosedPaymentVDC:   cpTok,
+			CheckoutPayload:    fx.checkout,
+			UserPublicKey:      fx.userJWK,
+			ExpectedMerchantID: fx.merchantID,
+		}, verifyOpts)
+		if !errors.Is(err, verify.ErrExpired) {
+			t.Fatalf("VerifyDirect(stripped disclosed exp): got %v, want ErrExpired", err)
+		}
+	})
+
+	t.Run("DirectExpiredTopLevelExpWithAllowMissingExpiration", func(t *testing.T) {
+		t.Parallel()
+		claims := baseDirectCCClaims()
+		claims["exp"] = now.Add(-10 * time.Minute).Unix()
+		ccTok, err := vdc.IssueSDJWT(fx.userPriv, claims, vdc.IssueOptions{})
+		if err != nil {
+			t.Fatalf("IssueSDJWT(): %v", err)
+		}
+		cpTok := makeDirectPayment(t, ccTok)
+		_, err = verify.VerifyDirect(verify.DirectInput{
+			ClosedCheckoutVDC:  ccTok,
+			ClosedPaymentVDC:   cpTok,
+			CheckoutPayload:    fx.checkout,
+			UserPublicKey:      fx.userJWK,
+			ExpectedMerchantID: fx.merchantID,
+		}, verify.VerifyOptions{
+			Clock:                  verifyOpts.Clock,
+			AllowMissingExpiration: true,
+		})
+		if !errors.Is(err, verify.ErrExpired) {
+			t.Fatalf("VerifyDirect(expired exp + AllowMissingExpiration): got %v, want ErrExpired", err)
+		}
+	})
+
+	t.Run("AutonomousDisclosedExpiredExpInOpenCheckout", func(t *testing.T) {
+		t.Parallel()
+		rawOC := craftExternalSDJWT(t, fx.userPriv, map[string]any{
+			"mandate_type": mandate.TypeOpenCheckout,
+			"mandate_id":   "mnd_oc_sd_exp",
+			"constraints": map[string]any{
+				"max_amount":        map[string]any{"amount_minor": 25000, "currency": "USD"},
+				"allowed_merchants": []string{fx.merchantID},
+			},
+			"cnf": map[string]any{"jwk": fx.agentJWK},
+		}, map[string]any{
+			"exp": now.Add(-10 * time.Minute).Unix(),
+		}, true)
+		ocWithKB, err := vdc.AttachKeyBinding(rawOC, fx.agentPriv, vdc.KeyBindingOptions{
+			Audience: fx.merchantID,
+			Nonce:    "nonce-1",
+			IssuedAt: now.Unix(),
+		})
+		if err != nil {
+			t.Fatalf("AttachKeyBinding(): %v", err)
+		}
+		_, err = verify.VerifyAutonomous(verify.AutonomousInput{
+			OpenCheckoutVDC:    ocWithKB,
+			OpenPaymentVDC:     fx.openPay,
+			ClosedCheckoutVDC:  fx.closedChk,
+			ClosedPaymentVDC:   fx.closedPay,
+			CheckoutPayload:    fx.checkout,
+			UserPublicKey:      fx.userJWK,
+			AgentPublicKey:     fx.agentJWK,
+			ExpectedMerchantID: fx.merchantID,
+			ExpectedAudience:   fx.merchantID,
+			ExpectedNonce:      "nonce-1",
+		}, verifyOpts)
+		if !errors.Is(err, verify.ErrDisclosureTampered) {
+			t.Fatalf("VerifyAutonomous(disclosed expired exp): got %v, want ErrDisclosureTampered", err)
+		}
+	})
+
+	t.Run("AutonomousDisclosedFutureNBFInOpenPayment", func(t *testing.T) {
+		t.Parallel()
+		rawOP := craftExternalSDJWT(t, fx.userPriv, map[string]any{
+			"mandate_type": mandate.TypeOpenPayment,
+			"mandate_id":   "mnd_op_sd_nbf",
+			"exp":          now.Add(30 * time.Minute).Unix(),
+			"constraints": map[string]any{
+				"max_amount":        map[string]any{"amount_minor": 25000, "currency": "USD"},
+				"allowed_merchants": []string{fx.merchantID},
+			},
+			"cnf": map[string]any{"jwk": fx.agentJWK},
+		}, map[string]any{
+			"nbf": now.Add(10 * time.Minute).Unix(),
+		}, true)
+		opWithKB, err := vdc.AttachKeyBinding(rawOP, fx.agentPriv, vdc.KeyBindingOptions{
+			Audience: fx.merchantID,
+			Nonce:    "nonce-1",
+			IssuedAt: now.Unix(),
+		})
+		if err != nil {
+			t.Fatalf("AttachKeyBinding(): %v", err)
+		}
+		_, err = verify.VerifyAutonomous(verify.AutonomousInput{
+			OpenCheckoutVDC:    fx.openChk,
+			OpenPaymentVDC:     opWithKB,
+			ClosedCheckoutVDC:  fx.closedChk,
+			ClosedPaymentVDC:   fx.closedPay,
+			CheckoutPayload:    fx.checkout,
+			UserPublicKey:      fx.userJWK,
+			AgentPublicKey:     fx.agentJWK,
+			ExpectedMerchantID: fx.merchantID,
+			ExpectedAudience:   fx.merchantID,
+			ExpectedNonce:      "nonce-1",
+		}, verifyOpts)
+		if !errors.Is(err, verify.ErrDisclosureTampered) {
+			t.Fatalf("VerifyAutonomous(disclosed future nbf): got %v, want ErrDisclosureTampered", err)
+		}
+	})
+
+	t.Run("AutonomousStrippedDisclosedExpInOpenCheckout", func(t *testing.T) {
+		t.Parallel()
+		rawOC := craftExternalSDJWT(t, fx.userPriv, map[string]any{
+			"mandate_type": mandate.TypeOpenCheckout,
+			"mandate_id":   "mnd_oc_sd_stripped",
+			"constraints": map[string]any{
+				"max_amount":        map[string]any{"amount_minor": 25000, "currency": "USD"},
+				"allowed_merchants": []string{fx.merchantID},
+			},
+			"cnf": map[string]any{"jwk": fx.agentJWK},
+		}, map[string]any{
+			"exp": now.Add(-10 * time.Minute).Unix(),
+		}, false)
+		ocWithKB, err := vdc.AttachKeyBinding(rawOC, fx.agentPriv, vdc.KeyBindingOptions{
+			Audience: fx.merchantID,
+			Nonce:    "nonce-1",
+			IssuedAt: now.Unix(),
+		})
+		if err != nil {
+			t.Fatalf("AttachKeyBinding(): %v", err)
+		}
+		_, err = verify.VerifyAutonomous(verify.AutonomousInput{
+			OpenCheckoutVDC:    ocWithKB,
+			OpenPaymentVDC:     fx.openPay,
+			ClosedCheckoutVDC:  fx.closedChk,
+			ClosedPaymentVDC:   fx.closedPay,
+			CheckoutPayload:    fx.checkout,
+			UserPublicKey:      fx.userJWK,
+			AgentPublicKey:     fx.agentJWK,
+			ExpectedMerchantID: fx.merchantID,
+			ExpectedAudience:   fx.merchantID,
+			ExpectedNonce:      "nonce-1",
+		}, verifyOpts)
+		if !errors.Is(err, verify.ErrExpired) {
+			t.Fatalf("VerifyAutonomous(stripped disclosed exp): got %v, want ErrExpired", err)
+		}
+	})
 }

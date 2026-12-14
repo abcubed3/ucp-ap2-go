@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -370,7 +372,7 @@ func parseAndVerifyOpenCheckout(token string, userPub crypto.PublicKey, now time
 	if err := m.Validate(); err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
 	}
-	if err := checkMandateExpiration(parsed.Claims, m.ExpiresAt, opts.AllowMissingExpiration); err != nil {
+	if err := checkMandateExpiration(parsed.Claims, m.ExpiresAt, now, opts.ClockSkew, opts.AllowMissingExpiration); err != nil {
 		return nil, nil, err
 	}
 	if err := checkWindow(m.NotBefore, m.ExpiresAt, now, opts.ClockSkew); err != nil {
@@ -405,7 +407,7 @@ func parseAndVerifyOpenPayment(token string, userPub crypto.PublicKey, now time.
 	if err := m.Validate(); err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
 	}
-	if err := checkMandateExpiration(parsed.Claims, m.ExpiresAt, opts.AllowMissingExpiration); err != nil {
+	if err := checkMandateExpiration(parsed.Claims, m.ExpiresAt, now, opts.ClockSkew, opts.AllowMissingExpiration); err != nil {
 		return nil, nil, err
 	}
 	if err := checkWindow(m.NotBefore, m.ExpiresAt, now, opts.ClockSkew); err != nil {
@@ -441,7 +443,7 @@ func parseAndVerifyClosedCheckout(token string, pub crypto.PublicKey, allowEmbed
 	if err := m.Validate(); err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
 	}
-	if err := checkMandateExpiration(parsed.Claims, m.ExpiresAt, opts.AllowMissingExpiration); err != nil {
+	if err := checkMandateExpiration(parsed.Claims, m.ExpiresAt, now, opts.ClockSkew, opts.AllowMissingExpiration); err != nil {
 		return nil, nil, err
 	}
 	if err := checkWindow(m.NotBefore, m.ExpiresAt, now, opts.ClockSkew); err != nil {
@@ -477,7 +479,7 @@ func parseAndVerifyClosedPayment(token string, pub crypto.PublicKey, allowEmbedd
 	if err := m.Validate(); err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
 	}
-	if err := checkMandateExpiration(parsed.Claims, m.ExpiresAt, opts.AllowMissingExpiration); err != nil {
+	if err := checkMandateExpiration(parsed.Claims, m.ExpiresAt, now, opts.ClockSkew, opts.AllowMissingExpiration); err != nil {
 		return nil, nil, err
 	}
 	if err := checkWindow(m.NotBefore, m.ExpiresAt, now, opts.ClockSkew); err != nil {
@@ -501,17 +503,70 @@ func checkWindow(nbf, exp int64, now time.Time, skew time.Duration) error {
 	return nil
 }
 
-func checkMandateExpiration(claims map[string]any, expiresAt int64, allowMissing bool) error {
-	if allowMissing {
-		return nil
+func checkMandateExpiration(claims map[string]any, expiresAt int64, now time.Time, skew time.Duration, allowMissing bool) error {
+	nowUnix := now.Unix()
+	if skew < 0 {
+		skew = 0
 	}
-	if expiresAt > 0 {
-		return nil
+	skewSec := int64(skew.Seconds())
+
+	if rawNBF, hasNBF := claims["nbf"]; hasNBF {
+		nbf, err := parseNumericClaim(rawNBF)
+		if err != nil {
+			return fmt.Errorf("%w: invalid nbf: %w", ErrNotYetValid, err)
+		}
+		if nowUnix+skewSec < nbf {
+			return fmt.Errorf("%w: current time %d precedes nbf %d", ErrNotYetValid, nowUnix, nbf)
+		}
 	}
-	if _, hasExp := claims["exp"]; hasExp {
+
+	hasValidExp := false
+	if rawExp, hasExp := claims["exp"]; hasExp {
+		exp, err := parseNumericClaim(rawExp)
+		if err != nil {
+			return fmt.Errorf("%w: invalid exp: %w", ErrExpired, err)
+		}
+		if nowUnix-skewSec >= exp {
+			return fmt.Errorf("%w: current time %d reached exp %d", ErrExpired, nowUnix, exp)
+		}
+		hasValidExp = true
+	}
+
+	if allowMissing || expiresAt > 0 || hasValidExp {
 		return nil
 	}
 	return fmt.Errorf("%w: mandate must declare exp or expires_at", ErrExpired)
+}
+
+func parseNumericClaim(v any) (int64, error) {
+	switch x := v.(type) {
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return i, nil
+		}
+		f, err := x.Float64()
+		if err != nil {
+			return 0, err
+		}
+		return floatToInt64Checked(f)
+	case float64:
+		return floatToInt64Checked(x)
+	case int64:
+		return x, nil
+	default:
+		return 0, fmt.Errorf("unexpected numeric type %T (RFC 7519 NumericDate must be a JSON number)", v)
+	}
+}
+
+func floatToInt64Checked(f float64) (int64, error) {
+	const (
+		minInt64Float = -9223372036854775808.0 // -2^63
+		maxInt64Float = 9223372036854775808.0  //  2^63 (exclusive upper bound)
+	)
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < minInt64Float || f >= maxInt64Float {
+		return 0, fmt.Errorf("numeric claim %v out of int64 range", f)
+	}
+	return int64(f), nil
 }
 
 func verifyCheckoutAndPaymentBinding(
@@ -620,11 +675,7 @@ func effectiveExpiry(claims map[string]any, candidates ...int64) time.Time {
 		update(ts)
 	}
 	if rawExp, ok := claims["exp"]; ok {
-		if n, ok := rawExp.(interface{ Int64() (int64, error) }); ok {
-			if v, err := n.Int64(); err == nil {
-				update(v)
-			}
-		} else if v, ok := rawExp.(int64); ok {
+		if v, err := parseNumericClaim(rawExp); err == nil {
 			update(v)
 		}
 	}
