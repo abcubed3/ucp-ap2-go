@@ -28,6 +28,11 @@ func (v *Buyer) Validate() error {
 		return errors.New("Buyer: nil value")
 	}
 	var errs []error
+	if v.Email != "" {
+		if err := validateStringFormat("email", "email", v.Email); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
@@ -155,10 +160,16 @@ func (v *Checkout) Validate() error {
 			errs = append(errs, fmt.Errorf("currency: value %q does not match pattern", v.Currency))
 		}
 	}
+	if v.LineItems == nil {
+		errs = append(errs, errors.New("line_items: required"))
+	}
 	for i := range v.LineItems {
 		if err := v.LineItems[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("line_items[%d]: %w", i, err))
 		}
+	}
+	if v.Totals == nil {
+		errs = append(errs, errors.New("totals: required"))
 	}
 	for i := range v.Totals {
 		if err := v.Totals[i].Validate(); err != nil {
@@ -190,6 +201,11 @@ func (v *Checkout) Validate() error {
 			errs = append(errs, fmt.Errorf("loyalty: %w", err))
 		}
 	}
+	if v.ContinueURL != "" {
+		if err := validateStringFormat("continue_url", "uri", v.ContinueURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if v.Order != nil {
 		if err := v.Order.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("order: %w", err))
@@ -198,6 +214,11 @@ func (v *Checkout) Validate() error {
 	for i := range v.Messages {
 		if err := v.Messages[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("messages[%d]: %w", i, err))
+		}
+	}
+	if v.ExpiresAt != "" {
+		if err := validateStringFormat("expires_at", "date-time", v.ExpiresAt); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
@@ -247,6 +268,11 @@ func (v *CheckoutMessage) Validate() error {
 	}
 	if v.Message == "" {
 		errs = append(errs, errors.New("message: required"))
+	}
+	if v.ContinueURL != "" {
+		if err := validateStringFormat("continue_url", "uri", v.ContinueURL); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
