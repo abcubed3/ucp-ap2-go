@@ -1816,13 +1816,20 @@ func sessionOwner(r *http.Request, verifyRes *signing.VerifyResult) string {
 	if verifyRes == nil {
 		return ""
 	}
-	if agent := strings.TrimSpace(r.Header.Get("UCP-Agent")); agent != "" {
-		return "agent:" + agent
+	var agent string
+	if r != nil && slices.Contains(verifyRes.CoveredComponents, "ucp-agent") {
+		agent = strings.TrimSpace(r.Header.Get("UCP-Agent"))
 	}
-	if verifyRes.KeyID != "" {
+	switch {
+	case verifyRes.KeyID != "" && agent != "":
+		return "kid:" + verifyRes.KeyID + "|agent:" + agent
+	case verifyRes.KeyID != "":
 		return "kid:" + verifyRes.KeyID
+	case agent != "":
+		return "agent:" + agent
+	default:
+		return ""
 	}
-	return ""
 }
 
 func decodeJSONString(raw json.RawMessage) string {

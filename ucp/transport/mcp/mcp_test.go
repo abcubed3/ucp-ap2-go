@@ -1520,3 +1520,139 @@ func TestMCPProtocolServerLifecycleAndValidationEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPSessionIsolationAcrossMultiAgentKeyResolver(t *testing.T) {
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	privA, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(A): %v", err)
+	}
+	privB, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(B): %v", err)
+	}
+	twoKeyResolver := func(_ context.Context, keyID string) (*ecdsa.PublicKey, error) {
+		switch keyID {
+		case "agent-a-k1":
+			return &privA.PublicKey, nil
+		case "agent-b-k1":
+			return &privB.PublicKey, nil
+		default:
+			return nil, signing.ErrKeyNotFound
+		}
+	}
+
+	merchantProf := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+			},
+		},
+	}
+	stub := &stubMCPMerchant{
+		items: []schema.CatalogItem{{ID: "sku_1", Title: "Coffee"}},
+		carts: map[string]schema.Cart{},
+		chks:  map[string]schema.Checkout{},
+	}
+	handler := mcp.NewHandler(
+		stub,
+		mcp.WithRequireSession(true),
+		mcp.WithVerifySignatures(signing.VerifyOptions{
+			Resolver: twoKeyResolver,
+			Clock:    clock,
+		}),
+		mcp.WithWrapperOptions(
+			transport.WithMerchantProfile(merchantProf),
+			transport.WithRequireUCPAgent(false),
+			transport.WithClock(clock),
+		),
+	)
+	srv := httptest.NewTestServer(t, handler)
+	endpoint := "https://merchant.example/mcp"
+	agentAHeader := `profile="https://agent-a.example/.well-known/ucp"`
+
+	doSigned := func(method, body, sid, keyID string, priv *ecdsa.PrivateKey, covered []string) *http.Response {
+		t.Helper()
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(t.Context(), method, endpoint, bodyReader)
+		if err != nil {
+			t.Fatalf("NewRequest(%s): %v", method, err)
+		}
+		req.Host = "merchant.example"
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("UCP-Agent", agentAHeader)
+		if sid != "" {
+			req.Header.Set(mcp.HeaderSessionID, sid)
+		}
+		if err := signing.SignRequest(req, signing.SignOptions{
+			KeyID:             keyID,
+			PrivateKey:        priv,
+			Clock:             clock,
+			CoveredComponents: covered,
+		}); err != nil {
+			t.Fatalf("SignRequest(%s, %s): %v", method, keyID, err)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("Do(%s, %s): %v", method, keyID, err)
+		}
+		return resp
+	}
+
+	// 1. Agent A initializes an MCP session and receives sidA.
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agent-a","version":"1.0"}}}`
+	initResp := doSigned(http.MethodPost, initBody, "", "agent-a-k1", privA, nil)
+	_, _ = io.ReadAll(initResp.Body)
+	_ = initResp.Body.Close()
+	if initResp.StatusCode != http.StatusOK {
+		t.Fatalf("Agent A initialize status = %d, want 200", initResp.StatusCode)
+	}
+	sidA := initResp.Header.Get(mcp.HeaderSessionID)
+	if sidA == "" {
+		t.Fatal("Agent A initialize did not return Mcp-Session-Id")
+	}
+
+	// 2. Agent B attempts POST, GET, and DELETE targeting sidA with Agent A's UCP-Agent header,
+	// both omitting "ucp-agent" from Signature-Input and signing "ucp-agent" with Agent B's key.
+	toolsListBody := `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`
+	cases := []struct {
+		name    string
+		method  string
+		body    string
+		covered []string
+	}{
+		{"POST unsigned ucp-agent", http.MethodPost, toolsListBody, []string{"@method", "@authority", "@path", "content-digest"}},
+		{"GET unsigned ucp-agent", http.MethodGet, "", []string{"@method", "@authority", "@path"}},
+		{"DELETE unsigned ucp-agent", http.MethodDelete, "", []string{"@method", "@authority", "@path"}},
+		{"POST signed ucp-agent by Agent B", http.MethodPost, toolsListBody, nil},
+		{"GET signed ucp-agent by Agent B", http.MethodGet, "", []string{"@method", "@authority", "@path", "ucp-agent"}},
+		{"DELETE signed ucp-agent by Agent B", http.MethodDelete, "", []string{"@method", "@authority", "@path", "ucp-agent"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doSigned(tc.method, tc.body, sidA, "agent-b-k1", privB, tc.covered)
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("Agent B %s status = %d, want 401", tc.name, resp.StatusCode)
+			}
+		})
+	}
+
+	// 3. Agent A's session must remain active after Agent B's rejected attempts.
+	followResp := doSigned(http.MethodPost, toolsListBody, sidA, "agent-a-k1", privA, nil)
+	_, _ = io.ReadAll(followResp.Body)
+	_ = followResp.Body.Close()
+	if followResp.StatusCode != http.StatusOK {
+		t.Fatalf("Agent A follow-up tools/list status = %d, want 200", followResp.StatusCode)
+	}
+}

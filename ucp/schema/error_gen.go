@@ -67,6 +67,11 @@ func (v *RecoverableError) Validate() error {
 	if v.Message == "" {
 		errs = append(errs, errors.New("message: required"))
 	}
+	if v.ContinueURL != "" {
+		if err := validateStringFormat("continue_url", "uri", v.ContinueURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
 	}
