@@ -409,7 +409,7 @@ func (e *EnvelopeEngine) fetchAgentProfile(ctx context.Context, agentURL string)
 	if e.cfg.fetcher == nil {
 		return nil, fmt.Errorf("%w: no profile fetcher configured", ErrInvalidRequest)
 	}
-	prof, err := e.cfg.fetcher.FetchProfile(ctx, agentURL)
+	prof, err := e.cfg.fetcher.FetchProfileURL(ctx, agentURL)
 	if err != nil {
 		return nil, fmt.Errorf("%w: fetching agent profile: %w", ErrInvalidRequest, err)
 	}
