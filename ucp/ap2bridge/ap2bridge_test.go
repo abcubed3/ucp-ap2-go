@@ -52,10 +52,10 @@ type spyAP2TelemetryHook struct {
 	events  []ucptelemetry.AP2BridgeEvent
 }
 
-func (h *spyAP2TelemetryHook) OnDiscovery(context.Context, ucptelemetry.DiscoveryEvent)       {}
-func (h *spyAP2TelemetryHook) OnNegotiate(context.Context, ucptelemetry.NegotiateEvent)       {}
+func (h *spyAP2TelemetryHook) OnDiscovery(context.Context, ucptelemetry.DiscoveryEvent)     {}
+func (h *spyAP2TelemetryHook) OnNegotiate(context.Context, ucptelemetry.NegotiateEvent)     {}
 func (h *spyAP2TelemetryHook) OnTransportCall(context.Context, ucptelemetry.TransportEvent) {}
-func (h *spyAP2TelemetryHook) OnWebhook(context.Context, ucptelemetry.WebhookEvent)           {}
+func (h *spyAP2TelemetryHook) OnWebhook(context.Context, ucptelemetry.WebhookEvent)         {}
 func (h *spyAP2TelemetryHook) OnSignatureReject(context.Context, ucptelemetry.SignatureRejectEvent) {
 }
 func (h *spyAP2TelemetryHook) OnMCPSession(context.Context, ucptelemetry.MCPSessionEvent) {}
@@ -1698,7 +1698,7 @@ func newTestProfiles(t *testing.T, withAP2 bool) (*discovery.Profile, *discovery
 	}
 	merch := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
+			Version:      schema.SpecVersion,
 			Capabilities: append([]discovery.Capability(nil), caps...),
 		},
 	}
@@ -2507,3 +2507,175 @@ func TestRedemptionGuardReserveErrorPathsAndMiddlewareLifecycle(t *testing.T) {
 	}
 }
 
+func TestCumulativeBudgetEnforcedAcrossFreshKeyBindingsAndDisclosures(t *testing.T) {
+	t.Parallel()
+
+	fx := newAutonomousBridgeFixture(t, 5000)
+	guard := ap2bridge.NewRedemptionGuard()
+	nbf := fx.now.Unix()
+	exp := fx.now.Add(1 * time.Hour).Unix()
+	verifyOpts := verify.VerifyOptions{
+		Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+	}
+
+	// Issue a single user-signed OpenPaymentMandate (5000 USD cap) with two
+	// selectively disclosed claims so we can vary both kb+jwt bindings and disclosures.
+	op, err := mandate.NewOpenPaymentMandateBuilder().
+		MandateID("mnd_op_fresh_kb").
+		Issuer("did:web:buyer.example").
+		Subject("agent:assistant").
+		PayerID("usr_fresh_kb").
+		MaxAmount(mandate.Money{AmountMinor: 5000, Currency: "USD"}).
+		AllowedMerchants(fx.merchantID).
+		AllowedInstruments("tokenized_card", "card_4242").
+		IssuedAt(nbf).NotBefore(nbf).ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPaymentMandate Build: %v", err)
+	}
+	opBase, err := vdc.IssueOpenPaymentMandate(fx.userPriv, op, vdc.MandateIssueOptions{
+		JTI:                 "jti_op_fresh_kb",
+		CNF:                 fx.agentJWK,
+		SelectivelyDisclose: []string{"constraints", "payer_id"},
+	})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandate: %v", err)
+	}
+
+	ocBase := fx.openChk
+	if idx := strings.LastIndex(fx.openChk, "~"); idx > 0 {
+		ocBase = fx.openChk[:idx+1]
+	}
+
+	runAttempt := func(t *testing.T, opRaw, checkoutID, ccJTI, cpJTI, nonce string, kbIat, amountMinor int64) (*verify.VerifiedSummary, error) {
+		t.Helper()
+		openChk, err := vdc.AttachKeyBinding(ocBase, fx.agentPriv, vdc.KeyBindingOptions{
+			Audience: fx.merchantID,
+			Nonce:    nonce,
+			IssuedAt: kbIat,
+		})
+		if err != nil {
+			t.Fatalf("AttachKeyBinding(oc %s): %v", nonce, err)
+		}
+		openPay, err := vdc.AttachKeyBinding(opRaw, fx.agentPriv, vdc.KeyBindingOptions{
+			Audience: fx.merchantID,
+			Nonce:    nonce,
+			IssuedAt: kbIat,
+		})
+		if err != nil {
+			t.Fatalf("AttachKeyBinding(op %s): %v", nonce, err)
+		}
+
+		subFx := *fx
+		subFx.openChk = openChk
+		subFx.openPay = openPay
+		chk, req := subFx.buildClosedCompletion(t, checkoutID, ccJTI, cpJTI, amountMinor)
+
+		return ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+			PreviousSession:    fx.session,
+			CurrentSession:     fx.session,
+			Checkout:           chk,
+			CompleteRequest:    req,
+			UserPublicKey:      fx.userJWK,
+			AgentPublicKey:     fx.agentJWK,
+			ExpectedMerchantID: fx.merchantID,
+			ExpectedAudience:   fx.merchantID,
+			ExpectedNonce:      nonce,
+			VerifyOptions:      verifyOpts,
+			RecordRedemption:   guard.RecordRedemption,
+		})
+	}
+
+	// Presentation #1 (4000 of 5000 cap) with nonce-1, iat=nbf -> must succeed.
+	summary1, err1 := runAttempt(t, opBase, "chk_kb_1", "jti_cc_kb_1", "jti_cp_kb_1", "nonce-1", nbf, 4000)
+	if err1 != nil {
+		t.Fatalf("presentation #1 (4000/5000) failed: %v", err1)
+	}
+	if summary1.OpenPaymentIssuerHash == "" {
+		t.Fatalf("expected non-empty OpenPaymentIssuerHash on summary1")
+	}
+
+	// Presentation #2 (4000 -> 8000 > 5000 cap) reusing opBase with fresh kb+jwt (nonce-2, iat=nbf+1) -> must fail.
+	_, err2 := runAttempt(t, opBase, "chk_kb_2", "jti_cc_kb_2", "jti_cp_kb_2", "nonce-2", nbf+1, 4000)
+	if !errors.Is(err2, ap2bridge.ErrCumulativeBudgetExceeded) {
+		t.Fatalf("presentation #2 with fresh kb+jwt: got err = %v, want ErrCumulativeBudgetExceeded", err2)
+	}
+
+	// Presentation #3 (2000 -> 6000 > 5000 cap) omitting optional payer_id disclosure + fresh kb+jwt -> must also fail.
+	opReduced, err := vdc.SelectDisclosures(opBase, "constraints")
+	if err != nil {
+		t.Fatalf("SelectDisclosures: %v", err)
+	}
+	_, err3 := runAttempt(t, opReduced, "chk_kb_3", "jti_cc_kb_3", "jti_cp_kb_3", "nonce-3", nbf+2, 2000)
+	if !errors.Is(err3, ap2bridge.ErrCumulativeBudgetExceeded) {
+		t.Fatalf("presentation #3 with reduced disclosures: got err = %v, want ErrCumulativeBudgetExceeded", err3)
+	}
+
+	// Presentation #4 (1000 -> 5000 <= 5000 cap) with fresh kb+jwt -> must succeed within remaining budget.
+	summary4, err4 := runAttempt(t, opBase, "chk_kb_4", "jti_cc_kb_4", "jti_cp_kb_4", "nonce-4", nbf+3, 1000)
+	if err4 != nil {
+		t.Fatalf("presentation #4 within remaining cap (1000/1000) failed: %v", err4)
+	}
+	if summary4.OpenPaymentIssuerHash != summary1.OpenPaymentIssuerHash {
+		t.Fatalf("OpenPaymentIssuerHash drifted: %q vs %q", summary4.OpenPaymentIssuerHash, summary1.OpenPaymentIssuerHash)
+	}
+	if summary4.OpenPaymentMandateHash == summary1.OpenPaymentMandateHash {
+		t.Fatalf("expected distinct presentation OpenPaymentMandateHash values across fresh kb+jwt bindings")
+	}
+}
+
+func TestRedemptionGuardOpenKeyFallbackIgnoresPresentationHash(t *testing.T) {
+	t.Parallel()
+
+	guard := ap2bridge.NewRedemptionGuard()
+	exp := time.Now().Add(time.Hour)
+
+	// When OpenPaymentIssuerHash is empty (direct unit-test VerifiedSummary),
+	// cumulative spend must fall back to OpenPaymentJTI and ignore varying OpenPaymentMandateHash.
+	if err := guard.RecordRedemption(t.Context(), &verify.VerifiedSummary{
+		ClosedCheckoutJTI:      "fb_cc_1",
+		ClosedPaymentJTI:       "fb_cp_1",
+		OpenPaymentMandateHash: "mutable_pres_hash_1",
+		OpenPaymentJTI:         "fb_op_jti",
+		Amount:                 mandate.Money{AmountMinor: 4000, Currency: "USD"},
+		OpenPaymentMaxAmount:   mandate.Money{AmountMinor: 5000, Currency: "USD"},
+		OpenPaymentExpiresAt:   exp,
+	}); err != nil {
+		t.Fatalf("first fallback JTI redemption failed: %v", err)
+	}
+	if err := guard.RecordRedemption(t.Context(), &verify.VerifiedSummary{
+		ClosedCheckoutJTI:      "fb_cc_2",
+		ClosedPaymentJTI:       "fb_cp_2",
+		OpenPaymentMandateHash: "mutable_pres_hash_2",
+		OpenPaymentJTI:         "fb_op_jti",
+		Amount:                 mandate.Money{AmountMinor: 4000, Currency: "USD"},
+		OpenPaymentMaxAmount:   mandate.Money{AmountMinor: 5000, Currency: "USD"},
+		OpenPaymentExpiresAt:   exp,
+	}); !errors.Is(err, ap2bridge.ErrCumulativeBudgetExceeded) {
+		t.Fatalf("second fallback JTI redemption: got %v, want ErrCumulativeBudgetExceeded", err)
+	}
+
+	// Fallback to OpenPaymentMandateID when both OpenPaymentIssuerHash and OpenPaymentJTI are empty.
+	if err := guard.RecordRedemption(t.Context(), &verify.VerifiedSummary{
+		ClosedCheckoutJTI:      "fb_cc_3",
+		ClosedPaymentJTI:       "fb_cp_3",
+		OpenPaymentMandateHash: "mutable_pres_hash_3",
+		OpenPaymentMandateID:   "fb_op_mnd_id",
+		Amount:                 mandate.Money{AmountMinor: 4000, Currency: "USD"},
+		OpenPaymentMaxAmount:   mandate.Money{AmountMinor: 5000, Currency: "USD"},
+		OpenPaymentExpiresAt:   exp,
+	}); err != nil {
+		t.Fatalf("first fallback MandateID redemption failed: %v", err)
+	}
+	if err := guard.RecordRedemption(t.Context(), &verify.VerifiedSummary{
+		ClosedCheckoutJTI:      "fb_cc_4",
+		ClosedPaymentJTI:       "fb_cp_4",
+		OpenPaymentMandateHash: "mutable_pres_hash_4",
+		OpenPaymentMandateID:   "fb_op_mnd_id",
+		Amount:                 mandate.Money{AmountMinor: 4000, Currency: "USD"},
+		OpenPaymentMaxAmount:   mandate.Money{AmountMinor: 5000, Currency: "USD"},
+		OpenPaymentExpiresAt:   exp,
+	}); !errors.Is(err, ap2bridge.ErrCumulativeBudgetExceeded) {
+		t.Fatalf("second fallback MandateID redemption: got %v, want ErrCumulativeBudgetExceeded", err)
+	}
+}

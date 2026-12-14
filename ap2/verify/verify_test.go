@@ -13,6 +13,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1524,5 +1525,157 @@ func TestVerifyErrorCodesAndConstraintEdgeBranches(t *testing.T) {
 	}
 	if !noExpSummary.ClosedCheckoutExpiresAt.IsZero() {
 		t.Fatalf("expected zero ClosedCheckoutExpiresAt, got %v", noExpSummary.ClosedCheckoutExpiresAt)
+	}
+}
+
+func TestVerifyAutonomousOpenPaymentIssuerHashInvariant(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	fx := buildAutonomousFixture(t, now)
+	nbf := now.Unix()
+	exp := now.Add(30 * time.Minute).Unix()
+
+	op, err := mandate.NewOpenPaymentMandateBuilder().
+		MandateID("mnd_op_inv").
+		Issuer("did:web:buyer.example").
+		Subject("agent:shopper-1").
+		PayerID("usr_inv_1").
+		MaxAmount(mandate.Money{AmountMinor: 50000, Currency: "USD"}).
+		AllowedMerchants(fx.merchantID).
+		AllowedInstruments("card_visa_4242").
+		IssuedAt(nbf).
+		NotBefore(nbf).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPaymentMandate Build: %v", err)
+	}
+	opBase, err := vdc.IssueOpenPaymentMandate(fx.userPriv, op, vdc.MandateIssueOptions{
+		JTI:                 "jti_op_inv",
+		CNF:                 fx.agentJWK,
+		SelectivelyDisclose: []string{"constraints", "payer_id"},
+	})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandate: %v", err)
+	}
+
+	ocBase := fx.openChk
+	if idx := strings.LastIndex(fx.openChk, "~"); idx > 0 {
+		ocBase = fx.openChk[:idx+1]
+	}
+
+	opParts := strings.Split(opBase, "~")
+	if len(opParts) != 4 {
+		t.Fatalf("expected 4 '~'-delimited parts in opBase (issuer + 2 disclosures + trailing empty), got %d", len(opParts))
+	}
+	opReordered := opParts[0] + "~" + opParts[2] + "~" + opParts[1] + "~"
+	opReduced, err := vdc.SelectDisclosures(opBase, "constraints")
+	if err != nil {
+		t.Fatalf("SelectDisclosures: %v", err)
+	}
+
+	presentations := []struct {
+		name  string
+		opRaw string
+		nonce string
+		kbIat int64
+		chkID string
+	}{
+		{name: "kb1", opRaw: opBase, nonce: "nonce-inv-1", kbIat: nbf, chkID: "chk_inv_1"},
+		{name: "kb2_fresh_nonce_iat", opRaw: opBase, nonce: "nonce-inv-2", kbIat: nbf + 1, chkID: "chk_inv_2"},
+		{name: "omitted_optional_disclosure", opRaw: opReduced, nonce: "nonce-inv-3", kbIat: nbf + 2, chkID: "chk_inv_3"},
+		{name: "reordered_disclosures", opRaw: opReordered, nonce: "nonce-inv-4", kbIat: nbf + 3, chkID: "chk_inv_4"},
+	}
+
+	expectedIssuerHash := vdc.DigestToken(opParts[0])
+	seenPresentationHashes := make(map[string]struct{}, len(presentations))
+	chkHash, _ := jcs.DigestSHA256Base64URL(fx.checkout)
+
+	for _, tc := range presentations {
+		openChk, err := vdc.AttachKeyBinding(ocBase, fx.agentPriv, vdc.KeyBindingOptions{
+			Audience: fx.merchantID,
+			Nonce:    tc.nonce,
+			IssuedAt: tc.kbIat,
+		})
+		if err != nil {
+			t.Fatalf("%s AttachKeyBinding(oc): %v", tc.name, err)
+		}
+		openPay, err := vdc.AttachKeyBinding(tc.opRaw, fx.agentPriv, vdc.KeyBindingOptions{
+			Audience: fx.merchantID,
+			Nonce:    tc.nonce,
+			IssuedAt: tc.kbIat,
+		})
+		if err != nil {
+			t.Fatalf("%s AttachKeyBinding(op): %v", tc.name, err)
+		}
+
+		cc, err := mandate.NewClosedCheckoutMandateBuilder().
+			MandateID("mnd_cc_" + tc.chkID).
+			CheckoutID(tc.chkID).
+			MerchantID(fx.merchantID).
+			CheckoutHash(chkHash).
+			OpenCheckoutMandateHash(vdc.DigestToken(openChk)).
+			Total(mandate.Money{AmountMinor: 19900, Currency: "USD"}).
+			AddLineItem(mandate.LineItem{
+				SKU:       "SKU-HP-1",
+				Quantity:  1,
+				UnitPrice: mandate.Money{AmountMinor: 19900, Currency: "USD"},
+			}).
+			IssuedAt(nbf).NotBefore(nbf).ExpiresAt(exp).
+			Build()
+		if err != nil {
+			t.Fatalf("%s ClosedCheckout Build: %v", tc.name, err)
+		}
+		closedChk, err := vdc.IssueClosedCheckoutMandate(fx.agentPriv, cc, vdc.MandateIssueOptions{})
+		if err != nil {
+			t.Fatalf("%s IssueClosedCheckoutMandate: %v", tc.name, err)
+		}
+
+		cp, err := mandate.NewClosedPaymentMandateBuilder().
+			MandateID("mnd_cp_" + tc.chkID).
+			MerchantID(fx.merchantID).
+			CheckoutMandateHash(vdc.DigestToken(closedChk)).
+			OpenPaymentMandateHash(vdc.DigestToken(openPay)).
+			Amount(mandate.Money{AmountMinor: 19900, Currency: "USD"}).
+			Instrument(mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card", Last4: "4242"}).
+			IssuedAt(nbf).NotBefore(nbf).ExpiresAt(exp).
+			Build()
+		if err != nil {
+			t.Fatalf("%s ClosedPayment Build: %v", tc.name, err)
+		}
+		closedPay, err := vdc.IssueClosedPaymentMandate(fx.agentPriv, cp, vdc.MandateIssueOptions{})
+		if err != nil {
+			t.Fatalf("%s IssueClosedPaymentMandate: %v", tc.name, err)
+		}
+
+		summary, err := verify.VerifyAutonomousContext(t.Context(), verify.AutonomousInput{
+			OpenCheckoutVDC:    openChk,
+			OpenPaymentVDC:     openPay,
+			ClosedCheckoutVDC:  closedChk,
+			ClosedPaymentVDC:   closedPay,
+			CheckoutPayload:    fx.checkout,
+			UserPublicKey:      fx.userJWK,
+			AgentPublicKey:     fx.agentJWK,
+			ExpectedMerchantID: fx.merchantID,
+			ExpectedAudience:   fx.merchantID,
+			ExpectedNonce:      tc.nonce,
+		}, verify.VerifyOptions{
+			Clock: func() time.Time { return now.Add(1 * time.Minute) },
+		})
+		if err != nil {
+			t.Fatalf("%s VerifyAutonomousContext: %v", tc.name, err)
+		}
+		if summary.OpenPaymentIssuerHash != expectedIssuerHash {
+			t.Fatalf("%s OpenPaymentIssuerHash = %q, want %q", tc.name, summary.OpenPaymentIssuerHash, expectedIssuerHash)
+		}
+		if summary.OpenPaymentMandateHash == summary.OpenPaymentIssuerHash {
+			t.Fatalf("%s OpenPaymentMandateHash unexpectedly equals OpenPaymentIssuerHash", tc.name)
+		}
+		seenPresentationHashes[summary.OpenPaymentMandateHash] = struct{}{}
+	}
+
+	if len(seenPresentationHashes) != len(presentations) {
+		t.Fatalf("expected %d distinct OpenPaymentMandateHash values across presentations, got %d", len(presentations), len(seenPresentationHashes))
 	}
 }
