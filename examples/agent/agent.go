@@ -720,7 +720,7 @@ func (r *Runner) buildCompletionRequest(
 		ExpiresAt(exp)
 	for _, li := range chk.LineItems {
 		sku := li.ItemID
-		if item != nil && li.ItemID == item.ID && item.SKU != "" {
+		if sku == "" && item != nil && item.SKU != "" {
 			sku = item.SKU
 		}
 		unitMoney := li.UnitPrice

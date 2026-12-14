@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"unicode/utf8"
 )
 
 // PaymentConfig represents the UCP PaymentConfig schema type.
@@ -152,51 +151,6 @@ func (v *ProfileUCPMeta) Validate() error {
 	return nil
 }
 
-// ServiceEntry represents the UCP ServiceEntry schema type.
-type ServiceEntry struct {
-	Version  string            `json:"version"`
-	Spec     string            `json:"spec,omitzero"`
-	REST     *TransportBinding `json:"rest,omitzero"`
-	MCP      *TransportBinding `json:"mcp,omitzero"`
-	A2A      *TransportBinding `json:"a2a,omitzero"`
-	Embedded *TransportBinding `json:"embedded,omitzero"`
-}
-
-// Validate checks schema constraints on ServiceEntry.
-func (v *ServiceEntry) Validate() error {
-	if v == nil {
-		return errors.New("ServiceEntry: nil value")
-	}
-	var errs []error
-	if v.Version == "" {
-		errs = append(errs, errors.New("version: required"))
-	}
-	if v.REST != nil {
-		if err := v.REST.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("rest: %w", err))
-		}
-	}
-	if v.MCP != nil {
-		if err := v.MCP.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("mcp: %w", err))
-		}
-	}
-	if v.A2A != nil {
-		if err := v.A2A.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("a2a: %w", err))
-		}
-	}
-	if v.Embedded != nil {
-		if err := v.Embedded.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("embedded: %w", err))
-		}
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
-}
-
 // SigningKey represents the UCP SigningKey schema type.
 type SigningKey struct {
 	Kty string `json:"kty"`
@@ -224,31 +178,6 @@ func (v *SigningKey) Validate() error {
 		case "EC", "OKP", "RSA":
 		default:
 			errs = append(errs, fmt.Errorf("kty: invalid enum value %q", v.Kty))
-		}
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
-}
-
-// TransportBinding represents the UCP TransportBinding schema type.
-type TransportBinding struct {
-	Schema         string   `json:"schema,omitzero"`
-	Endpoint       string   `json:"endpoint,omitzero"`
-	ContinueURL    string   `json:"continue_url,omitzero"`
-	AllowedOrigins []string `json:"allowed_origins,omitzero"`
-}
-
-// Validate checks schema constraints on TransportBinding.
-func (v *TransportBinding) Validate() error {
-	if v == nil {
-		return errors.New("TransportBinding: nil value")
-	}
-	var errs []error
-	for i, elem := range v.AllowedOrigins {
-		if utf8.RuneCountInString(elem) < 1 {
-			errs = append(errs, fmt.Errorf("allowed_origins[%d]: minLength is %d", i, 1))
 		}
 	}
 	if len(errs) > 0 {

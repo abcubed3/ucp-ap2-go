@@ -1,12 +1,16 @@
 package verify
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
@@ -39,6 +43,7 @@ type AutonomousInput struct {
 	CheckoutPayload        []byte
 	ExpectedCheckoutDigest string
 	ExpectedTotal          *mandate.Money
+	ExpectedSKUs           []string
 	UserPublicKey          *vdc.JWK
 	AgentPublicKey         *vdc.JWK
 	ExpectedMerchantID     string
@@ -289,7 +294,7 @@ func VerifyAutonomousContext(ctx context.Context, input AutonomousInput, opts Ve
 		return nil, err
 	}
 
-	if err := enforceOpenCheckoutConstraints(openCheckout.Constraints, closedCheckout, now, opts.ClockSkew); err != nil {
+	if err := enforceOpenCheckoutConstraints(openCheckout.Constraints, closedCheckout, input.CheckoutPayload, input.ExpectedSKUs, now, opts.ClockSkew); err != nil {
 		return nil, err
 	}
 	if err := enforceOpenPaymentConstraints(openPayment.Constraints, closedPayment, now, opts.ClockSkew); err != nil {
@@ -650,7 +655,7 @@ func effectiveExpiry(claims map[string]any, candidates ...int64) time.Time {
 	return time.Unix(minExp, 0).UTC()
 }
 
-func enforceOpenCheckoutConstraints(c mandate.Constraints, cc *mandate.ClosedCheckoutMandate, now time.Time, skew time.Duration) error {
+func enforceOpenCheckoutConstraints(c mandate.Constraints, cc *mandate.ClosedCheckoutMandate, checkoutPayload []byte, expectedSKUs []string, now time.Time, skew time.Duration) error {
 	if c.RequiresHumanApproval {
 		return fmt.Errorf("%w: open checkout mandate requires human approval", ErrHumanApprovalRequired)
 	}
@@ -671,16 +676,159 @@ func enforceOpenCheckoutConstraints(c mandate.Constraints, cc *mandate.ClosedChe
 		}
 	}
 	if len(c.AllowedSKUs) > 0 {
+		actualSKUs, err := resolveActualCheckoutSKUs(checkoutPayload, expectedSKUs)
+		if err != nil {
+			return err
+		}
+		actualSet := make(map[string]struct{}, len(actualSKUs))
+		for _, sku := range actualSKUs {
+			if !slices.Contains(c.AllowedSKUs, sku) {
+				return fmt.Errorf("%w: checkout sku %q not in allowed_skus", ErrMerchantDisallowed, sku)
+			}
+			actualSet[sku] = struct{}{}
+		}
 		if len(cc.LineItems) == 0 {
 			return fmt.Errorf("%w: line_items required when allowed_skus constraint is set", ErrMerchantDisallowed)
 		}
+		mandateSet := make(map[string]struct{}, len(cc.LineItems))
 		for _, item := range cc.LineItems {
 			if !slices.Contains(c.AllowedSKUs, item.SKU) {
 				return fmt.Errorf("%w: sku %q not in allowed_skus", ErrMerchantDisallowed, item.SKU)
 			}
+			mandateSet[item.SKU] = struct{}{}
+		}
+		if !maps.Equal(actualSet, mandateSet) {
+			return fmt.Errorf("%w: closed checkout line_items SKUs do not match actual checkout SKUs", ErrMerchantDisallowed)
 		}
 	}
 	return nil
+}
+
+func resolveActualCheckoutSKUs(checkoutPayload []byte, expectedSKUs []string) ([]string, error) {
+	var payloadSKUs []string
+	if len(bytes.TrimSpace(checkoutPayload)) > 0 {
+		var err error
+		payloadSKUs, err = extractCheckoutPayloadSKUs(checkoutPayload)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(expectedSKUs) > 0 {
+		for _, sku := range expectedSKUs {
+			if strings.TrimSpace(sku) == "" {
+				return nil, fmt.Errorf("%w: expected checkout SKUs contain empty entry", ErrMerchantDisallowed)
+			}
+		}
+		if len(payloadSKUs) > 0 {
+			payloadSet := skuSet(payloadSKUs)
+			expectedSet := skuSet(expectedSKUs)
+			if !maps.Equal(payloadSet, expectedSet) {
+				return nil, fmt.Errorf("%w: checkout payload SKUs do not match expected checkout SKUs", ErrMerchantDisallowed)
+			}
+		}
+		if len(payloadSKUs) == 0 {
+			return expectedSKUs, nil
+		}
+	}
+	if len(payloadSKUs) == 0 {
+		return nil, fmt.Errorf("%w: actual checkout SKUs required when allowed_skus constraint is set", ErrMerchantDisallowed)
+	}
+	return payloadSKUs, nil
+}
+
+func extractCheckoutPayloadSKUs(checkoutPayload []byte) ([]string, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(checkoutPayload, &top); err != nil {
+		return nil, fmt.Errorf("%w: decoding checkout payload line_items: %w", ErrMerchantDisallowed, err)
+	}
+	rawItems, ok := top["line_items"]
+	if !ok || len(bytes.TrimSpace(rawItems)) == 0 || bytes.Equal(bytes.TrimSpace(rawItems), []byte("null")) {
+		return nil, fmt.Errorf("%w: checkout payload missing line_items when allowed_skus constraint is set", ErrMerchantDisallowed)
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(rawItems, &items); err != nil {
+		return nil, fmt.Errorf("%w: invalid checkout payload line_items: %w", ErrMerchantDisallowed, err)
+	}
+	if len(items) == 0 {
+		return nil, fmt.Errorf("%w: checkout payload line_items must not be empty when allowed_skus constraint is set", ErrMerchantDisallowed)
+	}
+	skus := make([]string, 0, len(items))
+	for i, rawItem := range items {
+		sku, err := extractLineItemSKU(rawItem)
+		if err != nil {
+			return nil, fmt.Errorf("%w: line_items[%d]: %w", ErrMerchantDisallowed, i, err)
+		}
+		skus = append(skus, sku)
+	}
+	return skus, nil
+}
+
+func extractLineItemSKU(rawItem json.RawMessage) (string, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(rawItem, &fields); err != nil || fields == nil {
+		return "", errors.New("line item must be a JSON object")
+	}
+
+	var candidates []string
+	addCandidate := func(fieldName string, raw json.RawMessage) error {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return nil
+		}
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return fmt.Errorf("%s must be a string", fieldName)
+		}
+		if strings.TrimSpace(s) == "" {
+			return fmt.Errorf("%s must not be empty", fieldName)
+		}
+		candidates = append(candidates, s)
+		return nil
+	}
+
+	if raw, ok := fields["sku"]; ok {
+		if err := addCandidate("sku", raw); err != nil {
+			return "", err
+		}
+	}
+	if raw, ok := fields["item_id"]; ok {
+		if err := addCandidate("item_id", raw); err != nil {
+			return "", err
+		}
+	}
+	if raw, ok := fields["item"]; ok {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var itemObj map[string]json.RawMessage
+			if err := json.Unmarshal(trimmed, &itemObj); err != nil || itemObj == nil {
+				return "", errors.New("item must be a JSON object")
+			}
+			if rawID, hasID := itemObj["id"]; hasID {
+				if err := addCandidate("item.id", rawID); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+
+	if len(candidates) == 0 {
+		return "", errors.New("missing sku/item_id/item.id")
+	}
+	sku := candidates[0]
+	for _, other := range candidates[1:] {
+		if other != sku {
+			return "", fmt.Errorf("conflicting sku identifiers %q and %q", sku, other)
+		}
+	}
+	return sku, nil
+}
+
+func skuSet(skus []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(skus))
+	for _, sku := range skus {
+		set[sku] = struct{}{}
+	}
+	return set
 }
 
 func enforceOpenPaymentConstraints(c mandate.Constraints, cp *mandate.ClosedPaymentMandate, now time.Time, skew time.Duration) error {

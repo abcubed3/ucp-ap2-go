@@ -596,7 +596,7 @@ func TestIssueTypedMandatesAndVerifyAutonomous(t *testing.T) {
 	nbf := now.Unix()
 	exp := now.Add(30 * time.Minute).Unix()
 	merchantID := "merchant.example.com"
-	checkoutPayload := []byte(`{"id":"chk_typed_1","total":{"amount_minor":14900,"currency":"USD"}}`)
+	checkoutPayload := []byte(`{"id":"chk_typed_1","line_items":[{"sku":"SKU-1","quantity":1,"unit_price":{"amount_minor":14900,"currency":"USD"}}],"total":{"amount_minor":14900,"currency":"USD"}}`)
 	checkoutHash, err := jcs.DigestSHA256Base64URL(checkoutPayload)
 	if err != nil {
 		t.Fatalf("DigestSHA256Base64URL(): %v", err)
