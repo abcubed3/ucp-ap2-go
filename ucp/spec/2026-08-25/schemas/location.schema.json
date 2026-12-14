@@ -146,6 +146,12 @@
           "type": "string",
           "minLength": 1
         },
+        "services": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ServiceEntry"
+          }
+        },
         "capabilities": {
           "type": "array",
           "items": {
@@ -187,6 +193,32 @@
           }
         },
         "config": {}
+      }
+    },
+    "ServiceEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version"],
+      "properties": {
+        "version": { "type": "string", "minLength": 1 },
+        "spec": { "type": "string", "format": "uri" },
+        "rest": { "$ref": "#/$defs/TransportBinding" },
+        "mcp": { "$ref": "#/$defs/TransportBinding" },
+        "a2a": { "$ref": "#/$defs/TransportBinding" },
+        "embedded": { "$ref": "#/$defs/TransportBinding" }
+      }
+    },
+    "TransportBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "type": "string", "format": "uri" },
+        "endpoint": { "type": "string", "format": "uri" },
+        "continue_url": { "type": "string", "format": "uri" },
+        "allowed_origins": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
       }
     }
   }

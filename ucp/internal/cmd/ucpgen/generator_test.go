@@ -335,3 +335,128 @@ func TestBundledWireSchemasExcludeVendorExtensions(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateRejectsConflictingDefProperties(t *testing.T) {
+	writeSpec := func(t *testing.T, alphaSchema, betaSchema []byte) (string, string) {
+		t.Helper()
+		tmpRoot := t.TempDir()
+		specDir := filepath.Join(tmpRoot, "2026-08-25")
+		if err := os.MkdirAll(filepath.Join(specDir, "schemas"), 0o750); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(specDir, "schemas", "alpha.schema.json"), alphaSchema, 0o600); err != nil {
+			t.Fatalf("WriteFile alpha: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(specDir, "schemas", "beta.schema.json"), betaSchema, 0o600); err != nil {
+			t.Fatalf("WriteFile beta: %v", err)
+		}
+		sumA := sha256.Sum256(alphaSchema)
+		sumB := sha256.Sum256(betaSchema)
+		lockJSON := fmt.Sprintf(`{
+			"spec": "UCP",
+			"version": "2026-08-25",
+			"files": {
+				"schemas/alpha.schema.json": { "sha256": %q },
+				"schemas/beta.schema.json": { "sha256": %q }
+			}
+		}`, hex.EncodeToString(sumA[:]), hex.EncodeToString(sumB[:]))
+		if err := os.WriteFile(filepath.Join(specDir, "lock.json"), []byte(lockJSON), 0o600); err != nil {
+			t.Fatalf("WriteFile lock.json: %v", err)
+		}
+		return specDir, tmpRoot
+	}
+
+	alpha := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$ref": "#/$defs/Alpha",
+		"$defs": {
+			"Alpha": {
+				"type": "object",
+				"required": ["shared"],
+				"properties": {
+					"shared": { "$ref": "#/$defs/Shared" }
+				}
+			},
+			"Shared": {
+				"type": "object",
+				"required": ["version"],
+				"properties": {
+					"version": { "type": "string" }
+				}
+			}
+		}
+	}`)
+	betaConflict := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$ref": "#/$defs/Beta",
+		"$defs": {
+			"Beta": {
+				"type": "object",
+				"required": ["shared"],
+				"properties": {
+					"shared": { "$ref": "#/$defs/Shared" }
+				}
+			},
+			"Shared": {
+				"type": "object",
+				"required": ["version"],
+				"properties": {
+					"version": { "type": "string" },
+					"extra": { "type": "string" }
+				}
+			}
+		}
+	}`)
+
+	specDir, specRoot := writeSpec(t, alpha, betaConflict)
+	err := GenerateWithSpecRoot(specDir, specRoot, t.TempDir())
+	if err == nil {
+		t.Fatal("expected GenerateWithSpecRoot to reject conflicting $defs/Shared properties, got nil")
+	}
+	if !strings.Contains(err.Error(), "conflicting $defs/Shared") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Same properties in different JSON key order must not conflict.
+	alphaTwoProps := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$ref": "#/$defs/Alpha",
+		"$defs": {
+			"Alpha": {
+				"type": "object",
+				"properties": { "shared": { "$ref": "#/$defs/Shared" } }
+			},
+			"Shared": {
+				"type": "object",
+				"required": ["version"],
+				"properties": {
+					"version": { "type": "string" },
+					"profile": { "type": "string", "format": "uri" }
+				}
+			}
+		}
+	}`)
+	betaReordered := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$ref": "#/$defs/Beta",
+		"$defs": {
+			"Beta": {
+				"type": "object",
+				"properties": { "shared": { "$ref": "#/$defs/Shared" } }
+			},
+			"Shared": {
+				"type": "object",
+				"required": ["version"],
+				"properties": {
+					"profile": { "type": "string", "format": "uri" },
+					"version": { "type": "string" }
+				}
+			}
+		}
+	}`)
+
+	specDir2, specRoot2 := writeSpec(t, alphaTwoProps, betaReordered)
+	if err := GenerateWithSpecRoot(specDir2, specRoot2, t.TempDir()); err != nil {
+		t.Fatalf("expected matching $defs/Shared with reordered properties to succeed, got: %v", err)
+	}
+}

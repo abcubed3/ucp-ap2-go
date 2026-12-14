@@ -120,6 +120,13 @@ type orderedProps struct {
 	m     map[string]*schemaNode
 }
 
+func (o orderedProps) MarshalJSON() ([]byte, error) {
+	if len(o.m) == 0 {
+		return []byte("{}"), nil
+	}
+	return json.Marshal(o.m)
+}
+
 func (o *orderedProps) UnmarshalJSON(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
@@ -1059,9 +1066,13 @@ func renderFieldValidation(body, patterns *strings.Builder, imps *importTracker,
 	case "number":
 		renderFloatValidation(body, imps, goName, jsonName, prop, isPtr)
 	case "array":
-		if req && prop.MinItems != nil && *prop.MinItems > 0 {
-			imps.add("fmt")
-			fmt.Fprintf(body, "\tif len(v.%s) < %d {\n\t\terrs = append(errs, fmt.Errorf(%q, %d))\n\t}\n", goName, *prop.MinItems, jsonName+": requires at least %d item(s)", *prop.MinItems)
+		if req {
+			if prop.MinItems != nil && *prop.MinItems > 0 {
+				imps.add("fmt")
+				fmt.Fprintf(body, "\tif len(v.%s) < %d {\n\t\terrs = append(errs, fmt.Errorf(%q, %d))\n\t}\n", goName, *prop.MinItems, jsonName+": requires at least %d item(s)", *prop.MinItems)
+			} else {
+				fmt.Fprintf(body, "\tif v.%s == nil {\n\t\terrs = append(errs, errors.New(%q))\n\t}\n", goName, jsonName+": required")
+			}
 		}
 		if prop.Items != nil {
 			renderSliceItemValidation(body, imps, goName, jsonName, prop.Items)
@@ -1107,7 +1118,7 @@ func intEnumValues(raw []any) []int64 {
 
 func renderStringValidation(body, patterns *strings.Builder, imps *importTracker, structName, goName, jsonName string, prop *schemaNode, req, isPtr bool) {
 	strEnums := stringEnumValues(prop.Enum)
-	hasChecks := len(strEnums) > 0 || prop.Pattern != "" || (prop.MinLength != nil && *prop.MinLength > 1) || (prop.MinLength != nil && *prop.MinLength == 1 && !req) || prop.MaxLength != nil
+	hasChecks := len(strEnums) > 0 || prop.Pattern != "" || prop.Format != "" || (prop.MinLength != nil && *prop.MinLength > 1) || (prop.MinLength != nil && *prop.MinLength == 1 && !req) || prop.MaxLength != nil
 
 	if isPtr {
 		if !hasChecks {
@@ -1161,6 +1172,9 @@ func writeStringConstraintBody(body, patterns *strings.Builder, imps *importTrac
 		patName := "pattern" + structName + goName
 		fmt.Fprintf(patterns, "var %s = regexp.MustCompile(%q)\n", patName, prop.Pattern)
 		fmt.Fprintf(body, "\t\tif !%s.MatchString(%s) {\n\t\t\terrs = append(errs, fmt.Errorf(%q, %s))\n\t\t}\n", patName, valExpr, jsonName+": value %q does not match pattern", valExpr)
+	}
+	if prop.Format != "" {
+		fmt.Fprintf(body, "\t\tif err := validateStringFormat(%q, %q, %s); err != nil {\n\t\t\terrs = append(errs, err)\n\t\t}\n", jsonName, prop.Format, valExpr)
 	}
 }
 
