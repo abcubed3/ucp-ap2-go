@@ -52,10 +52,10 @@ type spyAP2TelemetryHook struct {
 	events  []ucptelemetry.AP2BridgeEvent
 }
 
-func (h *spyAP2TelemetryHook) OnDiscovery(context.Context, ucptelemetry.DiscoveryEvent)       {}
-func (h *spyAP2TelemetryHook) OnNegotiate(context.Context, ucptelemetry.NegotiateEvent)       {}
+func (h *spyAP2TelemetryHook) OnDiscovery(context.Context, ucptelemetry.DiscoveryEvent)     {}
+func (h *spyAP2TelemetryHook) OnNegotiate(context.Context, ucptelemetry.NegotiateEvent)     {}
 func (h *spyAP2TelemetryHook) OnTransportCall(context.Context, ucptelemetry.TransportEvent) {}
-func (h *spyAP2TelemetryHook) OnWebhook(context.Context, ucptelemetry.WebhookEvent)           {}
+func (h *spyAP2TelemetryHook) OnWebhook(context.Context, ucptelemetry.WebhookEvent)         {}
 func (h *spyAP2TelemetryHook) OnSignatureReject(context.Context, ucptelemetry.SignatureRejectEvent) {
 }
 func (h *spyAP2TelemetryHook) OnMCPSession(context.Context, ucptelemetry.MCPSessionEvent) {}
@@ -1699,7 +1699,7 @@ func newTestProfiles(t *testing.T, withAP2 bool) (*discovery.Profile, *discovery
 	}
 	merch := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
+			Version:      schema.SpecVersion,
 			Capabilities: append([]discovery.Capability(nil), caps...),
 		},
 	}
@@ -2508,6 +2508,514 @@ func TestRedemptionGuardReserveErrorPathsAndMiddlewareLifecycle(t *testing.T) {
 	}
 }
 
+type staticCheckoutService struct {
+	build func() *schema.Checkout
+}
+
+func (s *staticCheckoutService) CreateCheckout(_ context.Context, _ *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
+	return s.build(), nil
+}
+
+func (s *staticCheckoutService) GetCheckout(_ context.Context, _ string) (*schema.Checkout, error) {
+	return s.build(), nil
+}
+
+func (s *staticCheckoutService) UpdateCheckout(_ context.Context, _ string, _ *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
+	return s.build(), nil
+}
+
+func (s *staticCheckoutService) CompleteCheckout(_ context.Context, _ string, _ *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+	return s.build(), nil
+}
+
+func (s *staticCheckoutService) CancelCheckout(_ context.Context, _ string) (*schema.Checkout, error) {
+	return s.build(), nil
+}
+
+func newTestAP2Session(t testing.TB) *negotiate.NegotiatedSession {
+	t.Helper()
+	return &negotiate.NegotiatedSession{
+		Version: schema.SpecVersion,
+		Capabilities: []discovery.Capability{
+			{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
+			{Name: ap2bridge.ExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
+		},
+		CapabilityMap: map[string]discovery.Capability{
+			schema.CapabilityCheckoutID: {Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
+			ap2bridge.ExtensionID:       {Name: ap2bridge.ExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
+		},
+		AP2Locked: true,
+	}
+}
+
+func TestMiddlewareSessionMetadataAndDigestConsistency(t *testing.T) {
+	t.Parallel()
+
+	_, merchantPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(Ed25519): %v", err)
+	}
+	merchantPub := merchantPriv.Public()
+	fixedNow := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	expectedExpiresAt := time.Date(2026, 12, 15, 12, 30, 0, 0, time.UTC)
+	expiresAtStr := expectedExpiresAt.Format(time.RFC3339)
+	session := newTestAP2Session(t)
+	ap2Ctx := transport.ContextWithCall(t.Context(), &transport.CallContext{
+		Operation: transport.OpCreateCheckout,
+		Session:   session,
+	})
+
+	t.Run("WrapCheckoutService_SignedWithPreExistingAP2AndUCPSplice", func(t *testing.T) {
+		t.Parallel()
+		store := transport.NewMemoryCheckoutSessionStore(16, 10*time.Minute, func() time.Time { return fixedNow })
+		svc := &staticCheckoutService{
+			build: func() *schema.Checkout {
+				chk := &schema.Checkout{
+					ID:        "chk_meta_svc_1",
+					Status:    "ready_for_complete",
+					Currency:  "USD",
+					ExpiresAt: expiresAtStr,
+					LineItems: []schema.LineItem{
+						{
+							ID:       "li_1",
+							ItemID:   "SKU-1",
+							Title:    "Espresso Beans",
+							Quantity: 2,
+						},
+					},
+					Totals: []schema.Total{
+						{Type: "subtotal", Amount: 4000},
+						{Type: "discount", Amount: -500},
+						{Type: "total", Amount: 3500},
+					},
+				}
+				_ = schema.EncodeExtension(&chk.Extensions, ap2bridge.AP2BlockKey, ap2bridge.AP2CheckoutBlock{
+					CheckoutMandate: "existing-mandate-token",
+				})
+				return chk
+			},
+		}
+		wrapped, err := ap2bridge.WrapCheckoutService(svc, ap2bridge.CheckoutMiddlewareConfig{
+			MerchantSigner:       merchantPriv,
+			MerchantKeyID:        "merch-ed-1",
+			ExpectedMerchantID:   "https://merchant.example",
+			TenantID:             "https://merchant.example",
+			CheckoutSessionStore: store,
+			VerifyOptions:        verify.VerifyOptions{Clock: func() time.Time { return fixedNow }},
+		})
+		if err != nil {
+			t.Fatalf("WrapCheckoutService: %v", err)
+		}
+
+		chk, err := wrapped.CreateCheckout(ap2Ctx, &schema.CreateCheckoutRequest{Currency: "USD"})
+		if err != nil {
+			t.Fatalf("CreateCheckout: %v", err)
+		}
+		if chk.UCP == nil {
+			t.Fatal("expected UCP metadata to be populated")
+		}
+		if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(merchantPub, chk.WireJSON()); err != nil {
+			t.Fatalf("VerifyMerchantAuthorizationRaw: %v", err)
+		}
+		blk, ok, err := ap2bridge.ExtractAP2Block(chk)
+		if err != nil || !ok || blk.CheckoutMandate != "existing-mandate-token" || blk.MerchantAuthorization == "" {
+			t.Fatalf("unexpected ap2 block: (%+v, %v, %v)", blk, ok, err)
+		}
+
+		wantDigest, err := ap2bridge.CheckoutDigest(chk.WireJSON())
+		if err != nil {
+			t.Fatalf("CheckoutDigest: %v", err)
+		}
+		top, err := schema.ParseTopLevelEnvelope(chk.WireJSON())
+		if err != nil {
+			t.Fatalf("ParseTopLevelEnvelope: %v", err)
+		}
+		var parsedTotals []schema.Total
+		if err := json.Unmarshal(top["totals"], &parsedTotals); err != nil {
+			t.Fatalf("unmarshal totals: %v", err)
+		}
+
+		rec, found, err := store.Get(t.Context(), transport.SessionKey{
+			MerchantID: "https://merchant.example",
+			CheckoutID: "chk_meta_svc_1",
+		})
+		if err != nil || !found {
+			t.Fatalf("store.Get: (%+v, %v, %v)", rec, found, err)
+		}
+		if rec.CheckoutHash != wantDigest {
+			t.Fatalf("CheckoutHash = %q, want %q", rec.CheckoutHash, wantDigest)
+		}
+		if rec.TotalAmount != 3500 {
+			t.Fatalf("TotalAmount = %d, want 3500", rec.TotalAmount)
+		}
+		if rec.Currency != "USD" {
+			t.Fatalf("Currency = %q, want USD", rec.Currency)
+		}
+		if !rec.ExpiresAt.Equal(expectedExpiresAt) {
+			t.Fatalf("ExpiresAt = %v, want %v", rec.ExpiresAt, expectedExpiresAt)
+		}
+	})
+
+	t.Run("WrapCheckoutService_UnsignedFallback", func(t *testing.T) {
+		t.Parallel()
+		store := transport.NewMemoryCheckoutSessionStore(16, 10*time.Minute, func() time.Time { return fixedNow })
+		svc := &staticCheckoutService{
+			build: func() *schema.Checkout {
+				return &schema.Checkout{
+					ID:        "chk_meta_svc_unsigned",
+					Status:    "ready_for_complete",
+					Currency:  "EUR",
+					ExpiresAt: expiresAtStr,
+					Totals:    []schema.Total{{Type: "total", Amount: 6400}},
+				}
+			},
+		}
+		wrapped, err := ap2bridge.WrapCheckoutService(svc, ap2bridge.CheckoutMiddlewareConfig{
+			ExpectedMerchantID:   "https://merchant.example",
+			TenantID:             "https://merchant.example",
+			CheckoutSessionStore: store,
+			VerifyOptions:        verify.VerifyOptions{Clock: func() time.Time { return fixedNow }},
+		})
+		if err != nil {
+			t.Fatalf("WrapCheckoutService: %v", err)
+		}
+
+		chk, err := wrapped.CreateCheckout(ap2Ctx, &schema.CreateCheckoutRequest{Currency: "EUR"})
+		if err != nil {
+			t.Fatalf("CreateCheckout: %v", err)
+		}
+		if blk, ok, _ := ap2bridge.ExtractAP2Block(chk); ok && blk.MerchantAuthorization != "" {
+			t.Fatalf("expected no merchant_authorization when MerchantSigner is nil, got %+v", blk)
+		}
+		wantDigest, err := ap2bridge.CheckoutDigest(chk.WireJSON())
+		if err != nil {
+			t.Fatalf("CheckoutDigest: %v", err)
+		}
+		rec, found, err := store.Get(t.Context(), transport.SessionKey{
+			MerchantID: "https://merchant.example",
+			CheckoutID: "chk_meta_svc_unsigned",
+		})
+		if err != nil || !found {
+			t.Fatalf("store.Get: (%+v, %v, %v)", rec, found, err)
+		}
+		if rec.CheckoutHash != wantDigest || rec.TotalAmount != 6400 || rec.Currency != "EUR" || !rec.ExpiresAt.Equal(expectedExpiresAt) {
+			t.Fatalf("unexpected session record: %+v (want digest=%q, total=6400, currency=EUR, exp=%v)", rec, wantDigest, expectedExpiresAt)
+		}
+	})
+
+	t.Run("WrapCheckoutService_CompletedAndCanceledSkipSave", func(t *testing.T) {
+		t.Parallel()
+		for _, status := range []string{"completed", "canceled"} {
+			store := transport.NewMemoryCheckoutSessionStore(16, 10*time.Minute, func() time.Time { return fixedNow })
+			id := "chk_meta_svc_" + status
+			svc := &staticCheckoutService{
+				build: func() *schema.Checkout {
+					return &schema.Checkout{
+						ID:        id,
+						Status:    status,
+						Currency:  "USD",
+						ExpiresAt: expiresAtStr,
+						Totals:    []schema.Total{{Type: "total", Amount: 1000}},
+					}
+				},
+			}
+			wrapped, err := ap2bridge.WrapCheckoutService(svc, ap2bridge.CheckoutMiddlewareConfig{
+				MerchantSigner:       merchantPriv,
+				MerchantKeyID:        "merch-ed-1",
+				ExpectedMerchantID:   "https://merchant.example",
+				TenantID:             "https://merchant.example",
+				CheckoutSessionStore: store,
+			})
+			if err != nil {
+				t.Fatalf("WrapCheckoutService(%s): %v", status, err)
+			}
+			if _, err := wrapped.GetCheckout(ap2Ctx, id); err != nil {
+				t.Fatalf("GetCheckout(%s): %v", status, err)
+			}
+			if _, found, err := store.Get(t.Context(), transport.SessionKey{
+				MerchantID: "https://merchant.example",
+				CheckoutID: id,
+			}); err != nil || found {
+				t.Fatalf("expected no session saved for status=%s, got found=%v err=%v", status, found, err)
+			}
+		}
+	})
+
+	t.Run("WrapEnvelopeHandler_SignedWithPreExistingAP2AndUCPSplice", func(t *testing.T) {
+		t.Parallel()
+		store := transport.NewMemoryCheckoutSessionStore(16, 10*time.Minute, func() time.Time { return fixedNow })
+		rawPayload := `{"id":"chk_meta_env_1","status":"ready_for_complete","currency":"GBP","expires_at":"` + expiresAtStr + `","totals":[{"type":"subtotal","amount":9000},{"type":"total","amount":8250}],"ap2":{"checkout_mandate":"existing-raw-mandate"},"com.vendor.weight":12.50}`
+		backend := envelopeFunc(func(_ context.Context, _ *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+			return &transport.RawCallResult{
+				StatusCode: http.StatusCreated,
+				RawBody:    json.RawMessage(rawPayload),
+			}, nil
+		})
+		wrapped, err := ap2bridge.WrapEnvelopeHandler(backend, ap2bridge.CheckoutMiddlewareConfig{
+			MerchantSigner:       merchantPriv,
+			MerchantKeyID:        "merch-ed-1",
+			ExpectedMerchantID:   "https://merchant.example",
+			TenantID:             "https://merchant.example",
+			CheckoutSessionStore: store,
+			VerifyOptions:        verify.VerifyOptions{Clock: func() time.Time { return fixedNow }},
+		})
+		if err != nil {
+			t.Fatalf("WrapEnvelopeHandler: %v", err)
+		}
+
+		res, err := wrapped.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+			Operation: transport.OpCreateCheckout,
+			Session:   session,
+		})
+		if err != nil {
+			t.Fatalf("HandleEnvelope: %v", err)
+		}
+		if !bytes.Contains(res.RawBody, []byte("12.50")) {
+			t.Fatalf("expected untouched custom float 12.50 preserved, got %s", res.RawBody)
+		}
+		if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(merchantPub, res.RawBody); err != nil {
+			t.Fatalf("VerifyMerchantAuthorizationRaw: %v", err)
+		}
+		top, err := schema.ParseTopLevelEnvelope(res.RawBody)
+		if err != nil {
+			t.Fatalf("ParseTopLevelEnvelope: %v", err)
+		}
+		if len(top["ucp"]) == 0 {
+			t.Fatal("expected top-level ucp metadata spliced into raw body")
+		}
+		blk, ok, err := ap2bridge.ExtractAP2BlockFromJSON(res.RawBody)
+		if err != nil || !ok || blk.CheckoutMandate != "existing-raw-mandate" || blk.MerchantAuthorization == "" {
+			t.Fatalf("unexpected ap2 block: (%+v, %v, %v)", blk, ok, err)
+		}
+
+		wantDigest, err := ap2bridge.CheckoutDigest(res.RawBody)
+		if err != nil {
+			t.Fatalf("CheckoutDigest: %v", err)
+		}
+		rec, found, err := store.Get(t.Context(), transport.SessionKey{
+			MerchantID: "https://merchant.example",
+			CheckoutID: "chk_meta_env_1",
+		})
+		if err != nil || !found {
+			t.Fatalf("store.Get: (%+v, %v, %v)", rec, found, err)
+		}
+		if rec.CheckoutHash != wantDigest || rec.TotalAmount != 8250 || rec.Currency != "GBP" || !rec.ExpiresAt.Equal(expectedExpiresAt) {
+			t.Fatalf("unexpected session record: %+v (want digest=%q, total=8250, currency=GBP, exp=%v)", rec, wantDigest, expectedExpiresAt)
+		}
+	})
+
+	t.Run("WrapEnvelopeHandler_UnsignedFallback", func(t *testing.T) {
+		t.Parallel()
+		store := transport.NewMemoryCheckoutSessionStore(16, 10*time.Minute, func() time.Time { return fixedNow })
+		rawPayload := `{"id":"chk_meta_env_unsigned","status":"ready_for_complete","currency":"JPY","expires_at":"` + expiresAtStr + `","totals":[{"type":"total","amount":12000}]}`
+		backend := envelopeFunc(func(_ context.Context, _ *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+			return &transport.RawCallResult{
+				StatusCode: http.StatusCreated,
+				RawBody:    json.RawMessage(rawPayload),
+			}, nil
+		})
+		wrapped, err := ap2bridge.WrapEnvelopeHandler(backend, ap2bridge.CheckoutMiddlewareConfig{
+			ExpectedMerchantID:   "https://merchant.example",
+			TenantID:             "https://merchant.example",
+			CheckoutSessionStore: store,
+			VerifyOptions:        verify.VerifyOptions{Clock: func() time.Time { return fixedNow }},
+		})
+		if err != nil {
+			t.Fatalf("WrapEnvelopeHandler: %v", err)
+		}
+
+		res, err := wrapped.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+			Operation: transport.OpCreateCheckout,
+			Session:   session,
+		})
+		if err != nil {
+			t.Fatalf("HandleEnvelope: %v", err)
+		}
+		if blk, ok, _ := ap2bridge.ExtractAP2BlockFromJSON(res.RawBody); ok && blk.MerchantAuthorization != "" {
+			t.Fatalf("expected no merchant_authorization when MerchantSigner is nil, got %+v", blk)
+		}
+		wantDigest, err := ap2bridge.CheckoutDigest(res.RawBody)
+		if err != nil {
+			t.Fatalf("CheckoutDigest: %v", err)
+		}
+		rec, found, err := store.Get(t.Context(), transport.SessionKey{
+			MerchantID: "https://merchant.example",
+			CheckoutID: "chk_meta_env_unsigned",
+		})
+		if err != nil || !found {
+			t.Fatalf("store.Get: (%+v, %v, %v)", rec, found, err)
+		}
+		if rec.CheckoutHash != wantDigest || rec.TotalAmount != 12000 || rec.Currency != "JPY" || !rec.ExpiresAt.Equal(expectedExpiresAt) {
+			t.Fatalf("unexpected session record: %+v (want digest=%q, total=12000, currency=JPY, exp=%v)", rec, wantDigest, expectedExpiresAt)
+		}
+	})
+
+	t.Run("WrapEnvelopeHandler_CompletedAndCanceledSkipSave", func(t *testing.T) {
+		t.Parallel()
+		for _, status := range []string{"completed", "canceled"} {
+			store := transport.NewMemoryCheckoutSessionStore(16, 10*time.Minute, func() time.Time { return fixedNow })
+			id := "chk_meta_env_" + status
+			rawPayload := `{"id":"` + id + `","status":"` + status + `","currency":"USD","expires_at":"` + expiresAtStr + `","totals":[{"type":"total","amount":1000}]}`
+			backend := envelopeFunc(func(_ context.Context, _ *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+				return &transport.RawCallResult{
+					StatusCode: http.StatusOK,
+					RawBody:    json.RawMessage(rawPayload),
+				}, nil
+			})
+			wrapped, err := ap2bridge.WrapEnvelopeHandler(backend, ap2bridge.CheckoutMiddlewareConfig{
+				MerchantSigner:       merchantPriv,
+				MerchantKeyID:        "merch-ed-1",
+				ExpectedMerchantID:   "https://merchant.example",
+				TenantID:             "https://merchant.example",
+				CheckoutSessionStore: store,
+			})
+			if err != nil {
+				t.Fatalf("WrapEnvelopeHandler(%s): %v", status, err)
+			}
+			if _, err := wrapped.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+				Operation:  transport.OpGetCheckout,
+				ResourceID: id,
+				Session:    session,
+			}); err != nil {
+				t.Fatalf("HandleEnvelope(%s): %v", status, err)
+			}
+			if _, found, err := store.Get(t.Context(), transport.SessionKey{
+				MerchantID: "https://merchant.example",
+				CheckoutID: id,
+			}); err != nil || found {
+				t.Fatalf("expected no session saved for status=%s, got found=%v err=%v", status, found, err)
+			}
+		}
+	})
+}
+
+func BenchmarkWrapCheckoutServiceCreateCheckout(b *testing.B) {
+	_, merchantPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		b.Fatalf("GenerateKey(Ed25519): %v", err)
+	}
+	fixedNow := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	expiresAt := fixedNow.Add(30 * time.Minute).Format(time.RFC3339)
+	session := newTestAP2Session(b)
+	ctx := transport.ContextWithCall(b.Context(), &transport.CallContext{
+		Operation: transport.OpCreateCheckout,
+		Session:   session,
+	})
+
+	store := transport.NewMemoryCheckoutSessionStore(1024, 10*time.Minute, func() time.Time { return fixedNow })
+	svc := &staticCheckoutService{
+		build: func() *schema.Checkout {
+			chk := &schema.Checkout{
+				ID:        "chk_bench_svc",
+				Status:    "ready_for_complete",
+				Currency:  "USD",
+				ExpiresAt: expiresAt,
+				LineItems: []schema.LineItem{
+					{ID: "li_1", ItemID: "SKU-COFFEE-1", Title: "Single Origin Espresso Beans 1kg", Quantity: 2},
+					{ID: "li_2", ItemID: "SKU-GRINDER-2", Title: "Conical Burr Coffee Grinder", Quantity: 1},
+					{ID: "li_3", ItemID: "SKU-FILTERS-3", Title: "Unbleached Paper Filters (100ct)", Quantity: 3},
+				},
+				Totals: []schema.Total{
+					{Type: "subtotal", Amount: 18500},
+					{Type: "discount", Amount: -1500},
+					{Type: "shipping", Amount: 800},
+					{Type: "tax", Amount: 1424},
+					{Type: "total", Amount: 19224},
+				},
+			}
+			_ = schema.EncodeExtension(&chk.Extensions, "com.vendor.metadata", map[string]any{
+				"warehouse":    "us-west-2",
+				"priority":     true,
+				"weight_grams": 2450,
+			})
+			return chk
+		},
+	}
+
+	wrapped, err := ap2bridge.WrapCheckoutService(svc, ap2bridge.CheckoutMiddlewareConfig{
+		MerchantSigner:       merchantPriv,
+		MerchantKeyID:        "merch-bench-1",
+		ExpectedMerchantID:   "https://merchant.example",
+		TenantID:             "https://merchant.example",
+		CheckoutSessionStore: store,
+		VerifyOptions:        verify.VerifyOptions{Clock: func() time.Time { return fixedNow }},
+	})
+	if err != nil {
+		b.Fatalf("WrapCheckoutService: %v", err)
+	}
+	req := &schema.CreateCheckoutRequest{Currency: "USD"}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := wrapped.CreateCheckout(ctx, req); err != nil {
+			b.Fatalf("CreateCheckout: %v", err)
+		}
+	}
+}
+
+func BenchmarkWrapEnvelopeHandlerCreateCheckout(b *testing.B) {
+	_, merchantPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		b.Fatalf("GenerateKey(Ed25519): %v", err)
+	}
+	fixedNow := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	expiresAt := fixedNow.Add(30 * time.Minute).Format(time.RFC3339)
+	session := newTestAP2Session(b)
+	rawBody := json.RawMessage(`{
+		"id": "chk_bench_env",
+		"status": "ready_for_complete",
+		"currency": "USD",
+		"expires_at": "` + expiresAt + `",
+		"line_items": [
+			{"id": "li_1", "item_id": "SKU-COFFEE-1", "title": "Single Origin Espresso Beans 1kg", "quantity": 2, "unit_price": {"amount": 2500, "currency": "USD"}, "total_price": {"amount": 5000, "currency": "USD"}},
+			{"id": "li_2", "item_id": "SKU-GRINDER-2", "title": "Conical Burr Coffee Grinder", "quantity": 1, "unit_price": {"amount": 12000, "currency": "USD"}, "total_price": {"amount": 12000, "currency": "USD"}},
+			{"id": "li_3", "item_id": "SKU-FILTERS-3", "title": "Unbleached Paper Filters (100ct)", "quantity": 3, "unit_price": {"amount": 500, "currency": "USD"}, "total_price": {"amount": 1500, "currency": "USD"}}
+		],
+		"totals": [
+			{"type": "subtotal", "amount": 18500},
+			{"type": "discount", "amount": -1500},
+			{"type": "shipping", "amount": 800},
+			{"type": "tax", "amount": 1424},
+			{"type": "total", "amount": 19224}
+		],
+		"discounts": {
+			"codes": ["SAVE15"],
+			"applied": [{"code": "SAVE15", "title": "$15 Off Coffee Gear", "amount": 1500, "method": "across"}]
+		},
+		"com.vendor.metadata": {"warehouse": "us-west-2", "priority": true, "weight_grams": 2450.5}
+	}`)
+
+	store := transport.NewMemoryCheckoutSessionStore(1024, 10*time.Minute, func() time.Time { return fixedNow })
+	backend := envelopeFunc(func(_ context.Context, _ *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+		return &transport.RawCallResult{
+			StatusCode: http.StatusCreated,
+			RawBody:    rawBody,
+		}, nil
+	})
+	wrapped, err := ap2bridge.WrapEnvelopeHandler(backend, ap2bridge.CheckoutMiddlewareConfig{
+		MerchantSigner:       merchantPriv,
+		MerchantKeyID:        "merch-bench-1",
+		ExpectedMerchantID:   "https://merchant.example",
+		TenantID:             "https://merchant.example",
+		CheckoutSessionStore: store,
+		VerifyOptions:        verify.VerifyOptions{Clock: func() time.Time { return fixedNow }},
+	})
+	if err != nil {
+		b.Fatalf("WrapEnvelopeHandler: %v", err)
+	}
+	env := &transport.OperationEnvelope{
+		Operation: transport.OpCreateCheckout,
+		Session:   session,
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := wrapped.HandleEnvelope(b.Context(), env); err != nil {
+			b.Fatalf("HandleEnvelope: %v", err)
+		}
+	}
+}
+
 func TestVerifyCompletionAndFastPathAllowedSKUsBinding(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1750000000, 0)
@@ -2824,4 +3332,3 @@ func TestVerifyCompletionAndFastPathAllowedSKUsBinding(t *testing.T) {
 		t.Fatal("envelope backend CompleteCheckout must not be invoked when actual checkout SKU violates allowed_skus")
 	}
 }
-
