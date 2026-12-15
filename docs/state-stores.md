@@ -2,29 +2,136 @@
 
 Single-instance Go servers work out of the box with zero external databases using built-in, bounded in-memory defaults.
 
-When running **multiple replicas** behind a load balancer—or when state must survive restarts—plug in shared atomic backends (such as Redis, PostgreSQL, or Cloud Spanner) for the stores below.
+When running **multiple replicas** behind a load balancer—or when state must survive restarts—plug in shared atomic backends (such as Redis, PostgreSQL, or Cloud Spanner) for the stores below and verify them against the reusable contract suites in `ucp/ucpcheck`.
 
 ---
 
 ## The 5 pluggable stores
 
-| Store | Package | What it shares across replicas |
-| --- | --- | --- |
-| `CheckoutSessionStore` | `ucp/transport` | Negotiated session state, AP2 lock status, and checkout digest/total for fast-path verification (~96 bytes per active checkout). |
-| `IdempotencyStore` | `ucp/transport` | In-flight request leases and cached responses keyed by `Idempotency-Key`. |
-| `RedemptionStore` | `ucp/ap2bridge` | Mandate replay protection and cumulative Autonomous budget tracking. |
-| `DeduplicationStore` | `ucp/webhooks` | Webhook event leases so duplicate deliveries are acknowledged once. |
-| `SessionStore` | `ucp/transport/mcp` | `Mcp-Session-Id` ownership and sliding idle timeouts across pods. |
+| Store | Package | Key Scope | What it shares across replicas | Typical Serialized Size |
+| --- | --- | --- | --- | --- |
+| `CheckoutSessionStore` | `ucp/transport` | `(MerchantID, CheckoutID)` | `*negotiate.NegotiatedSession` (`Capabilities`, `CapabilityMap`, `ActiveCapabilities`, `ActiveExtensions`), `AP2Locked`, `CheckoutHash`, `TotalAmount`, `Currency`, `LineItemSKUs`, and `ExpiresAt`. | **~1–2 KB** per active checkout |
+| `IdempotencyStore` | `ucp/transport` | `(MerchantID, AgentScope, Operation, ResourceID, Key)` | In-flight request leases (with fencing `Token`), JCS request hash, and cached responses. | ~0.5–4 KB (depends on cached response body) |
+| `RedemptionStore` | `ucp/ap2bridge` | `(tenantID, JTI \| digest \| openMandateKey)` | Two-phase closed-mandate replay protection and cumulative Autonomous Open Mandate spend ledgers. | ~128–256 bytes per entry |
+| `DeduplicationStore` | `ucp/webhooks` | `(event.MerchantID, eventID)` | Webhook event processing leases (with internal token fencing) and processed-event markers. | ~64–128 bytes per event |
+| `SessionStore` | `ucp/transport/mcp` | `sessionID` (bound to `Owner`) | `Mcp-Session-Id` ownership, protocol version, and sliding idle timeouts across pods. | ~128–256 bytes per session |
+
+> **Capacity planning note for `CheckoutSessionStore`:** Each `CheckoutSessionRecord` embeds `*negotiate.NegotiatedSession` (containing `Capabilities`, `CapabilityMap`, `ActiveCapabilities`, and `ActiveExtensions` alongside checkout digest, total, currency, and line-item SKUs). Budget **~1–2 KB** per active checkout record (plus backend key/index overhead) rather than a minimal hash-only entry.
 
 ---
 
-## What each store implementation must guarantee
+## Required invariants, sentinel errors, and HTTP status codes
 
-* **`transport.CheckoutSessionStore`:** Key by `(MerchantID, CheckoutID)`. Once `AP2Locked` is `true`, reject any update that tries to set it back to `false` (`negotiate.ErrAP2SessionLockViolation`). Delete the entry when the checkout completes or cancels. If sessions can outlive your cache TTL, wire `transport.CheckoutStateResolver` so missing cache entries don't fail closed with `ErrAP2SessionStateUnknown`.
-* **`transport.IdempotencyStore`:** Key by `(MerchantID, AgentScope, Operation, ResourceID, Key)`. Reject requests whose canonical JSON hash differs from the original (`transport.ErrIdempotencyMismatch`), reject concurrent in-flight duplicates (`transport.ErrConflict`), and verify `lease.Token` on `Complete` and `Abort` so an expired worker cannot overwrite a retry.
-* **`ap2bridge.RedemptionStore`:** Use a two-phase `Reserve` → `Commit` / `Release` flow. Atomically block duplicate closed-mandate hashes/JTIs (`ap2bridge.ErrReplayDetected`) and enforce cumulative Autonomous spending limits (`ap2bridge.ErrCumulativeBudgetExceeded`) before committing.
-* **`webhooks.DeduplicationStore`:** Key by `(scope, eventID)`. Return `(nil, false, nil)` once an event is marked processed (returning `200 OK` duplicate ack), and return `webhooks.ErrDeduplicationInFlight` (`503`) while another replica is still processing that event so the sender retries safely.
-* **`mcp.SessionStore`:** Key by `sessionID` bound to `owner`. Return `transport.ErrNotFound` for missing/expired sessions and `transport.ErrUnauthorized` if the caller does not match the recorded owner. Configuring `mcp.SessionStore` (or using the MCP proxy) runs the underlying MCP SDK in stateless mode so requests can hit any pod.
+Every custom backend must return (or wrap with `%w`) the exact sentinel errors below so `transport.HTTPStatusForError`, `ap2bridge.MapVerificationError`, and `webhooks.NewReceiverHandler` map failures to the expected HTTP status codes:
+
+| Store | Sentinel Error | HTTP Status | When to return it |
+| --- | --- | --- | --- |
+| `transport.CheckoutSessionStore` | `transport.ErrInvalidRequest` | `400` | `UpsertAndLock` called with an empty `key.CheckoutID`. |
+| `transport.CheckoutSessionStore` | `negotiate.ErrAP2SessionLockViolation` (`transport.ErrSessionLocked`) | `409` | `UpsertAndLock` attempts to downgrade `AP2Locked` from `true` to `false` on an unexpired record. |
+| `transport.CheckoutSessionStore` | `negotiate.ErrAP2SessionStateUnknown` (`transport.ErrAP2SessionStateUnknown`) | `409` | Returned by `EnvelopeEngine` on cache miss when AP2 cannot be ruled out and no `CheckoutStateResolver` resolves the record. |
+| `transport.CheckoutSessionStore` | `transport.ErrCapacityExceeded` | `503` | Bounded store is full of unexpired AP2-locked entries and refuses to evict them. |
+| `transport.IdempotencyStore` | `transport.ErrIdempotencyMismatch` (wraps `transport.ErrConflict`) | `409` | `Acquire` sees the same 5-tuple key with a different canonical JCS request hash (in-flight or completed). |
+| `transport.IdempotencyStore` | `transport.ErrConflict` | `409` | Concurrent in-flight `Acquire` with matching hash, or `Complete` called with a stale/unknown/already-completed `lease.Token`. |
+| `transport.IdempotencyStore` | `transport.ErrCapacityExceeded` | `503` | Bounded store is full of active in-flight leases and cannot evict a completed or expired entry. |
+| `ap2bridge.RedemptionStore` | `ap2bridge.ErrReplayDetected` | `409` | `Reserve` encounters a duplicate `ClosedCheckoutJTI`, `ClosedPaymentJTI`, `CheckoutMandateHash`, or `PaymentMandateHash` (in-flight or committed) within the same `tenantID`, or a `nil` summary. |
+| `ap2bridge.RedemptionStore` | `ap2bridge.ErrCumulativeBudgetExceeded` | `422` | `Reserve` would cause committed + pending Autonomous spend for `(tenantID, openMandateKey)` to exceed `OpenPaymentMaxAmount`, or currencies mismatch. |
+| `ap2bridge.RedemptionStore` | `ap2bridge.ErrLeaseExpired` | `409` | `Commit` called after the reservation's `leaseTTL` expired or after `Release`. |
+| `ap2bridge.RedemptionStore` | `ap2bridge.ErrCapacityExceeded` | `503` | Bounded table is full of unexpired replay-protection or budget entries (fail closed; never evict unexpired records). |
+| `webhooks.DeduplicationStore` | `webhooks.ErrDeduplicationInFlight` | `503` | Another worker holds an active processing lease for `(scope, eventID)` or the store is full of active in-flight leases so the sender retries safely. |
+| `mcp.SessionStore` | `transport.ErrInvalidRequest` | `400` | `Create` called with an empty `rec.ID`. |
+| `mcp.SessionStore` | `transport.ErrNotFound` | `404` | `ValidateAndTouch` or `Delete` targets an unknown or expired `sessionID`. |
+| `mcp.SessionStore` | `transport.ErrUnauthorized` | `401` | `ValidateAndTouch` or `Delete` caller `owner` does not match the non-empty recorded `rec.Owner`. |
+
+---
+
+## Per-store behavioral guarantees
+
+### 1. `transport.CheckoutSessionStore`
+* **Key scoping:** Always key by `(MerchantID, CheckoutID)`.
+* **AP2 lock monotonicity:** Upgrading `AP2Locked` from `false` to `true` is allowed; downgrading `true` to `false` on an unexpired entry must fail with `negotiate.ErrAP2SessionLockViolation`. Once an entry expires, a new unlocked record may be created.
+* **Priority eviction & fail-closed capacity:** Bounded stores must evict unlocked entries before AP2-locked entries. If all slots hold unexpired AP2-locked records, fail closed with `transport.ErrCapacityExceeded`.
+* **Terminal cleanup:** Delete the entry when the checkout completes or cancels.
+* **Cache-miss recovery & automatic backfill:** If checkouts can outlive your cache TTL, configure `transport.WithCheckoutStateResolver` on `EnvelopeEngine` / `ServiceWrapper` (and optionally `CheckoutMiddlewareConfig.CheckoutStateResolver` for standalone `ap2bridge` wrappers). On a cache miss, `EnvelopeEngine` resolves the record, backfills `CheckoutSessionStore.UpsertAndLock`, and attaches the resolved `*CheckoutSessionRecord` to `transport.CallContext`. `ap2bridge` still fails closed with `verify.ErrMissingCheckoutBinding` (`400`) if the resolver misses or returns a record missing `CheckoutHash` or `Currency`.
+
+### 2. `transport.IdempotencyStore`
+* **Key scoping:** Always key by all five fields `(MerchantID, AgentScope, Operation, ResourceID, Key)`.
+* **Payload hash enforcement:** Compare the RFC 8785 JCS SHA-256 hash on both in-flight and completed records; reject mismatches with `transport.ErrIdempotencyMismatch`.
+* **Expired-lease takeover & token fencing:** If an in-flight lease expires (`now >= lease.ExpiresAt`), a retrying `Acquire` with the matching request hash atomically takes over ownership and mints a **new** `lease.Token`. `Complete` must verify `lease.Token` and `!completed` (returning `transport.ErrConflict` for stale workers). `Abort` must only delete the entry if `!completed && token == lease.Token` so an expired worker cannot release a retry's lease.
+* **Capacity:** Bounded stores may evict completed or expired entries, but if full of active in-flight leases must fail with `transport.ErrCapacityExceeded`.
+
+### 3. `ap2bridge.RedemptionStore`
+* **Key scoping:** Namespace all JTI (`ClosedCheckoutJTI`, `ClosedPaymentJTI`), digest (`CheckoutMandateHash`, `PaymentMandateHash`), and Open Mandate budget ledger entries by `tenantID`.
+* **Two-phase `Reserve` → `Commit` / `Release`:** `Reserve` atomically checks replay tables, cumulative budget (committed + active pending reservations), and table capacity before mutating state. `Commit` promotes entries to mandate retention expiry (mandate `exp` + clock skew, or default TTL) and rejects expired or released leases with `ap2bridge.ErrLeaseExpired`. `Release` rolls back uncommitted JTI/digest entries and pending spend, is idempotent, and is a no-op after `Commit`.
+* **Fail-closed capacity:** Never evict unexpired replay-protection or budget entries; return `ap2bridge.ErrCapacityExceeded` when full.
+
+### 4. `webhooks.DeduplicationStore`
+* **Key scoping:** Key by `(scope, eventID)`. `webhooks.NewReceiverHandler` passes `event.MerchantID` as `scope`.
+* **Duplicate ack vs. in-flight retry:** Once an event is marked processed and unexpired, `TryAcquire` returns `(nil, false, nil)` so the receiver responds with `200 OK` (`"duplicate": true`). While another replica holds an active lease (or when bounded capacity is full of in-flight leases), return `webhooks.ErrDeduplicationInFlight` (`503`) so the webhook sender retries safely.
+* **Lease expiry & token fencing:** After `leaseTTL` elapses, a retrying worker may reclaim `(scope, eventID)` with a new internal lease token. `MarkProcessed` and `Release` must verify the lease token so a slow worker whose lease expired cannot mark a newer worker's in-flight event as processed or release the newer worker's lease.
+
+### 5. `mcp.SessionStore`
+* **Key scoping & owner rules:** Key by `sessionID` bound to `rec.Owner` (typically the verified `UCP-Agent` profile URL). Reject empty `rec.ID` with `transport.ErrInvalidRequest`.
+* **Empty `Owner` handling:** When a session is created with `rec.Owner == ""` (unauthenticated/anonymous session), `ValidateAndTouch` and `Delete` permit any caller `owner`. When `rec.Owner != ""`, both `ValidateAndTouch` and `Delete` must return `transport.ErrUnauthorized` if the caller `owner` does not match.
+* **Sliding idle timeout:** `ValidateAndTouch` checks expiry first (returning `transport.ErrNotFound` for missing or expired sessions) and extends `ExpiresAt` to `now + ttl` on success. Configuring `mcp.SessionStore` (or using the MCP proxy) runs the underlying MCP SDK in stateless mode so requests can hit any pod.
+
+---
+
+## Verifying custom stores with `ucp/ucpcheck`
+
+`ucp/ucpcheck` exports five reusable contract test suites that verify concurrency, deterministic TTL expiry, capacity limits, lease fencing, key scoping, and every sentinel error above. Run them in your CI with `go test -race`:
+
+```go
+package myredisstore_test
+
+import (
+	"testing"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
+	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
+	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
+)
+
+func TestRedisStoreContracts(t *testing.T) {
+	t.Run("CheckoutSessionStore", func(t *testing.T) {
+		ucpcheck.RunCheckoutSessionStoreSuite(t, func(t *testing.T, maxEntries int, defaultTTL time.Duration, clock func() time.Time) transport.CheckoutSessionStore {
+			return NewRedisCheckoutSessionStore(t, maxEntries, defaultTTL, clock)
+		})
+	})
+
+	t.Run("IdempotencyStore", func(t *testing.T) {
+		ucpcheck.RunIdempotencyStoreSuite(t, func(t *testing.T, maxEntries int, clock func() time.Time) transport.IdempotencyStore {
+			return NewRedisIdempotencyStore(t, maxEntries, clock)
+		})
+	})
+
+	t.Run("RedemptionStore", func(t *testing.T) {
+		ucpcheck.RunRedemptionStoreSuite(t, func(t *testing.T, maxEntries int, defaultTTL time.Duration, clock func() time.Time) ap2bridge.RedemptionStore {
+			return NewPostgresRedemptionStore(t, maxEntries, defaultTTL, clock)
+		})
+	})
+
+	t.Run("DeduplicationStore", func(t *testing.T) {
+		ucpcheck.RunDeduplicationStoreSuite(t, func(t *testing.T, maxEntries int, clock func() time.Time) webhooks.DeduplicationStore {
+			return NewRedisDeduplicationStore(t, maxEntries, clock)
+		})
+	})
+
+	t.Run("MCPSessionStore", func(t *testing.T) {
+		ucpcheck.RunMCPSessionStoreSuite(t, func(t *testing.T, maxSessions int, clock func() time.Time) mcp.SessionStore {
+			return NewRedisMCPSessionStore(t, maxSessions, clock)
+		})
+	})
+}
+```
+
+Run with race detection enabled:
+
+```sh
+go test -race -v ./...
+```
 
 ---
 

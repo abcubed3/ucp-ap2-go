@@ -312,6 +312,7 @@ type CallContext struct {
 	Session         *negotiate.NegotiatedSession
 	UCPMeta         *schema.UCPMeta
 	IdempotencyKey  string
+	CheckoutSession *CheckoutSessionRecord
 }
 
 // ContextWithCall attaches call metadata to ctx.

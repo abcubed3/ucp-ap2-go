@@ -183,8 +183,10 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		return nil, err
 	}
 
+	var checkoutRec *CheckoutSessionRecord
 	if isCheckoutLockCheckOp(op) && resID != "" {
-		if err := e.enforceCheckoutSessionLock(spanCtx, merchantID, resID, op, env.RawRequest, session); err != nil {
+		checkoutRec, err = e.enforceCheckoutSessionLock(spanCtx, merchantID, resID, op, env.RawRequest, session)
+		if err != nil {
 			ev.StatusCode = HTTPStatusForError(err)
 			ev.Err = err
 			return nil, err
@@ -205,6 +207,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		Session:         session,
 		UCPMeta:         ucpMeta,
 		IdempotencyKey:  env.Meta.IdempotencyKey,
+		CheckoutSession: checkoutRec,
 	})
 
 	var idemLease *IdempotencyLease
@@ -464,19 +467,26 @@ func (e *EnvelopeEngine) enforceCheckoutSessionLock(
 	op string,
 	rawReq json.RawMessage,
 	session *negotiate.NegotiatedSession,
-) error {
+) (*CheckoutSessionRecord, error) {
 	key := SessionKey{MerchantID: merchantID, CheckoutID: checkoutID}
 	rec, found, err := e.cfg.checkoutSessionStore.Get(ctx, key)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	resolvedFromFallback := false
 	if !found && e.cfg.checkoutStateResolver != nil {
 		rec, found, err = e.cfg.checkoutStateResolver(ctx, key)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		resolvedFromFallback = found
 	}
 	if found {
+		if resolvedFromFallback && e.cfg.checkoutSessionStore != nil {
+			if err := e.cfg.checkoutSessionStore.UpsertAndLock(ctx, key, rec); err != nil {
+				return nil, err
+			}
+		}
 		prev := rec.Session
 		if rec.AP2Locked {
 			if prev == nil {
@@ -487,19 +497,23 @@ func (e *EnvelopeEngine) enforceCheckoutSessionLock(
 				prev = &cp
 			}
 		}
-		return negotiate.EnforceSessionLock(prev, session)
+		if err := negotiate.EnforceSessionLock(prev, session); err != nil {
+			return nil, err
+		}
+		cp := cloneSessionRecord(rec)
+		return &cp, nil
 	}
 
 	// Fail closed on UpdateCheckout and CompleteCheckout cache misses when AP2 is active or present in payload.
 	if op == OpUpdateCheckout || op == OpCompleteCheckout {
 		if rawHasTopLevelKey(rawReq, "ap2") {
-			return fmt.Errorf("%w: prior session lock state unknown for AP2-enabled request", ErrAP2SessionStateUnknown)
+			return nil, fmt.Errorf("%w: prior session lock state unknown for AP2-enabled request", ErrAP2SessionStateUnknown)
 		}
 		if err := negotiate.EnforceSessionLockStrict(nil, false, session); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (e *EnvelopeEngine) processCheckoutResponse(
