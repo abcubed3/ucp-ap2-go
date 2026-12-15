@@ -1874,6 +1874,284 @@ func TestProxyCoverageAndErrorBranches(t *testing.T) {
 	}
 }
 
+func TestMCPProxyPinsEndpointPath(t *testing.T) {
+	t.Parallel()
+
+	const canaryMarker = "INTERNAL_STATUS_CANARY_SECRET"
+
+	fx := newAP2ProxyFixture(t)
+	clock := func() time.Time { return fx.now }
+
+	prof := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"},
+				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
+			},
+		},
+	}
+
+	var internalStatusHits atomic.Int32
+	var lastMCPPath atomic.Value
+
+	upstreamMux := http.NewServeMux()
+	upstreamMux.HandleFunc("/internal-status", func(w http.ResponseWriter, _ *http.Request) {
+		internalStatusHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, canaryMarker)
+	})
+	handleUpstreamMCP := func(w http.ResponseWriter, r *http.Request) {
+		lastMCPPath.Store(r.URL.Path)
+		var req mcp.RPCRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if req.Method == mcp.MethodToolsCall {
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"structuredContent":{"id":"chk_pin_1","status":"incomplete","currency":"USD","totals":[{"type":"total","amount":100}]}}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"protocolVersion":"2025-06-18"}}`)
+	}
+	upstreamMux.HandleFunc("/mcp", handleUpstreamMCP)
+	upstreamMux.HandleFunc("/custom/mcp", handleUpstreamMCP)
+
+	upstream := httptest.NewServer(upstreamMux)
+	t.Cleanup(upstream.Close)
+
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize"}`
+	checkoutBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD"}}}`
+
+	t.Run("root upstream URL pins to /mcp and blocks co-hosted paths", func(t *testing.T) {
+		handler, err := proxy.NewMCPProxyHandler(
+			upstream.URL, // empty path
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithRequireMCPSession(false),
+			proxy.WithRequireSignatures(false),
+			proxy.WithWrapperOptions(transport.WithMerchantProfile(prof), transport.WithRequireUCPAgent(false)),
+		)
+		if err != nil {
+			t.Fatalf("NewMCPProxyHandler: %v", err)
+		}
+		gw := httptest.NewServer(handler)
+		t.Cleanup(gw.Close)
+
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodGet, "/internal-status?probe=canary", ""},
+			{http.MethodPost, "/internal-status", initBody},
+			{http.MethodDelete, "/internal-status", ""},
+			{http.MethodPost, "/mcp/extra", initBody},
+		} {
+			var rdr io.Reader = http.NoBody
+			if tc.body != "" {
+				rdr = strings.NewReader(tc.body)
+			}
+			req, reqErr := http.NewRequestWithContext(t.Context(), tc.method, gw.URL+tc.path, rdr)
+			if reqErr != nil {
+				t.Fatalf("NewRequest(%s %s): %v", tc.method, tc.path, reqErr)
+			}
+			resp, doErr := gw.Client().Do(req)
+			if doErr != nil {
+				t.Fatalf("%s %s: %v", tc.method, tc.path, doErr)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("%s %s status = %d, want 404 (body=%q)", tc.method, tc.path, resp.StatusCode, body)
+			}
+			if bytes.Contains(body, []byte(canaryMarker)) {
+				t.Fatalf("%s %s leaked canary marker from upstream", tc.method, tc.path)
+			}
+		}
+
+		// Passthrough POST /mcp succeeds.
+		reqInit, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.URL+"/mcp", strings.NewReader(initBody))
+		reqInit.Header.Set("Content-Type", "application/json")
+		respInit, err := gw.Client().Do(reqInit)
+		if err != nil {
+			t.Fatalf("POST /mcp (init): %v", err)
+		}
+		_ = respInit.Body.Close()
+		if respInit.StatusCode != http.StatusOK {
+			t.Fatalf("POST /mcp (init) status = %d, want 200", respInit.StatusCode)
+		}
+		if got, _ := lastMCPPath.Load().(string); got != "/mcp" {
+			t.Fatalf("upstream path = %q, want /mcp", got)
+		}
+
+		// HandleEnvelope checkout tools/call on POST /mcp succeeds.
+		reqChk, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.URL+"/mcp", strings.NewReader(checkoutBody))
+		reqChk.Header.Set("Content-Type", "application/json")
+		respChk, err := gw.Client().Do(reqChk)
+		if err != nil {
+			t.Fatalf("POST /mcp (checkout): %v", err)
+		}
+		chkBytes, _ := io.ReadAll(respChk.Body)
+		_ = respChk.Body.Close()
+		if respChk.StatusCode != http.StatusOK || !bytes.Contains(chkBytes, []byte("chk_pin_1")) {
+			t.Fatalf("POST /mcp (checkout) = (%d, %s)", respChk.StatusCode, chkBytes)
+		}
+		if got, _ := lastMCPPath.Load().(string); got != "/mcp" {
+			t.Fatalf("upstream checkout path = %q, want /mcp", got)
+		}
+	})
+
+	t.Run("root upstream URL with WithBasePath(api)", func(t *testing.T) {
+		handler, err := proxy.NewMCPProxyHandler(
+			upstream.URL,
+			proxy.WithBasePath("api"),
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithRequireMCPSession(false),
+			proxy.WithRequireSignatures(false),
+			proxy.WithWrapperOptions(transport.WithMerchantProfile(prof), transport.WithRequireUCPAgent(false)),
+		)
+		if err != nil {
+			t.Fatalf("NewMCPProxyHandler: %v", err)
+		}
+		gw := httptest.NewServer(handler)
+		t.Cleanup(gw.Close)
+
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			req, _ := http.NewRequestWithContext(t.Context(), method, gw.URL+"/api/internal-status", strings.NewReader(initBody))
+			resp, doErr := gw.Client().Do(req)
+			if doErr != nil {
+				t.Fatalf("%s /api/internal-status: %v", method, doErr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("%s /api/internal-status status = %d, want 404", method, resp.StatusCode)
+			}
+		}
+
+		reqOK, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.URL+"/api/mcp", strings.NewReader(initBody))
+		reqOK.Header.Set("Content-Type", "application/json")
+		respOK, err := gw.Client().Do(reqOK)
+		if err != nil {
+			t.Fatalf("POST /api/mcp: %v", err)
+		}
+		_ = respOK.Body.Close()
+		if respOK.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/mcp status = %d, want 200", respOK.StatusCode)
+		}
+		if got, _ := lastMCPPath.Load().(string); got != "/mcp" {
+			t.Fatalf("upstream path = %q, want /mcp", got)
+		}
+	})
+
+	t.Run("WithBasePath(/mcp) preserves signature verification and exact mount", func(t *testing.T) {
+		handler, err := proxy.NewMCPProxyHandler(
+			upstream.URL,
+			proxy.WithBasePath("/mcp"),
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithRequireMCPSession(false),
+			proxy.WithRequireSignatures(true),
+			proxy.WithWrapperOptions(
+				transport.WithMerchantProfile(prof),
+				transport.WithClock(clock),
+				transport.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+					return fx.agentProfA, nil
+				}),
+			),
+		)
+		if err != nil {
+			t.Fatalf("NewMCPProxyHandler: %v", err)
+		}
+		gw := httptest.NewServer(handler)
+		t.Cleanup(gw.Close)
+
+		for _, path := range []string{"/mcp", "/mcp/"} {
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.URL+path, strings.NewReader(initBody))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+			if sErr := signing.SignRequest(req, signing.SignOptions{KeyID: "agent-a-k1", PrivateKey: fx.agentAHTTPPriv, Clock: clock}); sErr != nil {
+				t.Fatalf("SignRequest(%s): %v", path, sErr)
+			}
+			resp, doErr := gw.Client().Do(req)
+			if doErr != nil {
+				t.Fatalf("POST %s: %v", path, doErr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("signed POST %s status = %d, want 200", path, resp.StatusCode)
+			}
+			if got, _ := lastMCPPath.Load().(string); got != "/mcp" {
+				t.Fatalf("upstream path for %s = %q, want /mcp", path, got)
+			}
+		}
+
+		reqBad, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.URL+"/mcp/internal-status", strings.NewReader(initBody))
+		respBad, err := gw.Client().Do(reqBad)
+		if err != nil {
+			t.Fatalf("POST /mcp/internal-status: %v", err)
+		}
+		_ = respBad.Body.Close()
+		if respBad.StatusCode != http.StatusNotFound {
+			t.Fatalf("POST /mcp/internal-status status = %d, want 404", respBad.StatusCode)
+		}
+	})
+
+	t.Run("explicit custom upstream path pins strictly to configured path", func(t *testing.T) {
+		handler, err := proxy.NewMCPProxyHandler(
+			upstream.URL+"/custom/mcp",
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithRequireMCPSession(false),
+			proxy.WithRequireSignatures(false),
+			proxy.WithWrapperOptions(transport.WithMerchantProfile(prof), transport.WithRequireUCPAgent(false)),
+		)
+		if err != nil {
+			t.Fatalf("NewMCPProxyHandler: %v", err)
+		}
+		gw := httptest.NewServer(handler)
+		t.Cleanup(gw.Close)
+
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/internal-status"},
+			{http.MethodPost, "/mcp"},
+		} {
+			req, _ := http.NewRequestWithContext(t.Context(), tc.method, gw.URL+tc.path, strings.NewReader(initBody))
+			resp, doErr := gw.Client().Do(req)
+			if doErr != nil {
+				t.Fatalf("%s %s: %v", tc.method, tc.path, doErr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("%s %s status = %d, want 404", tc.method, tc.path, resp.StatusCode)
+			}
+		}
+
+		for _, path := range []string{"/custom/mcp", "/"} {
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.URL+path, strings.NewReader(initBody))
+			req.Header.Set("Content-Type", "application/json")
+			resp, doErr := gw.Client().Do(req)
+			if doErr != nil {
+				t.Fatalf("POST %s: %v", path, doErr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("POST %s status = %d, want 200", path, resp.StatusCode)
+			}
+			if got, _ := lastMCPPath.Load().(string); got != "/custom/mcp" {
+				t.Fatalf("upstream path for %s = %q, want /custom/mcp", path, got)
+			}
+		}
+	})
+
+	if hits := internalStatusHits.Load(); hits != 0 {
+		t.Fatalf("upstream /internal-status was called %d times, want 0", hits)
+	}
+}
+
 func TestMCPProxySessionIsolationAcrossMultiAgentKeyResolver(t *testing.T) {
 	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
