@@ -3,11 +3,11 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/verify-standalone.sh [--write-proxy-dir <dir>] [--version <semver>]
+Usage: ./scripts/verify-standalone.sh [--write-proxy-dir <dir>] [--version <semver>] [--check-docs]
 
-Verifies standalone (GOWORK=off) module isolation, dependency hygiene, builds,
-and tests for ./ap2, ./ucp, and ./otel using an ephemeral stdlib-only GOPROXY
-file archive.
+Verifies standalone (GOWORK=off) module isolation, dependency hygiene, docs and
+GoDoc drift guards, builds, and tests for ./ap2, ./ucp, ./otel, and ./examples
+using an ephemeral stdlib-only GOPROXY file archive.
 
 Options:
   --write-proxy-dir <dir>  Populate <dir> with local GOPROXY @v archives for
@@ -16,11 +16,14 @@ Options:
   --version <semver>       Module version to publish into the local proxy
                            archive (defaults to ./VERSION, pinned ucp/go.mod
                            ap2 version, or v0.1.0).
+  --check-docs             Run only README/examples version sync, GoDoc
+                           Example* coverage, and doc.go link checks, then exit.
   -h, --help               Show this help message.
 EOF
 }
 
 WRITE_PROXY_DIR=""
+CHECK_DOCS_ONLY=0
 VERSION="${STANDALONE_VERSION:-}"
 
 while [ "$#" -gt 0 ]; do
@@ -57,6 +60,10 @@ while [ "$#" -gt 0 ]; do
       fi
       shift
       ;;
+    --check-docs)
+      CHECK_DOCS_ONLY=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -74,6 +81,10 @@ cd "$ROOT_DIR"
 
 GO_VERSION="$(awk '/^go[[:space:]]+/ { print $2; exit }' go.work 2>/dev/null || true)"
 GO_VERSION="${GO_VERSION:-1.27}"
+GO_BIN="$(go env GOROOT)/bin/go"
+if [ ! -x "$GO_BIN" ]; then
+  GO_BIN="go"
+fi
 
 if [ -z "$VERSION" ] && [ -f VERSION ]; then
   VERSION="$(tr -d '[:space:]' < VERSION)"
@@ -310,7 +321,7 @@ run_mkproxy() {
   generate_mkproxy
   (
     cd "$WORK_TMP/mkproxy"
-    GOWORK=off GOPROXY=off GOSUMDB=off go run . \
+    GOTOOLCHAIN=local GOWORK=off GOPROXY=off GOSUMDB=off "$GO_BIN" run . \
       -out "$target_dir" \
       -version "$PROXY_VERSIONS" \
       "$ROOT_DIR/ap2" \
@@ -373,10 +384,439 @@ assert_module_hygiene() {
   fi
 }
 
+assert_readme_and_examples_versions() {
+  echo "=== Checking README and examples/go.mod version alignment (${VERSION}) ==="
+  local ver_no_v="${VERSION#v}"
+  local fail=0
+
+  check_contains() {
+    local file="$1"
+    local expected="$2"
+    if ! grep -Fq -- "$expected" "$file"; then
+      echo "ERROR: ${file} must contain '${expected}' (matching VERSION=${VERSION})" >&2
+      fail=1
+    fi
+  }
+
+  check_contains "README.md" "go get github.com/abcubed3/ucp-ap2-go/ap2@${VERSION}"
+  check_contains "README.md" "go get github.com/abcubed3/ucp-ap2-go/ucp@${VERSION}"
+  check_contains "README.md" "go get github.com/abcubed3/ucp-ap2-go/otel@${VERSION}"
+  check_contains "ap2/README.md" "go get github.com/abcubed3/ucp-ap2-go/ap2@${VERSION}"
+  check_contains "ucp/README.md" "go get github.com/abcubed3/ucp-ap2-go/ucp@${VERSION}"
+  check_contains "ucp/README.md" "github.com/abcubed3/ucp-ap2-go/ap2 ${VERSION}"
+  check_contains "otel/README.md" "go get github.com/abcubed3/ucp-ap2-go/otel@${VERSION}"
+  check_contains "otel/README.md" "ap2otel.WithInstrumentationVersion(\"${ver_no_v}\")"
+  check_contains "otel/README.md" "ucpotel.WithInstrumentationVersion(\"${ver_no_v}\")"
+
+  for mod in ap2 ucp otel; do
+    if ! awk -v pkg="github.com/abcubed3/ucp-ap2-go/${mod}" -v ver="$VERSION" '
+      $0 !~ /=>/ && $1 == pkg && $2 == ver { found = 1 }
+      END { exit(found ? 0 : 1) }
+    ' examples/go.mod; then
+      echo "ERROR: examples/go.mod must require github.com/abcubed3/ucp-ap2-go/${mod} ${VERSION}" >&2
+      fail=1
+    fi
+  done
+
+  for readme in README.md ap2/README.md ucp/README.md otel/README.md; do
+    local mismatched
+    mismatched="$(grep -Eo 'github\.com/abcubed3/ucp-ap2-go/(ap2|ucp|otel)@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' "$readme" | grep -Fv "@${VERSION}" || true)"
+    if [ -n "$mismatched" ]; then
+      echo "ERROR: ${readme} contains mismatched module version tag(s) (expected ${VERSION}):" >&2
+      echo "$mismatched" >&2
+      fail=1
+    fi
+  done
+
+  if [ "$fail" -ne 0 ]; then
+    exit 1
+  fi
+}
+
+assert_godoc_examples_and_links() {
+  echo "=== Checking GoDoc Example* coverage and doc.go links ==="
+  local doccheck_dir="$WORK_TMP/doccheck"
+  mkdir -p "$doccheck_dir"
+
+  cat >"$doccheck_dir/go.mod" <<EOF
+module doccheck
+
+go ${GO_VERSION}
+EOF
+
+  cat >"$doccheck_dir/main.go" <<'EOF'
+package main
+
+import (
+	"fmt"
+	"go/ast"
+	"go/doc/comment"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const repoModuleRoot = "github.com/abcubed3/ucp-ap2-go"
+
+var (
+	outputCommentRe  = regexp.MustCompile(`(?i)^//\s*(unordered\s+)?output:`)
+	unresolvedLinkRe = regexp.MustCompile(`\[([A-Za-z_][A-Za-z0-9_./-]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\]`)
+)
+
+type pkgInfo struct {
+	importPath string
+	dir        string
+	symbols    map[string]bool // "Name" or "Recv.Name"
+	imports    map[string]string
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: doccheck <repo-root>")
+		os.Exit(2)
+	}
+	root := os.Args[1]
+
+	pkgs, err := indexPackages(root, []string{"ap2", "ucp", "otel"})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "doccheck: index packages: %v\n", err)
+		os.Exit(1)
+	}
+
+	var failures []string
+
+	// 1. Verify every non-internal public package in ap2 and ucp defines at least one runnable Example*.
+	var sortedPaths []string
+	for ip := range pkgs {
+		sortedPaths = append(sortedPaths, ip)
+	}
+	sort.Strings(sortedPaths)
+
+	for _, ip := range sortedPaths {
+		info := pkgs[ip]
+		if !strings.HasPrefix(ip, repoModuleRoot+"/ap2") && !strings.HasPrefix(ip, repoModuleRoot+"/ucp") {
+			continue
+		}
+		if hasInternalSegment(ip) {
+			continue
+		}
+		ok, err := hasRunnableExample(info.dir)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("example scan %s: %v", ip, err))
+			continue
+		}
+		if !ok {
+			failures = append(failures, fmt.Sprintf("missing runnable Example* test with // Output: in public package %s", ip))
+		}
+	}
+
+	// 2. Verify all doc.go files across ap2, ucp, and otel have no unresolved bracketed links.
+	for _, ip := range sortedPaths {
+		info := pkgs[ip]
+		docFile := filepath.Join(info.dir, "doc.go")
+		if _, err := os.Stat(docFile); err != nil {
+			continue
+		}
+		docFailures, err := checkDocFile(docFile, info, pkgs)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("doc check %s: %v", docFile, err))
+			continue
+		}
+		failures = append(failures, docFailures...)
+	}
+
+	if len(failures) > 0 {
+		for _, f := range failures {
+			fmt.Fprintf(os.Stderr, "ERROR: %s\n", f)
+		}
+		os.Exit(1)
+	}
+}
+
+func hasInternalSegment(importPath string) bool {
+	for seg := range strings.SplitSeq(importPath, "/") {
+		if seg == "internal" {
+			return true
+		}
+	}
+	return false
+}
+
+func indexPackages(root string, modules []string) (map[string]*pkgInfo, error) {
+	pkgs := make(map[string]*pkgInfo)
+	fset := token.NewFileSet()
+
+	for _, mod := range modules {
+		modDir := filepath.Join(root, mod)
+		err := filepath.WalkDir(modDir, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if !d.IsDir() {
+				return nil
+			}
+			name := d.Name()
+			if name == ".git" || name == "testdata" {
+				return filepath.SkipDir
+			}
+
+			entries, err := os.ReadDir(p)
+			if err != nil {
+				return err
+			}
+			var goFiles []string
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				n := e.Name()
+				if strings.HasSuffix(n, ".go") && !strings.HasSuffix(n, "_test.go") {
+					goFiles = append(goFiles, filepath.Join(p, n))
+				}
+			}
+			if len(goFiles) == 0 {
+				return nil
+			}
+
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				return err
+			}
+			importPath := repoModuleRoot + "/" + filepath.ToSlash(rel)
+			info := &pkgInfo{
+				importPath: importPath,
+				dir:        p,
+				symbols:    make(map[string]bool),
+				imports:    make(map[string]string),
+			}
+
+			for _, gf := range goFiles {
+				f, err := parser.ParseFile(fset, gf, nil, 0)
+				if err != nil {
+					return fmt.Errorf("parse %s: %w", gf, err)
+				}
+				for _, imp := range f.Imports {
+					ip, err := strconv.Unquote(imp.Path.Value)
+					if err != nil {
+						continue
+					}
+					var alias string
+					if imp.Name != nil {
+						alias = imp.Name.Name
+					} else {
+						alias = path.Base(ip)
+					}
+					if alias != "" && alias != "_" && alias != "." {
+						info.imports[alias] = ip
+					}
+				}
+				collectSymbols(f, info.symbols)
+			}
+
+			pkgs[importPath] = info
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return pkgs, nil
+}
+
+func collectSymbols(f *ast.File, syms map[string]bool) {
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Recv == nil {
+				syms[d.Name.Name] = true
+			} else if recv := recvTypeName(d.Recv); recv != "" {
+				syms[recv+"."+d.Name.Name] = true
+			}
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				switch s := spec.(type) {
+				case *ast.TypeSpec:
+					syms[s.Name.Name] = true
+					if st, ok := s.Type.(*ast.StructType); ok && st.Fields != nil {
+						for _, field := range st.Fields.List {
+							for _, fn := range field.Names {
+								syms[s.Name.Name+"."+fn.Name] = true
+							}
+						}
+					}
+					if it, ok := s.Type.(*ast.InterfaceType); ok && it.Methods != nil {
+						for _, m := range it.Methods.List {
+							for _, mn := range m.Names {
+								syms[s.Name.Name+"."+mn.Name] = true
+							}
+						}
+					}
+				case *ast.ValueSpec:
+					for _, n := range s.Names {
+						syms[n.Name] = true
+					}
+				}
+			}
+		}
+	}
+}
+
+func recvTypeName(fl *ast.FieldList) string {
+	if fl == nil || len(fl.List) == 0 {
+		return ""
+	}
+	expr := fl.List[0].Type
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	if idx, ok := expr.(*ast.IndexExpr); ok {
+		expr = idx.X
+	}
+	if idxList, ok := expr.(*ast.IndexListExpr); ok {
+		expr = idxList.X
+	}
+	if ident, ok := expr.(*ast.Ident); ok {
+		return ident.Name
+	}
+	return ""
+}
+
+func hasRunnableExample(dir string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	fset := token.NewFileSet()
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(dir, e.Name()), nil, parser.ParseComments)
+		if err != nil {
+			return false, err
+		}
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Body == nil || !strings.HasPrefix(fn.Name.Name, "Example") {
+				continue
+			}
+			for _, cg := range f.Comments {
+				if cg.Pos() < fn.Body.Pos() || cg.End() > fn.Body.End() {
+					continue
+				}
+				for _, c := range cg.List {
+					if outputCommentRe.MatchString(c.Text) {
+						return true, nil
+					}
+				}
+			}
+		}
+	}
+	return false, nil
+}
+
+func checkDocFile(docFile string, info *pkgInfo, pkgs map[string]*pkgInfo) ([]string, error) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, docFile, nil, parser.ParseComments)
+	if err != nil {
+		return nil, err
+	}
+	if f.Doc == nil {
+		return nil, nil
+	}
+
+	var p comment.Parser
+	p.LookupPackage = func(name string) (string, bool) {
+		ip, ok := info.imports[name]
+		return ip, ok
+	}
+	p.LookupSym = func(recv, name string) bool {
+		if recv != "" {
+			return info.symbols[recv+"."+name]
+		}
+		return info.symbols[name]
+	}
+
+	doc := p.Parse(f.Doc.Text())
+	var failures []string
+
+	var checkText func(texts []comment.Text)
+	checkText = func(texts []comment.Text) {
+		for _, t := range texts {
+			switch v := t.(type) {
+			case comment.Plain:
+				for _, m := range unresolvedLinkRe.FindAllStringSubmatch(string(v), -1) {
+					failures = append(failures, fmt.Sprintf("%s: unresolved bracketed doc link [%s]", docFile, m[1]))
+				}
+			case *comment.DocLink:
+				if v.ImportPath != "" && strings.HasPrefix(v.ImportPath, repoModuleRoot+"/") {
+					target, ok := pkgs[v.ImportPath]
+					if !ok {
+						failures = append(failures, fmt.Sprintf("%s: doc link references unknown package %q", docFile, v.ImportPath))
+						continue
+					}
+					if v.Name != "" {
+						key := v.Name
+						if v.Recv != "" {
+							key = v.Recv + "." + v.Name
+						}
+						if !target.symbols[key] {
+							failures = append(failures, fmt.Sprintf("%s: doc link references unknown symbol %s.%s", docFile, v.ImportPath, key))
+						}
+					}
+				}
+			case *comment.Link:
+				checkText(v.Text)
+			}
+		}
+	}
+
+	var checkBlocks func(blocks []comment.Block)
+	checkBlocks = func(blocks []comment.Block) {
+		for _, b := range blocks {
+			switch v := b.(type) {
+			case *comment.Paragraph:
+				checkText(v.Text)
+			case *comment.Heading:
+				checkText(v.Text)
+			case *comment.List:
+				for _, item := range v.Items {
+					checkBlocks(item.Content)
+				}
+			}
+		}
+	}
+
+	checkBlocks(doc.Content)
+	return failures, nil
+}
+EOF
+
+  (
+    cd "$doccheck_dir"
+    GOTOOLCHAIN=local GOWORK=off GOPROXY=off GOSUMDB=off "$GO_BIN" run . "$ROOT_DIR"
+  )
+}
+
 if [ -n "$WRITE_PROXY_DIR" ]; then
   ABS_PROXY_DIR="$(mkdir -p "$WRITE_PROXY_DIR" && cd "$WRITE_PROXY_DIR" && pwd)"
   run_mkproxy "$ABS_PROXY_DIR"
   echo "Wrote standalone GOPROXY archive (${VERSION}) to ${ABS_PROXY_DIR}"
+  exit 0
+fi
+
+assert_readme_and_examples_versions
+assert_godoc_examples_and_links
+
+if [ "$CHECK_DOCS_ONLY" -eq 1 ]; then
+  echo "=== All docs and GoDoc checks passed ==="
   exit 0
 fi
 
@@ -413,12 +853,13 @@ for mod in ap2 ucp otel; do
     fi
 
     CGO_ENABLED=0 \
+    GOTOOLCHAIN=local \
     GOWORK=off \
     GOSUMDB=off \
     GOPROXY="$PROXY_CHAIN" \
     GOMODCACHE="$ISOLATED_GOMODCACHE" \
     GOFLAGS="-modcacherw" \
-    go test -mod=mod ./...
+    "$GO_BIN" test -mod=mod ./...
 
     if ! cmp -s "$ROOT_DIR/$mod/go.mod" "$SCRATCH_ROOT/$mod/go.mod"; then
       echo "ERROR: standalone test modified ${mod}/go.mod (run go mod tidy)" >&2
@@ -426,13 +867,44 @@ for mod in ap2 ucp otel; do
     fi
 
     CGO_ENABLED=0 \
+    GOTOOLCHAIN=local \
     GOWORK=off \
     GOSUMDB=off \
     GOPROXY="$PROXY_CHAIN" \
     GOMODCACHE="$ISOLATED_GOMODCACHE" \
     GOFLAGS="-modcacherw" \
-    go list -m all
+    "$GO_BIN" list -m all
   )
 done
+
+echo "=== Verifying standalone examples (GOWORK=off) ==="
+cp -R "$ROOT_DIR/examples" "$SCRATCH_ROOT/examples"
+rm -rf "$SCRATCH_ROOT/examples/.git"
+
+(
+  cd "$SCRATCH_ROOT/examples"
+  CGO_ENABLED=0 \
+  GOTOOLCHAIN=local \
+  GOWORK=off \
+  GOSUMDB=off \
+  GOPROXY="$PROXY_CHAIN" \
+  GOMODCACHE="$ISOLATED_GOMODCACHE" \
+  GOFLAGS="-modcacherw" \
+  "$GO_BIN" build -mod=readonly ./...
+
+  CGO_ENABLED=0 \
+  GOTOOLCHAIN=local \
+  GOWORK=off \
+  GOSUMDB=off \
+  GOPROXY="$PROXY_CHAIN" \
+  GOMODCACHE="$ISOLATED_GOMODCACHE" \
+  GOFLAGS="-modcacherw" \
+  "$GO_BIN" test -mod=readonly ./...
+
+  if ! cmp -s "$ROOT_DIR/examples/go.mod" "$SCRATCH_ROOT/examples/go.mod"; then
+    echo "ERROR: standalone build/test modified examples/go.mod (run go mod tidy)" >&2
+    exit 1
+  fi
+)
 
 echo "=== All standalone module checks passed ==="

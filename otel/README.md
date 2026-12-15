@@ -9,7 +9,7 @@ OpenTelemetry tracing, metrics, and W3C Trace Context propagation adapters for `
 `otel` is released in **lockstep semver** with `ucp`:
 
 ```sh
-go get github.com/abcubed3/ucp-ap2-go/otel@v0.1.0
+go get github.com/abcubed3/ucp-ap2-go/otel@v0.1.3
 ```
 
 ## Zero-`otel/sdk` Dependency Guarantee
@@ -49,7 +49,7 @@ func wireObservability(tp *sdktrace.TracerProvider, mp *sdkmetric.MeterProvider)
 	ap2Obs := ap2otel.NewObserver(
 		ap2otel.WithTracerProvider(tp),
 		ap2otel.WithMeterProvider(mp),
-		ap2otel.WithInstrumentationVersion("0.1.0"),
+		ap2otel.WithInstrumentationVersion("0.1.3"),
 	)
 
 	ucpHook := ucpotel.NewHook(
@@ -59,7 +59,7 @@ func wireObservability(tp *sdktrace.TracerProvider, mp *sdkmetric.MeterProvider)
 			propagation.TraceContext{},
 			propagation.Baggage{},
 		)),
-		ucpotel.WithInstrumentationVersion("0.1.0"),
+		ucpotel.WithInstrumentationVersion("0.1.3"),
 	)
 
 	fetcher := discovery.NewFetcher(discovery.WithTelemetryHook(ucpHook))

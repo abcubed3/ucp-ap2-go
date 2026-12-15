@@ -17,8 +17,9 @@
 // [VerifyCompletion] enforces UCP AP2 session locking, verifies Direct or
 // Autonomous mandate chains (using either canonicalized checkout JSON or the
 // [CompletionInput.ExpectedCheckoutDigest] + [CompletionInput.ExpectedTotal]
-// fast-path), and emits active spans and structured [AP2BridgeEvent] telemetry
-// via [ucptelemetry.StartAP2Bridge].
+// fast-path), and emits active spans and structured
+// [github.com/abcubed3/ucp-ap2-go/ucp/telemetry.AP2BridgeEvent] telemetry via
+// [ucptelemetry.StartAP2Bridge].
 //
 // [RedemptionStore] and [RedemptionLease] coordinate atomic two-phase anti-replay
 // and cumulative autonomous spend reservations across concurrent requests and

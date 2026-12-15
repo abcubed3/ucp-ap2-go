@@ -11,7 +11,7 @@ Initial open-source release of `ucp-ap2-go` targeting Go `1.27+`, **UCP `2026-08
 ### Module Layout
 
 - `github.com/abcubed3/ucp-ap2-go/ap2` (`ap2/v0.1.3`): Standalone, stdlib-only AP2 `v0.2` SDK.
-- `github.com/abcubed3/ucp-ap2-go/ucp` (`ucp/v0.1.3`): UCP `2026-08-25` SDK (including consolidated `ucp/ap2bridge` and `ucp/transport/proxy`), requiring `ap2 v0.1.0` and `github.com/modelcontextprotocol/go-sdk`.
+- `github.com/abcubed3/ucp-ap2-go/ucp` (`ucp/v0.1.3`): UCP `2026-08-25` SDK (including consolidated `ucp/ap2bridge` and `ucp/transport/proxy`), requiring `ap2 v0.1.3` and `github.com/modelcontextprotocol/go-sdk`.
 - `github.com/abcubed3/ucp-ap2-go/otel` (`otel/v0.1.3`): Lockstep OpenTelemetry companion module (`ap2otel`, `ucpotel`) depending only on OpenTelemetry APIs (`trace`, `metric`, `propagation`) with zero `go.opentelemetry.io/otel/sdk` runtime dependency.
 - `examples` (untagged workspace module): Runnable localhost merchant, agent, standalone AP2 CLI demos, and `otel/sdk` end-to-end integration tests.
 

@@ -64,5 +64,11 @@ jobs:
           (cd ap2 && go test -run=^$ -fuzz=^FuzzVerifyChain$ -fuzztime=15s ./verify)
           (cd ucp && go test -run=^$ -fuzz=^FuzzVerifyHTTPSignature$ -fuzztime=15s ./signing)
 
+      - name: Verify docs, GoDoc examples, and standalone examples (GOWORK=off)
+        run: |
+          set -euo pipefail
+          ./scripts/verify-standalone.sh --check-docs
+          (cd examples && GOWORK=off go build -mod=readonly ./... && GOWORK=off go test -mod=readonly ./...)
+
       - name: Verify standalone modules and invariants
         run: ./scripts/verify-standalone.sh

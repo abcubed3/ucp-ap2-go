@@ -78,8 +78,18 @@ tasks:
           printf '  %-8s %s\n' "${mod}:" "${latest:-(none)}"
         done
 
+  version:sync:
+    desc: Sync READMEs and examples/go.mod to VERSION (usage: task version:sync [VERSION=v0.1.3])
+    env:
+      VERSION: '{{.VERSION}}'
+    cmds:
+      - task: _validate:version
+        vars:
+          VERSION: '{{.VERSION}}'
+      - ./scripts/sync-version.sh "$VERSION"
+
   version:set:
-    desc: 'Write semver VERSION to ./VERSION (usage: task version:set VERSION=v0.1.2)'
+    desc: 'Write semver VERSION to ./VERSION and sync READMEs/examples (usage: task version:set VERSION=v0.1.2)'
     env:
       VERSION: '{{.VERSION}}'
     cmds:
@@ -88,6 +98,7 @@ tasks:
           VERSION: '{{.VERSION}}'
       - |
         printf '%s\n' "$VERSION" > VERSION
+        ./scripts/sync-version.sh "$VERSION"
         echo "Set VERSION to ${VERSION}"
 
   version:bump:
@@ -164,6 +175,7 @@ tasks:
           echo "(dry run; VERSION file not modified)"
         else
           printf '%s\n' "$next" > VERSION
+          ./scripts/sync-version.sh "$next"
         fi
 
   tag:list:
@@ -448,18 +460,20 @@ tasks:
           exit 0
         fi
 
+        ./scripts/sync-version.sh "$next_ver"
+        (cd examples && GOWORK=off go mod tidy)
         task changelog:add VERSION="$next_ver"
         task release:verify
 
         if [ "$INPUT_COMMIT" = "true" ]; then
-          git add VERSION CHANGELOG.md
-          if ! git diff --cached --quiet -- VERSION CHANGELOG.md; then
+          git add VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum
+          if ! git diff --cached --quiet -- VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum; then
             git commit -m "chore(release): prepare ${next_ver}"
           else
-            echo "No changes in VERSION or CHANGELOG.md to commit."
+            echo "No release preparation changes to commit."
           fi
         else
-          echo "Prepared ${next_ver}. Review CHANGELOG.md, commit VERSION and CHANGELOG.md (or re-run with COMMIT=true), then run 'task release:publish' or 'task release:workflow'."
+          echo "Prepared ${next_ver}. Review CHANGELOG.md, READMEs, and examples/go.mod, commit changes (or re-run with COMMIT=true), then run 'task release:publish' or 'task release:workflow'."
         fi
 
   release:verify:
