@@ -83,6 +83,7 @@ type VerifiedSummary struct {
 	PaymentMandateHash      string
 	OpenCheckoutMandateHash string
 	OpenPaymentMandateHash  string
+	OpenPaymentIssuerHash   string
 	Total                   mandate.Money
 	Amount                  mandate.Money
 	Instrument              mandate.PaymentInstrument
@@ -280,6 +281,8 @@ func VerifyAutonomousContext(ctx context.Context, input AutonomousInput, opts Ve
 		!equalDigest(closedPayment.OpenPaymentMandateHash, openPaymentHash) {
 		return nil, fmt.Errorf("%w: closed payment open_payment_mandate_hash missing or mismatched", ErrPaymentBindingMismatch)
 	}
+	openPaymentIssuerJWT, _, _ := strings.Cut(input.OpenPaymentVDC, "~")
+	openPaymentIssuerHash := vdc.DigestToken(openPaymentIssuerJWT)
 
 	if err := verifyCheckoutAndPaymentBinding(
 		input.CheckoutPayload,
@@ -310,6 +313,7 @@ func VerifyAutonomousContext(ctx context.Context, input AutonomousInput, opts Ve
 		PaymentMandateHash:      vdc.DigestToken(input.ClosedPaymentVDC),
 		OpenCheckoutMandateHash: openCheckoutHash,
 		OpenPaymentMandateHash:  openPaymentHash,
+		OpenPaymentIssuerHash:   openPaymentIssuerHash,
 		Total:                   closedCheckout.Total,
 		Amount:                  closedPayment.Amount,
 		Instrument:              closedPayment.Instrument,

@@ -873,7 +873,7 @@ func (g *RedemptionGuard) Reserve(ctx context.Context, tenantID string, summary 
 		return nil, fmt.Errorf("%w: duplicate payment mandate digest", ErrReplayDetected)
 	}
 
-	openKey := cmp.Or(summary.OpenPaymentMandateHash, summary.OpenPaymentJTI, summary.OpenPaymentMandateID)
+	openKey := cmp.Or(summary.OpenPaymentIssuerHash, summary.OpenPaymentJTI, summary.OpenPaymentMandateID)
 	oKey := redemptionKey{tenantID: tenantID, id: openKey}
 
 	var curLedger openBudgetLedger
