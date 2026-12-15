@@ -146,7 +146,7 @@ func IssueSDJWT(signer crypto.Signer, claims map[string]any, opts IssueOptions) 
 	var disclosures []string
 	var digests []string
 	for _, claimName := range opts.SelectivelyDisclose {
-		if claimName == "" || claimName == "_sd" || claimName == "_sd_alg" || claimName == "..." {
+		if isDisallowedDisclosureClaim(claimName) {
 			return "", fmt.Errorf("%w: cannot selectively disclose reserved claim %q", ErrDisclosureTampered, claimName)
 		}
 		val, exists := payload[claimName]
@@ -468,16 +468,16 @@ func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, e
 		return nil, fmt.Errorf("%w: decoding JWT claims: %w", ErrSignatureInvalid, err)
 	}
 
+	disclosed, unresolvedCount, err := resolveDisclosures(claims, parts[1:len(parts)-1])
+	if err != nil {
+		return nil, err
+	}
+
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now()
 	}
 	if err := validateJWTTimes(claims, now, opts.ClockSkew, opts.RequireExpiration); err != nil {
-		return nil, err
-	}
-
-	disclosed, unresolvedCount, err := resolveDisclosures(claims, parts[1:len(parts)-1])
-	if err != nil {
 		return nil, err
 	}
 
@@ -712,10 +712,22 @@ func decodeDisclosure(enc string) (string, string, any, error) {
 		return "", "", nil, fmt.Errorf("%w: disclosure salt must be a non-empty string", ErrDisclosureTampered)
 	}
 	claimName, ok := arr[1].(string)
-	if !ok || claimName == "" || claimName == "_sd" || claimName == "_sd_alg" || claimName == "..." {
+	if !ok || isDisallowedDisclosureClaim(claimName) {
 		return "", "", nil, fmt.Errorf("%w: invalid disclosed claim name %v", ErrDisclosureTampered, arr[1])
 	}
 	return salt, claimName, arr[2], nil
+}
+
+// isDisallowedDisclosureClaim reports whether claimName is forbidden from
+// selective disclosure per RFC 9901 Section 9.8 (validity, issuer, and key
+// binding claims) or SD-JWT structural claim rules.
+func isDisallowedDisclosureClaim(claimName string) bool {
+	switch claimName {
+	case "", "_sd", "_sd_alg", "...", "exp", "nbf", "iat", "iss", "cnf":
+		return true
+	default:
+		return false
+	}
 }
 
 func extractCNF(claims map[string]any) (*JWK, error) {

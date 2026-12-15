@@ -920,6 +920,134 @@ func TestJWKAndJWSErrorPaths(t *testing.T) {
 	}
 }
 
+func TestSDJWTRejectsSelectivelyDisclosedTimeAndValidityClaims(t *testing.T) {
+	t.Parallel()
+
+	issuerPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(issuer): %v", err)
+	}
+	holderJWK, err := vdc.JWKFromPublicKey(&issuerPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey(): %v", err)
+	}
+
+	// 1. IssueSDJWT must reject selective disclosure of validity/issuer/cnf claims (RFC 9901 Section 9.8).
+	for _, claimName := range []string{"exp", "nbf", "iat", "iss", "cnf", "_sd", "_sd_alg", "...", ""} {
+		t.Run("IssueRejects_"+claimName, func(t *testing.T) {
+			t.Parallel()
+			_, err := vdc.IssueSDJWT(issuerPriv, map[string]any{
+				"sub": "user-sd-test",
+				"exp": int64(1000),
+				"nbf": int64(9000),
+				"iat": int64(500),
+				"iss": "https://issuer.example",
+			}, vdc.IssueOptions{
+				CNF:                 holderJWK,
+				SelectivelyDisclose: []string{claimName},
+			})
+			if !errors.Is(err, vdc.ErrDisclosureTampered) {
+				t.Fatalf("IssueSDJWT(SelectivelyDisclose=[%q]): got %v, want ErrDisclosureTampered", claimName, err)
+			}
+		})
+	}
+
+	// Helper to craft an externally issued SD-JWT bypassing IssueSDJWT checks.
+	craftExternalSDJWT := func(t *testing.T, baseClaims, disclosedClaims map[string]any, includeDisclosures bool) string {
+		t.Helper()
+		payload := make(map[string]any, len(baseClaims)+2)
+		for k, v := range baseClaims {
+			payload[k] = v
+		}
+		var disclosures []string
+		var digests []string
+		for k, v := range disclosedClaims {
+			discRaw, err := json.Marshal([]any{"salt-" + k, k, v})
+			if err != nil {
+				t.Fatalf("marshal disclosure %q: %v", k, err)
+			}
+			encDisc := base64.RawURLEncoding.EncodeToString(discRaw)
+			disclosures = append(disclosures, encDisc)
+			digests = append(digests, vdc.DigestToken(encDisc))
+		}
+		payload["_sd_alg"] = vdc.HashAlgSHA256
+		payload["_sd"] = digests
+		rawPayload, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		issuerJWS, err := vdc.SignJWS(issuerPriv, vdc.JWSHeader{Typ: vdc.DefaultSDJWTTyp}, rawPayload)
+		if err != nil {
+			t.Fatalf("SignJWS(): %v", err)
+		}
+		if !includeDisclosures {
+			return issuerJWS + "~"
+		}
+		return issuerJWS + "~" + strings.Join(disclosures, "~") + "~"
+	}
+
+	now := time.Unix(2000, 0).UTC()
+
+	// 2. Verifier must reject externally crafted SD-JWTs with selectively disclosed time/validity claims.
+	for _, tc := range []struct {
+		name      string
+		disclosed map[string]any
+	}{
+		{
+			name:      "DisclosedExpiredExp",
+			disclosed: map[string]any{"exp": int64(1000)},
+		},
+		{
+			name:      "DisclosedFutureNBF",
+			disclosed: map[string]any{"nbf": int64(9000)},
+		},
+		{
+			name:      "DisclosedExpiredExpAndFutureNBF",
+			disclosed: map[string]any{"exp": int64(1000), "nbf": int64(9000)},
+		},
+		{
+			name:      "DisclosedValidExp",
+			disclosed: map[string]any{"exp": int64(5000)},
+		},
+		{
+			name:      "DisclosedIAT",
+			disclosed: map[string]any{"iat": int64(1500)},
+		},
+		{
+			name:      "DisclosedISS",
+			disclosed: map[string]any{"iss": "https://issuer.example"},
+		},
+		{
+			name:      "DisclosedCNF",
+			disclosed: map[string]any{"cnf": map[string]any{"jwk": holderJWK}},
+		},
+	} {
+		t.Run("VerifyRejects_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			tok := craftExternalSDJWT(t, map[string]any{"sub": "user-sd-test"}, tc.disclosed, true)
+			if _, err := vdc.ParseAndVerifySDJWT(tok, vdc.VerifySDJWTOptions{
+				IssuerKey: &issuerPriv.PublicKey,
+				Now:       now,
+			}); !errors.Is(err, vdc.ErrDisclosureTampered) {
+				t.Fatalf("ParseAndVerifySDJWT(%s): got %v, want ErrDisclosureTampered", tc.name, err)
+			}
+			if _, err := vdc.SelectDisclosures(tok, "sub"); !errors.Is(err, vdc.ErrDisclosureTampered) {
+				t.Fatalf("SelectDisclosures(%s): got %v, want ErrDisclosureTampered", tc.name, err)
+			}
+		})
+	}
+
+	// 3. Stripping a selectively disclosed exp cannot bypass RequireExpiration.
+	strippedExpTok := craftExternalSDJWT(t, map[string]any{"sub": "user-sd-test"}, map[string]any{"exp": int64(1000)}, false)
+	if _, err := vdc.ParseAndVerifySDJWT(strippedExpTok, vdc.VerifySDJWTOptions{
+		IssuerKey:         &issuerPriv.PublicKey,
+		Now:               now,
+		RequireExpiration: true,
+	}); !errors.Is(err, vdc.ErrExpired) {
+		t.Fatalf("ParseAndVerifySDJWT(stripped exp, RequireExpiration=true): got %v, want ErrExpired", err)
+	}
+}
+
 func TestSDJWTExpectedAudienceAndNonceWithoutKB(t *testing.T) {
 	t.Parallel()
 
