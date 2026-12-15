@@ -192,6 +192,12 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	ev.EventID = idemKey
 
+	required := []string{"@method", "@authority", "@path"}
+	if req.URL != nil && req.URL.RawQuery != "" {
+		required = append(required, "@query")
+	}
+	required = append(required, "content-digest", "idempotency-key")
+
 	verifyRes, err := signing.VerifyRequest(req, signing.VerifyOptions{
 		Resolver:             r.resolver,
 		PublicKey:            r.publicKey,
@@ -199,7 +205,7 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		MaxAge:               r.maxAge,
 		ClockSkew:            r.clockSkew,
 		DisableClockSkew:     r.hasClockSkew && r.clockSkew == 0,
-		RequiredComponents:   []string{"@method", "@authority", "@path", "content-digest", "idempotency-key"},
+		RequiredComponents:   required,
 		RequireContentDigest: true,
 		MaxBodyBytes:         r.maxBodyBytes,
 	})

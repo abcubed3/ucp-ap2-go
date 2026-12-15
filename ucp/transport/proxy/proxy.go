@@ -49,6 +49,7 @@ const (
 
 	headerNegotiatedVersion = "UCP-Negotiated-Version"
 	headerSessionID         = "UCP-Session-Id"
+	defaultMCPEndpointPath  = "/mcp"
 )
 
 // Config holds reverse-proxy configuration shared by [NewRESTProxyHandler] and
@@ -492,6 +493,7 @@ func NewMCPProxyHandler(upstreamURL string, opts ...Option) (http.Handler, error
 		return nil, err
 	}
 	mp.p = resolved
+	mp.targetPath = resolveMCPTargetPath(resolved.upstream)
 
 	var inner http.Handler = http.HandlerFunc(mp.serveMCP)
 	if resolved.cfg.BasePath != "" {
@@ -512,10 +514,15 @@ func NewMCPProxyHandler(upstreamURL string, opts ...Option) (http.Handler, error
 }
 
 type mcpProxy struct {
-	p *resolvedProxy
+	p          *resolvedProxy
+	targetPath string
 }
 
 func (mp *mcpProxy) serveMCP(w http.ResponseWriter, r *http.Request) {
+	if r.URL == nil || !mp.isAllowedPath(r.URL.Path) {
+		http.NotFound(w, r)
+		return
+	}
 	switch r.Method {
 	case http.MethodDelete:
 		mp.handleDelete(w, r)
@@ -836,7 +843,7 @@ func (mp *mcpProxy) HandleEnvelope(ctx context.Context, env *transport.Operation
 		return nil, fmt.Errorf("%w: missing inbound MCP request context", transport.ErrInvalidRequest)
 	}
 
-	targetURL := joinMCPUpstreamURL(mp.p.upstream, inbound.URL.EscapedPath(), inbound.URL.RawQuery)
+	targetURL := joinMCPUpstreamURL(mp.p.upstream, mp.targetPath, inbound.URL.RawQuery)
 	outReq, err := buildUpstreamRequest(ctx, targetURL, inbound, sseState.rawRPCBody, env, mp.p.hook)
 	if err != nil {
 		return nil, transport.NewStatusError(http.StatusBadGateway, "upstream_request_error", err.Error(), err)
@@ -1025,7 +1032,7 @@ func (mp *mcpProxy) parseMCPToolRPCResult(statusCode int, hdr http.Header, rpcBo
 }
 
 func (mp *mcpProxy) forwardPassthrough(w http.ResponseWriter, r *http.Request, body []byte, mintOnInit bool, owner string) {
-	targetURL := joinMCPUpstreamURL(mp.p.upstream, r.URL.EscapedPath(), r.URL.RawQuery)
+	targetURL := joinMCPUpstreamURL(mp.p.upstream, mp.targetPath, r.URL.RawQuery)
 	outReq, err := buildUpstreamRequest(r.Context(), targetURL, r, body, nil, mp.p.hook)
 	if err != nil {
 		transport.WriteJSONError(w, transport.NewStatusError(http.StatusBadGateway, "upstream_request_error", err.Error(), err))
@@ -1271,6 +1278,9 @@ func buildUpstreamRequest(
 		if isHopByHopHeader(k) || strings.EqualFold(k, "Host") || strings.EqualFold(k, "Content-Length") {
 			continue
 		}
+		if strings.EqualFold(k, headerNegotiatedVersion) || strings.EqualFold(k, headerSessionID) {
+			continue
+		}
 		if sigVerified && (strings.EqualFold(k, "Signature") || strings.EqualFold(k, "Signature-Input")) {
 			continue
 		}
@@ -1331,16 +1341,23 @@ func joinUpstreamPath(base *url.URL, reqPath, rawQuery string) *url.URL {
 	return &u
 }
 
-func joinMCPUpstreamURL(base *url.URL, reqPath, rawQuery string) *url.URL {
-	u := *base
-	if u.Path == "" || u.Path == "/" {
-		if reqPath != "" && reqPath != "/" {
-			if !strings.HasPrefix(reqPath, "/") {
-				reqPath = "/" + reqPath
-			}
-			u.Path = reqPath
-		}
+func resolveMCPTargetPath(upstream *url.URL) string {
+	if upstream == nil || upstream.Path == "" || upstream.Path == "/" {
+		return defaultMCPEndpointPath
 	}
+	if !strings.HasPrefix(upstream.Path, "/") {
+		return "/" + upstream.Path
+	}
+	return upstream.Path
+}
+
+func (mp *mcpProxy) isAllowedPath(reqPath string) bool {
+	return reqPath == mp.targetPath || reqPath == "/" || reqPath == ""
+}
+
+func joinMCPUpstreamURL(base *url.URL, pinnedPath, rawQuery string) *url.URL {
+	u := *base
+	u.Path = pinnedPath
 	u.RawPath = ""
 	u.RawQuery = rawQuery
 	return &u
@@ -1799,13 +1816,20 @@ func sessionOwner(r *http.Request, verifyRes *signing.VerifyResult) string {
 	if verifyRes == nil {
 		return ""
 	}
-	if agent := strings.TrimSpace(r.Header.Get("UCP-Agent")); agent != "" {
-		return "agent:" + agent
+	var agent string
+	if r != nil && slices.Contains(verifyRes.CoveredComponents, "ucp-agent") {
+		agent = strings.TrimSpace(r.Header.Get("UCP-Agent"))
 	}
-	if verifyRes.KeyID != "" {
+	switch {
+	case verifyRes.KeyID != "" && agent != "":
+		return "kid:" + verifyRes.KeyID + "|agent:" + agent
+	case verifyRes.KeyID != "":
 		return "kid:" + verifyRes.KeyID
+	case agent != "":
+		return "agent:" + agent
+	default:
+		return ""
 	}
-	return ""
 }
 
 func decodeJSONString(raw json.RawMessage) string {

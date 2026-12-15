@@ -72,6 +72,11 @@ func (v *CatalogItem) Validate() error {
 	if v.QuantityAvailable < 0 {
 		errs = append(errs, fmt.Errorf("quantity_available: minimum is %d", 0))
 	}
+	if v.ImageURL != "" {
+		if err := validateStringFormat("image_url", "uri", v.ImageURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	for i, elem := range v.LocationIDs {
 		if utf8.RuneCountInString(elem) < 1 {
 			errs = append(errs, fmt.Errorf("location_ids[%d]: minLength is %d", i, 1))
@@ -185,6 +190,9 @@ func (v *CatalogSearchResponse) Validate() error {
 		if err := v.UCP.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("ucp: %w", err))
 		}
+	}
+	if v.Items == nil {
+		errs = append(errs, errors.New("items: required"))
 	}
 	for i := range v.Items {
 		if err := v.Items[i].Validate(); err != nil {

@@ -15,6 +15,8 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1275,6 +1277,7 @@ func TestErrorsAndStatusMappingExhaustive(t *testing.T) {
 		{ErrIdempotencyMismatch, http.StatusConflict},
 		{ErrUnauthorized, http.StatusUnauthorized},
 		{signing.ErrMissingSignature, http.StatusUnauthorized},
+		{signing.ErrMissingComponent, http.StatusUnauthorized},
 		{verify.ErrSignatureInvalid, http.StatusUnauthorized},
 		{verify.ErrExpired, http.StatusUnauthorized},
 		{verify.ErrNotYetValid, http.StatusUnauthorized},
@@ -2162,4 +2165,130 @@ func TestCoverageGapDecodeAndWrapperHelpers(t *testing.T) {
 }
 func (s *stubA2AGenericAdapter) Bind(context.Context, string, *schema.TransportBinding, *discovery.Profile) (CommerceClient, error) {
 	return &stubA2ACommerceClient{item: &schema.CatalogItem{ID: "a2a"}}, nil
+}
+
+func TestEnvelopeEngineDirectAgentProfileURLAndSchemaValidation(t *testing.T) {
+	t.Parallel()
+
+	var observedPaths []string
+	var mu sync.Mutex
+	var serveInvalid atomic.Bool
+
+	agentProf := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{
+					Name:    schema.CapabilityCatalogID,
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/shopping/catalog.json",
+				},
+			},
+		},
+	}
+
+	agentSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		observedPaths = append(observedPaths, r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path != "/profiles/agent.json" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if serveInvalid.Load() {
+			_, _ = w.Write([]byte(`{
+				"ucp": {
+					"version": "2026-08-25",
+					"capabilities": [
+						{
+							"name": "dev.ucp.shopping.catalog",
+							"version": "2026-08-25",
+							"spec": "https://ucp.dev/2026-08-25/specification/catalog"
+						}
+					]
+				},
+				"signing_keys": [{"kty": "EC", "kid": "k1", "unexpected": "field"}]
+			}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(agentProf)
+	}))
+
+	fetcher := discovery.NewFetcher(
+		discovery.WithHTTPClient(agentSrv.Client()),
+		discovery.WithNegativeCache(0, 0),
+	)
+
+	var negotiatedAgentURL string
+	engine := NewEnvelopeEngine(
+		rawEnvelopeFunc(func(ctx context.Context, env *OperationEnvelope) (*RawCallResult, error) {
+			if call, ok := CallFromContext(ctx); ok {
+				negotiatedAgentURL = call.AgentProfileURL
+			}
+			if env.Session == nil || !env.Session.HasCapability(schema.CapabilityCatalogID) {
+				return nil, errors.New("missing negotiated catalog capability")
+			}
+			return &RawCallResult{
+				StatusCode: http.StatusOK,
+				RawBody:    json.RawMessage(`{"items":[]}`),
+			}, nil
+		}),
+		WithMerchantProfile(agentProf),
+		WithProfileFetcher(fetcher),
+	)
+
+	// 1. Inbound UCP-Agent header pointing to /profiles/agent.json negotiates cleanly.
+	res, err := engine.HandleEnvelope(t.Context(), &OperationEnvelope{
+		Operation: OpSearchCatalog,
+		Meta: RequestMeta{
+			Transport:          TransportREST,
+			AgentProfileHeader: `profile="https://agent.example/profiles/agent.json"`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("HandleEnvelope(UCP-Agent direct path): %v", err)
+	}
+	if res == nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if negotiatedAgentURL != "https://agent.example/profiles/agent.json" {
+		t.Fatalf("negotiated AgentProfileURL = %q, want %q", negotiatedAgentURL, "https://agent.example/profiles/agent.json")
+	}
+
+	// 2. Inbound _meta.ucp.profile pointing to /profiles/agent.json also fetches verbatim.
+	if _, err := engine.HandleEnvelope(t.Context(), &OperationEnvelope{
+		Operation: OpSearchCatalog,
+		Meta: RequestMeta{
+			Transport:       TransportMCP,
+			AgentProfileURL: "https://agent.example/profiles/agent.json",
+		},
+	}); err != nil {
+		t.Fatalf("HandleEnvelope(_meta.ucp.profile direct path): %v", err)
+	}
+
+	// 3. Invalid nested field in agent profile is rejected during schema validation.
+	serveInvalid.Store(true)
+	if _, err := engine.HandleEnvelope(t.Context(), &OperationEnvelope{
+		Operation: OpSearchCatalog,
+		Meta: RequestMeta{
+			Transport:          TransportREST,
+			AgentProfileHeader: `profile="https://agent.example/profiles/agent.json"`,
+		},
+	}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("HandleEnvelope(invalid agent profile schema) err = %v, want ErrInvalidRequest", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(observedPaths) != 3 {
+		t.Fatalf("observed %d requests, want 3: %v", len(observedPaths), observedPaths)
+	}
+	for i, p := range observedPaths {
+		if p != "/profiles/agent.json" {
+			t.Fatalf("request[%d] path = %q, want /profiles/agent.json", i, p)
+		}
+	}
 }

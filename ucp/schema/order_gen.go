@@ -77,6 +77,11 @@ func (v *Order) Validate() error {
 	if v.ID == "" {
 		errs = append(errs, errors.New("id: required"))
 	}
+	if v.PermalinkURL != "" {
+		if err := validateStringFormat("permalink_url", "uri", v.PermalinkURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if v.Status == "" {
 		errs = append(errs, errors.New("status: required"))
 	}
@@ -101,10 +106,16 @@ func (v *Order) Validate() error {
 			errs = append(errs, fmt.Errorf("currency: value %q does not match pattern", v.Currency))
 		}
 	}
+	if v.LineItems == nil {
+		errs = append(errs, errors.New("line_items: required"))
+	}
 	for i := range v.LineItems {
 		if err := v.LineItems[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("line_items[%d]: %w", i, err))
 		}
+	}
+	if v.Totals == nil {
+		errs = append(errs, errors.New("totals: required"))
 	}
 	for i := range v.Totals {
 		if err := v.Totals[i].Validate(); err != nil {
@@ -124,6 +135,16 @@ func (v *Order) Validate() error {
 	if v.Loyalty != nil {
 		if err := v.Loyalty.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("loyalty: %w", err))
+		}
+	}
+	if v.CreatedAt != "" {
+		if err := validateStringFormat("created_at", "date-time", v.CreatedAt); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.UpdatedAt != "" {
+		if err := validateStringFormat("updated_at", "date-time", v.UpdatedAt); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
