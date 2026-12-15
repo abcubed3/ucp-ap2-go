@@ -19,8 +19,12 @@ import (
 )
 
 const (
-	maxNestingDepth    = 512
-	maxPooledBufferCap = 64 * 1024
+	maxNestingDepth     = 512
+	maxPooledBufferCap  = 64 * 1024
+	maxPooledNodesCap   = 512
+	maxPooledMembersCap = 512
+	maxPooledScratchCap = maxPooledBufferCap
+	maxPooledFrameDepth = 32
 )
 
 var (
@@ -38,6 +42,63 @@ var bufPool = sync.Pool{
 	New: func() any {
 		return bytes.NewBuffer(make([]byte, 0, 1024))
 	},
+}
+
+type parserState struct {
+	nodes     []jcsNode
+	members   []member
+	scratch   []byte
+	arrFrames [][]jcsNode
+	objFrames [][]member
+}
+
+var parserPool = sync.Pool{
+	New: func() any {
+		return &parserState{
+			nodes:     make([]jcsNode, 0, 32),
+			members:   make([]member, 0, 32),
+			scratch:   make([]byte, 0, 256),
+			arrFrames: make([][]jcsNode, 0, 8),
+			objFrames: make([][]member, 0, 8),
+		}
+	},
+}
+
+func putParserState(s *parserState, hadErr bool) {
+	if cap(s.nodes) > maxPooledNodesCap ||
+		cap(s.members) > maxPooledMembersCap ||
+		cap(s.scratch) > maxPooledScratchCap ||
+		len(s.arrFrames) > maxPooledFrameDepth ||
+		len(s.objFrames) > maxPooledFrameDepth {
+		return
+	}
+	for i := range s.arrFrames {
+		if cap(s.arrFrames[i]) > maxPooledNodesCap {
+			return
+		}
+		if hadErr {
+			f := s.arrFrames[i]
+			clear(f[:cap(f)])
+			s.arrFrames[i] = f[:0]
+		}
+	}
+	for i := range s.objFrames {
+		if cap(s.objFrames[i]) > maxPooledMembersCap {
+			return
+		}
+		if hadErr {
+			f := s.objFrames[i]
+			clear(f[:cap(f)])
+			s.objFrames[i] = f[:0]
+		}
+	}
+	clear(s.nodes)
+	s.nodes = s.nodes[:0]
+	clear(s.members)
+	s.members = s.members[:0]
+	clear(s.scratch)
+	s.scratch = s.scratch[:0]
+	parserPool.Put(s)
 }
 
 // Canonicalize parses raw JSON and returns its RFC 8785 canonical byte slice.
@@ -107,11 +168,16 @@ func digestSHA256Base64URL(raw []byte, excludeKey string, requireObject bool) (s
 	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
 }
 
-func canonicalizeInto(raw []byte, buf *bytes.Buffer, excludeKey string, requireObject bool) error {
+func canonicalizeInto(raw []byte, buf *bytes.Buffer, excludeKey string, requireObject bool) (err error) {
 	if !utf8.Valid(raw) {
 		return fmt.Errorf("%w: invalid UTF-8", ErrInvalidJSON)
 	}
-	p := parser{src: raw}
+	state := parserPool.Get().(*parserState)
+	defer func() {
+		putParserState(state, err != nil)
+	}()
+
+	p := parser{src: raw, state: state}
 	node, err := p.parseDocument(excludeKey, requireObject)
 	if err != nil {
 		return err
@@ -132,7 +198,7 @@ const (
 )
 
 type member struct {
-	key string
+	key []byte
 	val jcsNode
 }
 
@@ -140,7 +206,7 @@ type jcsNode struct {
 	kind    nodeKind
 	boolean bool
 	num     float64
-	str     string
+	str     []byte
 	arr     []jcsNode
 	obj     []member
 }
@@ -149,6 +215,7 @@ type parser struct {
 	src   []byte
 	pos   int
 	depth int
+	state *parserState
 }
 
 func (p *parser) parseDocument(excludeKey string, requireObject bool) (jcsNode, error) {
@@ -230,11 +297,11 @@ func (p *parser) parseLiteral(lit string, node jcsNode) (jcsNode, error) {
 }
 
 func (p *parser) parseObject(excludeKey string) (jcsNode, error) {
-	p.depth++
-	if p.depth > maxNestingDepth {
+	if p.depth >= maxNestingDepth {
 		return jcsNode{}, ErrMaxDepthExceeded
 	}
-	defer func() { p.depth-- }()
+	depth := p.depth
+	p.depth++
 
 	p.pos++ // skip '{'
 	p.skipWS()
@@ -243,11 +310,16 @@ func (p *parser) parseObject(excludeKey string) (jcsNode, error) {
 	}
 	if p.src[p.pos] == '}' {
 		p.pos++
+		p.depth--
 		return jcsNode{kind: kindObject}, nil
 	}
 
-	var members []member
+	for len(p.state.objFrames) <= depth {
+		p.state.objFrames = append(p.state.objFrames, nil)
+	}
+	frame := p.state.objFrames[depth][:0]
 	var seen map[string]struct{}
+	excludedSeen := false
 
 	for {
 		p.skipWS()
@@ -259,23 +331,30 @@ func (p *parser) parseObject(excludeKey string) (jcsNode, error) {
 			return jcsNode{}, err
 		}
 
-		if seen != nil {
-			if _, dup := seen[key]; dup {
+		isExcluded := excludeKey != "" && len(key) == len(excludeKey) && string(key) == excludeKey
+		switch {
+		case isExcluded:
+			if excludedSeen {
 				return jcsNode{}, fmt.Errorf("%w: %q", ErrDuplicateKey, key)
 			}
-			seen[key] = struct{}{}
-		} else {
-			for i := range members {
-				if members[i].key == key {
+			excludedSeen = true
+		case seen != nil:
+			if _, dup := seen[string(key)]; dup {
+				return jcsNode{}, fmt.Errorf("%w: %q", ErrDuplicateKey, key)
+			}
+			seen[string(key)] = struct{}{}
+		default:
+			for i := range frame {
+				if bytes.Equal(frame[i].key, key) {
 					return jcsNode{}, fmt.Errorf("%w: %q", ErrDuplicateKey, key)
 				}
 			}
-			if (excludeKey != "" && key == excludeKey) || len(members) >= 8 {
-				seen = make(map[string]struct{}, len(members)+4)
-				for i := range members {
-					seen[members[i].key] = struct{}{}
+			if len(frame) >= 8 {
+				seen = make(map[string]struct{}, len(frame)+4)
+				for i := range frame {
+					seen[string(frame[i].key)] = struct{}{}
 				}
-				seen[key] = struct{}{}
+				seen[string(key)] = struct{}{}
 			}
 		}
 
@@ -289,8 +368,8 @@ func (p *parser) parseObject(excludeKey string) (jcsNode, error) {
 		if err != nil {
 			return jcsNode{}, err
 		}
-		if excludeKey == "" || key != excludeKey {
-			members = append(members, member{key: key, val: val})
+		if !isExcluded {
+			frame = append(frame, member{key: key, val: val})
 		}
 
 		p.skipWS()
@@ -302,10 +381,14 @@ func (p *parser) parseObject(excludeKey string) (jcsNode, error) {
 			p.pos++
 		case '}':
 			p.pos++
-			slices.SortFunc(members, func(a, b member) int {
-				return compareUTF16(a.key, b.key)
-			})
-			return jcsNode{kind: kindObject, obj: members}, nil
+			start := len(p.state.members)
+			p.state.members = append(p.state.members, frame...)
+			obj := p.state.members[start:len(p.state.members):len(p.state.members)]
+			clear(frame)
+			p.state.objFrames[depth] = frame[:0]
+			p.depth--
+			slices.SortFunc(obj, compareMemberKey)
+			return jcsNode{kind: kindObject, obj: obj}, nil
 		default:
 			return jcsNode{}, fmt.Errorf("%w: expected ',' or '}' at offset %d", ErrInvalidJSON, p.pos)
 		}
@@ -313,11 +396,11 @@ func (p *parser) parseObject(excludeKey string) (jcsNode, error) {
 }
 
 func (p *parser) parseArray() (jcsNode, error) {
-	p.depth++
-	if p.depth > maxNestingDepth {
+	if p.depth >= maxNestingDepth {
 		return jcsNode{}, ErrMaxDepthExceeded
 	}
-	defer func() { p.depth-- }()
+	depth := p.depth
+	p.depth++
 
 	p.pos++ // skip '['
 	p.skipWS()
@@ -326,16 +409,20 @@ func (p *parser) parseArray() (jcsNode, error) {
 	}
 	if p.src[p.pos] == ']' {
 		p.pos++
+		p.depth--
 		return jcsNode{kind: kindArray}, nil
 	}
 
-	var items []jcsNode
+	for len(p.state.arrFrames) <= depth {
+		p.state.arrFrames = append(p.state.arrFrames, nil)
+	}
+	frame := p.state.arrFrames[depth][:0]
 	for {
 		val, err := p.parseValue()
 		if err != nil {
 			return jcsNode{}, err
 		}
-		items = append(items, val)
+		frame = append(frame, val)
 
 		p.skipWS()
 		if p.pos >= len(p.src) {
@@ -346,14 +433,20 @@ func (p *parser) parseArray() (jcsNode, error) {
 			p.pos++
 		case ']':
 			p.pos++
-			return jcsNode{kind: kindArray, arr: items}, nil
+			start := len(p.state.nodes)
+			p.state.nodes = append(p.state.nodes, frame...)
+			arr := p.state.nodes[start:len(p.state.nodes):len(p.state.nodes)]
+			clear(frame)
+			p.state.arrFrames[depth] = frame[:0]
+			p.depth--
+			return jcsNode{kind: kindArray, arr: arr}, nil
 		default:
 			return jcsNode{}, fmt.Errorf("%w: expected ',' or ']' at offset %d", ErrInvalidJSON, p.pos)
 		}
 	}
 }
 
-func (p *parser) parseString() (string, error) {
+func (p *parser) parseString() ([]byte, error) {
 	p.pos++ // skip opening '"'
 	start := p.pos
 	hasEscape := false
@@ -364,9 +457,9 @@ func (p *parser) parseString() (string, error) {
 			raw := p.src[start:p.pos]
 			p.pos++
 			if !hasEscape {
-				return string(raw), nil
+				return raw, nil
 			}
-			return unescapeString(raw)
+			return p.unescapeString(raw)
 		}
 		if b == '\\' {
 			hasEscape = true
@@ -374,80 +467,81 @@ func (p *parser) parseString() (string, error) {
 			continue
 		}
 		if b < 0x20 {
-			return "", fmt.Errorf("%w: unescaped control character 0x%02x", ErrInvalidJSON, b)
+			return nil, fmt.Errorf("%w: unescaped control character 0x%02x", ErrInvalidJSON, b)
 		}
 		p.pos++
 	}
-	return "", fmt.Errorf("%w: unterminated string", ErrInvalidJSON)
+	return nil, fmt.Errorf("%w: unterminated string", ErrInvalidJSON)
 }
 
-func unescapeString(raw []byte) (string, error) {
-	var out bytes.Buffer
-	out.Grow(len(raw))
+func (p *parser) unescapeString(raw []byte) ([]byte, error) {
+	start := len(p.state.scratch)
+	out := p.state.scratch
 
 	for i := 0; i < len(raw); {
 		if raw[i] != '\\' {
 			r, size := utf8.DecodeRune(raw[i:])
 			if r == utf8.RuneError && size == 1 {
-				return "", fmt.Errorf("%w: invalid UTF-8 in string", ErrInvalidJSON)
+				return nil, fmt.Errorf("%w: invalid UTF-8 in string", ErrInvalidJSON)
 			}
-			out.WriteRune(r)
+			out = append(out, raw[i:i+size]...)
 			i += size
 			continue
 		}
 		i++ // skip '\\'
 		if i >= len(raw) {
-			return "", fmt.Errorf("%w: trailing backslash", ErrInvalidJSON)
+			return nil, fmt.Errorf("%w: trailing backslash", ErrInvalidJSON)
 		}
 		switch raw[i] {
 		case '"', '\\', '/':
-			out.WriteByte(raw[i])
+			out = append(out, raw[i])
 			i++
 		case 'b':
-			out.WriteByte('\b')
+			out = append(out, '\b')
 			i++
 		case 'f':
-			out.WriteByte('\f')
+			out = append(out, '\f')
 			i++
 		case 'n':
-			out.WriteByte('\n')
+			out = append(out, '\n')
 			i++
 		case 'r':
-			out.WriteByte('\r')
+			out = append(out, '\r')
 			i++
 		case 't':
-			out.WriteByte('\t')
+			out = append(out, '\t')
 			i++
 		case 'u':
 			if i+5 > len(raw) {
-				return "", fmt.Errorf("%w: truncated \\u escape", ErrInvalidJSON)
+				return nil, fmt.Errorf("%w: truncated \\u escape", ErrInvalidJSON)
 			}
 			r1, ok := parseHex4(raw[i+1 : i+5])
 			if !ok {
-				return "", fmt.Errorf("%w: invalid \\u hex escape", ErrInvalidJSON)
+				return nil, fmt.Errorf("%w: invalid \\u hex escape", ErrInvalidJSON)
 			}
 			i += 5
 			if r1 >= 0xD800 && r1 <= 0xDBFF {
 				if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
-					return "", fmt.Errorf("%w: lone high surrogate", ErrInvalidJSON)
+					return nil, fmt.Errorf("%w: lone high surrogate", ErrInvalidJSON)
 				}
 				r2, ok := parseHex4(raw[i+2 : i+6])
 				if !ok || r2 < 0xDC00 || r2 > 0xDFFF {
-					return "", fmt.Errorf("%w: invalid low surrogate", ErrInvalidJSON)
+					return nil, fmt.Errorf("%w: invalid low surrogate", ErrInvalidJSON)
 				}
-				out.WriteRune(utf16.DecodeRune(r1, r2))
+				out = utf8.AppendRune(out, utf16.DecodeRune(r1, r2))
 				i += 6
 				continue
 			}
 			if r1 >= 0xDC00 && r1 <= 0xDFFF {
-				return "", fmt.Errorf("%w: lone low surrogate", ErrInvalidJSON)
+				return nil, fmt.Errorf("%w: lone low surrogate", ErrInvalidJSON)
 			}
-			out.WriteRune(r1)
+			out = utf8.AppendRune(out, r1)
 		default:
-			return "", fmt.Errorf("%w: invalid escape \\%c", ErrInvalidJSON, raw[i])
+			return nil, fmt.Errorf("%w: invalid escape \\%c", ErrInvalidJSON, raw[i])
 		}
 	}
-	return out.String(), nil
+	p.state.scratch = out
+	return out[start:len(out):len(out)], nil
 }
 
 func parseHex4(b []byte) (rune, bool) {
@@ -529,13 +623,17 @@ func (p *parser) parseNumber() (float64, error) {
 	return f, nil
 }
 
-// compareUTF16 compares two valid UTF-8 strings by UTF-16 code-unit order
+func compareMemberKey(a, b member) int {
+	return compareUTF16(a.key, b.key)
+}
+
+// compareUTF16 compares two valid UTF-8 byte slices by UTF-16 code-unit order
 // per RFC 8785 §3.2.3 without allocating UTF-16 slices.
-func compareUTF16(a, b string) int {
+func compareUTF16(a, b []byte) int {
 	ia, ib := 0, 0
 	for ia < len(a) && ib < len(b) {
-		ra, sa := utf8.DecodeRuneInString(a[ia:])
-		rb, sb := utf8.DecodeRuneInString(b[ib:])
+		ra, sa := utf8.DecodeRune(a[ia:])
+		rb, sb := utf8.DecodeRune(b[ib:])
 		if ra != rb {
 			ua := firstUTF16Unit(ra)
 			ub := firstUTF16Unit(rb)
@@ -594,42 +692,42 @@ func writeNode(buf *bytes.Buffer, n jcsNode) {
 	}
 }
 
-func writeCanonicalString(buf *bytes.Buffer, s string) {
+func writeCanonicalString(buf *bytes.Buffer, s []byte) {
 	const hex = "0123456789abcdef"
 	buf.WriteByte('"')
-	for i := 0; i < len(s); {
+	start := 0
+	for i := 0; i < len(s); i++ {
 		b := s[i]
-		if b < 0x80 {
-			switch b {
-			case '"':
-				buf.WriteString(`\"`)
-			case '\\':
-				buf.WriteString(`\\`)
-			case '\b':
-				buf.WriteString(`\b`)
-			case '\f':
-				buf.WriteString(`\f`)
-			case '\n':
-				buf.WriteString(`\n`)
-			case '\r':
-				buf.WriteString(`\r`)
-			case '\t':
-				buf.WriteString(`\t`)
-			default:
-				if b < 0x20 {
-					buf.WriteString(`\u00`)
-					buf.WriteByte(hex[b>>4])
-					buf.WriteByte(hex[b&0x0F])
-				} else {
-					buf.WriteByte(b)
-				}
-			}
-			i++
+		if b >= 0x20 && b != '"' && b != '\\' {
 			continue
 		}
-		_, size := utf8.DecodeRuneInString(s[i:])
-		buf.WriteString(s[i : i+size])
-		i += size
+		if start < i {
+			buf.Write(s[start:i])
+		}
+		switch b {
+		case '"':
+			buf.WriteString(`\"`)
+		case '\\':
+			buf.WriteString(`\\`)
+		case '\b':
+			buf.WriteString(`\b`)
+		case '\f':
+			buf.WriteString(`\f`)
+		case '\n':
+			buf.WriteString(`\n`)
+		case '\r':
+			buf.WriteString(`\r`)
+		case '\t':
+			buf.WriteString(`\t`)
+		default:
+			buf.WriteString(`\u00`)
+			buf.WriteByte(hex[b>>4])
+			buf.WriteByte(hex[b&0x0F])
+		}
+		start = i + 1
+	}
+	if start < len(s) {
+		buf.Write(s[start:])
 	}
 	buf.WriteByte('"')
 }
