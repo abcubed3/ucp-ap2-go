@@ -137,13 +137,34 @@ func ValidateContinueURLWithOptions(raw string, opts URLValidationOptions) (*url
 	return ValidateURLWithOptions(raw, opts)
 }
 
-// EndpointURL builds the /.well-known/ucp URL for a merchant base URL.
+// ValidateProfileURL validates that raw is a direct HTTPS profile URL without
+// userinfo or fragment and normalizes its hostname to lowercase ASCII Punycode
+// without rewriting its path.
+func ValidateProfileURL(raw string) (*url.URL, error) {
+	return ValidateProfileURLWithOptions(raw, URLValidationOptions{})
+}
+
+// ValidateProfileURLWithOptions validates a direct profile URL under the scheme
+// policy configured in opts without rewriting its path, rejecting userinfo,
+// fragments, and disallowed schemes.
+func ValidateProfileURLWithOptions(raw string, opts URLValidationOptions) (*url.URL, error) {
+	u, err := ValidateURLWithOptions(raw, opts)
+	if err != nil {
+		return nil, err
+	}
+	if u.Fragment != "" || strings.Contains(raw, "#") {
+		return nil, ErrQueryOrFragmentDisallowed
+	}
+	return u, nil
+}
+
+// EndpointURL builds the origin-root /.well-known/ucp URL for a merchant base URL.
 func EndpointURL(baseURL string) (*url.URL, error) {
 	return EndpointURLWithOptions(baseURL, URLValidationOptions{})
 }
 
-// EndpointURLWithOptions builds the /.well-known/ucp URL for a merchant base URL
-// under the scheme policy configured in opts.
+// EndpointURLWithOptions builds the origin-root /.well-known/ucp URL for a
+// merchant base URL per RFC 8615 under the scheme policy configured in opts.
 func EndpointURLWithOptions(baseURL string, opts URLValidationOptions) (*url.URL, error) {
 	u, err := ValidateURLWithOptions(baseURL, opts)
 	if err != nil {
@@ -152,11 +173,7 @@ func EndpointURLWithOptions(baseURL string, opts URLValidationOptions) (*url.URL
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(baseURL, "#") {
 		return nil, ErrQueryOrFragmentDisallowed
 	}
-	path := strings.TrimSuffix(u.Path, "/")
-	if !strings.HasSuffix(path, "/.well-known/ucp") {
-		path += "/.well-known/ucp"
-	}
-	u.Path = path
+	u.Path = "/.well-known/ucp"
 	u.RawPath = ""
 	return u, nil
 }

@@ -12,12 +12,14 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"slices"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 )
 
@@ -218,6 +220,15 @@ func WithCacheDefaultTTL(d time.Duration) Option {
 	}
 }
 
+// WithCacheMaxTTL sets the upper bound on cached profile TTLs (default 24h).
+func WithCacheMaxTTL(d time.Duration) Option {
+	return func(f *Fetcher) {
+		if d > 0 {
+			f.cacheMaxTTL = d
+		}
+	}
+}
+
 // WithClock overrides the clock used for cache TTL expiration and telemetry timing.
 func WithClock(clock func() time.Time) Option {
 	return func(f *Fetcher) {
@@ -242,6 +253,17 @@ func WithTelemetryHook(hook telemetry.Hook) Option {
 	return func(f *Fetcher) { f.hook = telemetry.Safe(hook) }
 }
 
+// WithSpecRegistry configures the [*spec.Registry] used to validate fetched
+// profile payloads against profile.schema.json. Passing nil retains the
+// default [spec.DefaultRegistry].
+func WithSpecRegistry(reg *spec.Registry) Option {
+	return func(f *Fetcher) {
+		if reg != nil {
+			f.specRegistry = reg
+		}
+	}
+}
+
 type inflightFetch struct {
 	done       chan struct{}
 	profile    *Profile
@@ -259,6 +281,7 @@ type Fetcher struct {
 	maxConcurrentFetches  int
 	cacheMaxEntries       int
 	cacheDefaultTTL       time.Duration
+	cacheMaxTTL           time.Duration
 	disableCache          bool
 	negCacheMaxEntries    int
 	negCacheTTL           time.Duration
@@ -270,6 +293,7 @@ type Fetcher struct {
 	negCache              *negativeCache
 	sem                   chan struct{}
 	hook                  telemetry.Hook
+	specRegistry          *spec.Registry
 
 	inflightMu sync.Mutex
 	inflight   map[string]*inflightFetch
@@ -283,10 +307,12 @@ func NewFetcher(opts ...Option) *Fetcher {
 		maxConcurrentFetches: DefaultMaxConcurrentFetches,
 		cacheMaxEntries:      DefaultCacheMaxEntries,
 		cacheDefaultTTL:      DefaultCacheTTL,
+		cacheMaxTTL:          DefaultCacheMaxTTL,
 		negCacheMaxEntries:   DefaultNegativeCacheMaxEntries,
 		negCacheTTL:          DefaultNegativeCacheTTL,
 		clock:                time.Now,
 		hook:                 telemetry.Nop(),
+		specRegistry:         spec.DefaultRegistry(),
 		inflight:             make(map[string]*inflightFetch),
 	}
 	for _, opt := range opts {
@@ -295,7 +321,11 @@ func NewFetcher(opts ...Option) *Fetcher {
 		}
 	}
 	if !f.disableCache {
-		f.cache = newProfileCache(f.cacheMaxEntries, f.cacheDefaultTTL, f.clock)
+		effectiveDefaultTTL := f.cacheDefaultTTL
+		if f.cacheMaxTTL > 0 && effectiveDefaultTTL > f.cacheMaxTTL {
+			effectiveDefaultTTL = f.cacheMaxTTL
+		}
+		f.cache = newProfileCache(f.cacheMaxEntries, effectiveDefaultTTL, f.clock)
 		if !f.disableNegCache && f.negCacheMaxEntries > 0 && f.negCacheTTL > 0 {
 			f.negCache = newNegativeCache(f.negCacheMaxEntries, f.negCacheTTL, f.clock)
 		}
@@ -378,8 +408,22 @@ func (f *Fetcher) CacheLen() int {
 // FetchProfile fetches, verifies, and optionally caches the /.well-known/ucp profile
 // for baseURL, coalescing concurrent misses/revalidations for the same URL.
 func (f *Fetcher) FetchProfile(ctx context.Context, baseURL string) (*Profile, error) {
+	return f.fetchProfileResolved(ctx, baseURL, EndpointURLWithOptions)
+}
+
+// FetchProfileURL fetches, verifies, and optionally caches a profile hosted at
+// the exact profileURL without rewriting its path to /.well-known/ucp.
+func (f *Fetcher) FetchProfileURL(ctx context.Context, profileURL string) (*Profile, error) {
+	return f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions)
+}
+
+func (f *Fetcher) fetchProfileResolved(
+	ctx context.Context,
+	rawTarget string,
+	resolve func(string, URLValidationOptions) (*url.URL, error),
+) (*Profile, error) {
 	start := f.clock()
-	scrubbedBase := ScrubURLForTelemetry(baseURL)
+	scrubbedBase := ScrubURLForTelemetry(rawTarget)
 	ctx, endSpan := telemetry.StartDiscovery(ctx, f.hook, scrubbedBase)
 	ev := telemetry.DiscoveryEvent{BaseURL: scrubbedBase}
 	defer func() {
@@ -399,7 +443,7 @@ func (f *Fetcher) FetchProfile(ctx context.Context, baseURL string) (*Profile, e
 		endSpan(ev)
 	}()
 
-	endpointURL, err := EndpointURLWithOptions(baseURL, f.urlValidationOpts())
+	endpointURL, err := resolve(rawTarget, f.urlValidationOpts())
 	if err != nil {
 		ev.Err = err
 		return nil, err
@@ -563,6 +607,13 @@ func (f *Fetcher) fetchNetwork(ctx context.Context, cacheKey, staleETag string, 
 	if err := json.Unmarshal(body, &profile); err != nil {
 		return nil, resp.StatusCode, false, fmt.Errorf("discovery: decoding profile: %w", err)
 	}
+	reg := f.specRegistry
+	if reg == nil {
+		reg = spec.DefaultRegistry()
+	}
+	if err := reg.ValidateWirePayload(profile.UCP.Version, "profile", body); err != nil {
+		return nil, resp.StatusCode, false, fmt.Errorf("discovery: validating profile schema: %w", err)
+	}
 	if err := VerifyProfileAuthoritiesWithOptions(&profile, f.urlValidationOpts()); err != nil {
 		return nil, resp.StatusCode, false, err
 	}
@@ -583,10 +634,17 @@ func (f *Fetcher) resolveTTL(cc cacheDirectives) time.Duration {
 	if cc.noCache {
 		return 0
 	}
+	ttl := f.cacheDefaultTTL
 	if cc.hasMaxAge {
-		return cc.maxAge
+		ttl = cc.maxAge
 	}
-	return f.cacheDefaultTTL
+	if ttl < 0 {
+		return 0
+	}
+	if f.cacheMaxTTL > 0 && ttl > f.cacheMaxTTL {
+		return f.cacheMaxTTL
+	}
+	return ttl
 }
 
 // CloneProfile returns a deep copy of p safe for independent mutation.
