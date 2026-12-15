@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -40,6 +41,8 @@ const (
 	KindInteger
 	// KindBoolean identifies an RFC 8941 Boolean item.
 	KindBoolean
+	// KindDecimal identifies an RFC 8941 Decimal item.
+	KindDecimal
 )
 
 // SFVParam represents a structured field parameter (;key or ;key=val).
@@ -52,13 +55,14 @@ type SFVParam struct {
 
 // SFVItem represents a bare item with optional parameters.
 type SFVItem struct {
-	Kind   SFVKind
-	Str    string
-	Bytes  []byte
-	Int    int64
-	Bool   bool
-	Raw    string
-	Params []SFVParam
+	Kind    SFVKind
+	Str     string
+	Bytes   []byte
+	Int     int64
+	Decimal float64
+	Bool    bool
+	Raw     string
+	Params  []SFVParam
 }
 
 // SFVMember represents one key=value entry in an RFC 8941 Dictionary.
@@ -262,6 +266,10 @@ func VerifyContentDigest(header string, body []byte) error {
 
 // ParseDictionary parses an RFC 8941 Section 4.2.2 Dictionary string.
 func ParseDictionary(input string) (Dictionary, error) {
+	return parseDictionary(input, false)
+}
+
+func parseDictionary(input string, allowDuplicates bool) (Dictionary, error) {
 	p := sfvParser{s: input}
 	p.skipOWS()
 	if p.eof() {
@@ -270,6 +278,7 @@ func ParseDictionary(input string) (Dictionary, error) {
 
 	var members []SFVMember
 	byKey := make(map[string]SFVMember)
+	idxByKey := make(map[string]int)
 
 	for {
 		key, err := p.parseKey()
@@ -309,11 +318,17 @@ func ParseDictionary(input string) (Dictionary, error) {
 			mem.Params = params
 		}
 
-		if _, dup := byKey[key]; dup {
-			return Dictionary{}, fmt.Errorf("%w: duplicate dictionary key %q", ErrMalformedSFV, key)
+		if prevIdx, dup := idxByKey[key]; dup {
+			if !allowDuplicates {
+				return Dictionary{}, fmt.Errorf("%w: duplicate dictionary key %q", ErrMalformedSFV, key)
+			}
+			members[prevIdx] = mem
+			byKey[key] = mem
+		} else {
+			idxByKey[key] = len(members)
+			members = append(members, mem)
+			byKey[key] = mem
 		}
-		members = append(members, mem)
-		byKey[key] = mem
 
 		p.skipOWS()
 		if p.eof() {
@@ -330,6 +345,75 @@ func ParseDictionary(input string) (Dictionary, error) {
 	}
 
 	return Dictionary{Members: members, ByKey: byKey}, nil
+}
+
+type sfvListElem struct {
+	IsInnerList bool
+	Item        SFVItem
+	InnerList   []SFVItem
+	Params      []SFVParam
+}
+
+func parseList(input string) ([]sfvListElem, error) {
+	p := sfvParser{s: input}
+	p.skipOWS()
+	if p.eof() {
+		return nil, fmt.Errorf("%w: empty list", ErrMalformedSFV)
+	}
+
+	var elems []sfvListElem
+	for {
+		var elem sfvListElem
+		if !p.eof() && p.peek() == '(' {
+			items, params, err := p.parseInnerList()
+			if err != nil {
+				return nil, err
+			}
+			elem.IsInnerList = true
+			elem.InnerList = items
+			elem.Params = params
+		} else {
+			item, err := p.parseItem()
+			if err != nil {
+				return nil, err
+			}
+			elem.Item = item
+			elem.Params = item.Params
+		}
+		elems = append(elems, elem)
+
+		p.skipOWS()
+		if p.eof() {
+			break
+		}
+		if p.peek() != ',' {
+			return nil, fmt.Errorf("%w: expected ',' at offset %d", ErrMalformedSFV, p.pos)
+		}
+		p.pos++
+		p.skipOWS()
+		if p.eof() {
+			return nil, fmt.Errorf("%w: trailing comma in list", ErrMalformedSFV)
+		}
+	}
+
+	return elems, nil
+}
+
+func parseSingleItem(input string) (SFVItem, error) {
+	p := sfvParser{s: input}
+	p.skipOWS()
+	if p.eof() {
+		return SFVItem{}, fmt.Errorf("%w: empty item", ErrMalformedSFV)
+	}
+	item, err := p.parseItem()
+	if err != nil {
+		return SFVItem{}, err
+	}
+	p.skipOWS()
+	if !p.eof() {
+		return SFVItem{}, fmt.Errorf("%w: unexpected trailing data at offset %d", ErrMalformedSFV, p.pos)
+	}
+	return item, nil
 }
 
 type sfvParser struct {
@@ -455,11 +539,12 @@ func (p *sfvParser) parseBareItem() (SFVItem, error) {
 		}
 		return SFVItem{Kind: KindBoolean, Bool: b, Raw: p.s[start:p.pos]}, nil
 	case c == '-' || (c >= '0' && c <= '9'):
-		n, err := p.parseInteger()
+		item, err := p.parseNumber()
 		if err != nil {
 			return SFVItem{}, err
 		}
-		return SFVItem{Kind: KindInteger, Int: n, Raw: p.s[start:p.pos]}, nil
+		item.Raw = p.s[start:p.pos]
+		return item, nil
 	case (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '*':
 		tok, err := p.parseToken()
 		if err != nil {
@@ -541,26 +626,54 @@ func (p *sfvParser) parseBool() (bool, error) {
 	}
 }
 
-func (p *sfvParser) parseInteger() (int64, error) {
+func (p *sfvParser) parseNumber() (SFVItem, error) {
 	start := p.pos
 	if p.peek() == '-' {
 		p.pos++
 	}
-	digitStart := p.pos
+	intStart := p.pos
 	for !p.eof() && p.peek() >= '0' && p.peek() <= '9' {
 		p.pos++
 	}
-	if p.pos == digitStart || p.pos-digitStart > 15 {
-		return 0, fmt.Errorf("%w: invalid integer", ErrMalformedSFV)
+	intLen := p.pos - intStart
+	if intLen == 0 {
+		return SFVItem{}, fmt.Errorf("%w: invalid number", ErrMalformedSFV)
 	}
+
 	if !p.eof() && p.peek() == '.' {
-		return 0, fmt.Errorf("%w: decimal numbers unsupported in integer context", ErrMalformedSFV)
+		if intLen > 12 {
+			return SFVItem{}, fmt.Errorf("%w: decimal integer part exceeds 12 digits", ErrMalformedSFV)
+		}
+		p.pos++ // consume '.'
+		fracStart := p.pos
+		for !p.eof() && p.peek() >= '0' && p.peek() <= '9' {
+			p.pos++
+		}
+		fracLen := p.pos - fracStart
+		if fracLen == 0 || fracLen > 3 {
+			return SFVItem{}, fmt.Errorf("%w: decimal fractional part must be 1 to 3 digits", ErrMalformedSFV)
+		}
+		if !p.eof() && p.peek() == '.' {
+			return SFVItem{}, fmt.Errorf("%w: unexpected '.' in decimal", ErrMalformedSFV)
+		}
+		f, err := strconv.ParseFloat(p.s[start:p.pos], 64)
+		if err != nil {
+			return SFVItem{}, fmt.Errorf("%w: %w", ErrMalformedSFV, err)
+		}
+		if f == 0 {
+			f = 0
+		}
+		return SFVItem{Kind: KindDecimal, Decimal: f}, nil
+	}
+
+	if intLen > 15 {
+		return SFVItem{}, fmt.Errorf("%w: integer exceeds 15 digits", ErrMalformedSFV)
 	}
 	n, err := strconv.ParseInt(p.s[start:p.pos], 10, 64)
 	if err != nil {
-		return 0, fmt.Errorf("%w: %w", ErrMalformedSFV, err)
+		return SFVItem{}, fmt.Errorf("%w: %w", ErrMalformedSFV, err)
 	}
-	return n, nil
+	return SFVItem{Kind: KindInteger, Int: n}, nil
 }
 
 func (p *sfvParser) parseToken() (string, error) {
@@ -648,4 +761,247 @@ func isValidSFVKey(s string) bool {
 		return false
 	}
 	return true
+}
+
+func isValidSFVToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	c0 := s[0]
+	if (c0 < 'A' || c0 > 'Z') && (c0 < 'a' || c0 > 'z') && c0 != '*' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if !isTokenChar(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+const (
+	sfvMaxInteger       int64 = 999_999_999_999_999
+	sfvMinInteger       int64 = -999_999_999_999_999
+	sfvMaxScaledDecimal int64 = 999_999_999_999_999
+)
+
+func serializeSFVString(s string) (string, error) {
+	if !isValidSFVString(s) {
+		return "", fmt.Errorf("%w: invalid character in SFV string", ErrMalformedSFV)
+	}
+	return formatSFVString(s), nil
+}
+
+func serializeSFVToken(s string) (string, error) {
+	if !isValidSFVToken(s) {
+		return "", fmt.Errorf("%w: invalid SFV token %q", ErrMalformedSFV, s)
+	}
+	return s, nil
+}
+
+func serializeSFVByteSeq(b []byte) string {
+	return ":" + base64.StdEncoding.EncodeToString(b) + ":"
+}
+
+func serializeSFVInteger(n int64) (string, error) {
+	if n < sfvMinInteger || n > sfvMaxInteger {
+		return "", fmt.Errorf("%w: integer %d out of RFC 8941 range", ErrMalformedSFV, n)
+	}
+	return strconv.FormatInt(n, 10), nil
+}
+
+func serializeSFVDecimal(v float64) (string, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return "", fmt.Errorf("%w: non-finite decimal value", ErrMalformedSFV)
+	}
+	if math.Abs(v) >= 1e12 {
+		return "", fmt.Errorf("%w: decimal %g out of RFC 8941 range", ErrMalformedSFV, v)
+	}
+	rounded := math.RoundToEven(v * 1000)
+	if math.Abs(rounded) > float64(sfvMaxScaledDecimal) {
+		return "", fmt.Errorf("%w: rounded decimal %g out of RFC 8941 range", ErrMalformedSFV, v)
+	}
+	scaled := int64(rounded)
+	if scaled == 0 {
+		return "0.0", nil
+	}
+	var b strings.Builder
+	if scaled < 0 {
+		b.WriteByte('-')
+		scaled = -scaled
+	}
+	intPart := scaled / 1000
+	fracPart := scaled % 1000
+	b.WriteString(strconv.FormatInt(intPart, 10))
+	b.WriteByte('.')
+	if fracPart == 0 {
+		b.WriteByte('0')
+	} else {
+		b.WriteString(strings.TrimRight(fmt.Sprintf("%03d", fracPart), "0"))
+	}
+	return b.String(), nil
+}
+
+func serializeSFVBoolean(b bool) string {
+	if b {
+		return "?1"
+	}
+	return "?0"
+}
+
+func serializeSFVBareItem(item SFVItem) (string, error) {
+	switch item.Kind {
+	case KindString:
+		return serializeSFVString(item.Str)
+	case KindToken:
+		return serializeSFVToken(item.Str)
+	case KindByteSeq:
+		return serializeSFVByteSeq(item.Bytes), nil
+	case KindInteger:
+		return serializeSFVInteger(item.Int)
+	case KindDecimal:
+		return serializeSFVDecimal(item.Decimal)
+	case KindBoolean:
+		return serializeSFVBoolean(item.Bool), nil
+	default:
+		return "", fmt.Errorf("%w: unsupported SFV item kind %d", ErrMalformedSFV, item.Kind)
+	}
+}
+
+func serializeSFVParams(params []SFVParam) (string, error) {
+	if len(params) == 0 {
+		return "", nil
+	}
+	var b strings.Builder
+	for _, p := range params {
+		if !isValidSFVKey(p.Key) {
+			return "", fmt.Errorf("%w: invalid SFV parameter key %q", ErrMalformedSFV, p.Key)
+		}
+		b.WriteByte(';')
+		b.WriteString(p.Key)
+		if !p.HasVal || (p.Value.Kind == KindBoolean && p.Value.Bool) {
+			continue
+		}
+		val, err := serializeSFVBareItem(p.Value)
+		if err != nil {
+			return "", err
+		}
+		b.WriteByte('=')
+		b.WriteString(val)
+	}
+	return b.String(), nil
+}
+
+func serializeSFVItem(item SFVItem) (string, error) {
+	bare, err := serializeSFVBareItem(item)
+	if err != nil {
+		return "", err
+	}
+	params, err := serializeSFVParams(item.Params)
+	if err != nil {
+		return "", err
+	}
+	return bare + params, nil
+}
+
+func serializeSFVInnerList(items []SFVItem, params []SFVParam) (string, error) {
+	var b strings.Builder
+	b.WriteByte('(')
+	for i, item := range items {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		s, err := serializeSFVItem(item)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(s)
+	}
+	b.WriteByte(')')
+	pStr, err := serializeSFVParams(params)
+	if err != nil {
+		return "", err
+	}
+	b.WriteString(pStr)
+	return b.String(), nil
+}
+
+func serializeSFVDictionary(dict Dictionary) (string, error) {
+	var b strings.Builder
+	for i, m := range dict.Members {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		if !isValidSFVKey(m.Key) {
+			return "", fmt.Errorf("%w: invalid SFV dictionary key %q", ErrMalformedSFV, m.Key)
+		}
+		b.WriteString(m.Key)
+		switch {
+		case m.IsInnerList:
+			il, err := serializeSFVInnerList(m.InnerList, m.Params)
+			if err != nil {
+				return "", err
+			}
+			b.WriteByte('=')
+			b.WriteString(il)
+		case m.Item.Kind == KindBoolean && m.Item.Bool:
+			pStr, err := serializeSFVParams(m.Params)
+			if err != nil {
+				return "", err
+			}
+			b.WriteString(pStr)
+		default:
+			bare, err := serializeSFVBareItem(m.Item)
+			if err != nil {
+				return "", err
+			}
+			pStr, err := serializeSFVParams(m.Params)
+			if err != nil {
+				return "", err
+			}
+			b.WriteByte('=')
+			b.WriteString(bare)
+			b.WriteString(pStr)
+		}
+	}
+	return b.String(), nil
+}
+
+func serializeSFVList(elems []sfvListElem) (string, error) {
+	var b strings.Builder
+	for i, e := range elems {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		if e.IsInnerList {
+			il, err := serializeSFVInnerList(e.InnerList, e.Params)
+			if err != nil {
+				return "", err
+			}
+			b.WriteString(il)
+		} else {
+			s, err := serializeSFVItem(e.Item)
+			if err != nil {
+				return "", err
+			}
+			b.WriteString(s)
+		}
+	}
+	return b.String(), nil
+}
+
+func canonicalizeStructuredField(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	if dict, err := parseDictionary(raw, false); err == nil {
+		return serializeSFVDictionary(dict)
+	}
+	if elems, err := parseList(raw); err == nil {
+		return serializeSFVList(elems)
+	}
+	if dict, err := parseDictionary(raw, true); err == nil {
+		return serializeSFVDictionary(dict)
+	}
+	return "", fmt.Errorf("%w: cannot parse structured field value", ErrMalformedSFV)
 }

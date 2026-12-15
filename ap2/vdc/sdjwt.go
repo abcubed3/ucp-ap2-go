@@ -509,9 +509,28 @@ func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, e
 		RawToken:          token,
 	}
 
+	if opts.ExpectedAudience != "" {
+		if rawAud, hasAud := claims["aud"]; hasAud {
+			if !audienceMatches(rawAud, opts.ExpectedAudience) {
+				return nil, fmt.Errorf("%w: issuer jwt aud mismatch", ErrSignatureInvalid)
+			}
+		}
+	}
+
 	if kbPart == "" {
 		if opts.RequireKeyBinding {
 			return nil, ErrMissingKeyBinding
+		}
+		if opts.ExpectedAudience != "" {
+			if _, hasAud := claims["aud"]; !hasAud {
+				return nil, fmt.Errorf("%w: missing aud claim for expected audience", ErrSignatureInvalid)
+			}
+		}
+		if opts.ExpectedNonce != "" {
+			nonce, ok := claims["nonce"].(string)
+			if !ok || !hmac.Equal([]byte(nonce), []byte(opts.ExpectedNonce)) {
+				return nil, fmt.Errorf("%w: missing or mismatched nonce without kb+jwt", ErrSignatureInvalid)
+			}
 		}
 		return parsed, nil
 	}
@@ -562,7 +581,7 @@ func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, e
 		}
 	}
 	if opts.ExpectedNonce != "" {
-		if nonce, _ := kbClaims["nonce"].(string); nonce != opts.ExpectedNonce {
+		if nonce, ok := kbClaims["nonce"].(string); !ok || !hmac.Equal([]byte(nonce), []byte(opts.ExpectedNonce)) {
 			return nil, fmt.Errorf("%w: kb+jwt nonce mismatch", ErrSignatureInvalid)
 		}
 	}
@@ -575,6 +594,32 @@ func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, e
 
 func errorsAreAlgOrCrit(err error) bool {
 	return errors.Is(err, ErrAlgDisallowed) || errors.Is(err, ErrCritUnsupported)
+}
+
+func audienceMatches(rawAud any, expected string) bool {
+	switch aud := rawAud.(type) {
+	case string:
+		return aud == expected
+	case []any:
+		if len(aud) == 0 {
+			return false
+		}
+		matched := false
+		for _, item := range aud {
+			s, ok := item.(string)
+			if !ok {
+				return false
+			}
+			if s == expected {
+				matched = true
+			}
+		}
+		return matched
+	case []string:
+		return slices.Contains(aud, expected)
+	default:
+		return false
+	}
 }
 
 func decodeJSONMap(raw []byte) (map[string]any, error) {

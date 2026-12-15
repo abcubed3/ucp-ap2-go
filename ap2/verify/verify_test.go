@@ -1804,6 +1804,208 @@ func TestVerifyRejectsSelectivelyDisclosedTimeClaims(t *testing.T) {
 	})
 }
 
+func TestVerifyDirectExpectedAudienceAndNonceEnforcement(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1750000000, 0).UTC()
+	fx := buildAutonomousFixture(t, now)
+	checkoutPayload := fx.checkout
+	checkoutHash, err := jcs.DigestSHA256Base64URL(checkoutPayload)
+	if err != nil {
+		t.Fatalf("DigestSHA256Base64URL: %v", err)
+	}
+	total := mandate.Money{AmountMinor: 19900, Currency: "USD"}
+
+	const (
+		merchantA = "https://merchant-a.example"
+		merchantB = "https://merchant-b.example"
+		nonceVal  = "expected-nonce-123"
+	)
+
+	makeDirectPair := func(t *testing.T, merchantID, ccAud, cpAud string) (string, string) {
+		t.Helper()
+		cc, err := mandate.NewClosedCheckoutMandateBuilder().
+			MandateID("mnd_dir_aud_cc").
+			CheckoutID("chk_aud_1").
+			MerchantID(merchantID).
+			CheckoutHash(checkoutHash).
+			Total(total).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(15 * time.Minute).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("ClosedCheckoutMandate Build: %v", err)
+		}
+		ccTok, err := vdc.IssueClosedCheckoutMandate(fx.userPriv, cc, vdc.MandateIssueOptions{
+			JTI:      "jti_cc_aud_test",
+			Audience: ccAud,
+		})
+		if err != nil {
+			t.Fatalf("IssueClosedCheckoutMandate: %v", err)
+		}
+		cp, err := mandate.NewClosedPaymentMandateBuilder().
+			MandateID("mnd_dir_aud_cp").
+			MerchantID(merchantID).
+			CheckoutMandateHash(vdc.DigestToken(ccTok)).
+			Amount(total).
+			Instrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(15 * time.Minute).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("ClosedPaymentMandate Build: %v", err)
+		}
+		cpTok, err := vdc.IssueClosedPaymentMandate(fx.userPriv, cp, vdc.MandateIssueOptions{
+			JTI:      "jti_cp_aud_test",
+			Audience: cpAud,
+		})
+		if err != nil {
+			t.Fatalf("IssueClosedPaymentMandate: %v", err)
+		}
+		return ccTok, cpTok
+	}
+
+	opts := verify.VerifyOptions{Clock: func() time.Time { return now }}
+
+	// 1. Mismatched issuer aud + ExpectedNonce without kb+jwt must fail closed in both ParseAndVerifySDJWT and VerifyDirect.
+	closedChkMismatch, closedPayMismatch := makeDirectPair(t, merchantB, merchantA, merchantA)
+	if _, sdErr := vdc.ParseAndVerifySDJWT(closedChkMismatch, vdc.VerifySDJWTOptions{
+		IssuerKey:        &fx.userPriv.PublicKey,
+		Now:              now,
+		ExpectedAudience: merchantB,
+		ExpectedNonce:    nonceVal,
+	}); !errors.Is(sdErr, vdc.ErrSignatureInvalid) {
+		t.Fatalf("ParseAndVerifySDJWT mismatched aud/nonce: got %v, want ErrSignatureInvalid", sdErr)
+	}
+	if _, dirErr := verify.VerifyDirect(verify.DirectInput{
+		ClosedCheckoutVDC:  closedChkMismatch,
+		ClosedPaymentVDC:   closedPayMismatch,
+		CheckoutPayload:    checkoutPayload,
+		UserPublicKey:      fx.userJWK,
+		ExpectedMerchantID: merchantB,
+		ExpectedAudience:   merchantB,
+		ExpectedNonce:      nonceVal,
+	}, opts); !errors.Is(dirErr, verify.ErrSignatureInvalid) {
+		t.Fatalf("VerifyDirect mismatched aud/nonce: got %v, want ErrSignatureInvalid", dirErr)
+	}
+
+	// 2. Missing issuer aud when ExpectedAudience is set must fail closed in VerifyDirect.
+	closedChkNoAud, closedPayNoAud := makeDirectPair(t, merchantB, "", "")
+	if _, err := verify.VerifyDirect(verify.DirectInput{
+		ClosedCheckoutVDC:  closedChkNoAud,
+		ClosedPaymentVDC:   closedPayNoAud,
+		CheckoutPayload:    checkoutPayload,
+		UserPublicKey:      fx.userJWK,
+		ExpectedMerchantID: merchantB,
+		ExpectedAudience:   merchantB,
+	}, opts); !errors.Is(err, verify.ErrSignatureInvalid) {
+		t.Fatalf("VerifyDirect missing aud: got %v, want ErrSignatureInvalid", err)
+	}
+
+	// 3. Matching issuer aud without kb+jwt: fails when ExpectedNonce is set, succeeds when ExpectedNonce is empty.
+	closedChkOK, closedPayOK := makeDirectPair(t, merchantB, merchantB, merchantB)
+	if _, err := verify.VerifyDirect(verify.DirectInput{
+		ClosedCheckoutVDC:  closedChkOK,
+		ClosedPaymentVDC:   closedPayOK,
+		CheckoutPayload:    checkoutPayload,
+		UserPublicKey:      fx.userJWK,
+		ExpectedMerchantID: merchantB,
+		ExpectedAudience:   merchantB,
+		ExpectedNonce:      nonceVal,
+	}, opts); !errors.Is(err, verify.ErrSignatureInvalid) {
+		t.Fatalf("VerifyDirect missing nonce without kb+jwt: got %v, want ErrSignatureInvalid", err)
+	}
+	if _, err := verify.VerifyDirect(verify.DirectInput{
+		ClosedCheckoutVDC:  closedChkOK,
+		ClosedPaymentVDC:   closedPayOK,
+		CheckoutPayload:    checkoutPayload,
+		UserPublicKey:      fx.userJWK,
+		ExpectedMerchantID: merchantB,
+		ExpectedAudience:   merchantB,
+	}, opts); err != nil {
+		t.Fatalf("VerifyDirect matching aud without ExpectedNonce failed: %v", err)
+	}
+
+	// 4. Mismatched ClosedPaymentVDC aud when ClosedCheckoutVDC aud matches must fail closed.
+	closedChkMatch, closedPayBad := makeDirectPair(t, merchantB, merchantB, merchantA)
+	if _, err := verify.VerifyDirect(verify.DirectInput{
+		ClosedCheckoutVDC:  closedChkMatch,
+		ClosedPaymentVDC:   closedPayBad,
+		CheckoutPayload:    checkoutPayload,
+		UserPublicKey:      fx.userJWK,
+		ExpectedMerchantID: merchantB,
+		ExpectedAudience:   merchantB,
+	}, opts); !errors.Is(err, verify.ErrSignatureInvalid) {
+		t.Fatalf("VerifyDirect mismatched payment aud: got %v, want ErrSignatureInvalid", err)
+	}
+
+	// 5. Autonomous mode: closed mandates without kb+jwt/aud/nonce still pass, but mismatched explicit issuer aud is rejected.
+	if _, err := verify.VerifyAutonomous(verify.AutonomousInput{
+		OpenCheckoutVDC:    fx.openChk,
+		OpenPaymentVDC:     fx.openPay,
+		ClosedCheckoutVDC:  fx.closedChk,
+		ClosedPaymentVDC:   fx.closedPay,
+		CheckoutPayload:    fx.checkout,
+		UserPublicKey:      fx.userJWK,
+		ExpectedMerchantID: fx.merchantID,
+		ExpectedAudience:   fx.merchantID,
+		ExpectedNonce:      "nonce-1",
+	}, verify.VerifyOptions{Clock: func() time.Time { return now.Add(30 * time.Second) }}); err != nil {
+		t.Fatalf("VerifyAutonomous baseline with closed mandates omitting kb+jwt/aud failed: %v", err)
+	}
+
+	badAutoCC, err := mandate.NewClosedCheckoutMandateBuilder().
+		MandateID("mnd_auto_bad_aud_cc").
+		CheckoutID("chk_auto_1").
+		MerchantID(fx.merchantID).
+		CheckoutHash(checkoutHash).
+		OpenCheckoutMandateHash(vdc.DigestToken(fx.openChk)).
+		Total(total).
+		AddLineItem(mandate.LineItem{SKU: "SKU-HP-1", Quantity: 1, UnitPrice: total}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("Build(badAutoCC): %v", err)
+	}
+	badAutoCCTok, err := vdc.IssueClosedCheckoutMandate(fx.agentPriv, badAutoCC, vdc.MandateIssueOptions{
+		Audience: merchantA,
+	})
+	if err != nil {
+		t.Fatalf("IssueClosedCheckoutMandate(badAutoCC): %v", err)
+	}
+	badAutoCP, err := mandate.NewClosedPaymentMandateBuilder().
+		MandateID("mnd_auto_bad_aud_cp").
+		MerchantID(fx.merchantID).
+		CheckoutMandateHash(vdc.DigestToken(badAutoCCTok)).
+		OpenPaymentMandateHash(vdc.DigestToken(fx.openPay)).
+		Amount(total).
+		Instrument(mandate.PaymentInstrument{ID: "card_visa_4242", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("Build(badAutoCP): %v", err)
+	}
+	badAutoCPTok, err := vdc.IssueClosedPaymentMandate(fx.agentPriv, badAutoCP, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueClosedPaymentMandate(badAutoCP): %v", err)
+	}
+	if _, err := verify.VerifyAutonomous(verify.AutonomousInput{
+		OpenCheckoutVDC:    fx.openChk,
+		OpenPaymentVDC:     fx.openPay,
+		ClosedCheckoutVDC:  badAutoCCTok,
+		ClosedPaymentVDC:   badAutoCPTok,
+		CheckoutPayload:    fx.checkout,
+		UserPublicKey:      fx.userJWK,
+		ExpectedMerchantID: fx.merchantID,
+		ExpectedAudience:   fx.merchantID,
+		ExpectedNonce:      "nonce-1",
+	}, verify.VerifyOptions{Clock: func() time.Time { return now.Add(30 * time.Second) }}); !errors.Is(err, verify.ErrSignatureInvalid) {
+		t.Fatalf("VerifyAutonomous with mismatched closed checkout aud: got %v, want ErrSignatureInvalid", err)
+	}
+}
+
 func TestVerifyAutonomousAllowedSKUsBindingToCheckoutPayload(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1750000000, 0)

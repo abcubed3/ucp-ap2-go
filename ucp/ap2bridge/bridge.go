@@ -1517,29 +1517,45 @@ func (m *middlewareState) lookupSession(ctx context.Context, checkoutID string) 
 	return transport.CheckoutSessionRecord{}, false, nil
 }
 
-func (m *middlewareState) saveSession(ctx context.Context, checkoutID string, raw []byte, status string, currency string, expiresAtStr string, session *negotiate.NegotiatedSession) error {
+type sessionSaveMeta struct {
+	digest          string
+	totalAmount     int64
+	hasTotalAmount  bool
+	lineItemSKUs    []string
+	hasLineItemSKUs bool
+}
+
+func (m *middlewareState) saveSession(ctx context.Context, checkoutID string, raw []byte, status string, currency string, expiresAtStr string, session *negotiate.NegotiatedSession, meta sessionSaveMeta) error {
 	if checkoutID == "" || m.cfg.CheckoutSessionStore == nil {
 		return nil
 	}
 	if status == "completed" || status == "canceled" {
 		return nil
 	}
-	digest, err := CheckoutDigest(raw)
-	if err != nil {
-		return err
-	}
-	var (
-		totalAmount  int64
-		lineItemSKUs []string
-	)
-	if top, err := schema.ParseTopLevelEnvelope(raw); err == nil {
-		totalAmount = extractTotalAmountFromRaw(top["totals"])
-		lineItemSKUs = extractLineItemSKUsFromRaw(top["line_items"])
-		if currency == "" {
-			currency = decodeJSONString(top["currency"])
+	digest := meta.digest
+	if digest == "" {
+		var err error
+		digest, err = CheckoutDigest(raw)
+		if err != nil {
+			return err
 		}
-		if expiresAtStr == "" {
-			expiresAtStr = decodeJSONString(top["expires_at"])
+	}
+	totalAmount := meta.totalAmount
+	lineItemSKUs := meta.lineItemSKUs
+	if !meta.hasTotalAmount || !meta.hasLineItemSKUs || currency == "" || expiresAtStr == "" {
+		if top, err := schema.ParseTopLevelEnvelope(raw); err == nil {
+			if !meta.hasTotalAmount {
+				totalAmount = extractTotalAmountFromRaw(top["totals"])
+			}
+			if !meta.hasLineItemSKUs {
+				lineItemSKUs = extractLineItemSKUsFromRaw(top["line_items"])
+			}
+			if currency == "" {
+				currency = decodeJSONString(top["currency"])
+			}
+			if expiresAtStr == "" {
+				expiresAtStr = decodeJSONString(top["expires_at"])
+			}
 		}
 	}
 	expiresAt := m.now().Add(transport.DefaultSessionTTL)
@@ -1814,10 +1830,19 @@ func (w *wrappedCheckoutService) signAndSaveCheckout(ctx context.Context, chk *s
 	if chk.UCP == nil && session != nil {
 		chk.UCP = session.ToUCPMeta(chk.ID)
 	}
+	totalAmount, _ := findTotalEntry(chk.Totals)
+	meta := sessionSaveMeta{
+		totalAmount:     totalAmount,
+		hasTotalAmount:  true,
+		lineItemSKUs:    extractLineItemSKUsFromSchema(chk.LineItems),
+		hasLineItemSKUs: true,
+	}
 	if w.state.cachedSigner != nil {
-		if _, err := SignCheckout(w.state.cachedSigner, chk, WithKeyID(w.state.cfg.MerchantKeyID)); err != nil {
+		_, digest, err := signCheckoutWithDigest(w.state.cachedSigner, chk, WithKeyID(w.state.cfg.MerchantKeyID))
+		if err != nil {
 			return MapVerificationError(err)
 		}
+		meta.digest = digest
 	}
 	raw := chk.WireJSON()
 	if len(raw) == 0 {
@@ -1828,7 +1853,7 @@ func (w *wrappedCheckoutService) signAndSaveCheckout(ctx context.Context, chk *s
 		}
 		chk.SetWireJSON(raw)
 	}
-	return w.state.saveSession(ctx, chk.ID, raw, chk.Status, chk.Currency, chk.ExpiresAt, session)
+	return w.state.saveSession(ctx, chk.ID, raw, chk.Status, chk.Currency, chk.ExpiresAt, session, meta)
 }
 
 // WrapEnvelopeHandler wraps a raw [transport.EnvelopeHandler] (such as a proxy
@@ -1918,6 +1943,12 @@ func (w *wrappedEnvelopeHandler) spliceUCPAndSignRaw(ctx context.Context, resour
 	status := decodeJSONString(top["status"])
 	currency := decodeJSONString(top["currency"])
 	expiresAt := decodeJSONString(top["expires_at"])
+	meta := sessionSaveMeta{
+		totalAmount:     extractTotalAmountFromRaw(top["totals"]),
+		hasTotalAmount:  true,
+		lineItemSKUs:    extractLineItemSKUsFromRaw(top["line_items"]),
+		hasLineItemSKUs: true,
+	}
 
 	rawBody := res.RawBody
 	if session != nil && !hasNonNullKey(top, "ucp") {
@@ -1935,16 +1966,17 @@ func (w *wrappedEnvelopeHandler) spliceUCPAndSignRaw(ctx context.Context, resour
 	}
 
 	if w.state.cachedSigner != nil {
-		signed, _, err := SignCheckoutRaw(w.state.cachedSigner, rawBody, WithKeyID(w.state.cfg.MerchantKeyID))
+		signed, _, digest, err := signCheckoutRawWithDigest(w.state.cachedSigner, rawBody, top[AP2BlockKey], true, WithKeyID(w.state.cfg.MerchantKeyID))
 		if err != nil {
 			return MapVerificationError(err)
 		}
 		rawBody = signed
+		meta.digest = digest
 		clearInvalidatedHeaders(res.Headers)
 	}
 
 	res.RawBody = rawBody
-	return w.state.saveSession(ctx, checkoutID, rawBody, status, currency, expiresAt, session)
+	return w.state.saveSession(ctx, checkoutID, rawBody, status, currency, expiresAt, session, meta)
 }
 
 func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env *transport.OperationEnvelope, session *negotiate.NegotiatedSession) (*transport.RawCallResult, error) {
@@ -2149,6 +2181,54 @@ func extractTotalAmountFromRaw(rawTotals json.RawMessage) int64 {
 		return total
 	}
 	return 0
+}
+
+func extractLineItemSKUsFromSchema(items []schema.LineItem) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	skus := make([]string, 0, len(items))
+	for _, item := range items {
+		sku, ok := extractSingleLineItemSKUFromSchema(item)
+		if !ok {
+			return nil
+		}
+		skus = append(skus, sku)
+	}
+	return skus
+}
+
+func extractSingleLineItemSKUFromSchema(item schema.LineItem) (string, bool) {
+	if strings.TrimSpace(item.ItemID) == "" {
+		return "", false
+	}
+	sku := item.ItemID
+	if len(item.Extensions) == 0 {
+		return sku, true
+	}
+	checkCandidate := func(raw json.RawMessage) bool {
+		if !isNonNullJSON(raw) {
+			return true
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil || strings.TrimSpace(s) == "" {
+			return false
+		}
+		return s == sku
+	}
+	if raw, ok := item.Extensions["sku"]; ok && !checkCandidate(raw) {
+		return "", false
+	}
+	if raw, ok := item.Extensions["item"]; ok && isNonNullJSON(raw) {
+		var itemObj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &itemObj); err != nil || itemObj == nil {
+			return "", false
+		}
+		if rawID, hasID := itemObj["id"]; hasID && !checkCandidate(rawID) {
+			return "", false
+		}
+	}
+	return sku, true
 }
 
 func extractLineItemSKUsFromRaw(rawLineItems json.RawMessage) []string {
