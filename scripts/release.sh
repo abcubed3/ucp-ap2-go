@@ -163,6 +163,18 @@ fi
 
 assert_module_invariants
 
+echo "=== Syncing README and examples/go.mod version references (${VERSION}) ==="
+./scripts/sync-version.sh "$VERSION"
+(
+  cd examples
+  GOWORK=off go mod tidy
+)
+if [ -n "$(git status --porcelain -- README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum)" ]; then
+  echo "ERROR: READMEs or examples/go.mod were out of sync with ${VERSION}; run 'task version:sync VERSION=${VERSION}' and commit before releasing." >&2
+  git status --short -- README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum >&2
+  exit 1
+fi
+
 echo "=== Running standalone verification ==="
 ./scripts/verify-standalone.sh --version "$VERSION"
 
