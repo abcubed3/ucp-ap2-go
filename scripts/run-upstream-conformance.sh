@@ -711,6 +711,7 @@ func startGoServerAndProxy(pyKeyID string, pyPub *ecdsa.PublicKey) (*httptest.Se
 	}
 	mcpProxy, err := proxy.NewMCPProxyHandler(
 		hostBaseURL+"/mcp",
+		proxy.WithBasePath("/proxy"),
 		proxy.WithHTTPClient(tlsClient),
 		proxy.WithAllowInsecureLoopback(true),
 		proxy.WithRequireSignatures(true),
