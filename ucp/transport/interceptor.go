@@ -387,6 +387,15 @@ func (w *ServiceWrapper) AllowInsecureLoopback() bool {
 	return w.engine.cfg.allowInsecureLoopback
 }
 
+// CheckoutSessionStore returns the configured [CheckoutSessionStore], or nil if
+// the wrapper is nil or uninitialized.
+func (w *ServiceWrapper) CheckoutSessionStore() CheckoutSessionStore {
+	if w == nil || w.engine == nil {
+		return nil
+	}
+	return w.engine.cfg.checkoutSessionStore
+}
+
 // AP2Enabled reports whether any configured server profile declares the AP2
 // mandate extension capability.
 func (w *ServiceWrapper) AP2Enabled() bool {

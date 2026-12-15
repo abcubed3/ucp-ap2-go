@@ -2548,3 +2548,152 @@ func TestProxyStripsClientSuppliedUCPMetadataHeaders(t *testing.T) {
 		}
 	})
 }
+
+func TestProxyCheckoutSessionStoreResolution(t *testing.T) {
+	t.Parallel()
+
+	fx := newAP2ProxyFixture(t)
+	clock := func() time.Time { return fx.now }
+
+	t.Run("ConflictingStoresReturnError", func(t *testing.T) {
+		storeA := transport.NewMemoryCheckoutSessionStore(16, 10*time.Minute, clock)
+		storeB := transport.NewMemoryCheckoutSessionStore(16, 10*time.Minute, clock)
+
+		opts := []proxy.Option{
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{
+				CheckoutSessionStore: storeA,
+			}),
+			proxy.WithWrapperOptions(
+				transport.WithCheckoutSessionStore(storeB),
+			),
+		}
+		if _, err := proxy.NewRESTProxyHandler("http://127.0.0.1:8080", opts...); err == nil {
+			t.Fatal("NewRESTProxyHandler with conflicting CheckoutSessionStore instances: expected error, got nil")
+		}
+		if _, err := proxy.NewMCPProxyHandler("http://127.0.0.1:8080/mcp", opts...); err == nil {
+			t.Fatal("NewMCPProxyHandler with conflicting CheckoutSessionStore instances: expected error, got nil")
+		}
+
+		// Passing the exact same store instance in both places succeeds.
+		sameOpts := []proxy.Option{
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{
+				CheckoutSessionStore: storeA,
+			}),
+			proxy.WithWrapperOptions(
+				transport.WithCheckoutSessionStore(storeA),
+			),
+		}
+		if _, err := proxy.NewRESTProxyHandler("http://127.0.0.1:8080", sameOpts...); err != nil {
+			t.Fatalf("NewRESTProxyHandler with identical CheckoutSessionStore failed: %v", err)
+		}
+		if _, err := proxy.NewMCPProxyHandler("http://127.0.0.1:8080/mcp", sameOpts...); err != nil {
+			t.Fatalf("NewMCPProxyHandler with identical CheckoutSessionStore failed: %v", err)
+		}
+	})
+
+	t.Run("WrapperOptionsStoreSharedWithAP2Bridge", func(t *testing.T) {
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/checkout-sessions":
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, `{"id":"chk_shared_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Espresso","quantity":1,"unit_price":{"amount":3500,"currency":"USD"},"total_price":{"amount":3500,"currency":"USD"}}],"totals":[{"type":"total","amount":3500}]}`)
+			case r.Method == http.MethodPost && r.URL.Path == "/checkout-sessions/chk_shared_1/complete":
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"id":"chk_shared_1","status":"completed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}],"order_id":"ord_shared_1","order":{"id":"ord_shared_1","checkout_id":"chk_shared_1","status":"confirmed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}]}}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"code":"not_found","message":"unknown route"}`)
+			}
+		}))
+		defer backend.Close()
+
+		sharedStore := transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, clock)
+		sharedRedemption := ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(clock))
+
+		// Configure CheckoutSessionStore ONLY via WithWrapperOptions (ap2Cfg.CheckoutSessionStore is nil).
+		ap2Cfg := fx.ap2Config(nil, sharedRedemption, nil)
+		opts := []proxy.Option{
+			proxy.WithHTTPClient(backend.Client()),
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithAP2Config(ap2Cfg),
+			proxy.WithWrapperOptions(
+				transport.WithServerProfiles(fx.merchProfNew, fx.merchProfOld),
+				transport.WithMerchantURL(fx.merchantID),
+				transport.WithCheckoutSessionStore(sharedStore),
+				transport.WithClock(clock),
+				transport.WithAgentProfileResolver(func(_ context.Context, _ string) (*discovery.Profile, error) {
+					return fx.agentProfA, nil
+				}),
+				transport.WithWireValidationMode(transport.WireValidationDisabled),
+			),
+		}
+
+		// Two independent proxy pods sharing only sharedStore via WithWrapperOptions.
+		podA, err := proxy.NewRESTProxyHandler(backend.URL, opts...)
+		if err != nil {
+			t.Fatalf("NewRESTProxyHandler(podA): %v", err)
+		}
+		podB, err := proxy.NewRESTProxyHandler(backend.URL, opts...)
+		if err != nil {
+			t.Fatalf("NewRESTProxyHandler(podB): %v", err)
+		}
+
+		// 1. Create checkout on Pod A.
+		createReq := httptest.NewRequestWithContext(
+			t.Context(),
+			http.MethodPost,
+			"https://gateway.example/checkout-sessions",
+			strings.NewReader(`{"currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}]}`),
+		)
+		createReq.Header.Set("Content-Type", "application/json")
+		createReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+		createRec := httptest.NewRecorder()
+		podA.ServeHTTP(createRec, createReq)
+		if createRec.Code != http.StatusCreated {
+			t.Fatalf("Pod A create status = %d, body = %s", createRec.Code, createRec.Body.String())
+		}
+
+		// Verify ap2bridge wrote CheckoutHash into sharedStore (proving it did not allocate a separate store).
+		rec, found, err := sharedStore.Get(t.Context(), transport.SessionKey{MerchantID: fx.merchantID, CheckoutID: "chk_shared_1"})
+		if err != nil || !found {
+			t.Fatalf("sharedStore.Get(chk_shared_1) = (%+v, %v, %v), want found=true", rec, found, err)
+		}
+		if rec.CheckoutHash == "" {
+			t.Fatalf("expected ap2bridge to populate CheckoutHash in sharedStore, got %+v", rec)
+		}
+
+		// 2. Complete checkout on Pod B using the signed checkout digest from Pod A.
+		digest, err := ap2bridge.CheckoutDigest(createRec.Body.Bytes())
+		if err != nil {
+			t.Fatalf("CheckoutDigest: %v", err)
+		}
+		completeReqObj := fx.buildCompleteReq(t, "chk_shared_1", digest, "jti_shared_cc_1", "jti_shared_cp_1", 3500)
+		completeBody, err := json.Marshal(completeReqObj)
+		if err != nil {
+			t.Fatalf("json.Marshal(completeReq): %v", err)
+		}
+		completeReq := httptest.NewRequestWithContext(
+			t.Context(),
+			http.MethodPost,
+			"https://gateway.example/checkout-sessions/chk_shared_1/complete",
+			bytes.NewReader(completeBody),
+		)
+		completeReq.Header.Set("Content-Type", "application/json")
+		completeReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+		completeRec := httptest.NewRecorder()
+		podB.ServeHTTP(completeRec, completeReq)
+		if completeRec.Code != http.StatusOK {
+			t.Fatalf("Pod B complete status = %d, body = %s", completeRec.Code, completeRec.Body.String())
+		}
+
+		// Verify ap2bridge deleted the session from sharedStore after completion.
+		if _, stillFound, err := sharedStore.Get(t.Context(), transport.SessionKey{MerchantID: fx.merchantID, CheckoutID: "chk_shared_1"}); err != nil || stillFound {
+			t.Fatalf("expected sharedStore session deleted after completion, got found=%v err=%v", stillFound, err)
+		}
+	})
+}
+

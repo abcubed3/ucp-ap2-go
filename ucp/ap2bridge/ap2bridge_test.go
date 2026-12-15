@@ -3505,3 +3505,238 @@ func TestVerifyCompletionAndFastPathAllowedSKUsBinding(t *testing.T) {
 		t.Fatal("envelope backend CompleteCheckout must not be invoked when actual checkout SKU violates allowed_skus")
 	}
 }
+
+type cancelOnCompleteCheckoutService struct {
+	stubCheckoutService
+	onComplete func()
+}
+
+func (s *cancelOnCompleteCheckoutService) CompleteCheckout(ctx context.Context, id string, req *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+	chk, err := s.stubCheckoutService.CompleteCheckout(ctx, id, req)
+	if err == nil && s.onComplete != nil {
+		s.onComplete()
+	}
+	return chk, err
+}
+
+func TestCompleteCheckoutCommitsRedemptionOnCanceledContext(t *testing.T) {
+	t.Parallel()
+
+	t.Run("WrapCheckoutService", func(t *testing.T) {
+		fx := newAutonomousBridgeFixture(t, 25000)
+		merchProfAP2, agentProfAP2 := newTestProfiles(t, true)
+		var now atomic.Int64
+		now.Store(fx.now.UnixNano())
+		clock := func() time.Time { return time.Unix(0, now.Load()).UTC() }
+		sessionStore := transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, clock)
+		redemptionGuard := ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(clock))
+
+		var cancelReq context.CancelFunc
+		svc := &cancelOnCompleteCheckoutService{
+			onComplete: func() {
+				if cancelReq != nil {
+					cancelReq()
+				}
+			},
+		}
+		wrappedSvc, err := ap2bridge.WrapCheckoutService(svc, ap2bridge.CheckoutMiddlewareConfig{
+			MerchantSigner:     fx.merchantPriv,
+			MerchantKeyID:      "merch-cancel-1",
+			ExpectedMerchantID: fx.merchantID,
+			ExpectedAudience:   fx.merchantID,
+			TenantID:           fx.merchantID,
+			ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+				return fx.userJWK, fx.agentJWK, nil
+			},
+			RedemptionStore:      redemptionGuard,
+			CheckoutSessionStore: sessionStore,
+			VerifyOptions: verify.VerifyOptions{
+				Clock: func() time.Time { return clock().Add(1 * time.Minute) },
+			},
+		})
+		if err != nil {
+			t.Fatalf("WrapCheckoutService: %v", err)
+		}
+
+		wrapper := transport.NewServiceWrapperFromHandlers(
+			transport.Handlers{Checkout: wrappedSvc},
+			transport.WithMerchantProfile(merchProfAP2),
+			transport.WithMerchantURL(fx.merchantID),
+			transport.WithCheckoutSessionStore(sessionStore),
+			transport.WithClock(clock),
+			transport.WithAgentProfileResolver(func(_ context.Context, _ string) (*discovery.Profile, error) {
+				return agentProfAP2, nil
+			}),
+		)
+		ap2Meta := transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/ap2"`}
+
+		created, err := wrapper.CreateCheckout(t.Context(), ap2Meta, &schema.CreateCheckoutRequest{
+			Currency:  "USD",
+			LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+		})
+		if err != nil {
+			t.Fatalf("CreateCheckout: %v", err)
+		}
+		sessionKey := transport.SessionKey{MerchantID: fx.merchantID, CheckoutID: created.Value.ID}
+		savedRec, found, err := sessionStore.Get(t.Context(), sessionKey)
+		if err != nil || !found {
+			t.Fatalf("sessionStore.Get(before complete) = (%+v, %v, %v), want found=true", savedRec, found, err)
+		}
+
+		digest, err := ap2bridge.CheckoutDigest(created.RawBody)
+		if err != nil {
+			t.Fatalf("CheckoutDigest: %v", err)
+		}
+		completeReq := fx.buildClosedCompletionForDigest(t, created.Value.ID, digest, "jti_cancel_svc_cc", "jti_cancel_svc_cp", 5000, fx.now.Unix(), fx.now.Add(1*time.Hour).Unix())
+
+		ap2Session, err := negotiate.Intersect(merchProfAP2, agentProfAP2)
+		if err != nil {
+			t.Fatalf("negotiate.Intersect: %v", err)
+		}
+		reqCtx, cancel := context.WithCancel(transport.ContextWithCall(t.Context(), &transport.CallContext{
+			Session: ap2Session,
+		}))
+		defer cancel()
+		cancelReq = cancel
+
+		if _, err := wrappedSvc.CompleteCheckout(reqCtx, created.Value.ID, completeReq); err != nil {
+			t.Fatalf("CompleteCheckout with post-settlement canceled ctx failed: %v", err)
+		}
+
+		// Session should have been deleted despite canceled request context.
+		if _, stillFound, err := sessionStore.Get(t.Context(), sessionKey); err != nil || stillFound {
+			t.Fatalf("expected checkout session deleted after commit, got found=%v err=%v", stillFound, err)
+		}
+
+		// Advance past default 30s lease TTL (within 5m kb+jwt max age) and re-seed session
+		// to prove the redemption lease was committed rather than left uncommitted.
+		now.Store(fx.now.Add(2 * time.Minute).UnixNano())
+		savedRec.ExpiresAt = clock().Add(10 * time.Minute)
+		if err := sessionStore.UpsertAndLock(t.Context(), sessionKey, savedRec); err != nil {
+			t.Fatalf("sessionStore.UpsertAndLock(replay): %v", err)
+		}
+		cancelReq = nil
+		if _, err := wrapper.CompleteCheckout(t.Context(), ap2Meta, created.Value.ID, completeReq); !errors.Is(err, ap2bridge.ErrReplayDetected) {
+			t.Fatalf("replay CompleteCheckout = %v, want ErrReplayDetected", err)
+		}
+	})
+
+	t.Run("WrapEnvelopeHandler", func(t *testing.T) {
+		fx := newAutonomousBridgeFixture(t, 25000)
+		merchProfAP2, agentProfAP2 := newTestProfiles(t, true)
+		var now atomic.Int64
+		now.Store(fx.now.UnixNano())
+		clock := func() time.Time { return time.Unix(0, now.Load()).UTC() }
+		sessionStore := transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, clock)
+		redemptionGuard := ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(clock))
+
+		var cancelReq context.CancelFunc
+		rawBackend := envelopeFunc(func(_ context.Context, env *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+			switch env.Operation {
+			case transport.OpCreateCheckout:
+				return &transport.RawCallResult{
+					StatusCode: http.StatusCreated,
+					RawBody:    json.RawMessage(`{"id":"chk_cancel_env","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Item 1","quantity":1,"unit_price":{"amount":5500,"currency":"USD"},"total_price":{"amount":5500,"currency":"USD"}}],"totals":[{"type":"total","amount":5500}]}`),
+				}, nil
+			case transport.OpCompleteCheckout:
+				if cancelReq != nil {
+					cancelReq()
+				}
+				return &transport.RawCallResult{
+					StatusCode: http.StatusOK,
+					RawBody:    json.RawMessage(`{"id":"chk_cancel_env","status":"completed","currency":"USD","order_id":"ord_cancel_env","line_items":[],"totals":[{"type":"total","amount":5500}],"order":{"id":"ord_cancel_env","status":"confirmed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":5500}]}}`),
+				}, nil
+			default:
+				return &transport.RawCallResult{StatusCode: http.StatusOK, RawBody: json.RawMessage(`{}`)}, nil
+			}
+		})
+
+		wrappedEnv, err := ap2bridge.WrapEnvelopeHandler(rawBackend, ap2bridge.CheckoutMiddlewareConfig{
+			MerchantSigner:     fx.merchantPriv,
+			MerchantKeyID:      "merch-cancel-env-1",
+			ExpectedMerchantID: fx.merchantID,
+			ExpectedAudience:   fx.merchantID,
+			TenantID:           fx.merchantID,
+			ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+				return fx.userJWK, fx.agentJWK, nil
+			},
+			RedemptionStore:      redemptionGuard,
+			CheckoutSessionStore: sessionStore,
+			VerifyOptions: verify.VerifyOptions{
+				Clock: func() time.Time { return clock().Add(1 * time.Minute) },
+			},
+		})
+		if err != nil {
+			t.Fatalf("WrapEnvelopeHandler: %v", err)
+		}
+
+		ap2Session, err := negotiate.Intersect(merchProfAP2, agentProfAP2)
+		if err != nil {
+			t.Fatalf("negotiate.Intersect: %v", err)
+		}
+		ap2Meta := transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/ap2"`}
+
+		created, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+			Operation:  transport.OpCreateCheckout,
+			Meta:       ap2Meta,
+			Session:    ap2Session,
+			RawRequest: json.RawMessage(`{"currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}]}`),
+		})
+		if err != nil {
+			t.Fatalf("HandleEnvelope(CreateCheckout): %v", err)
+		}
+		sessionKey := transport.SessionKey{MerchantID: fx.merchantID, CheckoutID: "chk_cancel_env"}
+		savedRec, found, err := sessionStore.Get(t.Context(), sessionKey)
+		if err != nil || !found {
+			t.Fatalf("sessionStore.Get(before envelope complete) = (%+v, %v, %v), want found=true", savedRec, found, err)
+		}
+
+		digest, err := ap2bridge.CheckoutDigest(created.RawBody)
+		if err != nil {
+			t.Fatalf("CheckoutDigest: %v", err)
+		}
+		completeReq := fx.buildClosedCompletionForDigest(t, "chk_cancel_env", digest, "jti_cancel_env_cc", "jti_cancel_env_cp", 5500, fx.now.Unix(), fx.now.Add(1*time.Hour).Unix())
+		completeReqBytes, err := json.Marshal(completeReq)
+		if err != nil {
+			t.Fatalf("Marshal(completeReq): %v", err)
+		}
+
+		reqCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cancelReq = cancel
+
+		if _, err := wrappedEnv.HandleEnvelope(reqCtx, &transport.OperationEnvelope{
+			Operation:  transport.OpCompleteCheckout,
+			ResourceID: "chk_cancel_env",
+			Meta:       ap2Meta,
+			Session:    ap2Session,
+			RawRequest: completeReqBytes,
+		}); err != nil {
+			t.Fatalf("HandleEnvelope(CompleteCheckout) with post-settlement canceled ctx failed: %v", err)
+		}
+
+		// Session should have been deleted despite canceled request context.
+		if _, stillFound, err := sessionStore.Get(t.Context(), sessionKey); err != nil || stillFound {
+			t.Fatalf("expected checkout session deleted after envelope commit, got found=%v err=%v", stillFound, err)
+		}
+
+		// Advance past default 30s lease TTL (within 5m kb+jwt max age) and re-seed session
+		// to prove the redemption lease was committed rather than left uncommitted.
+		now.Store(fx.now.Add(2 * time.Minute).UnixNano())
+		savedRec.ExpiresAt = clock().Add(10 * time.Minute)
+		if err := sessionStore.UpsertAndLock(t.Context(), sessionKey, savedRec); err != nil {
+			t.Fatalf("sessionStore.UpsertAndLock(replay): %v", err)
+		}
+		cancelReq = nil
+		if _, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+			Operation:  transport.OpCompleteCheckout,
+			ResourceID: "chk_cancel_env",
+			Meta:       ap2Meta,
+			Session:    ap2Session,
+			RawRequest: completeReqBytes,
+		}); !errors.Is(err, ap2bridge.ErrReplayDetected) {
+			t.Fatalf("replay HandleEnvelope(CompleteCheckout) = %v, want ErrReplayDetected", err)
+		}
+	})
+}
+

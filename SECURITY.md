@@ -46,7 +46,7 @@ By default, `ucp/discovery` and all outbound HTTP transports enforce fail-closed
 
 **Production rules for opt-out flags:**
 
-- **`WithAllowPrivateNetworks(true)`:** Intended **only** for local test harnesses (such as `ucpcheck`). **Never** enable this in production where `UCP-Agent`, webhook targets, or discovery URLs can be influenced by external callers.
+- **`WithAllowPrivateNetworks(true)`:** For caller-influenced URLs (`UCP-Agent` profile discovery, webhook targets, and general `ucp/discovery` fetchers), this flag is intended **only** for local test harnesses (such as `ucpcheck`) and must **never** be enabled in production. By contrast, `proxy.WithAllowPrivateNetworks(true)` on `proxy.NewRESTProxyHandler` / `proxy.NewMCPProxyHandler` is scoped exclusively to the operator-configured static reverse-proxy upstream client (for example, an internal HTTPS backend on an RFC 1918 / VPC address) and may be enabled in production while keeping caller `UCP-Agent` discovery, webhooks, and other outbound discovery fetches fail-closed under `SSRFDialControl`.
 - **`WithAllowInsecureLoopback(true)`:** Strictly scoped to plain `http://localhost`, `http://127.0.0.1`, and `http://[::1]` (keeping public and RFC 1918 HTTP blocked). Only enable it in local development or on a reverse-proxy gateway talking to a trusted local upstream sidecar over loopback; never expose a gateway configured with `WithAllowInsecureLoopback(true)` to untrusted `UCP-Agent` profile URLs pointing at unrelated local services on the same host.
 
 ### 2. KMS & Asymmetric Signing Key Handling (`ap2/vdc`, `ucp/signing`)

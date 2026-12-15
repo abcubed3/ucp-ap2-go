@@ -57,6 +57,7 @@ type serverConfig struct {
 	verifyOpts               *signing.VerifyOptions
 	requireSignatures        bool
 	requireSession           bool
+	requireSessionSet        bool
 	maxBodyBytes             int64
 	maxSessions              int
 	sessionTimeout           time.Duration
@@ -90,7 +91,10 @@ func WithRequireSignatures(required bool) ServerOption {
 // WithRequireSession enforces that tools/list and tools/call include a valid
 // Mcp-Session-Id obtained from initialize.
 func WithRequireSession(required bool) ServerOption {
-	return func(c *serverConfig) { c.requireSession = required }
+	return func(c *serverConfig) {
+		c.requireSession = required
+		c.requireSessionSet = true
+	}
 }
 
 // WithMaxBodyBytes caps inbound MCP JSON-RPC request body sizes (default 1 MiB).
@@ -134,9 +138,15 @@ func WithOmitDuplicateTextContent(omit bool) ServerOption {
 }
 
 // WithSessionStore injects a pluggable [SessionStore] for multi-replica MCP
-// session lifecycle management.
+// session lifecycle management and enables session checking unless explicitly
+// disabled via [WithRequireSession].
 func WithSessionStore(store SessionStore) ServerOption {
-	return func(c *serverConfig) { c.sessionStore = store }
+	return func(c *serverConfig) {
+		c.sessionStore = store
+		if store != nil && !c.requireSessionSet {
+			c.requireSession = true
+		}
+	}
 }
 
 // NewServer constructs an official [*sdkmcp.Server] pre-registered with the
@@ -263,6 +273,9 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig, opts []Serv
 	}
 	if cfg.maxSessions <= 0 {
 		cfg.maxSessions = defaultMaxSessions
+	}
+	if cfg.sessionStore != nil && !cfg.requireSessionSet {
+		cfg.requireSession = true
 	}
 	store := cfg.sessionStore
 	if store == nil {

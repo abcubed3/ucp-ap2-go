@@ -1657,3 +1657,116 @@ func TestMCPSessionIsolationAcrossMultiAgentKeyResolver(t *testing.T) {
 		t.Fatalf("Agent A follow-up tools/list status = %d, want 200", followResp.StatusCode)
 	}
 }
+
+func TestMCPWithSessionStoreAutoEnablesSessionEnforcement(t *testing.T) {
+	t.Parallel()
+
+	handlers := transport.Handlers{
+		Checkout: &mcpCheckoutOnlySvc{chks: make(map[string]schema.Checkout)},
+	}
+	merchantProf, err := transport.BuildMerchantProfile("https://merchant.example", schema.SpecVersion, handlers)
+	if err != nil {
+		t.Fatalf("BuildMerchantProfile: %v", err)
+	}
+	wrapperOpts := mcp.WithWrapperOptions(
+		transport.WithMerchantProfile(merchantProf),
+		transport.WithRequireUCPAgent(false),
+	)
+
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agent","version":"1.0"}}}`
+	toolsListBody := `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`
+
+	doReq := func(h http.Handler, method, body, sid string) *httptest.ResponseRecorder {
+		var rBody io.Reader
+		if body != "" {
+			rBody = strings.NewReader(body)
+		}
+		req := httptest.NewRequestWithContext(t.Context(), method, "https://merchant.example/mcp", rBody)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+		} else if method == http.MethodGet {
+			req.Header.Set("Accept", "text/event-stream")
+		}
+		if sid != "" {
+			req.Header.Set(mcp.HeaderSessionID, sid)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("AutoEnabledWithoutWithRequireSession", func(t *testing.T) {
+		store := newSharedTestSessionStore()
+		h := mcp.NewHandlerFromHandlers(handlers, mcp.WithSessionStore(store), wrapperOpts)
+
+		// POST tools/list without Mcp-Session-Id is rejected.
+		if rec := doReq(h, http.MethodPost, toolsListBody, ""); rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST tools/list without session status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+		}
+		// GET without Mcp-Session-Id is rejected.
+		if rec := doReq(h, http.MethodGet, "", ""); rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET without session status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+		}
+		// DELETE without Mcp-Session-Id is rejected.
+		if rec := doReq(h, http.MethodDelete, "", ""); rec.Code != http.StatusBadRequest {
+			t.Fatalf("DELETE without session status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+		}
+
+		// Initialize mints a session persisted in store.
+		initRec := doReq(h, http.MethodPost, initBody, "")
+		if initRec.Code != http.StatusOK {
+			t.Fatalf("POST initialize status = %d, want 200 (body=%s)", initRec.Code, initRec.Body.String())
+		}
+		sid := initRec.Header().Get(mcp.HeaderSessionID)
+		if sid == "" {
+			t.Fatal("expected non-empty Mcp-Session-Id from initialize")
+		}
+
+		// POST tools/list with valid session succeeds.
+		if rec := doReq(h, http.MethodPost, toolsListBody, sid); rec.Code != http.StatusOK {
+			t.Fatalf("POST tools/list with valid session status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+
+		// DELETE with valid session terminates it in store.
+		if rec := doReq(h, http.MethodDelete, "", sid); rec.Code != http.StatusNoContent {
+			t.Fatalf("DELETE with valid session status = %d, want 204 (body=%s)", rec.Code, rec.Body.String())
+		}
+
+		// Subsequent POST and GET with deleted session are rejected.
+		if rec := doReq(h, http.MethodPost, toolsListBody, sid); rec.Code != http.StatusNotFound {
+			t.Fatalf("POST tools/list after DELETE status = %d, want 404 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if rec := doReq(h, http.MethodGet, "", sid); rec.Code != http.StatusNotFound {
+			t.Fatalf("GET after DELETE status = %d, want 404 (body=%s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("ExplicitWithRequireSessionFalseOverrides", func(t *testing.T) {
+		orders := []struct {
+			name string
+			opts []mcp.ServerOption
+		}{
+			{
+				name: "StoreThenDisable",
+				opts: []mcp.ServerOption{mcp.WithSessionStore(newSharedTestSessionStore()), mcp.WithRequireSession(false), wrapperOpts},
+			},
+			{
+				name: "DisableThenStore",
+				opts: []mcp.ServerOption{mcp.WithRequireSession(false), mcp.WithSessionStore(newSharedTestSessionStore()), wrapperOpts},
+			},
+		}
+		for _, tc := range orders {
+			t.Run(tc.name, func(t *testing.T) {
+				h := mcp.NewHandlerFromHandlers(handlers, tc.opts...)
+				if rec := doReq(h, http.MethodPost, toolsListBody, ""); rec.Code != http.StatusOK {
+					t.Fatalf("POST tools/list with RequireSession(false) status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+				}
+				if rec := doReq(h, http.MethodDelete, "", ""); rec.Code != http.StatusNoContent {
+					t.Fatalf("DELETE with RequireSession(false) status = %d, want 204 (body=%s)", rec.Code, rec.Body.String())
+				}
+			})
+		}
+	})
+}
+
