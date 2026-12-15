@@ -383,3 +383,102 @@ func TestRegistryConcurrentMultiVersionAndRejections(t *testing.T) {
 		t.Fatal("expected invalid JSON error")
 	}
 }
+
+func TestValidateOrderOperationsAndCustomDeclarativeBundle(t *testing.T) {
+	reg := spec.DefaultRegistry()
+	const ver = "2026-08-25"
+
+	validOrder := `{"id":"ord_1","status":"confirmed","currency":"USD","line_items":[],"totals":[]}`
+	validDecline := `{"code":"order_not_cancelable","severity":"recoverable","message":"Order already shipped"}`
+	invalidOrder := `{"id":"ord_1","status":"bogus","currency":"USD","line_items":[],"totals":[]}`
+
+	// get_order
+	for _, req := range []string{``, `{}`, `{"id":"ord_1"}`} {
+		if err := reg.ValidateOperationRequest(ver, "get_order", []byte(req)); err != nil {
+			t.Fatalf("get_order valid request %s failed: %v", req, err)
+		}
+	}
+	if err := reg.ValidateOperationRequest(ver, "get_order", []byte(`{"id":""}`)); err == nil {
+		t.Fatal("get_order empty id should fail")
+	}
+	if err := reg.ValidateOperationResponse(ver, "get_order", []byte(validOrder)); err != nil {
+		t.Fatalf("get_order valid response failed: %v", err)
+	}
+	if err := reg.ValidateOperationResponse(ver, "get_order", []byte(invalidOrder)); err == nil {
+		t.Fatal("get_order invalid response should fail")
+	}
+
+	// cancel_order accepts either order or recoverable error
+	if err := reg.ValidateOperationRequest(ver, "cancel_order", []byte(`{"id":"ord_1"}`)); err != nil {
+		t.Fatalf("cancel_order valid request failed: %v", err)
+	}
+	if err := reg.ValidateOperationResponse(ver, "cancel_order", []byte(validOrder)); err != nil {
+		t.Fatalf("cancel_order valid order response failed: %v", err)
+	}
+	if err := reg.ValidateOperationResponse(ver, "cancel_order", []byte(validDecline)); err != nil {
+		t.Fatalf("cancel_order valid decline response failed: %v", err)
+	}
+	if err := reg.ValidateOperationResponse(ver, "cancel_order", []byte(invalidOrder)); err == nil {
+		t.Fatal("cancel_order invalid response should fail")
+	}
+
+	// Register a synthetic multi-file 2026-10-01 bundle with cross-document $ref and custom operations.json
+	customReg := spec.NewRegistry()
+	err := customReg.Register(spec.Bundle{
+		Version: "2026-10-01",
+		OperationsJSON: []byte(`{
+			"version": "2026-10-01",
+			"operations": {
+				"create_subscription": {
+					"request": { "schema": "subscription#/$defs/CreateRequest" },
+					"response": { "schema": "subscription" }
+				}
+			}
+		}`),
+		Schemas: map[string][]byte{
+			"money": []byte(`{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"$id": "https://ucp.dev/2026-10-01/schemas/money.schema.json",
+				"type": "object",
+				"required": ["amount", "currency"],
+				"properties": {
+					"amount": { "type": "integer", "minimum": 0 },
+					"currency": { "type": "string", "pattern": "^[A-Z]{3}$" }
+				},
+				"additionalProperties": false
+			}`),
+			"subscription": []byte(`{
+				"$schema": "https://json-schema.org/draft/2020-12/schema",
+				"$id": "https://ucp.dev/2026-10-01/schemas/subscription.schema.json",
+				"type": "object",
+				"required": ["id", "price"],
+				"properties": {
+					"id": { "type": "string", "minLength": 1 },
+					"price": { "$ref": "money.schema.json" }
+				},
+				"$defs": {
+					"CreateRequest": {
+						"type": "object",
+						"required": ["plan_id", "price"],
+						"properties": {
+							"plan_id": { "type": "string", "minLength": 1 },
+							"price": { "$ref": "https://ucp.dev/2026-10-01/schemas/money.schema.json" }
+						}
+					}
+				}
+			}`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Register(2026-10-01): %v", err)
+	}
+	if err := customReg.ValidateOperationRequest("2026-10-01", "create_subscription", []byte(`{"plan_id":"pro","price":{"amount":999,"currency":"USD"}}`)); err != nil {
+		t.Fatalf("custom create_subscription valid request failed: %v", err)
+	}
+	if err := customReg.ValidateOperationRequest("2026-10-01", "create_subscription", []byte(`{"plan_id":"pro","price":{"amount":-1,"currency":"USD"}}`)); err == nil {
+		t.Fatal("custom create_subscription invalid request should fail")
+	}
+	if err := customReg.ValidateOperationResponse("2026-10-01", "create_subscription", []byte(`{"id":"sub_1","price":{"amount":999,"currency":"USD"}}`)); err != nil {
+		t.Fatalf("custom create_subscription valid response failed: %v", err)
+	}
+}

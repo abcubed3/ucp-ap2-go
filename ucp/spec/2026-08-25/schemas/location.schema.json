@@ -8,93 +8,191 @@
     "PostalAddress": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["country"],
+      "required": [
+        "country"
+      ],
       "properties": {
-        "street_address": { "type": "string" },
-        "locality": { "type": "string" },
-        "region": { "type": "string" },
-        "postal_code": { "type": "string" },
-        "country": { "type": "string", "minLength": 2, "maxLength": 2, "pattern": "^[A-Z]{2}$" }
+        "street_address": {
+          "type": "string"
+        },
+        "locality": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        },
+        "postal_code": {
+          "type": "string"
+        },
+        "country": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 2,
+          "pattern": "^[A-Z]{2}$"
+        }
       }
     },
     "LocationSearchRequest": {
       "type": "object",
       "additionalProperties": true,
-      "x-ucp-extensible": true,
       "properties": {
-        "query": { "type": "string" },
-        "postal_code": { "type": "string" },
-        "country": { "type": "string", "minLength": 2, "maxLength": 2, "pattern": "^[A-Z]{2}$" },
-        "latitude": { "type": "number", "minimum": -90, "maximum": 90, "x-go-pointer": true },
-        "longitude": { "type": "number", "minimum": -180, "maximum": 180, "x-go-pointer": true },
-        "radius_meters": { "type": "integer", "minimum": 1 },
-        "cursor": { "type": "string" },
-        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+        "query": {
+          "type": "string"
+        },
+        "postal_code": {
+          "type": "string"
+        },
+        "country": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 2,
+          "pattern": "^[A-Z]{2}$"
+        },
+        "latitude": {
+          "type": "number",
+          "minimum": -90,
+          "maximum": 90
+        },
+        "longitude": {
+          "type": "number",
+          "minimum": -180,
+          "maximum": 180
+        },
+        "radius_meters": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cursor": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
       }
     },
     "LocationSearchResponse": {
       "type": "object",
       "additionalProperties": true,
-      "x-ucp-extensible": true,
-      "required": ["locations"],
+      "required": [
+        "locations"
+      ],
       "properties": {
-        "ucp": { "$ref": "#/$defs/UCPMeta" },
+        "ucp": {
+          "$ref": "#/$defs/UCPMeta"
+        },
         "locations": {
           "type": "array",
-          "items": { "$ref": "#/$defs/Location" }
+          "items": {
+            "$ref": "#/$defs/Location"
+          }
         },
-        "next_cursor": { "type": "string" }
+        "next_cursor": {
+          "type": "string"
+        }
       }
     },
     "Location": {
       "type": "object",
       "additionalProperties": true,
-      "x-ucp-extensible": true,
-      "required": ["id", "name", "address"],
+      "required": [
+        "id",
+        "name",
+        "address"
+      ],
       "properties": {
-        "id": { "type": "string", "minLength": 1 },
-        "name": { "type": "string", "minLength": 1 },
-        "address": { "$ref": "#/$defs/PostalAddress" },
-        "phone": { "type": "string" },
-        "pickup_enabled": { "type": "boolean" },
-        "delivery_enabled": { "type": "boolean" },
-        "hours": { "type": "string" }
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "address": {
+          "$ref": "#/$defs/PostalAddress"
+        },
+        "phone": {
+          "type": "string"
+        },
+        "pickup_enabled": {
+          "type": "boolean"
+        },
+        "delivery_enabled": {
+          "type": "boolean"
+        },
+        "hours": {
+          "type": "string"
+        }
       }
     },
     "UCPMeta": {
       "type": "object",
       "additionalProperties": true,
-      "x-ucp-extensible": true,
-      "required": ["version"],
+      "required": [
+        "version"
+      ],
       "properties": {
-        "version": { "type": "string", "minLength": 1 },
-        "profile": { "type": "string", "format": "uri" },
-        "session_id": { "type": "string", "minLength": 1 },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile": {
+          "type": "string",
+          "format": "uri"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
         "services": {
           "type": "object",
-          "additionalProperties": { "$ref": "#/$defs/ServiceEntry" }
+          "additionalProperties": {
+            "$ref": "#/$defs/ServiceEntry"
+          }
         },
         "capabilities": {
           "type": "array",
-          "items": { "$ref": "#/$defs/CapabilityMeta" }
+          "items": {
+            "$ref": "#/$defs/CapabilityMeta"
+          }
         }
       }
     },
     "CapabilityMeta": {
       "type": "object",
       "additionalProperties": true,
-      "x-ucp-extensible": true,
-      "required": ["name", "version"],
+      "required": [
+        "name",
+        "version"
+      ],
       "properties": {
-        "name": { "type": "string", "minLength": 3, "pattern": "^[a-z0-9-]+(\\.[a-z0-9_-]+)+$" },
-        "version": { "type": "string", "minLength": 1 },
-        "spec": { "type": "string", "format": "uri" },
-        "schema": { "type": "string", "format": "uri" },
+        "name": {
+          "type": "string",
+          "minLength": 3,
+          "pattern": "^[a-z0-9-]+(\\.[a-z0-9_-]+)+$"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "spec": {
+          "type": "string",
+          "format": "uri"
+        },
+        "schema": {
+          "type": "string",
+          "format": "uri"
+        },
         "extends": {
           "type": "array",
-          "items": { "type": "string", "minLength": 3 }
+          "items": {
+            "type": "string",
+            "minLength": 3
+          }
         },
-        "config": { "x-go-type": "json.RawMessage" }
+        "config": {}
       }
     },
     "ServiceEntry": {

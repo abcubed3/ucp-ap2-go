@@ -8,110 +8,210 @@
     "Profile": {
       "type": "object",
       "additionalProperties": true,
-      "x-ucp-extensible": true,
-      "required": ["ucp"],
+      "required": [
+        "ucp"
+      ],
       "properties": {
-        "ucp": { "$ref": "#/$defs/ProfileUCPMeta" },
+        "ucp": {
+          "$ref": "#/$defs/ProfileUCPMeta"
+        },
         "signing_keys": {
           "type": "array",
-          "items": { "$ref": "#/$defs/SigningKey" }
+          "items": {
+            "$ref": "#/$defs/SigningKey"
+          }
         },
-        "payment": { "$ref": "#/$defs/PaymentConfig" }
+        "payment": {
+          "$ref": "#/$defs/PaymentConfig"
+        }
       }
     },
     "ProfileUCPMeta": {
       "type": "object",
       "additionalProperties": true,
-      "x-ucp-extensible": true,
-      "required": ["version"],
+      "required": [
+        "version"
+      ],
       "properties": {
-        "version": { "type": "string", "minLength": 1 },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
         "services": {
           "type": "object",
-          "additionalProperties": { "$ref": "#/$defs/ServiceEntry" }
+          "additionalProperties": {
+            "$ref": "#/$defs/ServiceEntry"
+          }
         },
         "capabilities": {
           "type": "array",
-          "items": { "$ref": "#/$defs/CapabilityMeta" }
+          "items": {
+            "$ref": "#/$defs/CapabilityMeta"
+          }
         }
       }
     },
     "UCPMeta": {
       "type": "object",
       "additionalProperties": true,
-      "x-ucp-extensible": true,
-      "required": ["version"],
+      "required": [
+        "version"
+      ],
       "properties": {
-        "version": { "type": "string", "minLength": 1 },
-        "profile": { "type": "string", "format": "uri" },
-        "session_id": { "type": "string", "minLength": 1 },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile": {
+          "type": "string",
+          "format": "uri"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
         "services": {
           "type": "object",
-          "additionalProperties": { "$ref": "#/$defs/ServiceEntry" }
+          "additionalProperties": {
+            "$ref": "#/$defs/ServiceEntry"
+          }
         },
         "capabilities": {
           "type": "array",
-          "items": { "$ref": "#/$defs/CapabilityMeta" }
+          "items": {
+            "$ref": "#/$defs/CapabilityMeta"
+          }
         }
       }
     },
     "CapabilityMeta": {
       "type": "object",
       "additionalProperties": true,
-      "x-ucp-extensible": true,
-      "required": ["name", "version"],
+      "required": [
+        "name",
+        "version"
+      ],
       "properties": {
-        "name": { "type": "string", "minLength": 3, "pattern": "^[a-z0-9-]+(\\.[a-z0-9_-]+)+$" },
-        "version": { "type": "string", "minLength": 1 },
-        "spec": { "type": "string", "format": "uri" },
-        "schema": { "type": "string", "format": "uri" },
+        "name": {
+          "type": "string",
+          "minLength": 3,
+          "pattern": "^[a-z0-9-]+(\\.[a-z0-9_-]+)+$"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "spec": {
+          "type": "string",
+          "format": "uri"
+        },
+        "schema": {
+          "type": "string",
+          "format": "uri"
+        },
         "extends": {
           "type": "array",
-          "items": { "type": "string", "minLength": 3 }
+          "items": {
+            "type": "string",
+            "minLength": 3
+          }
         },
-        "config": { "x-go-type": "json.RawMessage" }
+        "config": {}
       }
     },
     "ServiceEntry": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["version"],
+      "required": [
+        "version"
+      ],
       "properties": {
-        "version": { "type": "string", "minLength": 1 },
-        "spec": { "type": "string", "format": "uri" },
-        "rest": { "$ref": "#/$defs/TransportBinding" },
-        "mcp": { "$ref": "#/$defs/TransportBinding" },
-        "a2a": { "$ref": "#/$defs/TransportBinding" },
-        "embedded": { "$ref": "#/$defs/TransportBinding" }
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "spec": {
+          "type": "string",
+          "format": "uri"
+        },
+        "rest": {
+          "$ref": "#/$defs/TransportBinding"
+        },
+        "mcp": {
+          "$ref": "#/$defs/TransportBinding"
+        },
+        "a2a": {
+          "$ref": "#/$defs/TransportBinding"
+        },
+        "embedded": {
+          "$ref": "#/$defs/TransportBinding"
+        }
       }
     },
     "TransportBinding": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "schema": { "type": "string", "format": "uri" },
-        "endpoint": { "type": "string", "format": "uri" },
-        "continue_url": { "type": "string", "format": "uri" },
+        "schema": {
+          "type": "string",
+          "format": "uri"
+        },
+        "endpoint": {
+          "type": "string",
+          "format": "uri"
+        },
+        "continue_url": {
+          "type": "string",
+          "format": "uri"
+        },
         "allowed_origins": {
           "type": "array",
-          "items": { "type": "string", "minLength": 1 }
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       }
     },
     "SigningKey": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["kty"],
+      "required": [
+        "kty"
+      ],
       "properties": {
-        "kty": { "type": "string", "enum": ["EC", "OKP", "RSA"] },
-        "crv": { "type": "string" },
-        "kid": { "type": "string" },
-        "use": { "type": "string" },
-        "alg": { "type": "string" },
-        "x": { "type": "string" },
-        "y": { "type": "string" },
-        "n": { "type": "string" },
-        "e": { "type": "string" }
+        "kty": {
+          "type": "string",
+          "enum": [
+            "EC",
+            "OKP",
+            "RSA"
+          ]
+        },
+        "crv": {
+          "type": "string"
+        },
+        "kid": {
+          "type": "string"
+        },
+        "use": {
+          "type": "string"
+        },
+        "alg": {
+          "type": "string"
+        },
+        "x": {
+          "type": "string"
+        },
+        "y": {
+          "type": "string"
+        },
+        "n": {
+          "type": "string"
+        },
+        "e": {
+          "type": "string"
+        }
       }
     },
     "PaymentConfig": {
@@ -120,19 +220,32 @@
       "properties": {
         "handlers": {
           "type": "array",
-          "items": { "$ref": "#/$defs/PaymentHandlerRef" }
+          "items": {
+            "$ref": "#/$defs/PaymentHandlerRef"
+          }
         }
       }
     },
     "PaymentHandlerRef": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "name"],
+      "required": [
+        "id",
+        "name"
+      ],
       "properties": {
-        "id": { "type": "string", "minLength": 1 },
-        "name": { "type": "string", "minLength": 1 },
-        "version": { "type": "string" },
-        "config": { "x-go-type": "json.RawMessage" }
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string"
+        },
+        "config": {}
       }
     }
   }

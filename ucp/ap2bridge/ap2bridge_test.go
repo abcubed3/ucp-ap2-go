@@ -1908,7 +1908,7 @@ func TestWrapEnvelopeHandlerRawAP2AndNonAP2(t *testing.T) {
 			return &transport.RawCallResult{
 				StatusCode: http.StatusCreated,
 				Headers:    hdr,
-				RawBody:    json.RawMessage(`{"id":"chk_env_1","status":"ready_for_complete","currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}],"totals":[{"type":"total","amount":7200}],"custom_merchant_field":42.5}`),
+				RawBody:    json.RawMessage(`{"id":"chk_env_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Item 1","quantity":1,"unit_price":{"amount":7200,"currency":"USD"},"total_price":{"amount":7200,"currency":"USD"}}],"totals":[{"type":"total","amount":7200}],"custom_merchant_field":42.5}`),
 			}, nil
 		case transport.OpCompleteCheckout:
 			if downstreamFail.Load() {
@@ -1916,7 +1916,7 @@ func TestWrapEnvelopeHandlerRawAP2AndNonAP2(t *testing.T) {
 			}
 			return &transport.RawCallResult{
 				StatusCode: http.StatusOK,
-				RawBody:    json.RawMessage(`{"id":"chk_env_1","status":"completed","currency":"USD","order_id":"ord_env_1","totals":[{"type":"total","amount":7200}],"order":{"id":"ord_env_1","status":"confirmed","currency":"USD","totals":[{"type":"total","amount":7200}]},"custom_merchant_field":42.5}`),
+				RawBody:    json.RawMessage(`{"id":"chk_env_1","status":"completed","currency":"USD","order_id":"ord_env_1","line_items":[],"totals":[{"type":"total","amount":7200}],"order":{"id":"ord_env_1","status":"confirmed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":7200}]},"custom_merchant_field":42.5}`),
 			}, nil
 		default:
 			return &transport.RawCallResult{StatusCode: http.StatusOK, RawBody: json.RawMessage(`{"id":"chk_env_1","status":"canceled"}`)}, nil

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
@@ -50,6 +51,25 @@ type RequestMeta struct {
 // AgentProfileResolver resolves an agent's /.well-known/ucp profile by URL.
 type AgentProfileResolver func(ctx context.Context, profileURL string) (*discovery.Profile, error)
 
+// WireValidationMode controls how [EnvelopeEngine] validates raw inbound
+// requests and outbound responses against the configured [*spec.Registry].
+type WireValidationMode int
+
+const (
+	// WireValidationStrict validates both inbound requests and outbound responses
+	// against the negotiated UCP specification version and rejects invalid payloads
+	// (default).
+	WireValidationStrict WireValidationMode = iota
+	// WireValidationRequestOnly validates inbound requests and skips outbound
+	// response validation.
+	WireValidationRequestOnly
+	// WireValidationWarnOnly validates both inbound requests and outbound
+	// responses without rejecting non-conforming payloads.
+	WireValidationWarnOnly
+	// WireValidationDisabled disables both request and response schema validation.
+	WireValidationDisabled
+)
+
 type wrapperConfig struct {
 	serverProfiles          []*discovery.Profile
 	merchantProfileResolver MerchantProfileResolver
@@ -70,7 +90,10 @@ type wrapperConfig struct {
 	checkoutSessionStore    CheckoutSessionStore
 	idempotencyStore        IdempotencyStore
 	specRegistry            *spec.Registry
+	specRegistrySet         bool
+	wireValidationMode      WireValidationMode
 	codecRegistry           *schema.CodecRegistry
+	allowCodecFallback      bool
 	allowInsecureLoopback   bool
 }
 
@@ -117,6 +140,9 @@ func (c *wrapperConfig) normalize() {
 	}
 	if c.idempotencyStore == nil {
 		c.idempotencyStore = NewMemoryIdempotencyStore(c.maxIdemEntries, c.clock)
+	}
+	if !c.specRegistrySet && c.specRegistry == nil && c.wireValidationMode != WireValidationDisabled {
+		c.specRegistry = spec.DefaultRegistry()
 	}
 	if c.codecRegistry == nil {
 		c.codecRegistry = schema.DefaultCodecRegistry()
@@ -238,15 +264,33 @@ func WithIdempotencyStore(store IdempotencyStore) WrapperOption {
 }
 
 // WithSpecRegistry configures a versioned [*spec.Registry] for validating raw
-// wire payloads against the negotiated UCP specification version.
+// wire payloads against the negotiated UCP specification version. Passing nil
+// explicitly disables default wire schema validation.
 func WithSpecRegistry(reg *spec.Registry) WrapperOption {
-	return func(c *wrapperConfig) { c.specRegistry = reg }
+	return func(c *wrapperConfig) {
+		c.specRegistry = reg
+		c.specRegistrySet = true
+	}
+}
+
+// WithWireValidationMode configures how [EnvelopeEngine] enforces wire schema
+// validation for inbound requests and outbound responses. Defaults to
+// [WireValidationStrict].
+func WithWireValidationMode(mode WireValidationMode) WrapperOption {
+	return func(c *wrapperConfig) { c.wireValidationMode = mode }
 }
 
 // WithCodecRegistry configures a [*schema.CodecRegistry] for translating wire
 // payloads to and from canonical [schema] Go structs across UCP versions.
 func WithCodecRegistry(reg *schema.CodecRegistry) WrapperOption {
 	return func(c *wrapperConfig) { c.codecRegistry = reg }
+}
+
+// WithAllowCodecFallback enables explicit fallback to the canonical
+// [schema.SpecVersion] codec when a negotiated UCP version has no registered
+// [schema.VersionCodec]. Defaults to false (fail closed with [ErrUnsupportedCodec]).
+func WithAllowCodecFallback(allow bool) WrapperOption {
+	return func(c *wrapperConfig) { c.allowCodecFallback = allow }
 }
 
 // WithAllowInsecureLoopback permits plain HTTP loopback UCP-Agent and
@@ -292,6 +336,7 @@ func NewServiceWrapperFromHandlers(h Handlers, opts ...WrapperOption) *ServiceWr
 	}
 	engine := NewEnvelopeEngine(adapter, opts...)
 	adapter.codecRegistry = engine.cfg.codecRegistry
+	adapter.allowCodecFallback = engine.cfg.allowCodecFallback
 	adapter.allowInsecureLoopback = engine.cfg.allowInsecureLoopback
 	if h.Catalog == nil && h.Location == nil && h.Cart == nil && h.Checkout == nil {
 		engine.handler = nil
@@ -686,19 +731,31 @@ func callResultFromRaw[T any](res *RawCallResult, typedVal any, session *negotia
 type typedEnvelopeAdapter struct {
 	handlers              Handlers
 	codecRegistry         *schema.CodecRegistry
+	allowCodecFallback    bool
 	allowInsecureLoopback bool
 }
 
-func (a *typedEnvelopeAdapter) codecFor(version string) schema.VersionCodec {
+func (a *typedEnvelopeAdapter) codecFor(version string) (schema.VersionCodec, error) {
+	ver := strings.TrimSpace(version)
+	if ver == "" {
+		ver = schema.SpecVersion
+	}
 	if a.codecRegistry != nil {
-		if c, ok := a.codecRegistry.Codec(version); ok {
-			return c
+		if c, ok := a.codecRegistry.Codec(ver); ok {
+			return c, nil
 		}
 	}
-	if c, ok := schema.DefaultCodecRegistry().Codec(schema.SpecVersion); ok {
-		return c
+	if a.allowCodecFallback {
+		if a.codecRegistry != nil {
+			if c, ok := a.codecRegistry.Codec(schema.SpecVersion); ok {
+				return c, nil
+			}
+		}
+		if c, ok := schema.DefaultCodecRegistry().Codec(schema.SpecVersion); ok {
+			return c, nil
+		}
 	}
-	return nil
+	return nil, fmt.Errorf("%w: no VersionCodec registered for UCP version %q", ErrUnsupportedCodec, ver)
 }
 
 func decodeTypedRequest[R any](codec schema.VersionCodec, op string, raw []byte, carrier *typedCallCarrier, required bool) (*R, error) {
@@ -732,7 +789,10 @@ func encodeTypedResponse(codec schema.VersionCodec, op string, val any) ([]byte,
 
 func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *OperationEnvelope) (*RawCallResult, error) {
 	carrier, _ := ctx.Value(typedCallCarrierKey{}).(*typedCallCarrier)
-	codec := a.codecFor(env.SpecVersion)
+	codec, err := a.codecFor(env.SpecVersion)
+	if err != nil {
+		return nil, err
+	}
 	session := env.Session
 	op := env.Operation
 

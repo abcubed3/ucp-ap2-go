@@ -867,10 +867,11 @@ func (m *mcpCheckoutOnlySvc) CreateCheckout(_ context.Context, req *schema.Creat
 		return nil, m.err
 	}
 	chk := schema.Checkout{
-		ID:       "chk_partial_mcp_1",
-		Status:   "ready_for_complete",
-		Currency: req.Currency,
-		Totals:   []schema.Total{{Type: "total", Amount: 1200}},
+		ID:        "chk_partial_mcp_1",
+		Status:    "ready_for_complete",
+		Currency:  req.Currency,
+		LineItems: []schema.LineItem{},
+		Totals:    []schema.Total{{Type: "total", Amount: 1200}},
 	}
 	m.chks[chk.ID] = chk
 	return &chk, nil

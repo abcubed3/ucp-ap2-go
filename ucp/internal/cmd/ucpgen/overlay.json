@@ -1,0 +1,116 @@
+{
+  "types": {
+    "CapabilityMeta": {
+      "extensible": true,
+      "properties": {
+        "config": {
+          "go_type": "json.RawMessage"
+        }
+      }
+    },
+    "Cart": {
+      "extensible": true
+    },
+    "CatalogItem": {
+      "extensible": true
+    },
+    "CatalogSearchRequest": {
+      "extensible": true
+    },
+    "CatalogSearchResponse": {
+      "extensible": true
+    },
+    "Checkout": {
+      "extensible": true,
+      "raw_json": true
+    },
+    "CompleteCheckoutRequest": {
+      "extensible": true
+    },
+    "CreateCartRequest": {
+      "extensible": true
+    },
+    "CreateCheckoutRequest": {
+      "extensible": true
+    },
+    "DiscountsExtension": {
+      "extensible": true
+    },
+    "Fulfillment": {
+      "extensible": true
+    },
+    "LineItem": {
+      "extensible": true
+    },
+    "Location": {
+      "extensible": true
+    },
+    "LocationSearchRequest": {
+      "extensible": true,
+      "properties": {
+        "latitude": {
+          "pointer": true
+        },
+        "longitude": {
+          "pointer": true
+        }
+      }
+    },
+    "LocationSearchResponse": {
+      "extensible": true
+    },
+    "LoyaltyAccount": {
+      "extensible": true
+    },
+    "LoyaltyExtension": {
+      "extensible": true
+    },
+    "LoyaltyRedemption": {
+      "extensible": true
+    },
+    "Order": {
+      "extensible": true
+    },
+    "PaymentHandlerRef": {
+      "properties": {
+        "config": {
+          "go_type": "json.RawMessage"
+        }
+      }
+    },
+    "PaymentInstrument": {
+      "extensible": true,
+      "properties": {
+        "credential": {
+          "go_type": "json.RawMessage"
+        }
+      }
+    },
+    "Profile": {
+      "extensible": true
+    },
+    "ProfileUCPMeta": {
+      "extensible": true
+    },
+    "RecoverableError": {
+      "extensible": true
+    },
+    "RiskSignals": {
+      "extensible": true,
+      "properties": {
+        "session_risk_score": {
+          "pointer": true
+        }
+      }
+    },
+    "UCPMeta": {
+      "extensible": true
+    },
+    "UpdateCartRequest": {
+      "extensible": true
+    },
+    "UpdateCheckoutRequest": {
+      "extensible": true
+    }
+  }
+}

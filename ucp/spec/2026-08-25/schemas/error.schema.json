@@ -8,18 +8,38 @@
     "RecoverableError": {
       "type": "object",
       "additionalProperties": true,
-      "x-ucp-extensible": true,
-      "required": ["code", "severity", "message"],
+      "required": [
+        "code",
+        "severity",
+        "message"
+      ],
       "properties": {
-        "code": { "type": "string", "minLength": 1 },
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
         "severity": {
           "type": "string",
-          "enum": ["recoverable", "requires_buyer_input", "requires_buyer_review"]
+          "enum": [
+            "recoverable",
+            "requires_buyer_input",
+            "requires_buyer_review"
+          ]
         },
-        "message": { "type": "string", "minLength": 1 },
-        "path": { "type": "string" },
-        "retryable": { "type": "boolean" },
-        "continue_url": { "type": "string", "format": "uri" }
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "continue_url": {
+          "type": "string",
+          "format": "uri"
+        }
       }
     }
   }

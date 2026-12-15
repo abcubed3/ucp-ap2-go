@@ -21,27 +21,11 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/internal/schematest"
 )
 
-//go:embed 2026-08-25/lock.json 2026-08-25/schemas/*.schema.json
+//go:embed [0-9]*
 var embeddedSpecs embed.FS
 
 // BuiltinVersion20260825 is the embedded UCP 2026-08-25 specification version.
 const BuiltinVersion20260825 = "2026-08-25"
-
-const (
-	opSearchCatalog     = "search_catalog"
-	opLookupCatalogItem = "lookup_catalog_item"
-	opSearchLocations   = "search_locations"
-	opLookupLocation    = "lookup_location"
-	opCreateCart        = "create_cart"
-	opGetCart           = "get_cart"
-	opUpdateCart        = "update_cart"
-	opCancelCart        = "cancel_cart"
-	opCreateCheckout    = "create_checkout"
-	opGetCheckout       = "get_checkout"
-	opUpdateCheckout    = "update_checkout"
-	opCompleteCheckout  = "complete_checkout"
-	opCancelCheckout    = "cancel_checkout"
-)
 
 var idOnlySchema = mustCompileIDOnlySchema()
 
@@ -59,11 +43,13 @@ func mustCompileIDOnlySchema() *schematest.Schema {
 	return s
 }
 
-// Bundle contains a versioned UCP specification lockfile and JSON Schema set.
+// Bundle contains a versioned UCP specification lockfile, optional declarative
+// operation bindings manifest, and JSON Schema set.
 type Bundle struct {
-	Version  string
-	LockJSON []byte
-	Schemas  map[string][]byte // keyed by stem, e.g. "checkout", "cart", "catalog"
+	Version        string
+	LockJSON       []byte
+	OperationsJSON []byte
+	Schemas        map[string][]byte // keyed by stem, e.g. "checkout", "cart", "catalog"
 }
 
 type lockFile struct {
@@ -76,9 +62,27 @@ type lockFile struct {
 	} `json:"files"`
 }
 
+type operationPayloadBinding struct {
+	Schema      string `json:"schema,omitempty"`
+	ErrorSchema string `json:"error_schema,omitempty"`
+	IDOnly      bool   `json:"id_only,omitempty"`
+	AllowEmpty  bool   `json:"allow_empty,omitempty"`
+}
+
+type operationBinding struct {
+	Request  operationPayloadBinding `json:"request"`
+	Response operationPayloadBinding `json:"response"`
+}
+
+type operationsManifest struct {
+	Version    string                      `json:"version"`
+	Operations map[string]operationBinding `json:"operations"`
+}
+
 type compiledBundle struct {
-	version string
-	schemas map[string]*schematest.Schema
+	version    string
+	bundle     *schematest.Bundle
+	operations map[string]operationBinding
 }
 
 // Registry stores compiled UCP specification bundles keyed by version and
@@ -93,17 +97,23 @@ var (
 	defaultReg     *Registry
 )
 
-// DefaultRegistry returns the shared registry pre-loaded with embedded UCP
-// specification snapshots (currently "2026-08-25").
+// DefaultRegistry returns the shared registry pre-loaded with all embedded UCP
+// specification version directories discovered under this package.
 func DefaultRegistry() *Registry {
 	defaultRegOnce.Do(func() {
 		reg := NewRegistry()
-		bundle, err := loadEmbeddedBundle(BuiltinVersion20260825)
+		versions, err := discoverEmbeddedVersions(embeddedSpecs)
 		if err != nil {
-			panic(fmt.Sprintf("spec: loading embedded bundle %s: %v", BuiltinVersion20260825, err))
+			panic(fmt.Sprintf("spec: discovering embedded bundles: %v", err))
 		}
-		if err := reg.Register(bundle); err != nil {
-			panic(fmt.Sprintf("spec: registering embedded bundle %s: %v", BuiltinVersion20260825, err))
+		for _, ver := range versions {
+			bundle, err := loadEmbeddedBundle(embeddedSpecs, ver)
+			if err != nil {
+				panic(fmt.Sprintf("spec: loading embedded bundle %s: %v", ver, err))
+			}
+			if err := reg.Register(bundle); err != nil {
+				panic(fmt.Sprintf("spec: registering embedded bundle %s: %v", ver, err))
+			}
 		}
 		defaultReg = reg
 	})
@@ -123,38 +133,74 @@ func SupportedVersions() []string {
 	return DefaultRegistry().SupportedVersions()
 }
 
-func loadEmbeddedBundle(version string) (Bundle, error) {
-	lockBytes, err := fs.ReadFile(embeddedSpecs, path.Join(version, "lock.json"))
+func discoverEmbeddedVersions(fsys fs.FS) ([]string, error) {
+	entries, err := fs.ReadDir(fsys, ".")
 	if err != nil {
-		return Bundle{}, err
+		return nil, err
 	}
-	schemasDir := path.Join(version, "schemas")
-	entries, err := fs.ReadDir(embeddedSpecs, schemasDir)
-	if err != nil {
-		return Bundle{}, err
-	}
-	schemas := make(map[string][]byte, len(entries))
+	var versions []string
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".schema.json") {
+		if !entry.IsDir() {
 			continue
 		}
-		raw, err := fs.ReadFile(embeddedSpecs, path.Join(schemasDir, entry.Name()))
-		if err != nil {
-			return Bundle{}, err
+		lockPath := path.Join(entry.Name(), "lock.json")
+		if _, err := fs.Stat(fsys, lockPath); err != nil {
+			continue
 		}
-		stem := strings.TrimSuffix(entry.Name(), ".schema.json")
+		versions = append(versions, entry.Name())
+	}
+	slices.Sort(versions)
+	if len(versions) == 0 {
+		return nil, errors.New("no embedded specification version directories found")
+	}
+	return versions, nil
+}
+
+func loadEmbeddedBundle(fsys fs.FS, version string) (Bundle, error) {
+	lockBytes, err := fs.ReadFile(fsys, path.Join(version, "lock.json"))
+	if err != nil {
+		return Bundle{}, err
+	}
+	var opsBytes []byte
+	if rawOps, err := fs.ReadFile(fsys, path.Join(version, "operations.json")); err == nil {
+		opsBytes = rawOps
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return Bundle{}, err
+	}
+
+	schemasDir := path.Join(version, "schemas")
+	schemas := make(map[string][]byte)
+	err = fs.WalkDir(fsys, schemasDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".schema.json") {
+			return nil
+		}
+		raw, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return err
+		}
+		rel := strings.TrimPrefix(p, schemasDir+"/")
+		stem := strings.TrimSuffix(rel, ".schema.json")
 		schemas[stem] = raw
+		return nil
+	})
+	if err != nil {
+		return Bundle{}, err
 	}
 	return Bundle{
-		Version:  version,
-		LockJSON: lockBytes,
-		Schemas:  schemas,
+		Version:        version,
+		LockJSON:       lockBytes,
+		OperationsJSON: opsBytes,
+		Schemas:        schemas,
 	}, nil
 }
 
 // Register validates lockfile SHA-256 digests (when LockJSON is provided),
-// compiles all Draft 2020-12 schema documents in bundle, and registers them
-// under bundle.Version.
+// compiles all Draft 2020-12 schema documents in bundle as a multi-document
+// bundle, parses declarative operation bindings (when OperationsJSON is
+// provided), and registers them under bundle.Version.
 func (r *Registry) Register(bundle Bundle) error {
 	if r == nil {
 		return errors.New("spec: nil registry")
@@ -173,17 +219,27 @@ func (r *Registry) Register(bundle Bundle) error {
 		}
 	}
 
-	compiled := make(map[string]*schematest.Schema, len(bundle.Schemas))
+	cleanSchemas := make(map[string][]byte, len(bundle.Schemas))
 	for _, stem := range slices.Sorted(maps.Keys(bundle.Schemas)) {
 		cleanStem := strings.TrimSpace(stem)
 		if cleanStem == "" {
 			return fmt.Errorf("spec: bundle %q contains empty schema stem", version)
 		}
-		s, err := schematest.Compile(bundle.Schemas[stem])
+		cleanSchemas[cleanStem] = bundle.Schemas[stem]
+	}
+
+	compiled, err := schematest.CompileBundle(cleanSchemas)
+	if err != nil {
+		return fmt.Errorf("spec: compiling %s schema bundle: %w", version, err)
+	}
+
+	var ops map[string]operationBinding
+	if len(bytes.TrimSpace(bundle.OperationsJSON)) > 0 {
+		parsedOps, err := parseOperationsManifest(version, bundle.OperationsJSON)
 		if err != nil {
-			return fmt.Errorf("spec: compiling %s schema %q: %w", version, cleanStem, err)
+			return err
 		}
-		compiled[cleanStem] = s
+		ops = parsedOps
 	}
 
 	r.mu.Lock()
@@ -192,10 +248,30 @@ func (r *Registry) Register(bundle Bundle) error {
 		r.bundles = make(map[string]*compiledBundle)
 	}
 	r.bundles[version] = &compiledBundle{
-		version: version,
-		schemas: compiled,
+		version:    version,
+		bundle:     compiled,
+		operations: ops,
 	}
 	return nil
+}
+
+func parseOperationsManifest(version string, raw []byte) (map[string]operationBinding, error) {
+	var manifest operationsManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return nil, fmt.Errorf("spec: parsing %s operations.json: %w", version, err)
+	}
+	if manifest.Version != "" && manifest.Version != version {
+		return nil, fmt.Errorf("spec: operations.json version %q does not match bundle version %q", manifest.Version, version)
+	}
+	out := make(map[string]operationBinding, len(manifest.Operations))
+	for _, opName := range slices.Sorted(maps.Keys(manifest.Operations)) {
+		cleanOp := strings.TrimSpace(opName)
+		if cleanOp == "" {
+			return nil, fmt.Errorf("spec: %s operations.json contains empty operation name", version)
+		}
+		out[cleanOp] = manifest.Operations[opName]
+	}
+	return out, nil
 }
 
 func verifyLockJSON(version string, lockBytes []byte, schemas map[string][]byte) error {
@@ -274,16 +350,23 @@ func validateBundlePayload(b *compiledBundle, schemaRef string, raw []byte) erro
 		if defName == "" {
 			return fmt.Errorf("spec: empty $defs reference in %q", schemaRef)
 		}
-		s, ok := b.schemas[stem]
+		s, ok := b.bundle.Schema(stem)
 		if !ok {
 			return fmt.Errorf("spec: unknown schema %q for version %q", stem, b.version)
 		}
 		return s.ValidateDefJSON(defName, raw)
 	}
-	if strings.Contains(schemaRef, "#") {
-		return fmt.Errorf("spec: unsupported schema pointer %q", schemaRef)
+	if stem, frag, hasHash := strings.Cut(schemaRef, "#"); hasHash {
+		if !strings.HasPrefix(frag, "/") {
+			return fmt.Errorf("spec: unsupported schema pointer %q", schemaRef)
+		}
+		s, ok := b.bundle.Schema(stem)
+		if !ok {
+			return fmt.Errorf("spec: unknown schema %q for version %q", stem, b.version)
+		}
+		return s.ValidatePointerJSON("#"+frag, raw)
 	}
-	s, ok := b.schemas[schemaRef]
+	s, ok := b.bundle.Schema(schemaRef)
 	if !ok {
 		return fmt.Errorf("spec: unknown schema %q for version %q", schemaRef, b.version)
 	}
@@ -291,88 +374,58 @@ func validateBundlePayload(b *compiledBundle, schemaRef string, raw []byte) erro
 }
 
 // ValidateOperationRequest validates a raw request payload for the named UCP
-// operation against the schemas registered for version.
+// operation against the declarative operation bindings registered for version.
 func (r *Registry) ValidateOperationRequest(version, op string, raw []byte) error {
 	b, err := r.lookupBundle(version)
 	if err != nil {
 		return err
 	}
-	trimmedEmpty := len(bytes.TrimSpace(raw)) == 0
-	switch op {
-	case opSearchCatalog:
-		if trimmedEmpty {
-			return nil
-		}
-		return validateBundlePayload(b, "catalog#/$defs/CatalogSearchRequest", raw)
-	case opSearchLocations:
-		if trimmedEmpty {
-			return nil
-		}
-		return validateBundlePayload(b, "location#/$defs/LocationSearchRequest", raw)
-	case opLookupCatalogItem, opLookupLocation, opGetCart, opCancelCart, opGetCheckout, opCancelCheckout:
-		if trimmedEmpty {
-			return nil
-		}
-		return idOnlySchema.ValidateJSON(raw)
-	case opCreateCart:
-		return validateBundlePayload(b, "cart#/$defs/CreateCartRequest", raw)
-	case opUpdateCart:
-		return validateBundlePayload(b, "cart#/$defs/UpdateCartRequest", raw)
-	case opCreateCheckout:
-		return validateBundlePayload(b, "checkout#/$defs/CreateCheckoutRequest", raw)
-	case opUpdateCheckout:
-		return validateBundlePayload(b, "checkout#/$defs/UpdateCheckoutRequest", raw)
-	case opCompleteCheckout:
-		if trimmedEmpty {
-			return nil
-		}
-		return validateBundlePayload(b, "checkout#/$defs/CompleteCheckoutRequest", raw)
-	default:
+	binding, ok := b.operations[op]
+	if !ok {
 		return fmt.Errorf("spec: unknown operation %q", op)
 	}
+	return validateBoundPayload(b, binding.Request, raw)
 }
 
 // ValidateOperationResponse validates a raw response payload for the named UCP
-// operation against the schemas registered for version.
+// operation against the declarative operation bindings registered for version.
 func (r *Registry) ValidateOperationResponse(version, op string, raw []byte) error {
 	b, err := r.lookupBundle(version)
 	if err != nil {
 		return err
 	}
-	switch op {
-	case opSearchCatalog:
-		return validateBundlePayload(b, "catalog#/$defs/CatalogSearchResponse", raw)
-	case opLookupCatalogItem:
-		return validateBundlePayload(b, "catalog", raw)
-	case opSearchLocations:
-		return validateBundlePayload(b, "location#/$defs/LocationSearchResponse", raw)
-	case opLookupLocation:
-		return validateBundlePayload(b, "location", raw)
-	case opCreateCart, opGetCart, opUpdateCart:
-		return validateBundlePayload(b, "cart", raw)
-	case opCancelCart:
-		if len(bytes.TrimSpace(raw)) == 0 {
-			return nil
-		}
-		return validateBundlePayload(b, "cart", raw)
-	case opGetCheckout, opCancelCheckout:
-		return validateBundlePayload(b, "checkout", raw)
-	case opCreateCheckout, opUpdateCheckout, opCompleteCheckout:
-		chkErr := validateBundlePayload(b, "checkout", raw)
-		if chkErr == nil {
-			return nil
-		}
-		errSchemaErr := validateBundlePayload(b, "error", raw)
+	binding, ok := b.operations[op]
+	if !ok {
+		return fmt.Errorf("spec: unknown operation %q", op)
+	}
+	return validateBoundPayload(b, binding.Response, raw)
+}
+
+func validateBoundPayload(b *compiledBundle, binding operationPayloadBinding, raw []byte) error {
+	trimmedEmpty := len(bytes.TrimSpace(raw)) == 0
+	if trimmedEmpty && binding.AllowEmpty {
+		return nil
+	}
+	if binding.IDOnly {
+		return idOnlySchema.ValidateJSON(raw)
+	}
+	if binding.Schema == "" {
+		return errors.New("spec: operation binding missing schema reference")
+	}
+	primaryErr := validateBundlePayload(b, binding.Schema, raw)
+	if primaryErr == nil {
+		return nil
+	}
+	if binding.ErrorSchema != "" {
+		errSchemaErr := validateBundlePayload(b, binding.ErrorSchema, raw)
 		if errSchemaErr == nil {
 			return nil
 		}
 		if looksLikeRecoverableError(raw) {
 			return errSchemaErr
 		}
-		return chkErr
-	default:
-		return fmt.Errorf("spec: unknown operation %q", op)
 	}
+	return primaryErr
 }
 
 func looksLikeRecoverableError(raw []byte) bool {

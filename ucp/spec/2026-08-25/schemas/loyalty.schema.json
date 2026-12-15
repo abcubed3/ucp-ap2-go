@@ -8,48 +8,97 @@
     "Money": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["amount", "currency"],
+      "required": [
+        "amount",
+        "currency"
+      ],
       "properties": {
-        "amount": { "type": "integer", "minimum": 0 },
-        "currency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" }
+        "amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        }
       }
     },
     "LoyaltyAccount": {
       "type": "object",
       "additionalProperties": true,
-      "x-ucp-extensible": true,
-      "required": ["program_id", "member_id"],
+      "required": [
+        "program_id",
+        "member_id"
+      ],
       "properties": {
-        "program_id": { "type": "string", "minLength": 1 },
-        "member_id": { "type": "string", "minLength": 1 },
-        "tier": { "type": "string" },
-        "points_balance": { "type": "integer", "minimum": 0 },
-        "currency_value": { "$ref": "#/$defs/Money" }
+        "program_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "member_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tier": {
+          "type": "string"
+        },
+        "points_balance": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency_value": {
+          "$ref": "#/$defs/Money"
+        }
       }
     },
     "LoyaltyRedemption": {
       "type": "object",
       "additionalProperties": true,
-      "x-ucp-extensible": true,
-      "required": ["program_id", "points_to_redeem"],
+      "required": [
+        "program_id",
+        "points_to_redeem"
+      ],
       "properties": {
-        "program_id": { "type": "string", "minLength": 1 },
-        "points_to_redeem": { "type": "integer", "minimum": 1 },
-        "discount_amount": { "$ref": "#/$defs/Money" },
-        "status": { "type": "string", "enum": ["pending", "applied", "rejected"] }
+        "program_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "points_to_redeem": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "discount_amount": {
+          "$ref": "#/$defs/Money"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "applied",
+            "rejected"
+          ]
+        }
       }
     },
     "LoyaltyExtension": {
       "type": "object",
       "additionalProperties": true,
-      "x-ucp-extensible": true,
       "properties": {
-        "account": { "$ref": "#/$defs/LoyaltyAccount" },
+        "account": {
+          "$ref": "#/$defs/LoyaltyAccount"
+        },
         "redemptions": {
           "type": "array",
-          "items": { "$ref": "#/$defs/LoyaltyRedemption" }
+          "items": {
+            "$ref": "#/$defs/LoyaltyRedemption"
+          }
         },
-        "points_earned": { "type": "integer", "minimum": 0 }
+        "points_earned": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     }
   }
