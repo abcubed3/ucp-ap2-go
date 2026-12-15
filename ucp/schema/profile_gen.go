@@ -4,6 +4,7 @@ package schema
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"maps"
@@ -46,6 +47,13 @@ var profileKnownKeys = map[string]struct{}{
 	"payment":      {},
 }
 
+type profileAlias Profile
+
+type profileUnmarshal struct {
+	profileAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v Profile) MarshalJSON() ([]byte, error) {
 	type alias Profile
@@ -54,12 +62,25 @@ func (v Profile) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *Profile) UnmarshalJSON(data []byte) error {
-	type alias Profile
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, profileKnownKeys, &a.Extensions); err != nil {
+	var a profileUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = Profile(a)
+	*v = Profile(a.profileAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *Profile) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a profileUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = Profile(a.profileAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 
@@ -105,6 +126,13 @@ var profileUCPMetaKnownKeys = map[string]struct{}{
 	"capabilities": {},
 }
 
+type profileUCPMetaAlias ProfileUCPMeta
+
+type profileUCPMetaUnmarshal struct {
+	profileUCPMetaAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v ProfileUCPMeta) MarshalJSON() ([]byte, error) {
 	type alias ProfileUCPMeta
@@ -113,12 +141,25 @@ func (v ProfileUCPMeta) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *ProfileUCPMeta) UnmarshalJSON(data []byte) error {
-	type alias ProfileUCPMeta
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, profileUCPMetaKnownKeys, &a.Extensions); err != nil {
+	var a profileUCPMetaUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = ProfileUCPMeta(a)
+	*v = ProfileUCPMeta(a.profileUCPMetaAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *ProfileUCPMeta) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a profileUCPMetaUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = ProfileUCPMeta(a.profileUCPMetaAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 

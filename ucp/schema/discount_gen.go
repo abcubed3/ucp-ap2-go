@@ -4,6 +4,7 @@ package schema
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"unicode/utf8"
@@ -53,6 +54,13 @@ var discountsExtensionKnownKeys = map[string]struct{}{
 	"applied": {},
 }
 
+type discountsExtensionAlias DiscountsExtension
+
+type discountsExtensionUnmarshal struct {
+	discountsExtensionAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v DiscountsExtension) MarshalJSON() ([]byte, error) {
 	type alias DiscountsExtension
@@ -61,12 +69,25 @@ func (v DiscountsExtension) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *DiscountsExtension) UnmarshalJSON(data []byte) error {
-	type alias DiscountsExtension
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, discountsExtensionKnownKeys, &a.Extensions); err != nil {
+	var a discountsExtensionUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = DiscountsExtension(a)
+	*v = DiscountsExtension(a.discountsExtensionAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *DiscountsExtension) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a discountsExtensionUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = DiscountsExtension(a.discountsExtensionAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 

@@ -4,6 +4,7 @@ package schema
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"maps"
@@ -76,6 +77,13 @@ var capabilityMetaKnownKeys = map[string]struct{}{
 	"config":  {},
 }
 
+type capabilityMetaAlias CapabilityMeta
+
+type capabilityMetaUnmarshal struct {
+	capabilityMetaAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v CapabilityMeta) MarshalJSON() ([]byte, error) {
 	type alias CapabilityMeta
@@ -84,12 +92,25 @@ func (v CapabilityMeta) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CapabilityMeta) UnmarshalJSON(data []byte) error {
-	type alias CapabilityMeta
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, capabilityMetaKnownKeys, &a.Extensions); err != nil {
+	var a capabilityMetaUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = CapabilityMeta(a)
+	*v = CapabilityMeta(a.capabilityMetaAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *CapabilityMeta) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a capabilityMetaUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CapabilityMeta(a.capabilityMetaAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 
@@ -157,6 +178,13 @@ var lineItemKnownKeys = map[string]struct{}{
 	"total_price": {},
 }
 
+type lineItemAlias LineItem
+
+type lineItemUnmarshal struct {
+	lineItemAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v LineItem) MarshalJSON() ([]byte, error) {
 	type alias LineItem
@@ -165,12 +193,25 @@ func (v LineItem) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LineItem) UnmarshalJSON(data []byte) error {
-	type alias LineItem
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, lineItemKnownKeys, &a.Extensions); err != nil {
+	var a lineItemUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = LineItem(a)
+	*v = LineItem(a.lineItemAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *LineItem) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a lineItemUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = LineItem(a.lineItemAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 
@@ -471,6 +512,13 @@ var uCPMetaKnownKeys = map[string]struct{}{
 	"capabilities": {},
 }
 
+type uCPMetaAlias UCPMeta
+
+type uCPMetaUnmarshal struct {
+	uCPMetaAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v UCPMeta) MarshalJSON() ([]byte, error) {
 	type alias UCPMeta
@@ -479,12 +527,25 @@ func (v UCPMeta) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *UCPMeta) UnmarshalJSON(data []byte) error {
-	type alias UCPMeta
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, uCPMetaKnownKeys, &a.Extensions); err != nil {
+	var a uCPMetaUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = UCPMeta(a)
+	*v = UCPMeta(a.uCPMetaAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *UCPMeta) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a uCPMetaUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = UCPMeta(a.uCPMetaAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 

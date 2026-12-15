@@ -4,6 +4,7 @@ package schema
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 )
@@ -28,6 +29,13 @@ var fulfillmentKnownKeys = map[string]struct{}{
 	"instructions":       {},
 }
 
+type fulfillmentAlias Fulfillment
+
+type fulfillmentUnmarshal struct {
+	fulfillmentAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v Fulfillment) MarshalJSON() ([]byte, error) {
 	type alias Fulfillment
@@ -36,12 +44,25 @@ func (v Fulfillment) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *Fulfillment) UnmarshalJSON(data []byte) error {
-	type alias Fulfillment
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, fulfillmentKnownKeys, &a.Extensions); err != nil {
+	var a fulfillmentUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = Fulfillment(a)
+	*v = Fulfillment(a.fulfillmentAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *Fulfillment) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a fulfillmentUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = Fulfillment(a.fulfillmentAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 

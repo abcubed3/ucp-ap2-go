@@ -3,6 +3,8 @@ package schema
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -88,30 +90,44 @@ func marshalWithExtensions(base any, ext map[string]json.RawMessage, knownKeys m
 	return buf.Bytes(), nil
 }
 
-func unmarshalWithExtensions(data []byte, dst any, knownKeys map[string]struct{}, ext *map[string]json.RawMessage) error {
-	trimmed := bytes.TrimSpace(data)
-	if bytes.Equal(trimmed, []byte("null")) {
+var unmarshalV2Options = jsonv2.JoinOptions(
+	jsontext.AllowDuplicateNames(true),
+	jsonv2.MatchCaseInsensitiveNames(true),
+)
+
+func unmarshalWithExtensions(data []byte, dst any, ext *map[string]json.RawMessage) (bool, error) {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return false, nil
+	}
+	if err := jsonv2.Unmarshal(data, dst, unmarshalV2Options); err != nil {
+		return false, err
+	}
+	*ext = normalizeExtensions(*ext)
+	return true, nil
+}
+
+func unmarshalWithExtensionsFrom(dec *jsontext.Decoder, dst any, ext *map[string]json.RawMessage) (bool, error) {
+	if dec.PeekKind() == 'n' {
+		if err := dec.SkipValue(); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if err := jsonv2.UnmarshalDecode(dec, dst, unmarshalV2Options); err != nil {
+		return false, err
+	}
+	*ext = normalizeExtensions(*ext)
+	return true, nil
+}
+
+func normalizeExtensions(ext map[string]json.RawMessage) map[string]json.RawMessage {
+	if len(ext) == 0 {
 		return nil
 	}
-	if err := json.Unmarshal(data, dst); err != nil {
-		return err
+	for k, v := range ext {
+		ext[k] = bytes.Clone(v)
 	}
-	var all map[string]json.RawMessage
-	if err := json.Unmarshal(data, &all); err != nil {
-		return err
-	}
-	var extra map[string]json.RawMessage
-	for k, v := range all {
-		if _, isKnown := knownKeys[k]; isKnown {
-			continue
-		}
-		if extra == nil {
-			extra = make(map[string]json.RawMessage)
-		}
-		extra[k] = bytes.Clone(v)
-	}
-	*ext = extra
-	return nil
+	return ext
 }
 
 // DecodeExtension unmarshals a named extension payload from ext into out.

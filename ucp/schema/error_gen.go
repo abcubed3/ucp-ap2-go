@@ -4,6 +4,7 @@ package schema
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 )
@@ -28,6 +29,13 @@ var recoverableErrorKnownKeys = map[string]struct{}{
 	"continue_url": {},
 }
 
+type recoverableErrorAlias RecoverableError
+
+type recoverableErrorUnmarshal struct {
+	recoverableErrorAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v RecoverableError) MarshalJSON() ([]byte, error) {
 	type alias RecoverableError
@@ -36,12 +44,25 @@ func (v RecoverableError) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *RecoverableError) UnmarshalJSON(data []byte) error {
-	type alias RecoverableError
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, recoverableErrorKnownKeys, &a.Extensions); err != nil {
+	var a recoverableErrorUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = RecoverableError(a)
+	*v = RecoverableError(a.recoverableErrorAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *RecoverableError) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a recoverableErrorUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = RecoverableError(a.recoverableErrorAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 

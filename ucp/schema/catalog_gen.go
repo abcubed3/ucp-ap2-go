@@ -4,6 +4,7 @@ package schema
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"unicode/utf8"
@@ -37,6 +38,13 @@ var catalogItemKnownKeys = map[string]struct{}{
 	"location_ids":       {},
 }
 
+type catalogItemAlias CatalogItem
+
+type catalogItemUnmarshal struct {
+	catalogItemAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v CatalogItem) MarshalJSON() ([]byte, error) {
 	type alias CatalogItem
@@ -45,12 +53,25 @@ func (v CatalogItem) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogItem) UnmarshalJSON(data []byte) error {
-	type alias CatalogItem
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, catalogItemKnownKeys, &a.Extensions); err != nil {
+	var a catalogItemUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogItem(a)
+	*v = CatalogItem(a.catalogItemAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *CatalogItem) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a catalogItemUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CatalogItem(a.catalogItemAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 
@@ -109,6 +130,13 @@ var catalogSearchRequestKnownKeys = map[string]struct{}{
 	"limit":       {},
 }
 
+type catalogSearchRequestAlias CatalogSearchRequest
+
+type catalogSearchRequestUnmarshal struct {
+	catalogSearchRequestAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v CatalogSearchRequest) MarshalJSON() ([]byte, error) {
 	type alias CatalogSearchRequest
@@ -117,12 +145,25 @@ func (v CatalogSearchRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogSearchRequest) UnmarshalJSON(data []byte) error {
-	type alias CatalogSearchRequest
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, catalogSearchRequestKnownKeys, &a.Extensions); err != nil {
+	var a catalogSearchRequestUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogSearchRequest(a)
+	*v = CatalogSearchRequest(a.catalogSearchRequestAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *CatalogSearchRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a catalogSearchRequestUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CatalogSearchRequest(a.catalogSearchRequestAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 
@@ -163,6 +204,13 @@ var catalogSearchResponseKnownKeys = map[string]struct{}{
 	"total":       {},
 }
 
+type catalogSearchResponseAlias CatalogSearchResponse
+
+type catalogSearchResponseUnmarshal struct {
+	catalogSearchResponseAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v CatalogSearchResponse) MarshalJSON() ([]byte, error) {
 	type alias CatalogSearchResponse
@@ -171,12 +219,25 @@ func (v CatalogSearchResponse) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogSearchResponse) UnmarshalJSON(data []byte) error {
-	type alias CatalogSearchResponse
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, catalogSearchResponseKnownKeys, &a.Extensions); err != nil {
+	var a catalogSearchResponseUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogSearchResponse(a)
+	*v = CatalogSearchResponse(a.catalogSearchResponseAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *CatalogSearchResponse) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a catalogSearchResponseUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CatalogSearchResponse(a.catalogSearchResponseAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 

@@ -4,6 +4,7 @@ package schema
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"regexp"
@@ -46,6 +47,13 @@ var orderKnownKeys = map[string]struct{}{
 	"updated_at":    {},
 }
 
+type orderAlias Order
+
+type orderUnmarshal struct {
+	orderAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
 func (v Order) MarshalJSON() ([]byte, error) {
 	type alias Order
@@ -54,12 +62,25 @@ func (v Order) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *Order) UnmarshalJSON(data []byte) error {
-	type alias Order
-	var a alias
-	if err := unmarshalWithExtensions(data, &a, orderKnownKeys, &a.Extensions); err != nil {
+	var a orderUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
 		return err
 	}
-	*v = Order(a)
+	*v = Order(a.orderAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *Order) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a orderUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = Order(a.orderAlias)
+	v.Extensions = a.Extensions
 	return nil
 }
 
