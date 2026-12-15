@@ -14,6 +14,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,6 +34,8 @@ const (
 	DefaultClockSkew = 30 * time.Second
 	// DefaultMaxBodyBytes caps request body buffering during signing/verification.
 	DefaultMaxBodyBytes int64 = 1 << 20
+	// maxVerifyLabels bounds per-request multi-label verification work.
+	maxVerifyLabels = 8
 )
 
 var (
@@ -254,6 +257,7 @@ type SignOptions struct {
 
 // VerifyOptions configures [VerifyRequest].
 type VerifyOptions struct {
+	Label                string
 	Resolver             KeyResolver
 	PublicKey            *ecdsa.PublicKey
 	Clock                func() time.Time
@@ -326,13 +330,21 @@ func SignRequest(req *http.Request, opts SignOptions) error {
 		}
 	}
 
-	if len(body) > 0 || slices.Contains(components, "content-digest") {
+	parsedComps, err := parseCoveredComponentSpecs(components)
+	if err != nil {
+		return err
+	}
+
+	if len(body) > 0 || slices.ContainsFunc(parsedComps, func(c coveredComponent) bool { return strings.EqualFold(c.name, "content-digest") }) {
 		req.Header.Set("Content-Digest", ComputeContentDigest(body))
 	}
 
 	now := clock().UTC()
-	sigParams := buildSignatureParamsSFV(components, now.Unix(), opts)
-	base, err := buildSignatureBase(req, components, sigParams)
+	sigParams, err := buildSignatureParamsFromComponents(parsedComps, now.Unix(), opts)
+	if err != nil {
+		return err
+	}
+	base, err := buildSignatureBaseComponents(req, parsedComps, sigParams)
 	if err != nil {
 		return err
 	}
@@ -372,67 +384,9 @@ func VerifyRequest(req *http.Request, opts VerifyOptions) (*VerifyResult, error)
 		return nil, fmt.Errorf("%w: invalid Signature: %w", ErrInvalidSignature, err)
 	}
 
-	inMem, sigMem, err := matchSignatureLabel(inDict, sigDict)
+	candidates, err := matchSignatureLabels(inDict, sigDict, opts.Label)
 	if err != nil {
 		return nil, err
-	}
-	if !inMem.IsInnerList {
-		return nil, fmt.Errorf("%w: Signature-Input member must be an inner list", ErrInvalidSignature)
-	}
-	if sigMem.IsInnerList || sigMem.Item.Kind != KindByteSeq {
-		return nil, fmt.Errorf("%w: Signature member must be a byte sequence", ErrInvalidSignature)
-	}
-
-	components := make([]string, len(inMem.InnerList))
-	for i, item := range inMem.InnerList {
-		if item.Kind != KindString {
-			return nil, fmt.Errorf("%w: component identifier must be string", ErrInvalidSignature)
-		}
-		components[i] = item.Str
-	}
-
-	params, err := parseSignatureParams(inMem.Params)
-	if err != nil {
-		return nil, err
-	}
-	if params.alg != AlgECDSAP256SHA256 {
-		return nil, fmt.Errorf("%w: got %q, want %q", ErrUnsupportedAlgorithm, params.alg, AlgECDSAP256SHA256)
-	}
-
-	clock := opts.Clock
-	if clock == nil {
-		clock = time.Now
-	}
-	var skew time.Duration
-	if !opts.DisableClockSkew {
-		skew = opts.ClockSkew
-		if skew <= 0 {
-			skew = DefaultClockSkew
-		}
-	}
-	maxAge := opts.MaxAge
-	if maxAge == 0 {
-		maxAge = DefaultMaxSignatureAge
-	}
-
-	now := clock().UTC()
-	var createdTime time.Time
-	if params.hasCreated {
-		createdTime = time.Unix(params.created, 0).UTC()
-		if createdTime.After(now.Add(skew)) {
-			return nil, fmt.Errorf("%w: created timestamp %s is in the future", ErrSignatureExpired, createdTime)
-		}
-		if maxAge > 0 && now.Sub(createdTime) > maxAge+skew {
-			return nil, fmt.Errorf("%w: signature age exceeds %s", ErrSignatureExpired, maxAge)
-		}
-	} else if maxAge > 0 {
-		return nil, fmt.Errorf("%w: missing required created parameter", ErrSignatureExpired)
-	}
-	if params.hasExpires {
-		expTime := time.Unix(params.expires, 0).UTC()
-		if now.After(expTime.Add(skew)) {
-			return nil, fmt.Errorf("%w: signature expired at %s", ErrSignatureExpired, expTime)
-		}
 	}
 
 	maxBody := opts.MaxBodyBytes
@@ -457,60 +411,200 @@ func VerifyRequest(req *http.Request, opts VerifyOptions) (*VerifyResult, error)
 		if strings.TrimSpace(req.Header.Get("UCP-Agent")) != "" {
 			requiredComps = append(requiredComps, "ucp-agent")
 		}
-	} else if opts.RequireContentDigest && len(body) > 0 && !slices.Contains(requiredComps, "content-digest") {
+	} else if opts.RequireContentDigest && len(body) > 0 && !slices.ContainsFunc(requiredComps, func(c string) bool { return strings.EqualFold(c, "content-digest") }) {
 		requiredComps = append(slices.Clone(requiredComps), "content-digest")
 	}
 
-	for _, reqComp := range requiredComps {
-		if !slices.Contains(components, reqComp) {
-			return nil, fmt.Errorf("%w: required covered component %q missing", ErrMissingComponent, reqComp)
+	var bestErr error
+	bestIsKeyNotFound := true
+	for _, cand := range candidates {
+		res, keyID, candErr := verifySignatureCandidate(req, cand.inMem, cand.sigMem, opts, body, cdHeader, requiredComps)
+		if candErr == nil {
+			return res, nil
+		}
+		wrappedErr := candErr
+		if keyID != "" {
+			wrappedErr = &verifyLabelError{
+				label: cand.inMem.Key,
+				keyID: keyID,
+				err:   candErr,
+			}
+		}
+		isKeyNotFound := errors.Is(candErr, ErrKeyNotFound)
+		if bestErr == nil || (bestIsKeyNotFound && !isKeyNotFound) {
+			bestErr = wrappedErr
+			bestIsKeyNotFound = isKeyNotFound
+		}
+	}
+	return nil, bestErr
+}
+
+type signatureCandidate struct {
+	inMem  SFVMember
+	sigMem SFVMember
+}
+
+type verifyLabelError struct {
+	label string
+	keyID string
+	err   error
+}
+
+func (e *verifyLabelError) Error() string          { return e.err.Error() }
+func (e *verifyLabelError) Unwrap() error          { return e.err }
+func (e *verifyLabelError) SignatureKeyID() string { return e.keyID }
+
+func matchSignatureLabels(inDict, sigDict Dictionary, labelFilter string) ([]signatureCandidate, error) {
+	if labelFilter != "" {
+		inMem, okIn := inDict.ByKey[labelFilter]
+		sigMem, okSig := sigDict.ByKey[labelFilter]
+		if !okIn || !okSig {
+			return nil, fmt.Errorf("%w: signature label %q not present in both Signature-Input and Signature", ErrMissingSignature, labelFilter)
+		}
+		return []signatureCandidate{{inMem: inMem, sigMem: sigMem}}, nil
+	}
+	var candidates []signatureCandidate
+	for _, inMem := range inDict.Members {
+		if sigMem, ok := sigDict.ByKey[inMem.Key]; ok {
+			candidates = append(candidates, signatureCandidate{inMem: inMem, sigMem: sigMem})
+			if len(candidates) >= maxVerifyLabels {
+				break
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("%w: no matching label between Signature-Input and Signature", ErrMissingSignature)
+	}
+	return candidates, nil
+}
+
+func verifySignatureCandidate(
+	req *http.Request,
+	inMem, sigMem SFVMember,
+	opts VerifyOptions,
+	body []byte,
+	cdHeader string,
+	requiredComps []string,
+) (*VerifyResult, string, error) {
+	if !inMem.IsInnerList {
+		return nil, "", fmt.Errorf("%w: Signature-Input member must be an inner list", ErrInvalidSignature)
+	}
+	if sigMem.IsInnerList || sigMem.Item.Kind != KindByteSeq {
+		return nil, "", fmt.Errorf("%w: Signature member must be a byte sequence", ErrInvalidSignature)
+	}
+
+	components := make([]coveredComponent, len(inMem.InnerList))
+	componentStrings := make([]string, len(inMem.InnerList))
+	for i, item := range inMem.InnerList {
+		comp, err := parseCoveredComponentItem(item)
+		if err != nil {
+			return nil, "", err
+		}
+		components[i] = comp
+		componentStrings[i] = coveredComponentDisplay(comp)
+	}
+
+	params, err := parseSignatureParams(inMem.Params)
+	if err != nil {
+		return nil, "", err
+	}
+	if params.hasAlg && params.alg != AlgECDSAP256SHA256 {
+		return nil, params.keyID, fmt.Errorf("%w: got %q, want %q", ErrUnsupportedAlgorithm, params.alg, AlgECDSAP256SHA256)
+	}
+
+	clock := opts.Clock
+	if clock == nil {
+		clock = time.Now
+	}
+	var skew time.Duration
+	if !opts.DisableClockSkew {
+		skew = opts.ClockSkew
+		if skew <= 0 {
+			skew = DefaultClockSkew
+		}
+	}
+	maxAge := opts.MaxAge
+	if maxAge == 0 {
+		maxAge = DefaultMaxSignatureAge
+	}
+
+	now := clock().UTC()
+	var createdTime time.Time
+	if params.hasCreated {
+		createdTime = time.Unix(params.created, 0).UTC()
+		if createdTime.After(now.Add(skew)) {
+			return nil, params.keyID, fmt.Errorf("%w: created timestamp %s is in the future", ErrSignatureExpired, createdTime)
+		}
+		if maxAge > 0 && now.Sub(createdTime) > maxAge+skew {
+			return nil, params.keyID, fmt.Errorf("%w: signature age exceeds %s", ErrSignatureExpired, maxAge)
+		}
+	} else if maxAge > 0 {
+		return nil, params.keyID, fmt.Errorf("%w: missing required created parameter", ErrSignatureExpired)
+	}
+	if params.hasExpires {
+		expTime := time.Unix(params.expires, 0).UTC()
+		if now.After(expTime.Add(skew)) {
+			return nil, params.keyID, fmt.Errorf("%w: signature expired at %s", ErrSignatureExpired, expTime)
 		}
 	}
 
-	if cdHeader != "" || slices.Contains(components, "content-digest") || (opts.RequireContentDigest && len(body) > 0) {
+	for _, reqComp := range requiredComps {
+		if !hasCoveredComponent(components, reqComp) {
+			return nil, params.keyID, fmt.Errorf("%w: required covered component %q missing", ErrMissingComponent, reqComp)
+		}
+	}
+
+	coversContentDigest := slices.ContainsFunc(components, func(c coveredComponent) bool {
+		return strings.EqualFold(c.name, "content-digest")
+	})
+	if cdHeader != "" || coversContentDigest || (opts.RequireContentDigest && len(body) > 0) {
 		if err := VerifyContentDigest(cdHeader, body); err != nil {
-			return nil, err
+			return nil, params.keyID, err
 		}
 	}
 
 	pub, err := resolveVerifyKey(req.Context(), params.keyID, opts)
 	if err != nil {
-		return nil, err
+		return nil, params.keyID, err
+	}
+	if pub.Curve != elliptic.P256() {
+		return nil, params.keyID, fmt.Errorf("%w: P-256 public key required", ErrUnsupportedAlgorithm)
+	}
+	alg := params.alg
+	if !params.hasAlg {
+		alg = AlgECDSAP256SHA256
 	}
 
-	base, err := buildSignatureBase(req, components, inMem.RawValue)
+	canonicalSigParams, err := serializeSFVInnerList(inMem.InnerList, inMem.Params)
 	if err != nil {
-		return nil, err
+		return nil, params.keyID, fmt.Errorf("%w: invalid @signature-params: %w", ErrInvalidSignature, err)
+	}
+
+	base, err := buildSignatureBaseComponents(req, components, canonicalSigParams)
+	if err != nil {
+		return nil, params.keyID, err
 	}
 	if err := verifyECDSAP256(pub, base, sigMem.Item.Bytes); err != nil {
-		if slices.ContainsFunc(components, func(c string) bool { return strings.EqualFold(c, "@path") }) {
+		if slices.ContainsFunc(components, func(c coveredComponent) bool { return len(c.params) == 0 && strings.EqualFold(c.name, "@path") }) {
 			pathVal, _ := resolveComponentValue(req, "@path")
-			return nil, fmt.Errorf("%w (verified @path=%q; if mounted behind a prefix-stripping proxy, configure WithBasePath to match the signed path)", err, pathVal)
+			return nil, params.keyID, fmt.Errorf("%w (verified @path=%q; if mounted behind a prefix-stripping proxy, configure WithBasePath to match the signed path)", err, pathVal)
 		}
-		return nil, err
+		return nil, params.keyID, err
 	}
 
 	return &VerifyResult{
 		Label:             inMem.Key,
 		KeyID:             params.keyID,
-		Algorithm:         params.alg,
+		Algorithm:         alg,
 		Created:           createdTime,
-		CoveredComponents: components,
+		CoveredComponents: componentStrings,
 		Body:              body,
-	}, nil
-}
-
-func matchSignatureLabel(inDict, sigDict Dictionary) (SFVMember, SFVMember, error) {
-	for _, inMem := range inDict.Members {
-		if sigMem, ok := sigDict.ByKey[inMem.Key]; ok {
-			return inMem, sigMem, nil
-		}
-	}
-	return SFVMember{}, SFVMember{}, fmt.Errorf("%w: no matching label between Signature-Input and Signature", ErrMissingSignature)
+	}, params.keyID, nil
 }
 
 type sigParams struct {
 	alg        string
+	hasAlg     bool
 	keyID      string
 	created    int64
 	hasCreated bool
@@ -532,6 +626,7 @@ func parseSignatureParams(params []SFVParam) (sigParams, error) {
 				return sigParams{}, fmt.Errorf("%w: invalid alg parameter", ErrUnsupportedAlgorithm)
 			}
 			out.alg = p.Value.Str
+			out.hasAlg = true
 		case "keyid":
 			if !p.HasVal || p.Value.Kind != KindString {
 				return sigParams{}, fmt.Errorf("%w: invalid keyid parameter", ErrKeyNotFound)
@@ -571,16 +666,139 @@ func resolveVerifyKey(ctx context.Context, keyID string, opts VerifyOptions) (*e
 	return nil, ErrKeyNotFound
 }
 
-func buildSignatureParamsSFV(components []string, createdUnix int64, opts SignOptions) string {
-	var b strings.Builder
-	b.WriteByte('(')
-	for i, c := range components {
-		if i > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString(formatSFVString(strings.ToLower(c)))
+type coveredComponent struct {
+	name   string
+	params []SFVParam
+	id     string
+}
+
+func parseCoveredComponentItem(item SFVItem) (coveredComponent, error) {
+	if item.Kind != KindString {
+		return coveredComponent{}, fmt.Errorf("%w: component identifier must be string", ErrInvalidSignature)
 	}
-	b.WriteByte(')')
+	id, err := serializeSFVItem(item)
+	if err != nil {
+		return coveredComponent{}, fmt.Errorf("%w: invalid component identifier: %w", ErrInvalidSignature, err)
+	}
+	return coveredComponent{
+		name:   item.Str,
+		params: item.Params,
+		id:     id,
+	}, nil
+}
+
+func parseCoveredComponentSpec(raw string) (coveredComponent, error) {
+	if strings.HasPrefix(raw, `"`) {
+		item, err := parseSingleItem(raw)
+		if err != nil {
+			return coveredComponent{}, fmt.Errorf("%w: invalid component identifier %q: %w", ErrInvalidSignature, raw, err)
+		}
+		if item.Kind != KindString {
+			return coveredComponent{}, fmt.Errorf("%w: component identifier must be string", ErrInvalidSignature)
+		}
+		item.Str = strings.ToLower(item.Str)
+		return parseCoveredComponentItem(item)
+	}
+	if name, rest, hasSemi := strings.Cut(raw, ";"); hasSemi {
+		item, err := parseSingleItem(formatSFVString(strings.ToLower(name)) + ";" + rest)
+		if err != nil {
+			return coveredComponent{}, fmt.Errorf("%w: invalid component identifier %q: %w", ErrInvalidSignature, raw, err)
+		}
+		return parseCoveredComponentItem(item)
+	}
+	return parseCoveredComponentItem(SFVItem{
+		Kind: KindString,
+		Str:  strings.ToLower(raw),
+	})
+}
+
+func parseCoveredComponentSpecs(raws []string) ([]coveredComponent, error) {
+	out := make([]coveredComponent, len(raws))
+	for i, raw := range raws {
+		comp, err := parseCoveredComponentSpec(raw)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = comp
+	}
+	return out, nil
+}
+
+func coveredComponentDisplay(c coveredComponent) string {
+	if len(c.params) == 0 {
+		return c.name
+	}
+	return c.id
+}
+
+func hasCoveredComponent(comps []coveredComponent, reqSpec string) bool {
+	reqComp, err := parseCoveredComponentSpec(reqSpec)
+	if err != nil {
+		return false
+	}
+	for _, c := range comps {
+		if c.id == reqComp.id {
+			return true
+		}
+		if len(c.params) == 0 && len(reqComp.params) == 0 && strings.EqualFold(c.name, reqComp.name) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildSignatureParamsSFV(components []string, createdUnix int64, opts SignOptions) string {
+	parsed, err := parseCoveredComponentSpecs(components)
+	if err != nil {
+		var b strings.Builder
+		b.WriteByte('(')
+		for i, c := range components {
+			if i > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(formatSFVString(strings.ToLower(c)))
+		}
+		b.WriteByte(')')
+		writeSignOptionsParams(&b, createdUnix, opts)
+		return b.String()
+	}
+	s, err := buildSignatureParamsFromComponents(parsed, createdUnix, opts)
+	if err != nil {
+		return ""
+	}
+	return s
+}
+
+func buildSignatureParamsFromComponents(components []coveredComponent, createdUnix int64, opts SignOptions) (string, error) {
+	items := make([]SFVItem, len(components))
+	for i, c := range components {
+		items[i] = SFVItem{
+			Kind:   KindString,
+			Str:    strings.ToLower(c.name),
+			Params: c.params,
+		}
+	}
+	params := []SFVParam{
+		{Key: "created", HasVal: true, Value: SFVItem{Kind: KindInteger, Int: createdUnix}},
+	}
+	if opts.TTL > 0 {
+		exp := createdUnix + int64(opts.TTL.Seconds())
+		params = append(params, SFVParam{Key: "expires", HasVal: true, Value: SFVItem{Kind: KindInteger, Int: exp}})
+	}
+	params = append(params,
+		SFVParam{Key: "keyid", HasVal: true, Value: SFVItem{Kind: KindString, Str: opts.KeyID}},
+		SFVParam{Key: "alg", HasVal: true, Value: SFVItem{Kind: KindString, Str: AlgECDSAP256SHA256}},
+	)
+	if opts.Nonce != "" {
+		params = append(params, SFVParam{Key: "nonce", HasVal: true, Value: SFVItem{Kind: KindString, Str: opts.Nonce}})
+	}
+	if opts.Tag != "" {
+		params = append(params, SFVParam{Key: "tag", HasVal: true, Value: SFVItem{Kind: KindString, Str: opts.Tag}})
+	}
+	return serializeSFVInnerList(items, params)
+}
+
+func writeSignOptionsParams(b *strings.Builder, createdUnix int64, opts SignOptions) {
 	b.WriteString(";created=")
 	b.WriteString(strconv.FormatInt(createdUnix, 10))
 	if opts.TTL > 0 {
@@ -600,25 +818,31 @@ func buildSignatureParamsSFV(components []string, createdUnix int64, opts SignOp
 		b.WriteString(";tag=")
 		b.WriteString(formatSFVString(opts.Tag))
 	}
-	return b.String()
 }
 
 func buildSignatureBase(req *http.Request, components []string, sigParamsSFV string) ([]byte, error) {
+	parsed, err := parseCoveredComponentSpecs(components)
+	if err != nil {
+		return nil, err
+	}
+	return buildSignatureBaseComponents(req, parsed, sigParamsSFV)
+}
+
+func buildSignatureBaseComponents(req *http.Request, components []coveredComponent, sigParamsSFV string) ([]byte, error) {
 	seen := make(map[string]struct{}, len(components))
 	var b strings.Builder
 
-	for _, rawComp := range components {
-		comp := strings.ToLower(rawComp)
-		if _, dup := seen[comp]; dup {
-			return nil, fmt.Errorf("%w: duplicate covered component %q", ErrInvalidSignature, comp)
+	for _, comp := range components {
+		if _, dup := seen[comp.id]; dup {
+			return nil, fmt.Errorf("%w: duplicate covered component %s", ErrInvalidSignature, comp.id)
 		}
-		seen[comp] = struct{}{}
+		seen[comp.id] = struct{}{}
 
-		val, err := resolveComponentValue(req, comp)
+		val, err := resolveCoveredComponentValue(req, comp)
 		if err != nil {
 			return nil, err
 		}
-		b.WriteString(formatSFVString(comp))
+		b.WriteString(comp.id)
 		b.WriteString(": ")
 		b.WriteString(val)
 		b.WriteByte('\n')
@@ -627,6 +851,199 @@ func buildSignatureBase(req *http.Request, components []string, sigParamsSFV str
 	b.WriteString(`"@signature-params": `)
 	b.WriteString(sigParamsSFV)
 	return []byte(b.String()), nil
+}
+
+func resolveCoveredComponentValue(req *http.Request, comp coveredComponent) (string, error) {
+	name := strings.ToLower(comp.name)
+	seenParams := make(map[string]struct{}, len(comp.params))
+	for _, p := range comp.params {
+		if _, dup := seenParams[p.Key]; dup {
+			return "", fmt.Errorf("%w: duplicate parameter %q on component %s", ErrInvalidSignature, p.Key, comp.id)
+		}
+		seenParams[p.Key] = struct{}{}
+	}
+
+	if strings.HasPrefix(name, "@") {
+		if name == "@query-param" {
+			var queryParamName string
+			hasName := false
+			for _, p := range comp.params {
+				if p.Key != "name" {
+					return "", fmt.Errorf("%w: unsupported parameter %q on @query-param", ErrInvalidSignature, p.Key)
+				}
+				if !p.HasVal || p.Value.Kind != KindString {
+					return "", fmt.Errorf("%w: @query-param ;name parameter must be a string", ErrInvalidSignature)
+				}
+				queryParamName = p.Value.Str
+				hasName = true
+			}
+			if !hasName {
+				return "", fmt.Errorf("%w: @query-param requires ;name parameter", ErrInvalidSignature)
+			}
+			return resolveQueryParam(req, queryParamName)
+		}
+		if len(comp.params) > 0 {
+			return "", fmt.Errorf("%w: unsupported parameters on derived component %q", ErrInvalidSignature, comp.name)
+		}
+		return resolveComponentValue(req, name)
+	}
+
+	var (
+		useSF  bool
+		useBS  bool
+		useKey bool
+		keyVal string
+	)
+	for _, p := range comp.params {
+		switch p.Key {
+		case "sf":
+			if p.HasVal && (p.Value.Kind != KindBoolean || !p.Value.Bool) {
+				return "", fmt.Errorf("%w: ;sf parameter must be boolean true", ErrInvalidSignature)
+			}
+			useSF = true
+		case "bs":
+			if p.HasVal && (p.Value.Kind != KindBoolean || !p.Value.Bool) {
+				return "", fmt.Errorf("%w: ;bs parameter must be boolean true", ErrInvalidSignature)
+			}
+			useBS = true
+		case "key":
+			if !p.HasVal || p.Value.Kind != KindString {
+				return "", fmt.Errorf("%w: ;key parameter must be a string", ErrInvalidSignature)
+			}
+			useKey = true
+			keyVal = p.Value.Str
+		default:
+			return "", fmt.Errorf("%w: unsupported component parameter %q on %q", ErrInvalidSignature, p.Key, comp.name)
+		}
+	}
+
+	modeCount := 0
+	if useSF {
+		modeCount++
+	}
+	if useBS {
+		modeCount++
+	}
+	if useKey {
+		modeCount++
+	}
+	if modeCount > 1 {
+		return "", fmt.Errorf("%w: incompatible component parameters on %s", ErrInvalidSignature, comp.id)
+	}
+
+	vals := resolveHeaderLines(req, name)
+	if len(vals) == 0 {
+		return "", fmt.Errorf("%w: header %q", ErrMissingComponent, name)
+	}
+
+	if useBS {
+		encoded := make([]string, len(vals))
+		for i, v := range vals {
+			encoded[i] = serializeSFVByteSeq([]byte(strings.Trim(v, " \t")))
+		}
+		return strings.Join(encoded, ", "), nil
+	}
+
+	trimmed := make([]string, len(vals))
+	for i, v := range vals {
+		trimmed[i] = strings.TrimSpace(v)
+	}
+	combined := strings.Join(trimmed, ", ")
+
+	if useKey {
+		dict, err := parseDictionary(combined, true)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid dictionary header %q: %w", ErrInvalidSignature, name, err)
+		}
+		mem, ok := dict.ByKey[keyVal]
+		if !ok {
+			return "", fmt.Errorf("%w: dictionary key %q in header %q", ErrMissingComponent, keyVal, name)
+		}
+		if mem.IsInnerList {
+			val, err := serializeSFVInnerList(mem.InnerList, mem.Params)
+			if err != nil {
+				return "", fmt.Errorf("%w: serializing dictionary member %q: %w", ErrInvalidSignature, keyVal, err)
+			}
+			return val, nil
+		}
+		val, err := serializeSFVItem(mem.Item)
+		if err != nil {
+			return "", fmt.Errorf("%w: serializing dictionary member %q: %w", ErrInvalidSignature, keyVal, err)
+		}
+		return val, nil
+	}
+
+	if useSF {
+		val, err := canonicalizeStructuredField(combined)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid structured field header %q: %w", ErrInvalidSignature, name, err)
+		}
+		return val, nil
+	}
+
+	return combined, nil
+}
+
+func resolveHeaderLines(req *http.Request, lowerName string) []string {
+	vals := req.Header.Values(http.CanonicalHeaderKey(lowerName))
+	if len(vals) == 0 && lowerName == "host" && req.Host != "" {
+		return []string{req.Host}
+	}
+	return vals
+}
+
+func resolveQueryParam(req *http.Request, paramName string) (string, error) {
+	if req.URL == nil || req.URL.RawQuery == "" {
+		return "", fmt.Errorf("%w: query parameter %q", ErrMissingComponent, paramName)
+	}
+	var (
+		found    bool
+		foundVal string
+	)
+	for seg := range strings.SplitSeq(req.URL.RawQuery, "&") {
+		if seg == "" {
+			continue
+		}
+		rawKey, rawVal, _ := strings.Cut(seg, "=")
+		decodedKey, err := url.QueryUnescape(rawKey)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid percent-encoding in query parameter name: %w", ErrInvalidSignature, err)
+		}
+		if decodedKey != paramName {
+			continue
+		}
+		if found {
+			return "", fmt.Errorf("%w: duplicate query parameter %q", ErrInvalidSignature, paramName)
+		}
+		decodedVal, err := url.QueryUnescape(rawVal)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid percent-encoding in query parameter %q: %w", ErrInvalidSignature, paramName, err)
+		}
+		found = true
+		foundVal = percentEncodeRFC3986(decodedVal)
+	}
+	if !found {
+		return "", fmt.Errorf("%w: query parameter %q", ErrMissingComponent, paramName)
+	}
+	return foundVal, nil
+}
+
+func percentEncodeRFC3986(s string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '.' || c == '_' || c == '~' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0f])
+		}
+	}
+	return b.String()
 }
 
 func resolveComponentValue(req *http.Request, comp string) (string, error) {
@@ -702,7 +1119,7 @@ func resolveComponentValue(req *http.Request, comp string) (string, error) {
 		if strings.HasPrefix(comp, "@") {
 			return "", fmt.Errorf("%w: unsupported derived component %q", ErrMissingComponent, comp)
 		}
-		vals := req.Header.Values(http.CanonicalHeaderKey(comp))
+		vals := resolveHeaderLines(req, comp)
 		if len(vals) == 0 {
 			return "", fmt.Errorf("%w: header %q", ErrMissingComponent, comp)
 		}

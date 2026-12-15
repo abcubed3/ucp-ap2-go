@@ -245,12 +245,18 @@ func (s *Sender) deliverOnce(ctx context.Context, target string, event Event, pa
 	req.Header.Set(HeaderIdempotencyKey, event.EventID)
 	telemetry.InjectHTTP(reqCtx, s.hook, req.Header)
 
+	covered := []string{"@method", "@authority", "@path"}
+	if req.URL != nil && req.URL.RawQuery != "" {
+		covered = append(covered, "@query")
+	}
+	covered = append(covered, "content-digest", "idempotency-key")
+
 	if err := signing.SignRequest(req, signing.SignOptions{
 		KeyID:             s.keyID,
 		PrivateKey:        s.signingKey,
 		Signer:            s.signer,
 		Clock:             s.clock,
-		CoveredComponents: []string{"@method", "@authority", "@path", "content-digest", "idempotency-key"},
+		CoveredComponents: covered,
 	}); err != nil {
 		ev.Err = err
 		return nil, false, 0, err
