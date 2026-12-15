@@ -42,6 +42,7 @@ func run(ctx context.Context) error {
 	var (
 		addr        = flag.String("addr", merchant.DefaultLoopbackAddr, "Listen address (defaults to 127.0.0.1:8080)")
 		useTLS      = flag.Bool("tls", false, "Serve over HTTPS with an ephemeral localhost TLS certificate")
+		tlsCertOut  = flag.String("tls-cert-out", "", "Path to write ephemeral TLS certificate PEM when -tls is enabled (defaults to a temp file)")
 		baseURL     = flag.String("base-url", "", "Public base URL (defaults to http(s)://<listen-addr>)")
 		webhookURL  = flag.String("webhook-url", "", "Optional static order.created webhook receiver URL")
 		userJWKJSON = flag.String("user-jwk", "", "Optional trusted buyer root public JWK JSON")
@@ -80,9 +81,21 @@ func run(ctx context.Context) error {
 		return err
 	}
 
-	ln, detectedBase, _, err := merchant.ListenLoopback(ctx, *addr, *useTLS)
+	ln, detectedBase, leafCert, err := merchant.ListenLoopback(ctx, *addr, *useTLS)
 	if err != nil {
 		return err
+	}
+
+	var certPath string
+	if *useTLS {
+		certPath, err = merchant.WriteCertPEM(*tlsCertOut, leafCert)
+		if err != nil {
+			_ = ln.Close()
+			return err
+		}
+		if strings.TrimSpace(*tlsCertOut) == "" {
+			defer func() { _ = os.Remove(certPath) }()
+		}
 	}
 
 	advertisedBase := strings.TrimSuffix(*baseURL, "/")
@@ -126,13 +139,17 @@ func run(ctx context.Context) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("ucp merchant server listening",
+		logArgs := []any{
 			"addr", ln.Addr().String(),
 			"tls", *useTLS,
-			"well_known", advertisedBase+"/.well-known/ucp",
+			"well_known", advertisedBase + "/.well-known/ucp",
 			"rest", mSrv.RESTEndpoint(),
 			"mcp", mSrv.MCPEndpoint(),
-		)
+		}
+		if certPath != "" {
+			logArgs = append(logArgs, "tls_cert", certPath)
+		}
+		logger.Info("ucp merchant server listening", logArgs...)
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

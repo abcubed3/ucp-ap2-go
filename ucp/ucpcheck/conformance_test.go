@@ -825,3 +825,37 @@ func TestServerWithAP2CompletionAndEdgePaths(t *testing.T) {
 		t.Fatal("expected RunLiveSmoke error for insecure URL")
 	}
 }
+
+func TestRunLiveSmokeLoopback(t *testing.T) {
+	t.Parallel()
+
+	var srvHandler http.Handler
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srvHandler.ServeHTTP(w, r)
+	}))
+	defer httpSrv.Close()
+
+	ucpSrv, err := ucpcheck.NewServer(
+		ucpcheck.WithBaseURL(httpSrv.URL),
+		ucpcheck.WithAllowInsecureLoopback(true),
+	)
+	if err != nil {
+		t.Fatalf("ucpcheck.NewServer: %v", err)
+	}
+	srvHandler = ucpSrv
+
+	// Default RunLiveSmoke must still reject plain HTTP loopback URLs.
+	if err := ucpcheck.RunLiveSmoke(t.Context(), httpSrv.URL); !errors.Is(err, discovery.ErrInsecureScheme) {
+		t.Fatalf("RunLiveSmoke(%q) without loopback option = %v, want discovery.ErrInsecureScheme", httpSrv.URL, err)
+	}
+
+	// Passing discovery.WithAllowInsecureLoopback(true) must allow local loopback HTTP.
+	if err := ucpcheck.RunLiveSmoke(t.Context(), httpSrv.URL, discovery.WithAllowInsecureLoopback(true)); err != nil {
+		t.Fatalf("RunLiveSmoke(%q, WithAllowInsecureLoopback(true)) = %v, want nil", httpSrv.URL, err)
+	}
+
+	// Non-loopback plain HTTP URLs must remain rejected even with WithAllowInsecureLoopback(true).
+	if err := ucpcheck.RunLiveSmoke(t.Context(), "http://insecure.example", discovery.WithAllowInsecureLoopback(true)); !errors.Is(err, discovery.ErrInsecureScheme) {
+		t.Fatalf("RunLiveSmoke(non-loopback) = %v, want discovery.ErrInsecureScheme", err)
+	}
+}

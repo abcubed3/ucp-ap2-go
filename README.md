@@ -75,6 +75,7 @@ Useful flags:
 
 - `-addr 127.0.0.1:8080`: Listen address.
 - `-tls`: Serve over HTTPS with an ephemeral localhost TLS certificate.
+- `-tls-cert-out /tmp/ucp-cert.pem`: Path to write the ephemeral TLS certificate PEM when `-tls` is enabled (defaults to a temp file printed in the startup `tls_cert` log field).
 - `-require-sigs=true`: Enforce RFC 9421 request signatures on REST and MCP.
 - `-user-jwk '<json>'`: Trust a custom buyer root public JWK (defaults to the built-in demo key).
 
@@ -84,7 +85,32 @@ Useful flags:
 (cd examples && go run ./ucp-agent-checkout)
 ```
 
+To run the quickstart over local HTTPS with full TLS 1.2+ certificate verification:
+
+```sh
+# Terminal 1 — write the ephemeral certificate PEM to disk
+(cd examples && go run ./ucp-merchant-server -tls -tls-cert-out /tmp/ucp-cert.pem)
+
+# Terminal 2 — trust that certificate PEM during discovery, REST, and MCP checkout
+(cd examples && go run ./ucp-agent-checkout -merchant https://127.0.0.1:8080 -ca-cert /tmp/ucp-cert.pem)
+```
+
 `ucp-agent-checkout` discovers the merchant, executes both REST and MCP checkouts (`-transport both`, or `rest` / `mcp`), verifies `ap2.merchant_authorization`, delegates Open-to-Closed AP2 mandates, completes the checkout, verifies both signed AP2 receipts, receives the signed `order.created` webhook (`-webhook-wait 5s`), and prints OpenTelemetry stdout spans and metric scopes.
+
+### Local Reverse-Proxy Gateway Quickstart
+
+To evaluate `ucp/transport/proxy` in front of an upstream REST and MCP backend:
+
+```sh
+# Terminal 1 — upstream merchant without edge signature enforcement
+(cd examples && go run ./ucp-merchant-server -addr 127.0.0.1:8080 -base-url http://127.0.0.1:8081 -require-sigs=false)
+
+# Terminal 2 — UCP + AP2 reverse-proxy gateway
+(cd examples && go run ./ucp-reverse-proxy -addr 127.0.0.1:8081 -upstream http://127.0.0.1:8080)
+
+# Terminal 3 — autonomous agent targeting the gateway
+(cd examples && go run ./ucp-agent-checkout -merchant http://127.0.0.1:8081)
+```
 
 ### Standalone AP2 Flow (No UCP Required)
 
