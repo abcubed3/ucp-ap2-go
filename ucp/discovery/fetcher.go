@@ -220,6 +220,15 @@ func WithCacheDefaultTTL(d time.Duration) Option {
 	}
 }
 
+// WithCacheMaxTTL sets the upper bound on cached profile TTLs (default 24h).
+func WithCacheMaxTTL(d time.Duration) Option {
+	return func(f *Fetcher) {
+		if d > 0 {
+			f.cacheMaxTTL = d
+		}
+	}
+}
+
 // WithClock overrides the clock used for cache TTL expiration and telemetry timing.
 func WithClock(clock func() time.Time) Option {
 	return func(f *Fetcher) {
@@ -272,6 +281,7 @@ type Fetcher struct {
 	maxConcurrentFetches  int
 	cacheMaxEntries       int
 	cacheDefaultTTL       time.Duration
+	cacheMaxTTL           time.Duration
 	disableCache          bool
 	negCacheMaxEntries    int
 	negCacheTTL           time.Duration
@@ -297,6 +307,7 @@ func NewFetcher(opts ...Option) *Fetcher {
 		maxConcurrentFetches: DefaultMaxConcurrentFetches,
 		cacheMaxEntries:      DefaultCacheMaxEntries,
 		cacheDefaultTTL:      DefaultCacheTTL,
+		cacheMaxTTL:          DefaultCacheMaxTTL,
 		negCacheMaxEntries:   DefaultNegativeCacheMaxEntries,
 		negCacheTTL:          DefaultNegativeCacheTTL,
 		clock:                time.Now,
@@ -310,7 +321,11 @@ func NewFetcher(opts ...Option) *Fetcher {
 		}
 	}
 	if !f.disableCache {
-		f.cache = newProfileCache(f.cacheMaxEntries, f.cacheDefaultTTL, f.clock)
+		effectiveDefaultTTL := f.cacheDefaultTTL
+		if f.cacheMaxTTL > 0 && effectiveDefaultTTL > f.cacheMaxTTL {
+			effectiveDefaultTTL = f.cacheMaxTTL
+		}
+		f.cache = newProfileCache(f.cacheMaxEntries, effectiveDefaultTTL, f.clock)
 		if !f.disableNegCache && f.negCacheMaxEntries > 0 && f.negCacheTTL > 0 {
 			f.negCache = newNegativeCache(f.negCacheMaxEntries, f.negCacheTTL, f.clock)
 		}
@@ -619,10 +634,17 @@ func (f *Fetcher) resolveTTL(cc cacheDirectives) time.Duration {
 	if cc.noCache {
 		return 0
 	}
+	ttl := f.cacheDefaultTTL
 	if cc.hasMaxAge {
-		return cc.maxAge
+		ttl = cc.maxAge
 	}
-	return f.cacheDefaultTTL
+	if ttl < 0 {
+		return 0
+	}
+	if f.cacheMaxTTL > 0 && ttl > f.cacheMaxTTL {
+		return f.cacheMaxTTL
+	}
+	return ttl
 }
 
 // CloneProfile returns a deep copy of p safe for independent mutation.
