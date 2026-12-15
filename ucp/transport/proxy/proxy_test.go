@@ -29,6 +29,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
@@ -2697,3 +2698,489 @@ func TestProxyCheckoutSessionStoreResolution(t *testing.T) {
 	})
 }
 
+func TestMCPProxyAll13UCPOperationsParity(t *testing.T) {
+	t.Parallel()
+
+	allCaps := []discovery.Capability{
+		{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"},
+		{Name: schema.CapabilityLocationID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"},
+		{Name: schema.CapabilityCartID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"},
+		{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
+	}
+	merchProf := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version:      schema.SpecVersion,
+			Capabilities: allCaps,
+		},
+	}
+	fullAgentProf := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version:      schema.SpecVersion,
+			Capabilities: allCaps,
+		},
+	}
+	checkoutOnlyAgentProf := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
+			},
+		},
+	}
+
+	const (
+		fullAgentURL         = "https://agent-full.example/.well-known/ucp"
+		checkoutOnlyAgentURL = "https://agent-checkout-only.example/.well-known/ucp"
+	)
+
+	type recordedCall struct {
+		method      string
+		toolName    string
+		negVersion  string
+		sessionID   string
+		rawReqBytes []byte
+	}
+
+	var (
+		mu             sync.Mutex
+		calls          []recordedCall
+		cancelCartMode string // "", "empty", "text"
+		sseCatalogMode bool
+	)
+
+	resetCalls := func() {
+		mu.Lock()
+		calls = nil
+		mu.Unlock()
+	}
+	getCalls := func() []recordedCall {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(calls)
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req mcp.RPCRequest
+		_ = json.Unmarshal(body, &req)
+
+		var toolName string
+		if req.Method == mcp.MethodToolsCall {
+			var params struct {
+				Name string `json:"name"`
+			}
+			_ = json.Unmarshal(req.Params, &params)
+			toolName = params.Name
+		}
+
+		mu.Lock()
+		calls = append(calls, recordedCall{
+			method:      req.Method,
+			toolName:    toolName,
+			negVersion:  r.Header.Get("UCP-Negotiated-Version"),
+			sessionID:   r.Header.Get("UCP-Session-Id"),
+			rawReqBytes: body,
+		})
+		curCancelMode := cancelCartMode
+		curSSEMode := sseCatalogMode
+		mu.Unlock()
+
+		if req.Method != mcp.MethodToolsCall {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"ok":true}}`)
+			return
+		}
+
+		if toolName == transport.OpSearchCatalog && curSSEMode {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			_, _ = io.WriteString(w, "event: progress\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			firstPayload := `{"items":[{"id":"sku_1","title":"Espresso","price":{"amount":3500,"currency":"USD"}}],"x_merchant_tag":"custom_val"}`
+			firstText, _ := json.Marshal(firstPayload)
+			_, _ = io.WriteString(w, `data: {"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"structuredContent":`+firstPayload+`,"content":[{"type":"text","text":`+string(firstText)+`}]}}`+"\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			secondPayload := `{"items":[{"id":"sku_2","title":"Latte","price":{"amount":4500,"currency":"USD"}}]}`
+			secondText, _ := json.Marshal(secondPayload)
+			_, _ = io.WriteString(w, `data: {"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"structuredContent":`+secondPayload+`,"content":[{"type":"text","text":`+string(secondText)+`}]}}`+"\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+
+		if toolName == transport.OpCancelCart && curCancelMode == "empty" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{}}`)
+			return
+		}
+		if toolName == transport.OpCancelCart && curCancelMode == "text" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"content":[{"type":"text","text":"Cart canceled"}]}}`)
+			return
+		}
+
+		var payload string
+		switch toolName {
+		case transport.OpSearchCatalog:
+			payload = `{"items":[{"id":"sku_1","title":"Espresso","price":{"amount":3500,"currency":"USD"}}],"x_merchant_tag":"custom_val"}`
+		case transport.OpLookupCatalogItem:
+			payload = `{"id":"sku_1","title":"Espresso","price":{"amount":3500,"currency":"USD"},"x_merchant_tag":"custom_val"}`
+		case transport.OpSearchLocations:
+			payload = `{"locations":[{"id":"loc_1","name":"Downtown Cafe"}],"x_merchant_tag":"custom_val"}`
+		case transport.OpLookupLocation:
+			payload = `{"id":"loc_1","name":"Downtown Cafe","x_merchant_tag":"custom_val"}`
+		case transport.OpCreateCart, transport.OpGetCart, transport.OpUpdateCart, transport.OpCancelCart:
+			// Include a messages field with an email to verify non-checkout skips preScrubCheckoutMessages.
+			payload = `{"id":"cart_1","currency":"USD","line_items":[{"id":"li_1","item_id":"sku_1","title":"Espresso","quantity":1,"unit_price":{"amount":3500,"currency":"USD"},"total_price":{"amount":3500,"currency":"USD"}}],"totals":[{"type":"total","amount":3500}],"messages":[{"type":"info","message":"contact support@example.com"}],"x_merchant_tag":"custom_val"}`
+		case transport.OpCreateCheckout, transport.OpGetCheckout, transport.OpUpdateCheckout, transport.OpCompleteCheckout, transport.OpCancelCheckout:
+			payload = `{"id":"chk_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"sku_1","title":"Espresso","quantity":1,"unit_price":{"amount":3500,"currency":"USD"},"total_price":{"amount":3500,"currency":"USD"}}],"totals":[{"type":"total","amount":3500}],"x_merchant_tag":"custom_val"}`
+		default:
+			payload = `{"custom_tool":"` + toolName + `","points":42}`
+		}
+
+		textJSON, _ := json.Marshal(payload)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"structuredContent":`+payload+`,"content":[{"type":"text","text":`+string(textJSON)+`}]}}`)
+	}))
+	defer upstream.Close()
+
+	hook := &spyHook{}
+	fx := newAP2ProxyFixture(t)
+	clock := func() time.Time { return fx.now }
+
+	mcpH, err := proxy.NewMCPProxyHandler(
+		upstream.URL+"/mcp",
+		proxy.WithHTTPClient(upstream.Client()),
+		proxy.WithAllowInsecureLoopback(true),
+		proxy.WithAllowPrivateNetworks(true),
+		proxy.WithAP2Config(fx.ap2Config(nil, nil, nil)),
+		proxy.WithWrapperOptions(
+			transport.WithMerchantProfile(merchProf),
+			transport.WithMerchantURL("https://merchant.example"),
+			transport.WithRequireUCPAgent(true),
+			transport.WithClock(clock),
+			transport.WithTelemetryHook(hook),
+			transport.WithSpecRegistry(spec.DefaultRegistry()),
+			transport.WithWireValidationMode(transport.WireValidationRequestOnly),
+			transport.WithAgentProfileResolver(func(_ context.Context, profileURL string) (*discovery.Profile, error) {
+				switch profileURL {
+				case fullAgentURL:
+					return fullAgentProf, nil
+				case checkoutOnlyAgentURL:
+					return checkoutOnlyAgentProf, nil
+				default:
+					return nil, transport.ErrNotFound
+				}
+			}),
+		),
+	)
+	if err != nil {
+		t.Fatalf("NewMCPProxyHandler: %v", err)
+	}
+
+	postRPC := func(body string, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		mcpH.ServeHTTP(rec, req)
+		return rec
+	}
+
+	fullAgentHdr := map[string]string{
+		"UCP-Agent": `profile="` + fullAgentURL + `"`,
+	}
+
+	t.Run("All13OperationsTelemetryHeadersAndCustomKeys", func(t *testing.T) {
+		resetCalls()
+		hook.mu.Lock()
+		hook.transports = nil
+		hook.mu.Unlock()
+
+		opCases := []struct {
+			op        string
+			args      string
+			sessionID string
+		}{
+			{transport.OpSearchCatalog, `{"query":"espresso"}`, ""},
+			{transport.OpLookupCatalogItem, `{"id":"sku_1"}`, "sku_1"},
+			{transport.OpSearchLocations, `{"query":"downtown"}`, ""},
+			{transport.OpLookupLocation, `{"id":"loc_1"}`, "loc_1"},
+			{transport.OpCreateCart, `{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]}`, ""},
+			{transport.OpGetCart, `{"id":"cart_1"}`, "cart_1"},
+			{transport.OpUpdateCart, `{"id":"cart_1","cart":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":2}]}}`, "cart_1"},
+			{transport.OpCancelCart, `{"id":"cart_1"}`, "cart_1"},
+			{transport.OpCreateCheckout, `{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]}`, ""},
+			{transport.OpGetCheckout, `{"id":"chk_1"}`, "chk_1"},
+			{transport.OpUpdateCheckout, `{"id":"chk_1","checkout":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":2}]}}`, "chk_1"},
+			{transport.OpCompleteCheckout, `{"id":"chk_1"}`, "chk_1"},
+			{transport.OpCancelCheckout, `{"id":"chk_1"}`, "chk_1"},
+		}
+
+		for i, tc := range opCases {
+			rpcBody := `{"jsonrpc":"2.0","id":` + string(rune('1'+i%9)) + `,"method":"tools/call","params":{"name":"` + tc.op + `","arguments":` + tc.args + `}}`
+			rec := postRPC(rpcBody, fullAgentHdr)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("op %s: status = %d, body = %s", tc.op, rec.Code, rec.Body.String())
+			}
+
+			var rpcResp mcp.RPCResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &rpcResp); err != nil {
+				t.Fatalf("op %s: invalid JSON-RPC response: %v", tc.op, err)
+			}
+			if rpcResp.Error != nil {
+				t.Fatalf("op %s: unexpected JSON-RPC error: %+v", tc.op, rpcResp.Error)
+			}
+
+			var toolRes struct {
+				StructuredContent json.RawMessage `json:"structuredContent"`
+				Content           []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+			if err := json.Unmarshal(rpcResp.Result, &toolRes); err != nil {
+				t.Fatalf("op %s: unmarshal result: %v", tc.op, err)
+			}
+			if !bytes.Contains(toolRes.StructuredContent, []byte(`"x_merchant_tag":"custom_val"`)) {
+				t.Fatalf("op %s: structuredContent missing custom merchant key: %s", tc.op, toolRes.StructuredContent)
+			}
+			if len(toolRes.Content) == 0 || !strings.Contains(toolRes.Content[0].Text, `"x_merchant_tag":"custom_val"`) {
+				t.Fatalf("op %s: content[0].text missing custom merchant key: %+v", tc.op, toolRes.Content)
+			}
+			// Verify non-checkout cart response was NOT scrubbed by preScrubCheckoutMessages.
+			if tc.op == transport.OpCreateCart && !bytes.Contains(toolRes.StructuredContent, []byte("support@example.com")) {
+				t.Fatalf("op %s: expected non-checkout response to skip preScrubCheckoutMessages, got %s", tc.op, toolRes.StructuredContent)
+			}
+		}
+
+		gotCalls := getCalls()
+		if len(gotCalls) != len(opCases) {
+			t.Fatalf("upstream call count = %d, want %d", len(gotCalls), len(opCases))
+		}
+		for i, c := range gotCalls {
+			if c.negVersion != schema.SpecVersion {
+				t.Errorf("op %s: UCP-Negotiated-Version = %q, want %q", opCases[i].op, c.negVersion, schema.SpecVersion)
+			}
+			if c.sessionID != opCases[i].sessionID {
+				t.Errorf("op %s: UCP-Session-Id = %q, want %q", opCases[i].op, c.sessionID, opCases[i].sessionID)
+			}
+		}
+
+		hook.mu.Lock()
+		events := slices.Clone(hook.transports)
+		hook.mu.Unlock()
+		if len(events) != len(opCases) {
+			t.Fatalf("telemetry transport events = %d, want %d", len(events), len(opCases))
+		}
+		for i, ev := range events {
+			if ev.Role != "server" || ev.Transport != string(transport.TransportMCP) || ev.Operation != opCases[i].op {
+				t.Errorf("event[%d] = {Role:%q Transport:%q Op:%q}, want {server mcp %s}", i, ev.Role, ev.Transport, ev.Operation, opCases[i].op)
+			}
+		}
+	})
+
+	t.Run("MutatingCartIdempotencyHeaderAndMeta", func(t *testing.T) {
+		resetCalls()
+
+		// 1. create_cart with HTTP Idempotency-Key header.
+		createBody := `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_cart","arguments":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]}}}`
+		hdrs := map[string]string{
+			"UCP-Agent":       `profile="` + fullAgentURL + `"`,
+			"Idempotency-Key": "idem-create-cart-1",
+		}
+		r1 := postRPC(createBody, hdrs)
+		r2 := postRPC(createBody, hdrs)
+		if r1.Code != http.StatusOK || r2.Code != http.StatusOK {
+			t.Fatalf("create_cart idempotency statuses = (%d, %d)", r1.Code, r2.Code)
+		}
+		if len(getCalls()) != 1 {
+			t.Fatalf("create_cart upstream calls = %d, want 1", len(getCalls()))
+		}
+		if !bytes.Contains(r2.Body.Bytes(), []byte(`"id":"cart_1"`)) {
+			t.Fatalf("create_cart cached response missing cart payload: %s", r2.Body.String())
+		}
+
+		// 2. update_cart with _meta.ucp.idempotency_key.
+		resetCalls()
+		updateBody := `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"update_cart","arguments":{"id":"cart_1","cart":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":2}]}},"_meta":{"ucp":{"profile":"` + fullAgentURL + `","idempotency_key":"idem-update-cart-1"}}}}`
+		u1 := postRPC(updateBody, nil)
+		u2 := postRPC(updateBody, nil)
+		if u1.Code != http.StatusOK || u2.Code != http.StatusOK {
+			t.Fatalf("update_cart idempotency statuses = (%d, %d), bodies = (%s, %s)", u1.Code, u2.Code, u1.Body.String(), u2.Body.String())
+		}
+		if len(getCalls()) != 1 {
+			t.Fatalf("update_cart upstream calls = %d, want 1", len(getCalls()))
+		}
+		if !bytes.Contains(u2.Body.Bytes(), []byte(`"id":"cart_1"`)) {
+			t.Fatalf("update_cart cached response missing cart payload: %s", u2.Body.String())
+		}
+
+		// 3. cancel_cart with empty upstream tool result `{}` and idempotency replay.
+		resetCalls()
+		mu.Lock()
+		cancelCartMode = "empty"
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			cancelCartMode = ""
+			mu.Unlock()
+		}()
+		cancelEmptyBody := `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"cancel_cart","arguments":{"id":"cart_1"},"_meta":{"ucp":{"profile":"` + fullAgentURL + `","idempotency_key":"idem-cancel-cart-empty"}}}}`
+		ce1 := postRPC(cancelEmptyBody, nil)
+		ce2 := postRPC(cancelEmptyBody, nil)
+		if ce1.Code != http.StatusOK || ce2.Code != http.StatusOK {
+			t.Fatalf("cancel_cart(empty) statuses = (%d, %d), bodies = (%s, %s)", ce1.Code, ce2.Code, ce1.Body.String(), ce2.Body.String())
+		}
+		if len(getCalls()) != 1 {
+			t.Fatalf("cancel_cart(empty) upstream calls = %d, want 1", len(getCalls()))
+		}
+		for idx, rec := range []*httptest.ResponseRecorder{ce1, ce2} {
+			var resp mcp.RPCResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Error != nil {
+				t.Fatalf("cancel_cart(empty) call %d invalid/error response: %s (err=%v)", idx+1, rec.Body.String(), err)
+			}
+		}
+
+		// 4. cancel_cart with non-JSON text upstream tool result and idempotency replay.
+		resetCalls()
+		mu.Lock()
+		cancelCartMode = "text"
+		mu.Unlock()
+		cancelTextBody := `{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"cancel_cart","arguments":{"id":"cart_1"},"_meta":{"ucp":{"profile":"` + fullAgentURL + `","idempotency_key":"idem-cancel-cart-text"}}}}`
+		ct1 := postRPC(cancelTextBody, nil)
+		ct2 := postRPC(cancelTextBody, nil)
+		if ct1.Code != http.StatusOK || ct2.Code != http.StatusOK {
+			t.Fatalf("cancel_cart(text) statuses = (%d, %d), bodies = (%s, %s)", ct1.Code, ct2.Code, ct1.Body.String(), ct2.Body.String())
+		}
+		if len(getCalls()) != 1 {
+			t.Fatalf("cancel_cart(text) upstream calls = %d, want 1", len(getCalls()))
+		}
+		if !bytes.Contains(ct1.Body.Bytes(), []byte("Cart canceled")) {
+			t.Fatalf("cancel_cart(text) first response did not preserve non-JSON text: %s", ct1.Body.String())
+		}
+		var ct2Resp mcp.RPCResponse
+		if err := json.Unmarshal(ct2.Body.Bytes(), &ct2Resp); err != nil || ct2Resp.Error != nil {
+			t.Fatalf("cancel_cart(text) cached response invalid/error: %s (err=%v)", ct2.Body.String(), err)
+		}
+	})
+
+	t.Run("NonCheckoutEnforcementRejectsBeforeUpstream", func(t *testing.T) {
+		resetCalls()
+
+		// 1. Missing UCP-Agent on non-checkout op -> JSON-RPC error, no upstream call.
+		noAgent := postRPC(`{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"search_catalog","arguments":{"query":"espresso"}}}`, nil)
+		var noAgentResp mcp.RPCResponse
+		if err := json.Unmarshal(noAgent.Body.Bytes(), &noAgentResp); err != nil || noAgentResp.Error == nil {
+			t.Fatalf("expected JSON-RPC error for missing UCP-Agent on search_catalog, got status=%d body=%s", noAgent.Code, noAgent.Body.String())
+		}
+
+		// 2. Unnegotiated capability (checkout-only agent calling search_catalog and lookup_location).
+		unnegHdr := map[string]string{
+			"UCP-Agent": `profile="` + checkoutOnlyAgentURL + `"`,
+		}
+		for _, rpcBody := range []string{
+			`{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"search_catalog","arguments":{"query":"espresso"}}}`,
+			`{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"lookup_location","arguments":{"id":"loc_1"}}}`,
+		} {
+			rec := postRPC(rpcBody, unnegHdr)
+			var resp mcp.RPCResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Error == nil {
+				t.Fatalf("expected JSON-RPC error for unnegotiated capability, got status=%d body=%s", rec.Code, rec.Body.String())
+			}
+		}
+
+		// 3. Invalid spec.Registry request payload on create_cart (invalid line_items type).
+		invalidPayload := postRPC(`{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"create_cart","arguments":{"currency":12345}}}`, fullAgentHdr)
+		var invResp mcp.RPCResponse
+		if err := json.Unmarshal(invalidPayload.Body.Bytes(), &invResp); err != nil || invResp.Error == nil {
+			t.Fatalf("expected JSON-RPC error for invalid create_cart payload, got status=%d body=%s", invalidPayload.Code, invalidPayload.Body.String())
+		}
+
+		// 4. Missing id argument on ID-only operation (get_cart).
+		missingID := postRPC(`{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"get_cart","arguments":{}}}`, fullAgentHdr)
+		var missResp mcp.RPCResponse
+		if err := json.Unmarshal(missingID.Body.Bytes(), &missResp); err != nil || missResp.Error == nil {
+			t.Fatalf("expected JSON-RPC error for missing id on get_cart, got status=%d body=%s", missingID.Code, missingID.Body.String())
+		}
+
+		if len(getCalls()) != 0 {
+			t.Fatalf("expected 0 upstream calls on rejected non-checkout requests, got %d", len(getCalls()))
+		}
+	})
+
+	t.Run("NonCheckoutSSEStreamingAndPassthrough", func(t *testing.T) {
+		resetCalls()
+		mu.Lock()
+		sseCatalogMode = true
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			sseCatalogMode = false
+			mu.Unlock()
+		}()
+
+		sseRec := postRPC(`{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"search_catalog","arguments":{"query":"espresso"}}}`, fullAgentHdr)
+		if sseRec.Code != http.StatusOK {
+			t.Fatalf("SSE search_catalog status = %d, body = %s", sseRec.Code, sseRec.Body.String())
+		}
+		if ct := sseRec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+			t.Fatalf("SSE search_catalog Content-Type = %q, want text/event-stream", ct)
+		}
+		sseBody := sseRec.Body.String()
+		if !strings.Contains(sseBody, `"notifications/progress"`) || !strings.Contains(sseBody, `"sku_1"`) || !strings.Contains(sseBody, `"sku_2"`) {
+			t.Fatalf("SSE search_catalog missing expected frames: %s", sseBody)
+		}
+		if strings.Contains(sseBody, `"ucp":`) {
+			t.Fatalf("SSE non-checkout response unexpectedly injected checkout ucp metadata: %s", sseBody)
+		}
+
+		// Verify initialize, tools/list, notifications/initialized, and custom non-UCP tool still use forwardPassthrough.
+		resetCalls()
+		hook.mu.Lock()
+		hook.transports = nil
+		hook.mu.Unlock()
+
+		passthroughBodies := []string{
+			`{"jsonrpc":"2.0","id":31,"method":"initialize","params":{}}`,
+			`{"jsonrpc":"2.0","id":32,"method":"tools/list"}`,
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+			`{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"merchant_loyalty_points","arguments":{"member_id":"m1"}}}`,
+		}
+		for _, body := range passthroughBodies {
+			// Deliberately omit UCP-Agent to prove EnvelopeEngine is not invoked for passthrough calls.
+			rec := postRPC(body, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("passthrough body %s: status = %d, body = %s", body, rec.Code, rec.Body.String())
+			}
+		}
+
+		gotCalls := getCalls()
+		if len(gotCalls) != len(passthroughBodies) {
+			t.Fatalf("passthrough upstream calls = %d, want %d", len(gotCalls), len(passthroughBodies))
+		}
+		for i, c := range gotCalls {
+			if c.negVersion != "" {
+				t.Errorf("passthrough call[%d] unexpectedly injected UCP-Negotiated-Version=%q", i, c.negVersion)
+			}
+		}
+		hook.mu.Lock()
+		ptEvents := len(hook.transports)
+		hook.mu.Unlock()
+		if ptEvents != 0 {
+			t.Fatalf("expected 0 server transport telemetry events for passthrough calls, got %d", ptEvents)
+		}
+	})
+}
