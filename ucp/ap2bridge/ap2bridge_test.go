@@ -3740,3 +3740,394 @@ func TestCompleteCheckoutCommitsRedemptionOnCanceledContext(t *testing.T) {
 	})
 }
 
+func TestCompleteCheckoutCacheMissRecovery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("WrapCheckoutServiceViaEnvelopeResolver", func(t *testing.T) {
+		fx := newAutonomousBridgeFixture(t, 25000)
+		merchProfAP2, agentProfAP2 := newTestProfiles(t, true)
+		clock := func() time.Time { return fx.now }
+		// Intentionally use distinct session stores for EnvelopeEngine and ap2bridge
+		// to verify both EnvelopeEngine backfill and CallContext propagation.
+		engineStore := transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, clock)
+		bridgeStore := transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, clock)
+
+		var persisted transport.CheckoutSessionRecord
+		var persistedKey transport.SessionKey
+		var resolverCalls atomic.Int32
+
+		wrappedSvc, err := ap2bridge.WrapCheckoutService(&stubCheckoutService{}, ap2bridge.CheckoutMiddlewareConfig{
+			MerchantSigner:     fx.merchantPriv,
+			MerchantKeyID:      "merch-miss-svc-1",
+			ExpectedMerchantID: fx.merchantID,
+			ExpectedAudience:   fx.merchantID,
+			TenantID:           fx.merchantID,
+			ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+				return fx.userJWK, fx.agentJWK, nil
+			},
+			RedemptionStore:      ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(clock)),
+			CheckoutSessionStore: bridgeStore,
+			VerifyOptions: verify.VerifyOptions{
+				Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+			},
+		})
+		if err != nil {
+			t.Fatalf("WrapCheckoutService: %v", err)
+		}
+
+		wrapper := transport.NewServiceWrapperFromHandlers(
+			transport.Handlers{Checkout: wrappedSvc},
+			transport.WithMerchantProfile(merchProfAP2),
+			transport.WithMerchantURL(fx.merchantID),
+			transport.WithCheckoutSessionStore(engineStore),
+			transport.WithCheckoutStateResolver(func(_ context.Context, key transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+				resolverCalls.Add(1)
+				if key == persistedKey {
+					return persisted, true, nil
+				}
+				return transport.CheckoutSessionRecord{}, false, nil
+			}),
+			transport.WithClock(clock),
+			transport.WithAgentProfileResolver(func(_ context.Context, _ string) (*discovery.Profile, error) {
+				return agentProfAP2, nil
+			}),
+		)
+		ap2Meta := transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/ap2"`}
+
+		created, err := wrapper.CreateCheckout(t.Context(), ap2Meta, &schema.CreateCheckoutRequest{
+			Currency:  "USD",
+			LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+		})
+		if err != nil {
+			t.Fatalf("CreateCheckout: %v", err)
+		}
+		persistedKey = transport.SessionKey{MerchantID: fx.merchantID, CheckoutID: created.Value.ID}
+		var found bool
+		persisted, found, err = engineStore.Get(t.Context(), persistedKey)
+		if err != nil || !found {
+			t.Fatalf("engineStore.Get = (%+v, %v, %v), want found=true", persisted, found, err)
+		}
+
+		// Evict from both stores to simulate replica cache eviction.
+		if err := engineStore.Delete(t.Context(), persistedKey); err != nil {
+			t.Fatalf("engineStore.Delete: %v", err)
+		}
+		if err := bridgeStore.Delete(t.Context(), persistedKey); err != nil {
+			t.Fatalf("bridgeStore.Delete: %v", err)
+		}
+
+		// A GetCheckout triggers resolver and backfills engineStore.
+		if _, err := wrapper.GetCheckout(t.Context(), ap2Meta, created.Value.ID); err != nil {
+			t.Fatalf("GetCheckout(after eviction): %v", err)
+		}
+		if resolverCalls.Load() != 1 {
+			t.Fatalf("resolverCalls after GetCheckout = %d, want 1", resolverCalls.Load())
+		}
+		if _, backfilled, err := engineStore.Get(t.Context(), persistedKey); err != nil || !backfilled {
+			t.Fatalf("expected engineStore backfilled after GetCheckout, got found=%v err=%v", backfilled, err)
+		}
+
+		// Evict engineStore again and verify CompleteCheckout recovers end-to-end.
+		if err := engineStore.Delete(t.Context(), persistedKey); err != nil {
+			t.Fatalf("engineStore.Delete(2): %v", err)
+		}
+		digest, err := ap2bridge.CheckoutDigest(created.RawBody)
+		if err != nil {
+			t.Fatalf("CheckoutDigest: %v", err)
+		}
+		completeReq := fx.buildClosedCompletionForDigest(t, created.Value.ID, digest, "jti_miss_svc_cc", "jti_miss_svc_cp", 5000, fx.now.Unix(), fx.now.Add(1*time.Hour).Unix())
+		completed, err := wrapper.CompleteCheckout(t.Context(), ap2Meta, created.Value.ID, completeReq)
+		if err != nil {
+			t.Fatalf("CompleteCheckout(after eviction) failed: %v", err)
+		}
+		if completed.Value.Status != "completed" {
+			t.Fatalf("completed status = %q, want completed", completed.Value.Status)
+		}
+		if resolverCalls.Load() != 2 {
+			t.Fatalf("resolverCalls after CompleteCheckout = %d, want 2", resolverCalls.Load())
+		}
+	})
+
+	t.Run("WrapEnvelopeHandlerViaEnvelopeResolver", func(t *testing.T) {
+		fx := newAutonomousBridgeFixture(t, 25000)
+		merchProfAP2, agentProfAP2 := newTestProfiles(t, true)
+		clock := func() time.Time { return fx.now }
+		sharedStore := transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, clock)
+
+		rawBackend := envelopeFunc(func(_ context.Context, env *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+			switch env.Operation {
+			case transport.OpCreateCheckout:
+				return &transport.RawCallResult{
+					StatusCode: http.StatusCreated,
+					RawBody:    json.RawMessage(`{"id":"chk_miss_env","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Item 1","quantity":1,"unit_price":{"amount":5500,"currency":"USD"},"total_price":{"amount":5500,"currency":"USD"}}],"totals":[{"type":"total","amount":5500}]}`),
+				}, nil
+			case transport.OpCompleteCheckout:
+				return &transport.RawCallResult{
+					StatusCode: http.StatusOK,
+					RawBody:    json.RawMessage(`{"id":"chk_miss_env","status":"completed","currency":"USD","order_id":"ord_miss_env","line_items":[],"totals":[{"type":"total","amount":5500}],"order":{"id":"ord_miss_env","status":"confirmed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":5500}]}}`),
+				}, nil
+			default:
+				return &transport.RawCallResult{StatusCode: http.StatusOK, RawBody: json.RawMessage(`{}`)}, nil
+			}
+		})
+
+		wrappedEnv, err := ap2bridge.WrapEnvelopeHandler(rawBackend, ap2bridge.CheckoutMiddlewareConfig{
+			MerchantSigner:     fx.merchantPriv,
+			MerchantKeyID:      "merch-miss-env-1",
+			ExpectedMerchantID: fx.merchantID,
+			ExpectedAudience:   fx.merchantID,
+			TenantID:           fx.merchantID,
+			ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+				return fx.userJWK, fx.agentJWK, nil
+			},
+			RedemptionStore:      ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(clock)),
+			CheckoutSessionStore: sharedStore,
+			VerifyOptions: verify.VerifyOptions{
+				Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+			},
+		})
+		if err != nil {
+			t.Fatalf("WrapEnvelopeHandler: %v", err)
+		}
+
+		var persisted transport.CheckoutSessionRecord
+		sessionKey := transport.SessionKey{MerchantID: fx.merchantID, CheckoutID: "chk_miss_env"}
+		var resolverCalls atomic.Int32
+
+		engine := transport.NewEnvelopeEngine(
+			wrappedEnv,
+			transport.WithMerchantProfile(merchProfAP2),
+			transport.WithMerchantURL(fx.merchantID),
+			transport.WithCheckoutSessionStore(sharedStore),
+			transport.WithCheckoutStateResolver(func(_ context.Context, key transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+				resolverCalls.Add(1)
+				if key == sessionKey {
+					return persisted, true, nil
+				}
+				return transport.CheckoutSessionRecord{}, false, nil
+			}),
+			transport.WithClock(clock),
+			transport.WithAgentProfileResolver(func(_ context.Context, _ string) (*discovery.Profile, error) {
+				return agentProfAP2, nil
+			}),
+		)
+
+		ap2Meta := transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/ap2"`}
+		created, err := engine.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+			Operation:  transport.OpCreateCheckout,
+			Meta:       ap2Meta,
+			RawRequest: json.RawMessage(`{"currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}]}`),
+		})
+		if err != nil {
+			t.Fatalf("HandleEnvelope(CreateCheckout): %v", err)
+		}
+
+		var found bool
+		persisted, found, err = sharedStore.Get(t.Context(), sessionKey)
+		if err != nil || !found {
+			t.Fatalf("sharedStore.Get = (%+v, %v, %v), want found=true", persisted, found, err)
+		}
+		if err := sharedStore.Delete(t.Context(), sessionKey); err != nil {
+			t.Fatalf("sharedStore.Delete: %v", err)
+		}
+
+		digest, err := ap2bridge.CheckoutDigest(created.RawBody)
+		if err != nil {
+			t.Fatalf("CheckoutDigest: %v", err)
+		}
+		completeReq := fx.buildClosedCompletionForDigest(t, "chk_miss_env", digest, "jti_miss_env_cc", "jti_miss_env_cp", 5500, fx.now.Unix(), fx.now.Add(1*time.Hour).Unix())
+		completeReqBytes, err := json.Marshal(completeReq)
+		if err != nil {
+			t.Fatalf("Marshal(completeReq): %v", err)
+		}
+
+		res, err := engine.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+			Operation:  transport.OpCompleteCheckout,
+			ResourceID: "chk_miss_env",
+			Meta:       ap2Meta,
+			RawRequest: completeReqBytes,
+		})
+		if err != nil {
+			t.Fatalf("HandleEnvelope(CompleteCheckout after eviction) failed: %v", err)
+		}
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", res.StatusCode)
+		}
+		if resolverCalls.Load() != 1 {
+			t.Fatalf("resolverCalls = %d, want 1", resolverCalls.Load())
+		}
+	})
+
+	t.Run("StandaloneCheckoutServiceWithConfigResolver", func(t *testing.T) {
+		fx := newAutonomousBridgeFixture(t, 25000)
+		merchProfAP2, agentProfAP2 := newTestProfiles(t, true)
+		ap2Session, err := negotiate.Intersect(merchProfAP2, agentProfAP2)
+		if err != nil {
+			t.Fatalf("negotiate.Intersect: %v", err)
+		}
+		clock := func() time.Time { return fx.now }
+		sessionStore := transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, clock)
+
+		var persisted transport.CheckoutSessionRecord
+		var persistedKey transport.SessionKey
+		var resolverCalls atomic.Int32
+
+		wrappedSvc, err := ap2bridge.WrapCheckoutService(&stubCheckoutService{}, ap2bridge.CheckoutMiddlewareConfig{
+			MerchantSigner:     fx.merchantPriv,
+			MerchantKeyID:      "merch-standalone-1",
+			ExpectedMerchantID: fx.merchantID,
+			ExpectedAudience:   fx.merchantID,
+			TenantID:           fx.merchantID,
+			ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+				return fx.userJWK, fx.agentJWK, nil
+			},
+			RedemptionStore:      ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(clock)),
+			CheckoutSessionStore: sessionStore,
+			CheckoutStateResolver: func(_ context.Context, key transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+				resolverCalls.Add(1)
+				if key == persistedKey {
+					return persisted, true, nil
+				}
+				return transport.CheckoutSessionRecord{}, false, nil
+			},
+			VerifyOptions: verify.VerifyOptions{
+				Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+			},
+		})
+		if err != nil {
+			t.Fatalf("WrapCheckoutService: %v", err)
+		}
+
+		callCtx := transport.ContextWithCall(t.Context(), &transport.CallContext{Session: ap2Session})
+		created, err := wrappedSvc.CreateCheckout(callCtx, &schema.CreateCheckoutRequest{
+			Currency:  "USD",
+			LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+		})
+		if err != nil {
+			t.Fatalf("CreateCheckout: %v", err)
+		}
+		persistedKey = transport.SessionKey{MerchantID: fx.merchantID, CheckoutID: created.ID}
+		var found bool
+		persisted, found, err = sessionStore.Get(t.Context(), persistedKey)
+		if err != nil || !found {
+			t.Fatalf("sessionStore.Get = (%+v, %v, %v), want found=true", persisted, found, err)
+		}
+		if err := sessionStore.Delete(t.Context(), persistedKey); err != nil {
+			t.Fatalf("sessionStore.Delete: %v", err)
+		}
+
+		digest, err := ap2bridge.CheckoutDigest(created.WireJSON())
+		if err != nil {
+			t.Fatalf("CheckoutDigest: %v", err)
+		}
+		completeReq := fx.buildClosedCompletionForDigest(t, created.ID, digest, "jti_standalone_cc", "jti_standalone_cp", 5000, fx.now.Unix(), fx.now.Add(1*time.Hour).Unix())
+		completed, err := wrappedSvc.CompleteCheckout(callCtx, created.ID, completeReq)
+		if err != nil {
+			t.Fatalf("standalone CompleteCheckout(after eviction) failed: %v", err)
+		}
+		if completed.Status != "completed" || resolverCalls.Load() != 1 {
+			t.Fatalf("completed status=%q resolverCalls=%d, want completed and 1", completed.Status, resolverCalls.Load())
+		}
+	})
+
+	t.Run("FailClosedOnIncompleteResolvedRecord", func(t *testing.T) {
+		fx := newAutonomousBridgeFixture(t, 25000)
+		merchProfAP2, agentProfAP2 := newTestProfiles(t, true)
+		ap2Session, err := negotiate.Intersect(merchProfAP2, agentProfAP2)
+		if err != nil {
+			t.Fatalf("negotiate.Intersect: %v", err)
+		}
+		clock := func() time.Time { return fx.now }
+
+		cases := []struct {
+			name   string
+			found  bool
+			record transport.CheckoutSessionRecord
+		}{
+			{
+				name:  "MissingCheckoutHash",
+				found: true,
+				record: transport.CheckoutSessionRecord{
+					Session:      ap2Session,
+					AP2Locked:    true,
+					CheckoutHash: "",
+					TotalAmount:  5000,
+					Currency:     "USD",
+					ExpiresAt:    fx.now.Add(10 * time.Minute),
+				},
+			},
+			{
+				name:  "MissingCurrency",
+				found: true,
+				record: transport.CheckoutSessionRecord{
+					Session:      ap2Session,
+					AP2Locked:    true,
+					CheckoutHash: "some_digest_value",
+					TotalAmount:  5000,
+					Currency:     "",
+					ExpiresAt:    fx.now.Add(10 * time.Minute),
+				},
+			},
+			{
+				name:  "ResolverMiss",
+				found: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				completeReq := fx.buildClosedCompletionForDigest(t, "chk_incomplete", "some_digest_value", "jti_inc_cc_"+tc.name, "jti_inc_cp_"+tc.name, 5000, fx.now.Unix(), fx.now.Add(1*time.Hour).Unix())
+				completeReqBytes, err := json.Marshal(completeReq)
+				if err != nil {
+					t.Fatalf("Marshal(completeReq): %v", err)
+				}
+
+				cfg := ap2bridge.CheckoutMiddlewareConfig{
+					MerchantSigner:     fx.merchantPriv,
+					MerchantKeyID:      "merch-inc-1",
+					ExpectedMerchantID: fx.merchantID,
+					ExpectedAudience:   fx.merchantID,
+					TenantID:           fx.merchantID,
+					ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+						return fx.userJWK, fx.agentJWK, nil
+					},
+					RedemptionStore:      ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(clock)),
+					CheckoutSessionStore: transport.NewMemoryCheckoutSessionStore(16, 10*time.Minute, clock),
+					CheckoutStateResolver: func(context.Context, transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+						return tc.record, tc.found, nil
+					},
+					VerifyOptions: verify.VerifyOptions{
+						Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+					},
+				}
+
+				wrappedSvc, err := ap2bridge.WrapCheckoutService(&stubCheckoutService{}, cfg)
+				if err != nil {
+					t.Fatalf("WrapCheckoutService: %v", err)
+				}
+				callCtx := transport.ContextWithCall(t.Context(), &transport.CallContext{Session: ap2Session})
+				if _, err := wrappedSvc.CompleteCheckout(callCtx, "chk_incomplete", completeReq); !errors.Is(err, verify.ErrMissingCheckoutBinding) {
+					t.Fatalf("WrapCheckoutService.CompleteCheckout(%s) err = %v, want verify.ErrMissingCheckoutBinding", tc.name, err)
+				}
+
+				rawBackend := envelopeFunc(func(context.Context, *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+					t.Fatal("backend CompleteCheckout must not be called when checkout binding is missing")
+					return nil, nil
+				})
+				wrappedEnv, err := ap2bridge.WrapEnvelopeHandler(rawBackend, cfg)
+				if err != nil {
+					t.Fatalf("WrapEnvelopeHandler: %v", err)
+				}
+				if _, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+					Operation:  transport.OpCompleteCheckout,
+					ResourceID: "chk_incomplete",
+					Session:    ap2Session,
+					RawRequest: completeReqBytes,
+				}); !errors.Is(err, verify.ErrMissingCheckoutBinding) {
+					t.Fatalf("WrapEnvelopeHandler.HandleEnvelope(%s) err = %v, want verify.ErrMissingCheckoutBinding", tc.name, err)
+				}
+			})
+		}
+	})
+}
+

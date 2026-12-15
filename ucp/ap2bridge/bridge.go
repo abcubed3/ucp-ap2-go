@@ -1452,18 +1452,19 @@ func ap2BridgeReasonCode(err error) string {
 
 // CheckoutMiddlewareConfig configures [WrapCheckoutService] and [WrapEnvelopeHandler].
 type CheckoutMiddlewareConfig struct {
-	MerchantSigner       crypto.Signer
-	MerchantKeyID        string
-	ExpectedMerchantID   string
-	ExpectedAudience     string
-	TenantID             string
-	ResolveTrustAnchors  func(ctx context.Context, meta transport.RequestMeta) (userKey, agentKey *vdc.JWK, err error)
-	IssueReceipts        func(ctx context.Context, rawCompletedCheckout []byte, summary *verify.VerifiedSummary) (checkoutReceiptJWS, paymentReceiptJWS string, err error)
-	RedemptionStore      RedemptionStore
-	CheckoutSessionStore transport.CheckoutSessionStore
-	LeaseTTL             time.Duration
-	VerifyOptions        verify.VerifyOptions
-	Telemetry            ucptelemetry.Hook
+	MerchantSigner        crypto.Signer
+	MerchantKeyID         string
+	ExpectedMerchantID    string
+	ExpectedAudience      string
+	TenantID              string
+	ResolveTrustAnchors   func(ctx context.Context, meta transport.RequestMeta) (userKey, agentKey *vdc.JWK, err error)
+	IssueReceipts         func(ctx context.Context, rawCompletedCheckout []byte, summary *verify.VerifiedSummary) (checkoutReceiptJWS, paymentReceiptJWS string, err error)
+	RedemptionStore       RedemptionStore
+	CheckoutSessionStore  transport.CheckoutSessionStore
+	CheckoutStateResolver transport.CheckoutStateResolver
+	LeaseTTL              time.Duration
+	VerifyOptions         verify.VerifyOptions
+	Telemetry             ucptelemetry.Hook
 }
 
 type middlewareState struct {
@@ -1501,20 +1502,61 @@ func (m *middlewareState) tenantID() string {
 }
 
 func (m *middlewareState) lookupSession(ctx context.Context, checkoutID string) (transport.CheckoutSessionRecord, bool, error) {
-	if checkoutID == "" || m.cfg.CheckoutSessionStore == nil {
+	if checkoutID == "" {
 		return transport.CheckoutSessionRecord{}, false, nil
 	}
 	candidates := m.sessionKeys(checkoutID)
-	for _, key := range candidates {
-		rec, found, err := m.cfg.CheckoutSessionStore.Get(ctx, key)
-		if err != nil {
-			return transport.CheckoutSessionRecord{}, false, err
+	if m.cfg.CheckoutSessionStore != nil {
+		for _, key := range candidates {
+			rec, found, err := m.cfg.CheckoutSessionStore.Get(ctx, key)
+			if err != nil {
+				return transport.CheckoutSessionRecord{}, false, err
+			}
+			if found {
+				return rec, true, nil
+			}
 		}
-		if found {
-			return rec, true, nil
+	}
+	if call, ok := transport.CallFromContext(ctx); ok && call.CheckoutSession != nil {
+		if call.ResourceID == "" || call.ResourceID == checkoutID {
+			return *call.CheckoutSession, true, nil
+		}
+	}
+	if m.cfg.CheckoutStateResolver != nil {
+		for _, key := range candidates {
+			rec, found, err := m.cfg.CheckoutStateResolver(ctx, key)
+			if err != nil {
+				return transport.CheckoutSessionRecord{}, false, err
+			}
+			if found {
+				if m.cfg.CheckoutSessionStore != nil {
+					if err := m.cfg.CheckoutSessionStore.UpsertAndLock(ctx, key, rec); err != nil {
+						return transport.CheckoutSessionRecord{}, false, err
+					}
+				}
+				return rec, true, nil
+			}
 		}
 	}
 	return transport.CheckoutSessionRecord{}, false, nil
+}
+
+func previousSessionFromRecord(rec transport.CheckoutSessionRecord, found bool) *negotiate.NegotiatedSession {
+	if !found {
+		return nil
+	}
+	prev := rec.Session
+	if rec.AP2Locked {
+		if prev == nil {
+			return &negotiate.NegotiatedSession{AP2Locked: true}
+		}
+		if !prev.AP2Locked {
+			cp := *prev
+			cp.AP2Locked = true
+			return &cp
+		}
+	}
+	return prev
 }
 
 type sessionSaveMeta struct {
@@ -1760,7 +1802,7 @@ func (w *wrappedCheckoutService) CompleteCheckout(ctx context.Context, id string
 	}
 
 	summary, err := VerifyCompletion(ctx, CompletionInput{
-		PreviousSession:        rec.Session,
+		PreviousSession:        previousSessionFromRecord(rec, found),
 		CurrentSession:         session,
 		CompleteRequest:        req,
 		ExpectedCheckoutDigest: rec.CheckoutHash,
@@ -2014,7 +2056,7 @@ func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env
 	}
 
 	summary, err := VerifyCompletion(ctx, CompletionInput{
-		PreviousSession:        rec.Session,
+		PreviousSession:        previousSessionFromRecord(rec, found),
 		CurrentSession:         session,
 		CompleteRequestPayload: env.RawRequest,
 		ExpectedCheckoutDigest: rec.CheckoutHash,

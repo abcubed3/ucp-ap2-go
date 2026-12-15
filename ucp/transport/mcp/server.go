@@ -700,6 +700,12 @@ type memorySessionStore struct {
 	lru         *list.List
 }
 
+// NewMemorySessionStore constructs a bounded, concurrency-safe in-memory
+// [SessionStore] with sliding idle timeouts, owner enforcement, and LRU eviction.
+func NewMemorySessionStore(maxSessions int, clock func() time.Time) SessionStore {
+	return newMemorySessionStore(maxSessions, clock)
+}
+
 func newMemorySessionStore(maxSessions int, clock func() time.Time) SessionStore {
 	if maxSessions <= 0 {
 		maxSessions = defaultMaxSessions

@@ -338,6 +338,12 @@ type memoryDeduplicationStore struct {
 	lru        *list.List
 }
 
+// NewMemoryDeduplicationStore constructs a bounded, concurrency-safe in-memory
+// [DeduplicationStore] with lease expiration, token fencing, and LRU eviction.
+func NewMemoryDeduplicationStore(maxEntries int, clock func() time.Time) DeduplicationStore {
+	return newMemoryDeduplicationStore(maxEntries, clock)
+}
+
 func newMemoryDeduplicationStore(maxEntries int, clock func() time.Time) *memoryDeduplicationStore {
 	if maxEntries <= 0 {
 		maxEntries = defaultDedupCap
