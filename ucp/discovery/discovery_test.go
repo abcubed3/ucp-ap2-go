@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 )
 
@@ -691,6 +694,579 @@ func TestFetcherMaxConcurrentFetchesBoundedAndNegativeCacheIsolationSynctest(t *
 		}
 		if got := hook.events[beforeRetry].CacheOutcome; got != telemetry.CacheOutcomeError {
 			t.Fatalf("CacheOutcome after TTL expiry = %q, want %q", got, telemetry.CacheOutcomeError)
+		}
+	})
+}
+
+func TestEndpointURLOriginRootAndValidateProfileURL(t *testing.T) {
+	endpointCases := []struct {
+		raw  string
+		want string
+	}{
+		{"https://merchant.example", "https://merchant.example/.well-known/ucp"},
+		{"https://merchant.example/", "https://merchant.example/.well-known/ucp"},
+		{"https://merchant.example/shop", "https://merchant.example/.well-known/ucp"},
+		{"https://merchant.example/shop/v1/", "https://merchant.example/.well-known/ucp"},
+		{"https://merchant.example/.well-known/ucp", "https://merchant.example/.well-known/ucp"},
+		{"https://merchant.example:8443/shop", "https://merchant.example:8443/.well-known/ucp"},
+	}
+	for _, tc := range endpointCases {
+		u, err := EndpointURL(tc.raw)
+		if err != nil {
+			t.Fatalf("EndpointURL(%q) unexpected err = %v", tc.raw, err)
+		}
+		if u.String() != tc.want || u.Path != "/.well-known/ucp" {
+			t.Fatalf("EndpointURL(%q) = %q (path=%q), want %q", tc.raw, u.String(), u.Path, tc.want)
+		}
+	}
+
+	profileCases := []struct {
+		raw      string
+		opts     URLValidationOptions
+		wantURL  string
+		wantPath string
+	}{
+		{
+			raw:      "https://agent.example/profiles/agent.json",
+			wantURL:  "https://agent.example/profiles/agent.json",
+			wantPath: "/profiles/agent.json",
+		},
+		{
+			raw:      "HTTPS://MÜNCHEN.EXAMPLE/profiles/agent.json?v=1",
+			wantURL:  "https://xn--mnchen-3ya.example/profiles/agent.json?v=1",
+			wantPath: "/profiles/agent.json",
+		},
+		{
+			raw:      "http://127.0.0.1:8080/profiles/agent.json",
+			opts:     URLValidationOptions{AllowInsecureLoopback: true},
+			wantURL:  "http://127.0.0.1:8080/profiles/agent.json",
+			wantPath: "/profiles/agent.json",
+		},
+	}
+	for _, tc := range profileCases {
+		u, err := ValidateProfileURLWithOptions(tc.raw, tc.opts)
+		if err != nil {
+			t.Fatalf("ValidateProfileURLWithOptions(%q) unexpected err = %v", tc.raw, err)
+		}
+		if u.String() != tc.wantURL || u.Path != tc.wantPath {
+			t.Fatalf("ValidateProfileURLWithOptions(%q) = %q (path=%q), want %q (path=%q)", tc.raw, u.String(), u.Path, tc.wantURL, tc.wantPath)
+		}
+	}
+
+	if u, err := ValidateProfileURL("https://agent.example/profiles/agent.json"); err != nil || u.Path != "/profiles/agent.json" {
+		t.Fatalf("ValidateProfileURL = (%v, %v)", u, err)
+	}
+
+	invalidProfiles := []struct {
+		name    string
+		raw     string
+		opts    URLValidationOptions
+		wantErr error
+	}{
+		{"http without loopback", "http://agent.example/profiles/agent.json", URLValidationOptions{}, ErrInsecureScheme},
+		{"http non-loopback with loopback opt", "http://agent.example/profiles/agent.json", URLValidationOptions{AllowInsecureLoopback: true}, ErrInsecureScheme},
+		{"ftp scheme", "ftp://agent.example/profiles/agent.json", URLValidationOptions{}, ErrInsecureScheme},
+		{"userinfo", "https://user:pass@agent.example/profiles/agent.json", URLValidationOptions{}, ErrUserinfoDisallowed},
+		{"fragment", "https://agent.example/profiles/agent.json#section", URLValidationOptions{}, ErrQueryOrFragmentDisallowed},
+		{"empty fragment", "https://agent.example/profiles/agent.json#", URLValidationOptions{}, ErrQueryOrFragmentDisallowed},
+	}
+	for _, tc := range invalidProfiles {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ValidateProfileURLWithOptions(tc.raw, tc.opts); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ValidateProfileURLWithOptions(%q) err = %v, want %v", tc.raw, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestFetchProfileURLAndSubpathDiscoveryExactPaths(t *testing.T) {
+	var hits atomic.Int32
+	var mu sync.Mutex
+	var paths []string
+
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path != "/profiles/agent.json" && r.URL.Path != "/.well-known/ucp" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "max-age=60")
+		_ = json.NewEncoder(w).Encode(sampleValidProfile("2026-08-25"))
+	}))
+
+	f := NewFetcher(WithHTTPClient(srv.Client()))
+
+	// 1. Direct FetchProfileURL preserves exact path and caches under exact normalized URL.
+	p1, err := f.FetchProfileURL(t.Context(), "https://agent.example/profiles/agent.json")
+	if err != nil {
+		t.Fatalf("FetchProfileURL: %v", err)
+	}
+	if p1.UCP.Version != "2026-08-25" {
+		t.Fatalf("FetchProfileURL version = %q, want 2026-08-25", p1.UCP.Version)
+	}
+	// Cache hit with uppercase host normalizing to the same cache key.
+	if _, err := f.FetchProfileURL(t.Context(), "HTTPS://AGENT.EXAMPLE/profiles/agent.json"); err != nil {
+		t.Fatalf("FetchProfileURL(cached): %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 network hit for cached FetchProfileURL, got %d", hits.Load())
+	}
+
+	// 2. Merchant FetchProfile with subpath resolves /.well-known/ucp at origin root.
+	if _, err := f.FetchProfile(t.Context(), "https://merchant.example/shop"); err != nil {
+		t.Fatalf("FetchProfile(subpath): %v", err)
+	}
+	// Root merchant URL hits the same cache entry as /shop.
+	if _, err := f.FetchProfile(t.Context(), "https://merchant.example"); err != nil {
+		t.Fatalf("FetchProfile(root): %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 total network hits, got %d", hits.Load())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(paths) != 2 || paths[0] != "/profiles/agent.json" || paths[1] != "/.well-known/ucp" {
+		t.Fatalf("observed request paths = %v, want [/profiles/agent.json /.well-known/ucp]", paths)
+	}
+
+	// 3. FetchProfileURL preserves SSRF and redirect blocking.
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(sampleValidProfile("2026-08-25"))
+	}))
+	defer tlsSrv.Close()
+	if _, err := NewFetcher().FetchProfileURL(t.Context(), tlsSrv.URL+"/profiles/agent.json"); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("FetchProfileURL(loopback SSRF) err = %v, want ErrSSRFBlocked", err)
+	}
+	redirSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://other.example/profiles/agent.json", http.StatusFound)
+	}))
+	if _, err := NewFetcher(WithHTTPClient(redirSrv.Client())).FetchProfileURL(t.Context(), "https://agent.example/profiles/agent.json"); !errors.Is(err, ErrRedirectBlocked) {
+		t.Fatalf("FetchProfileURL(redirect) err = %v, want ErrRedirectBlocked", err)
+	}
+}
+
+func TestFetchProfileSchemaValidation(t *testing.T) {
+	validWithExtensions := `{
+		"ucp": {
+			"version": "2026-08-25",
+			"x_ucp_ext": {"flag": true},
+			"services": {
+				"dev.ucp.shopping": {
+					"version": "2026-08-25",
+					"spec": "https://ucp.dev/2026-08-25/specification/overview",
+					"rest": {
+						"schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+						"endpoint": "https://shop.merchant.example/ucp"
+					}
+				}
+			},
+			"capabilities": [
+				{
+					"name": "dev.ucp.shopping.checkout",
+					"version": "2026-08-25",
+					"spec": "https://ucp.dev/2026-08-25/specification/checkout",
+					"schema": "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
+					"x_cap_ext": "ok"
+				}
+			]
+		},
+		"signing_keys": [
+			{"kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256", "x": "abc", "y": "def"}
+		],
+		"payment": {
+			"handlers": [
+				{"id": "h1", "name": "com.example.pay", "version": "1", "config": {"mode": "test"}}
+			]
+		},
+		"x_top_ext": "allowed"
+	}`
+
+	invalidPayloads := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "ServiceEntry unknown field",
+			body: `{
+				"ucp": {
+					"version": "2026-08-25",
+					"services": {
+						"dev.ucp.shopping": {
+							"version": "2026-08-25",
+							"spec": "https://ucp.dev/2026-08-25/specification/overview",
+							"unexpected_service_key": true
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "TransportBinding unknown field",
+			body: `{
+				"ucp": {
+					"version": "2026-08-25",
+					"services": {
+						"dev.ucp.shopping": {
+							"version": "2026-08-25",
+							"spec": "https://ucp.dev/2026-08-25/specification/overview",
+							"rest": {
+								"endpoint": "https://shop.merchant.example/ucp",
+								"unexpected_binding_key": "bad"
+							}
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "SigningKey unknown field",
+			body: `{
+				"ucp": {"version": "2026-08-25"},
+				"signing_keys": [
+					{"kty": "EC", "kid": "k1", "unexpected_key_field": "bad"}
+				]
+			}`,
+		},
+		{
+			name: "PaymentConfig unknown field",
+			body: `{
+				"ucp": {"version": "2026-08-25"},
+				"payment": {
+					"handlers": [],
+					"unexpected_payment_field": 123
+				}
+			}`,
+		},
+		{
+			name: "PaymentHandlerRef unknown field",
+			body: `{
+				"ucp": {"version": "2026-08-25"},
+				"payment": {
+					"handlers": [
+						{"id": "h1", "name": "com.example.pay", "unexpected_handler_field": true}
+					]
+				}
+			}`,
+		},
+		{
+			name: "unregistered UCP version fails closed",
+			body: `{"ucp": {"version": "2099-01-01"}}`,
+		},
+	}
+
+	var currentBody atomic.Value
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "max-age=60")
+		_, _ = w.Write([]byte(currentBody.Load().(string)))
+	}))
+
+	// Valid profile with top-level and ucp extensions succeeds on both FetchProfile and FetchProfileURL.
+	currentBody.Store(validWithExtensions)
+	fValid := NewFetcher(WithHTTPClient(srv.Client()))
+	if _, err := fValid.FetchProfile(t.Context(), "https://merchant.example"); err != nil {
+		t.Fatalf("FetchProfile(valid with extensions) err = %v", err)
+	}
+	if _, err := fValid.FetchProfileURL(t.Context(), "https://agent.example/profiles/agent.json"); err != nil {
+		t.Fatalf("FetchProfileURL(valid with extensions) err = %v", err)
+	}
+
+	for _, tc := range invalidPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			currentBody.Store(tc.body)
+			f := NewFetcher(WithHTTPClient(srv.Client()), WithNegativeCache(0, 0))
+			if _, err := f.FetchProfile(t.Context(), "https://merchant.example"); err == nil {
+				t.Fatalf("FetchProfile(%s) succeeded, want schema validation error", tc.name)
+			}
+			if _, err := f.FetchProfileURL(t.Context(), "https://agent.example/profiles/agent.json"); err == nil {
+				t.Fatalf("FetchProfileURL(%s) succeeded, want schema validation error", tc.name)
+			}
+			if f.CacheLen() != 0 {
+				t.Fatalf("invalid profile must not be cached; CacheLen = %d", f.CacheLen())
+			}
+		})
+	}
+
+	// Custom spec.Registry via WithSpecRegistry validates custom versions.
+	profileSchemaBytes, err := os.ReadFile("../spec/2026-08-25/schemas/profile.schema.json")
+	if err != nil {
+		t.Fatalf("ReadFile(profile.schema.json): %v", err)
+	}
+	customReg := spec.NewRegistry()
+	if err := customReg.Register(spec.Bundle{
+		Version: "2026-11-15",
+		Schemas: map[string][]byte{"profile": profileSchemaBytes},
+	}); err != nil {
+		t.Fatalf("Register(2026-11-15): %v", err)
+	}
+	currentBody.Store(`{"ucp": {"version": "2026-11-15"}}`)
+	fCustom := NewFetcher(WithHTTPClient(srv.Client()), WithSpecRegistry(customReg))
+	prof, err := fCustom.FetchProfileURL(t.Context(), "https://agent.example/profiles/v2.json")
+	if err != nil {
+		t.Fatalf("FetchProfileURL(custom registry 2026-11-15) err = %v", err)
+	}
+	if prof.UCP.Version != "2026-11-15" {
+		t.Fatalf("Version = %q, want 2026-11-15", prof.UCP.Version)
+	}
+}
+
+func TestParseCacheControlMaxAgeOverflowAndBounds(t *testing.T) {
+	maxDur := time.Duration(math.MaxInt64)
+	cases := []struct {
+		name      string
+		header    string
+		hasMaxAge bool
+		wantAge   time.Duration
+		noCache   bool
+		noStore   bool
+	}{
+		{
+			name:      "normal max-age",
+			header:    "public, max-age=60",
+			hasMaxAge: true,
+			wantAge:   60 * time.Second,
+		},
+		{
+			name:      "zero max-age",
+			header:    "max-age=0",
+			hasMaxAge: true,
+			wantAge:   0,
+		},
+		{
+			name:      "quoted max-age",
+			header:    `max-age="120"`,
+			hasMaxAge: true,
+			wantAge:   120 * time.Second,
+		},
+		{
+			name:      "max safe int64 seconds boundary",
+			header:    "max-age=9223372036",
+			hasMaxAge: true,
+			wantAge:   9223372036 * time.Second,
+		},
+		{
+			name:      "duration overflow boundary +1",
+			header:    "max-age=9223372037",
+			hasMaxAge: true,
+			wantAge:   maxDur,
+		},
+		{
+			name:      "duration overflow 10000000000",
+			header:    "max-age=10000000000",
+			hasMaxAge: true,
+			wantAge:   maxDur,
+		},
+		{
+			name:      "int64 ErrRange positive",
+			header:    "max-age=99999999999999999999",
+			hasMaxAge: true,
+			wantAge:   maxDur,
+		},
+		{
+			name:      "100 years",
+			header:    "max-age=3153600000",
+			hasMaxAge: true,
+			wantAge:   3153600000 * time.Second,
+		},
+		{
+			name:      "negative max-age rejected",
+			header:    "max-age=-1",
+			hasMaxAge: false,
+		},
+		{
+			name:      "negative ErrRange rejected",
+			header:    "max-age=-99999999999999999999",
+			hasMaxAge: false,
+		},
+		{
+			name:      "non-numeric rejected",
+			header:    "max-age=99999999999999999999abc",
+			hasMaxAge: false,
+		},
+		{
+			name:      "no-cache with large max-age",
+			header:    "no-cache, max-age=10000000000",
+			hasMaxAge: true,
+			wantAge:   maxDur,
+			noCache:   true,
+		},
+		{
+			name:    "no-store",
+			header:  "no-store",
+			noStore: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseCacheControl(tc.header)
+			if got.hasMaxAge != tc.hasMaxAge || got.maxAge != tc.wantAge || got.noCache != tc.noCache || got.noStore != tc.noStore {
+				t.Fatalf("parseCacheControl(%q) = %+v, want hasMaxAge=%v maxAge=%v noCache=%v noStore=%v",
+					tc.header, got, tc.hasMaxAge, tc.wantAge, tc.noCache, tc.noStore)
+			}
+			if got.maxAge < 0 {
+				t.Fatalf("parseCacheControl(%q) produced negative maxAge %v", tc.header, got.maxAge)
+			}
+		})
+	}
+}
+
+func TestResolveTTLCapsDefaultAndMaxAge(t *testing.T) {
+	fDefault := NewFetcher()
+	if got := fDefault.resolveTTL(parseCacheControl("max-age=10000000000")); got != DefaultCacheMaxTTL {
+		t.Fatalf("resolveTTL(overflow) = %v, want %v", got, DefaultCacheMaxTTL)
+	}
+	if got := fDefault.resolveTTL(parseCacheControl("max-age=99999999999999999999")); got != DefaultCacheMaxTTL {
+		t.Fatalf("resolveTTL(ErrRange) = %v, want %v", got, DefaultCacheMaxTTL)
+	}
+	if got := fDefault.resolveTTL(parseCacheControl("max-age=3153600000")); got != DefaultCacheMaxTTL {
+		t.Fatalf("resolveTTL(100y) = %v, want %v", got, DefaultCacheMaxTTL)
+	}
+	if got := fDefault.resolveTTL(parseCacheControl("max-age=0")); got != 0 {
+		t.Fatalf("resolveTTL(max-age=0) = %v, want 0", got)
+	}
+	if got := fDefault.resolveTTL(parseCacheControl("no-cache, max-age=10000000000")); got != 0 {
+		t.Fatalf("resolveTTL(no-cache) = %v, want 0", got)
+	}
+	if got := fDefault.resolveTTL(cacheDirectives{hasMaxAge: true, maxAge: -5 * time.Second}); got != 0 {
+		t.Fatalf("resolveTTL(negative directive) = %v, want 0", got)
+	}
+
+	// Default TTL larger than DefaultCacheMaxTTL respects cacheMaxTTL consistently.
+	fLargeDefault := NewFetcher(WithCacheDefaultTTL(48 * time.Hour))
+	if got := fLargeDefault.resolveTTL(parseCacheControl("")); got != DefaultCacheMaxTTL {
+		t.Fatalf("resolveTTL(large default without max override) = %v, want %v", got, DefaultCacheMaxTTL)
+	}
+
+	// Custom WithCacheMaxTTL raises or lowers the cap cleanly.
+	fCustomMax := NewFetcher(WithCacheDefaultTTL(48*time.Hour), WithCacheMaxTTL(72*time.Hour))
+	if got := fCustomMax.resolveTTL(parseCacheControl("")); got != 48*time.Hour {
+		t.Fatalf("resolveTTL(48h default with 72h max) = %v, want 48h", got)
+	}
+	if got := fCustomMax.resolveTTL(parseCacheControl("max-age=99999999999999999999")); got != 72*time.Hour {
+		t.Fatalf("resolveTTL(ErrRange with 72h max) = %v, want 72h", got)
+	}
+
+	fLowMax := NewFetcher(WithCacheMaxTTL(2 * time.Minute))
+	if got := fLowMax.resolveTTL(parseCacheControl("")); got != 2*time.Minute {
+		t.Fatalf("resolveTTL(5m default with 2m max) = %v, want 2m", got)
+	}
+}
+
+func TestProfileCacheMaxAgeOverflowAndPinningBoundedSynctest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		startProfileServer := func(t *testing.T, cacheControl string, hits *atomic.Int32) *httptest.Server {
+			t.Helper()
+			return httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.Header().Set("Cache-Control", cacheControl)
+				w.Header().Set("ETag", `"v1"`)
+				if r.Header.Get("If-None-Match") == `"v1"` {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(sampleValidProfile("2026-08-25"))
+			}))
+		}
+
+		// 1. Overflow check: max-age=10000000000 must cache cleanly instead of wrapping negative,
+		// and revalidate after DefaultCacheMaxTTL.
+		var overflowHits atomic.Int32
+		overflowSrv := startProfileServer(t, "max-age=10000000000", &overflowHits)
+		overflowFetcher := NewFetcher(
+			WithHTTPClient(overflowSrv.Client()),
+			WithClock(time.Now),
+		)
+		if _, err := overflowFetcher.FetchProfile(t.Context(), "https://overflow.example"); err != nil {
+			t.Fatalf("overflow fetch 1: %v", err)
+		}
+		time.Sleep(1 * time.Second)
+		if _, err := overflowFetcher.FetchProfile(t.Context(), "https://overflow.example"); err != nil {
+			t.Fatalf("overflow fetch 2: %v", err)
+		}
+		if got := overflowHits.Load(); got != 1 {
+			t.Fatalf("overflowHits after 1s = %d, want 1 (cache hit)", got)
+		}
+		time.Sleep(DefaultCacheMaxTTL)
+		if _, err := overflowFetcher.FetchProfile(t.Context(), "https://overflow.example"); err != nil {
+			t.Fatalf("overflow fetch 3: %v", err)
+		}
+		if got := overflowHits.Load(); got != 2 {
+			t.Fatalf("overflowHits after DefaultCacheMaxTTL = %d, want 2 (revalidated)", got)
+		}
+
+		// 2. ErrRange check: max-age=99999999999999999999 must saturate to cacheMaxTTL.
+		var rangeHits atomic.Int32
+		rangeSrv := startProfileServer(t, "max-age=99999999999999999999", &rangeHits)
+		rangeFetcher := NewFetcher(
+			WithHTTPClient(rangeSrv.Client()),
+			WithClock(time.Now),
+		)
+		if _, err := rangeFetcher.FetchProfile(t.Context(), "https://errrange.example"); err != nil {
+			t.Fatalf("errrange fetch 1: %v", err)
+		}
+		time.Sleep(DefaultCacheMaxTTL - time.Second)
+		if _, err := rangeFetcher.FetchProfile(t.Context(), "https://errrange.example"); err != nil {
+			t.Fatalf("errrange fetch 2: %v", err)
+		}
+		if got := rangeHits.Load(); got != 1 {
+			t.Fatalf("rangeHits before DefaultCacheMaxTTL = %d, want 1 (cache hit)", got)
+		}
+		time.Sleep(2 * time.Second)
+		if _, err := rangeFetcher.FetchProfile(t.Context(), "https://errrange.example"); err != nil {
+			t.Fatalf("errrange fetch 3: %v", err)
+		}
+		if got := rangeHits.Load(); got != 2 {
+			t.Fatalf("rangeHits after DefaultCacheMaxTTL = %d, want 2 (revalidated)", got)
+		}
+
+		// 3. Pinning check: max-age=3153600000 (100 years) must expire and revalidate after cacheMaxTTL.
+		var pinHits atomic.Int32
+		pinSrv := startProfileServer(t, "max-age=3153600000", &pinHits)
+		pinFetcher := NewFetcher(
+			WithHTTPClient(pinSrv.Client()),
+			WithClock(time.Now),
+			WithCacheMaxTTL(1*time.Hour),
+		)
+		if _, err := pinFetcher.FetchProfile(t.Context(), "https://pin.example"); err != nil {
+			t.Fatalf("pin fetch 1: %v", err)
+		}
+		time.Sleep(30 * time.Minute)
+		if _, err := pinFetcher.FetchProfile(t.Context(), "https://pin.example"); err != nil {
+			t.Fatalf("pin fetch 2: %v", err)
+		}
+		if got := pinHits.Load(); got != 1 {
+			t.Fatalf("pinHits within custom cacheMaxTTL = %d, want 1 (cache hit)", got)
+		}
+		time.Sleep(30 * 24 * time.Hour)
+		if _, err := pinFetcher.FetchProfile(t.Context(), "https://pin.example"); err != nil {
+			t.Fatalf("pin fetch 3: %v", err)
+		}
+		if got := pinHits.Load(); got != 2 {
+			t.Fatalf("pinHits after cacheMaxTTL = %d, want 2 (revalidated)", got)
+		}
+
+		// 4. max-age=0 must still trigger immediate revalidation.
+		var zeroHits atomic.Int32
+		zeroSrv := startProfileServer(t, "max-age=0", &zeroHits)
+		zeroFetcher := NewFetcher(
+			WithHTTPClient(zeroSrv.Client()),
+			WithClock(time.Now),
+		)
+		if _, err := zeroFetcher.FetchProfile(t.Context(), "https://zero.example"); err != nil {
+			t.Fatalf("zero fetch 1: %v", err)
+		}
+		if _, err := zeroFetcher.FetchProfile(t.Context(), "https://zero.example"); err != nil {
+			t.Fatalf("zero fetch 2: %v", err)
+		}
+		if got := zeroHits.Load(); got != 2 {
+			t.Fatalf("zeroHits with max-age=0 = %d, want 2 (immediate revalidation)", got)
 		}
 	})
 }

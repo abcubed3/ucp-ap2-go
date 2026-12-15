@@ -128,7 +128,7 @@ summary, err := verify.VerifyDirectContext(ctx, verify.DirectInput{
 If neither `CheckoutPayload` nor both `ExpectedCheckoutDigest` and `ExpectedTotal` are supplied, `verify` fails closed with `verify.ErrMissingCheckoutBinding` unless `VerifyOptions.AllowMissingCheckoutPayload` is explicitly set (for decoupled payment processors).
 
 > [!IMPORTANT]
-> `ap2/verify` is intentionally **pure and stateless**. Production merchants and processors must pair it with a durable anti-replay and cumulative-budget store (keyed by mandate digests/`jti` and `OpenPaymentMandateHash`)—see [../docs/state-stores.md](../docs/state-stores.md) and [../SECURITY.md](../SECURITY.md).
+> `ap2/verify` is intentionally **pure and stateless**. Production merchants and processors must pair it with a durable anti-replay and cumulative-budget store (keyed by closed-mandate digests/`jti` for replay protection and the immutable issuer-signed `OpenPaymentIssuerHash`—not the presentation-dependent `OpenPaymentMandateHash`—for cumulative open-payment budget tracking)—see [../docs/state-stores.md](../docs/state-stores.md) and [../SECURITY.md](../SECURITY.md).
 
 ---
 
