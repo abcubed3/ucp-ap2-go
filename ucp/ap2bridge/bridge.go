@@ -1579,6 +1579,15 @@ func (m *middlewareState) saveSession(ctx context.Context, checkoutID string, ra
 	})
 }
 
+const defaultPostSettlementTimeout = 5 * time.Second
+
+func detachedCommitContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), defaultPostSettlementTimeout)
+}
+
 func (m *middlewareState) deleteSession(ctx context.Context, checkoutID string) {
 	if checkoutID == "" || m.cfg.CheckoutSessionStore == nil {
 		return
@@ -1783,10 +1792,12 @@ func (w *wrappedCheckoutService) CompleteCheckout(ctx context.Context, id string
 		return nil, fmt.Errorf("%w: nil checkout returned by service", transport.ErrInvalidRequest)
 	}
 
-	if err := lease.Commit(ctx); err != nil {
+	commitCtx, cancelCommit := detachedCommitContext(ctx)
+	defer cancelCommit()
+	if err := lease.Commit(commitCtx); err != nil {
 		return nil, MapVerificationError(err)
 	}
-	w.state.deleteSession(ctx, id)
+	w.state.deleteSession(commitCtx, id)
 
 	if chk.UCP == nil && session != nil {
 		chk.UCP = session.ToUCPMeta(chk.ID)
@@ -2039,10 +2050,12 @@ func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env
 		return res, nil
 	}
 
-	if err := lease.Commit(ctx); err != nil {
+	commitCtx, cancelCommit := detachedCommitContext(ctx)
+	defer cancelCommit()
+	if err := lease.Commit(commitCtx); err != nil {
 		return nil, MapVerificationError(err)
 	}
-	w.state.deleteSession(ctx, checkoutID)
+	w.state.deleteSession(commitCtx, checkoutID)
 
 	if len(bytes.TrimSpace(res.RawBody)) > 0 {
 		if top, err := schema.ParseTopLevelEnvelope(res.RawBody); err == nil {

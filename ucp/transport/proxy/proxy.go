@@ -26,6 +26,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -224,6 +225,27 @@ type resolvedProxy struct {
 	requireSession bool
 }
 
+type probeSentinelCheckoutStore struct {
+	transport.CheckoutSessionStore
+}
+
+func sameCheckoutSessionStore(a, b transport.CheckoutSessionStore) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb {
+		return false
+	}
+	if ta.Comparable() {
+		return a == b
+	}
+	return false
+}
+
 func buildResolvedProxy(upstreamURL string, upstreamHandler transport.EnvelopeHandler, opts ...Option) (*resolvedProxy, error) {
 	var cfg Config
 	for _, opt := range opts {
@@ -262,31 +284,54 @@ func buildResolvedProxy(upstreamURL string, upstreamHandler transport.EnvelopeHa
 	}
 	safeClient := transport.BuildSafeHTTPClientWithOptions(baseClient, cfg.AllowPrivateNetworks, cfg.AllowInsecureLoopback)
 
-	wrapperOpts := make([]transport.WrapperOption, 0, len(cfg.WrapperOptions)+2)
+	probeOpts := make([]transport.WrapperOption, 0, len(cfg.WrapperOptions)+2)
 	if cfg.AllowInsecureLoopback {
-		wrapperOpts = append(wrapperOpts, transport.WithAllowInsecureLoopback(true))
+		probeOpts = append(probeOpts, transport.WithAllowInsecureLoopback(true))
 	}
-	ap2Cfg := cfg.AP2Config
-	if ap2Cfg.CheckoutSessionStore != nil {
-		wrapperOpts = append(wrapperOpts, transport.WithCheckoutSessionStore(ap2Cfg.CheckoutSessionStore))
-	} else {
-		sharedMem := transport.NewMemoryCheckoutSessionStore(0, 0, ap2Cfg.VerifyOptions.Clock)
-		ap2Cfg.CheckoutSessionStore = sharedMem
-		wrapperOpts = append(wrapperOpts, transport.WithCheckoutSessionStore(sharedMem))
-	}
-	wrapperOpts = append(wrapperOpts, cfg.WrapperOptions...)
+	sentinelStore := &probeSentinelCheckoutStore{}
+	probeOpts = append(probeOpts, transport.WithCheckoutSessionStore(sentinelStore))
+	probeOpts = append(probeOpts, cfg.WrapperOptions...)
 
-	probeWrapper := transport.NewEnvelopeWrapper(nil, wrapperOpts...)
+	probeWrapper := transport.NewEnvelopeWrapper(nil, probeOpts...)
 	hook := probeWrapper.TelemetryHook()
 	clock := probeWrapper.Clock()
 	allowLoopback := cfg.AllowInsecureLoopback || probeWrapper.AllowInsecureLoopback()
 
+	var wrapperStore transport.CheckoutSessionStore
+	if probed := probeWrapper.CheckoutSessionStore(); probed != nil && probed != sentinelStore {
+		wrapperStore = probed
+	}
+
+	ap2Cfg := cfg.AP2Config
 	if ap2Cfg.Telemetry == nil {
 		ap2Cfg.Telemetry = hook
 	}
 	if ap2Cfg.VerifyOptions.Clock == nil {
 		ap2Cfg.VerifyOptions.Clock = clock
 	}
+
+	var resolvedStore transport.CheckoutSessionStore
+	switch {
+	case ap2Cfg.CheckoutSessionStore != nil && wrapperStore != nil:
+		if !sameCheckoutSessionStore(ap2Cfg.CheckoutSessionStore, wrapperStore) {
+			return nil, errors.New("proxy: conflicting CheckoutSessionStore configured in WithAP2Config and WithWrapperOptions")
+		}
+		resolvedStore = ap2Cfg.CheckoutSessionStore
+	case wrapperStore != nil:
+		resolvedStore = wrapperStore
+	case ap2Cfg.CheckoutSessionStore != nil:
+		resolvedStore = ap2Cfg.CheckoutSessionStore
+	default:
+		resolvedStore = transport.NewMemoryCheckoutSessionStore(0, 0, ap2Cfg.VerifyOptions.Clock)
+	}
+	ap2Cfg.CheckoutSessionStore = resolvedStore
+
+	wrapperOpts := make([]transport.WrapperOption, 0, len(cfg.WrapperOptions)+2)
+	if cfg.AllowInsecureLoopback {
+		wrapperOpts = append(wrapperOpts, transport.WithAllowInsecureLoopback(true))
+	}
+	wrapperOpts = append(wrapperOpts, cfg.WrapperOptions...)
+	wrapperOpts = append(wrapperOpts, transport.WithCheckoutSessionStore(resolvedStore))
 
 	wrappedUpstream, err := ap2bridge.WrapEnvelopeHandler(upstreamHandler, ap2Cfg)
 	if err != nil {

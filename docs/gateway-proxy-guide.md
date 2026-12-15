@@ -39,6 +39,7 @@ ap2Cfg := ap2bridge.CheckoutMiddlewareConfig{
 restProxy, err := proxy.NewRESTProxyHandler(
 	"https://backend.internal.example",
 	proxy.WithBasePath("/ucp"),
+	proxy.WithAllowPrivateNetworks(true), // required when backend.internal.example resolves to a private RFC 1918/VPC IP
 	proxy.WithRequireSignatures(true),
 	proxy.WithWrapperOptions(wrapperOpts...),
 	proxy.WithAP2Config(ap2Cfg), // omit if not using AP2 mandates
@@ -54,6 +55,7 @@ Point `proxy.NewMCPProxyHandler` at your upstream MCP endpoint:
 ```go
 mcpProxy, err := proxy.NewMCPProxyHandler(
 	"https://backend.internal.example/mcp",
+	proxy.WithAllowPrivateNetworks(true), // required when backend.internal.example resolves to a private RFC 1918/VPC IP
 	proxy.WithRequireSignatures(true),
 	proxy.WithMCPSessionStore(mcpSessionStore),
 	proxy.WithSessionTimeout(30*time.Minute),
@@ -88,6 +90,6 @@ Because the gateway terminates UCP signatures at the edge and adds `"ucp"` / `"a
 ## Deployment checklist
 
 * **Mount under a path prefix with `proxy.WithBasePath`:** Use `proxy.WithBasePath("/ucp")` instead of `http.StripPrefix` so inbound signatures are verified against the original URL path.
-* **Local pod sidecars vs. remote upstreams:** By default, the gateway requires `https://` and blocks private/loopback IPs (SSRF protection). For a sidecar on the same host (such as `http://127.0.0.1:9000`), pass `proxy.WithAllowInsecureLoopback(true)`—only when `UCP-Agent` URLs are trusted or controlled (see [SECURITY.md](../SECURITY.md)).
+* **Private RFC 1918 upstreams & local pod sidecars:** By default, the gateway requires `https://` and blocks private/loopback IPs (`SSRFDialControl`). For a trusted static HTTPS backend on a private RFC 1918 / VPC network (such as `https://backend.internal.example`), pass `proxy.WithAllowPrivateNetworks(true)`—this applies only to the proxy's upstream client, while caller `UCP-Agent` profile discovery remains protected by `SSRFDialControl`. For a plain HTTP sidecar on the same host (such as `http://127.0.0.1:9000`), pass `proxy.WithAllowInsecureLoopback(true)` only when `UCP-Agent` URLs are trusted or controlled (see [SECURITY.md](../SECURITY.md)).
 * **Multi-tenant gateways:** Pass `transport.WithMerchantProfileResolver(...)` inside `proxy.WithWrapperOptions(...)` to select profiles and merchant IDs dynamically per request.
 * **Running multiple replicas:** Share `CheckoutSessionStore` between `WithWrapperOptions` and `WithAP2Config`, and plug in shared atomic backends for all five stores—see [Scaling & State Stores](state-stores.md).
