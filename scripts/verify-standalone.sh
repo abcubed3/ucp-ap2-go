@@ -125,9 +125,11 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -212,7 +214,11 @@ func writeModuleProxy(outDir, modDir string, versions []string) error {
 		if err := os.WriteFile(filepath.Join(vDir, ver+".mod"), modBytes, 0o644); err != nil {
 			return err
 		}
-		if err := writeModuleZip(filepath.Join(vDir, ver+".zip"), absModDir, modPath, ver); err != nil {
+		zipPath := filepath.Join(vDir, ver+".zip")
+		if err := writeModuleZip(zipPath, absModDir, modPath, ver); err != nil {
+			return err
+		}
+		if err := verifyModuleZipLicense(zipPath, absModDir, modPath, ver); err != nil {
 			return err
 		}
 	}
@@ -299,6 +305,46 @@ func writeModuleZip(zipPath, modDir, modPath, version string) error {
 	return zw.Close()
 }
 
+func verifyModuleZipLicense(zipPath, modDir, modPath, version string) error {
+	expected, err := os.ReadFile(filepath.Join(modDir, "LICENSE"))
+	if err != nil {
+		return fmt.Errorf("read %s/LICENSE: %w", modDir, err)
+	}
+	if len(expected) == 0 {
+		return fmt.Errorf("%s/LICENSE is empty", modDir)
+	}
+
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return fmt.Errorf("open module zip %s: %w", zipPath, err)
+	}
+	defer zr.Close()
+
+	wantName := modPath + "@" + version + "/LICENSE"
+	for _, zf := range zr.File {
+		if zf.Name != wantName {
+			continue
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return fmt.Errorf("open %s in %s: %w", wantName, zipPath, err)
+		}
+		got, readErr := io.ReadAll(rc)
+		closeErr := rc.Close()
+		if readErr != nil {
+			return fmt.Errorf("read %s in %s: %w", wantName, zipPath, readErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close %s in %s: %w", wantName, zipPath, closeErr)
+		}
+		if !bytes.Equal(got, expected) {
+			return fmt.Errorf("%s in %s does not match %s/LICENSE", wantName, zipPath, modDir)
+		}
+		return nil
+	}
+	return fmt.Errorf("module zip %s is missing top-level %s entry", zipPath, wantName)
+}
+
 func escapeModulePath(p string) string {
 	var b strings.Builder
 	for i := 0; i < len(p); i++ {
@@ -330,8 +376,44 @@ run_mkproxy() {
   )
 }
 
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{ print $1 }'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{ print $1 }'
+  else
+    echo "ERROR: neither sha256sum nor shasum found on PATH" >&2
+    exit 1
+  fi
+}
+
 assert_module_hygiene() {
-  echo "=== Checking published module manifest invariants ==="
+  echo "=== Checking published module manifest and LICENSE invariants ==="
+
+  if [ -L LICENSE ] || [ ! -f LICENSE ]; then
+    echo "ERROR: root LICENSE must exist as a regular file (not a symlink)" >&2
+    exit 1
+  fi
+  local expected_apache2_terms_sha256="1facd615721ce56c5eaca91bd149607deba508c88cf23b54b9b3d272c5499585"
+  local actual_apache2_terms_sha256
+  actual_apache2_terms_sha256="$(head -n 176 LICENSE | sha256_stdin)"
+  if [ "$actual_apache2_terms_sha256" != "$expected_apache2_terms_sha256" ]; then
+    echo "ERROR: root LICENSE lines 1-176 do not match canonical Apache-2.0 text" >&2
+    echo "  expected sha256: ${expected_apache2_terms_sha256}" >&2
+    echo "  actual sha256:   ${actual_apache2_terms_sha256}" >&2
+    exit 1
+  fi
+
+  for mod in ap2 ucp otel; do
+    if [ -L "${mod}/LICENSE" ] || [ ! -f "${mod}/LICENSE" ]; then
+      echo "ERROR: ${mod}/LICENSE must exist as a regular file (symlinks are excluded from module zips)" >&2
+      exit 1
+    fi
+    if ! cmp -s LICENSE "${mod}/LICENSE"; then
+      echo "ERROR: ${mod}/LICENSE must be byte-identical to root LICENSE" >&2
+      exit 1
+    fi
+  done
 
   for mod in ap2 ucp otel; do
     if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' "${mod}/go.mod"; then
