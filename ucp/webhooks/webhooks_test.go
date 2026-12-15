@@ -1104,3 +1104,84 @@ func TestWebhooksEdgeCasesAndErrorPaths(t *testing.T) {
 		t.Fatalf("Deliver(mem release retry) = (%+v, %v)", ackRelMem, err)
 	}
 }
+
+func TestWebhookDeliveryWithQueryStringCoversAndRequiresQuery(t *testing.T) {
+	priv := generateWebhookKey(t)
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	var gotSigInput string
+	recv := webhooks.NewReceiverHandler(
+		func(_ context.Context, _ webhooks.Event) error { return nil },
+		webhooks.WithKeyResolver(signing.StaticKeyResolver("merch-wh-k1", &priv.PublicKey)),
+		webhooks.WithReceiverClock(clock),
+	)
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSigInput = r.Header.Get("Signature-Input")
+		recv.ServeHTTP(w, r)
+	}))
+
+	sender := mustNewSender(t,
+		webhooks.WithSigningKey("merch-wh-k1", priv),
+		webhooks.WithHTTPClient(srv.Client()),
+		webhooks.WithClock(clock),
+	)
+
+	targetURL := "https://agent.example/webhooks/orders?tenant=acme&token=route_123"
+	ack, err := sender.Deliver(t.Context(), targetURL, sampleOrderEvent("evt_query_ok", now))
+	if err != nil {
+		t.Fatalf("Deliver(with query) err = %v", err)
+	}
+	if ack.Status != "accepted" || ack.EventID != "evt_query_ok" {
+		t.Fatalf("unexpected ack: %+v", ack)
+	}
+	if !strings.Contains(gotSigInput, `"@query"`) {
+		t.Fatalf("Signature-Input %q missing @query coverage", gotSigInput)
+	}
+
+	// Tampering with query string after signing must fail verification (401).
+	payload, _ := json.Marshal(sampleOrderEvent("evt_query_tamper", now))
+	signedReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, targetURL, bytes.NewReader(payload))
+	signedReq.Host = "agent.example"
+	signedReq.Header.Set(webhooks.HeaderIdempotencyKey, "evt_query_tamper")
+	if err := signing.SignRequest(signedReq, signing.SignOptions{
+		KeyID:             "merch-wh-k1",
+		PrivateKey:        priv,
+		Clock:             clock,
+		CoveredComponents: []string{"@method", "@authority", "@path", "@query", "content-digest", "idempotency-key"},
+	}); err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+	tamperedReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://agent.example/webhooks/orders?tenant=acme&token=evil_999", bytes.NewReader(payload))
+	tamperedReq.Header = signedReq.Header.Clone()
+	resp, err := srv.Client().Do(tamperedReq)
+	if err != nil {
+		t.Fatalf("Do(tampered query): %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("tampered query status = %d, want 401", resp.StatusCode)
+	}
+
+	// Signature omitting @query on a URL with a query string must fail closed (400).
+	missingQueryReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, targetURL, bytes.NewReader(payload))
+	missingQueryReq.Host = "agent.example"
+	missingQueryReq.Header.Set(webhooks.HeaderIdempotencyKey, "evt_query_missing")
+	if err := signing.SignRequest(missingQueryReq, signing.SignOptions{
+		KeyID:             "merch-wh-k1",
+		PrivateKey:        priv,
+		Clock:             clock,
+		CoveredComponents: []string{"@method", "@authority", "@path", "content-digest", "idempotency-key"},
+	}); err != nil {
+		t.Fatalf("SignRequest(missing @query): %v", err)
+	}
+	respMissing, err := srv.Client().Do(missingQueryReq)
+	if err != nil {
+		t.Fatalf("Do(missing @query): %v", err)
+	}
+	_ = respMissing.Body.Close()
+	if respMissing.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing @query status = %d, want 400", respMissing.StatusCode)
+	}
+}
+

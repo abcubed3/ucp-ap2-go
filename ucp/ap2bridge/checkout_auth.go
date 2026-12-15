@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -157,17 +158,22 @@ func mapJCSError(err error) error {
 // ap2.merchant_authorization on checkout, records the signed payload via
 // checkout.SetWireJSON, and returns the detached JWS token.
 func SignCheckout(signer crypto.Signer, checkout *schema.Checkout, opts ...SignOption) (string, error) {
+	sig, _, err := signCheckoutWithDigest(signer, checkout, opts...)
+	return sig, err
+}
+
+func signCheckoutWithDigest(signer crypto.Signer, checkout *schema.Checkout, opts ...SignOption) (string, string, error) {
 	if checkout == nil {
-		return "", fmt.Errorf("%w: nil checkout", ErrInvalidCheckoutJSON)
+		return "", "", fmt.Errorf("%w: nil checkout", ErrInvalidCheckoutJSON)
 	}
 	raw, err := json.Marshal(checkout)
 	if err != nil {
-		return "", fmt.Errorf("marshaling checkout: %w", err)
+		return "", "", fmt.Errorf("marshaling checkout: %w", err)
 	}
 
-	updatedRaw, sig, err := SignCheckoutRaw(signer, raw, opts...)
+	updatedRaw, sig, digest, err := signCheckoutRawWithDigest(signer, raw, checkout.Extensions[AP2BlockKey], true, opts...)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	var block AP2CheckoutBlock
@@ -176,19 +182,24 @@ func SignCheckout(signer crypto.Signer, checkout *schema.Checkout, opts ...SignO
 	}
 	block.MerchantAuthorization = sig
 	if err := schema.EncodeExtension(&checkout.Extensions, AP2BlockKey, block); err != nil {
-		return "", err
+		return "", "", err
 	}
 	checkout.SetWireJSON(updatedRaw)
-	return sig, nil
+	return sig, digest, nil
 }
 
 // SignCheckoutRaw computes a detached JWS over RFC 8785 JCS(rawCheckout without "ap2"),
 // splices ap2.merchant_authorization into a copy of the JSON object while
 // preserving untouched fields, and returns the updated JSON bytes and detached JWS.
 func SignCheckoutRaw(signer crypto.Signer, rawCheckout []byte, opts ...SignOption) (signedCheckout []byte, merchantAuthJWS string, err error) {
+	signedCheckout, merchantAuthJWS, _, err = signCheckoutRawWithDigest(signer, rawCheckout, nil, false, opts...)
+	return signedCheckout, merchantAuthJWS, err
+}
+
+func signCheckoutRawWithDigest(signer crypto.Signer, rawCheckout []byte, existingAP2 json.RawMessage, hasExistingAP2 bool, opts ...SignOption) (signedCheckout []byte, merchantAuthJWS string, digest string, err error) {
 	cachedSigner, err := vdc.NewCachedPublicKeySigner(signer)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 
 	var cfg signConfig
@@ -200,40 +211,51 @@ func SignCheckoutRaw(signer crypto.Signer, rawCheckout []byte, opts ...SignOptio
 
 	canon, err := CanonicalCheckoutWithoutAP2(rawCheckout)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	sig, err := vdc.SignDetachedJWS(cachedSigner, vdc.JWSHeader{
 		Typ: cfg.typ,
 		Kid: cfg.kid,
 	}, canon)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 
-	top, err := schema.ParseTopLevelEnvelope(rawCheckout)
-	if err != nil {
-		return nil, "", fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
+	sum := sha256.Sum256(canon)
+	digest = base64.RawURLEncoding.EncodeToString(sum[:])
+
+	var existingRaw json.RawMessage
+	var ok bool
+	if hasExistingAP2 {
+		existingRaw = existingAP2
+		ok = true
+	} else {
+		top, err := schema.ParseTopLevelEnvelope(rawCheckout)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
+		}
+		existingRaw, ok = top[AP2BlockKey]
 	}
 
 	var block AP2CheckoutBlock
-	if existingRaw, ok := top[AP2BlockKey]; ok && len(bytes.TrimSpace(existingRaw)) > 0 && !bytes.Equal(bytes.TrimSpace(existingRaw), []byte("null")) {
+	if ok && len(bytes.TrimSpace(existingRaw)) > 0 && !bytes.Equal(bytes.TrimSpace(existingRaw), []byte("null")) {
 		if err := json.Unmarshal(existingRaw, &block); err != nil {
-			return nil, "", fmt.Errorf("decoding existing ap2 block: %w", err)
+			return nil, "", "", fmt.Errorf("decoding existing ap2 block: %w", err)
 		}
 	}
 	block.MerchantAuthorization = sig
 	blockBytes, err := json.Marshal(block)
 	if err != nil {
-		return nil, "", fmt.Errorf("encoding ap2 block: %w", err)
+		return nil, "", "", fmt.Errorf("encoding ap2 block: %w", err)
 	}
 
 	updated, err := schema.SpliceTopLevelFields(rawCheckout, map[string]json.RawMessage{
 		AP2BlockKey: blockBytes,
 	})
 	if err != nil {
-		return nil, "", fmt.Errorf("encoding signed checkout JSON: %w", err)
+		return nil, "", "", fmt.Errorf("encoding signed checkout JSON: %w", err)
 	}
-	return updated, sig, nil
+	return updated, sig, digest, nil
 }
 
 // VerifyMerchantAuthorization verifies ap2.merchant_authorization on checkout

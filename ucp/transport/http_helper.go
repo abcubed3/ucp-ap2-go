@@ -590,7 +590,11 @@ func VerifyInboundHTTPRequest(r *http.Request, verifyOpts *signing.VerifyOptions
 func VerifyInboundHTTPRequestWithTelemetry(r *http.Request, verifyOpts *signing.VerifyOptions, agentProf *discovery.Profile, transportKind TransportKind, op string, hook telemetry.Hook) (*signing.VerifyResult, error) {
 	res, err := VerifyInboundHTTPRequest(r, verifyOpts, agentProf)
 	if err != nil && r != nil {
-		keyID := extractSignatureKeyID(r.Header)
+		labelFilter := ""
+		if verifyOpts != nil {
+			labelFilter = verifyOpts.Label
+		}
+		keyID := extractSignatureKeyID(r.Header, labelFilter, err)
 		telemetry.RecordSignatureReject(r.Context(), hook, telemetry.SignatureRejectEvent{
 			Transport:  string(transportKind),
 			Operation:  op,
@@ -602,7 +606,13 @@ func VerifyInboundHTTPRequestWithTelemetry(r *http.Request, verifyOpts *signing.
 	return res, err
 }
 
-func extractSignatureKeyID(h http.Header) string {
+func extractSignatureKeyID(h http.Header, labelFilter string, verifyErr error) string {
+	var keyIDErr interface{ SignatureKeyID() string }
+	if errors.As(verifyErr, &keyIDErr) {
+		if id := keyIDErr.SignatureKeyID(); id != "" {
+			return id
+		}
+	}
 	if h == nil {
 		return ""
 	}
@@ -610,15 +620,40 @@ func extractSignatureKeyID(h http.Header) string {
 	if strings.TrimSpace(sigIn) == "" {
 		return ""
 	}
-	dict, err := signing.ParseDictionary(sigIn)
+	inDict, err := signing.ParseDictionary(sigIn)
 	if err != nil {
 		return ""
 	}
-	for _, m := range dict.Members {
+	memberKeyID := func(m signing.SFVMember) string {
 		for _, p := range m.Params {
 			if p.Key == "keyid" && p.HasVal && p.Value.Kind == signing.KindString {
 				return p.Value.Str
 			}
+		}
+		return ""
+	}
+	if labelFilter != "" {
+		if m, ok := inDict.ByKey[labelFilter]; ok {
+			return memberKeyID(m)
+		}
+		return ""
+	}
+	sigHdr := strings.Join(h.Values("Signature"), ", ")
+	if strings.TrimSpace(sigHdr) != "" {
+		if sigDict, err := signing.ParseDictionary(sigHdr); err == nil {
+			for _, m := range inDict.Members {
+				if _, matched := sigDict.ByKey[m.Key]; !matched {
+					continue
+				}
+				if id := memberKeyID(m); id != "" {
+					return id
+				}
+			}
+		}
+	}
+	for _, m := range inDict.Members {
+		if id := memberKeyID(m); id != "" {
+			return id
 		}
 	}
 	return ""

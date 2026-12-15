@@ -1288,6 +1288,7 @@ func TestErrorsAndStatusMappingExhaustive(t *testing.T) {
 		{ErrIdempotencyMismatch, http.StatusConflict},
 		{ErrUnauthorized, http.StatusUnauthorized},
 		{signing.ErrMissingSignature, http.StatusUnauthorized},
+		{signing.ErrMissingComponent, http.StatusUnauthorized},
 		{verify.ErrSignatureInvalid, http.StatusUnauthorized},
 		{verify.ErrExpired, http.StatusUnauthorized},
 		{verify.ErrNotYetValid, http.StatusUnauthorized},

@@ -503,11 +503,11 @@ func TestRESTProxyTwoPodsNonGoBackendCrossVersionAP2AndRollback(t *testing.T) {
 
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/checkout-sessions":
-			writeWithDigestHeaders(http.StatusCreated, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}],"messages":[{"type":"info","message":"Support contact: support@shop.example.com"}],"com.merchant.loyalty_tier":"platinum","custom_score":99.5}`)
+			writeWithDigestHeaders(http.StatusCreated, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Espresso","quantity":1,"unit_price":{"amount":3500,"currency":"USD"},"total_price":{"amount":3500,"currency":"USD"}}],"totals":[{"type":"total","amount":3500}],"messages":[{"type":"info","message":"Support contact: support@shop.example.com"}],"com.merchant.loyalty_tier":"platinum","custom_score":99.5}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/checkout-sessions/chk_py_1":
-			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum"}`)
+			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Espresso","quantity":1,"unit_price":{"amount":3500,"currency":"USD"},"total_price":{"amount":3500,"currency":"USD"}}],"totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum"}`)
 		case r.Method == http.MethodPut && r.URL.Path == "/api/checkout-sessions/chk_py_1":
-			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum","updated_flag":true}`)
+			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Espresso","quantity":1,"unit_price":{"amount":3500,"currency":"USD"},"total_price":{"amount":3500,"currency":"USD"}}],"totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum","updated_flag":true}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/checkout-sessions/chk_py_1/complete":
 			if fail502.Load() {
 				w.WriteHeader(http.StatusBadGateway)
@@ -850,7 +850,7 @@ func TestMCPProxyTwoPodsJSONAndSessionStoreAndRollback(t *testing.T) {
 			}
 			switch params.Name {
 			case mcp.ToolCreateCheckout, mcp.ToolGetCheckout, mcp.ToolUpdateCheckout:
-				writeTool(`{"id":"chk_mcp_py_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":4200}],"com.merchant.mcp_tag":"vip"}`)
+				writeTool(`{"id":"chk_mcp_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Espresso","quantity":1,"unit_price":{"amount":4200,"currency":"USD"},"total_price":{"amount":4200,"currency":"USD"}}],"totals":[{"type":"total","amount":4200}],"com.merchant.mcp_tag":"vip"}`)
 			case mcp.ToolCompleteCheckout:
 				if fail502.Load() {
 					w.WriteHeader(http.StatusBadGateway)
@@ -1192,7 +1192,7 @@ func TestMCPProxySSECheckoutFrameTransformAndUnbufferedGetStreaming(t *testing.T
 			case <-r.Context().Done():
 				return
 			}
-			_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"structuredContent\":{\"id\":\"chk_sse_1\",\"status\":\"ready_for_complete\",\"currency\":\"USD\",\"line_items\":[],\"totals\":[{\"type\":\"total\",\"amount\":2900}],\"com.vendor.sse\":true}}}\n\n")
+			_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"structuredContent\":{\"id\":\"chk_sse_1\",\"status\":\"ready_for_complete\",\"currency\":\"USD\",\"line_items\":[{\"id\":\"li_1\",\"item_id\":\"SKU-1\",\"title\":\"Espresso\",\"quantity\":1,\"unit_price\":{\"amount\":2900,\"currency\":\"USD\"},\"total_price\":{\"amount\":2900,\"currency\":\"USD\"}}],\"totals\":[{\"type\":\"total\",\"amount\":2900}],\"com.vendor.sse\":true}}}\n\n")
 			flusher.Flush()
 			return
 		}
@@ -1872,6 +1872,442 @@ func TestProxyCoverageAndErrorBranches(t *testing.T) {
 		} else {
 			_ = resp.Body.Close()
 		}
+	}
+}
+
+func TestMCPProxyPinsEndpointPath(t *testing.T) {
+	t.Parallel()
+
+	const canaryMarker = "INTERNAL_STATUS_CANARY_SECRET"
+
+	fx := newAP2ProxyFixture(t)
+	clock := func() time.Time { return fx.now }
+
+	prof := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"},
+				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
+			},
+		},
+	}
+
+	var internalStatusHits atomic.Int32
+	var lastMCPPath atomic.Value
+
+	upstreamMux := http.NewServeMux()
+	upstreamMux.HandleFunc("/internal-status", func(w http.ResponseWriter, _ *http.Request) {
+		internalStatusHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, canaryMarker)
+	})
+	handleUpstreamMCP := func(w http.ResponseWriter, r *http.Request) {
+		lastMCPPath.Store(r.URL.Path)
+		var req mcp.RPCRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if req.Method == mcp.MethodToolsCall {
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"structuredContent":{"id":"chk_pin_1","status":"incomplete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":100}]}}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"protocolVersion":"2025-06-18"}}`)
+	}
+	upstreamMux.HandleFunc("/mcp", handleUpstreamMCP)
+	upstreamMux.HandleFunc("/custom/mcp", handleUpstreamMCP)
+
+	upstream := httptest.NewServer(upstreamMux)
+	t.Cleanup(upstream.Close)
+
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize"}`
+	checkoutBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD"}}}`
+
+	t.Run("root upstream URL pins to /mcp and blocks co-hosted paths", func(t *testing.T) {
+		handler, err := proxy.NewMCPProxyHandler(
+			upstream.URL, // empty path
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithRequireMCPSession(false),
+			proxy.WithRequireSignatures(false),
+			proxy.WithWrapperOptions(transport.WithMerchantProfile(prof), transport.WithRequireUCPAgent(false)),
+		)
+		if err != nil {
+			t.Fatalf("NewMCPProxyHandler: %v", err)
+		}
+		gw := httptest.NewServer(handler)
+		t.Cleanup(gw.Close)
+
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodGet, "/internal-status?probe=canary", ""},
+			{http.MethodPost, "/internal-status", initBody},
+			{http.MethodDelete, "/internal-status", ""},
+			{http.MethodPost, "/mcp/extra", initBody},
+		} {
+			var rdr io.Reader = http.NoBody
+			if tc.body != "" {
+				rdr = strings.NewReader(tc.body)
+			}
+			req, reqErr := http.NewRequestWithContext(t.Context(), tc.method, gw.URL+tc.path, rdr)
+			if reqErr != nil {
+				t.Fatalf("NewRequest(%s %s): %v", tc.method, tc.path, reqErr)
+			}
+			resp, doErr := gw.Client().Do(req)
+			if doErr != nil {
+				t.Fatalf("%s %s: %v", tc.method, tc.path, doErr)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("%s %s status = %d, want 404 (body=%q)", tc.method, tc.path, resp.StatusCode, body)
+			}
+			if bytes.Contains(body, []byte(canaryMarker)) {
+				t.Fatalf("%s %s leaked canary marker from upstream", tc.method, tc.path)
+			}
+		}
+
+		// Passthrough POST /mcp succeeds.
+		reqInit, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.URL+"/mcp", strings.NewReader(initBody))
+		reqInit.Header.Set("Content-Type", "application/json")
+		respInit, err := gw.Client().Do(reqInit)
+		if err != nil {
+			t.Fatalf("POST /mcp (init): %v", err)
+		}
+		_ = respInit.Body.Close()
+		if respInit.StatusCode != http.StatusOK {
+			t.Fatalf("POST /mcp (init) status = %d, want 200", respInit.StatusCode)
+		}
+		if got, _ := lastMCPPath.Load().(string); got != "/mcp" {
+			t.Fatalf("upstream path = %q, want /mcp", got)
+		}
+
+		// HandleEnvelope checkout tools/call on POST /mcp succeeds.
+		reqChk, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.URL+"/mcp", strings.NewReader(checkoutBody))
+		reqChk.Header.Set("Content-Type", "application/json")
+		respChk, err := gw.Client().Do(reqChk)
+		if err != nil {
+			t.Fatalf("POST /mcp (checkout): %v", err)
+		}
+		chkBytes, _ := io.ReadAll(respChk.Body)
+		_ = respChk.Body.Close()
+		if respChk.StatusCode != http.StatusOK || !bytes.Contains(chkBytes, []byte("chk_pin_1")) {
+			t.Fatalf("POST /mcp (checkout) = (%d, %s)", respChk.StatusCode, chkBytes)
+		}
+		if got, _ := lastMCPPath.Load().(string); got != "/mcp" {
+			t.Fatalf("upstream checkout path = %q, want /mcp", got)
+		}
+	})
+
+	t.Run("root upstream URL with WithBasePath(api)", func(t *testing.T) {
+		handler, err := proxy.NewMCPProxyHandler(
+			upstream.URL,
+			proxy.WithBasePath("api"),
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithRequireMCPSession(false),
+			proxy.WithRequireSignatures(false),
+			proxy.WithWrapperOptions(transport.WithMerchantProfile(prof), transport.WithRequireUCPAgent(false)),
+		)
+		if err != nil {
+			t.Fatalf("NewMCPProxyHandler: %v", err)
+		}
+		gw := httptest.NewServer(handler)
+		t.Cleanup(gw.Close)
+
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			req, _ := http.NewRequestWithContext(t.Context(), method, gw.URL+"/api/internal-status", strings.NewReader(initBody))
+			resp, doErr := gw.Client().Do(req)
+			if doErr != nil {
+				t.Fatalf("%s /api/internal-status: %v", method, doErr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("%s /api/internal-status status = %d, want 404", method, resp.StatusCode)
+			}
+		}
+
+		reqOK, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.URL+"/api/mcp", strings.NewReader(initBody))
+		reqOK.Header.Set("Content-Type", "application/json")
+		respOK, err := gw.Client().Do(reqOK)
+		if err != nil {
+			t.Fatalf("POST /api/mcp: %v", err)
+		}
+		_ = respOK.Body.Close()
+		if respOK.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/mcp status = %d, want 200", respOK.StatusCode)
+		}
+		if got, _ := lastMCPPath.Load().(string); got != "/mcp" {
+			t.Fatalf("upstream path = %q, want /mcp", got)
+		}
+	})
+
+	t.Run("WithBasePath(/mcp) preserves signature verification and exact mount", func(t *testing.T) {
+		handler, err := proxy.NewMCPProxyHandler(
+			upstream.URL,
+			proxy.WithBasePath("/mcp"),
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithRequireMCPSession(false),
+			proxy.WithRequireSignatures(true),
+			proxy.WithWrapperOptions(
+				transport.WithMerchantProfile(prof),
+				transport.WithClock(clock),
+				transport.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+					return fx.agentProfA, nil
+				}),
+			),
+		)
+		if err != nil {
+			t.Fatalf("NewMCPProxyHandler: %v", err)
+		}
+		gw := httptest.NewServer(handler)
+		t.Cleanup(gw.Close)
+
+		for _, path := range []string{"/mcp", "/mcp/"} {
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.URL+path, strings.NewReader(initBody))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+			if sErr := signing.SignRequest(req, signing.SignOptions{KeyID: "agent-a-k1", PrivateKey: fx.agentAHTTPPriv, Clock: clock}); sErr != nil {
+				t.Fatalf("SignRequest(%s): %v", path, sErr)
+			}
+			resp, doErr := gw.Client().Do(req)
+			if doErr != nil {
+				t.Fatalf("POST %s: %v", path, doErr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("signed POST %s status = %d, want 200", path, resp.StatusCode)
+			}
+			if got, _ := lastMCPPath.Load().(string); got != "/mcp" {
+				t.Fatalf("upstream path for %s = %q, want /mcp", path, got)
+			}
+		}
+
+		reqBad, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.URL+"/mcp/internal-status", strings.NewReader(initBody))
+		respBad, err := gw.Client().Do(reqBad)
+		if err != nil {
+			t.Fatalf("POST /mcp/internal-status: %v", err)
+		}
+		_ = respBad.Body.Close()
+		if respBad.StatusCode != http.StatusNotFound {
+			t.Fatalf("POST /mcp/internal-status status = %d, want 404", respBad.StatusCode)
+		}
+	})
+
+	t.Run("explicit custom upstream path pins strictly to configured path", func(t *testing.T) {
+		handler, err := proxy.NewMCPProxyHandler(
+			upstream.URL+"/custom/mcp",
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithRequireMCPSession(false),
+			proxy.WithRequireSignatures(false),
+			proxy.WithWrapperOptions(transport.WithMerchantProfile(prof), transport.WithRequireUCPAgent(false)),
+		)
+		if err != nil {
+			t.Fatalf("NewMCPProxyHandler: %v", err)
+		}
+		gw := httptest.NewServer(handler)
+		t.Cleanup(gw.Close)
+
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/internal-status"},
+			{http.MethodPost, "/mcp"},
+		} {
+			req, _ := http.NewRequestWithContext(t.Context(), tc.method, gw.URL+tc.path, strings.NewReader(initBody))
+			resp, doErr := gw.Client().Do(req)
+			if doErr != nil {
+				t.Fatalf("%s %s: %v", tc.method, tc.path, doErr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("%s %s status = %d, want 404", tc.method, tc.path, resp.StatusCode)
+			}
+		}
+
+		for _, path := range []string{"/custom/mcp", "/"} {
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.URL+path, strings.NewReader(initBody))
+			req.Header.Set("Content-Type", "application/json")
+			resp, doErr := gw.Client().Do(req)
+			if doErr != nil {
+				t.Fatalf("POST %s: %v", path, doErr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("POST %s status = %d, want 200", path, resp.StatusCode)
+			}
+			if got, _ := lastMCPPath.Load().(string); got != "/custom/mcp" {
+				t.Fatalf("upstream path for %s = %q, want /custom/mcp", path, got)
+			}
+		}
+	})
+
+	if hits := internalStatusHits.Load(); hits != 0 {
+		t.Fatalf("upstream /internal-status was called %d times, want 0", hits)
+	}
+}
+
+func TestMCPProxySessionIsolationAcrossMultiAgentKeyResolver(t *testing.T) {
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	privA, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(A): %v", err)
+	}
+	privB, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(B): %v", err)
+	}
+	twoKeyResolver := func(_ context.Context, keyID string) (*ecdsa.PublicKey, error) {
+		switch keyID {
+		case "agent-a-k1":
+			return &privA.PublicKey, nil
+		case "agent-b-k1":
+			return &privB.PublicKey, nil
+		default:
+			return nil, signing.ErrKeyNotFound
+		}
+	}
+
+	upstreamRT := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		}
+		var rpcReq mcp.RPCRequest
+		_ = json.NewDecoder(req.Body).Decode(&rpcReq)
+		body := `{"jsonrpc":"2.0","id":` + string(rpcReq.ID) + `,"result":{"tools":[]}}`
+		if rpcReq.Method == mcp.MethodInitialize {
+			body = `{"jsonrpc":"2.0","id":` + string(rpcReq.ID) + `,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"upstream","version":"1"}}}`
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	})
+
+	prof := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: []discovery.Capability{
+				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+			},
+		},
+	}
+	handler, err := proxy.NewMCPProxyHandler(
+		"https://upstream.example/mcp",
+		proxy.WithRoundTripper(upstreamRT),
+		proxy.WithRequireMCPSession(true),
+		proxy.WithVerifySignatures(signing.VerifyOptions{
+			Resolver: twoKeyResolver,
+			Clock:    clock,
+		}),
+		proxy.WithWrapperOptions(
+			transport.WithMerchantProfile(prof),
+			transport.WithRequireUCPAgent(false),
+			transport.WithClock(clock),
+		),
+	)
+	if err != nil {
+		t.Fatalf("proxy.NewMCPProxyHandler: %v", err)
+	}
+	srv := httptest.NewTestServer(t, handler)
+	endpoint := "https://gateway.example/mcp"
+	agentAHeader := `profile="https://agent-a.example/.well-known/ucp"`
+
+	doSigned := func(method, body, sid, keyID string, priv *ecdsa.PrivateKey, covered []string) *http.Response {
+		t.Helper()
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(t.Context(), method, endpoint, bodyReader)
+		if err != nil {
+			t.Fatalf("NewRequest(%s): %v", method, err)
+		}
+		req.Host = "gateway.example"
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("UCP-Agent", agentAHeader)
+		if sid != "" {
+			req.Header.Set(mcp.HeaderSessionID, sid)
+		}
+		if err := signing.SignRequest(req, signing.SignOptions{
+			KeyID:             keyID,
+			PrivateKey:        priv,
+			Clock:             clock,
+			CoveredComponents: covered,
+		}); err != nil {
+			t.Fatalf("SignRequest(%s, %s): %v", method, keyID, err)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("Do(%s, %s): %v", method, keyID, err)
+		}
+		return resp
+	}
+
+	// 1. Agent A initializes an MCP session and receives sidA.
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agent-a","version":"1.0"}}}`
+	initResp := doSigned(http.MethodPost, initBody, "", "agent-a-k1", privA, nil)
+	_, _ = io.ReadAll(initResp.Body)
+	_ = initResp.Body.Close()
+	if initResp.StatusCode != http.StatusOK {
+		t.Fatalf("Agent A initialize status = %d, want 200", initResp.StatusCode)
+	}
+	sidA := initResp.Header.Get(mcp.HeaderSessionID)
+	if sidA == "" {
+		t.Fatal("Agent A initialize did not return Mcp-Session-Id")
+	}
+
+	// 2. Agent B attempts POST, GET, and DELETE targeting sidA with Agent A's UCP-Agent header,
+	// both omitting "ucp-agent" from Signature-Input and signing "ucp-agent" with Agent B's key.
+	toolsListBody := `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`
+	cases := []struct {
+		name    string
+		method  string
+		body    string
+		covered []string
+	}{
+		{"POST unsigned ucp-agent", http.MethodPost, toolsListBody, []string{"@method", "@authority", "@path", "content-digest"}},
+		{"GET unsigned ucp-agent", http.MethodGet, "", []string{"@method", "@authority", "@path"}},
+		{"DELETE unsigned ucp-agent", http.MethodDelete, "", []string{"@method", "@authority", "@path"}},
+		{"POST signed ucp-agent by Agent B", http.MethodPost, toolsListBody, nil},
+		{"GET signed ucp-agent by Agent B", http.MethodGet, "", []string{"@method", "@authority", "@path", "ucp-agent"}},
+		{"DELETE signed ucp-agent by Agent B", http.MethodDelete, "", []string{"@method", "@authority", "@path", "ucp-agent"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doSigned(tc.method, tc.body, sidA, "agent-b-k1", privB, tc.covered)
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("Agent B %s status = %d, want 401", tc.name, resp.StatusCode)
+			}
+		})
+	}
+
+	// 3. Agent A's session must remain active after Agent B's rejected attempts.
+	followResp := doSigned(http.MethodPost, toolsListBody, sidA, "agent-a-k1", privA, nil)
+	_, _ = io.ReadAll(followResp.Body)
+	_ = followResp.Body.Close()
+	if followResp.StatusCode != http.StatusOK {
+		t.Fatalf("Agent A follow-up tools/list status = %d, want 200", followResp.StatusCode)
 	}
 }
 
