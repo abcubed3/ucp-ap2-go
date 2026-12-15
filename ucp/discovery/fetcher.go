@@ -12,12 +12,14 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"slices"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 )
 
@@ -242,6 +244,17 @@ func WithTelemetryHook(hook telemetry.Hook) Option {
 	return func(f *Fetcher) { f.hook = telemetry.Safe(hook) }
 }
 
+// WithSpecRegistry configures the [*spec.Registry] used to validate fetched
+// profile payloads against profile.schema.json. Passing nil retains the
+// default [spec.DefaultRegistry].
+func WithSpecRegistry(reg *spec.Registry) Option {
+	return func(f *Fetcher) {
+		if reg != nil {
+			f.specRegistry = reg
+		}
+	}
+}
+
 type inflightFetch struct {
 	done       chan struct{}
 	profile    *Profile
@@ -270,6 +283,7 @@ type Fetcher struct {
 	negCache              *negativeCache
 	sem                   chan struct{}
 	hook                  telemetry.Hook
+	specRegistry          *spec.Registry
 
 	inflightMu sync.Mutex
 	inflight   map[string]*inflightFetch
@@ -287,6 +301,7 @@ func NewFetcher(opts ...Option) *Fetcher {
 		negCacheTTL:          DefaultNegativeCacheTTL,
 		clock:                time.Now,
 		hook:                 telemetry.Nop(),
+		specRegistry:         spec.DefaultRegistry(),
 		inflight:             make(map[string]*inflightFetch),
 	}
 	for _, opt := range opts {
@@ -378,8 +393,22 @@ func (f *Fetcher) CacheLen() int {
 // FetchProfile fetches, verifies, and optionally caches the /.well-known/ucp profile
 // for baseURL, coalescing concurrent misses/revalidations for the same URL.
 func (f *Fetcher) FetchProfile(ctx context.Context, baseURL string) (*Profile, error) {
+	return f.fetchProfileResolved(ctx, baseURL, EndpointURLWithOptions)
+}
+
+// FetchProfileURL fetches, verifies, and optionally caches a profile hosted at
+// the exact profileURL without rewriting its path to /.well-known/ucp.
+func (f *Fetcher) FetchProfileURL(ctx context.Context, profileURL string) (*Profile, error) {
+	return f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions)
+}
+
+func (f *Fetcher) fetchProfileResolved(
+	ctx context.Context,
+	rawTarget string,
+	resolve func(string, URLValidationOptions) (*url.URL, error),
+) (*Profile, error) {
 	start := f.clock()
-	scrubbedBase := ScrubURLForTelemetry(baseURL)
+	scrubbedBase := ScrubURLForTelemetry(rawTarget)
 	ctx, endSpan := telemetry.StartDiscovery(ctx, f.hook, scrubbedBase)
 	ev := telemetry.DiscoveryEvent{BaseURL: scrubbedBase}
 	defer func() {
@@ -399,7 +428,7 @@ func (f *Fetcher) FetchProfile(ctx context.Context, baseURL string) (*Profile, e
 		endSpan(ev)
 	}()
 
-	endpointURL, err := EndpointURLWithOptions(baseURL, f.urlValidationOpts())
+	endpointURL, err := resolve(rawTarget, f.urlValidationOpts())
 	if err != nil {
 		ev.Err = err
 		return nil, err
@@ -562,6 +591,13 @@ func (f *Fetcher) fetchNetwork(ctx context.Context, cacheKey, staleETag string, 
 	var profile Profile
 	if err := json.Unmarshal(body, &profile); err != nil {
 		return nil, resp.StatusCode, false, fmt.Errorf("discovery: decoding profile: %w", err)
+	}
+	reg := f.specRegistry
+	if reg == nil {
+		reg = spec.DefaultRegistry()
+	}
+	if err := reg.ValidateWirePayload(profile.UCP.Version, "profile", body); err != nil {
+		return nil, resp.StatusCode, false, fmt.Errorf("discovery: validating profile schema: %w", err)
 	}
 	if err := VerifyProfileAuthoritiesWithOptions(&profile, f.urlValidationOpts()); err != nil {
 		return nil, resp.StatusCode, false, err

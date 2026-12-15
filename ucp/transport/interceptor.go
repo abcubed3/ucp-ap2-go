@@ -97,7 +97,11 @@ func (c *wrapperConfig) normalize() {
 		c.hook = telemetry.Safe(c.hook)
 	}
 	if c.fetcher == nil && c.agentResolver == nil {
-		c.fetcher = discovery.NewFetcher(discovery.WithAllowInsecureLoopback(c.allowInsecureLoopback))
+		fetcherOpts := []discovery.Option{discovery.WithAllowInsecureLoopback(c.allowInsecureLoopback)}
+		if c.specRegistry != nil {
+			fetcherOpts = append(fetcherOpts, discovery.WithSpecRegistry(c.specRegistry))
+		}
+		c.fetcher = discovery.NewFetcher(fetcherOpts...)
 	}
 	if c.defaultSessionTTL <= 0 {
 		c.defaultSessionTTL = DefaultSessionTTL

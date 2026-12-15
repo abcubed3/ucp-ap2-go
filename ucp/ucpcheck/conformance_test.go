@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
@@ -312,7 +314,23 @@ func TestMultiVersionNegotiation(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(makeAgentProfile(v2))
 	})
 	testSrv := httptest.NewTestServer(t, rootMux)
-	fetcher := discovery.NewFetcher(discovery.WithHTTPClient(testSrv.Client()))
+	profileSchemaBytes, err := os.ReadFile("../spec/2026-08-25/schemas/profile.schema.json")
+	if err != nil {
+		t.Fatalf("ReadFile(profile.schema.json): %v", err)
+	}
+	multiReg := spec.NewRegistry()
+	for _, ver := range []string{v1, v2} {
+		if err := multiReg.Register(spec.Bundle{
+			Version: ver,
+			Schemas: map[string][]byte{"profile": profileSchemaBytes},
+		}); err != nil {
+			t.Fatalf("Register(%s): %v", ver, err)
+		}
+	}
+	fetcher := discovery.NewFetcher(
+		discovery.WithHTTPClient(testSrv.Client()),
+		discovery.WithSpecRegistry(multiReg),
+	)
 
 	srv, err := ucpcheck.NewServer(
 		ucpcheck.WithBaseURL("https://merchant.example"),

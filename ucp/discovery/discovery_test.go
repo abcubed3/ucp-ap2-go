@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 )
 
@@ -693,4 +695,321 @@ func TestFetcherMaxConcurrentFetchesBoundedAndNegativeCacheIsolationSynctest(t *
 			t.Fatalf("CacheOutcome after TTL expiry = %q, want %q", got, telemetry.CacheOutcomeError)
 		}
 	})
+}
+
+func TestEndpointURLOriginRootAndValidateProfileURL(t *testing.T) {
+	endpointCases := []struct {
+		raw  string
+		want string
+	}{
+		{"https://merchant.example", "https://merchant.example/.well-known/ucp"},
+		{"https://merchant.example/", "https://merchant.example/.well-known/ucp"},
+		{"https://merchant.example/shop", "https://merchant.example/.well-known/ucp"},
+		{"https://merchant.example/shop/v1/", "https://merchant.example/.well-known/ucp"},
+		{"https://merchant.example/.well-known/ucp", "https://merchant.example/.well-known/ucp"},
+		{"https://merchant.example:8443/shop", "https://merchant.example:8443/.well-known/ucp"},
+	}
+	for _, tc := range endpointCases {
+		u, err := EndpointURL(tc.raw)
+		if err != nil {
+			t.Fatalf("EndpointURL(%q) unexpected err = %v", tc.raw, err)
+		}
+		if u.String() != tc.want || u.Path != "/.well-known/ucp" {
+			t.Fatalf("EndpointURL(%q) = %q (path=%q), want %q", tc.raw, u.String(), u.Path, tc.want)
+		}
+	}
+
+	profileCases := []struct {
+		raw      string
+		opts     URLValidationOptions
+		wantURL  string
+		wantPath string
+	}{
+		{
+			raw:      "https://agent.example/profiles/agent.json",
+			wantURL:  "https://agent.example/profiles/agent.json",
+			wantPath: "/profiles/agent.json",
+		},
+		{
+			raw:      "HTTPS://MÜNCHEN.EXAMPLE/profiles/agent.json?v=1",
+			wantURL:  "https://xn--mnchen-3ya.example/profiles/agent.json?v=1",
+			wantPath: "/profiles/agent.json",
+		},
+		{
+			raw:      "http://127.0.0.1:8080/profiles/agent.json",
+			opts:     URLValidationOptions{AllowInsecureLoopback: true},
+			wantURL:  "http://127.0.0.1:8080/profiles/agent.json",
+			wantPath: "/profiles/agent.json",
+		},
+	}
+	for _, tc := range profileCases {
+		u, err := ValidateProfileURLWithOptions(tc.raw, tc.opts)
+		if err != nil {
+			t.Fatalf("ValidateProfileURLWithOptions(%q) unexpected err = %v", tc.raw, err)
+		}
+		if u.String() != tc.wantURL || u.Path != tc.wantPath {
+			t.Fatalf("ValidateProfileURLWithOptions(%q) = %q (path=%q), want %q (path=%q)", tc.raw, u.String(), u.Path, tc.wantURL, tc.wantPath)
+		}
+	}
+
+	if u, err := ValidateProfileURL("https://agent.example/profiles/agent.json"); err != nil || u.Path != "/profiles/agent.json" {
+		t.Fatalf("ValidateProfileURL = (%v, %v)", u, err)
+	}
+
+	invalidProfiles := []struct {
+		name    string
+		raw     string
+		opts    URLValidationOptions
+		wantErr error
+	}{
+		{"http without loopback", "http://agent.example/profiles/agent.json", URLValidationOptions{}, ErrInsecureScheme},
+		{"http non-loopback with loopback opt", "http://agent.example/profiles/agent.json", URLValidationOptions{AllowInsecureLoopback: true}, ErrInsecureScheme},
+		{"ftp scheme", "ftp://agent.example/profiles/agent.json", URLValidationOptions{}, ErrInsecureScheme},
+		{"userinfo", "https://user:pass@agent.example/profiles/agent.json", URLValidationOptions{}, ErrUserinfoDisallowed},
+		{"fragment", "https://agent.example/profiles/agent.json#section", URLValidationOptions{}, ErrQueryOrFragmentDisallowed},
+		{"empty fragment", "https://agent.example/profiles/agent.json#", URLValidationOptions{}, ErrQueryOrFragmentDisallowed},
+	}
+	for _, tc := range invalidProfiles {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ValidateProfileURLWithOptions(tc.raw, tc.opts); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ValidateProfileURLWithOptions(%q) err = %v, want %v", tc.raw, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestFetchProfileURLAndSubpathDiscoveryExactPaths(t *testing.T) {
+	var hits atomic.Int32
+	var mu sync.Mutex
+	var paths []string
+
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path != "/profiles/agent.json" && r.URL.Path != "/.well-known/ucp" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "max-age=60")
+		_ = json.NewEncoder(w).Encode(sampleValidProfile("2026-08-25"))
+	}))
+
+	f := NewFetcher(WithHTTPClient(srv.Client()))
+
+	// 1. Direct FetchProfileURL preserves exact path and caches under exact normalized URL.
+	p1, err := f.FetchProfileURL(t.Context(), "https://agent.example/profiles/agent.json")
+	if err != nil {
+		t.Fatalf("FetchProfileURL: %v", err)
+	}
+	if p1.UCP.Version != "2026-08-25" {
+		t.Fatalf("FetchProfileURL version = %q, want 2026-08-25", p1.UCP.Version)
+	}
+	// Cache hit with uppercase host normalizing to the same cache key.
+	if _, err := f.FetchProfileURL(t.Context(), "HTTPS://AGENT.EXAMPLE/profiles/agent.json"); err != nil {
+		t.Fatalf("FetchProfileURL(cached): %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 network hit for cached FetchProfileURL, got %d", hits.Load())
+	}
+
+	// 2. Merchant FetchProfile with subpath resolves /.well-known/ucp at origin root.
+	if _, err := f.FetchProfile(t.Context(), "https://merchant.example/shop"); err != nil {
+		t.Fatalf("FetchProfile(subpath): %v", err)
+	}
+	// Root merchant URL hits the same cache entry as /shop.
+	if _, err := f.FetchProfile(t.Context(), "https://merchant.example"); err != nil {
+		t.Fatalf("FetchProfile(root): %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 total network hits, got %d", hits.Load())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(paths) != 2 || paths[0] != "/profiles/agent.json" || paths[1] != "/.well-known/ucp" {
+		t.Fatalf("observed request paths = %v, want [/profiles/agent.json /.well-known/ucp]", paths)
+	}
+
+	// 3. FetchProfileURL preserves SSRF and redirect blocking.
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(sampleValidProfile("2026-08-25"))
+	}))
+	defer tlsSrv.Close()
+	if _, err := NewFetcher().FetchProfileURL(t.Context(), tlsSrv.URL+"/profiles/agent.json"); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("FetchProfileURL(loopback SSRF) err = %v, want ErrSSRFBlocked", err)
+	}
+	redirSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://other.example/profiles/agent.json", http.StatusFound)
+	}))
+	if _, err := NewFetcher(WithHTTPClient(redirSrv.Client())).FetchProfileURL(t.Context(), "https://agent.example/profiles/agent.json"); !errors.Is(err, ErrRedirectBlocked) {
+		t.Fatalf("FetchProfileURL(redirect) err = %v, want ErrRedirectBlocked", err)
+	}
+}
+
+func TestFetchProfileSchemaValidation(t *testing.T) {
+	validWithExtensions := `{
+		"ucp": {
+			"version": "2026-08-25",
+			"x_ucp_ext": {"flag": true},
+			"services": {
+				"dev.ucp.shopping": {
+					"version": "2026-08-25",
+					"spec": "https://ucp.dev/2026-08-25/specification/overview",
+					"rest": {
+						"schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+						"endpoint": "https://shop.merchant.example/ucp"
+					}
+				}
+			},
+			"capabilities": [
+				{
+					"name": "dev.ucp.shopping.checkout",
+					"version": "2026-08-25",
+					"spec": "https://ucp.dev/2026-08-25/specification/checkout",
+					"schema": "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
+					"x_cap_ext": "ok"
+				}
+			]
+		},
+		"signing_keys": [
+			{"kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256", "x": "abc", "y": "def"}
+		],
+		"payment": {
+			"handlers": [
+				{"id": "h1", "name": "com.example.pay", "version": "1", "config": {"mode": "test"}}
+			]
+		},
+		"x_top_ext": "allowed"
+	}`
+
+	invalidPayloads := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "ServiceEntry unknown field",
+			body: `{
+				"ucp": {
+					"version": "2026-08-25",
+					"services": {
+						"dev.ucp.shopping": {
+							"version": "2026-08-25",
+							"spec": "https://ucp.dev/2026-08-25/specification/overview",
+							"unexpected_service_key": true
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "TransportBinding unknown field",
+			body: `{
+				"ucp": {
+					"version": "2026-08-25",
+					"services": {
+						"dev.ucp.shopping": {
+							"version": "2026-08-25",
+							"spec": "https://ucp.dev/2026-08-25/specification/overview",
+							"rest": {
+								"endpoint": "https://shop.merchant.example/ucp",
+								"unexpected_binding_key": "bad"
+							}
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "SigningKey unknown field",
+			body: `{
+				"ucp": {"version": "2026-08-25"},
+				"signing_keys": [
+					{"kty": "EC", "kid": "k1", "unexpected_key_field": "bad"}
+				]
+			}`,
+		},
+		{
+			name: "PaymentConfig unknown field",
+			body: `{
+				"ucp": {"version": "2026-08-25"},
+				"payment": {
+					"handlers": [],
+					"unexpected_payment_field": 123
+				}
+			}`,
+		},
+		{
+			name: "PaymentHandlerRef unknown field",
+			body: `{
+				"ucp": {"version": "2026-08-25"},
+				"payment": {
+					"handlers": [
+						{"id": "h1", "name": "com.example.pay", "unexpected_handler_field": true}
+					]
+				}
+			}`,
+		},
+		{
+			name: "unregistered UCP version fails closed",
+			body: `{"ucp": {"version": "2099-01-01"}}`,
+		},
+	}
+
+	var currentBody atomic.Value
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "max-age=60")
+		_, _ = w.Write([]byte(currentBody.Load().(string)))
+	}))
+
+	// Valid profile with top-level and ucp extensions succeeds on both FetchProfile and FetchProfileURL.
+	currentBody.Store(validWithExtensions)
+	fValid := NewFetcher(WithHTTPClient(srv.Client()))
+	if _, err := fValid.FetchProfile(t.Context(), "https://merchant.example"); err != nil {
+		t.Fatalf("FetchProfile(valid with extensions) err = %v", err)
+	}
+	if _, err := fValid.FetchProfileURL(t.Context(), "https://agent.example/profiles/agent.json"); err != nil {
+		t.Fatalf("FetchProfileURL(valid with extensions) err = %v", err)
+	}
+
+	for _, tc := range invalidPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			currentBody.Store(tc.body)
+			f := NewFetcher(WithHTTPClient(srv.Client()), WithNegativeCache(0, 0))
+			if _, err := f.FetchProfile(t.Context(), "https://merchant.example"); err == nil {
+				t.Fatalf("FetchProfile(%s) succeeded, want schema validation error", tc.name)
+			}
+			if _, err := f.FetchProfileURL(t.Context(), "https://agent.example/profiles/agent.json"); err == nil {
+				t.Fatalf("FetchProfileURL(%s) succeeded, want schema validation error", tc.name)
+			}
+			if f.CacheLen() != 0 {
+				t.Fatalf("invalid profile must not be cached; CacheLen = %d", f.CacheLen())
+			}
+		})
+	}
+
+	// Custom spec.Registry via WithSpecRegistry validates custom versions.
+	profileSchemaBytes, err := os.ReadFile("../spec/2026-08-25/schemas/profile.schema.json")
+	if err != nil {
+		t.Fatalf("ReadFile(profile.schema.json): %v", err)
+	}
+	customReg := spec.NewRegistry()
+	if err := customReg.Register(spec.Bundle{
+		Version: "2026-11-15",
+		Schemas: map[string][]byte{"profile": profileSchemaBytes},
+	}); err != nil {
+		t.Fatalf("Register(2026-11-15): %v", err)
+	}
+	currentBody.Store(`{"ucp": {"version": "2026-11-15"}}`)
+	fCustom := NewFetcher(WithHTTPClient(srv.Client()), WithSpecRegistry(customReg))
+	prof, err := fCustom.FetchProfileURL(t.Context(), "https://agent.example/profiles/v2.json")
+	if err != nil {
+		t.Fatalf("FetchProfileURL(custom registry 2026-11-15) err = %v", err)
+	}
+	if prof.UCP.Version != "2026-11-15" {
+		t.Fatalf("Version = %q, want 2026-11-15", prof.UCP.Version)
+	}
 }
