@@ -773,30 +773,49 @@
         "services": {
           "type": "object",
           "additionalProperties": {
-            "$ref": "#/$defs/ServiceEntry"
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ServiceBinding"
+            }
           }
         },
         "capabilities": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/CapabilityMeta"
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/CapabilityEntry"
+            }
+          }
+        },
+        "payment_handlers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/PaymentHandlerEntry"
+            }
+          }
+        },
+        "map_order": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         }
       }
     },
-    "CapabilityMeta": {
+    "CapabilityEntry": {
       "type": "object",
       "additionalProperties": true,
       "required": [
-        "name",
         "version"
       ],
       "properties": {
-        "name": {
-          "type": "string",
-          "minLength": 3,
-          "pattern": "^[a-z0-9-]+(\\.[a-z0-9_-]+)+$"
-        },
         "version": {
           "type": "string",
           "minLength": 1
@@ -819,30 +838,78 @@
         "config": {}
       }
     },
-    "ServiceEntry": {
+    "ServiceBinding": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["version"],
+      "required": [
+        "version",
+        "transport"
+      ],
       "properties": {
-        "version": { "type": "string", "minLength": 1 },
-        "spec": { "type": "string", "format": "uri" },
-        "rest": { "$ref": "#/$defs/TransportBinding" },
-        "mcp": { "$ref": "#/$defs/TransportBinding" },
-        "a2a": { "$ref": "#/$defs/TransportBinding" },
-        "embedded": { "$ref": "#/$defs/TransportBinding" }
-      }
-    },
-    "TransportBinding": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "schema": { "type": "string", "format": "uri" },
-        "endpoint": { "type": "string", "format": "uri" },
-        "continue_url": { "type": "string", "format": "uri" },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "spec": {
+          "type": "string",
+          "format": "uri"
+        },
+        "transport": {
+          "type": "string",
+          "enum": [
+            "rest",
+            "mcp",
+            "a2a",
+            "embedded"
+          ]
+        },
+        "schema": {
+          "type": "string",
+          "format": "uri"
+        },
+        "endpoint": {
+          "type": "string",
+          "format": "uri"
+        },
+        "continue_url": {
+          "type": "string",
+          "format": "uri"
+        },
         "allowed_origins": {
           "type": "array",
-          "items": { "type": "string", "minLength": 1 }
-        }
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "config": {}
+      }
+    },
+    "PaymentHandlerEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "version"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "spec": {
+          "type": "string",
+          "format": "uri"
+        },
+        "schema": {
+          "type": "string",
+          "format": "uri"
+        },
+        "config": {}
       }
     }
   }

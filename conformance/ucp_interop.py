@@ -341,47 +341,56 @@ def run_server(port: int, spec_dir: Path) -> None:
                 "ucp": {
                     "version": UCP_VERSION,
                     "services": {
-                        "dev.ucp.shopping": {
-                            "version": UCP_VERSION,
-                            "spec": f"https://ucp.dev/{UCP_VERSION}/specification/shopping",
-                            "rest": {
+                        "dev.ucp.shopping": [
+                            {
+                                "version": UCP_VERSION,
+                                "spec": f"https://ucp.dev/{UCP_VERSION}/specification/overview",
+                                "transport": "rest",
                                 "schema": f"https://ucp.dev/{UCP_VERSION}/services/shopping/rest.openapi.json",
                                 "endpoint": f"{base}/ucp",
                             },
-                            "mcp": {
+                            {
+                                "version": UCP_VERSION,
+                                "spec": f"https://ucp.dev/{UCP_VERSION}/specification/overview",
+                                "transport": "mcp",
                                 "schema": f"https://ucp.dev/{UCP_VERSION}/services/shopping/mcp.openrpc.json",
                                 "endpoint": f"{base}/mcp",
                             },
-                        }
+                        ]
                     },
-                    "capabilities": [
-                        {
-                            "name": "dev.ucp.shopping.catalog",
-                            "version": UCP_VERSION,
-                            "spec": f"https://ucp.dev/{UCP_VERSION}/specification/catalog",
-                            "schema": f"https://ucp.dev/{UCP_VERSION}/schemas/catalog.schema.json",
-                        },
-                        {
-                            "name": "dev.ucp.shopping.checkout",
-                            "version": UCP_VERSION,
-                            "spec": f"https://ucp.dev/{UCP_VERSION}/specification/checkout",
-                            "schema": f"https://ucp.dev/{UCP_VERSION}/schemas/checkout.schema.json",
-                        },
-                        {
-                            "name": "dev.ucp.shopping.cart",
-                            "version": UCP_VERSION,
-                            "spec": f"https://ucp.dev/{UCP_VERSION}/specification/cart",
-                            "schema": f"https://ucp.dev/{UCP_VERSION}/schemas/cart.schema.json",
-                        },
-                        {
-                            "name": "dev.ucp.shopping.order",
-                            "version": UCP_VERSION,
-                            "spec": f"https://ucp.dev/{UCP_VERSION}/specification/order",
-                            "schema": f"https://ucp.dev/{UCP_VERSION}/schemas/order.schema.json",
-                        },
-                    ],
+                    "capabilities": {
+                        "dev.ucp.shopping.catalog": [
+                            {
+                                "version": UCP_VERSION,
+                                "spec": f"https://ucp.dev/{UCP_VERSION}/specification/catalog",
+                                "schema": f"https://ucp.dev/{UCP_VERSION}/schemas/catalog.schema.json",
+                            }
+                        ],
+                        "dev.ucp.shopping.checkout": [
+                            {
+                                "version": UCP_VERSION,
+                                "spec": f"https://ucp.dev/{UCP_VERSION}/specification/checkout",
+                                "schema": f"https://ucp.dev/{UCP_VERSION}/schemas/checkout.schema.json",
+                            }
+                        ],
+                        "dev.ucp.shopping.cart": [
+                            {
+                                "version": UCP_VERSION,
+                                "spec": f"https://ucp.dev/{UCP_VERSION}/specification/cart",
+                                "schema": f"https://ucp.dev/{UCP_VERSION}/schemas/cart.schema.json",
+                            }
+                        ],
+                        "dev.ucp.shopping.order": [
+                            {
+                                "version": UCP_VERSION,
+                                "spec": f"https://ucp.dev/{UCP_VERSION}/specification/order",
+                                "schema": f"https://ucp.dev/{UCP_VERSION}/schemas/order.schema.json",
+                            }
+                        ],
+                    },
+                    "payment_handlers": {},
                 },
-                "signing_keys": [server_jwk],
+                "keys": [server_jwk],
             }
             self._send_json(200, profile, {"Cache-Control": "public, max-age=60"})
 
@@ -604,11 +613,13 @@ def run_client() -> None:
     ucp_meta = profile.get("ucp", {})
     if ucp_meta.get("version") != UCP_VERSION:
         raise AssertionError(f"discovery version {ucp_meta.get('version')!r} != {UCP_VERSION!r}")
-    shopping = ucp_meta.get("services", {}).get("dev.ucp.shopping", {})
-    if not shopping.get("rest", {}).get("endpoint") or not shopping.get("mcp", {}).get("endpoint"):
-        raise AssertionError(f"discovery missing rest/mcp endpoints: {shopping}")
-    if not profile.get("signing_keys"):
-        raise AssertionError("discovery missing signing_keys")
+    bindings = ucp_meta.get("services", {}).get("dev.ucp.shopping", [])
+    has_rest = any(b.get("transport") == "rest" and b.get("endpoint") for b in bindings)
+    has_mcp = any(b.get("transport") == "mcp" and b.get("endpoint") for b in bindings)
+    if not has_rest or not has_mcp:
+        raise AssertionError(f"discovery missing rest/mcp endpoints: {bindings}")
+    if not profile.get("keys"):
+        raise AssertionError("discovery missing keys")
     print("PASS [Discovery]: /.well-known/ucp valid 2026-08-25 profile", flush=True)
 
     # 2. Direct REST

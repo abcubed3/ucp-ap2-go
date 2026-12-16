@@ -88,16 +88,18 @@ func benchmarkCheckoutJSON(withExtensions bool) []byte {
 	ucpMeta := &schema.UCPMeta{
 		Version:   schema.SpecVersion,
 		SessionID: "sess_bench_1",
-		Capabilities: []schema.CapabilityMeta{
-			{
-				Name:    schema.CapabilityCheckoutID,
-				Version: schema.SpecVersion,
-				Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+		Capabilities: map[string][]schema.CapabilityEntry{
+			schema.CapabilityCheckoutID: {
+				{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+				},
 			},
-			{
-				Name:    schema.DiscountExtensionID,
-				Version: schema.SpecVersion,
-				Extends: []string{schema.CapabilityCheckoutID},
+			schema.DiscountExtensionID: {
+				{
+					Version: schema.SpecVersion,
+					Extends: []string{schema.CapabilityCheckoutID},
+				},
 			},
 		},
 	}
@@ -165,42 +167,50 @@ func benchmarkProfileJSON(withExtensions bool) []byte {
 	profile := schema.Profile{
 		UCP: schema.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Services: map[string]schema.ServiceEntry{
+			Services: map[string][]schema.ServiceBinding{
 				"dev.ucp.shopping": {
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/overview",
-					REST: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
-						Endpoint: "https://shop.example.com/ucp",
+					{
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "rest",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+						Endpoint:  "https://shop.example.com/ucp",
 					},
-					MCP: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
-						Endpoint: "https://shop.example.com/mcp",
+					{
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "mcp",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
+						Endpoint:  "https://shop.example.com/mcp",
 					},
 				},
 			},
-			Capabilities: []schema.CapabilityMeta{
-				{
-					Name:    schema.CapabilityCheckoutID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
+			Capabilities: map[string][]schema.CapabilityEntry{
+				schema.CapabilityCheckoutID: {
+					{
+						Version: schema.SpecVersion,
+						Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+						Schema:  "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
+					},
 				},
-				{
-					Name:    schema.DiscountExtensionID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/discount",
-					Extends: []string{schema.CapabilityCheckoutID},
+				schema.DiscountExtensionID: {
+					{
+						Version: schema.SpecVersion,
+						Spec:    "https://ucp.dev/2026-08-25/specification/discount",
+						Extends: []string{schema.CapabilityCheckoutID},
+					},
 				},
-				{
-					Name:    schema.LoyaltyExtensionID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/loyalty",
-					Extends: []string{schema.CapabilityCheckoutID},
+				schema.LoyaltyExtensionID: {
+					{
+						Version: schema.SpecVersion,
+						Spec:    "https://ucp.dev/2026-08-25/specification/loyalty",
+						Extends: []string{schema.CapabilityCheckoutID},
+					},
 				},
 			},
+			PaymentHandlers: map[string][]schema.PaymentHandlerEntry{},
 		},
-		SigningKeys: []schema.SigningKey{
+		Keys: []schema.SigningKey{
 			{Kty: "EC", Crv: "P-256", Kid: "key-1", Use: "sig", Alg: "ES256", X: "abc", Y: "def"},
 		},
 	}
@@ -212,7 +222,7 @@ func benchmarkProfileJSON(withExtensions bool) []byte {
 		profile.UCP.Extensions = map[string]json.RawMessage{
 			"com.vendor.region": json.RawMessage(`"us-east-1"`),
 		}
-		profile.UCP.Capabilities[0].Extensions = map[string]json.RawMessage{
+		profile.UCP.Capabilities[schema.CapabilityCheckoutID][0].Extensions = map[string]json.RawMessage{
 			"com.vendor.sla_ms": json.RawMessage(`250`),
 		}
 	}

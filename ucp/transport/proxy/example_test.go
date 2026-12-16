@@ -30,8 +30,8 @@ func ExampleNewRESTProxyHandler() {
 	prof := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: ucp.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: ucp.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: ucp.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
 			},
 		},
 	}

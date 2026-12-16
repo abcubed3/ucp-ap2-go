@@ -154,9 +154,9 @@ func StaticKeyResolver(keyID string, pub *ecdsa.PublicKey) KeyResolver {
 }
 
 // ProfileKeyResolver resolves EC P-256 verification keys from a merchant's
-// /.well-known/ucp signing_keys JWK set. Keys with a non-empty "use" other
-// than "sig" are ignored, and an empty keyID is accepted only when the profile
-// contains a single valid signing key.
+// /.well-known/ucp keys JWK set. Keys with a non-empty "use" other than "sig"
+// are ignored, and an empty keyID is accepted only when the profile contains a
+// single valid signing key.
 func ProfileKeyResolver(profile *discovery.Profile) KeyResolver {
 	return func(_ context.Context, keyID string) (*ecdsa.PublicKey, error) {
 		if profile == nil {
@@ -165,7 +165,7 @@ func ProfileKeyResolver(profile *discovery.Profile) KeyResolver {
 		if keyID == "" {
 			var match *ecdsa.PublicKey
 			count := 0
-			for _, k := range profile.SigningKeys {
+			for _, k := range profile.Keys {
 				if k.Use != "" && k.Use != "sig" {
 					continue
 				}
@@ -180,7 +180,7 @@ func ProfileKeyResolver(profile *discovery.Profile) KeyResolver {
 			}
 			return nil, fmt.Errorf("%w: empty keyid with %d candidate keys", ErrKeyNotFound, count)
 		}
-		for _, k := range profile.SigningKeys {
+		for _, k := range profile.Keys {
 			if k.Kid != keyID {
 				continue
 			}

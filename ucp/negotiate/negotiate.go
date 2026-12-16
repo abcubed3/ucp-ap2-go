@@ -4,10 +4,12 @@
 package negotiate
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -40,8 +42,9 @@ type CapabilityKey struct {
 // merchant-agent interaction.
 type NegotiatedSession struct {
 	Version            string
-	Capabilities       []discovery.Capability
-	CapabilityMap      map[string]discovery.Capability
+	Capabilities       map[string][]discovery.CapabilityEntry
+	CapabilityMap      map[string]discovery.CapabilityEntry
+	PaymentHandlers    map[string][]discovery.PaymentHandlerEntry
 	ActiveCapabilities []string
 	ActiveExtensions   []string
 	AP2Locked          bool
@@ -53,21 +56,30 @@ func (s *NegotiatedSession) HasCapability(capName string) bool {
 	if s == nil {
 		return false
 	}
-	_, ok := s.CapabilityMap[capName]
-	return ok
+	if _, ok := s.CapabilityMap[capName]; ok {
+		return true
+	}
+	return len(s.Capabilities[capName]) > 0
 }
 
 // ActiveNames returns all active capability and extension names in sorted order.
 func (s *NegotiatedSession) ActiveNames() []string {
-	if s == nil || len(s.Capabilities) == 0 {
+	if s == nil {
 		return nil
 	}
-	names := make([]string, len(s.Capabilities))
-	for i, c := range s.Capabilities {
-		names[i] = c.Name
+	seen := make(map[string]struct{}, len(s.Capabilities)+len(s.CapabilityMap))
+	for name, entries := range s.Capabilities {
+		if len(entries) > 0 {
+			seen[name] = struct{}{}
+		}
 	}
-	slices.Sort(names)
-	return names
+	for name := range s.CapabilityMap {
+		seen[name] = struct{}{}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(seen))
 }
 
 // ToUCPMeta converts the negotiated session into a wire [schema.UCPMeta] block.
@@ -79,13 +91,60 @@ func (s *NegotiatedSession) ToUCPMeta(sessionID string) *schema.UCPMeta {
 	if sid == "" {
 		sid = s.SessionID
 	}
-	caps := make([]schema.CapabilityMeta, len(s.Capabilities))
-	copy(caps, s.Capabilities)
 	return &schema.UCPMeta{
-		Version:      s.Version,
-		SessionID:    sid,
-		Capabilities: caps,
+		Version:         s.Version,
+		SessionID:       sid,
+		Capabilities:    CloneCapabilityMap(s.Capabilities),
+		PaymentHandlers: ClonePaymentHandlerMap(s.PaymentHandlers),
 	}
+}
+
+// CloneCapabilityMap returns a deep copy of caps, returning nil when caps is empty.
+func CloneCapabilityMap(caps map[string][]discovery.CapabilityEntry) map[string][]discovery.CapabilityEntry {
+	if len(caps) == 0 {
+		return nil
+	}
+	out := make(map[string][]discovery.CapabilityEntry, len(caps))
+	for name, list := range caps {
+		if len(list) == 0 {
+			continue
+		}
+		cpList := make([]discovery.CapabilityEntry, len(list))
+		for i, c := range list {
+			c.Extends = slices.Clone(c.Extends)
+			c.Config = bytes.Clone(c.Config)
+			c.Extensions = schema.CloneExtensions(c.Extensions)
+			cpList[i] = c
+		}
+		out[name] = cpList
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// ClonePaymentHandlerMap returns a deep copy of handlers, returning nil when handlers is empty.
+func ClonePaymentHandlerMap(handlers map[string][]discovery.PaymentHandlerEntry) map[string][]discovery.PaymentHandlerEntry {
+	if len(handlers) == 0 {
+		return nil
+	}
+	out := make(map[string][]discovery.PaymentHandlerEntry, len(handlers))
+	for name, list := range handlers {
+		if len(list) == 0 {
+			continue
+		}
+		cpList := make([]discovery.PaymentHandlerEntry, len(list))
+		for i, h := range list {
+			h.Config = bytes.Clone(h.Config)
+			cpList[i] = h
+		}
+		out[name] = cpList
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // Option configures [IntersectContext].
@@ -252,21 +311,25 @@ func intersectProfiles(merchant, agent *discovery.Profile, ev *telemetry.Negotia
 		return nil, err
 	}
 
-	agentMap := make(map[CapabilityKey]discovery.Capability, len(agent.UCP.Capabilities))
-	for _, ac := range agent.UCP.Capabilities {
-		agentMap[CapabilityKey{Name: ac.Name, Version: ac.Version}] = ac
+	agentMap := make(map[CapabilityKey]discovery.CapabilityEntry, len(agent.UCP.Capabilities))
+	for name, entries := range agent.UCP.Capabilities {
+		for _, ac := range entries {
+			agentMap[CapabilityKey{Name: name, Version: ac.Version}] = ac
+		}
 	}
 
-	candidates := make(map[CapabilityKey]discovery.Capability)
-	for _, mc := range merchant.UCP.Capabilities {
-		key := CapabilityKey{Name: mc.Name, Version: mc.Version}
-		if _, ok := agentMap[key]; ok {
-			candidates[key] = mc
+	candidates := make(map[CapabilityKey]discovery.CapabilityEntry)
+	for name, entries := range merchant.UCP.Capabilities {
+		for _, mc := range entries {
+			key := CapabilityKey{Name: name, Version: mc.Version}
+			if _, ok := agentMap[key]; ok {
+				candidates[key] = mc
+			}
 		}
 	}
 
 	// Prune any extension whose declared parents are not all active.
-	active := make(map[CapabilityKey]discovery.Capability, len(candidates))
+	active := make(map[CapabilityKey]discovery.CapabilityEntry, len(candidates))
 	for k, v := range candidates {
 		active[k] = v
 	}
@@ -286,32 +349,39 @@ func intersectProfiles(merchant, agent *discovery.Profile, ev *telemetry.Negotia
 		}
 	}
 
-	caps := make([]discovery.Capability, 0, len(active))
-	for _, c := range active {
-		caps = append(caps, c)
+	activeKeys := make([]CapabilityKey, 0, len(active))
+	for k := range active {
+		activeKeys = append(activeKeys, k)
 	}
-	slices.SortFunc(caps, func(a, b discovery.Capability) int {
+	slices.SortFunc(activeKeys, func(a, b CapabilityKey) int {
 		return cmp.Or(strings.Compare(a.Name, b.Name), strings.Compare(a.Version, b.Version))
 	})
 
-	capMap := make(map[string]discovery.Capability, len(caps))
+	caps := make(map[string][]discovery.CapabilityEntry, len(activeKeys))
+	capMap := make(map[string]discovery.CapabilityEntry, len(activeKeys))
 	var rootCaps []string
 	var extCaps []string
-	seenRoot := make(map[string]struct{}, len(caps))
-	seenExt := make(map[string]struct{}, len(caps))
-	for _, c := range caps {
-		if existing, exists := capMap[c.Name]; !exists || existing.Version != merchant.UCP.Version {
-			capMap[c.Name] = c
+	seenRoot := make(map[string]struct{}, len(activeKeys))
+	seenExt := make(map[string]struct{}, len(activeKeys))
+	for _, k := range activeKeys {
+		c := active[k]
+		c.Extends = slices.Clone(c.Extends)
+		c.Config = bytes.Clone(c.Config)
+		c.Extensions = schema.CloneExtensions(c.Extensions)
+		caps[k.Name] = append(caps[k.Name], c)
+
+		if existing, exists := capMap[k.Name]; !exists || existing.Version != merchant.UCP.Version {
+			capMap[k.Name] = c
 		}
 		if len(c.Extends) == 0 {
-			if _, ok := seenRoot[c.Name]; !ok {
-				seenRoot[c.Name] = struct{}{}
-				rootCaps = append(rootCaps, c.Name)
+			if _, ok := seenRoot[k.Name]; !ok {
+				seenRoot[k.Name] = struct{}{}
+				rootCaps = append(rootCaps, k.Name)
 			}
 		} else {
-			if _, ok := seenExt[c.Name]; !ok {
-				seenExt[c.Name] = struct{}{}
-				extCaps = append(extCaps, c.Name)
+			if _, ok := seenExt[k.Name]; !ok {
+				seenExt[k.Name] = struct{}{}
+				extCaps = append(extCaps, k.Name)
 			}
 		}
 	}
@@ -323,6 +393,7 @@ func intersectProfiles(merchant, agent *discovery.Profile, ev *telemetry.Negotia
 		Version:            merchant.UCP.Version,
 		Capabilities:       caps,
 		CapabilityMap:      capMap,
+		PaymentHandlers:    ClonePaymentHandlerMap(merchant.UCP.PaymentHandlers),
 		ActiveCapabilities: rootCaps,
 		ActiveExtensions:   extCaps,
 		AP2Locked:          ap2Locked,
@@ -335,7 +406,7 @@ func intersectProfiles(merchant, agent *discovery.Profile, ev *telemetry.Negotia
 	return session, nil
 }
 
-func hasActiveParent(active map[CapabilityKey]discovery.Capability, parentName, childVersion string) bool {
+func hasActiveParent(active map[CapabilityKey]discovery.CapabilityEntry, parentName, childVersion string) bool {
 	if _, ok := active[CapabilityKey{Name: parentName, Version: childVersion}]; ok {
 		return true
 	}
@@ -347,21 +418,28 @@ func hasActiveParent(active map[CapabilityKey]discovery.Capability, parentName, 
 	return false
 }
 
-func detectCycles(caps []discovery.Capability) error {
+func detectCycles(caps map[string][]discovery.CapabilityEntry) error {
 	graph := make(map[CapabilityKey][]string, len(caps))
 	byName := make(map[string][]CapabilityKey, len(caps))
-	for _, c := range caps {
-		k := CapabilityKey{Name: c.Name, Version: c.Version}
-		graph[k] = c.Extends
-		byName[c.Name] = append(byName[c.Name], k)
+	var allKeys []CapabilityKey
+	for _, name := range slices.Sorted(maps.Keys(caps)) {
+		for _, c := range caps[name] {
+			k := CapabilityKey{Name: name, Version: c.Version}
+			graph[k] = c.Extends
+			byName[name] = append(byName[name], k)
+			allKeys = append(allKeys, k)
+		}
 	}
+	slices.SortFunc(allKeys, func(a, b CapabilityKey) int {
+		return cmp.Or(strings.Compare(a.Name, b.Name), strings.Compare(a.Version, b.Version))
+	})
 
 	const (
 		unvisited uint8 = 0
 		visiting  uint8 = 1
 		visited   uint8 = 2
 	)
-	state := make(map[CapabilityKey]uint8, len(caps))
+	state := make(map[CapabilityKey]uint8, len(allKeys))
 
 	var dfs func(node CapabilityKey) error
 	dfs = func(node CapabilityKey) error {
@@ -390,8 +468,7 @@ func detectCycles(caps []discovery.Capability) error {
 		return nil
 	}
 
-	for _, c := range caps {
-		k := CapabilityKey{Name: c.Name, Version: c.Version}
+	for _, k := range allKeys {
 		if state[k] == unvisited {
 			if err := dfs(k); err != nil {
 				return err

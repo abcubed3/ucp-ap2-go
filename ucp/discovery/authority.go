@@ -3,6 +3,7 @@ package discovery
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -90,18 +91,17 @@ func VerifyProfileAuthoritiesWithOptions(p *Profile, opts URLValidationOptions) 
 		return err
 	}
 
-	for svcName, svc := range p.UCP.Services {
-		hasAuthority := false
-		if svc.Spec != "" {
-			if err := VerifyAuthority(svcName, svc.Spec); err != nil {
-				return fmt.Errorf("service %q spec: %w", svcName, err)
-			}
-			hasAuthority = true
+	for _, svcName := range slices.Sorted(maps.Keys(p.UCP.Services)) {
+		if !isValidCapabilityIdentifier(svcName) {
+			return fmt.Errorf("%w: invalid service identifier %q", ErrAuthorityMismatch, svcName)
 		}
-		bindings := []*TransportBinding{svc.REST, svc.MCP, svc.A2A, svc.Embedded}
-		for _, b := range bindings {
-			if b == nil {
-				continue
+		for _, b := range p.UCP.Services[svcName] {
+			hasAuthority := false
+			if b.Spec != "" {
+				if err := VerifyAuthority(svcName, b.Spec); err != nil {
+					return fmt.Errorf("service %q spec: %w", svcName, err)
+				}
+				hasAuthority = true
 			}
 			if b.Endpoint != "" {
 				if _, err := ValidateEndpointURLWithOptions(b.Endpoint, opts); err != nil {
@@ -119,24 +119,47 @@ func VerifyProfileAuthoritiesWithOptions(p *Profile, opts URLValidationOptions) 
 				}
 				hasAuthority = true
 			}
-		}
-		if !hasAuthority {
-			return fmt.Errorf("%w: service %q must declare spec or binding schema authority URL", ErrAuthorityMismatch, svcName)
+			if !hasAuthority {
+				return fmt.Errorf("%w: service %q must declare spec or schema authority URL", ErrAuthorityMismatch, svcName)
+			}
 		}
 	}
 
-	for _, capEntry := range p.UCP.Capabilities {
-		if capEntry.Spec == "" && capEntry.Schema == "" {
-			return fmt.Errorf("%w: capability %q must declare spec or schema authority URL", ErrAuthorityMismatch, capEntry.Name)
+	for _, capName := range slices.Sorted(maps.Keys(p.UCP.Capabilities)) {
+		if !isValidCapabilityIdentifier(capName) {
+			return fmt.Errorf("%w: invalid capability identifier %q", ErrAuthorityMismatch, capName)
 		}
-		if capEntry.Spec != "" {
-			if err := VerifyAuthority(capEntry.Name, capEntry.Spec); err != nil {
-				return fmt.Errorf("capability %q spec: %w", capEntry.Name, err)
+		for _, capEntry := range p.UCP.Capabilities[capName] {
+			if capEntry.Spec == "" && capEntry.Schema == "" {
+				return fmt.Errorf("%w: capability %q must declare spec or schema authority URL", ErrAuthorityMismatch, capName)
+			}
+			if capEntry.Spec != "" {
+				if err := VerifyAuthority(capName, capEntry.Spec); err != nil {
+					return fmt.Errorf("capability %q spec: %w", capName, err)
+				}
+			}
+			if capEntry.Schema != "" {
+				if err := VerifyAuthority(capName, capEntry.Schema); err != nil {
+					return fmt.Errorf("capability %q schema: %w", capName, err)
+				}
 			}
 		}
-		if capEntry.Schema != "" {
-			if err := VerifyAuthority(capEntry.Name, capEntry.Schema); err != nil {
-				return fmt.Errorf("capability %q schema: %w", capEntry.Name, err)
+	}
+
+	for _, handlerName := range slices.Sorted(maps.Keys(p.UCP.PaymentHandlers)) {
+		if !isValidCapabilityIdentifier(handlerName) {
+			return fmt.Errorf("%w: invalid payment handler identifier %q", ErrAuthorityMismatch, handlerName)
+		}
+		for _, h := range p.UCP.PaymentHandlers[handlerName] {
+			if h.Spec != "" {
+				if err := VerifyAuthority(handlerName, h.Spec); err != nil {
+					return fmt.Errorf("payment_handlers %q spec: %w", handlerName, err)
+				}
+			}
+			if h.Schema != "" {
+				if err := VerifyAuthority(handlerName, h.Schema); err != nil {
+					return fmt.Errorf("payment_handlers %q schema: %w", handlerName, err)
+				}
 			}
 		}
 	}

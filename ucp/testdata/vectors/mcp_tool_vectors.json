@@ -1,27 +1,27 @@
 {
   "initialize_request": {
-    "jsonrpc": "2.0",
     "id": 1,
+    "jsonrpc": "2.0",
     "method": "initialize",
     "params": {
-      "protocolVersion": "2025-06-18",
       "capabilities": {},
       "clientInfo": {
         "name": "ucp-vector-client",
         "version": "0.1.0"
-      }
+      },
+      "protocolVersion": "2025-06-18"
     }
   },
   "initialize_response": {
-    "jsonrpc": "2.0",
     "id": 1,
+    "jsonrpc": "2.0",
     "result": {
-      "protocolVersion": "2025-06-18",
       "capabilities": {
         "tools": {
           "listChanged": false
         }
       },
+      "protocolVersion": "2025-06-18",
       "serverInfo": {
         "name": "ucp-ap2-go",
         "version": "0.1.0"
@@ -29,151 +29,151 @@
     }
   },
   "partial_tools_list_response": {
-    "jsonrpc": "2.0",
     "id": 3,
+    "jsonrpc": "2.0",
     "result": {
       "tools": [
         {
-          "name": "create_checkout",
           "description": "Create a checkout session from a cart or line items.",
           "inputSchema": {
-            "type": "object",
-            "required": [
-              "currency"
-            ],
             "properties": {
+              "buyer": {
+                "type": "object"
+              },
               "cart_id": {
                 "type": "string"
               },
               "currency": {
                 "type": "string"
               },
-              "line_items": {
-                "type": "array"
-              },
-              "buyer": {
+              "discounts": {
                 "type": "object"
               },
               "fulfillment": {
                 "type": "object"
               },
-              "payment": {
-                "type": "object"
-              },
-              "discounts": {
-                "type": "object"
+              "line_items": {
+                "type": "array"
               },
               "loyalty": {
+                "type": "object"
+              },
+              "payment": {
                 "type": "object"
               },
               "risk_signals": {
                 "type": "object"
               }
-            }
-          }
+            },
+            "required": [
+              "currency"
+            ],
+            "type": "object"
+          },
+          "name": "create_checkout"
         },
         {
-          "name": "get_checkout",
           "description": "Retrieve a checkout session by ID.",
           "inputSchema": {
-            "type": "object",
+            "properties": {
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
             "required": [
               "id"
             ],
-            "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1
-              }
-            }
-          }
+            "type": "object"
+          },
+          "name": "get_checkout"
         },
         {
-          "name": "update_checkout",
           "description": "Update a checkout session's fulfillment, discounts, loyalty, or payment selection.",
           "inputSchema": {
-            "type": "object",
-            "required": [
-              "id"
-            ],
             "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "line_items": {
-                "type": "array"
-              },
               "buyer": {
-                "type": "object"
-              },
-              "fulfillment": {
-                "type": "object"
-              },
-              "payment": {
                 "type": "object"
               },
               "discounts": {
                 "type": "object"
               },
+              "fulfillment": {
+                "type": "object"
+              },
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "line_items": {
+                "type": "array"
+              },
               "loyalty": {
+                "type": "object"
+              },
+              "payment": {
                 "type": "object"
               },
               "risk_signals": {
                 "type": "object"
               }
-            }
-          }
-        },
-        {
-          "name": "complete_checkout",
-          "description": "Complete a checkout session with a payment instrument or AP2 mandate proof.",
-          "inputSchema": {
-            "type": "object",
+            },
             "required": [
               "id"
             ],
+            "type": "object"
+          },
+          "name": "update_checkout"
+        },
+        {
+          "description": "Complete a checkout session with a payment instrument or AP2 mandate proof.",
+          "inputSchema": {
             "properties": {
+              "ap2": {
+                "description": "AP2 v0.2 mandate proofs (checkout_mandate, payment_mandate)",
+                "type": "object"
+              },
               "id": {
-                "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "type": "string"
               },
               "payment_data": {
                 "type": "object"
               },
               "risk_signals": {
                 "type": "object"
-              },
-              "ap2": {
-                "type": "object",
-                "description": "AP2 v0.2 mandate proofs (checkout_mandate, payment_mandate)"
               }
-            }
-          }
-        },
-        {
-          "name": "cancel_checkout",
-          "description": "Cancel a checkout session by ID.",
-          "inputSchema": {
-            "type": "object",
+            },
             "required": [
               "id"
             ],
+            "type": "object"
+          },
+          "name": "complete_checkout"
+        },
+        {
+          "description": "Cancel a checkout session by ID.",
+          "inputSchema": {
             "properties": {
               "id": {
-                "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "type": "string"
               }
-            }
-          }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "name": "cancel_checkout"
         }
       ]
     }
   },
   "protocol_version": "2025-06-18",
   "tools_call_decline_response": {
-    "jsonrpc": "2.0",
     "id": 5,
+    "jsonrpc": "2.0",
     "result": {
       "content": [
         {
@@ -183,19 +183,26 @@
       ],
       "structuredContent": {
         "code": "payment_declined",
-        "severity": "recoverable",
         "message": "Declined card 4111-1111-1111-1111 for alice@example.com phone 555-867-5309",
         "path": "$.payment_data",
-        "retryable": true
+        "retryable": true,
+        "severity": "recoverable"
       }
     }
   },
   "tools_call_request": {
-    "jsonrpc": "2.0",
     "id": 4,
+    "jsonrpc": "2.0",
     "method": "tools/call",
     "params": {
-      "name": "create_checkout",
+      "_meta": {
+        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "tracestate": "rojo=00f067aa0ba902b7",
+        "ucp": {
+          "idempotency_key": "idem-vec-1",
+          "profile": "https://agent.example/.well-known/ucp"
+        }
+      },
       "arguments": {
         "currency": "USD",
         "line_items": [
@@ -205,102 +212,93 @@
           }
         ]
       },
-      "_meta": {
-        "ucp": {
-          "profile": "https://agent.example/.well-known/ucp",
-          "idempotency_key": "idem-vec-1"
-        },
-        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-        "tracestate": "rojo=00f067aa0ba902b7"
-      }
+      "name": "create_checkout"
     }
   },
   "tools_call_response": {
-    "jsonrpc": "2.0",
     "id": 4,
+    "jsonrpc": "2.0",
     "result": {
       "content": [
         {
-          "text": "{\"ucp\":{\"version\":\"2026-08-25\",\"session_id\":\"chk_vec_1\",\"capabilities\":[{\"name\":\"dev.ucp.shopping.checkout\",\"version\":\"2026-08-25\",\"spec\":\"https://ucp.dev/2026-08-25/specification/checkout\"},{\"name\":\"dev.ucp.shopping.discount\",\"version\":\"2026-08-25\",\"spec\":\"https://ucp.dev/2026-08-25/specification/discount\",\"extends\":[\"dev.ucp.shopping.checkout\"]},{\"name\":\"dev.ucp.common.loyalty\",\"version\":\"2026-08-25\",\"spec\":\"https://ucp.dev/2026-08-25/specification/loyalty\",\"extends\":[\"dev.ucp.shopping.checkout\"]},{\"name\":\"dev.ucp.common.payment.ap2_mandate\",\"version\":\"2026-08-25\",\"spec\":\"https://ucp.dev/2026-08-25/specification/ap2-mandate\",\"extends\":[\"dev.ucp.shopping.checkout\"]}]},\"id\":\"chk_vec_1\",\"status\":\"ready_for_complete\",\"currency\":\"USD\",\"line_items\":[{\"id\":\"li_1\",\"item_id\":\"sku_espresso\",\"title\":\"Single Origin Espresso\",\"quantity\":2,\"unit_price\":{\"amount\":1850,\"currency\":\"USD\"},\"total_price\":{\"amount\":3700,\"currency\":\"USD\"}}],\"totals\":[{\"type\":\"subtotal\",\"display_text\":\"Subtotal\",\"amount\":3700},{\"type\":\"discount\",\"display_text\":\"Discounts \\u0026 Loyalty\",\"amount\":-870},{\"type\":\"total\",\"display_text\":\"Total\",\"amount\":2830}],\"buyer\":{\"first_name\":\"Ada\",\"last_name\":\"Lovelace\",\"email\":\"ada@example.com\"},\"payment\":{\"handlers\":[{\"id\":\"card\",\"name\":\"com.example.card\",\"version\":\"1.0\"},{\"id\":\"ap2_mandate\",\"name\":\"dev.ucp.common.payment.ap2_mandate\",\"version\":\"2026-08-25\"}],\"selected_instrument_id\":\"card_1\"},\"discounts\":{\"codes\":[\"SAVE10\"],\"applied\":[{\"code\":\"SAVE10\",\"title\":\"10% Off Order\",\"amount\":370,\"method\":\"across\",\"allocations\":[{\"target\":\"line_item\",\"line_item_id\":\"li_1\",\"amount\":370}]}]},\"loyalty\":{\"account\":{\"program_id\":\"prog_gold\",\"member_id\":\"mem_42\",\"tier\":\"gold\",\"points_balance\":5000,\"currency_value\":{\"amount\":5000,\"currency\":\"USD\"}},\"redemptions\":[{\"program_id\":\"prog_gold\",\"points_to_redeem\":500,\"discount_amount\":{\"amount\":500,\"currency\":\"USD\"},\"status\":\"applied\"}],\"points_earned\":28},\"expires_at\":\"2026-08-25T12:30:00Z\",\"com.vendor.note\":{\"channel\":\"vector-fixture\"},\"ap2\":{\"merchant_authorization\":\"eyJhbGciOiJFUzI1NiIsImtpZCI6Im1lcmNoYW50LXZlY3Rvci1rMSJ9..w1VTtwutOgWNDiOnsAjFar9D6YAiMkF74oM0oyNS44hb_HejdOoww2k1L15woNggCCcuVsBFiWiFoZOwakks5g\"}}",
+          "text": "{\"ap2\":{\"merchant_authorization\":\"eyJhbGciOiJFUzI1NiIsImtpZCI6Im1lcmNoYW50LXZlY3Rvci1rMSJ9..AuqhKxSj7cedJJ2BT9Y1GPzz04vY3Suy6upVF_gEb44Jjnl8mze3Fw9xXCaRmXIsv0lE-LK9eYIyMkBDozt6yw\"},\"buyer\":{\"email\":\"ada@example.com\",\"first_name\":\"Ada\",\"last_name\":\"Lovelace\"},\"com.vendor.note\":{\"channel\":\"vector-fixture\"},\"currency\":\"USD\",\"discounts\":{\"applied\":[{\"allocations\":[{\"amount\":370,\"line_item_id\":\"li_1\",\"target\":\"line_item\"}],\"amount\":370,\"code\":\"SAVE10\",\"method\":\"across\",\"title\":\"10% Off Order\"}],\"codes\":[\"SAVE10\"]},\"expires_at\":\"2026-08-25T12:30:00Z\",\"id\":\"chk_vec_1\",\"line_items\":[{\"id\":\"li_1\",\"item_id\":\"sku_espresso\",\"quantity\":2,\"title\":\"Single Origin Espresso\",\"total_price\":{\"amount\":3700,\"currency\":\"USD\"},\"unit_price\":{\"amount\":1850,\"currency\":\"USD\"}}],\"loyalty\":{\"account\":{\"currency_value\":{\"amount\":5000,\"currency\":\"USD\"},\"member_id\":\"mem_42\",\"points_balance\":5000,\"program_id\":\"prog_gold\",\"tier\":\"gold\"},\"points_earned\":28,\"redemptions\":[{\"discount_amount\":{\"amount\":500,\"currency\":\"USD\"},\"points_to_redeem\":500,\"program_id\":\"prog_gold\",\"status\":\"applied\"}]},\"payment\":{\"handlers\":[{\"id\":\"card\",\"name\":\"com.example.card\",\"version\":\"1.0\"},{\"id\":\"ap2_mandate\",\"name\":\"dev.ucp.common.payment.ap2_mandate\",\"version\":\"2026-08-25\"}],\"selected_instrument_id\":\"card_1\"},\"status\":\"ready_for_complete\",\"totals\":[{\"amount\":3700,\"display_text\":\"Subtotal\",\"type\":\"subtotal\"},{\"amount\":-870,\"display_text\":\"Discounts \\u0026 Loyalty\",\"type\":\"discount\"},{\"amount\":2830,\"display_text\":\"Total\",\"type\":\"total\"}],\"ucp\":{\"capabilities\":{\"dev.ucp.common.loyalty\":[{\"extends\":[\"dev.ucp.shopping.checkout\"],\"spec\":\"https://ucp.dev/2026-08-25/specification/loyalty\",\"version\":\"2026-08-25\"}],\"dev.ucp.common.payment.ap2_mandate\":[{\"extends\":[\"dev.ucp.shopping.checkout\"],\"spec\":\"https://ucp.dev/2026-08-25/specification/ap2-mandate\",\"version\":\"2026-08-25\"}],\"dev.ucp.shopping.checkout\":[{\"spec\":\"https://ucp.dev/2026-08-25/specification/checkout\",\"version\":\"2026-08-25\"}],\"dev.ucp.shopping.discount\":[{\"extends\":[\"dev.ucp.shopping.checkout\"],\"spec\":\"https://ucp.dev/2026-08-25/specification/discount\",\"version\":\"2026-08-25\"}]},\"session_id\":\"chk_vec_1\",\"version\":\"2026-08-25\"}}",
           "type": "text"
         }
       ],
       "structuredContent": {
-        "ucp": {
-          "version": "2026-08-25",
-          "session_id": "chk_vec_1",
-          "capabilities": [
+        "ap2": {
+          "merchant_authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6Im1lcmNoYW50LXZlY3Rvci1rMSJ9..AuqhKxSj7cedJJ2BT9Y1GPzz04vY3Suy6upVF_gEb44Jjnl8mze3Fw9xXCaRmXIsv0lE-LK9eYIyMkBDozt6yw"
+        },
+        "buyer": {
+          "email": "ada@example.com",
+          "first_name": "Ada",
+          "last_name": "Lovelace"
+        },
+        "com.vendor.note": {
+          "channel": "vector-fixture"
+        },
+        "currency": "USD",
+        "discounts": {
+          "applied": [
             {
-              "name": "dev.ucp.shopping.checkout",
-              "version": "2026-08-25",
-              "spec": "https://ucp.dev/2026-08-25/specification/checkout"
-            },
-            {
-              "name": "dev.ucp.shopping.discount",
-              "version": "2026-08-25",
-              "spec": "https://ucp.dev/2026-08-25/specification/discount",
-              "extends": [
-                "dev.ucp.shopping.checkout"
-              ]
-            },
-            {
-              "name": "dev.ucp.common.loyalty",
-              "version": "2026-08-25",
-              "spec": "https://ucp.dev/2026-08-25/specification/loyalty",
-              "extends": [
-                "dev.ucp.shopping.checkout"
-              ]
-            },
-            {
-              "name": "dev.ucp.common.payment.ap2_mandate",
-              "version": "2026-08-25",
-              "spec": "https://ucp.dev/2026-08-25/specification/ap2-mandate",
-              "extends": [
-                "dev.ucp.shopping.checkout"
-              ]
+              "allocations": [
+                {
+                  "amount": 370,
+                  "line_item_id": "li_1",
+                  "target": "line_item"
+                }
+              ],
+              "amount": 370,
+              "code": "SAVE10",
+              "method": "across",
+              "title": "10% Off Order"
             }
+          ],
+          "codes": [
+            "SAVE10"
           ]
         },
+        "expires_at": "2026-08-25T12:30:00Z",
         "id": "chk_vec_1",
-        "status": "ready_for_complete",
-        "currency": "USD",
         "line_items": [
           {
             "id": "li_1",
             "item_id": "sku_espresso",
-            "title": "Single Origin Espresso",
             "quantity": 2,
-            "unit_price": {
-              "amount": 1850,
-              "currency": "USD"
-            },
+            "title": "Single Origin Espresso",
             "total_price": {
               "amount": 3700,
+              "currency": "USD"
+            },
+            "unit_price": {
+              "amount": 1850,
               "currency": "USD"
             }
           }
         ],
-        "totals": [
-          {
-            "type": "subtotal",
-            "display_text": "Subtotal",
-            "amount": 3700
+        "loyalty": {
+          "account": {
+            "currency_value": {
+              "amount": 5000,
+              "currency": "USD"
+            },
+            "member_id": "mem_42",
+            "points_balance": 5000,
+            "program_id": "prog_gold",
+            "tier": "gold"
           },
-          {
-            "type": "discount",
-            "display_text": "Discounts \u0026 Loyalty",
-            "amount": -870
-          },
-          {
-            "type": "total",
-            "display_text": "Total",
-            "amount": 2830
-          }
-        ],
-        "buyer": {
-          "first_name": "Ada",
-          "last_name": "Lovelace",
-          "email": "ada@example.com"
+          "points_earned": 28,
+          "redemptions": [
+            {
+              "discount_amount": {
+                "amount": 500,
+                "currency": "USD"
+              },
+              "points_to_redeem": 500,
+              "program_id": "prog_gold",
+              "status": "applied"
+            }
+          ]
         },
         "payment": {
           "handlers": [
@@ -317,222 +315,229 @@
           ],
           "selected_instrument_id": "card_1"
         },
-        "discounts": {
-          "codes": [
-            "SAVE10"
-          ],
-          "applied": [
-            {
-              "code": "SAVE10",
-              "title": "10% Off Order",
-              "amount": 370,
-              "method": "across",
-              "allocations": [
-                {
-                  "target": "line_item",
-                  "line_item_id": "li_1",
-                  "amount": 370
-                }
-              ]
-            }
-          ]
-        },
-        "loyalty": {
-          "account": {
-            "program_id": "prog_gold",
-            "member_id": "mem_42",
-            "tier": "gold",
-            "points_balance": 5000,
-            "currency_value": {
-              "amount": 5000,
-              "currency": "USD"
-            }
+        "status": "ready_for_complete",
+        "totals": [
+          {
+            "amount": 3700,
+            "display_text": "Subtotal",
+            "type": "subtotal"
           },
-          "redemptions": [
-            {
-              "program_id": "prog_gold",
-              "points_to_redeem": 500,
-              "discount_amount": {
-                "amount": 500,
-                "currency": "USD"
-              },
-              "status": "applied"
-            }
-          ],
-          "points_earned": 28
-        },
-        "expires_at": "2026-08-25T12:30:00Z",
-        "com.vendor.note": {
-          "channel": "vector-fixture"
-        },
-        "ap2": {
-          "merchant_authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6Im1lcmNoYW50LXZlY3Rvci1rMSJ9..w1VTtwutOgWNDiOnsAjFar9D6YAiMkF74oM0oyNS44hb_HejdOoww2k1L15woNggCCcuVsBFiWiFoZOwakks5g"
+          {
+            "amount": -870,
+            "display_text": "Discounts & Loyalty",
+            "type": "discount"
+          },
+          {
+            "amount": 2830,
+            "display_text": "Total",
+            "type": "total"
+          }
+        ],
+        "ucp": {
+          "capabilities": {
+            "dev.ucp.common.loyalty": [
+              {
+                "extends": [
+                  "dev.ucp.shopping.checkout"
+                ],
+                "spec": "https://ucp.dev/2026-08-25/specification/loyalty",
+                "version": "2026-08-25"
+              }
+            ],
+            "dev.ucp.common.payment.ap2_mandate": [
+              {
+                "extends": [
+                  "dev.ucp.shopping.checkout"
+                ],
+                "spec": "https://ucp.dev/2026-08-25/specification/ap2-mandate",
+                "version": "2026-08-25"
+              }
+            ],
+            "dev.ucp.shopping.checkout": [
+              {
+                "spec": "https://ucp.dev/2026-08-25/specification/checkout",
+                "version": "2026-08-25"
+              }
+            ],
+            "dev.ucp.shopping.discount": [
+              {
+                "extends": [
+                  "dev.ucp.shopping.checkout"
+                ],
+                "spec": "https://ucp.dev/2026-08-25/specification/discount",
+                "version": "2026-08-25"
+              }
+            ]
+          },
+          "session_id": "chk_vec_1",
+          "version": "2026-08-25"
         }
       }
     }
   },
   "tools_list_request": {
-    "jsonrpc": "2.0",
     "id": 2,
+    "jsonrpc": "2.0",
     "method": "tools/list"
   },
   "tools_list_response": {
-    "jsonrpc": "2.0",
     "id": 2,
+    "jsonrpc": "2.0",
     "result": {
       "tools": [
         {
-          "name": "search_catalog",
           "description": "Search merchant catalog items with optional query, category, location_id, cursor, and limit.",
           "inputSchema": {
-            "type": "object",
             "properties": {
-              "query": {
-                "type": "string"
-              },
               "category": {
-                "type": "string"
-              },
-              "location_id": {
                 "type": "string"
               },
               "cursor": {
                 "type": "string"
               },
               "limit": {
-                "type": "integer",
+                "maximum": 100,
                 "minimum": 1,
-                "maximum": 100
+                "type": "integer"
+              },
+              "location_id": {
+                "type": "string"
+              },
+              "query": {
+                "type": "string"
               }
-            }
-          }
+            },
+            "type": "object"
+          },
+          "name": "search_catalog"
         },
         {
-          "name": "lookup_catalog_item",
           "description": "Look up a single catalog item by ID.",
           "inputSchema": {
-            "type": "object",
+            "properties": {
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
             "required": [
               "id"
             ],
-            "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1
-              }
-            }
-          }
+            "type": "object"
+          },
+          "name": "lookup_catalog_item"
         },
         {
-          "name": "search_locations",
           "description": "Search store and pickup/delivery locations.",
           "inputSchema": {
-            "type": "object",
             "properties": {
-              "query": {
-                "type": "string"
-              },
-              "postal_code": {
-                "type": "string"
-              },
               "country": {
+                "type": "string"
+              },
+              "cursor": {
                 "type": "string"
               },
               "latitude": {
                 "type": "number"
               },
+              "limit": {
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
               "longitude": {
                 "type": "number"
               },
-              "radius_meters": {
-                "type": "integer"
-              },
-              "cursor": {
+              "postal_code": {
                 "type": "string"
               },
-              "limit": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 100
+              "query": {
+                "type": "string"
+              },
+              "radius_meters": {
+                "type": "integer"
               }
-            }
-          }
+            },
+            "type": "object"
+          },
+          "name": "search_locations"
         },
         {
-          "name": "lookup_location",
           "description": "Look up a single merchant location by ID.",
           "inputSchema": {
-            "type": "object",
+            "properties": {
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
             "required": [
               "id"
             ],
-            "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1
-              }
-            }
-          }
+            "type": "object"
+          },
+          "name": "lookup_location"
         },
         {
-          "name": "create_cart",
           "description": "Create a shopping cart with line items, optional discounts, and loyalty account.",
           "inputSchema": {
-            "type": "object",
-            "required": [
-              "currency",
-              "line_items"
-            ],
             "properties": {
               "currency": {
                 "type": "string"
               },
-              "line_items": {
-                "type": "array"
-              },
-              "location_id": {
-                "type": "string"
-              },
               "discount_codes": {
                 "type": "array"
               },
               "discounts": {
                 "type": "object"
               },
+              "line_items": {
+                "type": "array"
+              },
+              "location_id": {
+                "type": "string"
+              },
               "loyalty": {
                 "type": "object"
               }
-            }
-          }
+            },
+            "required": [
+              "currency",
+              "line_items"
+            ],
+            "type": "object"
+          },
+          "name": "create_cart"
         },
         {
-          "name": "get_cart",
           "description": "Retrieve a shopping cart by ID.",
           "inputSchema": {
-            "type": "object",
+            "properties": {
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
             "required": [
               "id"
             ],
-            "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1
-              }
-            }
-          }
+            "type": "object"
+          },
+          "name": "get_cart"
         },
         {
-          "name": "update_cart",
           "description": "Update an existing shopping cart's line items, discounts, or loyalty.",
           "inputSchema": {
-            "type": "object",
-            "required": [
-              "id"
-            ],
             "properties": {
+              "discount_codes": {
+                "type": "array"
+              },
+              "discounts": {
+                "type": "object"
+              },
               "id": {
-                "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "type": "string"
               },
               "line_items": {
                 "type": "array"
@@ -540,138 +545,132 @@
               "location_id": {
                 "type": "string"
               },
-              "discount_codes": {
-                "type": "array"
-              },
-              "discounts": {
-                "type": "object"
-              },
               "loyalty": {
                 "type": "object"
               }
-            }
-          }
-        },
-        {
-          "name": "cancel_cart",
-          "description": "Cancel an active shopping cart.",
-          "inputSchema": {
-            "type": "object",
+            },
             "required": [
               "id"
             ],
-            "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1
-              }
-            }
-          }
+            "type": "object"
+          },
+          "name": "update_cart"
         },
         {
-          "name": "create_checkout",
+          "description": "Cancel an active shopping cart.",
+          "inputSchema": {
+            "properties": {
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "name": "cancel_cart"
+        },
+        {
           "description": "Create a checkout session from a cart or line items.",
           "inputSchema": {
-            "type": "object",
-            "required": [
-              "currency"
-            ],
             "properties": {
+              "buyer": {
+                "type": "object"
+              },
               "cart_id": {
                 "type": "string"
               },
               "currency": {
                 "type": "string"
               },
-              "line_items": {
-                "type": "array"
-              },
-              "buyer": {
+              "discounts": {
                 "type": "object"
               },
               "fulfillment": {
                 "type": "object"
               },
-              "payment": {
-                "type": "object"
-              },
-              "discounts": {
-                "type": "object"
+              "line_items": {
+                "type": "array"
               },
               "loyalty": {
+                "type": "object"
+              },
+              "payment": {
                 "type": "object"
               },
               "risk_signals": {
                 "type": "object"
               }
-            }
-          }
+            },
+            "required": [
+              "currency"
+            ],
+            "type": "object"
+          },
+          "name": "create_checkout"
         },
         {
-          "name": "get_checkout",
           "description": "Retrieve a checkout session by ID.",
           "inputSchema": {
-            "type": "object",
+            "properties": {
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
             "required": [
               "id"
             ],
-            "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1
-              }
-            }
-          }
+            "type": "object"
+          },
+          "name": "get_checkout"
         },
         {
-          "name": "update_checkout",
           "description": "Update a checkout session's fulfillment, discounts, loyalty, or payment selection.",
           "inputSchema": {
-            "type": "object",
-            "required": [
-              "id"
-            ],
             "properties": {
-              "id": {
-                "type": "string",
-                "minLength": 1
-              },
-              "line_items": {
-                "type": "array"
-              },
               "buyer": {
-                "type": "object"
-              },
-              "fulfillment": {
-                "type": "object"
-              },
-              "payment": {
                 "type": "object"
               },
               "discounts": {
                 "type": "object"
               },
+              "fulfillment": {
+                "type": "object"
+              },
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "line_items": {
+                "type": "array"
+              },
               "loyalty": {
+                "type": "object"
+              },
+              "payment": {
                 "type": "object"
               },
               "risk_signals": {
                 "type": "object"
               }
-            }
-          }
-        },
-        {
-          "name": "complete_checkout",
-          "description": "Complete a checkout session with a payment instrument or AP2 mandate proof.",
-          "inputSchema": {
-            "type": "object",
+            },
             "required": [
               "id"
             ],
+            "type": "object"
+          },
+          "name": "update_checkout"
+        },
+        {
+          "description": "Complete a checkout session with a payment instrument or AP2 mandate proof.",
+          "inputSchema": {
             "properties": {
               "id": {
-                "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "type": "string"
               },
               "payment_data": {
                 "type": "object"
@@ -679,24 +678,29 @@
               "risk_signals": {
                 "type": "object"
               }
-            }
-          }
-        },
-        {
-          "name": "cancel_checkout",
-          "description": "Cancel a checkout session by ID.",
-          "inputSchema": {
-            "type": "object",
+            },
             "required": [
               "id"
             ],
+            "type": "object"
+          },
+          "name": "complete_checkout"
+        },
+        {
+          "description": "Cancel a checkout session by ID.",
+          "inputSchema": {
             "properties": {
               "id": {
-                "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "type": "string"
               }
-            }
-          }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "name": "cancel_checkout"
         }
       ]
     }

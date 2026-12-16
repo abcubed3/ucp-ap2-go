@@ -279,8 +279,10 @@ func ExpectedOperationsForProfile(profile *discovery.Profile) []string {
 		return nil
 	}
 	has := make(map[string]bool, len(profile.UCP.Capabilities))
-	for _, c := range profile.UCP.Capabilities {
-		has[c.Name] = true
+	for name, entries := range profile.UCP.Capabilities {
+		if len(entries) > 0 {
+			has[name] = true
+		}
 	}
 	var ops []string
 	if has[schema.CapabilityCatalogID] {
@@ -336,12 +338,7 @@ func AssertPartialCapabilityConformance(t *testing.T, profile *discovery.Profile
 		return
 	}
 	hasCap := func(capID string) bool {
-		for _, c := range profile.UCP.Capabilities {
-			if c.Name == capID {
-				return true
-			}
-		}
-		return false
+		return len(profile.UCP.Capabilities[capID]) > 0
 	}
 
 	if hasCap(schema.CapabilityCatalogID) {

@@ -99,7 +99,7 @@ func WithProcessorID(id string) Option {
 }
 
 // WithSigningKey sets the merchant ECDSA P-256 signing key used for
-// /.well-known/ucp signing_keys, Checkout authorizations, CheckoutReceipts, and webhooks.
+// /.well-known/ucp keys, Checkout authorizations, CheckoutReceipts, and webhooks.
 func WithSigningKey(keyID string, priv *ecdsa.PrivateKey) Option {
 	return func(o *options) {
 		o.signingKeyID = keyID
@@ -109,7 +109,7 @@ func WithSigningKey(keyID string, priv *ecdsa.PrivateKey) Option {
 }
 
 // WithSigner sets a P-256 [crypto.Signer] (such as KMS or HSM) used for
-// /.well-known/ucp signing_keys, Checkout authorizations, CheckoutReceipts, and webhooks.
+// /.well-known/ucp keys, Checkout authorizations, CheckoutReceipts, and webhooks.
 func WithSigner(keyID string, signer crypto.Signer) Option {
 	return func(o *options) {
 		o.signingKeyID = keyID
@@ -568,89 +568,93 @@ func buildProfile(baseURL string, signingKeys ...discovery.SigningKey) *discover
 	return &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Services: map[string]discovery.ServiceEntry{
+			Services: map[string][]discovery.ServiceBinding{
 				transport.DefaultShoppingService: {
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/overview",
-					REST: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
-						Endpoint: baseURL + "/ucp",
+					{
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "rest",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+						Endpoint:  baseURL + "/ucp",
 					},
-					MCP: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
-						Endpoint: baseURL + "/mcp",
+					{
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "mcp",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
+						Endpoint:  baseURL + "/mcp",
 					},
-					A2A: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/a2a.agent.json",
-						Endpoint: baseURL + "/a2a",
+					{
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "a2a",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/a2a.agent.json",
+						Endpoint:  baseURL + "/a2a",
 					},
-					Embedded: &schema.TransportBinding{
+					{
+						Version:        schema.SpecVersion,
+						Spec:           "https://ucp.dev/2026-08-25/specification/overview",
+						Transport:      "embedded",
 						Schema:         "https://ucp.dev/2026-08-25/services/shopping/embedded.json",
 						ContinueURL:    baseURL + "/embedded/checkout",
 						AllowedOrigins: []string{"https://agent.example"},
 					},
 				},
 			},
-			Capabilities: []discovery.Capability{
-				{
-					Name:    schema.CapabilityCheckoutID,
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
 					Schema:  "https://ucp.dev/2026-08-25/schemas/checkout.schema.json",
-				},
-				{
-					Name:    schema.CapabilityCartID,
+				}},
+				schema.CapabilityCartID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/cart",
 					Schema:  "https://ucp.dev/2026-08-25/schemas/cart.schema.json",
-				},
-				{
-					Name:    schema.CapabilityCatalogID,
+				}},
+				schema.CapabilityCatalogID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
 					Schema:  "https://ucp.dev/2026-08-25/schemas/catalog.schema.json",
-				},
-				{
-					Name:    schema.CapabilityLocationID,
+				}},
+				schema.CapabilityLocationID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/location",
 					Schema:  "https://ucp.dev/2026-08-25/schemas/location.schema.json",
-				},
-				{
-					Name:    schema.CapabilityOrderID,
+				}},
+				schema.CapabilityOrderID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/order",
 					Schema:  "https://ucp.dev/2026-08-25/schemas/order.schema.json",
-				},
-				{
-					Name:    schema.DiscountExtensionID,
+				}},
+				schema.DiscountExtensionID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/discount",
 					Schema:  "https://ucp.dev/2026-08-25/schemas/discount.schema.json",
 					Extends: []string{schema.CapabilityCheckoutID},
-				},
-				{
-					Name:    schema.LoyaltyExtensionID,
+				}},
+				schema.LoyaltyExtensionID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/loyalty",
 					Schema:  "https://ucp.dev/2026-08-25/schemas/loyalty.schema.json",
 					Extends: []string{schema.CapabilityCheckoutID},
-				},
-				{
-					Name:    schema.AP2MandateExtensionID,
+				}},
+				schema.AP2MandateExtensionID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
 					Extends: []string{schema.CapabilityCheckoutID},
+				}},
+			},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{
+				"com.example.card": {
+					{ID: "card", Version: "1.0"},
+				},
+				schema.AP2MandateExtensionID: {
+					{ID: "ap2_mandate", Version: schema.SpecVersion},
 				},
 			},
 		},
-		SigningKeys: slices.Clone(signingKeys),
-		Payment: &discovery.PaymentConfig{
-			Handlers: []discovery.PaymentHandlerRef{
-				{ID: "card", Name: "com.example.card", Version: "1.0"},
-				{ID: "ap2_mandate", Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion},
-			},
-		},
+		Keys: slices.Clone(signingKeys),
 	}
 }
 

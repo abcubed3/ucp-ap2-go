@@ -95,7 +95,7 @@ func WithAgentProfileResolver(r transport.AgentProfileResolver) Option {
 	return func(o *serverOptions) { o.agentResolver = r }
 }
 
-// WithSigningKey sets the P-256 signing key advertised in signing_keys.
+// WithSigningKey sets the P-256 signing key advertised in keys.
 func WithSigningKey(keyID string, priv *ecdsa.PrivateKey) Option {
 	return func(o *serverOptions) {
 		o.signingKeyID = keyID
@@ -106,7 +106,7 @@ func WithSigningKey(keyID string, priv *ecdsa.PrivateKey) Option {
 }
 
 // WithSigner sets a P-256 [crypto.Signer] (such as KMS or HSM) and keyID
-// advertised in signing_keys, validating and caching its *ecdsa.PublicKey via
+// advertised in keys, validating and caching its *ecdsa.PublicKey via
 // [signing.ValidateP256Signer].
 func WithSigner(keyID string, signer crypto.Signer) Option {
 	return func(o *serverOptions) {
@@ -479,63 +479,83 @@ func buildMerchantProfileForVersion(
 	requestedCaps []string,
 ) *discovery.Profile {
 	ver := cmp.Or(strings.TrimSpace(version), schema.SpecVersion)
-	allCaps := []discovery.Capability{
+	type namedCap struct {
+		name  string
+		entry discovery.CapabilityEntry
+	}
+	allCaps := []namedCap{
 		{
-			Name:    schema.CapabilityCheckoutID,
-			Version: ver,
-			Spec:    "https://ucp.dev/" + ver + "/specification/checkout",
-			Schema:  "https://ucp.dev/" + ver + "/schemas/checkout.schema.json",
+			name: schema.CapabilityCheckoutID,
+			entry: discovery.CapabilityEntry{
+				Version: ver,
+				Spec:    "https://ucp.dev/" + ver + "/specification/checkout",
+				Schema:  "https://ucp.dev/" + ver + "/schemas/checkout.schema.json",
+			},
 		},
 		{
-			Name:    schema.CapabilityCartID,
-			Version: ver,
-			Spec:    "https://ucp.dev/" + ver + "/specification/cart",
-			Schema:  "https://ucp.dev/" + ver + "/schemas/cart.schema.json",
+			name: schema.CapabilityCartID,
+			entry: discovery.CapabilityEntry{
+				Version: ver,
+				Spec:    "https://ucp.dev/" + ver + "/specification/cart",
+				Schema:  "https://ucp.dev/" + ver + "/schemas/cart.schema.json",
+			},
 		},
 		{
-			Name:    schema.CapabilityCatalogID,
-			Version: ver,
-			Spec:    "https://ucp.dev/" + ver + "/specification/catalog",
-			Schema:  "https://ucp.dev/" + ver + "/schemas/catalog.schema.json",
+			name: schema.CapabilityCatalogID,
+			entry: discovery.CapabilityEntry{
+				Version: ver,
+				Spec:    "https://ucp.dev/" + ver + "/specification/catalog",
+				Schema:  "https://ucp.dev/" + ver + "/schemas/catalog.schema.json",
+			},
 		},
 		{
-			Name:    schema.CapabilityLocationID,
-			Version: ver,
-			Spec:    "https://ucp.dev/" + ver + "/specification/location",
-			Schema:  "https://ucp.dev/" + ver + "/schemas/location.schema.json",
+			name: schema.CapabilityLocationID,
+			entry: discovery.CapabilityEntry{
+				Version: ver,
+				Spec:    "https://ucp.dev/" + ver + "/specification/location",
+				Schema:  "https://ucp.dev/" + ver + "/schemas/location.schema.json",
+			},
 		},
 		{
-			Name:    schema.CapabilityOrderID,
-			Version: ver,
-			Spec:    "https://ucp.dev/" + ver + "/specification/order",
-			Schema:  "https://ucp.dev/" + ver + "/schemas/order.schema.json",
+			name: schema.CapabilityOrderID,
+			entry: discovery.CapabilityEntry{
+				Version: ver,
+				Spec:    "https://ucp.dev/" + ver + "/specification/order",
+				Schema:  "https://ucp.dev/" + ver + "/schemas/order.schema.json",
+			},
 		},
 		{
-			Name:    schema.DiscountExtensionID,
-			Version: ver,
-			Spec:    "https://ucp.dev/" + ver + "/specification/discount",
-			Schema:  "https://ucp.dev/" + ver + "/schemas/discount.schema.json",
-			Extends: []string{schema.CapabilityCheckoutID},
+			name: schema.DiscountExtensionID,
+			entry: discovery.CapabilityEntry{
+				Version: ver,
+				Spec:    "https://ucp.dev/" + ver + "/specification/discount",
+				Schema:  "https://ucp.dev/" + ver + "/schemas/discount.schema.json",
+				Extends: []string{schema.CapabilityCheckoutID},
+			},
 		},
 		{
-			Name:    schema.LoyaltyExtensionID,
-			Version: ver,
-			Spec:    "https://ucp.dev/" + ver + "/specification/loyalty",
-			Schema:  "https://ucp.dev/" + ver + "/schemas/loyalty.schema.json",
-			Extends: []string{schema.CapabilityCheckoutID},
+			name: schema.LoyaltyExtensionID,
+			entry: discovery.CapabilityEntry{
+				Version: ver,
+				Spec:    "https://ucp.dev/" + ver + "/specification/loyalty",
+				Schema:  "https://ucp.dev/" + ver + "/schemas/loyalty.schema.json",
+				Extends: []string{schema.CapabilityCheckoutID},
+			},
 		},
 		{
-			Name:    schema.AP2MandateExtensionID,
-			Version: ver,
-			Spec:    "https://ucp.dev/" + ver + "/specification/ap2-mandate",
-			Extends: []string{schema.CapabilityCheckoutID},
+			name: schema.AP2MandateExtensionID,
+			entry: discovery.CapabilityEntry{
+				Version: ver,
+				Spec:    "https://ucp.dev/" + ver + "/specification/ap2-mandate",
+				Extends: []string{schema.CapabilityCheckoutID},
+			},
 		},
 	}
 
-	var caps []discovery.Capability
+	caps := make(map[string][]discovery.CapabilityEntry, len(allCaps))
 	for _, c := range allCaps {
 		include := false
-		switch c.Name {
+		switch c.name {
 		case schema.CapabilityCatalogID:
 			include = handlers.Catalog != nil
 		case schema.CapabilityLocationID:
@@ -553,55 +573,67 @@ func buildMerchantProfileForVersion(
 		default:
 			// Checkout extensions
 			if capabilitiesSet {
-				include = handlers.Checkout != nil && slices.Contains(requestedCaps, c.Name)
+				include = handlers.Checkout != nil && slices.Contains(requestedCaps, c.name)
 			} else {
 				include = handlers.Checkout != nil
 			}
 		}
 		if include {
-			caps = append(caps, c)
+			caps[c.name] = []discovery.CapabilityEntry{c.entry}
 		}
 	}
 
-	prof := &discovery.Profile{
+	paymentHandlers := make(map[string][]discovery.PaymentHandlerEntry)
+	if handlers.Checkout != nil {
+		paymentHandlers["com.example.card"] = []discovery.PaymentHandlerEntry{
+			{ID: "card", Version: "1.0", Spec: "https://example.com/ucp/card"},
+		}
+		paymentHandlers[schema.AP2MandateExtensionID] = []discovery.PaymentHandlerEntry{
+			{ID: "ap2_mandate", Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/ap2-mandate"},
+		}
+	}
+
+	return &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: ver,
-			Services: map[string]discovery.ServiceEntry{
+			Services: map[string][]discovery.ServiceBinding{
 				transport.DefaultShoppingService: {
-					Version: ver,
-					Spec:    "https://ucp.dev/" + ver + "/specification/overview",
-					REST: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/" + ver + "/services/shopping/rest.openapi.json",
-						Endpoint: baseURL + "/ucp",
+					{
+						Version:   ver,
+						Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+						Transport: string(transport.TransportREST),
+						Schema:    "https://ucp.dev/" + ver + "/services/shopping/rest.openapi.json",
+						Endpoint:  baseURL + "/ucp",
 					},
-					MCP: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/" + ver + "/services/shopping/mcp.openrpc.json",
-						Endpoint: baseURL + "/mcp",
+					{
+						Version:   ver,
+						Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+						Transport: string(transport.TransportMCP),
+						Schema:    "https://ucp.dev/" + ver + "/services/shopping/mcp.openrpc.json",
+						Endpoint:  baseURL + "/mcp",
 					},
-					A2A: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/" + ver + "/services/shopping/a2a.agent.json",
-						Endpoint: baseURL + "/a2a",
+					{
+						Version:   ver,
+						Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+						Transport: string(transport.TransportA2A),
+						Schema:    "https://ucp.dev/" + ver + "/services/shopping/a2a.agent.json",
+						Endpoint:  baseURL + "/a2a",
 					},
-					Embedded: &schema.TransportBinding{
+					{
+						Version:        ver,
+						Spec:           "https://ucp.dev/" + ver + "/specification/overview",
+						Transport:      string(transport.TransportEmbedded),
 						Schema:         "https://ucp.dev/" + ver + "/services/shopping/embedded.json",
 						ContinueURL:    baseURL + "/embedded/checkout",
 						AllowedOrigins: []string{"https://agent.example"},
 					},
 				},
 			},
-			Capabilities: caps,
+			Capabilities:    caps,
+			PaymentHandlers: paymentHandlers,
 		},
-		SigningKeys: []discovery.SigningKey{jwk},
+		Keys: []discovery.SigningKey{jwk},
 	}
-	if handlers.Checkout != nil {
-		prof.Payment = &discovery.PaymentConfig{
-			Handlers: []discovery.PaymentHandlerRef{
-				{ID: "card", Name: "com.example.card", Version: "1.0"},
-				{ID: "ap2_mandate", Name: schema.AP2MandateExtensionID, Version: ver},
-			},
-		}
-	}
-	return prof
 }
 
 type promoRule struct {

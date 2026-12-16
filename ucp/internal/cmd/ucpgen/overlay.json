@@ -1,6 +1,6 @@
 {
   "types": {
-    "CapabilityMeta": {
+    "CapabilityEntry": {
       "extensible": true,
       "properties": {
         "config": {
@@ -71,6 +71,13 @@
     "Order": {
       "extensible": true
     },
+    "PaymentHandlerEntry": {
+      "properties": {
+        "config": {
+          "go_type": "json.RawMessage"
+        }
+      }
+    },
     "PaymentHandlerRef": {
       "properties": {
         "config": {
@@ -100,6 +107,13 @@
       "properties": {
         "session_risk_score": {
           "pointer": true
+        }
+      }
+    },
+    "ServiceBinding": {
+      "properties": {
+        "config": {
+          "go_type": "json.RawMessage"
         }
       }
     },

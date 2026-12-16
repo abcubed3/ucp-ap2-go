@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -253,19 +254,23 @@ func TestUCPHookSpansAndMetrics(t *testing.T) {
 	// 2. Negotiate via real negotiate.IntersectContext.
 	merchantProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion}},
+				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
 			},
 		},
 	}
 	agentProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion}},
+				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
 			},
 		},
 	}
@@ -601,16 +606,16 @@ func TestTraceHierarchyAgentProxyMerchantAP2VerifyWebhook(t *testing.T) {
 			}
 
 			proxyProf := mSrv.Profile()
-			entry := proxyProf.UCP.Services[transport.DefaultShoppingService]
-			entry.REST = &schema.TransportBinding{
-				Schema:   entry.REST.Schema,
-				Endpoint: proxyURL + "/ucp",
+			bindings := slices.Clone(proxyProf.UCP.Services[transport.DefaultShoppingService])
+			for i := range bindings {
+				switch bindings[i].Transport {
+				case "rest":
+					bindings[i].Endpoint = proxyURL + "/ucp"
+				case "mcp":
+					bindings[i].Endpoint = proxyURL + "/mcp"
+				}
 			}
-			entry.MCP = &schema.TransportBinding{
-				Schema:   entry.MCP.Schema,
-				Endpoint: proxyURL + "/mcp",
-			}
-			proxyProf.UCP.Services[transport.DefaultShoppingService] = entry
+			proxyProf.UCP.Services[transport.DefaultShoppingService] = bindings
 
 			pMux := http.NewServeMux()
 			pMux.HandleFunc("GET /.well-known/ucp", func(w http.ResponseWriter, _ *http.Request) {

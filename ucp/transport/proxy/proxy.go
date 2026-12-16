@@ -151,7 +151,7 @@ func WithVerifySignatures(opts signing.VerifyOptions) Option {
 }
 
 // WithRequireSignatures enables RFC 9421 verification against the resolved
-// UCP-Agent profile's signing_keys when true, or disables signature enforcement
+// UCP-Agent profile's keys when true, or disables signature enforcement
 // when false.
 func WithRequireSignatures(required bool) Option {
 	return func(c *Config) {

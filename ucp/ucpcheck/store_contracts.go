@@ -94,8 +94,8 @@ func RunCheckoutSessionStoreSuite(t *testing.T, factory CheckoutSessionStoreFact
 		rec := transport.CheckoutSessionRecord{
 			Session: &negotiate.NegotiatedSession{
 				Version:            schema.SpecVersion,
-				Capabilities:       []discovery.Capability{{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion}},
-				CapabilityMap:      map[string]discovery.Capability{schema.CapabilityCheckoutID: {Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion}},
+				Capabilities:       map[string][]discovery.CapabilityEntry{schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}}},
+				CapabilityMap:      map[string]discovery.CapabilityEntry{schema.CapabilityCheckoutID: {Version: schema.SpecVersion}},
 				ActiveCapabilities: []string{schema.CapabilityCheckoutID},
 				ActiveExtensions:   []string{schema.AP2MandateExtensionID},
 				AP2Locked:          true,

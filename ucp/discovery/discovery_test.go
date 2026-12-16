@@ -26,24 +26,27 @@ func sampleValidProfile(version string) Profile {
 	return Profile{
 		UCP: ProfileUCPMeta{
 			Version: version,
-			Services: map[string]ServiceEntry{
+			Services: map[string][]ServiceBinding{
 				"dev.ucp.shopping": {
-					Version: version,
-					Spec:    "https://ucp.dev/2026-08-25/specification/overview",
-					REST: &TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
-						Endpoint: "https://shop.merchant.example/ucp",
+					{
+						Version:   version,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "rest",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+						Endpoint:  "https://shop.merchant.example/ucp",
 					},
 				},
 			},
-			Capabilities: []Capability{
-				{
-					Name:    schema.CapabilityCheckoutID,
-					Version: version,
-					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
+			Capabilities: map[string][]CapabilityEntry{
+				schema.CapabilityCheckoutID: {
+					{
+						Version: version,
+						Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+						Schema:  "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
+					},
 				},
 			},
+			PaymentHandlers: map[string][]PaymentHandlerEntry{},
 		},
 	}
 }
@@ -229,12 +232,13 @@ func TestVerifyAuthorityMerchantHostAllowedWithUCPSpecURL(t *testing.T) {
 }
 
 func TestVerifyProfileAuthoritiesRejectsMissingServiceAuthority(t *testing.T) {
-	// Service lacking both Spec and any binding Schema must fail with ErrAuthorityMismatch.
+	// Service lacking both Spec and Schema must fail with ErrAuthorityMismatch.
 	missingBoth := sampleValidProfile("2026-08-25")
-	missingBoth.UCP.Services["dev.ucp.shopping"] = ServiceEntry{
-		Version: "2026-08-25",
-		REST: &TransportBinding{
-			Endpoint: "https://shop.merchant.example/ucp",
+	missingBoth.UCP.Services["dev.ucp.shopping"] = []ServiceBinding{
+		{
+			Version:   "2026-08-25",
+			Transport: "rest",
+			Endpoint:  "https://shop.merchant.example/ucp",
 		},
 	}
 	if err := VerifyProfileAuthorities(&missingBoth); !errors.Is(err, ErrAuthorityMismatch) {
@@ -243,20 +247,37 @@ func TestVerifyProfileAuthoritiesRejectsMissingServiceAuthority(t *testing.T) {
 
 	// Service with empty Spec but valid binding Schema succeeds.
 	onlySchema := sampleValidProfile("2026-08-25")
-	svc := onlySchema.UCP.Services["dev.ucp.shopping"]
-	svc.Spec = ""
-	onlySchema.UCP.Services["dev.ucp.shopping"] = svc
+	onlySchema.UCP.Services["dev.ucp.shopping"][0].Spec = ""
 	if err := VerifyProfileAuthorities(&onlySchema); err != nil {
 		t.Fatalf("VerifyProfileAuthorities(binding schema only) err = %v", err)
 	}
 
 	// Service with valid Spec and binding lacking Schema succeeds.
 	onlySpec := sampleValidProfile("2026-08-25")
-	svc2 := onlySpec.UCP.Services["dev.ucp.shopping"]
-	svc2.REST = &TransportBinding{Endpoint: "https://shop.merchant.example/ucp"}
-	onlySpec.UCP.Services["dev.ucp.shopping"] = svc2
+	onlySpec.UCP.Services["dev.ucp.shopping"][0].Schema = ""
 	if err := VerifyProfileAuthorities(&onlySpec); err != nil {
 		t.Fatalf("VerifyProfileAuthorities(service spec only) err = %v", err)
+	}
+
+	// Capability and payment_handlers authority mismatches must be rejected.
+	badCap := sampleValidProfile("2026-08-25")
+	badCap.UCP.Capabilities["dev.ucp.shopping.checkout"][0].Spec = "https://evil.example/spec"
+	if err := VerifyProfileAuthorities(&badCap); !errors.Is(err, ErrAuthorityMismatch) {
+		t.Fatalf("VerifyProfileAuthorities(bad capability authority) err = %v, want ErrAuthorityMismatch", err)
+	}
+
+	badHandlerKey := sampleValidProfile("2026-08-25")
+	badHandlerKey.UCP.PaymentHandlers["not_reverse_domain"] = []PaymentHandlerEntry{{ID: "h1", Version: "1.0"}}
+	if err := VerifyProfileAuthorities(&badHandlerKey); !errors.Is(err, ErrAuthorityMismatch) {
+		t.Fatalf("VerifyProfileAuthorities(bad payment_handlers key) err = %v, want ErrAuthorityMismatch", err)
+	}
+
+	badHandlerSpec := sampleValidProfile("2026-08-25")
+	badHandlerSpec.UCP.PaymentHandlers["com.example.card"] = []PaymentHandlerEntry{
+		{ID: "card", Version: "1.0", Spec: "https://evil.example/card"},
+	}
+	if err := VerifyProfileAuthorities(&badHandlerSpec); !errors.Is(err, ErrAuthorityMismatch) {
+		t.Fatalf("VerifyProfileAuthorities(bad payment_handlers spec) err = %v, want ErrAuthorityMismatch", err)
 	}
 }
 
@@ -425,10 +446,8 @@ func TestLoopbackURLValidationAndActionableErrors(t *testing.T) {
 
 	// VerifyProfileAuthoritiesWithOptions allows loopback endpoints/continue_url while keeping authority URLs HTTPS-only.
 	prof := sampleValidProfile("2026-08-25")
-	svc := prof.UCP.Services["dev.ucp.shopping"]
-	svc.REST.Endpoint = "http://127.0.0.1:8080/ucp"
-	svc.REST.ContinueURL = "http://localhost:8080/continue"
-	prof.UCP.Services["dev.ucp.shopping"] = svc
+	prof.UCP.Services["dev.ucp.shopping"][0].Endpoint = "http://127.0.0.1:8080/ucp"
+	prof.UCP.Services["dev.ucp.shopping"][0].ContinueURL = "http://localhost:8080/continue"
 
 	if err := VerifyProfileAuthorities(&prof); !errors.Is(err, ErrInsecureScheme) {
 		t.Fatalf("VerifyProfileAuthorities(loopback endpoint) err = %v, want ErrInsecureScheme", err)
@@ -436,8 +455,7 @@ func TestLoopbackURLValidationAndActionableErrors(t *testing.T) {
 	if err := VerifyProfileAuthoritiesWithOptions(&prof, loopbackOpts); err != nil {
 		t.Fatalf("VerifyProfileAuthoritiesWithOptions(loopback) err = %v", err)
 	}
-	svc.Spec = "http://localhost:8080/spec"
-	prof.UCP.Services["dev.ucp.shopping"] = svc
+	prof.UCP.Services["dev.ucp.shopping"][0].Spec = "http://localhost:8080/spec"
 	if err := VerifyProfileAuthoritiesWithOptions(&prof, loopbackOpts); !errors.Is(err, ErrAuthorityMismatch) {
 		t.Fatalf("VerifyProfileAuthoritiesWithOptions(http spec) err = %v, want ErrAuthorityMismatch", err)
 	}
@@ -521,9 +539,7 @@ func TestFetcherLoopbackAndTelemetrySpanPropagation(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Cache-Control", "max-age=60")
 			prof := sampleValidProfile("2026-08-25")
-			svc := prof.UCP.Services["dev.ucp.shopping"]
-			svc.REST.Endpoint = loopbackBase + "/ucp"
-			prof.UCP.Services["dev.ucp.shopping"] = svc
+			prof.UCP.Services["dev.ucp.shopping"][0].Endpoint = loopbackBase + "/ucp"
 			_ = json.NewEncoder(w).Encode(prof)
 		}))
 
@@ -856,34 +872,59 @@ func TestFetchProfileSchemaValidation(t *testing.T) {
 			"version": "2026-08-25",
 			"x_ucp_ext": {"flag": true},
 			"services": {
-				"dev.ucp.shopping": {
-					"version": "2026-08-25",
-					"spec": "https://ucp.dev/2026-08-25/specification/overview",
-					"rest": {
+				"dev.ucp.shopping": [
+					{
+						"version": "2026-08-25",
+						"spec": "https://ucp.dev/2026-08-25/specification/overview",
+						"transport": "rest",
 						"schema": "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
 						"endpoint": "https://shop.merchant.example/ucp"
+					},
+					{
+						"version": "2026-08-25",
+						"spec": "https://ucp.dev/2026-08-25/specification/overview",
+						"transport": "mcp",
+						"schema": "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
+						"endpoint": "https://shop.merchant.example/mcp"
 					}
-				}
+				]
 			},
-			"capabilities": [
-				{
-					"name": "dev.ucp.shopping.checkout",
-					"version": "2026-08-25",
-					"spec": "https://ucp.dev/2026-08-25/specification/checkout",
-					"schema": "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
-					"x_cap_ext": "ok"
-				}
-			]
+			"capabilities": {
+				"dev.ucp.shopping.checkout": [
+					{
+						"version": "2026-08-25",
+						"spec": "https://ucp.dev/2026-08-25/specification/checkout",
+						"schema": "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
+						"x_cap_ext": "ok"
+					}
+				]
+			},
+			"payment_handlers": {
+				"com.example.pay": [
+					{
+						"id": "h1",
+						"version": "1",
+						"spec": "https://example.com/ucp/pay",
+						"config": {"mode": "test"}
+					}
+				]
+			},
+			"map_order": {
+				"payment_handlers": ["com.example.pay"]
+			}
 		},
-		"signing_keys": [
+		"keys": [
 			{"kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256", "x": "abc", "y": "def"}
 		],
-		"payment": {
-			"handlers": [
-				{"id": "h1", "name": "com.example.pay", "version": "1", "config": {"mode": "test"}}
-			]
-		},
 		"x_top_ext": "allowed"
+	}`
+
+	validEmptyHandlers := `{
+		"ucp": {
+			"version": "2026-08-25",
+			"services": {},
+			"payment_handlers": {}
+		}
 	}`
 
 	invalidPayloads := []struct {
@@ -891,71 +932,94 @@ func TestFetchProfileSchemaValidation(t *testing.T) {
 		body string
 	}{
 		{
-			name: "ServiceEntry unknown field",
+			name: "missing payment_handlers",
 			body: `{
 				"ucp": {
 					"version": "2026-08-25",
-					"services": {
-						"dev.ucp.shopping": {
-							"version": "2026-08-25",
-							"spec": "https://ucp.dev/2026-08-25/specification/overview",
-							"unexpected_service_key": true
-						}
-					}
+					"services": {}
 				}
 			}`,
 		},
 		{
-			name: "TransportBinding unknown field",
+			name: "legacy signing_keys rejected",
+			body: `{
+				"ucp": {
+					"version": "2026-08-25",
+					"services": {},
+					"payment_handlers": {}
+				},
+				"signing_keys": [
+					{"kty": "EC", "kid": "k1"}
+				]
+			}`,
+		},
+		{
+			name: "ServiceBinding unknown field",
 			body: `{
 				"ucp": {
 					"version": "2026-08-25",
 					"services": {
-						"dev.ucp.shopping": {
-							"version": "2026-08-25",
-							"spec": "https://ucp.dev/2026-08-25/specification/overview",
-							"rest": {
-								"endpoint": "https://shop.merchant.example/ucp",
-								"unexpected_binding_key": "bad"
+						"dev.ucp.shopping": [
+							{
+								"version": "2026-08-25",
+								"transport": "rest",
+								"spec": "https://ucp.dev/2026-08-25/specification/overview",
+								"unexpected_service_key": true
 							}
-						}
-					}
+						]
+					},
+					"payment_handlers": {}
+				}
+			}`,
+		},
+		{
+			name: "ServiceBinding invalid transport",
+			body: `{
+				"ucp": {
+					"version": "2026-08-25",
+					"services": {
+						"dev.ucp.shopping": [
+							{
+								"version": "2026-08-25",
+								"transport": "soap",
+								"spec": "https://ucp.dev/2026-08-25/specification/overview"
+							}
+						]
+					},
+					"payment_handlers": {}
 				}
 			}`,
 		},
 		{
 			name: "SigningKey unknown field",
 			body: `{
-				"ucp": {"version": "2026-08-25"},
-				"signing_keys": [
+				"ucp": {
+					"version": "2026-08-25",
+					"services": {},
+					"payment_handlers": {}
+				},
+				"keys": [
 					{"kty": "EC", "kid": "k1", "unexpected_key_field": "bad"}
 				]
 			}`,
 		},
 		{
-			name: "PaymentConfig unknown field",
+			name: "PaymentHandlerEntry unknown field",
 			body: `{
-				"ucp": {"version": "2026-08-25"},
-				"payment": {
-					"handlers": [],
-					"unexpected_payment_field": 123
-				}
-			}`,
-		},
-		{
-			name: "PaymentHandlerRef unknown field",
-			body: `{
-				"ucp": {"version": "2026-08-25"},
-				"payment": {
-					"handlers": [
-						{"id": "h1", "name": "com.example.pay", "unexpected_handler_field": true}
-					]
+				"ucp": {
+					"version": "2026-08-25",
+					"services": {},
+					"payment_handlers": {
+						"com.example.pay": [
+							{"id": "h1", "version": "1", "unexpected_handler_field": true}
+						]
+					}
 				}
 			}`,
 		},
 		{
 			name: "unregistered UCP version fails closed",
-			body: `{"ucp": {"version": "2099-01-01"}}`,
+			body: `{"ucp": {"version": "2099-01-01", "services": {}, "payment_handlers": {}}}`,
 		},
 	}
 
@@ -974,6 +1038,13 @@ func TestFetchProfileSchemaValidation(t *testing.T) {
 	}
 	if _, err := fValid.FetchProfileURL(t.Context(), "https://agent.example/profiles/agent.json"); err != nil {
 		t.Fatalf("FetchProfileURL(valid with extensions) err = %v", err)
+	}
+
+	// Valid profile with empty services and empty payment_handlers succeeds.
+	currentBody.Store(validEmptyHandlers)
+	fEmpty := NewFetcher(WithHTTPClient(srv.Client()))
+	if _, err := fEmpty.FetchProfile(t.Context(), "https://merchant-empty.example"); err != nil {
+		t.Fatalf("FetchProfile(empty payment_handlers) err = %v", err)
 	}
 
 	for _, tc := range invalidPayloads {
@@ -1004,7 +1075,7 @@ func TestFetchProfileSchemaValidation(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Register(2026-11-15): %v", err)
 	}
-	currentBody.Store(`{"ucp": {"version": "2026-11-15"}}`)
+	currentBody.Store(`{"ucp": {"version": "2026-11-15", "services": {}, "payment_handlers": {}}}`)
 	fCustom := NewFetcher(WithHTTPClient(srv.Client()), WithSpecRegistry(customReg))
 	prof, err := fCustom.FetchProfileURL(t.Context(), "https://agent.example/profiles/v2.json")
 	if err != nil {
@@ -1269,4 +1340,42 @@ func TestProfileCacheMaxAgeOverflowAndPinningBoundedSynctest(t *testing.T) {
 			t.Fatalf("zeroHits with max-age=0 = %d, want 2 (immediate revalidation)", got)
 		}
 	})
+}
+
+func TestCloneProfileDeepCopy(t *testing.T) {
+	orig := sampleValidProfile("2026-08-25")
+	orig.Keys = []SigningKey{{Kty: "EC", Crv: "P-256", Kid: "k1"}}
+	orig.UCP.Services["dev.ucp.shopping"][0].AllowedOrigins = []string{"https://agent.example"}
+	orig.UCP.Services["dev.ucp.shopping"][0].Config = json.RawMessage(`{"a":1}`)
+	orig.UCP.Capabilities["dev.ucp.shopping.checkout"][0].Extends = []string{"dev.ucp.shopping.base"}
+	orig.UCP.Capabilities["dev.ucp.shopping.checkout"][0].Config = json.RawMessage(`{"b":2}`)
+	orig.UCP.Capabilities["dev.ucp.shopping.checkout"][0].Extensions = map[string]json.RawMessage{"com.vendor.x": json.RawMessage(`"v"`)}
+	orig.UCP.PaymentHandlers = map[string][]PaymentHandlerEntry{
+		"com.example.card": {{ID: "card", Version: "1.0", Config: json.RawMessage(`{"c":3}`)}},
+	}
+	orig.UCP.MapOrder = map[string][]string{"payment_handlers": {"com.example.card"}}
+
+	cloned := CloneProfile(&orig)
+	if cloned == nil {
+		t.Fatal("CloneProfile returned nil")
+	}
+	cloned.Keys[0].Kid = "mutated"
+	cloned.UCP.Services["dev.ucp.shopping"][0].AllowedOrigins[0] = "https://mutated.example"
+	cloned.UCP.Services["dev.ucp.shopping"][0].Config[0] = 'X'
+	cloned.UCP.Capabilities["dev.ucp.shopping.checkout"][0].Extends[0] = "mutated"
+	cloned.UCP.Capabilities["dev.ucp.shopping.checkout"][0].Config[0] = 'X'
+	cloned.UCP.Capabilities["dev.ucp.shopping.checkout"][0].Extensions["com.vendor.x"] = json.RawMessage(`"mutated"`)
+	cloned.UCP.PaymentHandlers["com.example.card"][0].Config[0] = 'X'
+	cloned.UCP.MapOrder["payment_handlers"][0] = "mutated"
+
+	if orig.Keys[0].Kid != "k1" ||
+		orig.UCP.Services["dev.ucp.shopping"][0].AllowedOrigins[0] != "https://agent.example" ||
+		string(orig.UCP.Services["dev.ucp.shopping"][0].Config) != `{"a":1}` ||
+		orig.UCP.Capabilities["dev.ucp.shopping.checkout"][0].Extends[0] != "dev.ucp.shopping.base" ||
+		string(orig.UCP.Capabilities["dev.ucp.shopping.checkout"][0].Config) != `{"b":2}` ||
+		string(orig.UCP.Capabilities["dev.ucp.shopping.checkout"][0].Extensions["com.vendor.x"]) != `"v"` ||
+		string(orig.UCP.PaymentHandlers["com.example.card"][0].Config) != `{"c":3}` ||
+		orig.UCP.MapOrder["payment_handlers"][0] != "com.example.card" {
+		t.Fatalf("CloneProfile mutation leaked into original: %+v", orig)
+	}
 }

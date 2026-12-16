@@ -11,27 +11,29 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 )
 
-func makeProfile(caps ...discovery.Capability) *discovery.Profile {
+func makeProfile(caps map[string][]discovery.CapabilityEntry) *discovery.Profile {
 	return &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version:      schema.SpecVersion,
-			Capabilities: caps,
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			Capabilities:    caps,
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
 	}
 }
 
 func TestServerSelectsIntersection(t *testing.T) {
-	merchant := makeProfile(
-		discovery.Capability{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-		discovery.Capability{Name: schema.CapabilityCartID, Version: schema.SpecVersion},
-		discovery.Capability{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion},
-		discovery.Capability{Name: schema.DiscountExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
-	)
-	agent := makeProfile(
-		discovery.Capability{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-		discovery.Capability{Name: schema.DiscountExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
-		discovery.Capability{Name: "com.agent.unsupported", Version: schema.SpecVersion},
-	)
+	merchant := makeProfile(map[string][]discovery.CapabilityEntry{
+		schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
+		schema.CapabilityCartID:     {{Version: schema.SpecVersion}},
+		schema.CapabilityCatalogID:  {{Version: schema.SpecVersion}},
+		schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
+	})
+	agent := makeProfile(map[string][]discovery.CapabilityEntry{
+		schema.CapabilityCheckoutID:   {{Version: schema.SpecVersion}},
+		schema.DiscountExtensionID:    {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
+		"com.agent.unsupported":       {{Version: schema.SpecVersion}},
+	})
 
 	sess, err := Intersect(merchant, agent)
 	if err != nil {
@@ -52,28 +54,20 @@ func TestServerSelectsIntersection(t *testing.T) {
 func TestMultiParentExtensionDAGAndCycleRejection(t *testing.T) {
 	const loyaltyDiscountExt = "dev.ucp.shopping.loyalty_discount"
 
-	merchant := makeProfile(
-		discovery.Capability{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-		discovery.Capability{Name: schema.LoyaltyExtensionID, Version: schema.SpecVersion},
-		discovery.Capability{
-			Name:    schema.DiscountExtensionID,
-			Version: schema.SpecVersion,
-			Extends: []string{schema.CapabilityCheckoutID},
-		},
-		discovery.Capability{
-			Name:    loyaltyDiscountExt,
-			Version: schema.SpecVersion,
-			Extends: []string{schema.CapabilityCheckoutID, schema.LoyaltyExtensionID},
-		},
-	)
+	merchant := makeProfile(map[string][]discovery.CapabilityEntry{
+		schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
+		schema.LoyaltyExtensionID:   {{Version: schema.SpecVersion}},
+		schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
+		loyaltyDiscountExt:        {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID, schema.LoyaltyExtensionID}}},
+	})
 
 	t.Run("all parents active activates multi-parent extension", func(t *testing.T) {
-		agent := makeProfile(
-			discovery.Capability{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-			discovery.Capability{Name: schema.LoyaltyExtensionID, Version: schema.SpecVersion},
-			discovery.Capability{Name: schema.DiscountExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
-			discovery.Capability{Name: loyaltyDiscountExt, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID, schema.LoyaltyExtensionID}},
-		)
+		agent := makeProfile(map[string][]discovery.CapabilityEntry{
+			schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
+			schema.LoyaltyExtensionID:   {{Version: schema.SpecVersion}},
+			schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
+			loyaltyDiscountExt:        {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID, schema.LoyaltyExtensionID}}},
+		})
 		sess, err := Intersect(merchant, agent)
 		if err != nil {
 			t.Fatalf("Intersect() err = %v", err)
@@ -84,11 +78,11 @@ func TestMultiParentExtensionDAGAndCycleRejection(t *testing.T) {
 	})
 
 	t.Run("missing one parent deactivates multi-parent extension transitively", func(t *testing.T) {
-		agent := makeProfile(
-			discovery.Capability{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-			discovery.Capability{Name: schema.DiscountExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
-			discovery.Capability{Name: loyaltyDiscountExt, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID, schema.LoyaltyExtensionID}},
-		)
+		agent := makeProfile(map[string][]discovery.CapabilityEntry{
+			schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
+			schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
+			loyaltyDiscountExt:        {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID, schema.LoyaltyExtensionID}}},
+		})
 		sess, err := Intersect(merchant, agent)
 		if err != nil {
 			t.Fatalf("Intersect() err = %v", err)
@@ -102,14 +96,14 @@ func TestMultiParentExtensionDAGAndCycleRejection(t *testing.T) {
 	})
 
 	t.Run("cyclic extends graph rejected", func(t *testing.T) {
-		cyclicMerchant := makeProfile(
-			discovery.Capability{Name: "dev.ucp.ext.a", Version: schema.SpecVersion, Extends: []string{"dev.ucp.ext.b"}},
-			discovery.Capability{Name: "dev.ucp.ext.b", Version: schema.SpecVersion, Extends: []string{"dev.ucp.ext.a"}},
-		)
-		agent := makeProfile(
-			discovery.Capability{Name: "dev.ucp.ext.a", Version: schema.SpecVersion},
-			discovery.Capability{Name: "dev.ucp.ext.b", Version: schema.SpecVersion},
-		)
+		cyclicMerchant := makeProfile(map[string][]discovery.CapabilityEntry{
+			"dev.ucp.ext.a": {{Version: schema.SpecVersion, Extends: []string{"dev.ucp.ext.b"}}},
+			"dev.ucp.ext.b": {{Version: schema.SpecVersion, Extends: []string{"dev.ucp.ext.a"}}},
+		})
+		agent := makeProfile(map[string][]discovery.CapabilityEntry{
+			"dev.ucp.ext.a": {{Version: schema.SpecVersion}},
+			"dev.ucp.ext.b": {{Version: schema.SpecVersion}},
+		})
 		if _, err := Intersect(cyclicMerchant, agent); !errors.Is(err, ErrExtensionCycle) {
 			t.Fatalf("Intersect(cyclic) err = %v, want ErrExtensionCycle", err)
 		}
@@ -117,17 +111,17 @@ func TestMultiParentExtensionDAGAndCycleRejection(t *testing.T) {
 }
 
 func TestAP2SessionSecurityLock(t *testing.T) {
-	merchant := makeProfile(
-		discovery.Capability{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-		discovery.Capability{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion},
-	)
-	agentWithAP2 := makeProfile(
-		discovery.Capability{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-		discovery.Capability{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion},
-	)
-	agentWithoutAP2 := makeProfile(
-		discovery.Capability{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-	)
+	merchant := makeProfile(map[string][]discovery.CapabilityEntry{
+		schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion}},
+		schema.AP2MandateExtensionID: {{Version: schema.SpecVersion}},
+	})
+	agentWithAP2 := makeProfile(map[string][]discovery.CapabilityEntry{
+		schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion}},
+		schema.AP2MandateExtensionID: {{Version: schema.SpecVersion}},
+	})
+	agentWithoutAP2 := makeProfile(map[string][]discovery.CapabilityEntry{
+		schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
+	})
 
 	prev, err := Intersect(merchant, agentWithAP2)
 	if err != nil {
@@ -191,22 +185,28 @@ func TestIntersectMultiContextCapabilityKeyAndExtends(t *testing.T) {
 
 	srvNew := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: vNew,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: vNew},
+			Version:  vNew,
+			Services: map[string][]discovery.ServiceBinding{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: vNew}},
 				// Extension shares version vNew and falls back across versions if parent is vOld.
-				{Name: schema.DiscountExtensionID, Version: vNew, Extends: []string{schema.CapabilityCheckoutID}},
-				{Name: schema.LoyaltyExtensionID, Version: vOld, Extends: []string{schema.CapabilityCheckoutID}},
+				schema.DiscountExtensionID: {{Version: vNew, Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.LoyaltyExtensionID:  {{Version: vOld, Extends: []string{schema.CapabilityCheckoutID}}},
+			},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{
+				"com.example.card": {{ID: "card", Version: vNew}},
 			},
 		},
 	}
 	srvOld := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: vOld,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: vOld},
-				{Name: schema.DiscountExtensionID, Version: vOld, Extends: []string{schema.CapabilityCheckoutID}},
+			Version:  vOld,
+			Services: map[string][]discovery.ServiceBinding{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: vOld}},
+				schema.DiscountExtensionID:  {{Version: vOld, Extends: []string{schema.CapabilityCheckoutID}}},
 			},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
 	}
 
@@ -214,14 +214,17 @@ func TestIntersectMultiContextCapabilityKeyAndExtends(t *testing.T) {
 	// CapabilityKey{Name, Version} must prevent map key collisions.
 	agentMulti := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: vOld,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: vNew},
-				{Name: schema.CapabilityCheckoutID, Version: vOld},
-				{Name: schema.DiscountExtensionID, Version: vNew, Extends: []string{schema.CapabilityCheckoutID}},
-				{Name: schema.DiscountExtensionID, Version: vOld, Extends: []string{schema.CapabilityCheckoutID}},
-				{Name: schema.LoyaltyExtensionID, Version: vOld, Extends: []string{schema.CapabilityCheckoutID}},
+			Version:  vOld,
+			Services: map[string][]discovery.ServiceBinding{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: vNew}, {Version: vOld}},
+				schema.DiscountExtensionID: {
+					{Version: vNew, Extends: []string{schema.CapabilityCheckoutID}},
+					{Version: vOld, Extends: []string{schema.CapabilityCheckoutID}},
+				},
+				schema.LoyaltyExtensionID: {{Version: vOld, Extends: []string{schema.CapabilityCheckoutID}}},
 			},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
 	}
 
@@ -270,6 +273,10 @@ func TestIntersectMultiContextCapabilityKeyAndExtends(t *testing.T) {
 	if !sessNew.HasCapability(schema.LoyaltyExtensionID) {
 		t.Fatalf("expected loyalty extension via cross-version parent resolution: %+v", sessNew.Capabilities)
 	}
+	ucpMeta := sessNew.ToUCPMeta("sess_meta_1")
+	if ucpMeta == nil || ucpMeta.SessionID != "sess_meta_1" || len(ucpMeta.Capabilities[schema.DiscountExtensionID]) != 1 || len(ucpMeta.PaymentHandlers["com.example.card"]) != 1 {
+		t.Fatalf("unexpected ToUCPMeta output: %+v", ucpMeta)
+	}
 
 	// 3. Unsupported requested version fails with ErrVersionMismatch.
 	if _, err := IntersectMultiContext(
@@ -286,12 +293,12 @@ func TestEnforceSessionLockStrict(t *testing.T) {
 	ap2Sess := &NegotiatedSession{
 		Version:       schema.SpecVersion,
 		AP2Locked:     true,
-		CapabilityMap: map[string]discovery.Capability{schema.AP2MandateExtensionID: {Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion}},
+		CapabilityMap: map[string]discovery.CapabilityEntry{schema.AP2MandateExtensionID: {Version: schema.SpecVersion}},
 	}
 	noAP2Sess := &NegotiatedSession{
 		Version:       schema.SpecVersion,
 		AP2Locked:     false,
-		CapabilityMap: map[string]discovery.Capability{schema.CapabilityCheckoutID: {Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion}},
+		CapabilityMap: map[string]discovery.CapabilityEntry{schema.CapabilityCheckoutID: {Version: schema.SpecVersion}},
 	}
 
 	// Unknown prior state with AP2-capable current session must fail closed with ErrAP2SessionStateUnknown.

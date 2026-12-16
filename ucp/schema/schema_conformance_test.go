@@ -94,36 +94,55 @@ func TestSchemaDraft202012Conformance(t *testing.T) {
 	profile := schema.Profile{
 		UCP: schema.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Services: map[string]schema.ServiceEntry{
+			Services: map[string][]schema.ServiceBinding{
 				"dev.ucp.shopping": {
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/overview",
-					REST: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
-						Endpoint: "https://shop.example.com/ucp",
+					{
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "rest",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+						Endpoint:  "https://shop.example.com/ucp",
 					},
-					MCP: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
-						Endpoint: "https://shop.example.com/mcp",
+					{
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "mcp",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
+						Endpoint:  "https://shop.example.com/mcp",
 					},
 				},
 			},
-			Capabilities: []schema.CapabilityMeta{
-				{
-					Name:    schema.CapabilityCheckoutID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
+			Capabilities: map[string][]schema.CapabilityEntry{
+				schema.CapabilityCheckoutID: {
+					{
+						Version: schema.SpecVersion,
+						Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+						Schema:  "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json",
+					},
 				},
-				{
-					Name:    schema.DiscountExtensionID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/discount",
-					Extends: []string{schema.CapabilityCheckoutID},
+				schema.DiscountExtensionID: {
+					{
+						Version: schema.SpecVersion,
+						Spec:    "https://ucp.dev/2026-08-25/specification/discount",
+						Extends: []string{schema.CapabilityCheckoutID},
+					},
 				},
+			},
+			PaymentHandlers: map[string][]schema.PaymentHandlerEntry{
+				"com.example.card": {
+					{
+						ID:      "card",
+						Version: schema.SpecVersion,
+						Spec:    "https://example.com/ucp/card",
+						Schema:  "https://example.com/ucp/card/schema.json",
+					},
+				},
+			},
+			MapOrder: map[string][]string{
+				"payment_handlers": {"com.example.card"},
 			},
 		},
-		SigningKeys: []schema.SigningKey{
+		Keys: []schema.SigningKey{
 			{Kty: "EC", Crv: "P-256", Kid: "key-1", Use: "sig", Alg: "ES256", X: "abc", Y: "def"},
 		},
 	}
@@ -904,7 +923,7 @@ func TestAllSchemaTypesJSONRoundTripAndErrors(t *testing.T) {
 		{"PaymentInstrument", func() any { return &schema.PaymentInstrument{} }},
 		{"RiskSignals", func() any { return &schema.RiskSignals{} }},
 		{"UpdateCheckoutRequest", func() any { return &schema.UpdateCheckoutRequest{} }},
-		{"CapabilityMeta", func() any { return &schema.CapabilityMeta{} }},
+		{"CapabilityEntry", func() any { return &schema.CapabilityEntry{} }},
 		{"LineItem", func() any { return &schema.LineItem{} }},
 		{"UCPMeta", func() any { return &schema.UCPMeta{} }},
 		{"DiscountsExtension", func() any { return &schema.DiscountsExtension{} }},
@@ -963,10 +982,11 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 		(*schema.RiskSignals)(nil),
 		(*schema.UpdateCheckoutRequest)(nil),
 		(*schema.AppliedDiscount)(nil),
-		(*schema.CapabilityMeta)(nil),
+		(*schema.CapabilityEntry)(nil),
 		(*schema.LineItem)(nil),
 		(*schema.LineItemInput)(nil),
 		(*schema.Money)(nil),
+		(*schema.PaymentHandlerEntry)(nil),
 		(*schema.PaymentHandlerRef)(nil),
 		(*schema.PostalAddress)(nil),
 		(*schema.Total)(nil),
@@ -983,12 +1003,10 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 		(*schema.LoyaltyExtension)(nil),
 		(*schema.LoyaltyRedemption)(nil),
 		(*schema.Order)(nil),
-		(*schema.PaymentConfig)(nil),
 		(*schema.Profile)(nil),
 		(*schema.ProfileUCPMeta)(nil),
-		(*schema.ServiceEntry)(nil),
+		(*schema.ServiceBinding)(nil),
 		(*schema.SigningKey)(nil),
-		(*schema.TransportBinding)(nil),
 	}
 	for _, nv := range nilValidators {
 		if err := nv.Validate(); err == nil {
@@ -1005,7 +1023,7 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 	badLineItem := schema.LineItem{}
 	badLineItemIn := schema.LineItemInput{UnitPrice: &badMoney}
 	badTotal := schema.Total{Type: "bogus"}
-	badUCP := schema.UCPMeta{Capabilities: []schema.CapabilityMeta{{Name: "x"}}, Extensions: badExt}
+	badUCP := schema.UCPMeta{Capabilities: map[string][]schema.CapabilityEntry{"x": {{}}}, MapOrder: map[string][]string{"services": {""}}, Extensions: badExt}
 	badDisc := &schema.DiscountsExtension{Codes: []string{""}, Applied: []schema.AppliedDiscount{{Amount: -1, Method: "bad", Allocations: []schema.DiscountAllocation{{Target: "bad", Amount: -1}}}}}
 	badLoy := &schema.LoyaltyExtension{PointsEarned: -1, Account: &schema.LoyaltyAccount{PointsBalance: -1, CurrencyValue: &badMoney}, Redemptions: []schema.LoyaltyRedemption{{Status: "bad", DiscountAmount: &badMoney}}}
 	badFul := &schema.Fulfillment{Methods: []string{"teleport"}, Options: []schema.FulfillmentOption{{Cost: badMoney}}, Destination: &schema.PostalAddress{Country: "U"}, Extensions: badExt}
@@ -1028,8 +1046,8 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 		{"Total bad enum", &badTotal},
 		{"LineItemInput", &badLineItemIn},
 		{"LineItem", &schema.LineItem{UnitPrice: badMoney, TotalPrice: badMoney, Extensions: badExt}},
-		{"CapabilityMeta empty", &schema.CapabilityMeta{Extends: []string{"ab"}, Extensions: badExt}},
-		{"CapabilityMeta minLen+pattern", &schema.CapabilityMeta{Name: "ab", Version: "1"}},
+		{"CapabilityEntry empty", &schema.CapabilityEntry{Extends: []string{"ab"}, Extensions: badExt}},
+		{"CapabilityEntry bad spec", &schema.CapabilityEntry{Version: "1", Spec: "not-a-uri"}},
 		{"UCPMeta", &badUCP},
 		{"AppliedDiscount", &schema.AppliedDiscount{Amount: -1, Method: "bad", Allocations: []schema.DiscountAllocation{{}}}},
 		{"DiscountAllocation", &schema.DiscountAllocation{Target: "bad", Amount: -1}},
@@ -1069,10 +1087,11 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 		{"Order", badOrder},
 		{"Order short currency", &schema.Order{ID: "1", Status: "confirmed", Currency: "U"}},
 		{"Order empty", &schema.Order{}},
-		{"PaymentConfig", &schema.PaymentConfig{Handlers: []schema.PaymentHandlerRef{{}}}},
-		{"Profile", &schema.Profile{SigningKeys: []schema.SigningKey{{}}, Payment: &schema.PaymentConfig{Handlers: []schema.PaymentHandlerRef{{}}}, Extensions: badExt}},
-		{"ProfileUCPMeta", &schema.ProfileUCPMeta{Services: map[string]schema.ServiceEntry{"s": {}}, Capabilities: []schema.CapabilityMeta{{}}, Extensions: badExt}},
-		{"ServiceEntry", &schema.ServiceEntry{REST: &schema.TransportBinding{AllowedOrigins: []string{""}}, MCP: &schema.TransportBinding{AllowedOrigins: []string{""}}, A2A: &schema.TransportBinding{AllowedOrigins: []string{""}}, Embedded: &schema.TransportBinding{AllowedOrigins: []string{""}}}},
+		{"PaymentHandlerEntry", &schema.PaymentHandlerEntry{}},
+		{"Profile", &schema.Profile{Keys: []schema.SigningKey{{}}, Extensions: badExt}},
+		{"ProfileUCPMeta missing required maps", &schema.ProfileUCPMeta{Version: schema.SpecVersion}},
+		{"ProfileUCPMeta nested errors", &schema.ProfileUCPMeta{Services: map[string][]schema.ServiceBinding{"s": {{AllowedOrigins: []string{""}}}}, Capabilities: map[string][]schema.CapabilityEntry{"c": {{}}}, PaymentHandlers: map[string][]schema.PaymentHandlerEntry{"h": {{}}}, MapOrder: map[string][]string{"services": {""}}, Extensions: badExt}},
+		{"ServiceBinding", &schema.ServiceBinding{Transport: "bogus", AllowedOrigins: []string{""}}},
 		{"SigningKey bad kty", &schema.SigningKey{Kty: "BAD"}},
 	}
 
@@ -1090,7 +1109,12 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 		&schema.CheckoutMessage{Type: "info", Code: "ok", Severity: "recoverable", Message: "hi"},
 		&schema.CatalogSearchResponse{Items: []schema.CatalogItem{{ID: "i", Title: "t", Price: schema.Money{Amount: 100, Currency: "USD"}}}, Total: 1},
 		&schema.LocationSearchResponse{Locations: []schema.Location{{ID: "l", Name: "n", Address: schema.PostalAddress{Country: "US"}}}},
-		&schema.PaymentConfig{Handlers: []schema.PaymentHandlerRef{{ID: "h", Name: "n"}}},
+		&schema.PaymentHandlerEntry{ID: "h", Version: "1.0"},
+		&schema.ProfileUCPMeta{
+			Version:         schema.SpecVersion,
+			Services:        map[string][]schema.ServiceBinding{},
+			PaymentHandlers: map[string][]schema.PaymentHandlerEntry{},
+		},
 	}
 	for _, vi := range validInstances {
 		if err := vi.Validate(); err != nil {
@@ -1110,13 +1134,14 @@ func TestUCPMetaServicesRoundTripAndValidation(t *testing.T) {
 		Version:   schema.SpecVersion,
 		Profile:   "https://merchant.example.com/.well-known/ucp",
 		SessionID: "sess_123",
-		Services: map[string]schema.ServiceEntry{
+		Services: map[string][]schema.ServiceBinding{
 			"dev.ucp.shopping": {
-				Version: schema.SpecVersion,
-				Spec:    "https://ucp.dev/2026-08-25/specification/overview",
-				REST: &schema.TransportBinding{
-					Schema:   "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
-					Endpoint: "https://merchant.example.com/ucp",
+				{
+					Version:   schema.SpecVersion,
+					Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+					Transport: "rest",
+					Schema:    "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+					Endpoint:  "https://merchant.example.com/ucp",
 				},
 			},
 		},
@@ -1137,12 +1162,12 @@ func TestUCPMetaServicesRoundTripAndValidation(t *testing.T) {
 	if err := decoded.Validate(); err != nil {
 		t.Fatalf("decoded UCPMeta.Validate(): %v", err)
 	}
-	svc, ok := decoded.Services["dev.ucp.shopping"]
-	if !ok {
+	svcs, ok := decoded.Services["dev.ucp.shopping"]
+	if !ok || len(svcs) != 1 {
 		t.Fatalf("decoded UCPMeta missing Services[dev.ucp.shopping]: %+v", decoded.Services)
 	}
-	if svc.Version != schema.SpecVersion || svc.REST == nil || svc.REST.Endpoint != "https://merchant.example.com/ucp" {
-		t.Fatalf("unexpected decoded ServiceEntry: %+v", svc)
+	if svcs[0].Version != schema.SpecVersion || svcs[0].Transport != "rest" || svcs[0].Endpoint != "https://merchant.example.com/ucp" {
+		t.Fatalf("unexpected decoded ServiceBinding: %+v", svcs[0])
 	}
 	if _, leaked := decoded.Extensions["services"]; leaked {
 		t.Fatalf("services leaked into UCPMeta.Extensions: %+v", decoded.Extensions)
@@ -1151,18 +1176,21 @@ func TestUCPMetaServicesRoundTripAndValidation(t *testing.T) {
 		t.Fatalf("expected extension com.vendor.trace preserved, got %s", decoded.Extensions["com.vendor.trace"])
 	}
 
-	// Invalid ServiceEntry inside UCPMeta.Services must fail Validate().
+	// Invalid ServiceBinding inside UCPMeta.Services must fail Validate().
 	badMeta := schema.UCPMeta{
 		Version: schema.SpecVersion,
-		Services: map[string]schema.ServiceEntry{
+		Services: map[string][]schema.ServiceBinding{
 			"dev.ucp.shopping": {
-				Version: schema.SpecVersion,
-				Spec:    "not-a-uri",
+				{
+					Version:   schema.SpecVersion,
+					Transport: "rest",
+					Spec:      "not-a-uri",
+				},
 			},
 		},
 	}
 	if err := badMeta.Validate(); err == nil {
-		t.Fatal("expected UCPMeta.Validate() error for invalid ServiceEntry.Spec URI")
+		t.Fatal("expected UCPMeta.Validate() error for invalid ServiceBinding.Spec URI")
 	}
 }
 
@@ -1184,8 +1212,8 @@ func TestValidateStringFormats(t *testing.T) {
 				want: "invalid uri",
 			},
 			{
-				name: "TransportBinding invalid endpoint uri",
-				v:    &schema.TransportBinding{Endpoint: "/relative/path"},
+				name: "ServiceBinding invalid endpoint uri",
+				v:    &schema.ServiceBinding{Version: schema.SpecVersion, Transport: "rest", Endpoint: "/relative/path"},
 				want: "invalid uri",
 			},
 			{

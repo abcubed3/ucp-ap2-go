@@ -34,7 +34,7 @@ sequenceDiagram
 
     Buyer->>Agent: Sign OpenCheckout + OpenPayment Mandates (cnf = Agent key)
     Agent->>Edge: GET /.well-known/ucp
-    Edge-->>Agent: Profile (capabilities, endpoints, signing_keys)
+    Edge-->>Agent: Profile (capabilities, endpoints, keys)
 
     Agent->>Edge: CreateCheckout (UCP-Agent + RFC 9421 Signature + traceparent)
     Edge->>Edge: Verify RFC 9421, negotiate version & AP2 capability

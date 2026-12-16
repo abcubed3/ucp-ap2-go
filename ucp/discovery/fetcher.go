@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -29,23 +28,17 @@ type Profile = schema.Profile
 // ProfileUCPMeta represents the top-level ucp metadata section in a Profile.
 type ProfileUCPMeta = schema.ProfileUCPMeta
 
-// ServiceEntry describes transport bindings for a UCP service namespace.
-type ServiceEntry = schema.ServiceEntry
+// ServiceBinding describes a REST, MCP, A2A, or Embedded binding for a UCP service.
+type ServiceBinding = schema.ServiceBinding
 
-// TransportBinding describes a REST, MCP, A2A, or Embedded endpoint binding.
-type TransportBinding = schema.TransportBinding
+// CapabilityEntry describes a declared UCP capability or extension entry.
+type CapabilityEntry = schema.CapabilityEntry
 
-// Capability describes a declared UCP capability or extension.
-type Capability = schema.CapabilityMeta
+// PaymentHandlerEntry describes an individual payment handler entry under ucp.payment_handlers.
+type PaymentHandlerEntry = schema.PaymentHandlerEntry
 
 // SigningKey describes a JWK verification key published in a Profile.
 type SigningKey = schema.SigningKey
-
-// PaymentConfig describes declared payment handlers on a Profile.
-type PaymentConfig = schema.PaymentConfig
-
-// PaymentHandlerRef describes an individual payment handler entry.
-type PaymentHandlerRef = schema.PaymentHandlerRef
 
 const (
 	// DefaultMaxBodyBytes caps fetched profile documents at 1 MiB.
@@ -660,49 +653,64 @@ func cloneProfile(p *Profile) *Profile {
 	out.Extensions = schema.CloneExtensions(p.Extensions)
 	out.UCP.Extensions = schema.CloneExtensions(p.UCP.Extensions)
 
-	if p.SigningKeys != nil {
-		out.SigningKeys = slices.Clone(p.SigningKeys)
-	}
-	if p.Payment != nil {
-		pm := *p.Payment
-		if p.Payment.Handlers != nil {
-			pm.Handlers = make([]PaymentHandlerRef, len(p.Payment.Handlers))
-			for i, h := range p.Payment.Handlers {
-				h.Config = bytes.Clone(h.Config)
-				pm.Handlers[i] = h
-			}
-		}
-		out.Payment = &pm
-	}
-	if p.UCP.Capabilities != nil {
-		out.UCP.Capabilities = make([]Capability, len(p.UCP.Capabilities))
-		for i, c := range p.UCP.Capabilities {
-			c.Extends = slices.Clone(c.Extends)
-			c.Config = bytes.Clone(c.Config)
-			c.Extensions = schema.CloneExtensions(c.Extensions)
-			out.UCP.Capabilities[i] = c
-		}
+	if p.Keys != nil {
+		out.Keys = slices.Clone(p.Keys)
 	}
 	if p.UCP.Services != nil {
-		out.UCP.Services = maps.Clone(p.UCP.Services)
-		for k, svc := range out.UCP.Services {
-			svc.REST = cloneBinding(svc.REST)
-			svc.MCP = cloneBinding(svc.MCP)
-			svc.A2A = cloneBinding(svc.A2A)
-			svc.Embedded = cloneBinding(svc.Embedded)
-			out.UCP.Services[k] = svc
+		out.UCP.Services = make(map[string][]ServiceBinding, len(p.UCP.Services))
+		for k, list := range p.UCP.Services {
+			if list == nil {
+				out.UCP.Services[k] = nil
+				continue
+			}
+			cpList := make([]ServiceBinding, len(list))
+			for i, b := range list {
+				b.AllowedOrigins = slices.Clone(b.AllowedOrigins)
+				b.Config = bytes.Clone(b.Config)
+				cpList[i] = b
+			}
+			out.UCP.Services[k] = cpList
+		}
+	}
+	if p.UCP.Capabilities != nil {
+		out.UCP.Capabilities = make(map[string][]CapabilityEntry, len(p.UCP.Capabilities))
+		for k, list := range p.UCP.Capabilities {
+			if list == nil {
+				out.UCP.Capabilities[k] = nil
+				continue
+			}
+			cpList := make([]CapabilityEntry, len(list))
+			for i, c := range list {
+				c.Extends = slices.Clone(c.Extends)
+				c.Config = bytes.Clone(c.Config)
+				c.Extensions = schema.CloneExtensions(c.Extensions)
+				cpList[i] = c
+			}
+			out.UCP.Capabilities[k] = cpList
+		}
+	}
+	if p.UCP.PaymentHandlers != nil {
+		out.UCP.PaymentHandlers = make(map[string][]PaymentHandlerEntry, len(p.UCP.PaymentHandlers))
+		for k, list := range p.UCP.PaymentHandlers {
+			if list == nil {
+				out.UCP.PaymentHandlers[k] = nil
+				continue
+			}
+			cpList := make([]PaymentHandlerEntry, len(list))
+			for i, h := range list {
+				h.Config = bytes.Clone(h.Config)
+				cpList[i] = h
+			}
+			out.UCP.PaymentHandlers[k] = cpList
+		}
+	}
+	if p.UCP.MapOrder != nil {
+		out.UCP.MapOrder = make(map[string][]string, len(p.UCP.MapOrder))
+		for k, order := range p.UCP.MapOrder {
+			out.UCP.MapOrder[k] = slices.Clone(order)
 		}
 	}
 	return &out
-}
-
-func cloneBinding(b *TransportBinding) *TransportBinding {
-	if b == nil {
-		return nil
-	}
-	cp := *b
-	cp.AllowedOrigins = slices.Clone(b.AllowedOrigins)
-	return &cp
 }
 
 type negCacheEntry struct {

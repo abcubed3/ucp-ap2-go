@@ -531,6 +531,32 @@ func (v *PaymentBlock) Validate() error {
 	return nil
 }
 
+// PaymentHandlerRef represents the UCP PaymentHandlerRef schema type.
+type PaymentHandlerRef struct {
+	ID      string          `json:"id"`
+	Name    string          `json:"name"`
+	Version string          `json:"version,omitzero"`
+	Config  json.RawMessage `json:"config,omitzero"`
+}
+
+// Validate checks schema constraints on PaymentHandlerRef.
+func (v *PaymentHandlerRef) Validate() error {
+	if v == nil {
+		return errors.New("PaymentHandlerRef: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.Name == "" {
+		errs = append(errs, errors.New("name: required"))
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
 // PaymentInstrument represents the UCP PaymentInstrument schema type.
 type PaymentInstrument struct {
 	ID         string                     `json:"id,omitzero"`

@@ -83,10 +83,10 @@ func Example_intersectMultiContext() {
 		return &discovery.Profile{
 			UCP: discovery.ProfileUCPMeta{
 				Version: version,
-				Capabilities: []discovery.Capability{
-					{Name: schema.CapabilityCheckoutID, Version: version, Spec: "https://ucp.dev/" + version + "/specification/checkout"},
-					{Name: schema.DiscountExtensionID, Version: version, Spec: "https://ucp.dev/" + version + "/specification/discount", Extends: []string{schema.CapabilityCheckoutID}},
-					{Name: schema.AP2MandateExtensionID, Version: version, Spec: "https://ucp.dev/" + version + "/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}},
+				Capabilities: map[string][]discovery.CapabilityEntry{
+					schema.CapabilityCheckoutID:  {{Version: version, Spec: "https://ucp.dev/" + version + "/specification/checkout"}},
+					schema.DiscountExtensionID:   {{Version: version, Spec: "https://ucp.dev/" + version + "/specification/discount", Extends: []string{schema.CapabilityCheckoutID}}},
+					schema.AP2MandateExtensionID: {{Version: version, Spec: "https://ucp.dev/" + version + "/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}}},
 				},
 			},
 		}
@@ -172,9 +172,9 @@ func Example_wrapCheckoutService() {
 	prof := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: ucp.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: ucp.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
-				{Name: schema.AP2MandateExtensionID, Version: ucp.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID:  {{Version: ucp.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+				schema.AP2MandateExtensionID: {{Version: ucp.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}}},
 			},
 		},
 	}
@@ -255,8 +255,8 @@ func Example_restProxyHandler() {
 	prof := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: ucp.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: ucp.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: ucp.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
 			},
 		},
 	}

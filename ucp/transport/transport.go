@@ -4,10 +4,12 @@
 package transport
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
 	"iter"
+	"maps"
 	"slices"
 	"strings"
 
@@ -124,8 +126,9 @@ type ProfileOption func(*profileBuildConfig)
 
 type profileBuildConfig struct {
 	signingKeys           []discovery.SigningKey
-	paymentHandlers       []discovery.PaymentHandlerRef
-	extensions            []discovery.Capability
+	paymentHandlers       map[string][]discovery.PaymentHandlerEntry
+	extensions            map[string][]discovery.CapabilityEntry
+	mapOrder              map[string][]string
 	restEndpoint          string
 	mcpEndpoint           string
 	allowInsecureLoopback bool
@@ -138,18 +141,59 @@ func WithProfileSigningKeys(keys ...discovery.SigningKey) ProfileOption {
 	}
 }
 
-// WithProfilePaymentHandlers sets the payment handlers advertised on the built profile.
-func WithProfilePaymentHandlers(handlers ...discovery.PaymentHandlerRef) ProfileOption {
+// WithProfilePaymentHandlers merges payment handler entries into the built
+// profile's ucp.payment_handlers map.
+func WithProfilePaymentHandlers(handlers map[string][]discovery.PaymentHandlerEntry) ProfileOption {
 	return func(c *profileBuildConfig) {
-		c.paymentHandlers = append(c.paymentHandlers, handlers...)
+		if len(handlers) == 0 {
+			return
+		}
+		if c.paymentHandlers == nil {
+			c.paymentHandlers = make(map[string][]discovery.PaymentHandlerEntry, len(handlers))
+		}
+		for name, entries := range handlers {
+			for _, h := range entries {
+				h.Config = bytes.Clone(h.Config)
+				c.paymentHandlers[name] = append(c.paymentHandlers[name], h)
+			}
+		}
 	}
 }
 
-// WithProfileExtensions appends capability extensions (such as AP2 mandate,
-// discount, or loyalty) to the built profile.
-func WithProfileExtensions(exts ...discovery.Capability) ProfileOption {
+// WithProfileExtensions merges capability extensions (such as AP2 mandate,
+// discount, or loyalty) into the built profile's ucp.capabilities map.
+func WithProfileExtensions(exts map[string][]discovery.CapabilityEntry) ProfileOption {
 	return func(c *profileBuildConfig) {
-		c.extensions = append(c.extensions, exts...)
+		if len(exts) == 0 {
+			return
+		}
+		if c.extensions == nil {
+			c.extensions = make(map[string][]discovery.CapabilityEntry, len(exts))
+		}
+		for name, entries := range exts {
+			for _, ext := range entries {
+				ext.Extends = slices.Clone(ext.Extends)
+				ext.Config = bytes.Clone(ext.Config)
+				ext.Extensions = schema.CloneExtensions(ext.Extensions)
+				c.extensions[name] = append(c.extensions[name], ext)
+			}
+		}
+	}
+}
+
+// WithProfileMapOrder sets preferred traversal orderings in ucp.map_order on
+// the built profile.
+func WithProfileMapOrder(order map[string][]string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		if len(order) == 0 {
+			return
+		}
+		if c.mapOrder == nil {
+			c.mapOrder = make(map[string][]string, len(order))
+		}
+		for k, v := range order {
+			c.mapOrder[k] = slices.Clone(v)
+		}
 	}
 }
 
@@ -192,89 +236,109 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 		}
 	}
 
-	svcEntry := discovery.ServiceEntry{
-		Version: ver,
-		Spec:    "https://ucp.dev/" + ver + "/specification/overview",
-	}
+	var shoppingBindings []discovery.ServiceBinding
 	if cfg.restEndpoint != "" {
 		u, err := discovery.ValidateEndpointURLWithOptions(cfg.restEndpoint, urlOpts)
 		if err != nil {
 			return nil, fmt.Errorf("transport: invalid REST endpoint %q: %w", cfg.restEndpoint, err)
 		}
-		svcEntry.REST = &schema.TransportBinding{
-			Schema:   "https://ucp.dev/" + ver + "/services/shopping/rest.openapi.json",
-			Endpoint: u.String(),
-		}
+		shoppingBindings = append(shoppingBindings, discovery.ServiceBinding{
+			Version:   ver,
+			Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+			Transport: string(TransportREST),
+			Schema:    "https://ucp.dev/" + ver + "/services/shopping/rest.openapi.json",
+			Endpoint:  u.String(),
+		})
 	}
 	if cfg.mcpEndpoint != "" {
 		u, err := discovery.ValidateEndpointURLWithOptions(cfg.mcpEndpoint, urlOpts)
 		if err != nil {
 			return nil, fmt.Errorf("transport: invalid MCP endpoint %q: %w", cfg.mcpEndpoint, err)
 		}
-		svcEntry.MCP = &schema.TransportBinding{
-			Schema:   "https://ucp.dev/" + ver + "/services/shopping/mcp.openrpc.json",
-			Endpoint: u.String(),
-		}
+		shoppingBindings = append(shoppingBindings, discovery.ServiceBinding{
+			Version:   ver,
+			Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+			Transport: string(TransportMCP),
+			Schema:    "https://ucp.dev/" + ver + "/services/shopping/mcp.openrpc.json",
+			Endpoint:  u.String(),
+		})
+	}
+	services := make(map[string][]discovery.ServiceBinding)
+	if len(shoppingBindings) > 0 {
+		services[DefaultShoppingService] = shoppingBindings
 	}
 
-	var caps []discovery.Capability
+	caps := make(map[string][]discovery.CapabilityEntry)
 	if h.Catalog != nil {
-		caps = append(caps, discovery.Capability{
-			Name:    schema.CapabilityCatalogID,
+		caps[schema.CapabilityCatalogID] = []discovery.CapabilityEntry{{
 			Version: ver,
 			Spec:    "https://ucp.dev/" + ver + "/specification/catalog",
 			Schema:  "https://ucp.dev/" + ver + "/schemas/catalog.schema.json",
-		})
+		}}
 	}
 	if h.Location != nil {
-		caps = append(caps, discovery.Capability{
-			Name:    schema.CapabilityLocationID,
+		caps[schema.CapabilityLocationID] = []discovery.CapabilityEntry{{
 			Version: ver,
 			Spec:    "https://ucp.dev/" + ver + "/specification/location",
 			Schema:  "https://ucp.dev/" + ver + "/schemas/location.schema.json",
-		})
+		}}
 	}
 	if h.Cart != nil {
-		caps = append(caps, discovery.Capability{
-			Name:    schema.CapabilityCartID,
+		caps[schema.CapabilityCartID] = []discovery.CapabilityEntry{{
 			Version: ver,
 			Spec:    "https://ucp.dev/" + ver + "/specification/cart",
 			Schema:  "https://ucp.dev/" + ver + "/schemas/cart.schema.json",
-		})
+		}}
 	}
 	if h.Checkout != nil {
-		caps = append(caps, discovery.Capability{
-			Name:    schema.CapabilityCheckoutID,
+		caps[schema.CapabilityCheckoutID] = []discovery.CapabilityEntry{{
 			Version: ver,
 			Spec:    "https://ucp.dev/" + ver + "/specification/checkout",
 			Schema:  "https://ucp.dev/" + ver + "/schemas/checkout.schema.json",
-		})
+		}}
 	}
-	for _, ext := range cfg.extensions {
-		cp := ext
-		if cp.Version == "" {
-			cp.Version = ver
+	for _, name := range slices.Sorted(maps.Keys(cfg.extensions)) {
+		for _, ext := range cfg.extensions[name] {
+			cp := ext
+			if cp.Version == "" {
+				cp.Version = ver
+			}
+			cp.Extends = slices.Clone(ext.Extends)
+			cp.Config = bytes.Clone(ext.Config)
+			cp.Extensions = schema.CloneExtensions(ext.Extensions)
+			caps[name] = append(caps[name], cp)
 		}
-		cp.Extends = slices.Clone(ext.Extends)
-		cp.Config = slices.Clone(ext.Config)
-		cp.Extensions = schema.CloneExtensions(ext.Extensions)
-		caps = append(caps, cp)
+	}
+
+	paymentHandlers := make(map[string][]discovery.PaymentHandlerEntry, len(cfg.paymentHandlers))
+	for _, name := range slices.Sorted(maps.Keys(cfg.paymentHandlers)) {
+		for _, hEntry := range cfg.paymentHandlers[name] {
+			cp := hEntry
+			if cp.Version == "" {
+				cp.Version = ver
+			}
+			cp.Config = bytes.Clone(hEntry.Config)
+			paymentHandlers[name] = append(paymentHandlers[name], cp)
+		}
+	}
+
+	var mapOrder map[string][]string
+	if len(cfg.mapOrder) > 0 {
+		mapOrder = make(map[string][]string, len(cfg.mapOrder))
+		for k, v := range cfg.mapOrder {
+			mapOrder[k] = slices.Clone(v)
+		}
 	}
 
 	prof := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: ver,
-			Services: map[string]discovery.ServiceEntry{
-				DefaultShoppingService: svcEntry,
-			},
-			Capabilities: caps,
+			Version:         ver,
+			Services:        services,
+			Capabilities:    caps,
+			PaymentHandlers: paymentHandlers,
+			MapOrder:        mapOrder,
 		},
-		SigningKeys: slices.Clone(cfg.signingKeys),
-	}
-	if len(cfg.paymentHandlers) > 0 {
-		prof.Payment = &discovery.PaymentConfig{
-			Handlers: slices.Clone(cfg.paymentHandlers),
-		}
+		Keys: slices.Clone(cfg.signingKeys),
 	}
 	if err := discovery.VerifyProfileAuthoritiesWithOptions(prof, urlOpts); err != nil {
 		return nil, err

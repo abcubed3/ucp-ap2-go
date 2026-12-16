@@ -460,3 +460,121 @@ func TestGenerateRejectsConflictingDefProperties(t *testing.T) {
 		t.Fatalf("expected matching $defs/Shared with reordered properties to succeed, got: %v", err)
 	}
 }
+
+func TestGenerateMapOfSliceProperties(t *testing.T) {
+	tmpRoot := t.TempDir()
+	specDir := filepath.Join(tmpRoot, "2026-08-25")
+	schemasDir := filepath.Join(specDir, "schemas")
+	if err := os.MkdirAll(schemasDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	itemSchema := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$id": "https://ucp.dev/2026-08-25/schemas/item.schema.json",
+		"$defs": {
+			"Binding": {
+				"type": "object",
+				"required": ["version"],
+				"properties": {
+					"version": { "type": "string", "minLength": 1 }
+				}
+			}
+		}
+	}`)
+	bundleSchema := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$id": "https://ucp.dev/2026-08-25/schemas/bundle.schema.json",
+		"$ref": "#/$defs/Bundle",
+		"$defs": {
+			"Entry": {
+				"type": "object",
+				"required": ["id"],
+				"properties": {
+					"id": { "type": "string", "minLength": 1 }
+				}
+			},
+			"Bundle": {
+				"type": "object",
+				"required": ["bindings", "map_order"],
+				"properties": {
+					"bindings": {
+						"type": "object",
+						"additionalProperties": {
+							"type": "array",
+							"items": { "$ref": "item.schema.json#/$defs/Binding" }
+						}
+					},
+					"entries": {
+						"type": "object",
+						"additionalProperties": {
+							"type": "array",
+							"minItems": 1,
+							"items": { "$ref": "#/$defs/Entry" }
+						}
+					},
+					"map_order": {
+						"type": "object",
+						"additionalProperties": {
+							"type": "array",
+							"items": { "type": "string", "minLength": 1 }
+						}
+					},
+					"plain_labels": {
+						"type": "object",
+						"additionalProperties": {
+							"type": "array",
+							"items": { "type": "string" }
+						}
+					}
+				}
+			}
+		}
+	}`)
+
+	if err := os.WriteFile(filepath.Join(schemasDir, "item.schema.json"), itemSchema, 0o600); err != nil {
+		t.Fatalf("WriteFile item: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(schemasDir, "bundle.schema.json"), bundleSchema, 0o600); err != nil {
+		t.Fatalf("WriteFile bundle: %v", err)
+	}
+
+	iSum := sha256.Sum256(itemSchema)
+	bSum := sha256.Sum256(bundleSchema)
+	lockJSON := fmt.Sprintf(`{
+		"spec": "UCP",
+		"version": "2026-08-25",
+		"files": {
+			"schemas/bundle.schema.json": { "sha256": %q },
+			"schemas/item.schema.json": { "sha256": %q }
+		}
+	}`, hex.EncodeToString(bSum[:]), hex.EncodeToString(iSum[:]))
+	if err := os.WriteFile(filepath.Join(specDir, "lock.json"), []byte(lockJSON), 0o600); err != nil {
+		t.Fatalf("WriteFile lock.json: %v", err)
+	}
+
+	outDir := t.TempDir()
+	if err := GenerateWithSpecRoot(specDir, tmpRoot, outDir); err != nil {
+		t.Fatalf("GenerateWithSpecRoot() failed: %v", err)
+	}
+
+	bundleGen, err := os.ReadFile(filepath.Join(outDir, "bundle_gen.go"))
+	if err != nil {
+		t.Fatalf("ReadFile bundle_gen.go: %v", err)
+	}
+	normalized := strings.Join(strings.Fields(string(bundleGen)), " ")
+	for _, want := range []string{
+		"Bindings map[string][]Binding `json:\"bindings\"`",
+		"Entries map[string][]Entry `json:\"entries,omitzero\"`",
+		"MapOrder map[string][]string `json:\"map_order\"`",
+		"PlainLabels map[string][]string `json:\"plain_labels,omitzero\"`",
+		"if v.Bindings == nil { errs = append(errs, errors.New(\"bindings: required\")) }",
+		"if err := list[i].Validate(); err != nil { errs = append(errs, fmt.Errorf(\"bindings[%q][%d]: %w\", k, i, err)) }",
+		"if len(list) < 1 { errs = append(errs, fmt.Errorf(\"entries[%q]: requires at least %d item(s)\", k, 1)) }",
+		"if utf8.RuneCountInString(elem) < 1 { errs = append(errs, fmt.Errorf(\"map_order[%q][%d]: minLength is %d\", k, i, 1)) }",
+	} {
+		if !strings.Contains(normalized, want) {
+			t.Errorf("bundle_gen.go missing %q:\n%s", want, bundleGen)
+		}
+	}
+}

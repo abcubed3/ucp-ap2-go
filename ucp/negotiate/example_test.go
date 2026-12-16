@@ -11,19 +11,23 @@ import (
 func ExampleIntersect() {
 	merchant := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
-				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}},
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}}},
 			},
 		},
 	}
 	agent := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
-				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}},
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}}},
 			},
 		},
 	}

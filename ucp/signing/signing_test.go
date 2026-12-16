@@ -694,7 +694,7 @@ func TestVerifyRequestRejectsEmptyCoveredComponentsAndInvalidParams(t *testing.T
 	jwkEnc.Use = "enc"
 
 	prof := &discovery.Profile{
-		SigningKeys: []discovery.SigningKey{jwkEnc, jwk1, jwk2},
+		Keys: []discovery.SigningKey{jwkEnc, jwk1, jwk2},
 	}
 	resolver := ProfileKeyResolver(prof)
 	if _, err := resolver(t.Context(), "enc1"); !errors.Is(err, ErrKeyNotFound) {
@@ -705,6 +705,14 @@ func TestVerifyRequestRejectsEmptyCoveredComponentsAndInvalidParams(t *testing.T
 	}
 	if pub, err := resolver(t.Context(), "k2"); err != nil || !pub.Equal(&priv2.PublicKey) {
 		t.Fatalf("ProfileKeyResolver(k2) = (%v, %v), want priv2", pub, err)
+	}
+
+	singleProf := &discovery.Profile{
+		Keys: []discovery.SigningKey{jwkEnc, jwk1},
+	}
+	singleResolver := ProfileKeyResolver(singleProf)
+	if pub, err := singleResolver(t.Context(), ""); err != nil || !pub.Equal(&priv.PublicKey) {
+		t.Fatalf("ProfileKeyResolver(empty kid single sig key) = (%v, %v), want priv", pub, err)
 	}
 }
 

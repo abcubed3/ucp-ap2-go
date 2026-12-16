@@ -104,36 +104,48 @@ func TestTransportRegistryA2AAndEmbeddedBindings(t *testing.T) {
 	profile := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Services: map[string]discovery.ServiceEntry{
+			Services: map[string][]discovery.ServiceBinding{
 				DefaultShoppingService: {
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/overview",
-					REST: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
-						Endpoint: "https://shop.merchant.example/ucp",
+					{
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "rest",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+						Endpoint:  "https://shop.merchant.example/ucp",
 					},
-					MCP: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
-						Endpoint: "https://shop.merchant.example/mcp",
+					{
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "mcp",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
+						Endpoint:  "https://shop.merchant.example/mcp",
 					},
-					A2A: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/a2a.agent.json",
-						Endpoint: "https://shop.merchant.example/a2a",
+					{
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "a2a",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/a2a.agent.json",
+						Endpoint:  "https://shop.merchant.example/a2a",
 					},
-					Embedded: &schema.TransportBinding{
+					{
+						Version:        schema.SpecVersion,
+						Spec:           "https://ucp.dev/2026-08-25/specification/overview",
+						Transport:      "embedded",
 						Schema:         "https://ucp.dev/2026-08-25/services/shopping/embedded.json",
 						ContinueURL:    "https://shop.merchant.example/embedded/checkout",
 						AllowedOrigins: []string{"https://agent.example", "https://checkout.partner.example"},
 					},
 				},
 			},
-			Capabilities: []discovery.Capability{
-				{
-					Name:    schema.CapabilityCheckoutID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {
+					{
+						Version: schema.SpecVersion,
+						Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+					},
 				},
 			},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
 	}
 
@@ -145,7 +157,7 @@ func TestTransportRegistryA2AAndEmbeddedBindings(t *testing.T) {
 
 	reg := NewTransportRegistry()
 	var a2aCalledWith string
-	if err := reg.RegisterA2A(DefaultShoppingService, A2ATransportAdapterFunc(func(_ context.Context, service string, binding *schema.TransportBinding, _ *discovery.Profile) (CommerceClient, error) {
+	if err := reg.RegisterA2A(DefaultShoppingService, A2ATransportAdapterFunc(func(_ context.Context, service string, binding *schema.ServiceBinding, _ *discovery.Profile) (CommerceClient, error) {
 		a2aCalledWith = service + ":" + binding.Endpoint
 		return &stubA2ACommerceClient{
 			endpoint: binding.Endpoint,
@@ -159,7 +171,7 @@ func TestTransportRegistryA2AAndEmbeddedBindings(t *testing.T) {
 		t.Fatalf("RegisterA2A: %v", err)
 	}
 
-	if err := reg.RegisterEmbedded(DefaultShoppingService, EmbeddedCheckoutAdapterFunc(func(_ context.Context, _ string, binding *schema.TransportBinding, chk *schema.Checkout) (*EmbeddedHandoffDescriptor, error) {
+	if err := reg.RegisterEmbedded(DefaultShoppingService, EmbeddedCheckoutAdapterFunc(func(_ context.Context, _ string, binding *schema.ServiceBinding, chk *schema.Checkout) (*EmbeddedHandoffDescriptor, error) {
 		return &EmbeddedHandoffDescriptor{
 			ContinueURL:    chk.ContinueURL,
 			AllowedOrigins: slices.Clone(binding.AllowedOrigins),
@@ -285,26 +297,26 @@ func TestServiceWrapperSessionLockAndPIIScrubbing(t *testing.T) {
 	merchantProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
-				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
+				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"}},
 			},
 		},
 	}
 	agentAP2 := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
-				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
+				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"}},
 			},
 		},
 	}
 	agentNoAP2 := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
 			},
 		},
 	}
@@ -389,19 +401,19 @@ func TestServiceWrapperOperationCapabilityEnforcement(t *testing.T) {
 	merchantProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
-				{Name: schema.CapabilityLocationID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/location"},
-				{Name: schema.CapabilityCartID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/cart"},
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
+				schema.CapabilityLocationID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/location"}},
+				schema.CapabilityCartID:     {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/cart"}},
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
 			},
 		},
 	}
 	catalogOnlyAgent := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
 			},
 		},
 	}
@@ -453,16 +465,17 @@ func TestDiscoverServiceBindingsRequiresServiceAuthority(t *testing.T) {
 	prof := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Services: map[string]discovery.ServiceEntry{
+			Services: map[string][]discovery.ServiceBinding{
 				DefaultShoppingService: {
-					Version: schema.SpecVersion,
-					REST: &schema.TransportBinding{
-						Endpoint: "https://shop.merchant.example/ucp",
+					{
+						Version:   schema.SpecVersion,
+						Transport: "rest",
+						Endpoint:  "https://shop.merchant.example/ucp",
 					},
 				},
 			},
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
 			},
 		},
 	}
@@ -476,16 +489,16 @@ func TestServiceWrapperRefreshesStaleCheckoutRawJSON(t *testing.T) {
 	merchantProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
 			},
 		},
 	}
 	agentProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
 			},
 		},
 	}
@@ -550,7 +563,7 @@ func TestServiceWrapperRefreshesStaleCheckoutRawJSON(t *testing.T) {
 	// 3. Verify signed checkout with pre-populated ucp, com.vendor.extra, and detached
 	// ap2.merchant_authorization preserves RFC 8785 JCS canonical equivalence and extensions.
 	var signedChk schema.Checkout
-	signedWire := []byte(`{"id":"chk_raw_2","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","session_id":"chk_raw_2","capabilities":[{"name":"dev.ucp.shopping.checkout","version":"2026-08-25","spec":"https://ucp.dev/spec/checkout"}]},"line_items":[],"totals":[{"type":"total","amount":500}],"com.vendor.extra":{"loyalty_tier":"gold"},"ap2":{"merchant_authorization":"hdr..sig"}}`)
+	signedWire := []byte(`{"id":"chk_raw_2","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","session_id":"chk_raw_2","capabilities":{"dev.ucp.shopping.checkout":[{"version":"2026-08-25","spec":"https://ucp.dev/spec/checkout"}]}},"line_items":[],"totals":[{"type":"total","amount":500}],"com.vendor.extra":{"loyalty_tier":"gold"},"ap2":{"merchant_authorization":"hdr..sig"}}`)
 	if err := json.Unmarshal(signedWire, &signedChk); err != nil {
 		t.Fatalf("Unmarshal signedWire: %v", err)
 	}
@@ -587,9 +600,9 @@ func TestServiceWrapperBoundedSessionLRUEvictsUnlockedFirst(t *testing.T) {
 	merchantProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
-				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
+				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"}},
 			},
 		},
 	}
@@ -602,8 +615,8 @@ func TestServiceWrapperBoundedSessionLRUEvictsUnlockedFirst(t *testing.T) {
 	agentPlain := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
 			},
 		},
 	}
@@ -711,9 +724,9 @@ func TestServiceWrapperTenThousandSequentialAP2Checkouts(t *testing.T) {
 	merchantProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
-				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
+				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"}},
 			},
 		},
 	}
@@ -766,9 +779,9 @@ func TestEnvelopeEngineFailClosedOnAP2CacheMissAndResolver(t *testing.T) {
 	merchantProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
-				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
+				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"}},
 			},
 		},
 	}
@@ -867,8 +880,11 @@ func TestPartialHandlersAndBuildMerchantProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildMerchantProfile: %v", err)
 	}
-	if len(prof.UCP.Capabilities) != 1 || prof.UCP.Capabilities[0].Name != schema.CapabilityCheckoutID {
+	if len(prof.UCP.Capabilities) != 1 || len(prof.UCP.Capabilities[schema.CapabilityCheckoutID]) != 1 {
 		t.Fatalf("unexpected capabilities: %+v", prof.UCP.Capabilities)
+	}
+	if prof.UCP.PaymentHandlers == nil {
+		t.Fatal("expected non-nil empty PaymentHandlers map")
 	}
 
 	wrapper := NewServiceWrapperFromHandlers(
@@ -1359,11 +1375,17 @@ func TestEnvelopeWrapperAllOperationsAndOptions(t *testing.T) {
 		schema.SpecVersion,
 		handlers,
 		WithProfileSigningKeys(jwk),
-		WithProfilePaymentHandlers(discovery.PaymentHandlerRef{ID: "card", Name: "Card"}),
-		WithProfileExtensions(discovery.Capability{
-			Name:    schema.AP2MandateExtensionID,
-			Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
-			Extends: []string{schema.CapabilityCheckoutID},
+		WithProfilePaymentHandlers(map[string][]discovery.PaymentHandlerEntry{
+			"com.example.card": {{ID: "card", Spec: "https://example.com/ucp/card"}},
+		}),
+		WithProfileExtensions(map[string][]discovery.CapabilityEntry{
+			schema.AP2MandateExtensionID: {{
+				Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
+				Extends: []string{schema.CapabilityCheckoutID},
+			}},
+		}),
+		WithProfileMapOrder(map[string][]string{
+			"payment_handlers": {"com.example.card"},
 		}),
 		WithProfileRESTEndpoint("https://merchant.example/ucp"),
 		WithProfileMCPEndpoint("https://merchant.example/mcp"),
@@ -1437,7 +1459,7 @@ func TestEnvelopeWrapperAllOperationsAndOptions(t *testing.T) {
 	}
 
 	// Test NewEnvelopeWrapper with MerchantProfileResolver, raw splice, and preserved signed ucp+ap2.
-	signedRaw := []byte(`{"id":"chk_env_1","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","session_id":"chk_env_1","capabilities":[{"name":"dev.ucp.shopping.checkout","version":"2026-08-25","spec":"https://ucp.dev/spec/checkout"}]},"line_items":[],"totals":[{"type":"total","amount":900}],"com.vendor.extra":{"flag":true},"ap2":{"merchant_authorization":"hdr..sig"}}`)
+	signedRaw := []byte(`{"id":"chk_env_1","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","session_id":"chk_env_1","capabilities":{"dev.ucp.shopping.checkout":[{"version":"2026-08-25","spec":"https://ucp.dev/spec/checkout"}]}},"line_items":[],"totals":[{"type":"total","amount":900}],"com.vendor.extra":{"flag":true},"ap2":{"merchant_authorization":"hdr..sig"}}`)
 	unsignRaw := []byte(`{"id":"chk_env_2","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":900}],"messages":[{"type":"warning","code":"card_warn","message":"Card 4111-1111-1111-1111 failed"}],"com.vendor.extra":{"flag":true}}`)
 	var returnBody []byte
 	envWrap := NewEnvelopeWrapper(
@@ -1499,20 +1521,25 @@ func TestTransportRegistryGenericAdapterAndDefaultEmbedded(t *testing.T) {
 	prof := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Services: map[string]discovery.ServiceEntry{
+			Services: map[string][]discovery.ServiceBinding{
 				DefaultShoppingService: {
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/overview",
-					REST: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
-						Endpoint: "https://shop.merchant.example/ucp",
+					{
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "rest",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+						Endpoint:  "https://shop.merchant.example/ucp",
 					},
-					Embedded: &schema.TransportBinding{
+					{
+						Version:     schema.SpecVersion,
+						Spec:        "https://ucp.dev/2026-08-25/specification/overview",
+						Transport:   "embedded",
 						Schema:      "https://ucp.dev/2026-08-25/services/shopping/embedded.json",
 						ContinueURL: "https://shop.merchant.example/embedded",
 					},
 				},
 			},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
 	}
 
@@ -1533,7 +1560,7 @@ func TestTransportRegistryGenericAdapterAndDefaultEmbedded(t *testing.T) {
 type stubGenericAdapter struct{}
 
 func (s *stubGenericAdapter) Kind() TransportKind { return TransportREST }
-func (s *stubGenericAdapter) Bind(context.Context, string, *schema.TransportBinding, *discovery.Profile) (CommerceClient, error) {
+func (s *stubGenericAdapter) Bind(context.Context, string, *schema.ServiceBinding, *discovery.Profile) (CommerceClient, error) {
 	return &stubA2ACommerceClient{item: &schema.CatalogItem{ID: "x"}}, nil
 }
 
@@ -1563,12 +1590,11 @@ func TestTypedEnvelopeAdapterAll13OpsAndEdgeCases(t *testing.T) {
 		t.Fatalf("BuildMerchantProfile: %v", err)
 	}
 	// Add AP2 extension to profile for session lock coverage.
-	prof.UCP.Capabilities = append(prof.UCP.Capabilities, discovery.Capability{
-		Name:    schema.AP2MandateExtensionID,
+	prof.UCP.Capabilities[schema.AP2MandateExtensionID] = []discovery.CapabilityEntry{{
 		Version: schema.SpecVersion,
 		Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
 		Extends: []string{schema.CapabilityCheckoutID},
-	})
+	}}
 
 	wrapper := NewServiceWrapper(
 		fullSvc,
@@ -1687,7 +1713,7 @@ func TestTypedEnvelopeAdapterAll13OpsAndEdgeCases(t *testing.T) {
 	noProfWrap := NewEnvelopeWrapper(
 		rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
 			return &RawCallResult{
-				RawBody: json.RawMessage(`{"id":"chk_meta_1","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","capabilities":[{"name":"dev.ucp.common.payment.ap2_mandate","version":"2026-08-25"}]},"line_items":[],"totals":[{"type":"total","amount":100}]}`),
+				RawBody: json.RawMessage(`{"id":"chk_meta_1","status":"ready_for_complete","currency":"USD","ucp":{"version":"2026-08-25","capabilities":{"dev.ucp.common.payment.ap2_mandate":[{"version":"2026-08-25"}]}},"line_items":[],"totals":[{"type":"total","amount":100}]}`),
 			}, nil
 		}),
 		WithRequireUCPAgent(false),
@@ -1913,10 +1939,12 @@ func TestTransportValidationErrorPathsAndDiscoveryFetcher(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		prof := &discovery.Profile{
 			UCP: discovery.ProfileUCPMeta{
-				Version: schema.SpecVersion,
-				Capabilities: []discovery.Capability{
-					{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+				Version:  schema.SpecVersion,
+				Services: map[string][]discovery.ServiceBinding{},
+				Capabilities: map[string][]discovery.CapabilityEntry{
+					schema.CapabilityCatalogID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
 				},
+				PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 			},
 		}
 		profBytes, _ := json.Marshal(prof)
@@ -1999,12 +2027,13 @@ func TestTransportValidationErrorPathsAndDiscoveryFetcher(t *testing.T) {
 		t.Fatalf("ResolveA2A(missing a2a) err = %v", err)
 	}
 	profA2A := discovery.CloneProfile(prof)
-	ent := profA2A.UCP.Services[DefaultShoppingService]
-	ent.A2A = &schema.TransportBinding{
-		Schema:   "https://ucp.dev/2026-08-25/services/shopping/a2a.agent.json",
-		Endpoint: "https://shop.merchant.example/a2a",
-	}
-	profA2A.UCP.Services[DefaultShoppingService] = ent
+	profA2A.UCP.Services[DefaultShoppingService] = append(profA2A.UCP.Services[DefaultShoppingService], discovery.ServiceBinding{
+		Version:   schema.SpecVersion,
+		Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+		Transport: "a2a",
+		Schema:    "https://ucp.dev/2026-08-25/services/shopping/a2a.agent.json",
+		Endpoint:  "https://shop.merchant.example/a2a",
+	})
 	if _, _, err := reg.ResolveA2A(ctx, profA2A, ""); !errors.Is(err, ErrUnsupportedTransport) {
 		t.Fatalf("ResolveA2A(no adapter) err = %v", err)
 	}
@@ -2014,10 +2043,14 @@ func TestTransportValidationErrorPathsAndDiscoveryFetcher(t *testing.T) {
 	}
 	if _, err := DiscoverServiceBindings(&discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Services: map[string]discovery.ServiceEntry{
+			Version: schema.SpecVersion,
+			Services: map[string][]discovery.ServiceBinding{
 				DefaultShoppingService: {
-					Version: schema.SpecVersion,
-					Spec:    "https://other.example/spec",
+					{
+						Version:   schema.SpecVersion,
+						Transport: "rest",
+						Spec:      "https://other.example/spec",
+					},
 				},
 			},
 		},
@@ -2026,11 +2059,15 @@ func TestTransportValidationErrorPathsAndDiscoveryFetcher(t *testing.T) {
 	}
 	if _, err := DiscoverServiceBindings(&discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Services: map[string]discovery.ServiceEntry{
+			Version: schema.SpecVersion,
+			Services: map[string][]discovery.ServiceBinding{
 				DefaultShoppingService: {
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/overview",
-					REST:    &schema.TransportBinding{Endpoint: "http://127.0.0.1:8080/ucp"},
+					{
+						Version:   schema.SpecVersion,
+						Transport: "rest",
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Endpoint:  "http://127.0.0.1:8080/ucp",
+					},
 				},
 			},
 		},
@@ -2187,7 +2224,7 @@ func TestCoverageGapDecodeAndWrapperHelpers(t *testing.T) {
 		}
 	}
 }
-func (s *stubA2AGenericAdapter) Bind(context.Context, string, *schema.TransportBinding, *discovery.Profile) (CommerceClient, error) {
+func (s *stubA2AGenericAdapter) Bind(context.Context, string, *schema.ServiceBinding, *discovery.Profile) (CommerceClient, error) {
 	return &stubA2ACommerceClient{item: &schema.CatalogItem{ID: "a2a"}}, nil
 }
 

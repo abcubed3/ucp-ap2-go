@@ -44,7 +44,7 @@ Pass the cached wrapper into your clients, webhook senders, and `ap2bridge.Check
 
 * **Set a bounded timeout inside `Sign`:** Go's `crypto.Signer.Sign` does not take a `context.Context`. Wrap your KMS `AsymmetricSign` RPC with a `2–3s` timeout so a stalled KMS call fails cleanly before the `10s` HTTP/webhook request timeout.
 * **Return standard signature bytes:** For ECDSA P-256 (`ES256` / `ecdsa-p256-sha256`), return standard ASN.1 DER `(r, s)` bytes (the SDK converts to 64-byte IEEE P1363 automatically). For Ed25519 (`EdDSA`), return the raw 64-byte signature.
-* **Rotate keys without downtime:** Publish both your current and upcoming public keys (with distinct `kid` values) under `signing_keys` in `/.well-known/ucp` before switching your active signing `KeyID`. Keep clocks synchronized with NTP (`30s` default skew tolerance; `5m` signature freshness window).
+* **Rotate keys without downtime:** Publish both your current and upcoming public keys (with distinct `kid` values) under `keys` in `/.well-known/ucp` before switching your active signing `KeyID`. Keep clocks synchronized with NTP (`30s` default skew tolerance; `5m` signature freshness window).
 
 ---
 

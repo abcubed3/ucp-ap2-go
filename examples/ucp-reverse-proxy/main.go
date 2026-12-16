@@ -341,36 +341,54 @@ func buildProxyProfile(
 	}
 
 	if prof.UCP.Services == nil {
-		prof.UCP.Services = make(map[string]discovery.ServiceEntry)
+		prof.UCP.Services = make(map[string][]discovery.ServiceBinding)
 	}
-	entry := prof.UCP.Services[transport.DefaultShoppingService]
-	if entry.Version == "" {
-		entry.Version = schema.SpecVersion
-	}
-	if entry.Spec == "" {
-		entry.Spec = "https://ucp.dev/2026-08-25/specification/overview"
+	if prof.UCP.PaymentHandlers == nil {
+		prof.UCP.PaymentHandlers = make(map[string][]discovery.PaymentHandlerEntry)
 	}
 	restSchema := "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json"
-	if entry.REST != nil && entry.REST.Schema != "" {
-		restSchema = entry.REST.Schema
-	}
 	mcpSchema := "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json"
-	if entry.MCP != nil && entry.MCP.Schema != "" {
-		mcpSchema = entry.MCP.Schema
+	specURL := "https://ucp.dev/2026-08-25/specification/overview"
+	existing := prof.UCP.Services[transport.DefaultShoppingService]
+	updated := make([]discovery.ServiceBinding, 0, len(existing)+2)
+	for _, b := range existing {
+		if b.Spec != "" {
+			specURL = b.Spec
+		}
+		switch b.Transport {
+		case "rest":
+			if b.Schema != "" {
+				restSchema = b.Schema
+			}
+		case "mcp":
+			if b.Schema != "" {
+				mcpSchema = b.Schema
+			}
+		default:
+			updated = append(updated, b)
+		}
 	}
-	entry.REST = &schema.TransportBinding{
-		Schema:   restSchema,
-		Endpoint: advertisedBase + "/ucp",
-	}
-	entry.MCP = &schema.TransportBinding{
-		Schema:   mcpSchema,
-		Endpoint: advertisedBase + "/mcp",
-	}
-	prof.UCP.Services[transport.DefaultShoppingService] = entry
+	updated = append(updated,
+		discovery.ServiceBinding{
+			Version:   schema.SpecVersion,
+			Spec:      specURL,
+			Transport: "rest",
+			Schema:    restSchema,
+			Endpoint:  advertisedBase + "/ucp",
+		},
+		discovery.ServiceBinding{
+			Version:   schema.SpecVersion,
+			Spec:      specURL,
+			Transport: "mcp",
+			Schema:    mcpSchema,
+			Endpoint:  advertisedBase + "/mcp",
+		},
+	)
+	prof.UCP.Services[transport.DefaultShoppingService] = updated
 
 	// Preserve any upstream signing keys (e.g., for upstream-signed order webhooks)
 	// and append the gateway's own merchant and processor signing keys.
-	prof.SigningKeys = append(prof.SigningKeys, proxyJWK, procSigningKey)
+	prof.Keys = append(prof.Keys, proxyJWK, procSigningKey)
 	return prof
 }
 
@@ -378,65 +396,62 @@ func defaultGatewayProfile(baseURL string) *discovery.Profile {
 	return &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Services: map[string]discovery.ServiceEntry{
+			Services: map[string][]discovery.ServiceBinding{
 				transport.DefaultShoppingService: {
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/overview",
-					REST: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
-						Endpoint: baseURL + "/ucp",
+					{
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "rest",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+						Endpoint:  baseURL + "/ucp",
 					},
-					MCP: &schema.TransportBinding{
-						Schema:   "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
-						Endpoint: baseURL + "/mcp",
+					{
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+						Transport: "mcp",
+						Schema:    "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
+						Endpoint:  baseURL + "/mcp",
 					},
 				},
 			},
-			Capabilities: []discovery.Capability{
-				{
-					Name:    schema.CapabilityCatalogID,
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
-				},
-				{
-					Name:    schema.CapabilityLocationID,
+				}},
+				schema.CapabilityLocationID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/location",
-				},
-				{
-					Name:    schema.CapabilityCartID,
+				}},
+				schema.CapabilityCartID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/cart",
-				},
-				{
-					Name:    schema.CapabilityCheckoutID,
+				}},
+				schema.CapabilityCheckoutID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
-				},
-				{
-					Name:    schema.CapabilityOrderID,
+				}},
+				schema.CapabilityOrderID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/order",
-				},
-				{
-					Name:    schema.DiscountExtensionID,
+				}},
+				schema.DiscountExtensionID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/discount",
 					Extends: []string{schema.CapabilityCheckoutID},
-				},
-				{
-					Name:    schema.LoyaltyExtensionID,
+				}},
+				schema.LoyaltyExtensionID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/loyalty",
 					Extends: []string{schema.CapabilityCheckoutID},
-				},
-				{
-					Name:    schema.AP2MandateExtensionID,
+				}},
+				schema.AP2MandateExtensionID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
 					Extends: []string{schema.CapabilityCheckoutID},
-				},
+				}},
 			},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
 	}
 }

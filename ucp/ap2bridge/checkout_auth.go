@@ -100,7 +100,7 @@ func WithExpectedType(typ string) VerifyAuthOption {
 }
 
 // WithProfile resolves merchant signing keys from a discovered UCP profile's
-// signing_keys JWK set when no explicit public key is supplied.
+// keys JWK set when no explicit public key is supplied.
 func WithProfile(profile *discovery.Profile) VerifyAuthOption {
 	return func(c *verifyAuthConfig) { c.profile = profile }
 }
@@ -376,7 +376,7 @@ func resolveAuthKey(token string, cfg verifyAuthConfig) (crypto.PublicKey, error
 	if cfg.profile != nil {
 		var matched crypto.PublicKey
 		matches := 0
-		for _, k := range cfg.profile.SigningKeys {
+		for _, k := range cfg.profile.Keys {
 			if k.Use != "" && k.Use != "sig" {
 				continue
 			}

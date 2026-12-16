@@ -851,7 +851,7 @@ func (r *Runner) registerMerchantSigningKeys(prof *discovery.Profile) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, k := range prof.SigningKeys {
+	for _, k := range prof.Keys {
 		pub, err := signing.JWKToECDSAPublicKey(k)
 		if err != nil {
 			continue
@@ -898,7 +898,7 @@ func resolveProcessorPublicKey(prof *discovery.Profile, chk *schema.Checkout) (c
 			}
 		}
 	}
-	for _, k := range prof.SigningKeys {
+	for _, k := range prof.Keys {
 		if wantKid != "" && k.Kid != wantKid {
 			continue
 		}
@@ -917,54 +917,48 @@ func resolveProcessorPublicKey(prof *discovery.Profile, chk *schema.Checkout) (c
 func buildAgentProfile(jwk discovery.SigningKey, webhookURL string) *discovery.Profile {
 	prof := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{
-					Name:    schema.CapabilityCheckoutID,
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
-				},
-				{
-					Name:    schema.CapabilityCartID,
+				}},
+				schema.CapabilityCartID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/cart",
-				},
-				{
-					Name:    schema.CapabilityCatalogID,
+				}},
+				schema.CapabilityCatalogID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
-				},
-				{
-					Name:    schema.CapabilityLocationID,
+				}},
+				schema.CapabilityLocationID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/location",
-				},
-				{
-					Name:    schema.CapabilityOrderID,
+				}},
+				schema.CapabilityOrderID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/order",
-				},
-				{
-					Name:    schema.DiscountExtensionID,
+				}},
+				schema.DiscountExtensionID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/discount",
 					Extends: []string{schema.CapabilityCheckoutID},
-				},
-				{
-					Name:    schema.LoyaltyExtensionID,
+				}},
+				schema.LoyaltyExtensionID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/loyalty",
 					Extends: []string{schema.CapabilityCheckoutID},
-				},
-				{
-					Name:    schema.AP2MandateExtensionID,
+				}},
+				schema.AP2MandateExtensionID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
 					Extends: []string{schema.CapabilityCheckoutID},
-				},
+				}},
 			},
 		},
-		SigningKeys: []discovery.SigningKey{jwk},
+		Keys: []discovery.SigningKey{jwk},
 	}
 	if webhookURL != "" {
 		_ = schema.EncodeExtension(&prof.Extensions, orderWebhookExtensionKey, webhookURL)

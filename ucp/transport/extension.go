@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/url"
@@ -30,7 +31,7 @@ const (
 )
 
 // ServiceBindings maps discovered transport kinds to their validated bindings.
-type ServiceBindings = map[TransportKind]*schema.TransportBinding
+type ServiceBindings = map[TransportKind]*schema.ServiceBinding
 
 // EmbeddedHandoffDescriptor captures validated browser/WebView handoff metadata
 // for UCP embedded checkout escalations.
@@ -68,36 +69,36 @@ func (d *EmbeddedHandoffDescriptor) ValidateWithOptions(opts discovery.URLValida
 	return nil
 }
 
-// TransportAdapter connects a discovered [schema.TransportBinding] to a UCP [CommerceClient].
+// TransportAdapter connects a discovered [schema.ServiceBinding] to a UCP [CommerceClient].
 type TransportAdapter interface { //nolint:revive // Exported name specified by UCP SDK API.
 	Kind() TransportKind
-	Bind(ctx context.Context, service string, binding *schema.TransportBinding, profile *discovery.Profile) (CommerceClient, error)
+	Bind(ctx context.Context, service string, binding *schema.ServiceBinding, profile *discovery.Profile) (CommerceClient, error)
 }
 
 // A2ATransportAdapter adapts a discovered UCP A2A service binding into a [CommerceClient].
 type A2ATransportAdapter interface {
-	Bind(ctx context.Context, service string, binding *schema.TransportBinding, profile *discovery.Profile) (CommerceClient, error)
+	Bind(ctx context.Context, service string, binding *schema.ServiceBinding, profile *discovery.Profile) (CommerceClient, error)
 }
 
 // A2ATransportAdapterFunc adapts a function into an [A2ATransportAdapter].
-type A2ATransportAdapterFunc func(ctx context.Context, service string, binding *schema.TransportBinding, profile *discovery.Profile) (CommerceClient, error)
+type A2ATransportAdapterFunc func(ctx context.Context, service string, binding *schema.ServiceBinding, profile *discovery.Profile) (CommerceClient, error)
 
 // Bind implements [A2ATransportAdapter].
-func (f A2ATransportAdapterFunc) Bind(ctx context.Context, service string, binding *schema.TransportBinding, profile *discovery.Profile) (CommerceClient, error) {
+func (f A2ATransportAdapterFunc) Bind(ctx context.Context, service string, binding *schema.ServiceBinding, profile *discovery.Profile) (CommerceClient, error) {
 	return f(ctx, service, binding, profile)
 }
 
 // EmbeddedCheckoutAdapter builds a validated [EmbeddedHandoffDescriptor] from
 // a discovered UCP embedded transport binding and optional checkout state.
 type EmbeddedCheckoutAdapter interface {
-	PrepareHandoff(ctx context.Context, service string, binding *schema.TransportBinding, checkout *schema.Checkout) (*EmbeddedHandoffDescriptor, error)
+	PrepareHandoff(ctx context.Context, service string, binding *schema.ServiceBinding, checkout *schema.Checkout) (*EmbeddedHandoffDescriptor, error)
 }
 
 // EmbeddedCheckoutAdapterFunc adapts a function into an [EmbeddedCheckoutAdapter].
-type EmbeddedCheckoutAdapterFunc func(ctx context.Context, service string, binding *schema.TransportBinding, checkout *schema.Checkout) (*EmbeddedHandoffDescriptor, error)
+type EmbeddedCheckoutAdapterFunc func(ctx context.Context, service string, binding *schema.ServiceBinding, checkout *schema.Checkout) (*EmbeddedHandoffDescriptor, error)
 
 // PrepareHandoff implements [EmbeddedCheckoutAdapter].
-func (f EmbeddedCheckoutAdapterFunc) PrepareHandoff(ctx context.Context, service string, binding *schema.TransportBinding, checkout *schema.Checkout) (*EmbeddedHandoffDescriptor, error) {
+func (f EmbeddedCheckoutAdapterFunc) PrepareHandoff(ctx context.Context, service string, binding *schema.ServiceBinding, checkout *schema.Checkout) (*EmbeddedHandoffDescriptor, error) {
 	return f(ctx, service, binding, checkout)
 }
 
@@ -187,43 +188,32 @@ func DiscoverServiceBindingsWithOptions(profile *discovery.Profile, serviceName 
 	if svcName == "" {
 		svcName = DefaultShoppingService
 	}
-	entry, ok := profile.UCP.Services[svcName]
-	if !ok {
+	rawBindings, ok := profile.UCP.Services[svcName]
+	if !ok || len(rawBindings) == 0 {
 		return nil, fmt.Errorf("%w: service %q not declared in profile", ErrUnsupportedTransport, svcName)
 	}
 
-	hasAuthority := false
-	if entry.Spec != "" {
-		if err := discovery.VerifyAuthority(svcName, entry.Spec); err != nil {
-			return nil, fmt.Errorf("service %q spec: %w", svcName, err)
-		}
-		hasAuthority = true
-	}
-
 	out := make(ServiceBindings)
-	candidates := []struct {
-		kind    TransportKind
-		binding *schema.TransportBinding
-	}{
-		{TransportREST, entry.REST},
-		{TransportMCP, entry.MCP},
-		{TransportA2A, entry.A2A},
-		{TransportEmbedded, entry.Embedded},
-	}
-	for _, c := range candidates {
-		if c.binding == nil {
-			continue
+	for i := range rawBindings {
+		b := &rawBindings[i]
+		kind := TransportKind(b.Transport)
+		switch kind {
+		case TransportREST, TransportMCP, TransportA2A, TransportEmbedded:
+		default:
+			return nil, fmt.Errorf("%w: service %q has unsupported transport %q", ErrUnsupportedTransport, svcName, b.Transport)
 		}
-		if err := validateBindingWithOptions(svcName, c.kind, c.binding, opts); err != nil {
+		if err := validateBindingWithOptions(svcName, kind, b, opts); err != nil {
 			return nil, err
 		}
-		if c.binding.Schema != "" {
-			hasAuthority = true
+		if b.Spec == "" && b.Schema == "" {
+			return nil, fmt.Errorf("%w: service %q (%s) must declare spec or schema authority URL", discovery.ErrAuthorityMismatch, svcName, kind)
 		}
-		out[c.kind] = cloneBinding(c.binding)
+		if existing, exists := out[kind]; !exists || (existing.Version != profile.UCP.Version && b.Version == profile.UCP.Version) {
+			out[kind] = cloneBinding(b)
+		}
 	}
-	if !hasAuthority {
-		return nil, fmt.Errorf("%w: service %q must declare spec or binding schema authority URL", discovery.ErrAuthorityMismatch, svcName)
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: service %q declares no transport bindings", ErrUnsupportedTransport, svcName)
 	}
 	return out, nil
 }
@@ -269,7 +259,7 @@ func (r *TransportRegistry) ResolveAdapter(kind TransportKind, service string) (
 
 // Bind resolves a generic registered [TransportAdapter] for kind against the
 // service binding discovered in profile.
-func (r *TransportRegistry) Bind(ctx context.Context, kind TransportKind, profile *discovery.Profile, service string) (CommerceClient, *schema.TransportBinding, error) {
+func (r *TransportRegistry) Bind(ctx context.Context, kind TransportKind, profile *discovery.Profile, service string) (CommerceClient, *schema.ServiceBinding, error) {
 	svc := service
 	if svc == "" {
 		svc = DefaultShoppingService
@@ -295,7 +285,7 @@ func (r *TransportRegistry) Bind(ctx context.Context, kind TransportKind, profil
 
 // ResolveA2A resolves the profile's A2A service binding and invokes the
 // registered [A2ATransportAdapter] to construct a [CommerceClient].
-func (r *TransportRegistry) ResolveA2A(ctx context.Context, profile *discovery.Profile, service string) (CommerceClient, *schema.TransportBinding, error) {
+func (r *TransportRegistry) ResolveA2A(ctx context.Context, profile *discovery.Profile, service string) (CommerceClient, *schema.ServiceBinding, error) {
 	if r == nil {
 		return nil, nil, fmt.Errorf("%w: nil transport registry", ErrUnsupportedTransport)
 	}
@@ -382,7 +372,7 @@ func (r *TransportRegistry) ResolveEmbedded(ctx context.Context, profile *discov
 	return desc, nil
 }
 
-func defaultEmbeddedHandoff(binding *schema.TransportBinding, checkout *schema.Checkout) (*EmbeddedHandoffDescriptor, error) {
+func defaultEmbeddedHandoff(binding *schema.ServiceBinding, checkout *schema.Checkout) (*EmbeddedHandoffDescriptor, error) {
 	continueURL := ""
 	var sessionID string
 	if checkout != nil {
@@ -410,9 +400,14 @@ func defaultEmbeddedHandoff(binding *schema.TransportBinding, checkout *schema.C
 	}, nil
 }
 
-func validateBindingWithOptions(service string, kind TransportKind, b *schema.TransportBinding, opts discovery.URLValidationOptions) error {
+func validateBindingWithOptions(service string, kind TransportKind, b *schema.ServiceBinding, opts discovery.URLValidationOptions) error {
 	if err := b.Validate(); err != nil {
 		return fmt.Errorf("service %q (%s): %w", service, kind, err)
+	}
+	if b.Spec != "" {
+		if err := discovery.VerifyAuthority(service, b.Spec); err != nil {
+			return fmt.Errorf("service %q (%s) spec: %w", service, kind, err)
+		}
 	}
 	if b.Schema != "" {
 		if err := discovery.VerifyAuthority(service, b.Schema); err != nil {
@@ -447,11 +442,12 @@ func ValidateContinueURLWithOptions(raw string, opts discovery.URLValidationOpti
 	return u, nil
 }
 
-func cloneBinding(b *schema.TransportBinding) *schema.TransportBinding {
+func cloneBinding(b *schema.ServiceBinding) *schema.ServiceBinding {
 	if b == nil {
 		return nil
 	}
 	cp := *b
 	cp.AllowedOrigins = slices.Clone(b.AllowedOrigins)
+	cp.Config = bytes.Clone(b.Config)
 	return &cp
 }

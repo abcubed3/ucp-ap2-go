@@ -188,14 +188,18 @@ func TestDetachedMerchantAuthExcludesAP2KeyAndPreservesDiscountsLoyalty(t *testi
 		t.Fatalf("LoyaltyExtension lost or corrupted: (%+v, %v, %v)", loy, ok, err)
 	}
 
-	// Build a discovery profile with signing_keys to test WithProfile resolution too.
+	// Build a discovery profile with keys to test WithProfile resolution too.
 	signingKey, err := signing.ECDSAPublicKeyToJWK("merch-es256-1", &merchantPriv.PublicKey)
 	if err != nil {
 		t.Fatalf("ECDSAPublicKeyToJWK() failed: %v", err)
 	}
 	prof := &discovery.Profile{
-		UCP: discovery.ProfileUCPMeta{Version: schema.SpecVersion},
-		SigningKeys: []discovery.SigningKey{
+		UCP: discovery.ProfileUCPMeta{
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+		},
+		Keys: []discovery.SigningKey{
 			signingKey,
 		},
 	}
@@ -333,36 +337,44 @@ func TestSessionLockBlocksAP2Downgrade(t *testing.T) {
 
 	merchantProfile := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{
-					Name:    schema.CapabilityCheckoutID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {
+					{
+						Version: schema.SpecVersion,
+						Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+					},
 				},
-				{
-					Name:    ap2bridge.ExtensionID,
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/ap2",
-					Extends: []string{schema.CapabilityCheckoutID},
+				ap2bridge.ExtensionID: {
+					{
+						Version: schema.SpecVersion,
+						Spec:    "https://ucp.dev/2026-08-25/specification/ap2",
+						Extends: []string{schema.CapabilityCheckoutID},
+					},
 				},
 			},
 		},
 	}
 	agentLockedProfile := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-				{Name: ap2bridge.ExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
+				ap2bridge.ExtensionID:       {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
 			},
 		},
 	}
 	agentDowngradedProfile := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
 			},
 		},
 	}
@@ -541,13 +553,13 @@ func newAutonomousBridgeFixture(t *testing.T, maxMinor int64) *autonomousBridgeF
 
 	session := &negotiate.NegotiatedSession{
 		Version: schema.SpecVersion,
-		Capabilities: []discovery.Capability{
-			{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-			{Name: ap2bridge.ExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
+		Capabilities: map[string][]discovery.CapabilityEntry{
+			schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
+			ap2bridge.ExtensionID:       {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
 		},
-		CapabilityMap: map[string]discovery.Capability{
-			schema.CapabilityCheckoutID: {Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-			ap2bridge.ExtensionID:       {Name: ap2bridge.ExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
+		CapabilityMap: map[string]discovery.CapabilityEntry{
+			schema.CapabilityCheckoutID: {Version: schema.SpecVersion},
+			ap2bridge.ExtensionID:       {Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
 		},
 		AP2Locked: true,
 	}
@@ -1682,31 +1694,45 @@ func (s *stubCheckoutService) CancelCheckout(_ context.Context, id string) (*sch
 
 func newTestProfiles(t *testing.T, withAP2 bool) (*discovery.Profile, *discovery.Profile) {
 	t.Helper()
-	caps := []discovery.Capability{
-		{
-			Name:    schema.CapabilityCheckoutID,
-			Version: schema.SpecVersion,
-			Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+	merchCaps := map[string][]discovery.CapabilityEntry{
+		schema.CapabilityCheckoutID: {
+			{
+				Version: schema.SpecVersion,
+				Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+			},
+		},
+	}
+	agentCaps := map[string][]discovery.CapabilityEntry{
+		schema.CapabilityCheckoutID: {
+			{
+				Version: schema.SpecVersion,
+				Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
+			},
 		},
 	}
 	if withAP2 {
-		caps = append(caps, discovery.Capability{
-			Name:    ap2bridge.ExtensionID,
+		ap2Entry := discovery.CapabilityEntry{
 			Version: schema.SpecVersion,
 			Spec:    "https://ucp.dev/2026-08-25/specification/ap2",
 			Extends: []string{schema.CapabilityCheckoutID},
-		})
+		}
+		merchCaps[ap2bridge.ExtensionID] = []discovery.CapabilityEntry{ap2Entry}
+		agentCaps[ap2bridge.ExtensionID] = []discovery.CapabilityEntry{ap2Entry}
 	}
 	merch := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version:      schema.SpecVersion,
-			Capabilities: append([]discovery.Capability(nil), caps...),
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+			Capabilities:    merchCaps,
 		},
 	}
 	agent := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version:      schema.SpecVersion,
-			Capabilities: caps,
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+			Capabilities:    agentCaps,
 		},
 	}
 	return merch, agent
@@ -2205,7 +2231,7 @@ func TestCheckoutAuthAndReceiptEdgeCases(t *testing.T) {
 	}
 	sk1, _ := signing.ECDSAPublicKeyToJWK("k1", &priv.PublicKey)
 	sk2, _ := signing.ECDSAPublicKeyToJWK("k2", &priv.PublicKey)
-	multiProf := &discovery.Profile{SigningKeys: []discovery.SigningKey{sk1, sk2}}
+	multiProf := &discovery.Profile{Keys: []discovery.SigningKey{sk1, sk2}}
 	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(nil, signedRaw, ap2bridge.WithProfile(multiProf)); !errors.Is(err, ap2bridge.ErrKeyNotFound) {
 		t.Fatalf("missing kid with multiple keys: got %v, want ErrKeyNotFound", err)
 	}
@@ -2709,13 +2735,13 @@ func newTestAP2Session(t testing.TB) *negotiate.NegotiatedSession {
 	t.Helper()
 	return &negotiate.NegotiatedSession{
 		Version: schema.SpecVersion,
-		Capabilities: []discovery.Capability{
-			{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-			{Name: ap2bridge.ExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
+		Capabilities: map[string][]discovery.CapabilityEntry{
+			schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
+			ap2bridge.ExtensionID:       {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
 		},
-		CapabilityMap: map[string]discovery.Capability{
-			schema.CapabilityCheckoutID: {Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion},
-			ap2bridge.ExtensionID:       {Name: ap2bridge.ExtensionID, Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
+		CapabilityMap: map[string]discovery.CapabilityEntry{
+			schema.CapabilityCheckoutID: {Version: schema.SpecVersion},
+			ap2bridge.ExtensionID:       {Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}},
 		},
 		AP2Locked: true,
 	}
@@ -3337,11 +3363,11 @@ func TestVerifyCompletionAndFastPathAllowedSKUsBinding(t *testing.T) {
 		Version:            schema.SpecVersion,
 		ActiveCapabilities: []string{schema.AP2MandateExtensionID},
 		AP2Locked:          true,
-		Capabilities: []discovery.Capability{
-			{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion},
+		Capabilities: map[string][]discovery.CapabilityEntry{
+			schema.AP2MandateExtensionID: {{Version: schema.SpecVersion}},
 		},
-		CapabilityMap: map[string]discovery.Capability{
-			schema.AP2MandateExtensionID: {Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion},
+		CapabilityMap: map[string]discovery.CapabilityEntry{
+			schema.AP2MandateExtensionID: {Version: schema.SpecVersion},
 		},
 	}
 

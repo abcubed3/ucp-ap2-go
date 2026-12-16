@@ -685,8 +685,13 @@ func normalizeMerchantID(merchantURL string) string {
 
 func hasAnyCapabilities(profiles []*discovery.Profile) bool {
 	for _, p := range profiles {
-		if p != nil && len(p.UCP.Capabilities) > 0 {
-			return true
+		if p == nil {
+			continue
+		}
+		for _, entries := range p.UCP.Capabilities {
+			if len(entries) > 0 {
+				return true
+			}
 		}
 	}
 	return false
@@ -834,19 +839,22 @@ func resolveSessionFromMeta(checkoutID string, session *negotiate.NegotiatedSess
 	if ucpMeta == nil {
 		return nil
 	}
-	for _, c := range ucpMeta.Capabilities {
-		if c.Name == schema.AP2MandateExtensionID {
-			capMap := make(map[string]discovery.Capability, len(ucpMeta.Capabilities))
-			for _, uc := range ucpMeta.Capabilities {
-				capMap[uc.Name] = uc
+	if len(ucpMeta.Capabilities[schema.AP2MandateExtensionID]) > 0 {
+		capMap := make(map[string]discovery.CapabilityEntry, len(ucpMeta.Capabilities))
+		for name, entries := range ucpMeta.Capabilities {
+			for _, uc := range entries {
+				if existing, exists := capMap[name]; !exists || existing.Version != ucpMeta.Version {
+					capMap[name] = uc
+				}
 			}
-			return &negotiate.NegotiatedSession{
-				Version:       ucpMeta.Version,
-				Capabilities:  slices.Clone(ucpMeta.Capabilities),
-				CapabilityMap: capMap,
-				AP2Locked:     true,
-				SessionID:     cmp.Or(ucpMeta.SessionID, checkoutID),
-			}
+		}
+		return &negotiate.NegotiatedSession{
+			Version:         ucpMeta.Version,
+			Capabilities:    negotiate.CloneCapabilityMap(ucpMeta.Capabilities),
+			CapabilityMap:   capMap,
+			PaymentHandlers: negotiate.ClonePaymentHandlerMap(ucpMeta.PaymentHandlers),
+			AP2Locked:       true,
+			SessionID:       cmp.Or(ucpMeta.SessionID, checkoutID),
 		}
 	}
 	return nil

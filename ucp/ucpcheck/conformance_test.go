@@ -48,18 +48,20 @@ func setupConformanceHarness(t *testing.T) (*ucpcheck.Server, *discovery.Profile
 	}
 	agentProfile := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
-				{Name: schema.CapabilityCartID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"},
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"},
-				{Name: schema.CapabilityLocationID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"},
-				{Name: schema.CapabilityOrderID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/order"},
-				{Name: schema.DiscountExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/discount", Extends: []string{schema.CapabilityCheckoutID}},
-				{Name: schema.LoyaltyExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/loyalty", Extends: []string{schema.CapabilityCheckoutID}},
+			Version:  schema.SpecVersion,
+			Services: map[string][]discovery.ServiceBinding{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+				schema.CapabilityCartID:     {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"}},
+				schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+				schema.CapabilityLocationID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"}},
+				schema.CapabilityOrderID:    {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/order"}},
+				schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/discount", Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.LoyaltyExtensionID:   {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/loyalty", Extends: []string{schema.CapabilityCheckoutID}}},
 			},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
-		SigningKeys: []discovery.SigningKey{agentJWK},
+		Keys: []discovery.SigningKey{agentJWK},
 	}
 
 	var merchantSrv *ucpcheck.Server
@@ -144,8 +146,12 @@ func TestTransportConformanceMCP(t *testing.T) {
 
 	// Run REST against an identically seeded server to verify strict cross-transport parity.
 	_, profREST, agentKeyREST, httpClientREST := setupConformanceHarness(t)
+	bindingsREST, err := transport.DiscoverServiceBindings(profREST, transport.DefaultShoppingService)
+	if err != nil {
+		t.Fatalf("DiscoverServiceBindings(REST): %v", err)
+	}
 	restClient, err := rest.NewClient(
-		profREST.UCP.Services[transport.DefaultShoppingService].REST.Endpoint,
+		bindingsREST[transport.TransportREST].Endpoint,
 		rest.WithHTTPClient(httpClientREST),
 		rest.WithAgentProfileURL("https://agent.example/agent/.well-known/ucp"),
 		rest.WithSigningKey("agent-conf-k1", agentKeyREST),
@@ -190,17 +196,19 @@ func TestServerWithSignerKMS(t *testing.T) {
 	}
 	agentProfile := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
-				{Name: schema.CapabilityCartID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"},
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"},
-				{Name: schema.CapabilityLocationID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"},
-				{Name: schema.DiscountExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/discount", Extends: []string{schema.CapabilityCheckoutID}},
-				{Name: schema.LoyaltyExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/loyalty", Extends: []string{schema.CapabilityCheckoutID}},
+			Version:  schema.SpecVersion,
+			Services: map[string][]discovery.ServiceBinding{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+				schema.CapabilityCartID:     {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"}},
+				schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+				schema.CapabilityLocationID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"}},
+				schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/discount", Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.LoyaltyExtensionID:   {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/loyalty", Extends: []string{schema.CapabilityCheckoutID}}},
 			},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
-		SigningKeys: []discovery.SigningKey{agentJWK},
+		Keys: []discovery.SigningKey{agentJWK},
 	}
 
 	rootMux := http.NewServeMux()
@@ -235,8 +243,8 @@ func TestServerWithSignerKMS(t *testing.T) {
 		t.Fatalf("expected ValidateP256Signer to cache public key after 1 Public() call, got %d", got)
 	}
 	prof := srv.Profile()
-	if len(prof.SigningKeys) != 1 || prof.SigningKeys[0].Kid != "kms-merch-k1" {
-		t.Fatalf("unexpected advertised JWK: %+v", prof.SigningKeys)
+	if len(prof.Keys) != 1 || prof.Keys[0].Kid != "kms-merch-k1" {
+		t.Fatalf("unexpected advertised JWK: %+v", prof.Keys)
 	}
 
 	// Verify REST conformance runs cleanly against KMS-backed server.
@@ -294,13 +302,15 @@ func TestMultiVersionNegotiation(t *testing.T) {
 	makeAgentProfile := func(ver string) *discovery.Profile {
 		return &discovery.Profile{
 			UCP: discovery.ProfileUCPMeta{
-				Version: ver,
-				Capabilities: []discovery.Capability{
-					{Name: schema.CapabilityCheckoutID, Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/checkout"},
-					{Name: schema.CapabilityCatalogID, Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/catalog"},
+				Version:  ver,
+				Services: map[string][]discovery.ServiceBinding{},
+				Capabilities: map[string][]discovery.CapabilityEntry{
+					schema.CapabilityCheckoutID: {{Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/checkout"}},
+					schema.CapabilityCatalogID:  {{Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/catalog"}},
 				},
+				PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 			},
-			SigningKeys: []discovery.SigningKey{agentJWK},
+			Keys: []discovery.SigningKey{agentJWK},
 		}
 	}
 
@@ -450,15 +460,17 @@ func TestPartialCapabilityConformance(t *testing.T) {
 	}
 	agentProfile := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
-				{Name: schema.CapabilityCartID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"},
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"},
-				{Name: schema.CapabilityLocationID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"},
+			Version:  schema.SpecVersion,
+			Services: map[string][]discovery.ServiceBinding{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+				schema.CapabilityCartID:     {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"}},
+				schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+				schema.CapabilityLocationID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"}},
 			},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
-		SigningKeys: []discovery.SigningKey{agentJWK},
+		Keys: []discovery.SigningKey{agentJWK},
 	}
 
 	cases := []struct {
@@ -602,16 +614,18 @@ func TestServerWithAP2CompletionAndEdgePaths(t *testing.T) {
 
 	ap2AgentProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"},
-				{Name: schema.DiscountExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/discount", Extends: []string{schema.CapabilityCheckoutID}},
-				{Name: schema.LoyaltyExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/loyalty", Extends: []string{schema.CapabilityCheckoutID}},
-				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}},
+			Version:  schema.SpecVersion,
+			Services: map[string][]discovery.ServiceBinding{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+				schema.CapabilityCatalogID:   {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+				schema.DiscountExtensionID:   {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/discount", Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.LoyaltyExtensionID:    {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/loyalty", Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}}},
 			},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
-		SigningKeys: []discovery.SigningKey{agentJWK},
+		Keys: []discovery.SigningKey{agentJWK},
 	}
 
 	rootMux := http.NewServeMux()

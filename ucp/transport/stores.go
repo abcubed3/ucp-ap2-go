@@ -339,8 +339,9 @@ func cloneSessionRecord(rec CheckoutSessionRecord) CheckoutSessionRecord {
 	cp.LineItemSKUs = slices.Clone(rec.LineItemSKUs)
 	if rec.Session != nil {
 		s := *rec.Session
-		s.Capabilities = slices.Clone(rec.Session.Capabilities)
+		s.Capabilities = negotiate.CloneCapabilityMap(rec.Session.Capabilities)
 		s.CapabilityMap = maps.Clone(rec.Session.CapabilityMap)
+		s.PaymentHandlers = negotiate.ClonePaymentHandlerMap(rec.Session.PaymentHandlers)
 		s.ActiveCapabilities = slices.Clone(rec.Session.ActiveCapabilities)
 		s.ActiveExtensions = slices.Clone(rec.Session.ActiveExtensions)
 		cp.Session = &s

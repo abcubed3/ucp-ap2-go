@@ -230,12 +230,12 @@ func TestMCPStreamableHTTPAllOperationsAndSessionLock(t *testing.T) {
 	merchantProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
-				{Name: schema.CapabilityLocationID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/location"},
-				{Name: schema.CapabilityCartID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/cart"},
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
-				{Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID:     {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
+				schema.CapabilityLocationID:    {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/location"}},
+				schema.CapabilityCartID:        {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/cart"}},
+				schema.CapabilityCheckoutID:    {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
+				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"}},
 			},
 		},
 	}
@@ -248,8 +248,8 @@ func TestMCPStreamableHTTPAllOperationsAndSessionLock(t *testing.T) {
 	agentNoAP2 := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
 			},
 		},
 	}
@@ -448,11 +448,11 @@ func TestMCPSessionBoundedLRUEvictionAndWithSigner(t *testing.T) {
 	profile := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
 			},
 		},
-		SigningKeys: []discovery.SigningKey{jwk},
+		Keys: []discovery.SigningKey{jwk},
 	}
 
 	svc := &stubMCPMerchant{
@@ -597,11 +597,11 @@ func TestOfficialSDKClientInteropAndCrossAgentSessionProtection(t *testing.T) {
 		t.Fatalf("ECDSAPublicKeyToJWK(B): %v", err)
 	}
 
-	caps := []discovery.Capability{
-		{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+	caps := map[string][]discovery.CapabilityEntry{
+		schema.CapabilityCatalogID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
 	}
-	profA := &discovery.Profile{UCP: discovery.ProfileUCPMeta{Version: schema.SpecVersion, Capabilities: caps}, SigningKeys: []discovery.SigningKey{jwkA}}
-	profB := &discovery.Profile{UCP: discovery.ProfileUCPMeta{Version: schema.SpecVersion, Capabilities: caps}, SigningKeys: []discovery.SigningKey{jwkB}}
+	profA := &discovery.Profile{UCP: discovery.ProfileUCPMeta{Version: schema.SpecVersion, Capabilities: caps}, Keys: []discovery.SigningKey{jwkA}}
+	profB := &discovery.Profile{UCP: discovery.ProfileUCPMeta{Version: schema.SpecVersion, Capabilities: caps}, Keys: []discovery.SigningKey{jwkB}}
 
 	svc := &stubMCPMerchant{
 		items: []schema.CatalogItem{{ID: "sku_interop", Title: "Interop Roast", Price: schema.Money{Amount: 1500, Currency: "USD"}}},
@@ -743,11 +743,11 @@ func TestMCPClientRetryAndResignSynctest(t *testing.T) {
 		prof := &discovery.Profile{
 			UCP: discovery.ProfileUCPMeta{
 				Version: schema.SpecVersion,
-				Capabilities: []discovery.Capability{
-					{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+				Capabilities: map[string][]discovery.CapabilityEntry{
+					schema.CapabilityCatalogID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
 				},
 			},
-			SigningKeys: []discovery.SigningKey{jwk},
+			Keys: []discovery.SigningKey{jwk},
 		}
 		svc := &stubMCPMerchant{
 			items: []schema.CatalogItem{{ID: "sku_retry", Title: "Retry Roast", Price: schema.Money{Amount: 900, Currency: "USD"}}},
@@ -935,18 +935,19 @@ func TestMCPTwoReplicaSessionStoreAndHijacking(t *testing.T) {
 			"https://merchant.example",
 			schema.SpecVersion,
 			handlers,
-			transport.WithProfileExtensions(discovery.Capability{
-				Name:    schema.AP2MandateExtensionID,
-				Version: schema.SpecVersion,
-				Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
-				Extends: []string{schema.CapabilityCheckoutID},
+			transport.WithProfileExtensions(map[string][]discovery.CapabilityEntry{
+				schema.AP2MandateExtensionID: {{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
+					Extends: []string{schema.CapabilityCheckoutID},
+				}},
 			}),
 		)
 		if err != nil {
 			t.Fatalf("BuildMerchantProfile: %v", err)
 		}
-		profA := &discovery.Profile{UCP: merchantProf.UCP, SigningKeys: []discovery.SigningKey{jwkA}}
-		profB := &discovery.Profile{UCP: merchantProf.UCP, SigningKeys: []discovery.SigningKey{jwkB}}
+		profA := &discovery.Profile{UCP: merchantProf.UCP, Keys: []discovery.SigningKey{jwkA}}
+		profB := &discovery.Profile{UCP: merchantProf.UCP, Keys: []discovery.SigningKey{jwkB}}
 
 		sharedSessions := newSharedTestSessionStore()
 		sharedCheckouts := transport.NewMemoryCheckoutSessionStore(64, transport.DefaultSessionTTL, time.Now)
@@ -1081,11 +1082,12 @@ func TestMCPPartialToolsListOmitDuplicateTextContentAndErrorParity(t *testing.T)
 		schema.SpecVersion,
 		handlers,
 		transport.WithProfileAllowInsecureLoopback(true),
-		transport.WithProfileExtensions(discovery.Capability{
-			Name:    schema.AP2MandateExtensionID,
-			Version: schema.SpecVersion,
-			Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
-			Extends: []string{schema.CapabilityCheckoutID},
+		transport.WithProfileExtensions(map[string][]discovery.CapabilityEntry{
+			schema.AP2MandateExtensionID: {{
+				Version: schema.SpecVersion,
+				Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
+				Extends: []string{schema.CapabilityCheckoutID},
+			}},
 		}),
 	)
 	if err != nil {
@@ -1132,7 +1134,7 @@ func TestMCPPartialToolsListOmitDuplicateTextContentAndErrorParity(t *testing.T)
 	// Signed loopback client verifies tools/list filtering, AP2 hint, omitted duplicate TextContent, and AP2 error parity.
 	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	jwk, _ := signing.ECDSAPublicKeyToJWK("loop-k1", &priv.PublicKey)
-	merchantProf.SigningKeys = []discovery.SigningKey{jwk}
+	merchantProf.Keys = []discovery.SigningKey{jwk}
 
 	client, err := mcp.NewClient(
 		"http://127.0.0.1:8080/mcp",
@@ -1548,8 +1550,8 @@ func TestMCPSessionIsolationAcrossMultiAgentKeyResolver(t *testing.T) {
 	merchantProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
 			},
 		},
 	}

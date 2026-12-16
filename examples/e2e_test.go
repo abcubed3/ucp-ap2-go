@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -377,16 +378,16 @@ func TestEndToEndProxyFrontingMerchantRESTMCPAndSSE(t *testing.T) {
 			}
 
 			proxyProf := mSrv.Profile()
-			entry := proxyProf.UCP.Services[transport.DefaultShoppingService]
-			entry.REST = &schema.TransportBinding{
-				Schema:   entry.REST.Schema,
-				Endpoint: proxyURL + "/ucp",
+			bindings := slices.Clone(proxyProf.UCP.Services[transport.DefaultShoppingService])
+			for i := range bindings {
+				switch bindings[i].Transport {
+				case "rest":
+					bindings[i].Endpoint = proxyURL + "/ucp"
+				case "mcp":
+					bindings[i].Endpoint = proxyURL + "/mcp"
+				}
 			}
-			entry.MCP = &schema.TransportBinding{
-				Schema:   entry.MCP.Schema,
-				Endpoint: proxyURL + "/mcp",
-			}
-			proxyProf.UCP.Services[transport.DefaultShoppingService] = entry
+			proxyProf.UCP.Services[transport.DefaultShoppingService] = bindings
 
 			pMux := http.NewServeMux()
 			pMux.HandleFunc("GET /.well-known/ucp", func(w http.ResponseWriter, _ *http.Request) {
@@ -1149,7 +1150,7 @@ func TestEndToEndReverseProxyLoopback(t *testing.T) {
 
 	pFetcher := discovery.NewFetcher(discovery.WithAllowInsecureLoopback(true))
 	proxyProf := discovery.CloneProfile(mSrv.Profile())
-	proxyProf.SigningKeys = append(proxyProf.SigningKeys, proxyJWK, procSigningKey)
+	proxyProf.Keys = append(proxyProf.Keys, proxyJWK, procSigningKey)
 
 	sessionStore := transport.NewMemoryCheckoutSessionStore(0, 0, nil)
 	idemStore := transport.NewMemoryIdempotencyStore(0, nil)

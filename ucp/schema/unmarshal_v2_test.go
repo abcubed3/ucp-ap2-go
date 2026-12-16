@@ -161,9 +161,11 @@ func TestUnmarshalV2NilExtensionsWhenNoUnknownKeys(t *testing.T) {
 	if chk.UCP == nil || chk.UCP.Extensions != nil {
 		t.Fatalf("Checkout.UCP.Extensions = %v, want nil", chk.UCP.Extensions)
 	}
-	for i, capMeta := range chk.UCP.Capabilities {
-		if capMeta.Extensions != nil {
-			t.Fatalf("Checkout.UCP.Capabilities[%d].Extensions = %v, want nil", i, capMeta.Extensions)
+	for capName, entries := range chk.UCP.Capabilities {
+		for i, capMeta := range entries {
+			if capMeta.Extensions != nil {
+				t.Fatalf("Checkout.UCP.Capabilities[%q][%d].Extensions = %v, want nil", capName, i, capMeta.Extensions)
+			}
 		}
 	}
 	for i, li := range chk.LineItems {
@@ -195,9 +197,11 @@ func TestUnmarshalV2NilExtensionsWhenNoUnknownKeys(t *testing.T) {
 	if p.UCP.Extensions != nil {
 		t.Fatalf("Profile.UCP.Extensions = %v, want nil", p.UCP.Extensions)
 	}
-	for i, capMeta := range p.UCP.Capabilities {
-		if capMeta.Extensions != nil {
-			t.Fatalf("Profile.UCP.Capabilities[%d].Extensions = %v, want nil", i, capMeta.Extensions)
+	for capName, entries := range p.UCP.Capabilities {
+		for i, capMeta := range entries {
+			if capMeta.Extensions != nil {
+				t.Fatalf("Profile.UCP.Capabilities[%q][%d].Extensions = %v, want nil", capName, i, capMeta.Extensions)
+			}
 		}
 	}
 }

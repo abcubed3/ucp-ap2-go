@@ -148,8 +148,11 @@ func (c *wrapperConfig) normalize() {
 		c.codecRegistry = schema.DefaultCodecRegistry()
 	}
 	if len(c.allowedOrigins) == 0 && len(c.serverProfiles) > 0 && c.serverProfiles[0] != nil {
-		if entry, ok := c.serverProfiles[0].UCP.Services[DefaultShoppingService]; ok && entry.Embedded != nil {
-			c.allowedOrigins = slices.Clone(entry.Embedded.AllowedOrigins)
+		for _, b := range c.serverProfiles[0].UCP.Services[DefaultShoppingService] {
+			if b.Transport == string(TransportEmbedded) && len(b.AllowedOrigins) > 0 {
+				c.allowedOrigins = slices.Clone(b.AllowedOrigins)
+				break
+			}
 		}
 	}
 }
@@ -406,10 +409,8 @@ func (w *ServiceWrapper) AP2Enabled() bool {
 		if p == nil {
 			continue
 		}
-		for _, c := range p.UCP.Capabilities {
-			if c.Name == schema.AP2MandateExtensionID {
-				return true
-			}
+		if len(p.UCP.Capabilities[schema.AP2MandateExtensionID]) > 0 {
+			return true
 		}
 	}
 	return false

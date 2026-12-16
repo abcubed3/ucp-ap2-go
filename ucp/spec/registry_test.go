@@ -141,8 +141,8 @@ func TestValidateWirePayloadAllTenRootStems(t *testing.T) {
 		},
 		{
 			stem:    "profile",
-			valid:   `{"ucp":{"version":"2026-08-25"}}`,
-			invalid: `{"ucp":{}}`,
+			valid:   `{"ucp":{"version":"2026-08-25","services":{},"payment_handlers":{}}}`,
+			invalid: `{"ucp":{"version":"2026-08-25","services":{}}}`,
 		},
 	}
 
@@ -153,6 +153,25 @@ func TestValidateWirePayloadAllTenRootStems(t *testing.T) {
 			}
 			if err := reg.ValidateWirePayload("2026-08-25", tc.stem, []byte(tc.invalid)); err == nil {
 				t.Fatalf("ValidateWirePayload(%q, invalid) expected error, got nil", tc.stem)
+			}
+		})
+	}
+
+	// Additional canonical 2026-08-25 profile checks: reject missing services,
+	// missing payment_handlers, and legacy root signing_keys/payment.
+	for _, badProfile := range []struct {
+		name string
+		raw  string
+	}{
+		{"empty_ucp", `{"ucp":{}}`},
+		{"missing_services", `{"ucp":{"version":"2026-08-25","payment_handlers":{}}}`},
+		{"missing_payment_handlers", `{"ucp":{"version":"2026-08-25","services":{}}}`},
+		{"legacy_signing_keys", `{"ucp":{"version":"2026-08-25","services":{},"payment_handlers":{}},"signing_keys":[]}`},
+		{"legacy_payment", `{"ucp":{"version":"2026-08-25","services":{},"payment_handlers":{}},"payment":{"handlers":[]}}`},
+	} {
+		t.Run("profile_"+badProfile.name, func(t *testing.T) {
+			if err := reg.ValidateWirePayload("2026-08-25", "profile", []byte(badProfile.raw)); err == nil {
+				t.Fatalf("expected profile validation failure for %s", badProfile.name)
 			}
 		})
 	}

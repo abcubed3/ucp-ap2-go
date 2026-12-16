@@ -369,10 +369,10 @@ func TestRESTHandlerAndClientRoundTrip(t *testing.T) {
 	merchantProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
-				{Name: schema.CapabilityCartID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/cart"},
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
+				schema.CapabilityCartID:     {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/cart"}},
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
 			},
 		},
 	}
@@ -381,7 +381,7 @@ func TestRESTHandlerAndClientRoundTrip(t *testing.T) {
 			Version:      schema.SpecVersion,
 			Capabilities: merchantProf.UCP.Capabilities,
 		},
-		SigningKeys: []discovery.SigningKey{jwk},
+		Keys: []discovery.SigningKey{jwk},
 	}
 
 	svc := &fakeRESTMerchant{
@@ -555,7 +555,7 @@ func TestRESTPartialHandlersSingleProfileFetchAndEagerSignerValidation(t *testin
 			Version:      schema.SpecVersion,
 			Capabilities: merchantProf.UCP.Capabilities,
 		},
-		SigningKeys: []discovery.SigningKey{jwk},
+		Keys: []discovery.SigningKey{jwk},
 	}
 
 	var resolveCalls atomic.Int32
@@ -729,8 +729,8 @@ func TestRESTAllOperationsOptionsAndErrorPaths(t *testing.T) {
 			t.Fatalf("BuildMerchantProfile: %v", err)
 		}
 		agentProf := &discovery.Profile{
-			UCP:         merchantProf.UCP,
-			SigningKeys: []discovery.SigningKey{jwk},
+			UCP:  merchantProf.UCP,
+			Keys: []discovery.SigningKey{jwk},
 		}
 
 		wrapper := transport.NewServiceWrapper(

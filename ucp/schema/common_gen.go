@@ -13,7 +13,6 @@ import (
 	"unicode/utf8"
 )
 
-var patternCapabilityMetaName = regexp.MustCompile("^[a-z0-9-]+(\\.[a-z0-9_-]+)+$")
 var patternMoneyCurrency = regexp.MustCompile("^[A-Z]{3}$")
 var patternPostalAddressCountry = regexp.MustCompile("^[A-Z]{2}$")
 
@@ -57,9 +56,8 @@ func (v *AppliedDiscount) Validate() error {
 	return nil
 }
 
-// CapabilityMeta represents the UCP CapabilityMeta schema type.
-type CapabilityMeta struct {
-	Name       string                     `json:"name"`
+// CapabilityEntry represents the UCP CapabilityEntry schema type.
+type CapabilityEntry struct {
 	Version    string                     `json:"version"`
 	Spec       string                     `json:"spec,omitzero"`
 	Schema     string                     `json:"schema,omitzero"`
@@ -68,8 +66,7 @@ type CapabilityMeta struct {
 	Extensions map[string]json.RawMessage `json:"-"`
 }
 
-var capabilityMetaKnownKeys = map[string]struct{}{
-	"name":    {},
+var capabilityEntryKnownKeys = map[string]struct{}{
 	"version": {},
 	"spec":    {},
 	"schema":  {},
@@ -77,60 +74,49 @@ var capabilityMetaKnownKeys = map[string]struct{}{
 	"config":  {},
 }
 
-type capabilityMetaAlias CapabilityMeta
+type capabilityEntryAlias CapabilityEntry
 
-type capabilityMetaUnmarshal struct {
-	capabilityMetaAlias
+type capabilityEntryUnmarshal struct {
+	capabilityEntryAlias
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
-func (v CapabilityMeta) MarshalJSON() ([]byte, error) {
-	type alias CapabilityMeta
-	return marshalWithExtensions(alias(v), v.Extensions, capabilityMetaKnownKeys)
+func (v CapabilityEntry) MarshalJSON() ([]byte, error) {
+	type alias CapabilityEntry
+	return marshalWithExtensions(alias(v), v.Extensions, capabilityEntryKnownKeys)
 }
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
-func (v *CapabilityMeta) UnmarshalJSON(data []byte) error {
-	var a capabilityMetaUnmarshal
+func (v *CapabilityEntry) UnmarshalJSON(data []byte) error {
+	var a capabilityEntryUnmarshal
 	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CapabilityMeta(a.capabilityMetaAlias)
+	*v = CapabilityEntry(a.capabilityEntryAlias)
 	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
-func (v *CapabilityMeta) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a capabilityMetaUnmarshal
+func (v *CapabilityEntry) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a capabilityEntryUnmarshal
 	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CapabilityMeta(a.capabilityMetaAlias)
+	*v = CapabilityEntry(a.capabilityEntryAlias)
 	v.Extensions = a.Extensions
 	return nil
 }
 
-// Validate checks schema constraints on CapabilityMeta.
-func (v *CapabilityMeta) Validate() error {
+// Validate checks schema constraints on CapabilityEntry.
+func (v *CapabilityEntry) Validate() error {
 	if v == nil {
-		return errors.New("CapabilityMeta: nil value")
+		return errors.New("CapabilityEntry: nil value")
 	}
 	var errs []error
-	if v.Name == "" {
-		errs = append(errs, errors.New("name: required"))
-	}
-	if v.Name != "" {
-		if utf8.RuneCountInString(v.Name) < 3 {
-			errs = append(errs, fmt.Errorf("name: minLength is %d", 3))
-		}
-		if !patternCapabilityMetaName.MatchString(v.Name) {
-			errs = append(errs, fmt.Errorf("name: value %q does not match pattern", v.Name))
-		}
-	}
 	if v.Version == "" {
 		errs = append(errs, errors.New("version: required"))
 	}
@@ -314,25 +300,36 @@ func (v *Money) Validate() error {
 	return nil
 }
 
-// PaymentHandlerRef represents the UCP PaymentHandlerRef schema type.
-type PaymentHandlerRef struct {
+// PaymentHandlerEntry represents the UCP PaymentHandlerEntry schema type.
+type PaymentHandlerEntry struct {
 	ID      string          `json:"id"`
-	Name    string          `json:"name"`
-	Version string          `json:"version,omitzero"`
+	Version string          `json:"version"`
+	Spec    string          `json:"spec,omitzero"`
+	Schema  string          `json:"schema,omitzero"`
 	Config  json.RawMessage `json:"config,omitzero"`
 }
 
-// Validate checks schema constraints on PaymentHandlerRef.
-func (v *PaymentHandlerRef) Validate() error {
+// Validate checks schema constraints on PaymentHandlerEntry.
+func (v *PaymentHandlerEntry) Validate() error {
 	if v == nil {
-		return errors.New("PaymentHandlerRef: nil value")
+		return errors.New("PaymentHandlerEntry: nil value")
 	}
 	var errs []error
 	if v.ID == "" {
 		errs = append(errs, errors.New("id: required"))
 	}
-	if v.Name == "" {
-		errs = append(errs, errors.New("name: required"))
+	if v.Version == "" {
+		errs = append(errs, errors.New("version: required"))
+	}
+	if v.Spec != "" {
+		if err := validateStringFormat("spec", "uri", v.Spec); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.Schema != "" {
+		if err := validateStringFormat("schema", "uri", v.Schema); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -375,20 +372,22 @@ func (v *PostalAddress) Validate() error {
 	return nil
 }
 
-// ServiceEntry represents the UCP ServiceEntry schema type.
-type ServiceEntry struct {
-	Version  string            `json:"version"`
-	Spec     string            `json:"spec,omitzero"`
-	REST     *TransportBinding `json:"rest,omitzero"`
-	MCP      *TransportBinding `json:"mcp,omitzero"`
-	A2A      *TransportBinding `json:"a2a,omitzero"`
-	Embedded *TransportBinding `json:"embedded,omitzero"`
+// ServiceBinding represents the UCP ServiceBinding schema type.
+type ServiceBinding struct {
+	Version        string          `json:"version"`
+	Spec           string          `json:"spec,omitzero"`
+	Transport      string          `json:"transport"`
+	Schema         string          `json:"schema,omitzero"`
+	Endpoint       string          `json:"endpoint,omitzero"`
+	ContinueURL    string          `json:"continue_url,omitzero"`
+	AllowedOrigins []string        `json:"allowed_origins,omitzero"`
+	Config         json.RawMessage `json:"config,omitzero"`
 }
 
-// Validate checks schema constraints on ServiceEntry.
-func (v *ServiceEntry) Validate() error {
+// Validate checks schema constraints on ServiceBinding.
+func (v *ServiceBinding) Validate() error {
 	if v == nil {
-		return errors.New("ServiceEntry: nil value")
+		return errors.New("ServiceBinding: nil value")
 	}
 	var errs []error
 	if v.Version == "" {
@@ -399,24 +398,34 @@ func (v *ServiceEntry) Validate() error {
 			errs = append(errs, err)
 		}
 	}
-	if v.REST != nil {
-		if err := v.REST.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("rest: %w", err))
+	if v.Transport == "" {
+		errs = append(errs, errors.New("transport: required"))
+	}
+	if v.Transport != "" {
+		switch v.Transport {
+		case "rest", "mcp", "a2a", "embedded":
+		default:
+			errs = append(errs, fmt.Errorf("transport: invalid enum value %q", v.Transport))
 		}
 	}
-	if v.MCP != nil {
-		if err := v.MCP.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("mcp: %w", err))
+	if v.Schema != "" {
+		if err := validateStringFormat("schema", "uri", v.Schema); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	if v.A2A != nil {
-		if err := v.A2A.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("a2a: %w", err))
+	if v.Endpoint != "" {
+		if err := validateStringFormat("endpoint", "uri", v.Endpoint); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	if v.Embedded != nil {
-		if err := v.Embedded.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("embedded: %w", err))
+	if v.ContinueURL != "" {
+		if err := validateStringFormat("continue_url", "uri", v.ContinueURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for i, elem := range v.AllowedOrigins {
+		if utf8.RuneCountInString(elem) < 1 {
+			errs = append(errs, fmt.Errorf("allowed_origins[%d]: minLength is %d", i, 1))
 		}
 	}
 	if len(errs) > 0 {
@@ -454,62 +463,26 @@ func (v *Total) Validate() error {
 	return nil
 }
 
-// TransportBinding represents the UCP TransportBinding schema type.
-type TransportBinding struct {
-	Schema         string   `json:"schema,omitzero"`
-	Endpoint       string   `json:"endpoint,omitzero"`
-	ContinueURL    string   `json:"continue_url,omitzero"`
-	AllowedOrigins []string `json:"allowed_origins,omitzero"`
-}
-
-// Validate checks schema constraints on TransportBinding.
-func (v *TransportBinding) Validate() error {
-	if v == nil {
-		return errors.New("TransportBinding: nil value")
-	}
-	var errs []error
-	if v.Schema != "" {
-		if err := validateStringFormat("schema", "uri", v.Schema); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if v.Endpoint != "" {
-		if err := validateStringFormat("endpoint", "uri", v.Endpoint); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if v.ContinueURL != "" {
-		if err := validateStringFormat("continue_url", "uri", v.ContinueURL); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	for i, elem := range v.AllowedOrigins {
-		if utf8.RuneCountInString(elem) < 1 {
-			errs = append(errs, fmt.Errorf("allowed_origins[%d]: minLength is %d", i, 1))
-		}
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
-}
-
 // UCPMeta represents the UCP UCPMeta schema type.
 type UCPMeta struct {
-	Version      string                     `json:"version"`
-	Profile      string                     `json:"profile,omitzero"`
-	SessionID    string                     `json:"session_id,omitzero"`
-	Services     map[string]ServiceEntry    `json:"services,omitzero"`
-	Capabilities []CapabilityMeta           `json:"capabilities,omitzero"`
-	Extensions   map[string]json.RawMessage `json:"-"`
+	Version         string                           `json:"version"`
+	Profile         string                           `json:"profile,omitzero"`
+	SessionID       string                           `json:"session_id,omitzero"`
+	Services        map[string][]ServiceBinding      `json:"services,omitzero"`
+	Capabilities    map[string][]CapabilityEntry     `json:"capabilities,omitzero"`
+	PaymentHandlers map[string][]PaymentHandlerEntry `json:"payment_handlers,omitzero"`
+	MapOrder        map[string][]string              `json:"map_order,omitzero"`
+	Extensions      map[string]json.RawMessage       `json:"-"`
 }
 
 var uCPMetaKnownKeys = map[string]struct{}{
-	"version":      {},
-	"profile":      {},
-	"session_id":   {},
-	"services":     {},
-	"capabilities": {},
+	"version":          {},
+	"profile":          {},
+	"session_id":       {},
+	"services":         {},
+	"capabilities":     {},
+	"payment_handlers": {},
+	"map_order":        {},
 }
 
 type uCPMetaAlias UCPMeta
@@ -569,14 +542,35 @@ func (v *UCPMeta) Validate() error {
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(v.Services)) {
-		elem := v.Services[k]
-		if err := elem.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("services[%q]: %w", k, err))
+		list := v.Services[k]
+		for i := range list {
+			if err := list[i].Validate(); err != nil {
+				errs = append(errs, fmt.Errorf("services[%q][%d]: %w", k, i, err))
+			}
 		}
 	}
-	for i := range v.Capabilities {
-		if err := v.Capabilities[i].Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("capabilities[%d]: %w", i, err))
+	for _, k := range slices.Sorted(maps.Keys(v.Capabilities)) {
+		list := v.Capabilities[k]
+		for i := range list {
+			if err := list[i].Validate(); err != nil {
+				errs = append(errs, fmt.Errorf("capabilities[%q][%d]: %w", k, i, err))
+			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(v.PaymentHandlers)) {
+		list := v.PaymentHandlers[k]
+		for i := range list {
+			if err := list[i].Validate(); err != nil {
+				errs = append(errs, fmt.Errorf("payment_handlers[%q][%d]: %w", k, i, err))
+			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(v.MapOrder)) {
+		list := v.MapOrder[k]
+		for i, elem := range list {
+			if utf8.RuneCountInString(elem) < 1 {
+				errs = append(errs, fmt.Errorf("map_order[%q][%d]: minLength is %d", k, i, 1))
+			}
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {

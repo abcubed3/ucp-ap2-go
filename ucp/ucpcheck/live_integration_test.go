@@ -67,13 +67,16 @@ func TestLiveProxyAndMultiVersionUCPAgent(t *testing.T) {
 	for _, ver := range versions {
 		sp := discovery.CloneProfile(liveProf)
 		sp.UCP.Version = ver
-		for i := range sp.UCP.Capabilities {
-			sp.UCP.Capabilities[i].Version = ver
+		for capName, entries := range sp.UCP.Capabilities {
+			for i := range entries {
+				entries[i].Version = ver
+			}
+			sp.UCP.Capabilities[capName] = entries
 		}
 		serverProfiles = append(serverProfiles, sp)
 
 		ap := discovery.CloneProfile(sp)
-		ap.SigningKeys = []discovery.SigningKey{agentJWK}
+		ap.Keys = []discovery.SigningKey{agentJWK}
 		agentProfiles[ver] = ap
 	}
 

@@ -61,7 +61,7 @@ func WithVerifySignatures(opts signing.VerifyOptions) ServerOption {
 }
 
 // WithRequireSignatures enables RFC 9421 verification against the resolved
-// UCP-Agent profile's signing_keys when true.
+// UCP-Agent profile's keys when true.
 func WithRequireSignatures(required bool) ServerOption {
 	return func(c *serverConfig) { c.requireSignatures = required }
 }

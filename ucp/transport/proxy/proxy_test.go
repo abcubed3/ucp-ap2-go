@@ -243,20 +243,19 @@ func newAP2ProxyFixture(t *testing.T) *ap2ProxyFixture {
 		t.Fatalf("IssueOpenPaymentMandate: %v", err)
 	}
 
-	capsFor := func(ver string, withAP2 bool) []discovery.Capability {
-		caps := []discovery.Capability{
-			{Name: schema.CapabilityCatalogID, Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/catalog"},
-			{Name: schema.CapabilityLocationID, Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/location"},
-			{Name: schema.CapabilityCartID, Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/cart"},
-			{Name: schema.CapabilityCheckoutID, Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/checkout"},
+	capsFor := func(ver string, withAP2 bool) map[string][]discovery.CapabilityEntry {
+		caps := map[string][]discovery.CapabilityEntry{
+			schema.CapabilityCatalogID:  {{Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/catalog"}},
+			schema.CapabilityLocationID: {{Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/location"}},
+			schema.CapabilityCartID:     {{Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/cart"}},
+			schema.CapabilityCheckoutID: {{Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/checkout"}},
 		}
 		if withAP2 {
-			caps = append(caps, discovery.Capability{
-				Name:    ap2bridge.ExtensionID,
+			caps[ap2bridge.ExtensionID] = []discovery.CapabilityEntry{{
 				Version: ver,
 				Spec:    "https://ucp.dev/" + ver + "/specification/ap2",
 				Extends: []string{schema.CapabilityCheckoutID},
-			})
+			}}
 		}
 		return caps
 	}
@@ -265,16 +264,16 @@ func newAP2ProxyFixture(t *testing.T) *ap2ProxyFixture {
 	merchProfOld := &discovery.Profile{UCP: discovery.ProfileUCPMeta{Version: schema.SpecVersion, Capabilities: capsFor(schema.SpecVersion, true)}}
 
 	agentProfA := &discovery.Profile{
-		UCP:         discovery.ProfileUCPMeta{Version: schema.SpecVersion, Capabilities: capsFor(schema.SpecVersion, true)},
-		SigningKeys: []discovery.SigningKey{jwkA},
+		UCP:  discovery.ProfileUCPMeta{Version: schema.SpecVersion, Capabilities: capsFor(schema.SpecVersion, true)},
+		Keys: []discovery.SigningKey{jwkA},
 	}
 	agentProfAAlt := &discovery.Profile{
-		UCP:         discovery.ProfileUCPMeta{Version: "2026-11-15", Capabilities: capsFor("2026-11-15", true)},
-		SigningKeys: []discovery.SigningKey{jwkA},
+		UCP:  discovery.ProfileUCPMeta{Version: "2026-11-15", Capabilities: capsFor("2026-11-15", true)},
+		Keys: []discovery.SigningKey{jwkA},
 	}
 	agentProfB := &discovery.Profile{
-		UCP:         discovery.ProfileUCPMeta{Version: schema.SpecVersion, Capabilities: capsFor(schema.SpecVersion, false)},
-		SigningKeys: []discovery.SigningKey{jwkB},
+		UCP:  discovery.ProfileUCPMeta{Version: schema.SpecVersion, Capabilities: capsFor(schema.SpecVersion, false)},
+		Keys: []discovery.SigningKey{jwkB},
 	}
 
 	return &ap2ProxyFixture{
@@ -1440,9 +1439,9 @@ func TestProxyAdditionalEdgeCasesAndRoundTripperOption(t *testing.T) {
 	prof := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"},
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
 			},
 		},
 	}
@@ -1560,9 +1559,9 @@ func TestProxyCoverageAndErrorBranches(t *testing.T) {
 	prof := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"},
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
 			},
 		},
 	}
@@ -1887,9 +1886,9 @@ func TestMCPProxyPinsEndpointPath(t *testing.T) {
 	prof := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"},
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
 			},
 		},
 	}
@@ -2203,8 +2202,8 @@ func TestMCPProxySessionIsolationAcrossMultiAgentKeyResolver(t *testing.T) {
 	prof := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
 			},
 		},
 	}
@@ -2701,11 +2700,11 @@ func TestProxyCheckoutSessionStoreResolution(t *testing.T) {
 func TestMCPProxyAll13UCPOperationsParity(t *testing.T) {
 	t.Parallel()
 
-	allCaps := []discovery.Capability{
-		{Name: schema.CapabilityCatalogID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"},
-		{Name: schema.CapabilityLocationID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"},
-		{Name: schema.CapabilityCartID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"},
-		{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
+	allCaps := map[string][]discovery.CapabilityEntry{
+		schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+		schema.CapabilityLocationID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"}},
+		schema.CapabilityCartID:     {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"}},
+		schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
 	}
 	merchProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
@@ -2722,8 +2721,8 @@ func TestMCPProxyAll13UCPOperationsParity(t *testing.T) {
 	checkoutOnlyAgentProf := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
-			Capabilities: []discovery.Capability{
-				{Name: schema.CapabilityCheckoutID, Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
 			},
 		},
 	}

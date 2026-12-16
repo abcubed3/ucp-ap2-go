@@ -744,7 +744,7 @@ func normalizeExternalRefs(bundle *bundleIndex, doc *schemaDoc, n *schemaNode) e
 		trimmed := bytes.TrimSpace(n.AdditionalProperties)
 		if len(trimmed) > 0 && trimmed[0] == '{' {
 			var sub schemaNode
-			if err := json.Unmarshal(trimmed, &sub); err == nil && sub.Ref != "" {
+			if err := json.Unmarshal(trimmed, &sub); err == nil && (sub.Ref != "" || (sub.Items != nil && sub.Items.Ref != "")) {
 				if err := normalizeExternalRefs(bundle, doc, &sub); err != nil {
 					return err
 				}
@@ -1113,13 +1113,56 @@ func renderFieldValidation(body, patterns *strings.Builder, imps *importTracker,
 			renderSliceItemValidation(body, imps, goName, jsonName, prop.Items)
 		}
 	case "object":
-		if isMapSchema(prop) {
-			imps.add("fmt")
-			imps.add("maps")
-			imps.add("slices")
-			fmt.Fprintf(body, "\tfor _, k := range slices.Sorted(maps.Keys(v.%s)) {\n", goName)
-			fmt.Fprintf(body, "\t\telem := v.%s[k]\n", goName)
-			fmt.Fprintf(body, "\t\tif err := elem.Validate(); err != nil {\n\t\t\terrs = append(errs, fmt.Errorf(%q, k, err))\n\t\t}\n\t}\n", jsonName+"[%q]: %w")
+		if req {
+			fmt.Fprintf(body, "\tif v.%s == nil {\n\t\terrs = append(errs, errors.New(%q))\n\t}\n", goName, jsonName+": required")
+		}
+		if valSchema, ok := mapValueSchema(prop); ok {
+			switch {
+			case valSchema.Ref != "":
+				imps.add("fmt")
+				imps.add("maps")
+				imps.add("slices")
+				fmt.Fprintf(body, "\tfor _, k := range slices.Sorted(maps.Keys(v.%s)) {\n", goName)
+				fmt.Fprintf(body, "\t\telem := v.%s[k]\n", goName)
+				fmt.Fprintf(body, "\t\tif err := elem.Validate(); err != nil {\n\t\t\terrs = append(errs, fmt.Errorf(%q, k, err))\n\t\t}\n\t}\n", jsonName+"[%q]: %w")
+			case valSchema.Type.primary() == "array" && valSchema.Items != nil:
+				hasMinItems := valSchema.MinItems != nil && *valSchema.MinItems > 0
+				hasRefItem := valSchema.Items.Ref != ""
+				strEnums := stringEnumValues(valSchema.Items.Enum)
+				hasStrItemCheck := valSchema.Items.Type.primary() == "string" && (len(strEnums) > 0 || (valSchema.Items.MinLength != nil && *valSchema.Items.MinLength > 0))
+				if hasMinItems || hasRefItem || hasStrItemCheck {
+					imps.add("fmt")
+					imps.add("maps")
+					imps.add("slices")
+					fmt.Fprintf(body, "\tfor _, k := range slices.Sorted(maps.Keys(v.%s)) {\n", goName)
+					fmt.Fprintf(body, "\t\tlist := v.%s[k]\n", goName)
+					if hasMinItems {
+						fmt.Fprintf(body, "\t\tif len(list) < %d {\n\t\t\terrs = append(errs, fmt.Errorf(%q, k, %d))\n\t\t}\n", *valSchema.MinItems, jsonName+"[%q]: requires at least %d item(s)", *valSchema.MinItems)
+					}
+					if hasRefItem {
+						fmt.Fprintf(body, "\t\tfor i := range list {\n\t\t\tif err := list[i].Validate(); err != nil {\n\t\t\t\terrs = append(errs, fmt.Errorf(%q, k, i, err))\n\t\t\t}\n\t\t}\n", jsonName+"[%q][%d]: %w")
+					} else if hasStrItemCheck {
+						fmt.Fprintf(body, "\t\tfor i, elem := range list {\n")
+						if valSchema.Items.MinLength != nil && *valSchema.Items.MinLength > 0 {
+							imps.add("unicode/utf8")
+							fmt.Fprintf(body, "\t\t\tif utf8.RuneCountInString(elem) < %d {\n\t\t\t\terrs = append(errs, fmt.Errorf(%q, k, i, %d))\n\t\t\t}\n", *valSchema.Items.MinLength, jsonName+"[%q][%d]: minLength is %d", *valSchema.Items.MinLength)
+						}
+						if len(strEnums) > 0 {
+							body.WriteString("\t\t\tswitch elem {\n\t\t\tcase ")
+							for i, ev := range strEnums {
+								if i > 0 {
+									body.WriteString(", ")
+								}
+								fmt.Fprintf(body, "%q", ev)
+							}
+							body.WriteString(":\n\t\t\tdefault:\n")
+							fmt.Fprintf(body, "\t\t\t\terrs = append(errs, fmt.Errorf(%q, k, i, elem))\n\t\t\t}\n", jsonName+"[%q][%d]: invalid enum value %q")
+						}
+						body.WriteString("\t\t}\n")
+					}
+					body.WriteString("\t}\n")
+				}
+			}
 		}
 	}
 }
@@ -1380,8 +1423,11 @@ func resolveGoType(imps *importTracker, prop *schemaNode, req bool) string {
 		}
 		return "[]" + resolveArrayItemType(imps, prop.Items)
 	case "object":
-		if elemType, ok := mapValueType(prop); ok {
-			return "map[string]" + elemType
+		if valSchema, ok := mapValueSchema(prop); ok {
+			if valSchema.Ref != "" {
+				return "map[string]" + strings.TrimPrefix(valSchema.Ref, "#/$defs/")
+			}
+			return "map[string]" + resolveGoType(imps, valSchema, true)
 		}
 		return "map[string]any"
 	default:
@@ -1396,23 +1442,28 @@ func resolveArrayItemType(imps *importTracker, item *schemaNode) string {
 	return resolveGoType(imps, item, true)
 }
 
-func isMapSchema(prop *schemaNode) bool {
-	_, ok := mapValueType(prop)
-	return ok
-}
-
-func mapValueType(prop *schemaNode) (string, bool) {
+func mapValueSchema(prop *schemaNode) (*schemaNode, bool) {
 	if len(prop.AdditionalProperties) == 0 {
-		return "", false
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(prop.AdditionalProperties)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false
 	}
 	var sub schemaNode
-	if err := json.Unmarshal(prop.AdditionalProperties, &sub); err != nil {
-		return "", false
+	if err := json.Unmarshal(trimmed, &sub); err != nil {
+		return nil, false
 	}
 	if sub.Ref != "" {
-		return strings.TrimPrefix(sub.Ref, "#/$defs/"), true
+		return &sub, true
 	}
-	return "", false
+	if sub.Type.primary() == "array" && sub.Items != nil {
+		return &sub, true
+	}
+	if p := sub.Type.primary(); p != "" && p != "object" {
+		return &sub, true
+	}
+	return nil, false
 }
 
 var initialisms = map[string]string{

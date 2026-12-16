@@ -9,42 +9,19 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"unicode/utf8"
 )
-
-// PaymentConfig represents the UCP PaymentConfig schema type.
-type PaymentConfig struct {
-	Handlers []PaymentHandlerRef `json:"handlers,omitzero"`
-}
-
-// Validate checks schema constraints on PaymentConfig.
-func (v *PaymentConfig) Validate() error {
-	if v == nil {
-		return errors.New("PaymentConfig: nil value")
-	}
-	var errs []error
-	for i := range v.Handlers {
-		if err := v.Handlers[i].Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("handlers[%d]: %w", i, err))
-		}
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
-}
 
 // Profile represents the UCP Profile schema type.
 type Profile struct {
-	UCP         ProfileUCPMeta             `json:"ucp"`
-	SigningKeys []SigningKey               `json:"signing_keys,omitzero"`
-	Payment     *PaymentConfig             `json:"payment,omitzero"`
-	Extensions  map[string]json.RawMessage `json:"-"`
+	UCP        ProfileUCPMeta             `json:"ucp"`
+	Keys       []SigningKey               `json:"keys,omitzero"`
+	Extensions map[string]json.RawMessage `json:"-"`
 }
 
 var profileKnownKeys = map[string]struct{}{
-	"ucp":          {},
-	"signing_keys": {},
-	"payment":      {},
+	"ucp":  {},
+	"keys": {},
 }
 
 type profileAlias Profile
@@ -93,14 +70,9 @@ func (v *Profile) Validate() error {
 	if err := v.UCP.Validate(); err != nil {
 		errs = append(errs, fmt.Errorf("ucp: %w", err))
 	}
-	for i := range v.SigningKeys {
-		if err := v.SigningKeys[i].Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("signing_keys[%d]: %w", i, err))
-		}
-	}
-	if v.Payment != nil {
-		if err := v.Payment.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("payment: %w", err))
+	for i := range v.Keys {
+		if err := v.Keys[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("keys[%d]: %w", i, err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
@@ -114,16 +86,20 @@ func (v *Profile) Validate() error {
 
 // ProfileUCPMeta represents the UCP ProfileUCPMeta schema type.
 type ProfileUCPMeta struct {
-	Version      string                     `json:"version"`
-	Services     map[string]ServiceEntry    `json:"services,omitzero"`
-	Capabilities []CapabilityMeta           `json:"capabilities,omitzero"`
-	Extensions   map[string]json.RawMessage `json:"-"`
+	Version         string                           `json:"version"`
+	Services        map[string][]ServiceBinding      `json:"services"`
+	Capabilities    map[string][]CapabilityEntry     `json:"capabilities,omitzero"`
+	PaymentHandlers map[string][]PaymentHandlerEntry `json:"payment_handlers"`
+	MapOrder        map[string][]string              `json:"map_order,omitzero"`
+	Extensions      map[string]json.RawMessage       `json:"-"`
 }
 
 var profileUCPMetaKnownKeys = map[string]struct{}{
-	"version":      {},
-	"services":     {},
-	"capabilities": {},
+	"version":          {},
+	"services":         {},
+	"capabilities":     {},
+	"payment_handlers": {},
+	"map_order":        {},
 }
 
 type profileUCPMetaAlias ProfileUCPMeta
@@ -172,15 +148,42 @@ func (v *ProfileUCPMeta) Validate() error {
 	if v.Version == "" {
 		errs = append(errs, errors.New("version: required"))
 	}
+	if v.Services == nil {
+		errs = append(errs, errors.New("services: required"))
+	}
 	for _, k := range slices.Sorted(maps.Keys(v.Services)) {
-		elem := v.Services[k]
-		if err := elem.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("services[%q]: %w", k, err))
+		list := v.Services[k]
+		for i := range list {
+			if err := list[i].Validate(); err != nil {
+				errs = append(errs, fmt.Errorf("services[%q][%d]: %w", k, i, err))
+			}
 		}
 	}
-	for i := range v.Capabilities {
-		if err := v.Capabilities[i].Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("capabilities[%d]: %w", i, err))
+	for _, k := range slices.Sorted(maps.Keys(v.Capabilities)) {
+		list := v.Capabilities[k]
+		for i := range list {
+			if err := list[i].Validate(); err != nil {
+				errs = append(errs, fmt.Errorf("capabilities[%q][%d]: %w", k, i, err))
+			}
+		}
+	}
+	if v.PaymentHandlers == nil {
+		errs = append(errs, errors.New("payment_handlers: required"))
+	}
+	for _, k := range slices.Sorted(maps.Keys(v.PaymentHandlers)) {
+		list := v.PaymentHandlers[k]
+		for i := range list {
+			if err := list[i].Validate(); err != nil {
+				errs = append(errs, fmt.Errorf("payment_handlers[%q][%d]: %w", k, i, err))
+			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(v.MapOrder)) {
+		list := v.MapOrder[k]
+		for i, elem := range list {
+			if utf8.RuneCountInString(elem) < 1 {
+				errs = append(errs, fmt.Errorf("map_order[%q][%d]: minLength is %d", k, i, 1))
+			}
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
