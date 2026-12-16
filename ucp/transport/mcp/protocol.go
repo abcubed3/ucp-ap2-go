@@ -87,9 +87,9 @@ const (
 	ToolUpdateCheckout    = transport.OpUpdateCheckout
 	ToolCompleteCheckout  = transport.OpCompleteCheckout
 	ToolCancelCheckout    = transport.OpCancelCheckout
-	ToolGetOrder          = "get_order"
-	ToolUpdateOrder       = "update_order"
-	ToolCancelOrder       = "cancel_order"
+	ToolGetOrder          = transport.OpGetOrder
+	ToolUpdateOrder       = transport.OpUpdateOrder
+	ToolCancelOrder       = transport.OpCancelOrder
 )
 
 // RPCRequest represents a JSON-RPC 2.0 request or notification envelope.

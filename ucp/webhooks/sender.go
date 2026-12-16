@@ -11,9 +11,11 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
@@ -103,23 +105,34 @@ func WithRequestTimeout(d time.Duration) SenderOption {
 	}
 }
 
+// WithMerchantProfileURL sets the merchant /.well-known/ucp profile URL sent in
+// the UCP-Agent header (`profile="<url>"`) and covered by the RFC 9421 webhook
+// signature so receivers can dynamically fetch the merchant's signing keys.
+func WithMerchantProfileURL(profileURL string) SenderOption {
+	return func(s *Sender) {
+		s.merchantProfileURL = strings.TrimSpace(profileURL)
+	}
+}
+
 // Sender signs and delivers UCP order lifecycle webhook payloads with RFC 9421
-// HTTP Message Signatures, RFC 9530 Content-Digest, Idempotency-Key, and
-// bounded retry backoff.
+// HTTP Message Signatures, RFC 9530 Content-Digest, Idempotency-Key, optional
+// UCP-Agent profile identification, and bounded retry backoff.
 type Sender struct {
-	keyID          string
-	signingKey     *ecdsa.PrivateKey
-	signer         crypto.Signer
-	customClient   *http.Client
-	client         *http.Client
-	allowPrivate   bool
-	allowLoopback  bool
-	clock          func() time.Time
-	hook           telemetry.Hook
-	maxAttempts    int
-	backoffs       []time.Duration
-	requestTimeout time.Duration
-	maxRespBytes   int64
+	keyID              string
+	signingKey         *ecdsa.PrivateKey
+	signer             crypto.Signer
+	merchantProfileURL string
+	ucpAgentHeader     string
+	customClient       *http.Client
+	client             *http.Client
+	allowPrivate       bool
+	allowLoopback      bool
+	clock              func() time.Time
+	hook               telemetry.Hook
+	maxAttempts        int
+	backoffs           []time.Duration
+	requestTimeout     time.Duration
+	maxRespBytes       int64
 }
 
 // NewSender constructs a signed webhook [*Sender], eagerly validating and
@@ -150,6 +163,13 @@ func NewSender(opts ...SenderOption) (*Sender, error) {
 			return nil, fmt.Errorf("webhooks: invalid signing key: %w", err)
 		}
 	}
+	if s.merchantProfileURL != "" {
+		hdr, err := signing.FormatUCPAgentWithOptions(s.merchantProfileURL, "", s.allowLoopback)
+		if err != nil {
+			return nil, fmt.Errorf("webhooks: invalid merchant profile URL %q: %w", s.merchantProfileURL, err)
+		}
+		s.ucpAgentHeader = hdr
+	}
 	s.client = transport.BuildSafeHTTPClientWithOptions(s.customClient, s.allowPrivate, s.allowLoopback)
 	return s, nil
 }
@@ -160,15 +180,6 @@ func NewSender(opts ...SenderOption) (*Sender, error) {
 func (s *Sender) Deliver(ctx context.Context, targetURL string, event Event) (*Ack, error) {
 	if s == nil {
 		return nil, errors.New("webhooks: nil sender")
-	}
-	if (s.signingKey == nil && s.signer == nil) || s.keyID == "" {
-		return nil, fmt.Errorf("%w: signing key and keyID are required", ErrInvalidWebhookSignature)
-	}
-	u, err := discovery.ValidateURLWithOptions(targetURL, discovery.URLValidationOptions{
-		AllowInsecureLoopback: s.allowLoopback,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("webhooks: invalid target URL %q: %w", targetURL, err)
 	}
 	if event.OccurredAt.IsZero() {
 		event.OccurredAt = s.clock().UTC()
@@ -181,6 +192,42 @@ func (s *Sender) Deliver(ctx context.Context, targetURL string, event Event) (*A
 	if err != nil {
 		return nil, fmt.Errorf("%w: marshaling event: %w", ErrInvalidEvent, err)
 	}
+	return s.deliverPayload(ctx, targetURL, event.EventID, event.EventType, payload)
+}
+
+// DeliverOrderSnapshot signs and POSTs a UCP full-order JSON snapshot to
+// targetURL with Idempotency-Key set to eventID and optional UCP-Agent header.
+func (s *Sender) DeliverOrderSnapshot(ctx context.Context, targetURL string, order *schema.Order, eventID string) (*Ack, error) {
+	if s == nil {
+		return nil, errors.New("webhooks: nil sender")
+	}
+	eventID = strings.TrimSpace(eventID)
+	if eventID == "" {
+		return nil, fmt.Errorf("%w: event_id is required", ErrInvalidEvent)
+	}
+	if order == nil {
+		return nil, fmt.Errorf("%w: order is required", ErrInvalidEvent)
+	}
+	if err := order.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: order: %w", ErrInvalidEvent, err)
+	}
+	payload, err := json.Marshal(order)
+	if err != nil {
+		return nil, fmt.Errorf("%w: marshaling order snapshot: %w", ErrInvalidEvent, err)
+	}
+	return s.deliverPayload(ctx, targetURL, eventID, eventTypeForOrder(order), payload)
+}
+
+func (s *Sender) deliverPayload(ctx context.Context, targetURL, eventID, eventType string, payload []byte) (*Ack, error) {
+	if (s.signingKey == nil && s.signer == nil) || s.keyID == "" {
+		return nil, fmt.Errorf("%w: signing key and keyID are required", ErrInvalidWebhookSignature)
+	}
+	u, err := discovery.ValidateURLWithOptions(targetURL, discovery.URLValidationOptions{
+		AllowInsecureLoopback: s.allowLoopback,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("webhooks: invalid target URL %q: %w", targetURL, err)
+	}
 
 	var lastErr error
 	for attempt := 1; attempt <= s.maxAttempts; attempt++ {
@@ -188,7 +235,7 @@ func (s *Sender) Deliver(ctx context.Context, targetURL string, event Event) (*A
 			return nil, err
 		}
 
-		ack, retry, retryAfter, attemptErr := s.deliverOnce(ctx, u.String(), event, payload, attempt)
+		ack, retry, retryAfter, attemptErr := s.deliverOnce(ctx, u.String(), eventID, eventType, payload, attempt)
 		if attemptErr == nil {
 			return ack, nil
 		}
@@ -211,13 +258,13 @@ func (s *Sender) Deliver(ctx context.Context, targetURL string, event Event) (*A
 	return nil, fmt.Errorf("%w: %w", ErrDeliveryFailed, lastErr)
 }
 
-func (s *Sender) deliverOnce(ctx context.Context, target string, event Event, payload []byte, attempt int) (*Ack, bool, time.Duration, error) {
+func (s *Sender) deliverOnce(ctx context.Context, target, eventID, eventType string, payload []byte, attempt int) (*Ack, bool, time.Duration, error) {
 	start := s.clock()
-	spanCtx, endSpan := telemetry.StartWebhook(ctx, s.hook, "outbound", event.EventType)
+	spanCtx, endSpan := telemetry.StartWebhook(ctx, s.hook, "outbound", eventType)
 	ev := telemetry.WebhookEvent{
 		Direction: "outbound",
-		EventID:   event.EventID,
-		EventType: event.EventType,
+		EventID:   eventID,
+		EventType: eventType,
 		Attempt:   attempt,
 	}
 	defer func() {
@@ -242,7 +289,10 @@ func (s *Sender) deliverOnce(ctx context.Context, target string, event Event, pa
 	req.Host = req.URL.Host
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set(HeaderIdempotencyKey, event.EventID)
+	req.Header.Set(HeaderIdempotencyKey, eventID)
+	if s.ucpAgentHeader != "" {
+		req.Header.Set("UCP-Agent", s.ucpAgentHeader)
+	}
 	telemetry.InjectHTTP(reqCtx, s.hook, req.Header)
 
 	covered := []string{"@method", "@authority", "@path"}
@@ -250,6 +300,9 @@ func (s *Sender) deliverOnce(ctx context.Context, target string, event Event, pa
 		covered = append(covered, "@query")
 	}
 	covered = append(covered, "content-digest", "idempotency-key")
+	if s.ucpAgentHeader != "" {
+		covered = append(covered, "ucp-agent")
+	}
 
 	if err := signing.SignRequest(req, signing.SignOptions{
 		KeyID:             s.keyID,
@@ -303,7 +356,7 @@ func (s *Sender) deliverOnce(ctx context.Context, target string, event Event, pa
 			ack.Status = "accepted"
 		}
 		if ack.EventID == "" {
-			ack.EventID = event.EventID
+			ack.EventID = eventID
 		}
 		return &ack, false, 0, nil
 	}

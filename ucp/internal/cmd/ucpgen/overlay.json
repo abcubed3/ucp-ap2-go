@@ -82,6 +82,12 @@
     "Fulfillment": {
       "extensible": true
     },
+    "FulfillmentEvent": {
+      "extensible": true
+    },
+    "FulfillmentExpectation": {
+      "extensible": true
+    },
     "GetProductRequest": {
       "extensible": true
     },
@@ -140,6 +146,15 @@
       "extensible": true
     },
     "Order": {
+      "extensible": true
+    },
+    "OrderAdjustment": {
+      "extensible": true
+    },
+    "OrderFulfillment": {
+      "extensible": true
+    },
+    "OrderLineItem": {
       "extensible": true
     },
     "PaymentHandlerEntry": {

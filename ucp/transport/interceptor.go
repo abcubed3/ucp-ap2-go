@@ -386,6 +386,9 @@ func NewServiceWrapper(svc MerchantService, opts ...WrapperOption) *ServiceWrapp
 		if askSvc, ok := svc.(AskService); ok {
 			h.Ask = askSvc
 		}
+		if ordSvc, ok := svc.(OrderService); ok {
+			h.Order = ordSvc
+		}
 	}
 	w := NewServiceWrapperFromHandlers(h, opts...)
 	w.svc = svc
@@ -405,7 +408,7 @@ func NewServiceWrapperFromHandlers(h Handlers, opts ...WrapperOption) *ServiceWr
 	adapter.codecRegistry = engine.cfg.codecRegistry
 	adapter.allowCodecFallback = engine.cfg.allowCodecFallback
 	adapter.allowInsecureLoopback = engine.cfg.allowInsecureLoopback
-	if h.Catalog == nil && h.CatalogSearch == nil && h.CatalogLookup == nil && h.Location == nil && h.Ask == nil && h.Cart == nil && h.Checkout == nil {
+	if h.Catalog == nil && h.CatalogSearch == nil && h.CatalogLookup == nil && h.Location == nil && h.Ask == nil && h.Cart == nil && h.Checkout == nil && h.Order == nil {
 		engine.handler = nil
 	}
 	w.engine = engine
@@ -483,7 +486,7 @@ func (w *ServiceWrapper) AP2Enabled() bool {
 // SupportedOperations returns the set of UCP operation identifiers implemented
 // by this wrapper's configured handlers.
 func (w *ServiceWrapper) SupportedOperations() map[string]bool {
-	ops := make(map[string]bool, 15)
+	ops := make(map[string]bool, 20)
 	if w == nil {
 		return ops
 	}
@@ -527,6 +530,11 @@ func (w *ServiceWrapper) SupportedOperations() map[string]bool {
 		ops[OpCompleteCheckout] = true
 		ops[OpCancelCheckout] = true
 	}
+	if w.handlers.Order != nil {
+		ops[OpGetOrder] = true
+		ops[OpUpdateOrder] = true
+		ops[OpCancelOrder] = true
+	}
 	return ops
 }
 
@@ -549,6 +557,9 @@ func allStandardOperations() []string {
 		OpUpdateCheckout,
 		OpCompleteCheckout,
 		OpCancelCheckout,
+		OpGetOrder,
+		OpUpdateOrder,
+		OpCancelOrder,
 	}
 }
 
@@ -752,6 +763,36 @@ func (w *ServiceWrapper) CancelCheckout(ctx context.Context, meta RequestMeta, i
 	return invokeTyped[schema.Checkout](ctx, w, meta, OpCancelCheckout, id, nil)
 }
 
+// GetOrder wraps [OrderService.GetOrder].
+func (w *ServiceWrapper) GetOrder(ctx context.Context, meta RequestMeta, id string) (*CallResult[schema.Order], error) {
+	if id == "" {
+		return nil, fmt.Errorf("%w: order id is required", ErrInvalidRequest)
+	}
+	return invokeTyped[schema.Order](ctx, w, meta, OpGetOrder, id, nil)
+}
+
+// UpdateOrder wraps [OrderService.UpdateOrder].
+func (w *ServiceWrapper) UpdateOrder(ctx context.Context, meta RequestMeta, id string, req *schema.Order) (*CallResult[schema.Order], error) {
+	if id == "" || req == nil {
+		return nil, fmt.Errorf("%w: order id and request body are required", ErrInvalidRequest)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	}
+	if req.ID != id {
+		return nil, fmt.Errorf("%w: order id %q does not match path id %q", ErrInvalidRequest, req.ID, id)
+	}
+	return invokeTyped[schema.Order](ctx, w, meta, OpUpdateOrder, id, req)
+}
+
+// CancelOrder wraps [OrderService.CancelOrder].
+func (w *ServiceWrapper) CancelOrder(ctx context.Context, meta RequestMeta, id string) (*CallResult[schema.Order], error) {
+	if id == "" {
+		return nil, fmt.Errorf("%w: order id is required", ErrInvalidRequest)
+	}
+	return invokeTyped[schema.Order](ctx, w, meta, OpCancelOrder, id, nil)
+}
+
 type typedCallCarrierKey struct{}
 
 type typedCallCarrier struct {
@@ -851,6 +892,8 @@ func callResultFromRaw[T any](res *RawCallResult, typedVal any, session *negotia
 		}
 	} else if cart, ok := any(valPtr).(*schema.Cart); ok && cart != nil && cart.UCP != nil {
 		out.Negotiated = cart.UCP
+	} else if ord, ok := any(valPtr).(*schema.Order); ok && ord != nil && ord.UCP != nil {
+		out.Negotiated = ord.UCP
 	} else if catResp, ok := any(valPtr).(*schema.CatalogSearchResponse); ok && catResp != nil && catResp.UCP != nil {
 		out.Negotiated = catResp.UCP
 	} else if lookupResp, ok := any(valPtr).(*schema.CatalogLookupResponse); ok && lookupResp != nil && lookupResp.UCP != nil {
@@ -1242,6 +1285,64 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		}
 		return a.finalizeCheckout(codec, op, chk, session, carrier)
 
+	case OpGetOrder:
+		if a.handlers.Order == nil {
+			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
+		}
+		if env.ResourceID == "" {
+			return nil, fmt.Errorf("%w: order id is required", ErrInvalidRequest)
+		}
+		ord, err := a.handlers.Order.GetOrder(ctx, env.ResourceID)
+		if err != nil {
+			return nil, err
+		}
+		if ord != nil && ord.UCP == nil && session != nil {
+			ord.UCP = session.ToUCPMeta(ord.ID)
+		}
+		return marshalTypedResult(codec, op, ord, carrier)
+
+	case OpUpdateOrder:
+		if a.handlers.Order == nil {
+			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
+		}
+		if env.ResourceID == "" {
+			return nil, fmt.Errorf("%w: order id is required", ErrInvalidRequest)
+		}
+		req, err := decodeTypedRequest[schema.Order](codec, op, env.RawRequest, carrier, true)
+		if err != nil {
+			return nil, err
+		}
+		if err := req.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+		}
+		if req.ID != env.ResourceID {
+			return nil, fmt.Errorf("%w: order id %q does not match path id %q", ErrInvalidRequest, req.ID, env.ResourceID)
+		}
+		ord, err := a.handlers.Order.UpdateOrder(ctx, env.ResourceID, req)
+		if err != nil {
+			return nil, err
+		}
+		if ord != nil && ord.UCP == nil && session != nil {
+			ord.UCP = session.ToUCPMeta(ord.ID)
+		}
+		return marshalTypedResult(codec, op, ord, carrier)
+
+	case OpCancelOrder:
+		if a.handlers.Order == nil {
+			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
+		}
+		if env.ResourceID == "" {
+			return nil, fmt.Errorf("%w: order id is required", ErrInvalidRequest)
+		}
+		ord, err := a.handlers.Order.CancelOrder(ctx, env.ResourceID)
+		if err != nil {
+			return nil, err
+		}
+		if ord != nil && ord.UCP == nil && session != nil {
+			ord.UCP = session.ToUCPMeta(ord.ID)
+		}
+		return marshalTypedResult(codec, op, ord, carrier)
+
 	default:
 		return nil, fmt.Errorf("%w: unknown operation %q", ErrInvalidRequest, op)
 	}
@@ -1306,6 +1407,8 @@ func requiredCapabilitiesForOperation(op string) []string {
 		return []string{schema.CapabilityCartID}
 	case OpCreateCheckout, OpGetCheckout, OpUpdateCheckout, OpCompleteCheckout, OpCancelCheckout:
 		return []string{schema.CapabilityCheckoutID}
+	case OpGetOrder, OpUpdateOrder, OpCancelOrder:
+		return []string{schema.CapabilityOrderID}
 	default:
 		return nil
 	}

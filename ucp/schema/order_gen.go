@@ -21,9 +21,10 @@ type Order struct {
 	PermalinkURL string                     `json:"permalink_url,omitzero"`
 	Status       string                     `json:"status"`
 	Currency     string                     `json:"currency"`
-	LineItems    []LineItem                 `json:"line_items"`
+	LineItems    []OrderLineItem            `json:"line_items"`
 	Totals       []Total                    `json:"totals"`
-	Fulfillment  *Fulfillment               `json:"fulfillment,omitzero"`
+	Fulfillment  *OrderFulfillment          `json:"fulfillment,omitzero"`
+	Adjustments  []OrderAdjustment          `json:"adjustments,omitzero"`
 	Discounts    *DiscountsExtension        `json:"discounts,omitzero"`
 	Loyalty      *LoyaltyExtension          `json:"loyalty,omitzero"`
 	CreatedAt    string                     `json:"created_at,omitzero"`
@@ -41,6 +42,7 @@ var orderKnownKeys = map[string]struct{}{
 	"line_items":    {},
 	"totals":        {},
 	"fulfillment":   {},
+	"adjustments":   {},
 	"discounts":     {},
 	"loyalty":       {},
 	"created_at":    {},
@@ -148,6 +150,11 @@ func (v *Order) Validate() error {
 			errs = append(errs, fmt.Errorf("fulfillment: %w", err))
 		}
 	}
+	for i := range v.Adjustments {
+		if err := v.Adjustments[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("adjustments[%d]: %w", i, err))
+		}
+	}
 	if v.Discounts != nil {
 		if err := v.Discounts.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("discounts: %w", err))
@@ -170,6 +177,366 @@ func (v *Order) Validate() error {
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// OrderAdjustment represents the UCP OrderAdjustment schema type.
+type OrderAdjustment struct {
+	ID          string                     `json:"id"`
+	Type        string                     `json:"type"`
+	Status      string                     `json:"status"`
+	OccurredAt  string                     `json:"occurred_at"`
+	Amount      *Money                     `json:"amount,omitzero"`
+	LineItems   []OrderLineItemRef         `json:"line_items,omitzero"`
+	Description string                     `json:"description,omitzero"`
+	Extensions  map[string]json.RawMessage `json:"-"`
+}
+
+var orderAdjustmentKnownKeys = map[string]struct{}{
+	"id":          {},
+	"type":        {},
+	"status":      {},
+	"occurred_at": {},
+	"amount":      {},
+	"line_items":  {},
+	"description": {},
+}
+
+type orderAdjustmentAlias OrderAdjustment
+
+type orderAdjustmentUnmarshal struct {
+	orderAdjustmentAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v OrderAdjustment) MarshalJSON() ([]byte, error) {
+	type alias OrderAdjustment
+	return marshalWithExtensions(alias(v), v.Extensions, orderAdjustmentKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *OrderAdjustment) UnmarshalJSON(data []byte) error {
+	var a orderAdjustmentUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = OrderAdjustment(a.orderAdjustmentAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *OrderAdjustment) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a orderAdjustmentUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = OrderAdjustment(a.orderAdjustmentAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on OrderAdjustment.
+func (v *OrderAdjustment) Validate() error {
+	if v == nil {
+		return errors.New("OrderAdjustment: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.Type == "" {
+		errs = append(errs, errors.New("type: required"))
+	}
+	if v.Type != "" {
+		switch v.Type {
+		case "cancellation", "return", "refund", "dispute":
+		default:
+			errs = append(errs, fmt.Errorf("type: invalid enum value %q", v.Type))
+		}
+	}
+	if v.Status == "" {
+		errs = append(errs, errors.New("status: required"))
+	}
+	if v.Status != "" {
+		switch v.Status {
+		case "pending", "completed", "failed":
+		default:
+			errs = append(errs, fmt.Errorf("status: invalid enum value %q", v.Status))
+		}
+	}
+	if v.OccurredAt == "" {
+		errs = append(errs, errors.New("occurred_at: required"))
+	}
+	if v.OccurredAt != "" {
+		if err := validateStringFormat("occurred_at", "date-time", v.OccurredAt); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.Amount != nil {
+		if err := v.Amount.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("amount: %w", err))
+		}
+	}
+	for i := range v.LineItems {
+		if err := v.LineItems[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("line_items[%d]: %w", i, err))
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// OrderFulfillment represents the UCP OrderFulfillment schema type.
+type OrderFulfillment struct {
+	Methods          []string                   `json:"methods,omitzero"`
+	SelectedOptionID string                     `json:"selected_option_id,omitzero"`
+	Options          []FulfillmentOption        `json:"options,omitzero"`
+	Destination      *PostalAddress             `json:"destination,omitzero"`
+	LocationID       string                     `json:"location_id,omitzero"`
+	Instructions     string                     `json:"instructions,omitzero"`
+	Expectations     []FulfillmentExpectation   `json:"expectations,omitzero"`
+	Events           []FulfillmentEvent         `json:"events,omitzero"`
+	Extensions       map[string]json.RawMessage `json:"-"`
+}
+
+var orderFulfillmentKnownKeys = map[string]struct{}{
+	"methods":            {},
+	"selected_option_id": {},
+	"options":            {},
+	"destination":        {},
+	"location_id":        {},
+	"instructions":       {},
+	"expectations":       {},
+	"events":             {},
+}
+
+type orderFulfillmentAlias OrderFulfillment
+
+type orderFulfillmentUnmarshal struct {
+	orderFulfillmentAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v OrderFulfillment) MarshalJSON() ([]byte, error) {
+	type alias OrderFulfillment
+	return marshalWithExtensions(alias(v), v.Extensions, orderFulfillmentKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *OrderFulfillment) UnmarshalJSON(data []byte) error {
+	var a orderFulfillmentUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = OrderFulfillment(a.orderFulfillmentAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *OrderFulfillment) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a orderFulfillmentUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = OrderFulfillment(a.orderFulfillmentAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on OrderFulfillment.
+func (v *OrderFulfillment) Validate() error {
+	if v == nil {
+		return errors.New("OrderFulfillment: nil value")
+	}
+	var errs []error
+	for i, elem := range v.Methods {
+		switch elem {
+		case "shipping", "pickup", "digital":
+		default:
+			errs = append(errs, fmt.Errorf("methods[%d]: invalid enum value %q", i, elem))
+		}
+	}
+	for i := range v.Options {
+		if err := v.Options[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("options[%d]: %w", i, err))
+		}
+	}
+	if v.Destination != nil {
+		if err := v.Destination.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("destination: %w", err))
+		}
+	}
+	for i := range v.Expectations {
+		if err := v.Expectations[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("expectations[%d]: %w", i, err))
+		}
+	}
+	for i := range v.Events {
+		if err := v.Events[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("events[%d]: %w", i, err))
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// OrderLineItem represents the UCP OrderLineItem schema type.
+type OrderLineItem struct {
+	ID         string                     `json:"id"`
+	Item       ItemRef                    `json:"item"`
+	Quantity   OrderLineItemQuantity      `json:"quantity"`
+	Totals     []Total                    `json:"totals"`
+	Status     string                     `json:"status,omitzero"`
+	Extensions map[string]json.RawMessage `json:"-"`
+}
+
+var orderLineItemKnownKeys = map[string]struct{}{
+	"id":       {},
+	"item":     {},
+	"quantity": {},
+	"totals":   {},
+	"status":   {},
+}
+
+type orderLineItemAlias OrderLineItem
+
+type orderLineItemUnmarshal struct {
+	orderLineItemAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v OrderLineItem) MarshalJSON() ([]byte, error) {
+	type alias OrderLineItem
+	return marshalWithExtensions(alias(v), v.Extensions, orderLineItemKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *OrderLineItem) UnmarshalJSON(data []byte) error {
+	var a orderLineItemUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = OrderLineItem(a.orderLineItemAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *OrderLineItem) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a orderLineItemUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = OrderLineItem(a.orderLineItemAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on OrderLineItem.
+func (v *OrderLineItem) Validate() error {
+	if v == nil {
+		return errors.New("OrderLineItem: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if err := v.Item.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("item: %w", err))
+	}
+	if err := v.Quantity.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("quantity: %w", err))
+	}
+	if v.Totals == nil {
+		errs = append(errs, errors.New("totals: required"))
+	}
+	for i := range v.Totals {
+		if err := v.Totals[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("totals[%d]: %w", i, err))
+		}
+	}
+	if v.Status != "" {
+		switch v.Status {
+		case "processing", "partial", "fulfilled", "removed":
+		default:
+			errs = append(errs, fmt.Errorf("status: invalid enum value %q", v.Status))
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// OrderLineItemQuantity represents the UCP OrderLineItemQuantity schema type.
+type OrderLineItemQuantity struct {
+	Total     int64 `json:"total"`
+	Fulfilled int64 `json:"fulfilled"`
+}
+
+// Validate checks schema constraints on OrderLineItemQuantity.
+func (v *OrderLineItemQuantity) Validate() error {
+	if v == nil {
+		return errors.New("OrderLineItemQuantity: nil value")
+	}
+	var errs []error
+	if v.Total < 0 {
+		errs = append(errs, fmt.Errorf("total: minimum is %d", 0))
+	}
+	if v.Fulfilled < 0 {
+		errs = append(errs, fmt.Errorf("fulfilled: minimum is %d", 0))
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// OrderLineItemRef represents the UCP OrderLineItemRef schema type.
+type OrderLineItemRef struct {
+	ID       string `json:"id"`
+	Quantity int64  `json:"quantity"`
+}
+
+// Validate checks schema constraints on OrderLineItemRef.
+func (v *OrderLineItemRef) Validate() error {
+	if v == nil {
+		return errors.New("OrderLineItemRef: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.Quantity < 1 {
+		errs = append(errs, fmt.Errorf("quantity: minimum is %d", 1))
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)

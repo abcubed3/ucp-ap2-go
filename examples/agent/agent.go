@@ -326,6 +326,7 @@ func NewRunner(opts ...Option) (*Runner, error) {
 	r.whHandler = webhooks.NewReceiverHandler(
 		r.recordWebhookEvent,
 		webhooks.WithKeyResolver(r.resolveMerchantSigningKey),
+		webhooks.WithAllowReceiverInsecureLoopback(cfg.allowLoopback),
 		webhooks.WithReceiverClock(cfg.clock),
 		webhooks.WithReceiverTelemetryHook(cfg.ucpHook),
 	)

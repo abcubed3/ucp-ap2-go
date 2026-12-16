@@ -442,6 +442,9 @@ func NewRESTProxyHandler(upstreamURL string, opts ...Option) (http.Handler, erro
 	mux.HandleFunc("PUT /checkout-sessions/{id}", rp.handleOp(transport.OpUpdateCheckout, false))
 	mux.HandleFunc("POST /checkout-sessions/{id}/complete", rp.handleOp(transport.OpCompleteCheckout, true))
 	mux.HandleFunc("POST /checkout-sessions/{id}/cancel", rp.handleOp(transport.OpCancelCheckout, true))
+	mux.HandleFunc("GET /orders/{id}", rp.handleOp(transport.OpGetOrder, true))
+	mux.HandleFunc("PUT /orders/{id}", rp.handleOp(transport.OpUpdateOrder, false))
+	mux.HandleFunc("POST /orders/{id}/cancel", rp.handleOp(transport.OpCancelOrder, true))
 
 	var handler http.Handler = mux
 	if resolved.cfg.BasePath != "" {
@@ -864,7 +867,9 @@ func (mp *mcpProxy) handleUCPToolCall(
 		transport.OpGetCart,
 		transport.OpCancelCart,
 		transport.OpGetCheckout,
-		transport.OpCancelCheckout:
+		transport.OpCancelCheckout,
+		transport.OpGetOrder,
+		transport.OpCancelOrder:
 		id, _, err := splitMCPIDAndBody(strippedArgs)
 		if err != nil {
 			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
@@ -875,6 +880,14 @@ func (mp *mcpProxy) handleUCPToolCall(
 		transport.OpUpdateCheckout,
 		transport.OpCompleteCheckout:
 		id, reqBody, err := splitMCPIDAndBody(strippedArgs)
+		if err != nil {
+			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
+			return
+		}
+		resID = id
+		opReq = reqBody
+	case transport.OpUpdateOrder:
+		id, reqBody, err := splitMCPIDAndOrderBody(strippedArgs)
 		if err != nil {
 			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
 			return
@@ -1630,7 +1643,10 @@ func isUCPOp(op string) bool {
 		transport.OpGetCheckout,
 		transport.OpUpdateCheckout,
 		transport.OpCompleteCheckout,
-		transport.OpCancelCheckout:
+		transport.OpCancelCheckout,
+		transport.OpGetOrder,
+		transport.OpUpdateOrder,
+		transport.OpCancelOrder:
 		return true
 	default:
 		return false
@@ -1643,7 +1659,10 @@ func isCheckoutOp(op string) bool {
 		transport.OpGetCheckout,
 		transport.OpUpdateCheckout,
 		transport.OpCompleteCheckout,
-		transport.OpCancelCheckout:
+		transport.OpCancelCheckout,
+		transport.OpGetOrder,
+		transport.OpUpdateOrder,
+		transport.OpCancelOrder:
 		return true
 	default:
 		return false
@@ -2073,6 +2092,42 @@ func splitMCPIDAndBody(raw json.RawMessage) (string, []byte, error) {
 		return "", nil, fmt.Errorf("%w: re-encoding arguments: %w", transport.ErrInvalidRequest, err)
 	}
 	return id, rest, nil
+}
+
+func splitMCPIDAndOrderBody(raw json.RawMessage) (string, []byte, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "", nil, fmt.Errorf("%w: arguments object with id is required", transport.ErrInvalidRequest)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", nil, fmt.Errorf("%w: invalid arguments JSON: %w", transport.ErrInvalidRequest, err)
+	}
+	rawID, ok := obj["id"]
+	if !ok {
+		return "", nil, fmt.Errorf("%w: missing required \"id\" argument", transport.ErrInvalidRequest)
+	}
+	var id string
+	if err := json.Unmarshal(rawID, &id); err != nil || id == "" {
+		return "", nil, fmt.Errorf("%w: invalid \"id\" argument", transport.ErrInvalidRequest)
+	}
+	if len(obj) == 2 {
+		for _, nestedKey := range []string{"order", "request"} {
+			if nested, exists := obj[nestedKey]; exists {
+				top, err := schema.ParseTopLevelEnvelope(nested)
+				if err == nil {
+					existingID, hasID := top["id"]
+					trimmedID := bytes.TrimSpace(existingID)
+					if !hasID || len(trimmedID) == 0 || bytes.Equal(trimmedID, []byte(`""`)) || bytes.Equal(trimmedID, []byte("null")) {
+						if spliced, sErr := schema.SpliceTopLevelFields(nested, map[string]json.RawMessage{"id": rawID}); sErr == nil {
+							return id, spliced, nil
+						}
+					}
+				}
+				return id, nested, nil
+			}
+		}
+	}
+	return id, raw, nil
 }
 
 func mapTransportErrorToRPCCode(err error) int {

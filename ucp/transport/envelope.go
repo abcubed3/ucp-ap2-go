@@ -955,7 +955,8 @@ func isCheckoutLockCheckOp(op string) bool {
 func isMutatingOperation(op string) bool {
 	switch op {
 	case OpCreateCart, OpUpdateCart, OpCancelCart,
-		OpCreateCheckout, OpUpdateCheckout, OpCompleteCheckout, OpCancelCheckout:
+		OpCreateCheckout, OpUpdateCheckout, OpCompleteCheckout, OpCancelCheckout,
+		OpUpdateOrder, OpCancelOrder:
 		return true
 	default:
 		return false

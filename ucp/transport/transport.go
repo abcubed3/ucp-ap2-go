@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"maps"
@@ -40,6 +41,9 @@ const (
 	OpUpdateCheckout    = "update_checkout"
 	OpCompleteCheckout  = "complete_checkout"
 	OpCancelCheckout    = "cancel_checkout"
+	OpGetOrder          = "get_order"
+	OpUpdateOrder       = "update_order"
+	OpCancelOrder       = "cancel_order"
 )
 
 // AskCodeOperationNotPerformed is the UCP message code signaling that a
@@ -130,12 +134,25 @@ type CheckoutClient interface {
 	CancelCheckout(ctx context.Context, id string) (*schema.Checkout, error)
 }
 
+// OrderClient exposes UCP order management lifecycle operations.
+type OrderClient interface {
+	GetOrder(ctx context.Context, id string) (*schema.Order, error)
+	UpdateOrder(ctx context.Context, id string, req *schema.Order) (*schema.Order, error)
+	CancelOrder(ctx context.Context, id string) (*schema.Order, error)
+}
+
 // CommerceClient combines the core UCP shopping capability clients.
 type CommerceClient interface {
 	CatalogClient
 	LocationClient
 	CartClient
 	CheckoutClient
+}
+
+// FullCommerceClient combines [CommerceClient] with [OrderClient].
+type FullCommerceClient interface {
+	CommerceClient
+	OrderClient
 }
 
 // CatalogSearchService defines the server-side UCP catalog search capability
@@ -189,6 +206,13 @@ type CheckoutService interface {
 	CancelCheckout(ctx context.Context, id string) (*schema.Checkout, error)
 }
 
+// OrderService defines the server-side UCP order management capability handlers.
+type OrderService interface {
+	GetOrder(ctx context.Context, id string) (*schema.Order, error)
+	UpdateOrder(ctx context.Context, id string, req *schema.Order) (*schema.Order, error)
+	CancelOrder(ctx context.Context, id string) (*schema.Order, error)
+}
+
 // MerchantService defines the full server-side handler contract shared across
 // REST, MCP, and custom transport bindings.
 type MerchantService interface {
@@ -209,6 +233,7 @@ type Handlers struct {
 	Ask           AskService
 	Cart          CartService
 	Checkout      CheckoutService
+	Order         OrderService
 }
 
 func (h Handlers) catalogSearchService() CatalogSearchService {
@@ -242,6 +267,7 @@ type profileBuildConfig struct {
 	mcpEndpoint           string
 	commonRESTEndpoint    string
 	commonMCPEndpoint     string
+	orderWebhookURL       string
 	allowInsecureLoopback bool
 }
 
@@ -337,6 +363,15 @@ func WithProfileCommonRESTEndpoint(endpoint string) ProfileOption {
 func WithProfileCommonMCPEndpoint(endpoint string) ProfileOption {
 	return func(c *profileBuildConfig) {
 		c.commonMCPEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithOrderWebhookURL configures config.webhook_url on the advertised
+// dev.ucp.shopping.order capability entry (commonly used for platform/agent
+// profiles that receive signed order lifecycle webhooks).
+func WithOrderWebhookURL(webhookURL string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.orderWebhookURL = strings.TrimSpace(webhookURL)
 	}
 }
 
@@ -449,6 +484,27 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 			Spec:    "https://ucp.dev/" + ver + "/specification/checkout",
 			Schema:  "https://ucp.dev/" + ver + "/schemas/checkout.schema.json",
 		}}
+	}
+	if h.Order != nil || cfg.orderWebhookURL != "" {
+		entry := discovery.CapabilityEntry{
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/order",
+			Schema:  "https://ucp.dev/" + ver + "/schemas/order.schema.json",
+		}
+		if cfg.orderWebhookURL != "" {
+			wu, err := discovery.ValidateURLWithOptions(cfg.orderWebhookURL, urlOpts)
+			if err != nil {
+				return nil, fmt.Errorf("transport: invalid order webhook URL %q: %w", cfg.orderWebhookURL, err)
+			}
+			rawCfg, mErr := json.Marshal(struct {
+				WebhookURL string `json:"webhook_url"`
+			}{WebhookURL: wu.String()})
+			if mErr != nil {
+				return nil, fmt.Errorf("transport: marshaling order capability config: %w", mErr)
+			}
+			entry.Config = rawCfg
+		}
+		caps[schema.CapabilityOrderID] = []discovery.CapabilityEntry{entry}
 	}
 	for _, name := range slices.Sorted(maps.Keys(cfg.extensions)) {
 		for _, ext := range cfg.extensions[name] {

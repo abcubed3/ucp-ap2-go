@@ -334,19 +334,51 @@ func TestSchemaDraft202012Conformance(t *testing.T) {
 	}
 	mustMarshalAndValidate(t, checkoutSchema, "CompleteCheckoutRequest", &completeChk)
 
+	orderFulfillment := schema.OrderFulfillmentFromFulfillment(fulfillment)
+	orderFulfillment.Expectations = []schema.FulfillmentExpectation{{
+		ID:            "exp_1",
+		LineItems:     []schema.OrderLineItemRef{{ID: "li_1", Quantity: 2}},
+		MethodType:    "shipping",
+		Destination:   fulfillment.Destination,
+		Description:   "Standard Ground (3-5 days)",
+		FulfillableOn: "now",
+	}}
+	orderFulfillment.Events = []schema.FulfillmentEvent{{
+		ID:             "fevt_1",
+		OccurredAt:     "2026-08-25T13:00:00Z",
+		Type:           schema.FulfillmentEventShipped,
+		LineItems:      []schema.OrderLineItemRef{{ID: "li_1", Quantity: 1}},
+		TrackingNumber: "1Z999AA10123456784",
+		TrackingURL:    "https://carrier.example.com/track/1Z999AA10123456784",
+		Carrier:        "UPS",
+	}}
+
+	orderLineItems := schema.OrderLineItemsFromCheckout(cart.LineItems)
+	orderLineItems[0].Quantity.Fulfilled = 1
+	orderLineItems[0].Status = orderLineItems[0].Quantity.FulfillmentStatus()
+
 	order := schema.Order{
 		UCP:          &schema.UCPMeta{Version: schema.SpecVersion},
 		ID:           "ord_1",
 		CheckoutID:   "chk_1",
 		PermalinkURL: "https://shop.example.com/orders/ord_1",
-		Status:       "confirmed",
+		Status:       "processing",
 		Currency:     "USD",
-		LineItems:    cart.LineItems,
+		LineItems:    orderLineItems,
 		Totals:       cart.Totals,
-		Fulfillment:  fulfillment,
-		Discounts:    discounts,
-		Loyalty:      loyalty,
-		CreatedAt:    "2026-08-25T12:00:00Z",
+		Fulfillment:  orderFulfillment,
+		Adjustments: []schema.OrderAdjustment{{
+			ID:          "adj_1",
+			Type:        schema.OrderAdjustmentTypeRefund,
+			Status:      schema.OrderAdjustmentStatusCompleted,
+			OccurredAt:  "2026-08-25T14:00:00Z",
+			Amount:      &schema.Money{Amount: 500, Currency: "USD"},
+			LineItems:   []schema.OrderLineItemRef{{ID: "li_1", Quantity: 1}},
+			Description: "Partial goodwill refund",
+		}},
+		Discounts: discounts,
+		Loyalty:   loyalty,
+		CreatedAt: "2026-08-25T12:00:00Z",
 	}
 	mustMarshalAndValidate(t, orderSchema, "", &order)
 
@@ -1051,7 +1083,17 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 	badFul := &schema.Fulfillment{Methods: []string{"teleport"}, Options: []schema.FulfillmentOption{{Cost: badMoney}}, Destination: &schema.PostalAddress{Country: "U"}, Extensions: badExt}
 	badAction := schema.Action{ContinueURL: "not-a-uri", Extensions: badExt}
 	badPay := &schema.PaymentBlock{Handlers: []schema.PaymentHandlerRef{{}}, Instruments: []schema.PaymentInstrument{{Extensions: badExt}}}
-	badOrder := &schema.Order{UCP: &badUCP, Status: "bad", Currency: "U", LineItems: []schema.LineItem{badLineItem}, Totals: []schema.Total{badTotal}, Fulfillment: badFul, Discounts: badDisc, Loyalty: badLoy, Extensions: badExt}
+	badOrderLineItem := schema.OrderLineItem{Quantity: schema.OrderLineItemQuantity{Total: -1, Fulfilled: -1}, Status: "bad"}
+	badOrderFul := &schema.OrderFulfillment{
+		Methods:      []string{"teleport"},
+		Options:      []schema.FulfillmentOption{{Cost: badMoney}},
+		Destination:  &schema.PostalAddress{Country: "U"},
+		Expectations: []schema.FulfillmentExpectation{{MethodType: "teleport", Destination: &schema.PostalAddress{Country: "U"}, LineItems: []schema.OrderLineItemRef{{}}}},
+		Events:       []schema.FulfillmentEvent{{OccurredAt: "bad-ts", TrackingURL: "not-a-uri", LineItems: []schema.OrderLineItemRef{{}}}},
+		Extensions:   badExt,
+	}
+	badOrderAdj := schema.OrderAdjustment{Type: "bogus", Status: "bogus", OccurredAt: "bad-ts", Amount: &badMoney, LineItems: []schema.OrderLineItemRef{{}}, Extensions: badExt}
+	badOrder := &schema.Order{UCP: &badUCP, Status: "bad", Currency: "U", LineItems: []schema.OrderLineItem{badOrderLineItem}, Totals: []schema.Total{badTotal}, Fulfillment: badOrderFul, Adjustments: []schema.OrderAdjustment{badOrderAdj}, Discounts: badDisc, Loyalty: badLoy, Extensions: badExt}
 
 	invalidCases := []struct {
 		name string
@@ -1241,7 +1283,7 @@ func TestValidateStringFormats(t *testing.T) {
 			},
 			{
 				name: "Order invalid permalink_url uri",
-				v:    &schema.Order{ID: "ord_1", Status: "confirmed", Currency: "USD", LineItems: []schema.LineItem{}, Totals: []schema.Total{}, PermalinkURL: "no-scheme"},
+				v:    &schema.Order{ID: "ord_1", Status: "confirmed", Currency: "USD", LineItems: []schema.OrderLineItem{}, Totals: []schema.Total{}, PermalinkURL: "no-scheme"},
 				want: "invalid uri",
 			},
 			{
@@ -1261,7 +1303,7 @@ func TestValidateStringFormats(t *testing.T) {
 			},
 			{
 				name: "Order invalid created_at date-time",
-				v:    &schema.Order{ID: "ord_1", Status: "confirmed", Currency: "USD", LineItems: []schema.LineItem{}, Totals: []schema.Total{}, CreatedAt: "bad-ts"},
+				v:    &schema.Order{ID: "ord_1", Status: "confirmed", Currency: "USD", LineItems: []schema.OrderLineItem{}, Totals: []schema.Total{}, CreatedAt: "bad-ts"},
 				want: "invalid date-time",
 			},
 		}
@@ -1297,7 +1339,7 @@ func TestValidateStringFormats(t *testing.T) {
 				ID:           "ord_1",
 				Status:       "confirmed",
 				Currency:     "USD",
-				LineItems:    []schema.LineItem{},
+				LineItems:    []schema.OrderLineItem{},
 				Totals:       []schema.Total{},
 				PermalinkURL: "https://shop.example.com/orders/ord_1",
 				CreatedAt:    "2026-08-25T12:00:00Z",
@@ -1345,7 +1387,7 @@ func TestValidateRequiredSlicesNilVsEmpty(t *testing.T) {
 		},
 		{
 			name: "Order nil Totals",
-			v:    &schema.Order{ID: "ord_1", Status: "confirmed", Currency: "USD", LineItems: []schema.LineItem{}},
+			v:    &schema.Order{ID: "ord_1", Status: "confirmed", Currency: "USD", LineItems: []schema.OrderLineItem{}},
 			want: "totals: required",
 		},
 	}
@@ -1364,7 +1406,7 @@ func TestValidateRequiredSlicesNilVsEmpty(t *testing.T) {
 	emptyValid := []interface{ Validate() error }{
 		&schema.Checkout{ID: "chk_1", Status: "incomplete", Currency: "USD", LineItems: []schema.LineItem{}, Totals: []schema.Total{}},
 		&schema.Cart{ID: "cart_1", Status: "active", Currency: "USD", LineItems: []schema.LineItem{}, Totals: []schema.Total{}},
-		&schema.Order{ID: "ord_1", Status: "confirmed", Currency: "USD", LineItems: []schema.LineItem{}, Totals: []schema.Total{}},
+		&schema.Order{ID: "ord_1", Status: "confirmed", Currency: "USD", LineItems: []schema.OrderLineItem{}, Totals: []schema.Total{}},
 	}
 	for _, v := range emptyValid {
 		if err := v.Validate(); err != nil {

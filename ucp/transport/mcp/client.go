@@ -154,8 +154,10 @@ type Client struct {
 }
 
 var (
-	_ transport.CommerceClient = (*Client)(nil)
-	_ transport.AskClient      = (*Client)(nil)
+	_ transport.CommerceClient     = (*Client)(nil)
+	_ transport.AskClient          = (*Client)(nil)
+	_ transport.OrderClient        = (*Client)(nil)
+	_ transport.FullCommerceClient = (*Client)(nil)
 )
 
 // NewClient constructs a UCP MCP Streamable HTTP client bound to endpoint.
@@ -640,6 +642,34 @@ func (c *Client) CancelCheckout(ctx context.Context, id string) (*schema.Checkou
 		return nil, err
 	}
 	return transport.DecodeCheckoutResponseWithOptions(raw, c.urlOpts())
+}
+
+// GetOrder invokes the get_order tool.
+func (c *Client) GetOrder(ctx context.Context, id string) (*schema.Order, error) {
+	if id == "" {
+		return nil, fmt.Errorf("%w: order id is required", transport.ErrInvalidRequest)
+	}
+	return callToolJSON[schema.Order](ctx, c, ToolGetOrder, map[string]string{"id": id}, false)
+}
+
+// UpdateOrder invokes the update_order tool.
+func (c *Client) UpdateOrder(ctx context.Context, id string, req *schema.Order) (*schema.Order, error) {
+	if id == "" || req == nil {
+		return nil, fmt.Errorf("%w: order id and request are required", transport.ErrInvalidRequest)
+	}
+	args, err := mergeIDArgs(id, req)
+	if err != nil {
+		return nil, err
+	}
+	return callToolJSON[schema.Order](ctx, c, ToolUpdateOrder, args, true)
+}
+
+// CancelOrder invokes the cancel_order tool.
+func (c *Client) CancelOrder(ctx context.Context, id string) (*schema.Order, error) {
+	if id == "" {
+		return nil, fmt.Errorf("%w: order id is required", transport.ErrInvalidRequest)
+	}
+	return callToolJSON[schema.Order](ctx, c, ToolCancelOrder, map[string]string{"id": id}, true)
 }
 
 func callToolJSON[T any](ctx context.Context, c *Client, toolName string, args any, mutating bool) (*T, error) {

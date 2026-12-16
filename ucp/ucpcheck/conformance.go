@@ -233,6 +233,22 @@ func RunConformanceSuite(t *testing.T, client transport.CommerceClient, profile 
 	if out.LoyaltyPointsEarn != 61 {
 		t.Fatalf("Loyalty.PointsEarned = %d, want 61", out.LoyaltyPointsEarn)
 	}
+	orderNegotiated := completed.UCP != nil && len(completed.UCP.Capabilities[schema.CapabilityOrderID]) > 0
+	if ordClient, ok := client.(transport.OrderClient); ok && orderNegotiated {
+		fetchedOrder, err := ordClient.GetOrder(ctx, completed.Order.ID)
+		if err != nil {
+			t.Fatalf("GetOrder(%s): %v", completed.Order.ID, err)
+		}
+		if fetchedOrder.ID != completed.Order.ID || fetchedOrder.Status != "confirmed" {
+			t.Fatalf("GetOrder(%s) = %+v, want confirmed order", completed.Order.ID, fetchedOrder)
+		}
+		if len(fetchedOrder.LineItems) != 1 || fetchedOrder.LineItems[0].Quantity.Total != 4 || fetchedOrder.LineItems[0].Quantity.Fulfilled != 0 {
+			t.Fatalf("unexpected GetOrder line_items: %+v", fetchedOrder.LineItems)
+		}
+		if fetchedOrder.Fulfillment == nil || len(fetchedOrder.Fulfillment.Expectations) == 0 {
+			t.Fatalf("expected fulfillment expectations on fetched order: %+v", fetchedOrder.Fulfillment)
+		}
+	}
 
 	// 8. Standalone cart and checkout cancellation lifecycle.
 	cartToCancel, err := client.CreateCart(ctx, &schema.CreateCartRequest{
@@ -358,6 +374,13 @@ func ExpectedOperationsForProfile(profile *discovery.Profile) []string {
 	ops := make([]string, 0, len(opSet))
 	for op := range opSet {
 		ops = append(ops, op)
+	}
+	if has[schema.CapabilityOrderID] {
+		ops = append(ops,
+			transport.OpGetOrder,
+			transport.OpUpdateOrder,
+			transport.OpCancelOrder,
+		)
 	}
 	slices.Sort(ops)
 	return ops
@@ -519,6 +542,41 @@ func AssertPartialCapabilityConformance(t *testing.T, profile *discovery.Profile
 		assertRESTRouteUnmounted(t, transport.OpCompleteCheckout, err)
 		_, err = restClient.CancelCheckout(ctx, "probe_missing")
 		assertRESTRouteUnmounted(t, transport.OpCancelCheckout, err)
+	}
+
+	if hasCap(schema.CapabilityOrderID) {
+		if hasCap(schema.CapabilityCheckoutID) {
+			chk, err := restClient.CreateCheckout(ctx, &schema.CreateCheckoutRequest{
+				Currency:  "USD",
+				LineItems: probeItems,
+			})
+			if err != nil {
+				t.Fatalf("REST CreateCheckout for order check: %v", err)
+			}
+			comp, err := restClient.CompleteCheckout(ctx, chk.ID, &schema.CompleteCheckoutRequest{})
+			if err != nil || comp.Order == nil {
+				t.Fatalf("REST CompleteCheckout for order check = (%+v, %v)", comp, err)
+			}
+			if _, err := restClient.GetOrder(ctx, comp.Order.ID); err != nil {
+				t.Fatalf("REST GetOrder on order-enabled server: %v", err)
+			}
+			if _, err := restClient.CancelOrder(ctx, comp.Order.ID); err != nil {
+				t.Fatalf("REST CancelOrder on order-enabled server: %v", err)
+			}
+		}
+	} else {
+		_, err := restClient.GetOrder(ctx, "probe_missing")
+		assertRESTRouteUnmounted(t, transport.OpGetOrder, err)
+		_, err = restClient.UpdateOrder(ctx, "probe_missing", &schema.Order{
+			ID:        "probe_missing",
+			Status:    "processing",
+			Currency:  "USD",
+			LineItems: []schema.OrderLineItem{},
+			Totals:    []schema.Total{},
+		})
+		assertRESTRouteUnmounted(t, transport.OpUpdateOrder, err)
+		_, err = restClient.CancelOrder(ctx, "probe_missing")
+		assertRESTRouteUnmounted(t, transport.OpCancelOrder, err)
 	}
 }
 

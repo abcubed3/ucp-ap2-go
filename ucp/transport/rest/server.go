@@ -173,6 +173,9 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 	mount(transport.OpUpdateCheckout, "PUT /checkout-sessions/{id}", s.handleUpdateCheckout)
 	mount(transport.OpCompleteCheckout, "POST /checkout-sessions/{id}/complete", s.handleCompleteCheckout)
 	mount(transport.OpCancelCheckout, "POST /checkout-sessions/{id}/cancel", s.handleCancelCheckout)
+	mount(transport.OpGetOrder, "GET /orders/{id}", s.handleGetOrder)
+	mount(transport.OpUpdateOrder, "PUT /orders/{id}", s.handleUpdateOrder)
+	mount(transport.OpCancelOrder, "POST /orders/{id}/cancel", s.handleCancelOrder)
 
 	var handler http.Handler = mux
 	if cfg.basePath != "" {
@@ -485,5 +488,26 @@ func (s *restServer) handleCompleteCheckout(w http.ResponseWriter, r *http.Reque
 
 func (s *restServer) handleCancelCheckout(w http.ResponseWriter, r *http.Request) {
 	res, err := s.wrapper.CancelCheckout(r.Context(), s.meta(r, nil), r.PathValue("id"))
+	writeCallResult(w, http.StatusOK, res, err)
+}
+
+func (s *restServer) handleGetOrder(w http.ResponseWriter, r *http.Request) {
+	res, err := s.wrapper.GetOrder(r.Context(), s.meta(r, nil), r.PathValue("id"))
+	writeCallResult(w, http.StatusOK, res, err)
+}
+
+func (s *restServer) handleUpdateOrder(w http.ResponseWriter, r *http.Request) {
+	var req schema.Order
+	raw, err := s.decodeBody(r, &req, false)
+	if err != nil {
+		transport.WriteJSONError(w, err)
+		return
+	}
+	res, err := s.wrapper.UpdateOrder(r.Context(), s.meta(r, raw), r.PathValue("id"), &req)
+	writeCallResult(w, http.StatusOK, res, err)
+}
+
+func (s *restServer) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
+	res, err := s.wrapper.CancelOrder(r.Context(), s.meta(r, nil), r.PathValue("id"))
 	writeCallResult(w, http.StatusOK, res, err)
 }

@@ -1,6 +1,7 @@
 package webhooks
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"crypto/ecdsa"
@@ -8,9 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
@@ -41,6 +45,10 @@ type DeduplicationStore interface {
 // HandlerFunc processes a verified, deduplicated inbound webhook [Event].
 type HandlerFunc func(ctx context.Context, event Event) error
 
+// OrderSnapshotHandlerFunc processes a verified, deduplicated inbound UCP
+// full-order snapshot webhook payload.
+type OrderSnapshotHandlerFunc func(ctx context.Context, order *schema.Order, eventID string) error
+
 // ReceiverOption configures a webhook receiver [http.Handler].
 type ReceiverOption func(*receiver)
 
@@ -52,6 +60,26 @@ func WithKeyResolver(resolver signing.KeyResolver) ReceiverOption {
 // WithPublicKey sets a single static P-256 verification key for inbound webhooks.
 func WithPublicKey(pub *ecdsa.PublicKey) ReceiverOption {
 	return func(r *receiver) { r.publicKey = pub }
+}
+
+// WithProfileFetcher configures a [*discovery.Fetcher] used to dynamically
+// resolve the sender's /.well-known/ucp profile from the UCP-Agent header,
+// cache it in the request context via [transport.ContextWithVerifiedAgent], and
+// resolve verification keys via [signing.ProfileKeyResolver].
+func WithProfileFetcher(f *discovery.Fetcher) ReceiverOption {
+	return func(r *receiver) { r.fetcher = f }
+}
+
+// WithRequireUCPAgent requires inbound webhook requests to carry a valid,
+// RFC 9421-signed UCP-Agent header.
+func WithRequireUCPAgent(required bool) ReceiverOption {
+	return func(r *receiver) { r.requireUCPAgent = required }
+}
+
+// WithAllowReceiverInsecureLoopback permits plain HTTP loopback UCP-Agent
+// profile URLs on localhost, 127.0.0.1, and [::1] for local development.
+func WithAllowReceiverInsecureLoopback(allow bool) ReceiverOption {
+	return func(r *receiver) { r.allowLoopback = allow }
 }
 
 // WithReceiverClock overrides the clock used for 5m created-window enforcement
@@ -117,19 +145,36 @@ func WithDeduplicationStore(store DeduplicationStore) ReceiverOption {
 }
 
 type receiver struct {
-	fn             HandlerFunc
-	resolver       signing.KeyResolver
-	publicKey      *ecdsa.PublicKey
-	clock          func() time.Time
-	maxAge         time.Duration
-	clockSkew      time.Duration
-	hasClockSkew   bool
-	hook           telemetry.Hook
-	maxBodyBytes   int64
-	dedupCap       int
-	dedupLeaseTTL  time.Duration
-	dedupRecordTTL time.Duration
-	dedupStore     DeduplicationStore
+	fn              HandlerFunc
+	resolver        signing.KeyResolver
+	publicKey       *ecdsa.PublicKey
+	fetcher         *discovery.Fetcher
+	requireUCPAgent bool
+	allowLoopback   bool
+	clock           func() time.Time
+	maxAge          time.Duration
+	clockSkew       time.Duration
+	hasClockSkew    bool
+	hook            telemetry.Hook
+	maxBodyBytes    int64
+	dedupCap        int
+	dedupLeaseTTL   time.Duration
+	dedupRecordTTL  time.Duration
+	dedupStore      DeduplicationStore
+}
+
+// NewOrderSnapshotReceiverHandler constructs an [http.Handler] backed by
+// [NewReceiverHandler] that delivers verified full-order snapshot payloads to fn.
+func NewOrderSnapshotReceiverHandler(fn OrderSnapshotHandlerFunc, opts ...ReceiverOption) http.Handler {
+	return NewReceiverHandler(func(ctx context.Context, ev Event) error {
+		if ev.Order == nil {
+			return fmt.Errorf("%w: webhook payload missing order", ErrInvalidEvent)
+		}
+		if fn != nil {
+			return fn(ctx, ev.Order, ev.EventID)
+		}
+		return nil
+	}, opts...)
 }
 
 // NewReceiverHandler constructs an [http.Handler] that verifies RFC 9421
@@ -192,14 +237,59 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	ev.EventID = idemKey
 
+	ucpAgentHdr := strings.TrimSpace(req.Header.Get("UCP-Agent"))
+	if r.requireUCPAgent && ucpAgentHdr == "" {
+		ev.StatusCode = http.StatusBadRequest
+		ev.Err = ErrMissingUCPAgent
+		writeErrorJSON(w, http.StatusBadRequest, "missing_ucp_agent", ErrMissingUCPAgent.Error())
+		return
+	}
+
+	var (
+		parsedAgent           *signing.UCPAgent
+		verifiedProf          *discovery.Profile
+		resolver              = r.resolver
+		requireAgentComponent = r.requireUCPAgent
+	)
+	if ucpAgentHdr != "" {
+		parsed, err := signing.ParseUCPAgentWithOptions(ucpAgentHdr, r.allowLoopback)
+		if err != nil {
+			if r.requireUCPAgent || r.fetcher != nil {
+				ev.StatusCode = http.StatusBadRequest
+				ev.Err = err
+				writeErrorJSON(w, http.StatusBadRequest, "invalid_ucp_agent", err.Error())
+				return
+			}
+		} else {
+			parsedAgent = &parsed
+			if r.fetcher != nil {
+				prof, fErr := r.fetcher.FetchProfileURL(req.Context(), parsed.Profile)
+				if fErr != nil {
+					ev.StatusCode = http.StatusUnauthorized
+					ev.Err = fmt.Errorf("%w: fetching sender profile: %w", ErrInvalidWebhookSignature, fErr)
+					writeErrorJSON(w, http.StatusUnauthorized, "invalid_signature", ev.Err.Error())
+					return
+				}
+				verifiedProf = prof
+				requireAgentComponent = true
+				if resolver == nil && r.publicKey == nil {
+					resolver = signing.ProfileKeyResolver(prof)
+				}
+			}
+		}
+	}
+
 	required := []string{"@method", "@authority", "@path"}
 	if req.URL != nil && req.URL.RawQuery != "" {
 		required = append(required, "@query")
 	}
 	required = append(required, "content-digest", "idempotency-key")
+	if requireAgentComponent {
+		required = append(required, "ucp-agent")
+	}
 
 	verifyRes, err := signing.VerifyRequest(req, signing.VerifyOptions{
-		Resolver:             r.resolver,
+		Resolver:             resolver,
 		PublicKey:            r.publicKey,
 		Clock:                r.clock,
 		MaxAge:               r.maxAge,
@@ -222,6 +312,20 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	var verifiedAgentURL string
+	if parsedAgent != nil || verifiedProf != nil {
+		var agentVer string
+		if parsedAgent != nil {
+			verifiedAgentURL = parsedAgent.Profile
+			agentVer = parsedAgent.Version
+		}
+		var keyID string
+		if verifyRes != nil {
+			keyID = verifyRes.KeyID
+		}
+		req = req.WithContext(transport.ContextWithVerifiedAgent(req.Context(), verifiedAgentURL, verifiedProf, keyID, agentVer))
+	}
+
 	body := verifyRes.Body
 	if int64(len(body)) > r.maxBodyBytes {
 		ev.StatusCode = http.StatusRequestEntityTooLarge
@@ -230,33 +334,23 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	var event Event
-	if err := json.Unmarshal(body, &event); err != nil {
-		ev.StatusCode = http.StatusBadRequest
-		ev.Err = fmt.Errorf("%w: %w", ErrInvalidEvent, err)
-		writeErrorJSON(w, http.StatusBadRequest, "invalid_json", "invalid webhook JSON")
+	now := r.clock().UTC()
+	event, statusCode, errCode, parseErr := parseInboundWebhookPayload(body, idemKey, now, verifiedAgentURL)
+	if parseErr != nil {
+		ev.EventType = event.EventType
+		ev.StatusCode = statusCode
+		ev.Err = parseErr
+		writeErrorJSON(w, statusCode, errCode, parseErr.Error())
 		return
 	}
 	ev.EventType = event.EventType
-	if err := event.Validate(); err != nil {
-		ev.StatusCode = http.StatusUnprocessableEntity
-		ev.Err = err
-		writeErrorJSON(w, http.StatusUnprocessableEntity, "invalid_event", err.Error())
-		return
-	}
-	if event.EventID != idemKey {
-		ev.StatusCode = http.StatusBadRequest
-		ev.Err = fmt.Errorf("%w: Idempotency-Key does not match event_id", ErrInvalidEvent)
-		writeErrorJSON(w, http.StatusBadRequest, "idempotency_key_mismatch", ev.Err.Error())
-		return
-	}
 
-	now := r.clock().UTC()
 	var lease EventLease
 	if r.dedupStore != nil {
 		var acquired bool
 		var err error
-		lease, acquired, err = r.dedupStore.TryAcquire(req.Context(), event.MerchantID, event.EventID, r.dedupLeaseTTL)
+		scope := cmp.Or(event.MerchantID, verifiedAgentURL)
+		lease, acquired, err = r.dedupStore.TryAcquire(req.Context(), scope, event.EventID, r.dedupLeaseTTL)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				ev.StatusCode = http.StatusRequestTimeout
@@ -508,6 +602,58 @@ func (l *memoryEventLease) Release(_ context.Context) error {
 		l.store.removeLocked(ent)
 	}
 	return nil
+}
+
+func parseInboundWebhookPayload(body []byte, idemKey string, now time.Time, verifiedAgentURL string) (Event, int, string, error) {
+	top, err := schema.ParseTopLevelEnvelope(body)
+	if err != nil {
+		return Event{}, http.StatusBadRequest, "invalid_json", fmt.Errorf("%w: %w", ErrInvalidEvent, err)
+	}
+	_, hasEventID := top["event_id"]
+	_, hasEventType := top["event_type"]
+	_, hasID := top["id"]
+	_, hasLineItems := top["line_items"]
+	_, hasTotals := top["totals"]
+
+	if !hasEventID && !hasEventType && (hasID || hasLineItems || hasTotals) {
+		var order schema.Order
+		if err := json.Unmarshal(body, &order); err != nil {
+			return Event{}, http.StatusBadRequest, "invalid_json", fmt.Errorf("%w: %w", ErrInvalidEvent, err)
+		}
+		if err := order.Validate(); err != nil {
+			return Event{}, http.StatusUnprocessableEntity, "invalid_event", fmt.Errorf("%w: order: %w", ErrInvalidEvent, err)
+		}
+		occurredAt := now
+		for _, ts := range []string{order.UpdatedAt, order.CreatedAt} {
+			if ts != "" {
+				if parsed, pErr := time.Parse(time.RFC3339Nano, ts); pErr == nil {
+					occurredAt = parsed.UTC()
+					break
+				}
+			}
+		}
+		return Event{
+			EventID:    idemKey,
+			EventType:  eventTypeForOrder(&order),
+			OccurredAt: occurredAt,
+			MerchantID: verifiedAgentURL,
+			OrderID:    order.ID,
+			CheckoutID: order.CheckoutID,
+			Order:      &order,
+		}, 0, "", nil
+	}
+
+	var event Event
+	if err := json.Unmarshal(body, &event); err != nil {
+		return Event{}, http.StatusBadRequest, "invalid_json", fmt.Errorf("%w: %w", ErrInvalidEvent, err)
+	}
+	if err := event.Validate(); err != nil {
+		return event, http.StatusUnprocessableEntity, "invalid_event", err
+	}
+	if event.EventID != idemKey {
+		return event, http.StatusBadRequest, "idempotency_key_mismatch", fmt.Errorf("%w: Idempotency-Key does not match event_id", ErrInvalidEvent)
+	}
+	return event, 0, "", nil
 }
 
 func writeAck(w http.ResponseWriter, ack Ack) {

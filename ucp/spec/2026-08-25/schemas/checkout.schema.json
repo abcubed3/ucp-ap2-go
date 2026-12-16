@@ -559,6 +559,256 @@
         }
       }
     },
+    "OrderLineItemQuantity": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "total",
+        "fulfilled"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fulfilled": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "OrderLineItem": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "item",
+        "quantity",
+        "totals"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "item": {
+          "$ref": "#/$defs/ItemRef"
+        },
+        "quantity": {
+          "$ref": "#/$defs/OrderLineItemQuantity"
+        },
+        "totals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Total"
+          }
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "processing",
+            "partial",
+            "fulfilled",
+            "removed"
+          ]
+        }
+      }
+    },
+    "OrderLineItemRef": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "quantity"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "quantity": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "FulfillmentExpectation": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "line_items",
+        "method_type"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "line_items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OrderLineItemRef"
+          }
+        },
+        "method_type": {
+          "type": "string",
+          "enum": [
+            "shipping",
+            "pickup",
+            "digital"
+          ]
+        },
+        "destination": {
+          "$ref": "#/$defs/PostalAddress"
+        },
+        "description": {
+          "type": "string"
+        },
+        "fulfillable_on": {
+          "type": "string"
+        }
+      }
+    },
+    "FulfillmentEvent": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "occurred_at",
+        "type",
+        "line_items"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "occurred_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "line_items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OrderLineItemRef"
+          }
+        },
+        "tracking_number": {
+          "type": "string"
+        },
+        "tracking_url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "carrier": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        }
+      }
+    },
+    "OrderFulfillment": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "methods": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "shipping",
+              "pickup",
+              "digital"
+            ]
+          }
+        },
+        "selected_option_id": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FulfillmentOption"
+          }
+        },
+        "destination": {
+          "$ref": "#/$defs/PostalAddress"
+        },
+        "location_id": {
+          "type": "string"
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "expectations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FulfillmentExpectation"
+          }
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FulfillmentEvent"
+          }
+        }
+      }
+    },
+    "OrderAdjustment": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "type",
+        "status",
+        "occurred_at"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "cancellation",
+            "return",
+            "refund",
+            "dispute"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "completed",
+            "failed"
+          ]
+        },
+        "occurred_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "amount": {
+          "$ref": "#/$defs/Money"
+        },
+        "line_items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OrderLineItemRef"
+          }
+        },
+        "description": {
+          "type": "string"
+        }
+      }
+    },
     "Order": {
       "type": "object",
       "additionalProperties": true,
@@ -603,7 +853,7 @@
         "line_items": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/LineItem"
+            "$ref": "#/$defs/OrderLineItem"
           }
         },
         "totals": {
@@ -613,7 +863,13 @@
           }
         },
         "fulfillment": {
-          "$ref": "#/$defs/Fulfillment"
+          "$ref": "#/$defs/OrderFulfillment"
+        },
+        "adjustments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/OrderAdjustment"
+          }
         },
         "discounts": {
           "$ref": "#/$defs/DiscountsExtension"

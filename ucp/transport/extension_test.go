@@ -1494,8 +1494,8 @@ func TestEnvelopeWrapperAllOperationsAndOptions(t *testing.T) {
 			return profV1, nil
 		}),
 	)
-	if len(envWrap.SupportedOperations()) != 17 {
-		t.Fatalf("envWrap SupportedOperations len = %d, want 17", len(envWrap.SupportedOperations()))
+	if len(envWrap.SupportedOperations()) != 20 {
+		t.Fatalf("envWrap SupportedOperations len = %d, want 20", len(envWrap.SupportedOperations()))
 	}
 
 	// Case A: pre-signed "ucp" + "ap2.merchant_authorization" preserved byte-for-byte.

@@ -326,6 +326,7 @@ func NewServer(opts ...Option) (*Server, error) {
 		Ask:           merchant,
 		Cart:          merchant,
 		Checkout:      merchant,
+		Order:         merchant,
 	}
 	if cfg.handlers != nil {
 		handlers = *cfg.handlers
@@ -637,6 +638,9 @@ func filterHandlersByCapabilities(merchant *Merchant, caps []string) transport.H
 	if slices.Contains(caps, schema.CapabilityCheckoutID) {
 		h.Checkout = merchant
 	}
+	if slices.Contains(caps, schema.CapabilityOrderID) {
+		h.Order = merchant
+	}
 	return h
 }
 
@@ -798,11 +802,7 @@ func buildMerchantProfileForVersion(
 		case schema.CapabilityCheckoutID:
 			include = handlers.Checkout != nil
 		case schema.CapabilityOrderID:
-			if capabilitiesSet {
-				include = slices.Contains(requestedCaps, schema.CapabilityOrderID) || handlers.Checkout != nil
-			} else {
-				include = handlers.Checkout != nil
-			}
+			include = handlers.Order != nil
 		default:
 			// Checkout extensions
 			if capabilitiesSet {
@@ -911,8 +911,19 @@ type promoRule struct {
 	fixedAmount int64
 }
 
-// Merchant implements [transport.MerchantService] with seeded catalog, store
-// locations, promo discounts, loyalty balances/redemptions, and checkout flows.
+type orderOwner struct {
+	identityIssuer  string
+	identitySubject string
+	agentProfileURL string
+}
+
+func (o orderOwner) isEmpty() bool {
+	return o.identitySubject == "" && o.agentProfileURL == ""
+}
+
+// Merchant implements [transport.MerchantService] and [transport.OrderService]
+// with seeded catalog, store locations, promo discounts, loyalty
+// balances/redemptions, checkout flows, and caller-scoped order management.
 type Merchant struct {
 	baseURL string
 	clock   func() time.Time
@@ -926,8 +937,14 @@ type Merchant struct {
 	carts        map[string]schema.Cart
 	checkouts    map[string]schema.Checkout
 	orders       map[string]schema.Order
+	orderOwners  map[string]orderOwner
 	lastIdentity *identity.LinkedIdentity
 }
+
+var (
+	_ transport.MerchantService = (*Merchant)(nil)
+	_ transport.OrderService    = (*Merchant)(nil)
+)
 
 // LastIdentity returns a copy of the most recent verified [*identity.LinkedIdentity]
 // received via [transport.CallContext.Identity], or nil if none was attached.
@@ -1396,9 +1413,10 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 		loyalty: map[string]int64{
 			loyaltyKey(DefaultLoyaltyProgramID, DefaultLoyaltyMemberID): 5000,
 		},
-		carts:     make(map[string]schema.Cart),
-		checkouts: make(map[string]schema.Checkout),
-		orders:    make(map[string]schema.Order),
+		carts:       make(map[string]schema.Cart),
+		checkouts:   make(map[string]schema.Checkout),
+		orders:      make(map[string]schema.Order),
+		orderOwners: make(map[string]orderOwner),
 	}
 }
 
@@ -2370,6 +2388,8 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 		ucpMeta = chk.UCP
 	}
 
+	orderItems := schema.OrderLineItemsFromCheckout(chk.LineItems)
+	orderFul := buildInitialOrderFulfillment(ordID, chk.Fulfillment, orderItems)
 	ord := schema.Order{
 		UCP:          ucpMeta,
 		ID:           ordID,
@@ -2377,22 +2397,24 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 		PermalinkURL: m.baseURL + "/orders/" + ordID,
 		Status:       "confirmed",
 		Currency:     chk.Currency,
-		LineItems:    slices.Clone(chk.LineItems),
+		LineItems:    orderItems,
 		Totals:       slices.Clone(chk.Totals),
-		Fulfillment:  chk.Fulfillment,
+		Fulfillment:  orderFul,
 		Discounts:    chk.Discounts,
 		Loyalty:      chk.Loyalty,
 		CreatedAt:    nowStr,
 		UpdatedAt:    nowStr,
 	}
-	m.orders[ordID] = ord
+	m.orders[ordID] = cloneOrderValue(ord)
+	m.orderOwners[ordID] = callerOrderOwner(ctx)
 
 	chk.Status = "completed"
 	chk.ContinueURL = ""
 	chk.Actions = nil
 	chk.Messages = nil
 	chk.OrderID = ordID
-	chk.Order = &ord
+	ordCopy := cloneOrderValue(ord)
+	chk.Order = &ordCopy
 	m.checkouts[id] = chk
 	return &chk, nil
 }
@@ -2411,6 +2433,345 @@ func (m *Merchant) CancelCheckout(_ context.Context, id string) (*schema.Checkou
 	chk.Messages = nil
 	m.checkouts[id] = chk
 	return &chk, nil
+}
+
+// GetOrder implements [transport.OrderService], enforcing caller ownership
+// scoped to the authenticated linked buyer or agent profile URL.
+func (m *Merchant) GetOrder(ctx context.Context, id string) (*schema.Order, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
+
+	ord, ok := m.orders[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: order %q", transport.ErrNotFound, id)
+	}
+	if err := m.authorizeOrderAccessLocked(ctx, id); err != nil {
+		return nil, err
+	}
+	cp := cloneOrderValue(ord)
+	return &cp, nil
+}
+
+// UpdateOrder implements [transport.OrderService], enforcing caller ownership
+// and preserving append-only fulfillment events and adjustments.
+func (m *Merchant) UpdateOrder(ctx context.Context, id string, req *schema.Order) (*schema.Order, error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: order update request is required", transport.ErrInvalidRequest)
+	}
+	if req.ID != "" && req.ID != id {
+		return nil, fmt.Errorf("%w: order id %q does not match path id %q", transport.ErrInvalidRequest, req.ID, id)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
+
+	ord, ok := m.orders[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: order %q", transport.ErrNotFound, id)
+	}
+	if err := m.authorizeOrderAccessLocked(ctx, id); err != nil {
+		return nil, err
+	}
+	if ord.Status == "canceled" || ord.Status == "refunded" {
+		return nil, fmt.Errorf("%w: order %q is %s", transport.ErrConflict, id, ord.Status)
+	}
+
+	if req.Status != "" {
+		ord.Status = req.Status
+	}
+	if len(req.LineItems) > 0 {
+		existingByID := make(map[string]int, len(ord.LineItems))
+		for i, li := range ord.LineItems {
+			existingByID[li.ID] = i
+		}
+		for _, in := range req.LineItems {
+			if idx, exists := existingByID[in.ID]; exists {
+				ord.LineItems[idx].Quantity = in.Quantity
+				ord.LineItems[idx].Status = cmp.Or(in.Status, in.Quantity.FulfillmentStatus())
+				if len(in.Totals) > 0 {
+					ord.LineItems[idx].Totals = slices.Clone(in.Totals)
+				}
+			}
+		}
+	}
+	if req.Fulfillment != nil {
+		if ord.Fulfillment == nil {
+			ord.Fulfillment = &schema.OrderFulfillment{}
+		}
+		if len(req.Fulfillment.Methods) > 0 {
+			ord.Fulfillment.Methods = slices.Clone(req.Fulfillment.Methods)
+		}
+		if req.Fulfillment.SelectedOptionID != "" {
+			ord.Fulfillment.SelectedOptionID = req.Fulfillment.SelectedOptionID
+		}
+		if len(req.Fulfillment.Options) > 0 {
+			ord.Fulfillment.Options = slices.Clone(req.Fulfillment.Options)
+		}
+		if req.Fulfillment.Destination != nil {
+			cpDest := *req.Fulfillment.Destination
+			ord.Fulfillment.Destination = &cpDest
+		}
+		if req.Fulfillment.LocationID != "" {
+			ord.Fulfillment.LocationID = req.Fulfillment.LocationID
+		}
+		if req.Fulfillment.Instructions != "" {
+			ord.Fulfillment.Instructions = req.Fulfillment.Instructions
+		}
+		if len(req.Fulfillment.Expectations) > 0 {
+			ord.Fulfillment.Expectations = slices.Clone(req.Fulfillment.Expectations)
+		}
+		if len(req.Fulfillment.Events) > 0 {
+			seenEvents := make(map[string]struct{}, len(ord.Fulfillment.Events))
+			for _, ev := range ord.Fulfillment.Events {
+				seenEvents[ev.ID] = struct{}{}
+			}
+			for _, ev := range req.Fulfillment.Events {
+				if _, dup := seenEvents[ev.ID]; dup {
+					continue
+				}
+				seenEvents[ev.ID] = struct{}{}
+				ord.Fulfillment.Events = append(ord.Fulfillment.Events, ev)
+			}
+			reconcileOrderFulfillmentCounts(&ord)
+		}
+	}
+	if len(req.Adjustments) > 0 {
+		seenAdj := make(map[string]struct{}, len(ord.Adjustments))
+		for _, adj := range ord.Adjustments {
+			seenAdj[adj.ID] = struct{}{}
+		}
+		for _, adj := range req.Adjustments {
+			if _, dup := seenAdj[adj.ID]; dup {
+				continue
+			}
+			seenAdj[adj.ID] = struct{}{}
+			ord.Adjustments = append(ord.Adjustments, adj)
+		}
+	}
+	if req.Discounts != nil {
+		ord.Discounts = req.Discounts
+	}
+	if req.Loyalty != nil {
+		ord.Loyalty = req.Loyalty
+	}
+	if allOrderLineItemsFulfilled(ord.LineItems) && ord.Status != "canceled" && ord.Status != "refunded" {
+		ord.Status = "fulfilled"
+	}
+	ord.UpdatedAt = m.clock().UTC().Format(time.RFC3339)
+
+	m.orders[id] = cloneOrderValue(ord)
+	cp := cloneOrderValue(ord)
+	return &cp, nil
+}
+
+// CancelOrder implements [transport.OrderService], enforcing caller ownership,
+// updating line-item quantities, and recording cancellation event & adjustment.
+func (m *Merchant) CancelOrder(ctx context.Context, id string) (*schema.Order, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
+
+	ord, ok := m.orders[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: order %q", transport.ErrNotFound, id)
+	}
+	if err := m.authorizeOrderAccessLocked(ctx, id); err != nil {
+		return nil, err
+	}
+	if ord.Status == "fulfilled" || ord.Status == "refunded" {
+		return nil, fmt.Errorf("%w: order %q is %s and cannot be canceled", transport.ErrConflict, id, ord.Status)
+	}
+	if ord.Status == "canceled" {
+		cp := cloneOrderValue(ord)
+		return &cp, nil
+	}
+
+	nowStr := m.clock().UTC().Format(time.RFC3339)
+	var canceledRefs []schema.OrderLineItemRef
+	for i := range ord.LineItems {
+		remaining := ord.LineItems[i].Quantity.Total - ord.LineItems[i].Quantity.Fulfilled
+		if remaining > 0 {
+			canceledRefs = append(canceledRefs, schema.OrderLineItemRef{
+				ID:       ord.LineItems[i].ID,
+				Quantity: remaining,
+			})
+			ord.LineItems[i].Quantity.Total = ord.LineItems[i].Quantity.Fulfilled
+			ord.LineItems[i].Status = ord.LineItems[i].Quantity.FulfillmentStatus()
+		}
+	}
+
+	if ord.Fulfillment == nil {
+		ord.Fulfillment = &schema.OrderFulfillment{}
+	}
+	ord.Fulfillment.Events = append(ord.Fulfillment.Events, schema.FulfillmentEvent{
+		ID:          "fevt_" + id + "_cancel",
+		OccurredAt:  nowStr,
+		Type:        schema.FulfillmentEventCanceled,
+		LineItems:   canceledRefs,
+		Description: "Order canceled",
+	})
+
+	totalAmt := findTotalAmount(ord.Totals, "total")
+	ord.Adjustments = append(ord.Adjustments, schema.OrderAdjustment{
+		ID:          "adj_" + id + "_cancel",
+		Type:        schema.OrderAdjustmentTypeCancellation,
+		Status:      schema.OrderAdjustmentStatusCompleted,
+		OccurredAt:  nowStr,
+		Amount:      &schema.Money{Amount: max(int64(0), totalAmt), Currency: ord.Currency},
+		LineItems:   canceledRefs,
+		Description: "Order canceled",
+	})
+	ord.Status = "canceled"
+	ord.UpdatedAt = nowStr
+
+	m.orders[id] = cloneOrderValue(ord)
+	cp := cloneOrderValue(ord)
+	return &cp, nil
+}
+
+func callerOrderOwner(ctx context.Context) orderOwner {
+	var out orderOwner
+	if call, ok := transport.CallFromContext(ctx); ok {
+		out.agentProfileURL = strings.TrimSpace(call.AgentProfileURL)
+		if call.Identity != nil {
+			out.identityIssuer = strings.TrimSpace(call.Identity.Issuer)
+			out.identitySubject = strings.TrimSpace(call.Identity.Subject)
+		}
+	}
+	if out.identitySubject == "" {
+		if linked, ok := identity.FromContext(ctx); ok && linked != nil {
+			out.identityIssuer = strings.TrimSpace(linked.Issuer)
+			out.identitySubject = strings.TrimSpace(linked.Subject)
+		}
+	}
+	return out
+}
+
+func (m *Merchant) authorizeOrderAccessLocked(ctx context.Context, orderID string) error {
+	owner, exists := m.orderOwners[orderID]
+	if !exists || owner.isEmpty() {
+		return nil
+	}
+	caller := callerOrderOwner(ctx)
+	if owner.identitySubject != "" {
+		if caller.identitySubject == "" || caller.identitySubject != owner.identitySubject ||
+			(owner.identityIssuer != "" && caller.identityIssuer != owner.identityIssuer) {
+			return fmt.Errorf("%w: order %q belongs to another buyer", transport.ErrForbidden, orderID)
+		}
+		return nil
+	}
+	if owner.agentProfileURL != "" && caller.agentProfileURL != owner.agentProfileURL {
+		return fmt.Errorf("%w: order %q belongs to another agent", transport.ErrForbidden, orderID)
+	}
+	return nil
+}
+
+func buildInitialOrderFulfillment(orderID string, f *schema.Fulfillment, items []schema.OrderLineItem) *schema.OrderFulfillment {
+	of := schema.OrderFulfillmentFromFulfillment(f)
+	if of == nil {
+		of = &schema.OrderFulfillment{}
+	}
+	if len(items) == 0 {
+		return of
+	}
+	refs := make([]schema.OrderLineItemRef, 0, len(items))
+	for _, li := range items {
+		if li.Quantity.Total > 0 {
+			refs = append(refs, schema.OrderLineItemRef{
+				ID:       li.ID,
+				Quantity: li.Quantity.Total,
+			})
+		}
+	}
+	if len(refs) == 0 {
+		return of
+	}
+	methodType := "shipping"
+	if len(of.Methods) > 0 {
+		methodType = of.Methods[0]
+	} else if of.SelectedOptionID == "pickup_store" {
+		methodType = "pickup"
+	}
+	desc := "Standard delivery"
+	for _, opt := range of.Options {
+		if opt.ID == of.SelectedOptionID && opt.Title != "" {
+			desc = opt.Title
+			if opt.EstimatedDelivery != "" {
+				desc += " (" + opt.EstimatedDelivery + ")"
+			}
+			break
+		}
+	}
+	var dest *schema.PostalAddress
+	if of.Destination != nil {
+		cp := *of.Destination
+		dest = &cp
+	}
+	of.Expectations = []schema.FulfillmentExpectation{{
+		ID:            "exp_" + orderID + "_1",
+		LineItems:     refs,
+		MethodType:    methodType,
+		Destination:   dest,
+		Description:   desc,
+		FulfillableOn: "now",
+	}}
+	return of
+}
+
+func reconcileOrderFulfillmentCounts(ord *schema.Order) {
+	if ord == nil || ord.Fulfillment == nil {
+		return
+	}
+	fulfilledByID := make(map[string]int64, len(ord.LineItems))
+	for _, ev := range ord.Fulfillment.Events {
+		switch ev.Type {
+		case schema.FulfillmentEventShipped, schema.FulfillmentEventDelivered, schema.FulfillmentEventPickedUp:
+			for _, ref := range ev.LineItems {
+				fulfilledByID[ref.ID] += ref.Quantity
+			}
+		}
+	}
+	for i := range ord.LineItems {
+		li := &ord.LineItems[i]
+		if count, ok := fulfilledByID[li.ID]; ok {
+			capped := min(count, li.Quantity.Total)
+			if capped > li.Quantity.Fulfilled {
+				li.Quantity.Fulfilled = capped
+			}
+		}
+		li.Status = li.Quantity.FulfillmentStatus()
+	}
+}
+
+func allOrderLineItemsFulfilled(items []schema.OrderLineItem) bool {
+	if len(items) == 0 {
+		return false
+	}
+	hasActive := false
+	for _, li := range items {
+		if li.Quantity.Total <= 0 {
+			continue
+		}
+		hasActive = true
+		if li.Quantity.Fulfilled < li.Quantity.Total {
+			return false
+		}
+	}
+	return hasActive
+}
+
+func cloneOrderValue(ord schema.Order) schema.Order {
+	raw, err := json.Marshal(ord)
+	if err != nil {
+		return ord
+	}
+	var cp schema.Order
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		return ord
+	}
+	return cp
 }
 
 func (m *Merchant) markRequiresEscalation(chk *schema.Checkout) {

@@ -1001,6 +1001,32 @@ func dispatchTool(ctx context.Context, wrapper *transport.ServiceWrapper, meta t
 		}
 		res, err := wrapper.CancelCheckout(ctx, meta, id)
 		return rawResultOrErr(res, err)
+	case ToolGetOrder:
+		id, _, err := splitIDAndBody(rawArgs)
+		if err != nil {
+			return nil, err
+		}
+		res, err := wrapper.GetOrder(ctx, meta, id)
+		return rawResultOrErr(res, err)
+	case ToolUpdateOrder:
+		id, body, err := splitIDAndOrderBody(rawArgs)
+		if err != nil {
+			return nil, err
+		}
+		meta.RawRequest = body
+		var req schema.Order
+		if err := json.Unmarshal(body, &req); err != nil {
+			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+		}
+		res, err := wrapper.UpdateOrder(ctx, meta, id, &req)
+		return rawResultOrErr(res, err)
+	case ToolCancelOrder:
+		id, _, err := splitIDAndBody(rawArgs)
+		if err != nil {
+			return nil, err
+		}
+		res, err := wrapper.CancelOrder(ctx, meta, id)
+		return rawResultOrErr(res, err)
 	default:
 		return nil, fmt.Errorf("%w: unknown MCP tool %q", transport.ErrInvalidRequest, toolName)
 	}
@@ -1040,6 +1066,42 @@ func splitIDAndBody(raw json.RawMessage) (string, []byte, error) {
 		return "", nil, fmt.Errorf("%w: re-encoding arguments: %w", transport.ErrInvalidRequest, err)
 	}
 	return id, rest, nil
+}
+
+func splitIDAndOrderBody(raw json.RawMessage) (string, []byte, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "", nil, fmt.Errorf("%w: arguments object with id is required", transport.ErrInvalidRequest)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", nil, fmt.Errorf("%w: invalid arguments JSON: %w", transport.ErrInvalidRequest, err)
+	}
+	rawID, ok := obj["id"]
+	if !ok {
+		return "", nil, fmt.Errorf("%w: missing required \"id\" argument", transport.ErrInvalidRequest)
+	}
+	var id string
+	if err := json.Unmarshal(rawID, &id); err != nil || id == "" {
+		return "", nil, fmt.Errorf("%w: invalid \"id\" argument", transport.ErrInvalidRequest)
+	}
+	if len(obj) == 2 {
+		for _, nestedKey := range []string{"order", "request"} {
+			if nested, exists := obj[nestedKey]; exists {
+				top, err := schema.ParseTopLevelEnvelope(nested)
+				if err == nil {
+					existingID, hasID := top["id"]
+					trimmedID := bytes.TrimSpace(existingID)
+					if !hasID || len(trimmedID) == 0 || bytes.Equal(trimmedID, []byte(`""`)) || bytes.Equal(trimmedID, []byte("null")) {
+						if spliced, sErr := schema.SpliceTopLevelFields(nested, map[string]json.RawMessage{"id": rawID}); sErr == nil {
+							return id, spliced, nil
+						}
+					}
+				}
+				return id, nested, nil
+			}
+		}
+	}
+	return id, raw, nil
 }
 
 func mapTransportErrorToRPCCode(err error) int {

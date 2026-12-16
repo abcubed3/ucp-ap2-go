@@ -139,8 +139,8 @@ func TestTransportConformanceMCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(tools) != 17 {
-		t.Fatalf("MCP tools count = %d, want 17", len(tools))
+	if len(tools) != 20 {
+		t.Fatalf("MCP tools count = %d, want 20", len(tools))
 	}
 	mcpOut := ucpcheck.RunConformanceSuite(t, mcpClient, prof)
 
@@ -469,6 +469,7 @@ func TestPartialCapabilityConformance(t *testing.T) {
 				schema.CapabilityCatalogSearchID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
 				schema.CapabilityCatalogLookupID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
 				schema.CapabilityLocationID:      {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"}},
+				schema.CapabilityOrderID:         {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/order"}},
 			},
 			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
@@ -537,6 +538,20 @@ func TestPartialCapabilityConformance(t *testing.T) {
 				transport.OpGetCheckout,
 				transport.OpUpdateCart,
 				transport.OpUpdateCheckout,
+			},
+		},
+		{
+			name: "checkout_and_order",
+			opts: []ucpcheck.Option{ucpcheck.WithCapabilities(schema.CapabilityCheckoutID, schema.CapabilityOrderID)},
+			want: []string{
+				transport.OpCancelCheckout,
+				transport.OpCancelOrder,
+				transport.OpCompleteCheckout,
+				transport.OpCreateCheckout,
+				transport.OpGetCheckout,
+				transport.OpGetOrder,
+				transport.OpUpdateCheckout,
+				transport.OpUpdateOrder,
 			},
 		},
 	}

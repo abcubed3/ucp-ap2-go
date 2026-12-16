@@ -71,11 +71,12 @@ func sampleOrderEvent(id string, at time.Time) webhooks.Event {
 			CheckoutID: "chk_1",
 			Status:     "confirmed",
 			Currency:   "USD",
-			LineItems: []schema.LineItem{{
+			LineItems: []schema.OrderLineItem{{
 				ID:       "li_1",
 				Item:     schema.ItemRef{ID: "sku_1", Title: "Espresso", Price: 1850},
-				Quantity: 1,
+				Quantity: schema.OrderLineItemQuantity{Total: 1, Fulfilled: 0},
 				Totals:   []schema.Total{{Type: "total", Amount: 1850}},
+				Status:   schema.OrderLineItemStatusProcessing,
 			}},
 			Totals: []schema.Total{{Type: "total", Amount: 1850}},
 		},

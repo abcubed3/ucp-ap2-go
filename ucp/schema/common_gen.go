@@ -225,6 +225,207 @@ func (v *CapabilityEntry) Validate() error {
 	return nil
 }
 
+// FulfillmentEvent represents the UCP FulfillmentEvent schema type.
+type FulfillmentEvent struct {
+	ID             string                     `json:"id"`
+	OccurredAt     string                     `json:"occurred_at"`
+	Type           string                     `json:"type"`
+	LineItems      []OrderLineItemRef         `json:"line_items"`
+	TrackingNumber string                     `json:"tracking_number,omitzero"`
+	TrackingURL    string                     `json:"tracking_url,omitzero"`
+	Carrier        string                     `json:"carrier,omitzero"`
+	Description    string                     `json:"description,omitzero"`
+	Extensions     map[string]json.RawMessage `json:"-"`
+}
+
+var fulfillmentEventKnownKeys = map[string]struct{}{
+	"id":              {},
+	"occurred_at":     {},
+	"type":            {},
+	"line_items":      {},
+	"tracking_number": {},
+	"tracking_url":    {},
+	"carrier":         {},
+	"description":     {},
+}
+
+type fulfillmentEventAlias FulfillmentEvent
+
+type fulfillmentEventUnmarshal struct {
+	fulfillmentEventAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v FulfillmentEvent) MarshalJSON() ([]byte, error) {
+	type alias FulfillmentEvent
+	return marshalWithExtensions(alias(v), v.Extensions, fulfillmentEventKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *FulfillmentEvent) UnmarshalJSON(data []byte) error {
+	var a fulfillmentEventUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = FulfillmentEvent(a.fulfillmentEventAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *FulfillmentEvent) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a fulfillmentEventUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = FulfillmentEvent(a.fulfillmentEventAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on FulfillmentEvent.
+func (v *FulfillmentEvent) Validate() error {
+	if v == nil {
+		return errors.New("FulfillmentEvent: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.OccurredAt == "" {
+		errs = append(errs, errors.New("occurred_at: required"))
+	}
+	if v.OccurredAt != "" {
+		if err := validateStringFormat("occurred_at", "date-time", v.OccurredAt); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.Type == "" {
+		errs = append(errs, errors.New("type: required"))
+	}
+	if v.LineItems == nil {
+		errs = append(errs, errors.New("line_items: required"))
+	}
+	for i := range v.LineItems {
+		if err := v.LineItems[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("line_items[%d]: %w", i, err))
+		}
+	}
+	if v.TrackingURL != "" {
+		if err := validateStringFormat("tracking_url", "uri", v.TrackingURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// FulfillmentExpectation represents the UCP FulfillmentExpectation schema type.
+type FulfillmentExpectation struct {
+	ID            string                     `json:"id"`
+	LineItems     []OrderLineItemRef         `json:"line_items"`
+	MethodType    string                     `json:"method_type"`
+	Destination   *PostalAddress             `json:"destination,omitzero"`
+	Description   string                     `json:"description,omitzero"`
+	FulfillableOn string                     `json:"fulfillable_on,omitzero"`
+	Extensions    map[string]json.RawMessage `json:"-"`
+}
+
+var fulfillmentExpectationKnownKeys = map[string]struct{}{
+	"id":             {},
+	"line_items":     {},
+	"method_type":    {},
+	"destination":    {},
+	"description":    {},
+	"fulfillable_on": {},
+}
+
+type fulfillmentExpectationAlias FulfillmentExpectation
+
+type fulfillmentExpectationUnmarshal struct {
+	fulfillmentExpectationAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v FulfillmentExpectation) MarshalJSON() ([]byte, error) {
+	type alias FulfillmentExpectation
+	return marshalWithExtensions(alias(v), v.Extensions, fulfillmentExpectationKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *FulfillmentExpectation) UnmarshalJSON(data []byte) error {
+	var a fulfillmentExpectationUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = FulfillmentExpectation(a.fulfillmentExpectationAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *FulfillmentExpectation) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a fulfillmentExpectationUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = FulfillmentExpectation(a.fulfillmentExpectationAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on FulfillmentExpectation.
+func (v *FulfillmentExpectation) Validate() error {
+	if v == nil {
+		return errors.New("FulfillmentExpectation: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.LineItems == nil {
+		errs = append(errs, errors.New("line_items: required"))
+	}
+	for i := range v.LineItems {
+		if err := v.LineItems[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("line_items[%d]: %w", i, err))
+		}
+	}
+	if v.MethodType == "" {
+		errs = append(errs, errors.New("method_type: required"))
+	}
+	if v.MethodType != "" {
+		switch v.MethodType {
+		case "shipping", "pickup", "digital":
+		default:
+			errs = append(errs, fmt.Errorf("method_type: invalid enum value %q", v.MethodType))
+		}
+	}
+	if v.Destination != nil {
+		if err := v.Destination.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("destination: %w", err))
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
 // ItemRef represents the UCP ItemRef schema type.
 type ItemRef struct {
 	ID         string                     `json:"id"`

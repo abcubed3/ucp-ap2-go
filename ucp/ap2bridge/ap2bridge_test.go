@@ -1032,7 +1032,7 @@ func TestCheckoutAndPaymentReceiptsRoundTripAndRawHelpers(t *testing.T) {
 		CheckoutID: chk.ID,
 		Status:     "confirmed",
 		Currency:   "USD",
-		LineItems:  chk.LineItems,
+		LineItems:  schema.OrderLineItemsFromCheckout(chk.LineItems),
 		Totals:     chk.Totals,
 	}
 	chk.Status = "completed"
@@ -1673,7 +1673,7 @@ func (s *stubCheckoutService) CompleteCheckout(_ context.Context, id string, _ *
 		CheckoutID: id,
 		Status:     "confirmed",
 		Currency:   "USD",
-		LineItems:  cp.LineItems,
+		LineItems:  schema.OrderLineItemsFromCheckout(cp.LineItems),
 		Totals:     cp.Totals,
 	}
 	return &cp, nil

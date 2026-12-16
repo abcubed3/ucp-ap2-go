@@ -323,6 +323,7 @@ func NewServer(opts ...Option) (*Server, error) {
 
 	senderOpts := []webhooks.SenderOption{
 		webhooks.WithSigner(cfg.signingKeyID, merchantSigner),
+		webhooks.WithMerchantProfileURL(cfg.baseURL + "/.well-known/ucp"),
 		webhooks.WithClock(cfg.clock),
 		webhooks.WithTelemetryHook(cfg.ucpHook),
 		webhooks.WithAllowPrivateNetworks(cfg.allowPrivate),
@@ -354,6 +355,7 @@ func NewServer(opts ...Option) (*Server, error) {
 		webhookSender:         whSender,
 		webhookURL:            cfg.webhookURL,
 		webhookTargetResolver: cfg.webhookTargetResolver,
+		allowLoopback:         cfg.allowLoopback,
 		clock:                 cfg.clock,
 	}
 
@@ -429,7 +431,13 @@ func NewServer(opts ...Option) (*Server, error) {
 	if cfg.agentResolver != nil {
 		wrapperOpts = append(wrapperOpts, transport.WithAgentProfileResolver(cfg.agentResolver))
 	}
-	wrapper := transport.NewServiceWrapper(svc, wrapperOpts...)
+	wrapper := transport.NewServiceWrapperFromHandlers(transport.Handlers{
+		Catalog:  svc,
+		Location: svc,
+		Cart:     svc,
+		Checkout: svc,
+		Order:    svc,
+	}, wrapperOpts...)
 
 	var restOpts []rest.ServerOption
 	restOpts = append(restOpts, rest.WithBasePath("/ucp"))
@@ -685,6 +693,7 @@ type ap2MerchantService struct {
 	webhookSender         *webhooks.Sender
 	webhookURL            string
 	webhookTargetResolver WebhookTargetResolver
+	allowLoopback         bool
 	clock                 func() time.Time
 
 	whMu     sync.Mutex
@@ -833,6 +842,11 @@ func (s *ap2MerchantService) resolveWebhookTarget(
 		return s.webhookURL
 	}
 	if call != nil && call.AgentProfile != nil {
+		if u, ok, err := webhooks.ResolveOrderWebhookURLWithOptions(call.AgentProfile, discovery.URLValidationOptions{
+			AllowInsecureLoopback: s.allowLoopback,
+		}); err == nil && ok && u != "" {
+			return u
+		}
 		var u string
 		if ok, err := schema.DecodeExtension(call.AgentProfile.Extensions, AgentWebhookExtensionKey, &u); err == nil && ok && u != "" {
 			return u

@@ -124,8 +124,10 @@ type Client struct {
 }
 
 var (
-	_ transport.CommerceClient = (*Client)(nil)
-	_ transport.AskClient      = (*Client)(nil)
+	_ transport.CommerceClient     = (*Client)(nil)
+	_ transport.AskClient          = (*Client)(nil)
+	_ transport.OrderClient        = (*Client)(nil)
+	_ transport.FullCommerceClient = (*Client)(nil)
 )
 
 // NewClient constructs a UCP REST client bound to endpoint (validated with
@@ -473,6 +475,36 @@ func (c *Client) CancelCheckout(ctx context.Context, id string) (*schema.Checkou
 		return nil, fmt.Errorf("%w: checkout id is required", transport.ErrInvalidRequest)
 	}
 	return c.doCheckout(ctx, http.MethodPost, "/checkout-sessions/"+url.PathEscape(id)+"/cancel", transport.OpCancelCheckout, nil, true)
+}
+
+// GetOrder retrieves an order via GET /orders/{id}.
+func (c *Client) GetOrder(ctx context.Context, id string) (*schema.Order, error) {
+	if id == "" {
+		return nil, fmt.Errorf("%w: order id is required", transport.ErrInvalidRequest)
+	}
+	return doJSON[schema.Order](ctx, c, http.MethodGet, "/orders/"+url.PathEscape(id), transport.OpGetOrder, nil, false)
+}
+
+// UpdateOrder updates an order via PUT /orders/{id}.
+func (c *Client) UpdateOrder(ctx context.Context, id string, req *schema.Order) (*schema.Order, error) {
+	if id == "" || req == nil {
+		return nil, fmt.Errorf("%w: order id and request are required", transport.ErrInvalidRequest)
+	}
+	body := req
+	if body.ID == "" {
+		cp := *req
+		cp.ID = id
+		body = &cp
+	}
+	return doJSON[schema.Order](ctx, c, http.MethodPut, "/orders/"+url.PathEscape(id), transport.OpUpdateOrder, body, true)
+}
+
+// CancelOrder cancels an order via POST /orders/{id}/cancel.
+func (c *Client) CancelOrder(ctx context.Context, id string) (*schema.Order, error) {
+	if id == "" {
+		return nil, fmt.Errorf("%w: order id is required", transport.ErrInvalidRequest)
+	}
+	return doJSON[schema.Order](ctx, c, http.MethodPost, "/orders/"+url.PathEscape(id)+"/cancel", transport.OpCancelOrder, nil, true)
 }
 
 func (c *Client) urlOpts() discovery.URLValidationOptions {
