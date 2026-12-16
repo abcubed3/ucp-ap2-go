@@ -749,8 +749,8 @@ func (mp *mcpProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 				r = r.WithContext(ctx)
 			}
 		}
-		if isCheckoutOp(params.Name) {
-			mp.handleCheckoutToolCall(w, r, body, rpcReq, params.Name, params.Arguments, params.Meta)
+		if isUCPOp(params.Name) {
+			mp.handleUCPToolCall(w, r, body, rpcReq, params.Name, params.Arguments, params.Meta)
 			return
 		}
 	}
@@ -759,7 +759,7 @@ func (mp *mcpProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 	mp.forwardPassthrough(w, r, body, isInit, owner)
 }
 
-func (mp *mcpProxy) handleCheckoutToolCall(
+func (mp *mcpProxy) handleUCPToolCall(
 	w http.ResponseWriter,
 	r *http.Request,
 	rawRPCBody []byte,
@@ -771,16 +771,26 @@ func (mp *mcpProxy) handleCheckoutToolCall(
 	var resID string
 	var opReq json.RawMessage
 	switch op {
-	case transport.OpCreateCheckout:
+	case transport.OpSearchCatalog,
+		transport.OpSearchLocations,
+		transport.OpCreateCart,
+		transport.OpCreateCheckout:
 		opReq = rawArgs
-	case transport.OpGetCheckout, transport.OpCancelCheckout:
+	case transport.OpLookupCatalogItem,
+		transport.OpLookupLocation,
+		transport.OpGetCart,
+		transport.OpCancelCart,
+		transport.OpGetCheckout,
+		transport.OpCancelCheckout:
 		id, _, err := splitMCPIDAndBody(rawArgs)
 		if err != nil {
 			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
 			return
 		}
 		resID = id
-	case transport.OpUpdateCheckout, transport.OpCompleteCheckout:
+	case transport.OpUpdateCart,
+		transport.OpUpdateCheckout,
+		transport.OpCompleteCheckout:
 		id, reqBody, err := splitMCPIDAndBody(rawArgs)
 		if err != nil {
 			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
@@ -914,7 +924,7 @@ func (mp *mcpProxy) HandleEnvelope(ctx context.Context, env *transport.Operation
 
 	mediaType := parseMediaType(resp.Header.Get("Content-Type"))
 	if mediaType == "text/event-stream" {
-		return mp.handleCheckoutSSEResponse(ctx, resp, sseState)
+		return mp.handleMCPSSEResponse(ctx, env.Operation, resp, sseState)
 	}
 
 	body, readErr := readLimitedResponse(resp.Body, mp.p.cfg.MaxResponseBytes)
@@ -924,10 +934,10 @@ func (mp *mcpProxy) HandleEnvelope(ctx context.Context, env *transport.Operation
 	}
 
 	hdr := cloneSanitizedHeaders(resp.Header)
-	return mp.parseMCPToolRPCResult(resp.StatusCode, hdr, body, sseState)
+	return mp.parseMCPToolRPCResult(env.Operation, resp.StatusCode, hdr, body, sseState)
 }
 
-func (mp *mcpProxy) handleCheckoutSSEResponse(ctx context.Context, resp *http.Response, sseState *mcpSSEState) (*transport.RawCallResult, error) {
+func (mp *mcpProxy) handleMCPSSEResponse(ctx context.Context, op string, resp *http.Response, sseState *mcpSSEState) (*transport.RawCallResult, error) {
 	sseState.isSSE = true
 	sseState.respBody = resp.Body
 	sseState.reader = bufio.NewReader(resp.Body)
@@ -965,7 +975,7 @@ func (mp *mcpProxy) handleCheckoutSSEResponse(ctx context.Context, resp *http.Re
 		}
 
 		sseState.eventMetaLines = ev.metaLines
-		res, parseErr := mp.parseMCPToolRPCResult(resp.StatusCode, hdr, ev.data, sseState)
+		res, parseErr := mp.parseMCPToolRPCResult(op, resp.StatusCode, hdr, ev.data, sseState)
 		if parseErr != nil {
 			var rawErr *mcpPassthroughError
 			if errors.As(parseErr, &rawErr) {
@@ -983,12 +993,13 @@ func (mp *mcpProxy) drainRemainingSSEFrames(sseState *mcpSSEState, env *transpor
 	if sseState == nil || sseState.reader == nil {
 		return
 	}
+	spliceCheckoutUCP := env != nil && isCheckoutOp(env.Operation) && env.Session != nil
 	for {
 		ev, err := readNextSSEEvent(sseState.reader)
 		if err != nil {
 			return
 		}
-		if len(ev.data) == 0 || bytes.Equal(ev.data, []byte("[DONE]")) {
+		if !spliceCheckoutUCP || len(ev.data) == 0 || bytes.Equal(ev.data, []byte("[DONE]")) {
 			writeRawSSEEvent(sseState.w, sseState.flusher, ev.rawLines)
 			continue
 		}
@@ -998,7 +1009,7 @@ func (mp *mcpProxy) drainRemainingSSEFrames(sseState *mcpSSEState, env *transpor
 			continue
 		}
 		tpl, payload, _, ok := unwrapMCPToolResult(rpcResp.Result)
-		if !ok || env.Session == nil {
+		if !ok {
 			writeRawSSEEvent(sseState.w, sseState.flusher, ev.rawLines)
 			continue
 		}
@@ -1022,7 +1033,7 @@ func (mp *mcpProxy) drainRemainingSSEFrames(sseState *mcpSSEState, env *transpor
 	}
 }
 
-func (mp *mcpProxy) parseMCPToolRPCResult(statusCode int, hdr http.Header, rpcBody []byte, sseState *mcpSSEState) (*transport.RawCallResult, error) {
+func (mp *mcpProxy) parseMCPToolRPCResult(op string, statusCode int, hdr http.Header, rpcBody []byte, sseState *mcpSSEState) (*transport.RawCallResult, error) {
 	var rpcResp mcp.RPCResponse
 	if err := json.Unmarshal(rpcBody, &rpcResp); err != nil {
 		return nil, fmt.Errorf("%w: invalid upstream JSON-RPC response: %w", transport.ErrInvalidRequest, err)
@@ -1042,6 +1053,14 @@ func (mp *mcpProxy) parseMCPToolRPCResult(statusCode int, hdr http.Header, rpcBo
 				headers:    hdr,
 				body:       rpcBody,
 			}
+		}
+		if !isCheckoutOp(op) {
+			sseState.resultTemplate = tpl
+			clearInvalidatedHeaders(hdr)
+			return &transport.RawCallResult{
+				StatusCode: statusCode,
+				Headers:    hdr,
+			}, nil
 		}
 		return nil, fmt.Errorf("%w: upstream MCP tools/call result missing structuredContent or JSON text", transport.ErrInvalidRequest)
 	}
@@ -1067,7 +1086,9 @@ func (mp *mcpProxy) parseMCPToolRPCResult(statusCode int, hdr http.Header, rpcBo
 		}
 	}
 
-	payload = preScrubCheckoutMessages(payload)
+	if isCheckoutOp(op) {
+		payload = preScrubCheckoutMessages(payload)
+	}
 	clearInvalidatedHeaders(hdr)
 	return &transport.RawCallResult{
 		StatusCode: statusCode,
@@ -1467,6 +1488,27 @@ func isHopByHopHeader(k string) bool {
 	}
 }
 
+func isUCPOp(op string) bool {
+	switch op {
+	case transport.OpSearchCatalog,
+		transport.OpLookupCatalogItem,
+		transport.OpSearchLocations,
+		transport.OpLookupLocation,
+		transport.OpCreateCart,
+		transport.OpGetCart,
+		transport.OpUpdateCart,
+		transport.OpCancelCart,
+		transport.OpCreateCheckout,
+		transport.OpGetCheckout,
+		transport.OpUpdateCheckout,
+		transport.OpCompleteCheckout,
+		transport.OpCancelCheckout:
+		return true
+	default:
+		return false
+	}
+}
+
 func isCheckoutOp(op string) bool {
 	switch op {
 	case transport.OpCreateCheckout,
@@ -1606,18 +1648,43 @@ func unwrapMCPToolResult(rawResult json.RawMessage) (*mcpToolResultTemplate, []b
 }
 
 func rewrapMCPToolResult(tpl *mcpToolResultTemplate, rpcID json.RawMessage, payload []byte) ([]byte, error) {
+	trimmedPayload := bytes.TrimSpace(payload)
 	if tpl == nil || len(tpl.rawResult) == 0 {
-		resObj := map[string]any{
-			"structuredContent": json.RawMessage(payload),
-		}
-		resBytes, err := json.Marshal(resObj)
-		if err != nil {
-			return nil, err
+		var resBytes json.RawMessage
+		switch {
+		case len(trimmedPayload) == 0:
+			resBytes = json.RawMessage("{}")
+		case json.Valid(trimmedPayload):
+			b, err := json.Marshal(map[string]any{
+				"structuredContent": json.RawMessage(trimmedPayload),
+			})
+			if err != nil {
+				return nil, err
+			}
+			resBytes = b
+		default:
+			b, err := json.Marshal(map[string]any{
+				"content": []map[string]any{
+					{"type": "text", "text": string(payload)},
+				},
+			})
+			if err != nil {
+				return nil, err
+			}
+			resBytes = b
 		}
 		return json.Marshal(mcp.RPCResponse{
 			JSONRPC: mcp.JSONRPCVersion,
 			ID:      rpcID,
 			Result:  resBytes,
+		})
+	}
+
+	if len(trimmedPayload) == 0 {
+		return json.Marshal(mcp.RPCResponse{
+			JSONRPC: mcp.JSONRPCVersion,
+			ID:      rpcID,
+			Result:  tpl.rawResult,
 		})
 	}
 
