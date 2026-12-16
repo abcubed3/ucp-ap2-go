@@ -64,6 +64,7 @@ type serverConfig struct {
 	sessionTimeout           time.Duration
 	localhostProtection      bool
 	omitDuplicateTextContent bool
+	acceptLegacyMeta         bool
 	sessionStore             SessionStore
 }
 
@@ -138,6 +139,14 @@ func WithOmitDuplicateTextContent(omit bool) ServerOption {
 	return func(c *serverConfig) { c.omitDuplicateTextContent = omit }
 }
 
+// WithAcceptLegacyMeta enables fallback extraction of legacy params._meta.ucp
+// metadata during migration from pre-OpenRPC MCP clients (default false).
+// Conflicting params.arguments.meta and params._meta.ucp values are always
+// rejected.
+func WithAcceptLegacyMeta(accept bool) ServerOption {
+	return func(c *serverConfig) { c.acceptLegacyMeta = accept }
+}
+
 // WithSessionStore injects a pluggable [SessionStore] for multi-replica MCP
 // session lifecycle management and enables session checking unless explicitly
 // disabled via [WithRequireSession].
@@ -205,12 +214,14 @@ func NewServerWithOptions(wrapper *transport.ServiceWrapper, opts ...ServerOptio
 			if req != nil && req.Params != nil && len(req.Params.Meta) > 0 {
 				ctx = telemetry.ExtractMeta(ctx, hook, req.Params.Meta)
 			}
-			meta := buildToolRequestMeta(req)
-			var rawArgs json.RawMessage
-			if req != nil && req.Params != nil {
-				rawArgs = req.Params.Arguments
+			strippedArgs, meta, err := buildToolRequestMeta(req, cfg.acceptLegacyMeta)
+			if err != nil {
+				return nil, &jsonrpc.Error{
+					Code:    int64(mapTransportErrorToRPCCode(err)),
+					Message: transport.SanitizeMessage(err.Error()),
+				}
 			}
-			rawResult, err := dispatchTool(ctx, wrapper, meta, toolName, rawArgs)
+			rawResult, err := dispatchTool(ctx, wrapper, meta, toolName, strippedArgs)
 			if err != nil {
 				return nil, &jsonrpc.Error{
 					Code:    int64(mapTransportErrorToRPCCode(err)),
@@ -829,32 +840,23 @@ func (s *memorySessionStore) Delete(ctx context.Context, sessionID, owner string
 	return nil
 }
 
-func buildToolRequestMeta(req *sdkmcp.CallToolRequest) transport.RequestMeta {
-	meta := transport.RequestMeta{
-		Transport: transport.TransportMCP,
-	}
+func buildToolRequestMeta(req *sdkmcp.CallToolRequest, acceptLegacyMeta bool) (json.RawMessage, transport.RequestMeta, error) {
 	if req == nil {
-		return meta
+		return nil, transport.RequestMeta{Transport: transport.TransportMCP}, nil
 	}
-	if req.Extra != nil && req.Extra.Header != nil {
-		meta.AgentProfileHeader = req.Extra.Header.Get("UCP-Agent")
-		meta.IdempotencyKey = req.Extra.Header.Get("Idempotency-Key")
-		meta.Headers = req.Extra.Header
+	var (
+		rawArgs    json.RawMessage
+		paramsMeta map[string]any
+		headers    http.Header
+	)
+	if req.Extra != nil {
+		headers = req.Extra.Header
 	}
 	if req.Params != nil {
-		meta.RawRequest = req.Params.Arguments
-		if ucpRaw, ok := req.Params.Meta["ucp"]; ok {
-			if ucpMap, ok := ucpRaw.(map[string]any); ok {
-				if prof, ok := ucpMap["profile"].(string); ok && prof != "" {
-					meta.AgentProfileURL = prof
-				}
-				if idem, ok := ucpMap["idempotency_key"].(string); ok && idem != "" {
-					meta.IdempotencyKey = idem
-				}
-			}
-		}
+		rawArgs = req.Params.Arguments
+		paramsMeta = req.Params.Meta
 	}
-	return meta
+	return ResolveCallRequestMeta(rawArgs, paramsMeta, headers, acceptLegacyMeta)
 }
 
 func dispatchTool(ctx context.Context, wrapper *transport.ServiceWrapper, meta transport.RequestMeta, toolName string, rawArgs json.RawMessage) (json.RawMessage, error) {
@@ -910,6 +912,7 @@ func dispatchTool(ctx context.Context, wrapper *transport.ServiceWrapper, meta t
 		if err != nil {
 			return nil, err
 		}
+		meta.RawRequest = body
 		var req schema.UpdateCartRequest
 		if err := json.Unmarshal(body, &req); err != nil {
 			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
@@ -942,6 +945,7 @@ func dispatchTool(ctx context.Context, wrapper *transport.ServiceWrapper, meta t
 		if err != nil {
 			return nil, err
 		}
+		meta.RawRequest = body
 		var req schema.UpdateCheckoutRequest
 		if err := json.Unmarshal(body, &req); err != nil {
 			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
@@ -953,6 +957,7 @@ func dispatchTool(ctx context.Context, wrapper *transport.ServiceWrapper, meta t
 		if err != nil {
 			return nil, err
 		}
+		meta.RawRequest = body
 		var req schema.CompleteCheckoutRequest
 		if len(bytes.TrimSpace(body)) > 0 {
 			if err := json.Unmarshal(body, &req); err != nil {

@@ -231,10 +231,10 @@ func TestMCPStreamableHTTPAllOperationsAndSessionLock(t *testing.T) {
 		UCP: discovery.ProfileUCPMeta{
 			Version: schema.SpecVersion,
 			Capabilities: map[string][]discovery.CapabilityEntry{
-				schema.CapabilityCatalogID:     {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
-				schema.CapabilityLocationID:    {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/location"}},
-				schema.CapabilityCartID:        {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/cart"}},
-				schema.CapabilityCheckoutID:    {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
+				schema.CapabilityCatalogID:   {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
+				schema.CapabilityLocationID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/location"}},
+				schema.CapabilityCartID:      {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/cart"}},
+				schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
 				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"}},
 			},
 		},
@@ -341,7 +341,7 @@ func TestMCPStreamableHTTPAllOperationsAndSessionLock(t *testing.T) {
 		t.Fatalf("LookupLocation = (%+v, %v)", loc, err)
 	}
 
-	// Cart lifecycle + explicit _meta.ucp.idempotency_key propagation.
+	// Cart lifecycle + explicit arguments.meta.idempotency-key propagation.
 	idemCtx := transport.WithIdempotencyKey(t.Context(), "idem_mcp_cart_1")
 	cart, err := client.CreateCart(idemCtx, &schema.CreateCartRequest{
 		Currency:  "USD",
@@ -351,7 +351,7 @@ func TestMCPStreamableHTTPAllOperationsAndSessionLock(t *testing.T) {
 		t.Fatalf("CreateCart: %v", err)
 	}
 	if svc.lastCallMeta == nil || svc.lastCallMeta.IdempotencyKey != "idem_mcp_cart_1" {
-		t.Fatalf("expected _meta.ucp.idempotency_key propagation, got %+v", svc.lastCallMeta)
+		t.Fatalf("expected arguments.meta.idempotency-key propagation, got %+v", svc.lastCallMeta)
 	}
 	if _, err := client.GetCart(t.Context(), cart.ID); err != nil {
 		t.Fatalf("GetCart: %v", err)
@@ -1226,8 +1226,14 @@ func TestMCPProtocolServerLifecycleAndValidationEdgeCases(t *testing.T) {
 	if strings.Contains(rpcErr.Error(), "4111-1111-1111-1111") {
 		t.Fatalf("RPCError leaked PAN: %q", rpcErr.Error())
 	}
-	if len(mcp.ToolDefinitions()) != 13 {
-		t.Fatalf("ToolDefinitions() len = %d, want 13", len(mcp.ToolDefinitions()))
+	allDefs := mcp.ToolDefinitions()
+	if len(allDefs) != 16 {
+		t.Fatalf("ToolDefinitions() len = %d, want 16 (OpenRPC shopping tools including order ops)", len(allDefs))
+	}
+	for _, def := range allDefs {
+		if !strings.Contains(string(def.InputSchema), `"ucp-agent"`) || !strings.Contains(string(def.InputSchema), `"idempotency-key"`) {
+			t.Fatalf("ToolDefinitions()[%s] inputSchema missing meta schema: %s", def.Name, def.InputSchema)
+		}
 	}
 	if mcp.ToolDefinitionsForOperations(nil, false) != nil {
 		t.Fatal("ToolDefinitionsForOperations(nil) should be nil")
@@ -1772,3 +1778,315 @@ func TestMCPWithSessionStoreAutoEnablesSessionEnforcement(t *testing.T) {
 	})
 }
 
+type staticTracePropagatorHook struct {
+	telemetry.NopHook
+	traceparent string
+	tracestate  string
+}
+
+func (h *staticTracePropagatorHook) ExtractHTTP(ctx context.Context, _ http.Header) context.Context {
+	return ctx
+}
+
+func (h *staticTracePropagatorHook) InjectHTTP(_ context.Context, hdr http.Header) {
+	if h.traceparent != "" {
+		hdr.Set(mcp.MetaTraceparentKey, h.traceparent)
+	}
+	if h.tracestate != "" {
+		hdr.Set(mcp.MetaTracestateKey, h.tracestate)
+	}
+}
+
+func (h *staticTracePropagatorHook) ExtractMeta(ctx context.Context, _ map[string]any) context.Context {
+	return ctx
+}
+
+func (h *staticTracePropagatorHook) InjectMeta(_ context.Context, meta map[string]any) {
+	if h.traceparent != "" {
+		meta[mcp.MetaTraceparentKey] = h.traceparent
+	}
+	if h.tracestate != "" {
+		meta[mcp.MetaTracestateKey] = h.tracestate
+	}
+}
+
+func TestMCPArgumentsMetaExtractionAndInjection(t *testing.T) {
+	t.Parallel()
+
+	// Missing meta leaves bytes untouched.
+	orig := json.RawMessage(`{"id":"chk_1","com.vendor.ext":{"raw":12.50,"arr":[1,2]}}`)
+	stripped, meta, err := mcp.ExtractArgumentsMeta(orig)
+	if err != nil || meta != nil || string(stripped) != string(orig) {
+		t.Fatalf("ExtractArgumentsMeta(no meta) = (%s, %+v, %v), want untouched", stripped, meta, err)
+	}
+
+	// Empty and null arguments.
+	for _, raw := range []json.RawMessage{nil, json.RawMessage(""), json.RawMessage("null")} {
+		s, m, err := mcp.ExtractArgumentsMeta(raw)
+		if err != nil || m != nil || string(s) != string(raw) {
+			t.Fatalf("ExtractArgumentsMeta(%q) = (%q, %+v, %v)", raw, s, m, err)
+		}
+	}
+
+	// Null meta strips the "meta" key cleanly while preserving nested custom bytes.
+	withNullMeta := json.RawMessage(`{"id":"chk_1","meta":null,"com.vendor.ext":{"raw":12.50}}`)
+	stripped, meta, err = mcp.ExtractArgumentsMeta(withNullMeta)
+	if err != nil || meta != nil {
+		t.Fatalf("ExtractArgumentsMeta(meta:null) = (%s, %+v, %v)", stripped, meta, err)
+	}
+	if strings.Contains(string(stripped), `"meta"`) || !strings.Contains(string(stripped), `{"raw":12.50}`) {
+		t.Fatalf("ExtractArgumentsMeta(meta:null) stripped = %s", stripped)
+	}
+
+	// Round-trip InjectArgumentsMeta -> ExtractArgumentsMeta preserves nested custom fields byte-for-byte.
+	injected, err := mcp.InjectArgumentsMeta(orig, &mcp.ArgumentsMeta{
+		UCPAgent: &mcp.ArgumentsMetaAgent{
+			Profile: "https://agent.example/.well-known/ucp",
+			Version: schema.SpecVersion,
+		},
+		IdempotencyKey: "idem-roundtrip-1",
+	})
+	if err != nil {
+		t.Fatalf("InjectArgumentsMeta: %v", err)
+	}
+	if !strings.Contains(string(injected), `"ucp-agent"`) || !strings.Contains(string(injected), `"idempotency-key":"idem-roundtrip-1"`) {
+		t.Fatalf("InjectArgumentsMeta output missing canonical keys: %s", injected)
+	}
+	if !strings.Contains(string(injected), `{"raw":12.50,"arr":[1,2]}`) {
+		t.Fatalf("InjectArgumentsMeta altered nested custom bytes: %s", injected)
+	}
+	stripped, meta, err = mcp.ExtractArgumentsMeta(injected)
+	if err != nil {
+		t.Fatalf("ExtractArgumentsMeta(roundtrip): %v", err)
+	}
+	if meta == nil || meta.UCPAgent == nil ||
+		meta.UCPAgent.Profile != "https://agent.example/.well-known/ucp" ||
+		meta.UCPAgent.Version != schema.SpecVersion ||
+		meta.IdempotencyKey != "idem-roundtrip-1" {
+		t.Fatalf("ExtractArgumentsMeta(roundtrip) unexpected meta = %+v", meta)
+	}
+	if strings.Contains(string(stripped), `"meta"`) || !strings.Contains(string(stripped), `{"raw":12.50,"arr":[1,2]}`) {
+		t.Fatalf("ExtractArgumentsMeta(roundtrip) stripped = %s", stripped)
+	}
+
+	// Inject into empty/null base creates object with meta.
+	emptyInjected, err := mcp.InjectArgumentsMeta(nil, &mcp.ArgumentsMeta{IdempotencyKey: "idem-empty"})
+	if err != nil || !strings.Contains(string(emptyInjected), `"idempotency-key":"idem-empty"`) {
+		t.Fatalf("InjectArgumentsMeta(nil) = (%s, %v)", emptyInjected, err)
+	}
+	// Nil/empty meta returns original bytes untouched.
+	noOp, err := mcp.InjectArgumentsMeta(orig, &mcp.ArgumentsMeta{})
+	if err != nil || string(noOp) != string(orig) {
+		t.Fatalf("InjectArgumentsMeta(empty) = (%s, %v)", noOp, err)
+	}
+
+	// Invalid arguments / non-object meta rejected.
+	for _, bad := range []string{
+		`{bad`,
+		`[1,2,3]`,
+		`{"id":"chk_1","meta":"not-an-object"}`,
+		`{"id":"chk_1","meta":[]}`,
+		`{"id":"chk_1","meta":{"ucp-agent":"bad-string"}}`,
+	} {
+		if _, _, err := mcp.ExtractArgumentsMeta(json.RawMessage(bad)); !errors.Is(err, transport.ErrInvalidRequest) {
+			t.Fatalf("ExtractArgumentsMeta(%s) err = %v, want ErrInvalidRequest", bad, err)
+		}
+	}
+}
+
+func TestMCPClientEmitsArgumentsMetaAndTraceOnlyInUnderscoreMeta(t *testing.T) {
+	t.Parallel()
+
+	prof := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
+			},
+		},
+	}
+	svc := &stubMCPMerchant{
+		items: []schema.CatalogItem{{ID: "sku_1", Title: "Beans", Price: schema.Money{Amount: 1500, Currency: "USD"}}},
+		carts: make(map[string]schema.Cart),
+		chks:  make(map[string]schema.Checkout),
+	}
+	inner := mcp.NewHandler(
+		svc,
+		mcp.WithRequireSession(false),
+		mcp.WithWrapperOptions(
+			transport.WithMerchantProfile(prof),
+			transport.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+				return prof, nil
+			}),
+		),
+	)
+
+	var (
+		mu             sync.Mutex
+		capturedBodies [][]byte
+	)
+	spyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		capturedBodies = append(capturedBodies, body)
+		mu.Unlock()
+		r.Body = io.NopCloser(strings.NewReader(string(body)))
+		inner.ServeHTTP(w, r)
+	})
+	srv := httptest.NewTestServer(t, spyHandler)
+
+	traceHook := &staticTracePropagatorHook{
+		traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		tracestate:  "vendor=1",
+	}
+	client, err := mcp.NewClient(
+		"https://merchant.example/mcp",
+		mcp.WithHTTPClient(srv.Client()),
+		mcp.WithAgentProfileURL("https://agent.example/.well-known/ucp"),
+		mcp.WithNegotiatedVersion(schema.SpecVersion),
+		mcp.WithTelemetryHook(traceHook),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx := transport.WithIdempotencyKey(t.Context(), "idem-wire-check-1")
+	chk, err := client.CreateCheckout(ctx, &schema.CreateCheckoutRequest{Currency: "USD"})
+	if err != nil {
+		t.Fatalf("CreateCheckout: %v", err)
+	}
+	// Also invoke an ID-only operation (get_checkout) to confirm "meta" is stripped
+	// before strict idOnlySchema (additionalProperties: false) validation.
+	if got, err := client.GetCheckout(t.Context(), chk.ID); err != nil || got.ID != chk.ID {
+		t.Fatalf("GetCheckout = (%+v, %v)", got, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	var createCallParams struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+		Meta      map[string]any  `json:"_meta"`
+	}
+	foundCreate := false
+	for _, b := range capturedBodies {
+		var rpc mcp.RPCRequest
+		if json.Unmarshal(b, &rpc) == nil && rpc.Method == mcp.MethodToolsCall {
+			if err := json.Unmarshal(rpc.Params, &createCallParams); err == nil && createCallParams.Name == mcp.ToolCreateCheckout {
+				foundCreate = true
+				break
+			}
+		}
+	}
+	if !foundCreate {
+		t.Fatal("did not capture create_checkout tools/call JSON-RPC payload")
+	}
+
+	// params._meta must carry W3C trace context ONLY (no legacy "ucp" key).
+	if _, hasLegacyUCP := createCallParams.Meta["ucp"]; hasLegacyUCP {
+		t.Fatalf("params._meta must not contain legacy ucp key: %+v", createCallParams.Meta)
+	}
+	if createCallParams.Meta[mcp.MetaTraceparentKey] != traceHook.traceparent ||
+		createCallParams.Meta[mcp.MetaTracestateKey] != traceHook.tracestate {
+		t.Fatalf("params._meta missing W3C trace context: %+v", createCallParams.Meta)
+	}
+
+	// params.arguments.meta must carry canonical ucp-agent and idempotency-key.
+	stripped, argsMeta, err := mcp.ExtractArgumentsMeta(createCallParams.Arguments)
+	if err != nil {
+		t.Fatalf("ExtractArgumentsMeta: %v", err)
+	}
+	if argsMeta == nil || argsMeta.UCPAgent == nil ||
+		argsMeta.UCPAgent.Profile != "https://agent.example/.well-known/ucp" ||
+		argsMeta.UCPAgent.Version != schema.SpecVersion ||
+		argsMeta.IdempotencyKey != "idem-wire-check-1" {
+		t.Fatalf("unexpected params.arguments.meta: %+v (raw=%s)", argsMeta, createCallParams.Arguments)
+	}
+	if strings.Contains(string(stripped), `"meta"`) {
+		t.Fatalf("stripped arguments still contain meta: %s", stripped)
+	}
+}
+
+func TestMCPServerRejectsConflictingAgentHeadersAndLegacyMetaOption(t *testing.T) {
+	t.Parallel()
+
+	prof := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
+				schema.CapabilityCartID:    {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/cart"}},
+			},
+		},
+	}
+	svc := &stubMCPMerchant{
+		items: []schema.CatalogItem{{ID: "sku_1", Title: "Beans", Price: schema.Money{Amount: 1500, Currency: "USD"}}},
+		carts: make(map[string]schema.Cart),
+		chks:  make(map[string]schema.Checkout),
+	}
+	wrapperOpt := mcp.WithWrapperOptions(
+		transport.WithMerchantProfile(prof),
+		transport.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+			return prof, nil
+		}),
+	)
+
+	strictHandler := mcp.NewHandler(svc, mcp.WithRequireSession(false), wrapperOpt)
+	legacyHandler := mcp.NewHandler(svc, mcp.WithRequireSession(false), mcp.WithAcceptLegacyMeta(true), wrapperOpt)
+
+	postCall := func(h http.Handler, body string, headers map[string]string) mcp.RPCResponse {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://merchant.example/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var resp mcp.RPCResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("Unmarshal RPC response (status=%d, body=%s): %v", rec.Code, rec.Body.String(), err)
+		}
+		return resp
+	}
+
+	// 1. Conflicting HTTP UCP-Agent header vs params.arguments.meta.ucp-agent.profile -> rejected.
+	conflictBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_catalog","arguments":{"query":"beans","meta":{"ucp-agent":{"profile":"https://agent-b.example/.well-known/ucp"}}}}}`
+	resp := postCall(strictHandler, conflictBody, map[string]string{
+		"UCP-Agent": `profile="https://agent-a.example/.well-known/ucp"`,
+	})
+	if resp.Error == nil || resp.Error.Code != mcp.CodeInvalidParams {
+		t.Fatalf("conflicting UCP-Agent vs arguments.meta resp = %+v, want invalid params error", resp)
+	}
+
+	// 2. Conflicting params.arguments.meta vs legacy params._meta.ucp -> rejected in both strict and legacy modes.
+	bothConflictBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_catalog","arguments":{"query":"beans","meta":{"ucp-agent":{"profile":"https://agent-a.example/.well-known/ucp"}}},"_meta":{"ucp":{"profile":"https://agent-b.example/.well-known/ucp"}}}}`
+	for name, h := range map[string]http.Handler{"strict": strictHandler, "legacy": legacyHandler} {
+		r := postCall(h, bothConflictBody, nil)
+		if r.Error == nil || r.Error.Code != mcp.CodeInvalidParams {
+			t.Fatalf("%s: conflicting arguments.meta vs _meta.ucp resp = %+v, want invalid params error", name, r)
+		}
+	}
+
+	// 3. Conflicting idempotency keys across arguments.meta and _meta.ucp -> rejected.
+	idemConflictBody := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_cart","arguments":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}],"meta":{"ucp-agent":{"profile":"https://agent-a.example/.well-known/ucp"},"idempotency-key":"idem-a"}},"_meta":{"ucp":{"idempotency_key":"idem-b"}}}}`
+	if r := postCall(legacyHandler, idemConflictBody, nil); r.Error == nil || r.Error.Code != mcp.CodeInvalidParams {
+		t.Fatalf("conflicting idempotency-key resp = %+v, want invalid params error", r)
+	}
+
+	// 4. Legacy-only params._meta.ucp (no UCP-Agent header, no arguments.meta):
+	// rejected in default strict mode, accepted when WithAcceptLegacyMeta(true).
+	legacyOnlyBody := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_cart","arguments":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]},"_meta":{"ucp":{"profile":"https://agent-a.example/.well-known/ucp","idempotency_key":"idem-legacy-1"}}}}`
+	if r := postCall(strictHandler, legacyOnlyBody, nil); r.Error == nil {
+		t.Fatalf("strict mode should reject legacy-only _meta.ucp without UCP-Agent, got result=%s", r.Result)
+	}
+	if r := postCall(legacyHandler, legacyOnlyBody, nil); r.Error != nil {
+		t.Fatalf("WithAcceptLegacyMeta(true) rejected legacy-only _meta.ucp: %+v", r.Error)
+	}
+	if svc.lastCallMeta == nil || svc.lastCallMeta.IdempotencyKey != "idem-legacy-1" {
+		t.Fatalf("WithAcceptLegacyMeta(true) did not propagate legacy idempotency key: %+v", svc.lastCallMeta)
+	}
+}

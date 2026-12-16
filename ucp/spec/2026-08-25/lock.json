@@ -33,6 +33,9 @@
     },
     "schemas/profile.schema.json": {
       "sha256": "ad7a4324d6855f11c89b6fc58068510d7d69523886cd3f24f28bc9617720d6ea"
+    },
+    "services/shopping/mcp.openrpc.json": {
+      "sha256": "80ca56b2dbd225f208a9913ce342c273a5ca0b862cddad31d78895c968b4a081"
     }
   }
 }

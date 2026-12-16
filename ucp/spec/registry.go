@@ -44,12 +44,14 @@ func mustCompileIDOnlySchema() *schematest.Schema {
 }
 
 // Bundle contains a versioned UCP specification lockfile, optional declarative
-// operation bindings manifest, and JSON Schema set.
+// operation bindings manifest, JSON Schema set, and optional service manifests
+// (such as services/shopping/mcp.openrpc.json).
 type Bundle struct {
 	Version        string
 	LockJSON       []byte
 	OperationsJSON []byte
 	Schemas        map[string][]byte // keyed by stem, e.g. "checkout", "cart", "catalog"
+	Services       map[string][]byte // keyed by relative path under services/, e.g. "shopping/mcp.openrpc.json"
 }
 
 type lockFile struct {
@@ -89,10 +91,11 @@ type operationsManifest struct {
 }
 
 type compiledBundle struct {
-	version    string
-	bundle     *schematest.Bundle
-	operations map[string]operationBinding
-	extensions map[string]extensionBinding
+	version      string
+	bundle       *schematest.Bundle
+	operations   map[string]operationBinding
+	extensions   map[string]extensionBinding
+	openRPCTools map[string][]OpenRPCTool
 }
 
 // Registry stores compiled UCP specification bundles keyed by version and
@@ -216,11 +219,39 @@ func loadEmbeddedBundle(fsys fs.FS, version string) (Bundle, error) {
 	if err != nil {
 		return Bundle{}, err
 	}
+
+	var services map[string][]byte
+	servicesDir := path.Join(version, "services")
+	if info, statErr := fs.Stat(fsys, servicesDir); statErr == nil && info.IsDir() {
+		services = make(map[string][]byte)
+		err = fs.WalkDir(fsys, servicesDir, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
+				return nil
+			}
+			raw, err := fs.ReadFile(fsys, p)
+			if err != nil {
+				return err
+			}
+			rel := strings.TrimPrefix(p, servicesDir+"/")
+			services[rel] = raw
+			return nil
+		})
+		if err != nil {
+			return Bundle{}, err
+		}
+	} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return Bundle{}, statErr
+	}
+
 	return Bundle{
 		Version:        version,
 		LockJSON:       lockBytes,
 		OperationsJSON: opsBytes,
 		Schemas:        schemas,
+		Services:       services,
 	}, nil
 }
 
@@ -241,7 +272,7 @@ func (r *Registry) Register(bundle Bundle) error {
 	}
 
 	if len(bundle.LockJSON) > 0 {
-		if err := verifyLockJSON(version, bundle.LockJSON, bundle.Schemas); err != nil {
+		if err := verifyLockJSON(version, bundle.LockJSON, bundle.Schemas, bundle.Services); err != nil {
 			return err
 		}
 	}
@@ -281,6 +312,11 @@ func (r *Registry) Register(bundle Bundle) error {
 		exts = parsedExts
 	}
 
+	openRPCTools, err := parseBundleOpenRPCTools(version, bundle.Services)
+	if err != nil {
+		return err
+	}
+
 	r.mu.Lock()
 	if r.bundles == nil {
 		r.bundles = make(map[string]*compiledBundle)
@@ -289,10 +325,11 @@ func (r *Registry) Register(bundle Bundle) error {
 		r.cache = newCompositionCache(defaultCompositionCacheCapacity)
 	}
 	r.bundles[version] = &compiledBundle{
-		version:    version,
-		bundle:     compiled,
-		operations: ops,
-		extensions: exts,
+		version:      version,
+		bundle:       compiled,
+		operations:   ops,
+		extensions:   exts,
+		openRPCTools: openRPCTools,
 	}
 	cache := r.cache
 	r.mu.Unlock()
@@ -338,6 +375,10 @@ func isSchemaLockPath(relPath string) bool {
 	return strings.HasPrefix(relPath, "schemas/") && strings.HasSuffix(relPath, ".json")
 }
 
+func isServiceLockPath(relPath string) bool {
+	return strings.HasPrefix(relPath, "services/") && strings.HasSuffix(relPath, ".json")
+}
+
 func schemaStemFromRel(rel string) string {
 	clean := path.Clean(strings.TrimPrefix(rel, "./"))
 	if strings.HasSuffix(clean, ".schema.json") {
@@ -346,7 +387,7 @@ func schemaStemFromRel(rel string) string {
 	return strings.TrimSuffix(clean, ".json")
 }
 
-func verifyLockJSON(version string, lockBytes []byte, schemas map[string][]byte) error {
+func verifyLockJSON(version string, lockBytes []byte, schemas, services map[string][]byte) error {
 	var lock lockFile
 	if err := json.Unmarshal(lockBytes, &lock); err != nil {
 		return fmt.Errorf("spec: parsing %s lock.json: %w", version, err)
@@ -359,29 +400,46 @@ func verifyLockJSON(version string, lockBytes []byte, schemas map[string][]byte)
 	}
 	schemaEntries := 0
 	for _, relPath := range slices.Sorted(maps.Keys(lock.Files)) {
-		if !isSchemaLockPath(relPath) {
-			continue
-		}
-		schemaEntries++
-		rel := strings.TrimPrefix(relPath, "schemas/")
-		stem := schemaStemFromRel(rel)
-		raw, ok := schemas[stem]
-		if !ok {
-			raw, ok = schemas[rel]
-		}
-		if !ok {
-			raw, ok = schemas[relPath]
-		}
-		if !ok {
-			return fmt.Errorf("spec: lock.json references missing schema %q", relPath)
-		}
-		want := strings.ToLower(strings.TrimSpace(lock.Files[relPath].SHA256))
-		if want == "" {
-			return fmt.Errorf("spec: lock.json missing sha256 for %q", relPath)
-		}
-		sum := sha256.Sum256(raw)
-		if got := hex.EncodeToString(sum[:]); got != want {
-			return fmt.Errorf("spec: sha256 mismatch for %s: got %s, want %s", relPath, got, want)
+		switch {
+		case isSchemaLockPath(relPath):
+			schemaEntries++
+			rel := strings.TrimPrefix(relPath, "schemas/")
+			stem := schemaStemFromRel(rel)
+			raw, ok := schemas[stem]
+			if !ok {
+				raw, ok = schemas[rel]
+			}
+			if !ok {
+				raw, ok = schemas[relPath]
+			}
+			if !ok {
+				return fmt.Errorf("spec: lock.json references missing schema %q", relPath)
+			}
+			want := strings.ToLower(strings.TrimSpace(lock.Files[relPath].SHA256))
+			if want == "" {
+				return fmt.Errorf("spec: lock.json missing sha256 for %q", relPath)
+			}
+			sum := sha256.Sum256(raw)
+			if got := hex.EncodeToString(sum[:]); got != want {
+				return fmt.Errorf("spec: sha256 mismatch for %s: got %s, want %s", relPath, got, want)
+			}
+		case isServiceLockPath(relPath):
+			rel := strings.TrimPrefix(relPath, "services/")
+			raw, ok := services[rel]
+			if !ok {
+				raw, ok = services[relPath]
+			}
+			if !ok {
+				return fmt.Errorf("spec: lock.json references missing service manifest %q", relPath)
+			}
+			want := strings.ToLower(strings.TrimSpace(lock.Files[relPath].SHA256))
+			if want == "" {
+				return fmt.Errorf("spec: lock.json missing sha256 for %q", relPath)
+			}
+			sum := sha256.Sum256(raw)
+			if got := hex.EncodeToString(sum[:]); got != want {
+				return fmt.Errorf("spec: sha256 mismatch for %s: got %s, want %s", relPath, got, want)
+			}
 		}
 	}
 	if schemaEntries == 0 {

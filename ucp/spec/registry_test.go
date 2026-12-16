@@ -47,11 +47,12 @@ func TestDefaultRegistryEmbeddedIntegrityAndVersions(t *testing.T) {
 	if parsed.Spec != "UCP" || parsed.Version != "2026-08-25" {
 		t.Fatalf("unexpected lock metadata: %+v", parsed)
 	}
-	if len(parsed.Files) != 10 {
-		t.Fatalf("expected 10 schema entries in lock.json, got %d", len(parsed.Files))
+	if len(parsed.Files) != 11 {
+		t.Fatalf("expected 11 locked entries (10 schemas + 1 OpenRPC service manifest) in lock.json, got %d", len(parsed.Files))
 	}
 
 	schemas := make(map[string][]byte, len(parsed.Files))
+	services := make(map[string][]byte)
 	for rel, entry := range parsed.Files {
 		raw, err := os.ReadFile(filepath.Join("2026-08-25", rel))
 		if err != nil {
@@ -61,26 +62,50 @@ func TestDefaultRegistryEmbeddedIntegrityAndVersions(t *testing.T) {
 		if got := hex.EncodeToString(sum[:]); got != entry.SHA256 {
 			t.Fatalf("SHA-256 mismatch for %s: got %s, want %s", rel, got, entry.SHA256)
 		}
+		if svcRel, isSvc := strings.CutPrefix(rel, "services/"); isSvc {
+			services[svcRel] = raw
+			continue
+		}
 		stem := strings.TrimSuffix(filepath.Base(rel), ".schema.json")
 		schemas[stem] = raw
 	}
 
-	// Verify Register rejects a tampered checksum.
+	// Verify Register rejects a tampered schema checksum.
 	tamperedLock := strings.Replace(string(lockBytes), parsed.Files["schemas/checkout.schema.json"].SHA256, strings.Repeat("0", 64), 1)
 	r := spec.NewRegistry()
 	if err := r.Register(spec.Bundle{
 		Version:  "2026-08-25",
 		LockJSON: []byte(tamperedLock),
 		Schemas:  schemas,
+		Services: services,
 	}); err == nil {
-		t.Fatal("expected Register with tampered SHA-256 to fail")
+		t.Fatal("expected Register with tampered schema SHA-256 to fail")
 	}
 
-	// Verify Register succeeds with valid lockfile and schemas.
+	// Verify Register rejects a tampered service OpenRPC checksum or missing service file.
+	tamperedSvcLock := strings.Replace(string(lockBytes), parsed.Files["services/shopping/mcp.openrpc.json"].SHA256, strings.Repeat("1", 64), 1)
+	if err := r.Register(spec.Bundle{
+		Version:  "2026-08-25",
+		LockJSON: []byte(tamperedSvcLock),
+		Schemas:  schemas,
+		Services: services,
+	}); err == nil {
+		t.Fatal("expected Register with tampered service SHA-256 to fail")
+	}
 	if err := r.Register(spec.Bundle{
 		Version:  "2026-08-25",
 		LockJSON: lockBytes,
 		Schemas:  schemas,
+	}); err == nil {
+		t.Fatal("expected Register missing locked service manifest to fail")
+	}
+
+	// Verify Register succeeds with valid lockfile, schemas, and services.
+	if err := r.Register(spec.Bundle{
+		Version:  "2026-08-25",
+		LockJSON: lockBytes,
+		Schemas:  schemas,
+		Services: services,
 	}); err != nil {
 		t.Fatalf("Register(valid 2026-08-25) failed: %v", err)
 	}

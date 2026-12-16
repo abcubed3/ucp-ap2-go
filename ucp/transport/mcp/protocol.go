@@ -6,13 +6,17 @@ package mcp
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 )
 
@@ -64,7 +68,7 @@ const (
 	CodeAppForbidden        = -31006
 )
 
-// All 13 UCP MCP tool names mapping to [transport.MerchantService] operations.
+// UCP MCP shopping tool names matching services/shopping/mcp.openrpc.json.
 const (
 	ToolSearchCatalog     = transport.OpSearchCatalog
 	ToolLookupCatalogItem = transport.OpLookupCatalogItem
@@ -79,6 +83,9 @@ const (
 	ToolUpdateCheckout    = transport.OpUpdateCheckout
 	ToolCompleteCheckout  = transport.OpCompleteCheckout
 	ToolCancelCheckout    = transport.OpCancelCheckout
+	ToolGetOrder          = "get_order"
+	ToolUpdateOrder       = "update_order"
+	ToolCancelOrder       = "cancel_order"
 )
 
 // RPCRequest represents a JSON-RPC 2.0 request or notification envelope.
@@ -142,29 +149,195 @@ type ToolDefinition struct {
 	InputSchema json.RawMessage `json:"inputSchema"`
 }
 
-// CallMetaUCP carries UCP protocol metadata inside params._meta.ucp.
+// ArgumentsMetaAgent carries the UCP agent identity inside
+// params.arguments.meta["ucp-agent"].
+type ArgumentsMetaAgent struct {
+	Profile string `json:"profile,omitzero"`
+	Version string `json:"version,omitzero"`
+}
+
+// ArgumentsMeta carries UCP protocol metadata inside params.arguments.meta
+// per the official UCP 2026-08-25 MCP OpenRPC specification.
+type ArgumentsMeta struct {
+	UCPAgent       *ArgumentsMetaAgent `json:"ucp-agent,omitzero"`
+	IdempotencyKey string              `json:"idempotency-key,omitzero"`
+}
+
+// CallMetaUCP carries legacy UCP protocol metadata inside params._meta.ucp.
+//
+// Deprecated: Use [ArgumentsMeta] in params.arguments.meta instead.
 type CallMetaUCP struct {
 	Profile        string `json:"profile,omitzero"`
 	IdempotencyKey string `json:"idempotency_key,omitzero"`
 }
 
-// CallMeta carries MCP _meta parameters including UCP metadata and W3C trace context.
+// CallMeta carries MCP _meta parameters including W3C trace context and
+// optional legacy UCP metadata.
 type CallMeta struct {
 	UCP         *CallMetaUCP `json:"ucp,omitzero"`
 	Traceparent string       `json:"traceparent,omitzero"`
 	Tracestate  string       `json:"tracestate,omitzero"`
 }
 
-// ToolDefinitions returns all 13 UCP 2026-08-25 MCP tool definitions in
-// deterministic order.
+var (
+	defaultArgumentsMetaSchema = json.RawMessage(`{"description":"UCP protocol request metadata.","properties":{"idempotency-key":{"minLength":1,"type":"string"},"ucp-agent":{"description":"Agent profile and optional UCP protocol version hint.","properties":{"profile":{"format":"uri","type":"string"},"version":{"minLength":1,"type":"string"}},"required":["profile"],"type":"object"}},"type":"object"}`)
+	ap2ExtensionPropertySchema = json.RawMessage(`{"description":"AP2 v0.2 mandate proofs (checkout_mandate, payment_mandate)","type":"object"}`)
+)
+
+// ExtractArgumentsMeta extracts and strips the top-level "meta" object from
+// MCP tools/call params.arguments while preserving untouched argument bytes.
+func ExtractArgumentsMeta(rawArgs json.RawMessage) (json.RawMessage, *ArgumentsMeta, error) {
+	trimmed := bytes.TrimSpace(rawArgs)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return rawArgs, nil, nil
+	}
+	top, err := schema.ParseTopLevelEnvelope(trimmed)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: invalid arguments JSON: %w", transport.ErrInvalidRequest, err)
+	}
+	rawMeta, hasMeta := top["meta"]
+	if !hasMeta {
+		return rawArgs, nil, nil
+	}
+	stripped, err := schema.SpliceTopLevelFields(trimmed, nil, "meta")
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: stripping arguments.meta: %w", transport.ErrInvalidRequest, err)
+	}
+	trimmedMeta := bytes.TrimSpace(rawMeta)
+	if len(trimmedMeta) == 0 || bytes.Equal(trimmedMeta, []byte("null")) {
+		return stripped, nil, nil
+	}
+	if trimmedMeta[0] != '{' {
+		return nil, nil, fmt.Errorf("%w: arguments.meta must be a JSON object", transport.ErrInvalidRequest)
+	}
+	var meta ArgumentsMeta
+	if err := json.Unmarshal(trimmedMeta, &meta); err != nil {
+		return nil, nil, fmt.Errorf("%w: invalid arguments.meta: %w", transport.ErrInvalidRequest, err)
+	}
+	return stripped, &meta, nil
+}
+
+// InjectArgumentsMeta splices a top-level "meta" object into MCP tools/call
+// params.arguments while preserving existing argument bytes untouched.
+func InjectArgumentsMeta(rawArgs json.RawMessage, meta *ArgumentsMeta) (json.RawMessage, error) {
+	if meta == nil {
+		return rawArgs, nil
+	}
+	clean := ArgumentsMeta{
+		IdempotencyKey: strings.TrimSpace(meta.IdempotencyKey),
+	}
+	if meta.UCPAgent != nil {
+		prof := strings.TrimSpace(meta.UCPAgent.Profile)
+		ver := strings.TrimSpace(meta.UCPAgent.Version)
+		if prof != "" || ver != "" {
+			clean.UCPAgent = &ArgumentsMetaAgent{
+				Profile: prof,
+				Version: ver,
+			}
+		}
+	}
+	if clean.UCPAgent == nil && clean.IdempotencyKey == "" {
+		return rawArgs, nil
+	}
+	metaJSON, err := json.Marshal(clean)
+	if err != nil {
+		return nil, fmt.Errorf("%w: marshaling arguments.meta: %w", transport.ErrInvalidRequest, err)
+	}
+	base := bytes.TrimSpace(rawArgs)
+	if len(base) == 0 || bytes.Equal(base, []byte("null")) {
+		base = []byte("{}")
+	}
+	spliced, err := schema.SpliceTopLevelFields(base, map[string]json.RawMessage{"meta": metaJSON})
+	if err != nil {
+		return nil, fmt.Errorf("%w: injecting arguments.meta: %w", transport.ErrInvalidRequest, err)
+	}
+	return spliced, nil
+}
+
+// ResolveCallRequestMeta extracts UCP protocol metadata from params.arguments.meta
+// (and optionally legacy params._meta.ucp when acceptLegacyMeta is true), strips
+// "meta" from rawArgs before schema validation, and rejects conflicting values
+// across params.arguments.meta, params._meta.ucp, and HTTP headers.
+func ResolveCallRequestMeta(
+	rawArgs json.RawMessage,
+	paramsMeta map[string]any,
+	headers http.Header,
+	acceptLegacyMeta bool,
+) (json.RawMessage, transport.RequestMeta, error) {
+	strippedArgs, argsMeta, err := ExtractArgumentsMeta(rawArgs)
+	if err != nil {
+		return nil, transport.RequestMeta{}, err
+	}
+
+	var argsProfile, argsVersion, argsIdem string
+	if argsMeta != nil {
+		if argsMeta.UCPAgent != nil {
+			argsProfile = strings.TrimSpace(argsMeta.UCPAgent.Profile)
+			argsVersion = strings.TrimSpace(argsMeta.UCPAgent.Version)
+		}
+		argsIdem = strings.TrimSpace(argsMeta.IdempotencyKey)
+	}
+
+	var legacyProfile, legacyIdem string
+	if ucpRaw, hasLegacy := paramsMeta["ucp"]; hasLegacy && ucpRaw != nil {
+		ucpMap, ok := ucpRaw.(map[string]any)
+		if !ok {
+			if acceptLegacyMeta {
+				return nil, transport.RequestMeta{}, fmt.Errorf("%w: invalid _meta.ucp payload", transport.ErrInvalidRequest)
+			}
+		} else {
+			if prof, ok := ucpMap["profile"].(string); ok {
+				legacyProfile = strings.TrimSpace(prof)
+			}
+			if idem, ok := ucpMap["idempotency_key"].(string); ok {
+				legacyIdem = strings.TrimSpace(idem)
+			}
+		}
+	}
+
+	if argsProfile != "" && legacyProfile != "" && argsProfile != legacyProfile {
+		return nil, transport.RequestMeta{}, fmt.Errorf("%w: conflicting arguments.meta.ucp-agent.profile and _meta.ucp.profile values", transport.ErrInvalidRequest)
+	}
+	if argsIdem != "" && legacyIdem != "" && argsIdem != legacyIdem {
+		return nil, transport.RequestMeta{}, fmt.Errorf("%w: conflicting arguments.meta.idempotency-key and _meta.ucp.idempotency_key values", transport.ErrInvalidRequest)
+	}
+
+	resolvedProfile := argsProfile
+	resolvedIdem := argsIdem
+	if acceptLegacyMeta {
+		resolvedProfile = cmp.Or(resolvedProfile, legacyProfile)
+		resolvedIdem = cmp.Or(resolvedIdem, legacyIdem)
+	}
+
+	reqMeta := transport.RequestMeta{
+		Transport:       transport.TransportMCP,
+		AgentProfileURL: resolvedProfile,
+		AgentVersion:    argsVersion,
+		RawRequest:      strippedArgs,
+	}
+	var hdrIdem string
+	if headers != nil {
+		reqMeta.AgentProfileHeader = headers.Get("UCP-Agent")
+		hdrIdem = strings.TrimSpace(headers.Get("Idempotency-Key"))
+		reqMeta.Headers = headers
+	}
+	if hdrIdem != "" && resolvedIdem != "" && hdrIdem != resolvedIdem {
+		return nil, transport.RequestMeta{}, fmt.Errorf("%w: conflicting Idempotency-Key header and MCP metadata idempotency-key values", transport.ErrInvalidRequest)
+	}
+	reqMeta.IdempotencyKey = cmp.Or(resolvedIdem, hdrIdem)
+	return strippedArgs, reqMeta, nil
+}
+
+// ToolDefinitions returns all UCP 2026-08-25 shopping MCP tool definitions
+// loaded from the embedded OpenRPC manifest in deterministic order.
 func ToolDefinitions() []ToolDefinition {
 	return toolDefinitions(false)
 }
 
-// ToolDefinitionsForOperations returns MCP tool definitions filtered to
-// operations present and true in supported. When ap2Enabled is true and
-// complete_checkout is supported, its inputSchema includes an "ap2" extension
-// schema hint.
+// ToolDefinitionsForOperations returns MCP tool definitions loaded from the
+// embedded OpenRPC manifest and filtered to operations present and true in
+// supported. When ap2Enabled is true and complete_checkout is supported, its
+// inputSchema includes an "ap2" extension schema hint.
 func ToolDefinitionsForOperations(supported map[string]bool, ap2Enabled bool) []ToolDefinition {
 	all := toolDefinitions(ap2Enabled)
 	if len(supported) == 0 {
@@ -180,77 +353,70 @@ func ToolDefinitionsForOperations(supported map[string]bool, ap2Enabled bool) []
 }
 
 func toolDefinitions(ap2Enabled bool) []ToolDefinition {
-	completeSchema := json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1},"payment_data":{"type":"object"},"risk_signals":{"type":"object"}}}`)
-	if ap2Enabled {
-		completeSchema = json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1},"payment_data":{"type":"object"},"risk_signals":{"type":"object"},"ap2":{"type":"object","description":"AP2 v0.2 mandate proofs (checkout_mandate, payment_mandate)"}}}`)
+	return toolDefinitionsFromRegistry(spec.DefaultRegistry(), spec.BuiltinVersion20260825, spec.DefaultShoppingServiceName, ap2Enabled)
+}
+
+func toolDefinitionsFromRegistry(reg *spec.Registry, version, service string, ap2Enabled bool) []ToolDefinition {
+	var (
+		openRPCTools []spec.OpenRPCTool
+		err          error
+	)
+	if reg != nil {
+		openRPCTools, err = reg.OpenRPCTools(version, service)
 	}
-	return []ToolDefinition{
-		{
-			Name:        ToolSearchCatalog,
-			Description: "Search merchant catalog items with optional query, category, location_id, cursor, and limit.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"category":{"type":"string"},"location_id":{"type":"string"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}}`),
-		},
-		{
-			Name:        ToolLookupCatalogItem,
-			Description: "Look up a single catalog item by ID.",
-			InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1}}}`),
-		},
-		{
-			Name:        ToolSearchLocations,
-			Description: "Search store and pickup/delivery locations.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"postal_code":{"type":"string"},"country":{"type":"string"},"latitude":{"type":"number"},"longitude":{"type":"number"},"radius_meters":{"type":"integer"},"cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}}`),
-		},
-		{
-			Name:        ToolLookupLocation,
-			Description: "Look up a single merchant location by ID.",
-			InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1}}}`),
-		},
-		{
-			Name:        ToolCreateCart,
-			Description: "Create a shopping cart with line items, optional discounts, and loyalty account.",
-			InputSchema: json.RawMessage(`{"type":"object","required":["currency","line_items"],"properties":{"currency":{"type":"string"},"line_items":{"type":"array"},"location_id":{"type":"string"},"discount_codes":{"type":"array"},"discounts":{"type":"object"},"loyalty":{"type":"object"}}}`),
-		},
-		{
-			Name:        ToolGetCart,
-			Description: "Retrieve a shopping cart by ID.",
-			InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1}}}`),
-		},
-		{
-			Name:        ToolUpdateCart,
-			Description: "Update an existing shopping cart's line items, discounts, or loyalty.",
-			InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1},"line_items":{"type":"array"},"location_id":{"type":"string"},"discount_codes":{"type":"array"},"discounts":{"type":"object"},"loyalty":{"type":"object"}}}`),
-		},
-		{
-			Name:        ToolCancelCart,
-			Description: "Cancel an active shopping cart.",
-			InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1}}}`),
-		},
-		{
-			Name:        ToolCreateCheckout,
-			Description: "Create a checkout session from a cart or line items.",
-			InputSchema: json.RawMessage(`{"type":"object","required":["currency"],"properties":{"cart_id":{"type":"string"},"currency":{"type":"string"},"line_items":{"type":"array"},"buyer":{"type":"object"},"fulfillment":{"type":"object"},"payment":{"type":"object"},"discounts":{"type":"object"},"loyalty":{"type":"object"},"risk_signals":{"type":"object"}}}`),
-		},
-		{
-			Name:        ToolGetCheckout,
-			Description: "Retrieve a checkout session by ID.",
-			InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1}}}`),
-		},
-		{
-			Name:        ToolUpdateCheckout,
-			Description: "Update a checkout session's fulfillment, discounts, loyalty, or payment selection.",
-			InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1},"line_items":{"type":"array"},"buyer":{"type":"object"},"fulfillment":{"type":"object"},"payment":{"type":"object"},"discounts":{"type":"object"},"loyalty":{"type":"object"},"risk_signals":{"type":"object"}}}`),
-		},
-		{
-			Name:        ToolCompleteCheckout,
-			Description: "Complete a checkout session with a payment instrument or AP2 mandate proof.",
-			InputSchema: completeSchema,
-		},
-		{
-			Name:        ToolCancelCheckout,
-			Description: "Cancel a checkout session by ID.",
-			InputSchema: json.RawMessage(`{"type":"object","required":["id"],"properties":{"id":{"type":"string","minLength":1}}}`),
-		},
+	if err != nil || len(openRPCTools) == 0 {
+		openRPCTools, err = spec.DefaultRegistry().OpenRPCTools(spec.BuiltinVersion20260825, spec.DefaultShoppingServiceName)
+		if err != nil {
+			return nil
+		}
 	}
+
+	out := make([]ToolDefinition, 0, len(openRPCTools))
+	for _, t := range openRPCTools {
+		inputSchema := enrichToolInputSchema(t.InputSchema, t.Name == ToolCompleteCheckout && ap2Enabled)
+		out = append(out, ToolDefinition{
+			Name:        t.Name,
+			Description: t.Description,
+			InputSchema: inputSchema,
+		})
+	}
+	return out
+}
+
+func enrichToolInputSchema(raw json.RawMessage, includeAP2 bool) json.RawMessage {
+	var obj struct {
+		Type       string                     `json:"type"`
+		Properties map[string]json.RawMessage `json:"properties,omitempty"`
+		Required   []string                   `json:"required,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return raw
+	}
+	changed := false
+	if obj.Properties == nil {
+		obj.Properties = make(map[string]json.RawMessage)
+	}
+	if _, hasMeta := obj.Properties["meta"]; !hasMeta {
+		obj.Properties["meta"] = defaultArgumentsMetaSchema
+		changed = true
+	}
+	if includeAP2 {
+		if _, hasAP2 := obj.Properties["ap2"]; !hasAP2 {
+			obj.Properties["ap2"] = ap2ExtensionPropertySchema
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	if obj.Type == "" {
+		obj.Type = "object"
+	}
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return encoded
 }
 
 func extractSDKToolPayload(res *sdkmcp.CallToolResult) []byte {

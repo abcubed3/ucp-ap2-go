@@ -44,6 +44,7 @@ type RequestMeta struct {
 	ResourceID         string
 	AgentProfileHeader string
 	AgentProfileURL    string
+	AgentVersion       string
 	IdempotencyKey     string
 	BearerToken        string
 	RawRequest         json.RawMessage

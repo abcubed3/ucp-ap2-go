@@ -989,7 +989,7 @@ func TestMCPProxyTwoPodsJSONAndSessionStoreAndRollback(t *testing.T) {
 	}
 
 	// CreateCheckout on Pod A -> structuredContent AND content[0].text updated with ucp + ap2.merchant_authorization; Content-Digest/ETag stripped!
-	createResp, createRaw := postMCP(podA, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD"},"_meta":{"ucp":{"profile":"https://agent-a.example/.well-known/ucp","idempotency_key":"idem_mcp_create_1"}}}}`)
+	createResp, createRaw := postMCP(podA, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD","meta":{"ucp-agent":{"profile":"https://agent-a.example/.well-known/ucp"},"idempotency-key":"idem_mcp_create_1"}}}}`)
 	if createResp.StatusCode != http.StatusOK {
 		t.Fatalf("MCP CreateCheckout status = %d body=%s", createResp.StatusCode, createRaw)
 	}
@@ -1036,7 +1036,15 @@ func TestMCPProxyTwoPodsJSONAndSessionStoreAndRollback(t *testing.T) {
 		"payment_data": compReq.PaymentData,
 		"ap2":          compBlock,
 	})
-	compRPCReq := `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"complete_checkout","arguments":` + string(compArgs) + `,"_meta":{"ucp":{"idempotency_key":"idem_mcp_comp_1"}}}}`
+	compArgsWithMeta, _ := json.Marshal(map[string]any{
+		"id":           "chk_mcp_py_1",
+		"payment_data": compReq.PaymentData,
+		"ap2":          compBlock,
+		"meta": map[string]any{
+			"idempotency-key": "idem_mcp_comp_1",
+		},
+	})
+	compRPCReq := `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"complete_checkout","arguments":` + string(compArgsWithMeta) + `}}`
 
 	// Recoverable PII error over MCP releases RedemptionLease and scrubs PII.
 	declineNext.Store(true)
@@ -1080,13 +1088,13 @@ func TestMCPProxyTwoPodsJSONAndSessionStoreAndRollback(t *testing.T) {
 
 	// Idempotent replay of CreateCheckout on Pod B hits IdempotencyStore without calling upstream again.
 	callsBefore := upstreamCalls.Load()
-	repResp, repRaw := postMCP(podB, `{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD"},"_meta":{"ucp":{"profile":"https://agent-a.example/.well-known/ucp","idempotency_key":"idem_mcp_create_1"}}}}`)
+	repResp, repRaw := postMCP(podB, `{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD","meta":{"ucp-agent":{"profile":"https://agent-a.example/.well-known/ucp"},"idempotency-key":"idem_mcp_create_1"}}}}`)
 	if repResp.StatusCode != http.StatusOK || upstreamCalls.Load() != callsBefore || !bytes.Contains(repRaw, []byte("merchant_authorization")) {
 		t.Fatalf("MCP idempotent CreateCheckout replay unexpected: status=%d callsBefore=%d callsAfter=%d body=%s", repResp.StatusCode, callsBefore, upstreamCalls.Load(), repRaw)
 	}
 
 	// Post-completion CompleteCheckout without CheckoutStateResolver fails closed with 409 CodeAppSessionLock.
-	postCompResp, _ := postMCP(podA, `{"jsonrpc":"2.0","id":113,"method":"tools/call","params":{"name":"complete_checkout","arguments":`+string(compArgs)+`,"_meta":{"ucp":{"idempotency_key":"idem_mcp_comp_1"}}}}`)
+	postCompResp, _ := postMCP(podA, `{"jsonrpc":"2.0","id":113,"method":"tools/call","params":{"name":"complete_checkout","arguments":`+string(compArgsWithMeta)+`}}`)
 	if postCompResp.StatusCode != http.StatusConflict {
 		t.Fatalf("MCP post-completion CompleteCheckout status = %d, want 409", postCompResp.StatusCode)
 	}
@@ -2502,7 +2510,7 @@ func TestProxyStripsClientSuppliedUCPMetadataHeaders(t *testing.T) {
 
 	// 4. MCP create_checkout: POST /mcp tools/call create_checkout.
 	t.Run("MCPCreateCheckout", func(t *testing.T) {
-		body := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD"},"_meta":{"ucp":{"profile":"https://agent-a.example/.well-known/ucp"}}}}`
+		body := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD","meta":{"ucp-agent":{"profile":"https://agent-a.example/.well-known/ucp"}}}}}`
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/mcp", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("UCP-Agent", agentHeader)
@@ -3012,9 +3020,9 @@ func TestMCPProxyAll13UCPOperationsParity(t *testing.T) {
 			t.Fatalf("create_cart cached response missing cart payload: %s", r2.Body.String())
 		}
 
-		// 2. update_cart with _meta.ucp.idempotency_key.
+		// 2. update_cart with arguments.meta.idempotency-key.
 		resetCalls()
-		updateBody := `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"update_cart","arguments":{"id":"cart_1","cart":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":2}]}},"_meta":{"ucp":{"profile":"` + fullAgentURL + `","idempotency_key":"idem-update-cart-1"}}}}`
+		updateBody := `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"update_cart","arguments":{"id":"cart_1","cart":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":2}]},"meta":{"ucp-agent":{"profile":"` + fullAgentURL + `"},"idempotency-key":"idem-update-cart-1"}}}}`
 		u1 := postRPC(updateBody, nil)
 		u2 := postRPC(updateBody, nil)
 		if u1.Code != http.StatusOK || u2.Code != http.StatusOK {
@@ -3037,7 +3045,7 @@ func TestMCPProxyAll13UCPOperationsParity(t *testing.T) {
 			cancelCartMode = ""
 			mu.Unlock()
 		}()
-		cancelEmptyBody := `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"cancel_cart","arguments":{"id":"cart_1"},"_meta":{"ucp":{"profile":"` + fullAgentURL + `","idempotency_key":"idem-cancel-cart-empty"}}}}`
+		cancelEmptyBody := `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"cancel_cart","arguments":{"id":"cart_1","meta":{"ucp-agent":{"profile":"` + fullAgentURL + `"},"idempotency-key":"idem-cancel-cart-empty"}}}}`
 		ce1 := postRPC(cancelEmptyBody, nil)
 		ce2 := postRPC(cancelEmptyBody, nil)
 		if ce1.Code != http.StatusOK || ce2.Code != http.StatusOK {
@@ -3058,7 +3066,7 @@ func TestMCPProxyAll13UCPOperationsParity(t *testing.T) {
 		mu.Lock()
 		cancelCartMode = "text"
 		mu.Unlock()
-		cancelTextBody := `{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"cancel_cart","arguments":{"id":"cart_1"},"_meta":{"ucp":{"profile":"` + fullAgentURL + `","idempotency_key":"idem-cancel-cart-text"}}}}`
+		cancelTextBody := `{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"cancel_cart","arguments":{"id":"cart_1","meta":{"ucp-agent":{"profile":"` + fullAgentURL + `"},"idempotency-key":"idem-cancel-cart-text"}}}}`
 		ct1 := postRPC(cancelTextBody, nil)
 		ct2 := postRPC(cancelTextBody, nil)
 		if ct1.Code != http.StatusOK || ct2.Code != http.StatusOK {
@@ -3182,4 +3190,241 @@ func TestMCPProxyAll13UCPOperationsParity(t *testing.T) {
 			t.Fatalf("expected 0 server transport telemetry events for passthrough calls, got %d", ptEvents)
 		}
 	})
+}
+
+type proxyTracePropagatorHook struct {
+	telemetry.NopHook
+	traceparent string
+	tracestate  string
+}
+
+func (h *proxyTracePropagatorHook) ExtractHTTP(ctx context.Context, _ http.Header) context.Context {
+	return ctx
+}
+
+func (h *proxyTracePropagatorHook) InjectHTTP(_ context.Context, hdr http.Header) {
+	if h.traceparent != "" {
+		hdr.Set(mcp.MetaTraceparentKey, h.traceparent)
+	}
+	if h.tracestate != "" {
+		hdr.Set(mcp.MetaTracestateKey, h.tracestate)
+	}
+}
+
+func (h *proxyTracePropagatorHook) ExtractMeta(ctx context.Context, _ map[string]any) context.Context {
+	return ctx
+}
+
+func (h *proxyTracePropagatorHook) InjectMeta(_ context.Context, meta map[string]any) {
+	if h.traceparent != "" {
+		meta[mcp.MetaTraceparentKey] = h.traceparent
+	}
+	if h.tracestate != "" {
+		meta[mcp.MetaTracestateKey] = h.tracestate
+	}
+}
+
+func TestMCPProxyArgumentsMetaLegacyOptionAndPassthroughTrace(t *testing.T) {
+	t.Parallel()
+
+	prof := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
+			},
+		},
+	}
+
+	var (
+		mu            sync.Mutex
+		upstreamCount int
+		lastUpBody    []byte
+		lastUpHeaders http.Header
+	)
+	upstreamRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		upstreamCount++
+		lastUpBody = body
+		lastUpHeaders = r.Header.Clone()
+		mu.Unlock()
+
+		var rpc mcp.RPCRequest
+		_ = json.Unmarshal(body, &rpc)
+		if rpc.Method == mcp.MethodInitialize {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"up","version":"1"}}}`)),
+			}, nil
+		}
+		var params struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(rpc.Params, &params)
+		if params.Name == "custom_passthrough_tool" {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":` + string(rpc.ID) + `,"result":{"structuredContent":{"ok":true}}}`)),
+			}, nil
+		}
+		chkJSON := `{"id":"chk_meta_proxy_1","status":"ready_for_complete","currency":"USD","line_items":[],"totals":[{"type":"total","amount":1000}],"com.vendor.keep":true}`
+		txtJSON, _ := json.Marshal(chkJSON)
+		respBody := `{"jsonrpc":"2.0","id":` + string(rpc.ID) + `,"result":{"content":[{"type":"text","text":` + string(txtJSON) + `}],"structuredContent":` + chkJSON + `}}`
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(respBody)),
+		}, nil
+	})
+
+	traceHook := &proxyTracePropagatorHook{
+		traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		tracestate:  "proxy=1",
+	}
+
+	buildProxy := func(acceptLegacy bool) http.Handler {
+		h, err := proxy.NewMCPProxyHandler(
+			"https://merchant.example/mcp",
+			proxy.WithRoundTripper(upstreamRT),
+			proxy.WithRequireSignatures(false),
+			proxy.WithRequireMCPSession(true),
+			proxy.WithAcceptLegacyMeta(acceptLegacy),
+			proxy.WithWrapperOptions(
+				transport.WithMerchantProfile(prof),
+				transport.WithTelemetryHook(traceHook),
+				transport.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+					return prof, nil
+				}),
+			),
+		)
+		if err != nil {
+			t.Fatalf("NewMCPProxyHandler: %v", err)
+		}
+		return h
+	}
+
+	post := func(h http.Handler, body, sid string, extraHeaders map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if sid != "" {
+			req.Header.Set(mcp.HeaderSessionID, sid)
+		}
+		for k, v := range extraHeaders {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	strictProxy := buildProxy(false)
+	initRec := post(strictProxy, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`, "", nil)
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("initialize status = %d body=%s", initRec.Code, initRec.Body.String())
+	}
+	sid := initRec.Header().Get(mcp.HeaderSessionID)
+	if sid == "" {
+		t.Fatal("missing Mcp-Session-Id from initialize")
+	}
+
+	// 1. Canonical params.arguments.meta + idempotency-key + Mcp-Session-Id + StructuredContent splicing.
+	createBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD","meta":{"ucp-agent":{"profile":"https://agent.example/.well-known/ucp"},"idempotency-key":"idem-proxy-1"}}}}`
+	c1 := post(strictProxy, createBody, sid, nil)
+	c2 := post(strictProxy, createBody, sid, nil)
+	if c1.Code != http.StatusOK || c2.Code != http.StatusOK {
+		t.Fatalf("create_checkout statuses = (%d, %d), bodies = (%s, %s)", c1.Code, c2.Code, c1.Body.String(), c2.Body.String())
+	}
+	if !bytes.Contains(c1.Body.Bytes(), []byte(`"com.vendor.keep":true`)) || !bytes.Contains(c1.Body.Bytes(), []byte(`"ucp":{`)) {
+		t.Fatalf("create_checkout structuredContent splice unexpected: %s", c1.Body.String())
+	}
+	mu.Lock()
+	callsAfterCreate := upstreamCount
+	mu.Unlock()
+	if callsAfterCreate != 2 { // 1 initialize + 1 create_checkout (second hit idempotency cache)
+		t.Fatalf("upstreamCount after idempotent replay = %d, want 2", callsAfterCreate)
+	}
+
+	// 2. ID-only get_checkout with params.arguments.meta succeeds (meta stripped before idOnlySchema validation).
+	getBody := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_checkout","arguments":{"id":"chk_meta_proxy_1","meta":{"ucp-agent":{"profile":"https://agent.example/.well-known/ucp"}}}}}`
+	gRec := post(strictProxy, getBody, sid, nil)
+	if gRec.Code != http.StatusOK {
+		t.Fatalf("get_checkout with arguments.meta status = %d, body = %s", gRec.Code, gRec.Body.String())
+	}
+
+	// 3. Conflicting UCP-Agent header vs params.arguments.meta rejected before upstream.
+	mu.Lock()
+	beforeErr := upstreamCount
+	mu.Unlock()
+	confRec := post(strictProxy, getBody, sid, map[string]string{
+		"UCP-Agent": `profile="https://other-agent.example/.well-known/ucp"`,
+	})
+	if confRec.Code == http.StatusOK {
+		t.Fatalf("expected conflicting UCP-Agent vs arguments.meta rejection, got 200: %s", confRec.Body.String())
+	}
+
+	// 4. Conflicting arguments.meta vs _meta.ucp rejected before upstream.
+	bothConflict := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_checkout","arguments":{"id":"chk_meta_proxy_1","meta":{"ucp-agent":{"profile":"https://agent.example/.well-known/ucp"}}},"_meta":{"ucp":{"profile":"https://other-agent.example/.well-known/ucp"}}}}`
+	if r := post(strictProxy, bothConflict, sid, nil); r.Code == http.StatusOK {
+		t.Fatalf("expected conflicting arguments.meta vs _meta.ucp rejection, got 200: %s", r.Body.String())
+	}
+	mu.Lock()
+	if upstreamCount != beforeErr {
+		mu.Unlock()
+		t.Fatalf("rejected requests should not call upstream (before=%d, after=%d)", beforeErr, upstreamCount)
+	}
+	mu.Unlock()
+
+	// 5. Legacy-only _meta.ucp rejected in strict mode, accepted with WithAcceptLegacyMeta(true).
+	legacyOnly := `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_checkout","arguments":{"id":"chk_meta_proxy_1"},"_meta":{"ucp":{"profile":"https://agent.example/.well-known/ucp"}}}}`
+	if r := post(strictProxy, legacyOnly, sid, nil); r.Code == http.StatusOK {
+		t.Fatalf("strict proxy should reject legacy-only _meta.ucp, got 200: %s", r.Body.String())
+	}
+	legacyProxy := buildProxy(true)
+	legacyInit := post(legacyProxy, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`, "", nil)
+	legacySID := legacyInit.Header().Get(mcp.HeaderSessionID)
+	if r := post(legacyProxy, legacyOnly, legacySID, nil); r.Code != http.StatusOK {
+		t.Fatalf("legacy proxy should accept legacy-only _meta.ucp, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// 6. Non-UCP passthrough tools/call preserves params.arguments.meta verbatim
+	// AND injects W3C traceparent/tracestate into params._meta (stripping stale Content-Digest).
+	ptBody := `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"custom_passthrough_tool","arguments":{"meta":{"ucp-agent":{"profile":"https://agent.example/.well-known/ucp"},"idempotency-key":"idem-pt-1"},"custom":{"raw":42.50}},"_meta":{"existing":"keep"}}}`
+	ptRec := post(strictProxy, ptBody, sid, map[string]string{
+		"Content-Digest": "sha-256=:stale:",
+	})
+	if ptRec.Code != http.StatusOK {
+		t.Fatalf("passthrough tools/call status = %d, body = %s", ptRec.Code, ptRec.Body.String())
+	}
+	mu.Lock()
+	forwardedBody := lastUpBody
+	forwardedHdr := lastUpHeaders
+	mu.Unlock()
+
+	var fwdRPC mcp.RPCRequest
+	if err := json.Unmarshal(forwardedBody, &fwdRPC); err != nil {
+		t.Fatalf("unmarshal forwarded passthrough RPC: %v", err)
+	}
+	var fwdParams struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+		Meta      map[string]any  `json:"_meta"`
+	}
+	if err := json.Unmarshal(fwdRPC.Params, &fwdParams); err != nil {
+		t.Fatalf("unmarshal forwarded passthrough params: %v", err)
+	}
+	if !bytes.Contains(fwdParams.Arguments, []byte(`"ucp-agent":{"profile":"https://agent.example/.well-known/ucp"}`)) ||
+		!bytes.Contains(fwdParams.Arguments, []byte(`"raw":42.50`)) {
+		t.Fatalf("passthrough altered params.arguments.meta or custom fields: %s", fwdParams.Arguments)
+	}
+	if fwdParams.Meta[mcp.MetaTraceparentKey] != traceHook.traceparent ||
+		fwdParams.Meta[mcp.MetaTracestateKey] != traceHook.tracestate ||
+		fwdParams.Meta["existing"] != "keep" {
+		t.Fatalf("passthrough params._meta missing injected W3C traceparent/tracestate or existing key: %+v", fwdParams.Meta)
+	}
+	if forwardedHdr.Get("Content-Digest") != "" {
+		t.Fatalf("expected stale Content-Digest stripped when passthrough body modified, got %q", forwardedHdr.Get("Content-Digest"))
+	}
 }

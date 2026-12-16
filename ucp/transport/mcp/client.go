@@ -56,8 +56,9 @@ func WithNegotiatedVersion(version string) ClientOption {
 	return func(c *Client) { c.cfg.NegotiatedVersion = version }
 }
 
-// WithAgentProfileURL sets the agent profile URL sent in params._meta.ucp.profile
-// (and UCP-Agent header for RFC 9421 request signing).
+// WithAgentProfileURL sets the agent profile URL sent in
+// params.arguments.meta["ucp-agent"].profile (and the UCP-Agent HTTP header
+// for RFC 9421 request signing).
 func WithAgentProfileURL(profileURL string) ClientOption {
 	return func(c *Client) { c.cfg.AgentProfileURL = profileURL }
 }
@@ -636,17 +637,27 @@ func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mut
 		endSpan(ev)
 	}()
 
-	meta := sdkmcp.Meta{}
+	var argsMeta *ArgumentsMeta
 	if c.cfg.AgentProfileURL != "" || idemKey != "" {
-		ucpMeta := make(map[string]any, 2)
+		argsMeta = &ArgumentsMeta{
+			IdempotencyKey: idemKey,
+		}
 		if c.cfg.AgentProfileURL != "" {
-			ucpMeta["profile"] = c.cfg.AgentProfileURL
+			argsMeta.UCPAgent = &ArgumentsMetaAgent{
+				Profile: c.cfg.AgentProfileURL,
+				Version: c.cfg.NegotiatedVersion,
+			}
 		}
-		if idemKey != "" {
-			ucpMeta["idempotency_key"] = idemKey
-		}
-		meta["ucp"] = ucpMeta
 	}
+	if argsMeta != nil {
+		rawArgs, err = InjectArgumentsMeta(rawArgs, argsMeta)
+		if err != nil {
+			spanState.record(0, false, "", false, "", err)
+			return nil, err
+		}
+	}
+
+	meta := sdkmcp.Meta{}
 	telemetry.InjectMeta(spanCtx, c.cfg.TelemetryHook, meta)
 	if len(meta) == 0 {
 		meta = nil

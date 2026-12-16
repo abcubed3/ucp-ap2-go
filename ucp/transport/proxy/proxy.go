@@ -73,6 +73,7 @@ type Config struct {
 	RequireSignatures     bool
 	RequireMCPSession     bool
 	requireMCPSessionSet  bool
+	AcceptLegacyMeta      bool
 	SessionTimeout        time.Duration
 	MaxSessions           int
 	MaxBodyBytes          int64
@@ -176,6 +177,14 @@ func WithRequireMCPSession(required bool) Option {
 		c.RequireMCPSession = required
 		c.requireMCPSessionSet = true
 	}
+}
+
+// WithAcceptLegacyMeta enables fallback extraction of legacy params._meta.ucp
+// metadata on inbound MCP tools/call requests during migration from
+// pre-OpenRPC MCP clients (default false). Conflicting params.arguments.meta
+// and params._meta.ucp values are always rejected.
+func WithAcceptLegacyMeta(accept bool) Option {
+	return func(c *Config) { c.AcceptLegacyMeta = accept }
 }
 
 // WithSessionTimeout configures the idle timeout for MCP sessions.
@@ -651,7 +660,7 @@ func (mp *mcpProxy) handleGet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	mp.forwardPassthrough(w, r, nil, false, "")
+	mp.forwardPassthrough(w, r, nil, false, "", false)
 }
 
 func (mp *mcpProxy) handleDelete(w http.ResponseWriter, r *http.Request) {
@@ -798,10 +807,18 @@ func (mp *mcpProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 			mp.handleUCPToolCall(w, r, body, rpcReq, params.Name, params.Arguments, params.Meta)
 			return
 		}
+		// Passthrough non-UCP tools/call: preserve params.arguments.meta
+		// untouched and inject W3C traceparent/tracestate into params._meta.
+		updatedBody := injectRPCParamsMetaTrace(r.Context(), mp.p.hook, body)
+		bodyModified := !bytes.Equal(updatedBody, body)
+		body = updatedBody
+		isInit := mp.p.requireSession && rpcReq.Method == mcp.MethodInitialize
+		mp.forwardPassthrough(w, r, body, isInit, owner, bodyModified)
+		return
 	}
 
 	isInit := mp.p.requireSession && rpcReq.Method == mcp.MethodInitialize
-	mp.forwardPassthrough(w, r, body, isInit, owner)
+	mp.forwardPassthrough(w, r, body, isInit, owner, false)
 }
 
 func (mp *mcpProxy) handleUCPToolCall(
@@ -813,6 +830,12 @@ func (mp *mcpProxy) handleUCPToolCall(
 	rawArgs json.RawMessage,
 	paramsMeta map[string]any,
 ) {
+	strippedArgs, meta, err := mcp.ResolveCallRequestMeta(rawArgs, paramsMeta, r.Header.Clone(), mp.p.cfg.AcceptLegacyMeta)
+	if err != nil {
+		writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
+		return
+	}
+
 	var resID string
 	var opReq json.RawMessage
 	switch op {
@@ -820,14 +843,14 @@ func (mp *mcpProxy) handleUCPToolCall(
 		transport.OpSearchLocations,
 		transport.OpCreateCart,
 		transport.OpCreateCheckout:
-		opReq = rawArgs
+		opReq = strippedArgs
 	case transport.OpLookupCatalogItem,
 		transport.OpLookupLocation,
 		transport.OpGetCart,
 		transport.OpCancelCart,
 		transport.OpGetCheckout,
 		transport.OpCancelCheckout:
-		id, _, err := splitMCPIDAndBody(rawArgs)
+		id, _, err := splitMCPIDAndBody(strippedArgs)
 		if err != nil {
 			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
 			return
@@ -836,7 +859,7 @@ func (mp *mcpProxy) handleUCPToolCall(
 	case transport.OpUpdateCart,
 		transport.OpUpdateCheckout,
 		transport.OpCompleteCheckout:
-		id, reqBody, err := splitMCPIDAndBody(rawArgs)
+		id, reqBody, err := splitMCPIDAndBody(strippedArgs)
 		if err != nil {
 			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
 			return
@@ -845,25 +868,9 @@ func (mp *mcpProxy) handleUCPToolCall(
 		opReq = reqBody
 	}
 
-	meta := transport.RequestMeta{
-		Transport:          transport.TransportMCP,
-		Operation:          op,
-		ResourceID:         resID,
-		AgentProfileHeader: r.Header.Get("UCP-Agent"),
-		IdempotencyKey:     r.Header.Get("Idempotency-Key"),
-		RawRequest:         opReq,
-		Headers:            r.Header.Clone(),
-	}
-	if ucpRaw, ok := paramsMeta["ucp"]; ok {
-		if ucpMap, ok := ucpRaw.(map[string]any); ok {
-			if prof, ok := ucpMap["profile"].(string); ok && prof != "" {
-				meta.AgentProfileURL = prof
-			}
-			if idem, ok := ucpMap["idempotency_key"].(string); ok && idem != "" {
-				meta.IdempotencyKey = idem
-			}
-		}
-	}
+	meta.Operation = op
+	meta.ResourceID = resID
+	meta.RawRequest = opReq
 
 	env := &transport.OperationEnvelope{
 		Operation:  op,
@@ -947,9 +954,13 @@ func (mp *mcpProxy) HandleEnvelope(ctx context.Context, env *transport.Operation
 	}
 
 	targetURL := joinMCPUpstreamURL(mp.p.upstream, mp.targetPath, inbound.URL.RawQuery)
-	outReq, err := buildUpstreamRequest(ctx, targetURL, inbound, sseState.rawRPCBody, env, mp.p.hook, mp.p.cfg)
+	outBody := injectRPCParamsMetaTrace(ctx, mp.p.hook, sseState.rawRPCBody)
+	outReq, err := buildUpstreamRequest(ctx, targetURL, inbound, outBody, env, mp.p.hook, mp.p.cfg)
 	if err != nil {
 		return nil, transport.NewStatusError(http.StatusBadGateway, "upstream_request_error", err.Error(), err)
+	}
+	if !bytes.Equal(outBody, sseState.rawRPCBody) {
+		outReq.Header.Del("Content-Digest")
 	}
 
 	resp, err := mp.p.httpClient.Do(outReq) // #nosec G107,G704 -- URL validated by discovery and dialer guarded by SSRFDialControl
@@ -1145,12 +1156,15 @@ func (mp *mcpProxy) parseMCPToolRPCResult(op string, statusCode int, hdr http.He
 	}, nil
 }
 
-func (mp *mcpProxy) forwardPassthrough(w http.ResponseWriter, r *http.Request, body []byte, mintOnInit bool, owner string) {
+func (mp *mcpProxy) forwardPassthrough(w http.ResponseWriter, r *http.Request, body []byte, mintOnInit bool, owner string, bodyModified bool) {
 	targetURL := joinMCPUpstreamURL(mp.p.upstream, mp.targetPath, r.URL.RawQuery)
 	outReq, err := buildUpstreamRequest(r.Context(), targetURL, r, body, nil, mp.p.hook, mp.p.cfg)
 	if err != nil {
 		transport.WriteJSONError(w, transport.NewStatusError(http.StatusBadGateway, "upstream_request_error", err.Error(), err))
 		return
+	}
+	if bodyModified {
+		outReq.Header.Del("Content-Digest")
 	}
 
 	resp, err := mp.p.httpClient.Do(outReq) // #nosec G107,G704 -- URL validated by discovery and dialer guarded by SSRFDialControl
@@ -1966,6 +1980,51 @@ func peekRPCRequestID(r *http.Request, maxBodyBytes int64) json.RawMessage {
 		return nil
 	}
 	return probe.ID
+}
+
+func injectRPCParamsMetaTrace(ctx context.Context, hook telemetry.Hook, rawBody []byte) []byte {
+	injected := make(map[string]any, 2)
+	telemetry.InjectMeta(ctx, hook, injected)
+	if len(injected) == 0 {
+		return rawBody
+	}
+	top, err := schema.ParseTopLevelEnvelope(rawBody)
+	if err != nil {
+		return rawBody
+	}
+	rawParams, ok := top["params"]
+	if !ok {
+		return rawBody
+	}
+	paramsTop, err := schema.ParseTopLevelEnvelope(rawParams)
+	if err != nil {
+		return rawBody
+	}
+	metaMap := make(map[string]any, len(injected)+2)
+	if existingMeta, hasMeta := paramsTop["_meta"]; hasMeta {
+		trimmed := bytes.TrimSpace(existingMeta)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			if err := json.Unmarshal(trimmed, &metaMap); err != nil {
+				return rawBody
+			}
+		}
+	}
+	for k, v := range injected {
+		metaMap[k] = v
+	}
+	metaBytes, err := json.Marshal(metaMap)
+	if err != nil {
+		return rawBody
+	}
+	updatedParams, err := schema.SpliceTopLevelFields(rawParams, map[string]json.RawMessage{"_meta": metaBytes})
+	if err != nil {
+		return rawBody
+	}
+	updatedBody, err := schema.SpliceTopLevelFields(rawBody, map[string]json.RawMessage{"params": updatedParams})
+	if err != nil {
+		return rawBody
+	}
+	return updatedBody
 }
 
 func splitMCPIDAndBody(raw json.RawMessage) (string, []byte, error) {

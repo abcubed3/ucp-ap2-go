@@ -375,8 +375,16 @@ func TestGoldenMCPToolVectors(t *testing.T) {
 	if err := json.Unmarshal(doc.ToolsListResponse.Result, &fullList); err != nil {
 		t.Fatalf("Unmarshal(tools_list_response): %v", err)
 	}
-	if len(fullList.Tools) != len(mcp.ToolDefinitions()) {
-		t.Fatalf("tools_list_response count = %d, want %d", len(fullList.Tools), len(mcp.ToolDefinitions()))
+	wantFullTools := mcp.ToolDefinitions()
+	if len(fullList.Tools) != len(wantFullTools) {
+		t.Fatalf("tools_list_response count = %d, want %d", len(fullList.Tools), len(wantFullTools))
+	}
+	for i, want := range wantFullTools {
+		got := fullList.Tools[i]
+		if got.Name != want.Name || got.Description != want.Description {
+			t.Fatalf("tools_list_response[%d] = (%q, %q), want (%q, %q)", i, got.Name, got.Description, want.Name, want.Description)
+		}
+		assertEqualJSON(t, "tools_list_response["+want.Name+"].inputSchema", got.InputSchema, want.InputSchema)
 	}
 
 	var partialList struct {
@@ -385,11 +393,26 @@ func TestGoldenMCPToolVectors(t *testing.T) {
 	if err := json.Unmarshal(doc.PartialToolsListResponse.Result, &partialList); err != nil {
 		t.Fatalf("Unmarshal(partial_tools_list_response): %v", err)
 	}
-	if len(partialList.Tools) != 5 {
-		t.Fatalf("partial_tools_list_response count = %d, want 5", len(partialList.Tools))
+	wantPartialTools := mcp.ToolDefinitionsForOperations(map[string]bool{
+		mcp.ToolCreateCheckout:   true,
+		mcp.ToolGetCheckout:      true,
+		mcp.ToolUpdateCheckout:   true,
+		mcp.ToolCompleteCheckout: true,
+		mcp.ToolCancelCheckout:   true,
+	}, true)
+	if len(partialList.Tools) != len(wantPartialTools) {
+		t.Fatalf("partial_tools_list_response count = %d, want %d", len(partialList.Tools), len(wantPartialTools))
+	}
+	for i, want := range wantPartialTools {
+		got := partialList.Tools[i]
+		if got.Name != want.Name || got.Description != want.Description {
+			t.Fatalf("partial_tools_list_response[%d] = (%q, %q), want (%q, %q)", i, got.Name, got.Description, want.Name, want.Description)
+		}
+		assertEqualJSON(t, "partial_tools_list_response["+want.Name+"].inputSchema", got.InputSchema, want.InputSchema)
 	}
 
-	// Verify params._meta W3C traceparent/tracestate carrier extraction.
+	// Verify params._meta W3C traceparent/tracestate carrier extraction (no legacy _meta.ucp)
+	// and canonical params.arguments.meta extraction/stripping.
 	var callParams struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -400,6 +423,19 @@ func TestGoldenMCPToolVectors(t *testing.T) {
 	}
 	if callParams.Name != mcp.ToolCreateCheckout {
 		t.Fatalf("tools_call_request name = %q, want %q", callParams.Name, mcp.ToolCreateCheckout)
+	}
+	if _, hasLegacyUCP := callParams.Meta["ucp"]; hasLegacyUCP {
+		t.Fatalf("tools_call_request params._meta must not contain legacy ucp key: %+v", callParams.Meta)
+	}
+	strippedArgs, argsMeta, err := mcp.ExtractArgumentsMeta(callParams.Arguments)
+	if err != nil {
+		t.Fatalf("ExtractArgumentsMeta(tools_call_request): %v", err)
+	}
+	if argsMeta == nil || argsMeta.UCPAgent == nil || argsMeta.UCPAgent.Profile != "https://agent.example/.well-known/ucp" || argsMeta.IdempotencyKey != "idem-vec-1" {
+		t.Fatalf("unexpected extracted arguments.meta: %+v", argsMeta)
+	}
+	if bytes.Contains(strippedArgs, []byte(`"meta"`)) {
+		t.Fatalf("stripped arguments still contain meta: %s", strippedArgs)
 	}
 	spy := &traceExtractSpy{}
 	_ = telemetry.ExtractMeta(t.Context(), spy, callParams.Meta)
@@ -476,5 +512,27 @@ func TestGoldenMCPToolVectors(t *testing.T) {
 	}
 	if rec, ok, err := transport.TryDecodeRecoverableError(declineCall.StructuredContent); err != nil || !ok || rec.Code != "payment_declined" {
 		t.Fatalf("TryDecodeRecoverableError(MCP decline) = (%+v, %v, %v)", rec, ok, err)
+	}
+}
+
+func assertEqualJSON(t *testing.T, label string, got, want json.RawMessage) {
+	t.Helper()
+	var g, w any
+	if err := json.Unmarshal(got, &g); err != nil {
+		t.Fatalf("%s: unmarshal got JSON: %v", label, err)
+	}
+	if err := json.Unmarshal(want, &w); err != nil {
+		t.Fatalf("%s: unmarshal want JSON: %v", label, err)
+	}
+	gb, err := json.Marshal(g)
+	if err != nil {
+		t.Fatalf("%s: marshal got JSON: %v", label, err)
+	}
+	wb, err := json.Marshal(w)
+	if err != nil {
+		t.Fatalf("%s: marshal want JSON: %v", label, err)
+	}
+	if !bytes.Equal(gb, wb) {
+		t.Fatalf("%s mismatch:\ngot:  %s\nwant: %s", label, gb, wb)
 	}
 }

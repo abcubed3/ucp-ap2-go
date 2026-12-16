@@ -58,6 +58,33 @@
               "loyalty": {
                 "type": "object"
               },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
               "payment": {
                 "type": "object"
               },
@@ -79,6 +106,33 @@
               "id": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               }
             },
             "required": [
@@ -111,6 +165,33 @@
               "loyalty": {
                 "type": "object"
               },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
               "payment": {
                 "type": "object"
               },
@@ -137,6 +218,33 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
               "payment_data": {
                 "type": "object"
               },
@@ -158,6 +266,33 @@
               "id": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               }
             },
             "required": [
@@ -197,11 +332,7 @@
     "params": {
       "_meta": {
         "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-        "tracestate": "rojo=00f067aa0ba902b7",
-        "ucp": {
-          "idempotency_key": "idem-vec-1",
-          "profile": "https://agent.example/.well-known/ucp"
-        }
+        "tracestate": "rojo=00f067aa0ba902b7"
       },
       "arguments": {
         "currency": "USD",
@@ -210,7 +341,13 @@
             "item_id": "sku_espresso",
             "quantity": 2
           }
-        ]
+        ],
+        "meta": {
+          "idempotency-key": "idem-vec-1",
+          "ucp-agent": {
+            "profile": "https://agent.example/.well-known/ucp"
+          }
+        }
       },
       "name": "create_checkout"
     }
@@ -403,6 +540,33 @@
               "location_id": {
                 "type": "string"
               },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
               "query": {
                 "type": "string"
               }
@@ -418,6 +582,33 @@
               "id": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               }
             },
             "required": [
@@ -448,6 +639,33 @@
               "longitude": {
                 "type": "number"
               },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
               "postal_code": {
                 "type": "string"
               },
@@ -469,6 +687,33 @@
               "id": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               }
             },
             "required": [
@@ -499,6 +744,33 @@
               },
               "loyalty": {
                 "type": "object"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               }
             },
             "required": [
@@ -516,6 +788,33 @@
               "id": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               }
             },
             "required": [
@@ -547,6 +846,33 @@
               },
               "loyalty": {
                 "type": "object"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               }
             },
             "required": [
@@ -563,6 +889,33 @@
               "id": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               }
             },
             "required": [
@@ -597,6 +950,33 @@
               "loyalty": {
                 "type": "object"
               },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
               "payment": {
                 "type": "object"
               },
@@ -618,6 +998,33 @@
               "id": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               }
             },
             "required": [
@@ -650,6 +1057,33 @@
               "loyalty": {
                 "type": "object"
               },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
               "payment": {
                 "type": "object"
               },
@@ -672,6 +1106,33 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
               "payment_data": {
                 "type": "object"
               },
@@ -693,6 +1154,33 @@
               "id": {
                 "minLength": 1,
                 "type": "string"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               }
             },
             "required": [
@@ -701,6 +1189,147 @@
             "type": "object"
           },
           "name": "cancel_checkout"
+        },
+        {
+          "description": "Retrieve a completed order by ID.",
+          "inputSchema": {
+            "properties": {
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "name": "get_order"
+        },
+        {
+          "description": "Update an order's fulfillment, discounts, or loyalty metadata.",
+          "inputSchema": {
+            "properties": {
+              "discounts": {
+                "type": "object"
+              },
+              "fulfillment": {
+                "type": "object"
+              },
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "loyalty": {
+                "type": "object"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "name": "update_order"
+        },
+        {
+          "description": "Cancel an order by ID.",
+          "inputSchema": {
+            "properties": {
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "name": "cancel_order"
         }
       ]
     }

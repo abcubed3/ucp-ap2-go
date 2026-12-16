@@ -513,17 +513,21 @@ func (e *EnvelopeEngine) resolveAgentProfile(ctx context.Context, meta RequestMe
 				return "", nil, "", fmt.Errorf("%w: invalid agent profile URL: %w", signing.ErrMalformedUCPAgent, err)
 			}
 			if u.String() != verifiedURL {
-				return "", nil, "", fmt.Errorf("%w: conflicting UCP-Agent and _meta.ucp.profile values", ErrInvalidRequest)
+				return "", nil, "", fmt.Errorf("%w: conflicting UCP-Agent and arguments.meta.ucp-agent.profile values", ErrInvalidRequest)
 			}
 		}
+		if meta.AgentVersion != "" && verifiedVer != "" && meta.AgentVersion != verifiedVer {
+			return "", nil, "", fmt.Errorf("%w: conflicting UCP-Agent and arguments.meta.ucp-agent.version values", ErrInvalidRequest)
+		}
+		reqVer := cmp.Or(verifiedVer, meta.AgentVersion)
 		if verifiedProf != nil {
-			return verifiedURL, verifiedProf, verifiedVer, nil
+			return verifiedURL, verifiedProf, reqVer, nil
 		}
 		prof, err := e.fetchAgentProfile(ctx, verifiedURL)
 		if err != nil {
 			return "", nil, "", err
 		}
-		return verifiedURL, prof, verifiedVer, nil
+		return verifiedURL, prof, reqVer, nil
 	}
 
 	agentURL, reqVersion, err := extractAgentProfileURLWithOptions(meta, e.cfg.allowInsecureLoopback)
@@ -771,9 +775,12 @@ func extractAgentProfileURLWithOptions(meta RequestMeta, allowLoopback bool) (st
 		metaURL = u.String()
 	}
 	if headerURL != "" && metaURL != "" && headerURL != metaURL {
-		return "", "", fmt.Errorf("%w: conflicting UCP-Agent and _meta.ucp.profile values", ErrInvalidRequest)
+		return "", "", fmt.Errorf("%w: conflicting UCP-Agent and arguments.meta.ucp-agent.profile values", ErrInvalidRequest)
 	}
-	return cmp.Or(headerURL, metaURL), reqVersion, nil
+	if reqVersion != "" && meta.AgentVersion != "" && reqVersion != meta.AgentVersion {
+		return "", "", fmt.Errorf("%w: conflicting UCP-Agent and arguments.meta.ucp-agent.version values", ErrInvalidRequest)
+	}
+	return cmp.Or(headerURL, metaURL), cmp.Or(reqVersion, meta.AgentVersion), nil
 }
 
 func normalizeMerchantID(merchantURL string) string {

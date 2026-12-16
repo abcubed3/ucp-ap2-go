@@ -1,0 +1,694 @@
+{
+  "openrpc": "1.3.2",
+  "info": {
+    "title": "UCP Shopping Service MCP",
+    "version": "2026-08-25",
+    "description": "Universal Commerce Protocol (UCP) 2026-08-25 Shopping Service MCP OpenRPC tool definitions."
+  },
+  "methods": [
+    {
+      "name": "search_catalog",
+      "summary": "Search merchant catalog items",
+      "description": "Search merchant catalog items with optional query, category, location_id, cursor, and limit.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "name": "query",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "category",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "location_id",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "cursor",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "limit",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      ],
+      "result": {
+        "name": "catalog_search_response",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "lookup_catalog_item",
+      "summary": "Look up a catalog item by ID",
+      "description": "Look up a single catalog item by ID.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "$ref": "#/components/contentDescriptors/ID"
+        }
+      ],
+      "result": {
+        "name": "catalog_item",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "search_locations",
+      "summary": "Search store and fulfillment locations",
+      "description": "Search store and pickup/delivery locations.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "name": "query",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "postal_code",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "country",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "latitude",
+          "required": false,
+          "schema": {
+            "type": "number"
+          }
+        },
+        {
+          "name": "longitude",
+          "required": false,
+          "schema": {
+            "type": "number"
+          }
+        },
+        {
+          "name": "radius_meters",
+          "required": false,
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "cursor",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "limit",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      ],
+      "result": {
+        "name": "location_search_response",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "lookup_location",
+      "summary": "Look up a location by ID",
+      "description": "Look up a single merchant location by ID.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "$ref": "#/components/contentDescriptors/ID"
+        }
+      ],
+      "result": {
+        "name": "location",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "create_cart",
+      "summary": "Create a shopping cart",
+      "description": "Create a shopping cart with line items, optional discounts, and loyalty account.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "name": "currency",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "line_items",
+          "required": true,
+          "schema": {
+            "type": "array"
+          }
+        },
+        {
+          "name": "location_id",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "discount_codes",
+          "required": false,
+          "schema": {
+            "type": "array"
+          }
+        },
+        {
+          "name": "discounts",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "loyalty",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "cart",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "get_cart",
+      "summary": "Retrieve a shopping cart by ID",
+      "description": "Retrieve a shopping cart by ID.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "$ref": "#/components/contentDescriptors/ID"
+        }
+      ],
+      "result": {
+        "name": "cart",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "update_cart",
+      "summary": "Update a shopping cart",
+      "description": "Update an existing shopping cart's line items, discounts, or loyalty.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "$ref": "#/components/contentDescriptors/ID"
+        },
+        {
+          "name": "line_items",
+          "required": false,
+          "schema": {
+            "type": "array"
+          }
+        },
+        {
+          "name": "location_id",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "discount_codes",
+          "required": false,
+          "schema": {
+            "type": "array"
+          }
+        },
+        {
+          "name": "discounts",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "loyalty",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "cart",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "cancel_cart",
+      "summary": "Cancel a shopping cart",
+      "description": "Cancel an active shopping cart.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "$ref": "#/components/contentDescriptors/ID"
+        }
+      ],
+      "result": {
+        "name": "cart",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "create_checkout",
+      "summary": "Create a checkout session",
+      "description": "Create a checkout session from a cart or line items.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "name": "cart_id",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "currency",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "line_items",
+          "required": false,
+          "schema": {
+            "type": "array"
+          }
+        },
+        {
+          "name": "buyer",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "fulfillment",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "payment",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "discounts",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "loyalty",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "risk_signals",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "checkout",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "get_checkout",
+      "summary": "Retrieve a checkout session by ID",
+      "description": "Retrieve a checkout session by ID.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "$ref": "#/components/contentDescriptors/ID"
+        }
+      ],
+      "result": {
+        "name": "checkout",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "update_checkout",
+      "summary": "Update a checkout session",
+      "description": "Update a checkout session's fulfillment, discounts, loyalty, or payment selection.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "$ref": "#/components/contentDescriptors/ID"
+        },
+        {
+          "name": "line_items",
+          "required": false,
+          "schema": {
+            "type": "array"
+          }
+        },
+        {
+          "name": "buyer",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "fulfillment",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "payment",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "discounts",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "loyalty",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "risk_signals",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "checkout",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "complete_checkout",
+      "summary": "Complete a checkout session",
+      "description": "Complete a checkout session with a payment instrument or AP2 mandate proof.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "$ref": "#/components/contentDescriptors/ID"
+        },
+        {
+          "name": "payment_data",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "risk_signals",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "checkout",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "cancel_checkout",
+      "summary": "Cancel a checkout session",
+      "description": "Cancel a checkout session by ID.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "$ref": "#/components/contentDescriptors/ID"
+        }
+      ],
+      "result": {
+        "name": "checkout",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "get_order",
+      "summary": "Retrieve an order by ID",
+      "description": "Retrieve a completed order by ID.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "$ref": "#/components/contentDescriptors/ID"
+        }
+      ],
+      "result": {
+        "name": "order",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "update_order",
+      "summary": "Update an order",
+      "description": "Update an order's fulfillment, discounts, or loyalty metadata.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "$ref": "#/components/contentDescriptors/ID"
+        },
+        {
+          "name": "status",
+          "required": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "fulfillment",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "discounts",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        },
+        {
+          "name": "loyalty",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "order",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "cancel_order",
+      "summary": "Cancel an order",
+      "description": "Cancel an order by ID.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "$ref": "#/components/contentDescriptors/ID"
+        }
+      ],
+      "result": {
+        "name": "order",
+        "schema": {
+          "type": "object"
+        }
+      }
+    }
+  ],
+  "components": {
+    "contentDescriptors": {
+      "Meta": {
+        "name": "meta",
+        "description": "UCP protocol request metadata carrying ucp-agent profile and optional idempotency-key.",
+        "required": false,
+        "schema": {
+          "$ref": "#/components/schemas/RequestMeta"
+        }
+      },
+      "ID": {
+        "name": "id",
+        "description": "Resource identifier.",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "schemas": {
+      "RequestMeta": {
+        "type": "object",
+        "description": "UCP protocol request metadata.",
+        "properties": {
+          "ucp-agent": {
+            "type": "object",
+            "description": "Agent profile and optional UCP protocol version hint.",
+            "properties": {
+              "profile": {
+                "type": "string",
+                "format": "uri"
+              },
+              "version": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "profile"
+            ]
+          },
+          "idempotency-key": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}
