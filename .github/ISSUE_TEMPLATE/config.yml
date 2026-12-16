@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/abcubed3/ucp-ap2-go/security/advisories/new
+    about: Do not open public issues for security vulnerabilities. Report them privately via GitHub Private Vulnerability Reporting (see SECURITY.md).
+  - name: Code of Conduct
+    url: https://github.com/abcubed3/ucp-ap2-go/blob/main/CODE_OF_CONDUCT.md
+    about: Please review our Code of Conduct before participating in issues or pull requests.
