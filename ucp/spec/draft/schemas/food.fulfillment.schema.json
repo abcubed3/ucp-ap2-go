@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ucp.dev/draft/schemas/food.fulfillment.schema.json",
+  "title": "FoodFulfillmentExtension",
+  "description": "UCP Food Vertical (Draft) delivery, pickup, curbside, handoff preference, and scheduling extension schema (dev.ucp.food.fulfillment).",
+  "$ref": "#/$defs/FoodFulfillmentExtension",
+  "$defs": {
+    "FoodGeoPoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "latitude",
+        "longitude"
+      ],
+      "properties": {
+        "latitude": {
+          "type": "number",
+          "minimum": -90,
+          "maximum": 90
+        },
+        "longitude": {
+          "type": "number",
+          "minimum": -180,
+          "maximum": 180
+        }
+      }
+    },
+    "FoodCurbsideVehicle": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "make": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "color": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "license_plate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "parking_spot": {
+          "type": "string",
+          "maxLength": 32
+        }
+      }
+    },
+    "FoodFulfillmentWindow": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "end": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      }
+    },
+    "FoodFulfillmentExtension": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "delivery",
+            "pickup",
+            "curbside",
+            "dine_in",
+            "drive_thru"
+          ]
+        },
+        "schedule_mode": {
+          "type": "string",
+          "enum": [
+            "asap",
+            "scheduled"
+          ]
+        },
+        "scheduled_window": {
+          "$ref": "#/$defs/FoodFulfillmentWindow"
+        },
+        "estimated_ready_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "estimated_delivery_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "handoff_preference": {
+          "type": "string",
+          "enum": [
+            "leave_at_door",
+            "meet_at_door",
+            "meet_outside",
+            "hand_to_reception",
+            "counter_pickup",
+            "curbside_pickup",
+            "table_service"
+          ]
+        },
+        "delivery_instructions": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "pickup_instructions": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "dropoff_location": {
+          "$ref": "#/$defs/FoodGeoPoint"
+        },
+        "curbside_vehicle": {
+          "$ref": "#/$defs/FoodCurbsideVehicle"
+        },
+        "table_number": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "location_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "contactless": {
+          "type": "boolean"
+        },
+        "delivery_fee": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        }
+      }
+    }
+  }
+}

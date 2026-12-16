@@ -1,0 +1,20 @@
+{
+  "spec": "UCP",
+  "version": "draft",
+  "repository": "https://github.com/Universal-Commerce-Protocol/ucp",
+  "ref": "draft-food-2026-11",
+  "files": {
+    "schemas/food.checkout.schema.json": {
+      "sha256": "064d0c02f13a177b857e837ae55b51496d90e15ecafdd16f54025fb0c7fb3ddd"
+    },
+    "schemas/food.fulfillment.schema.json": {
+      "sha256": "f5ca9442d0eac0776dc0b78179bbf0461d67019ad7eb8d547a214f2c2938f0ac"
+    },
+    "schemas/food.schema.json": {
+      "sha256": "c6a5b8b147686b4a35e2fad302c6ced81aaf4d5769c1f0892c89ab3ddc6aaa28"
+    },
+    "schemas/food.tip.schema.json": {
+      "sha256": "3624c989bce99146b6dd4fd4efa1226e17c32d76051ec1a82729ac88098f5288"
+    }
+  }
+}

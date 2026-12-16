@@ -20,6 +20,11 @@ const DefaultShoppingService = "dev.ucp.shopping"
 // hosting cross-vertical capabilities (location, ask, identity_linking).
 const DefaultCommonService = "dev.ucp.common"
 
+// DefaultFoodService is the UCP draft food vertical service key hosting
+// food capabilities (dev.ucp.food.checkout, dev.ucp.food.fulfillment,
+// dev.ucp.food.tip).
+const DefaultFoodService = schema.FoodServiceID
+
 // TransportKind identifies a UCP transport binding protocol.
 type TransportKind string //nolint:revive // Exported name specified by UCP SDK API.
 
@@ -238,6 +243,26 @@ func DiscoverCommonServiceBindingsWithOptions(profile *discovery.Profile, opts d
 	}
 	if len(profile.UCP.Services[DefaultCommonService]) > 0 {
 		return DiscoverServiceBindingsWithOptions(profile, DefaultCommonService, opts)
+	}
+	return DiscoverServiceBindingsWithOptions(profile, DefaultShoppingService, opts)
+}
+
+// DiscoverFoodServiceBindings extracts and validates transport bindings for
+// [DefaultFoodService] from profile, falling back to [DefaultShoppingService]
+// when a profile advertises dev.ucp.food.* extensions over the shopping service.
+func DiscoverFoodServiceBindings(profile *discovery.Profile) (ServiceBindings, error) {
+	return DiscoverFoodServiceBindingsWithOptions(profile, discovery.URLValidationOptions{})
+}
+
+// DiscoverFoodServiceBindingsWithOptions extracts and validates transport
+// bindings for [DefaultFoodService] from profile using opts, falling back to
+// [DefaultShoppingService] when a profile omits [DefaultFoodService].
+func DiscoverFoodServiceBindingsWithOptions(profile *discovery.Profile, opts discovery.URLValidationOptions) (ServiceBindings, error) {
+	if profile == nil {
+		return nil, fmt.Errorf("%w: nil discovery profile", ErrInvalidRequest)
+	}
+	if len(profile.UCP.Services[DefaultFoodService]) > 0 {
+		return DiscoverServiceBindingsWithOptions(profile, DefaultFoodService, opts)
 	}
 	return DiscoverServiceBindingsWithOptions(profile, DefaultShoppingService, opts)
 }

@@ -42,6 +42,8 @@ type CapabilityKey struct {
 // merchant-agent interaction.
 type NegotiatedSession struct {
 	Version            string
+	Services           map[string][]discovery.ServiceBinding
+	ActiveServices     []string
 	Capabilities       map[string][]discovery.CapabilityEntry
 	CapabilityMap      map[string]discovery.CapabilityEntry
 	PaymentHandlers    map[string][]discovery.PaymentHandlerEntry
@@ -49,6 +51,15 @@ type NegotiatedSession struct {
 	ActiveExtensions   []string
 	AP2Locked          bool
 	SessionID          string
+}
+
+// HasService reports whether serviceName (such as "dev.ucp.shopping",
+// "dev.ucp.common", or "dev.ucp.food") has active bindings in the negotiated session.
+func (s *NegotiatedSession) HasService(serviceName string) bool {
+	if s == nil || serviceName == "" {
+		return false
+	}
+	return len(s.Services[serviceName]) > 0
 }
 
 // HasCapability reports whether capName is active in the negotiated session.
@@ -97,6 +108,30 @@ func (s *NegotiatedSession) ToUCPMeta(sessionID string) *schema.UCPMeta {
 		Capabilities:    CloneCapabilityMap(s.Capabilities),
 		PaymentHandlers: ClonePaymentHandlerMap(s.PaymentHandlers),
 	}
+}
+
+// CloneServiceMap returns a deep copy of services, returning nil when services is empty.
+func CloneServiceMap(services map[string][]discovery.ServiceBinding) map[string][]discovery.ServiceBinding {
+	if len(services) == 0 {
+		return nil
+	}
+	out := make(map[string][]discovery.ServiceBinding, len(services))
+	for name, list := range services {
+		if len(list) == 0 {
+			continue
+		}
+		cpList := make([]discovery.ServiceBinding, len(list))
+		for i, b := range list {
+			b.AllowedOrigins = slices.Clone(b.AllowedOrigins)
+			b.Config = bytes.Clone(b.Config)
+			cpList[i] = b
+		}
+		out[name] = cpList
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // CloneCapabilityMap returns a deep copy of caps, returning nil when caps is empty.
@@ -388,9 +423,41 @@ func intersectProfiles(merchant, agent *discovery.Profile, ev *telemetry.Negotia
 	slices.Sort(rootCaps)
 	slices.Sort(extCaps)
 
+	var activeServicesMap map[string][]discovery.ServiceBinding
+	var activeServices []string
+	if len(merchant.UCP.Services) > 0 {
+		for _, svcName := range slices.Sorted(maps.Keys(merchant.UCP.Services)) {
+			bindings := merchant.UCP.Services[svcName]
+			if len(bindings) == 0 {
+				continue
+			}
+			svcActive := len(agent.UCP.Services[svcName]) > 0
+			if !svcActive {
+				prefix := svcName + "."
+				for capName := range caps {
+					if capName == svcName || strings.HasPrefix(capName, prefix) {
+						svcActive = true
+						break
+					}
+				}
+			}
+			if !svcActive {
+				continue
+			}
+			if activeServicesMap == nil {
+				activeServicesMap = make(map[string][]discovery.ServiceBinding)
+			}
+			activeServicesMap[svcName] = bindings
+			activeServices = append(activeServices, svcName)
+		}
+		activeServicesMap = CloneServiceMap(activeServicesMap)
+	}
+
 	_, ap2Locked := capMap[schema.AP2MandateExtensionID]
 	session := &NegotiatedSession{
 		Version:            merchant.UCP.Version,
+		Services:           activeServicesMap,
+		ActiveServices:     activeServices,
 		Capabilities:       caps,
 		CapabilityMap:      capMap,
 		PaymentHandlers:    ClonePaymentHandlerMap(merchant.UCP.PaymentHandlers),

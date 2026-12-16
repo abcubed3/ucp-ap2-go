@@ -213,6 +213,9 @@ func signCheckoutRawWithDigest(signer crypto.Signer, rawCheckout []byte, existin
 	if err != nil {
 		return nil, "", "", err
 	}
+	if err := schema.ValidateFoodCheckoutRaw(rawCheckout); err != nil {
+		return nil, "", "", fmt.Errorf("ap2bridge: food checkout integrity check failed: %w", err)
+	}
 	sig, err := vdc.SignDetachedJWS(cachedSigner, vdc.JWSHeader{
 		Typ: cfg.typ,
 		Kid: cfg.kid,

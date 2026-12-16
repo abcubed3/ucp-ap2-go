@@ -63,8 +63,9 @@ type TypeOverlay struct {
 
 // PropertyOverlay declares Go generation hints for a single struct field.
 type PropertyOverlay struct {
-	GoType  string `json:"go_type,omitempty"`
-	Pointer *bool  `json:"pointer,omitempty"`
+	GoType    string `json:"go_type,omitempty"`
+	Pointer   *bool  `json:"pointer,omitempty"`
+	ExtraEnum []any  `json:"extra_enum,omitempty"`
 }
 
 type schemaType struct {
@@ -354,12 +355,13 @@ func resolveRefURI(baseURI, ref string) string {
 }
 
 type defRecord struct {
-	name     string
-	node     *schemaNode
-	doc      *schemaDoc
-	rawCanon string
-	files    []string
-	rootIn   []string
+	name      string
+	node      *schemaNode
+	doc       *schemaDoc
+	rawCanon  string
+	files     []string
+	rootIn    []string
+	ownerHint string
 }
 
 // Generate reads lock.json and schemas/*.schema.json under specDir, verifies
@@ -379,8 +381,16 @@ func GenerateWithSpecRoot(specDir, specRoot, outDir string) error {
 // loads Go-specific generation hints from overlayPath (falling back to
 // <specDir>/ucpgen.overlay.json or the built-in overlay when overlayPath is
 // empty), resolves multi-file Draft 2020-12 references, and emits deterministic
-// *_gen.go files into outDir.
+// *_gen.go files into outDir. When <specRoot>/draft/lock.json exists, draft
+// vertical schemas are also verified and emitted without polluting stable types.
 func GenerateWithOverlay(specDir, specRoot, overlayPath, outDir string) error {
+	return GenerateWithDraftOverlay(specDir, specRoot, "", overlayPath, outDir)
+}
+
+// GenerateWithDraftOverlay behaves like [GenerateWithOverlay] with an explicit
+// optional draftSpecDir (falling back to <specRoot>/draft when empty and
+// <specRoot>/draft/lock.json exists).
+func GenerateWithDraftOverlay(specDir, specRoot, draftSpecDir, overlayPath, outDir string) error {
 	rootFS, err := os.OpenRoot(specDir)
 	if err != nil {
 		return fmt.Errorf("opening spec dir: %w", err)
@@ -524,6 +534,13 @@ func GenerateWithOverlay(specDir, specRoot, overlayPath, outDir string) error {
 		return err
 	}
 
+	resolvedDraftDir := resolveDraftSpecDir(draftSpecDir, specRoot)
+	if resolvedDraftDir != "" {
+		if err := loadDraftDefs(resolvedDraftDir, overlay, defs, resolvedDefs); err != nil {
+			return err
+		}
+	}
+
 	if err := os.MkdirAll(outDir, 0o750); err != nil {
 		return fmt.Errorf("creating out dir: %w", err)
 	}
@@ -531,7 +548,11 @@ func GenerateWithOverlay(specDir, specRoot, overlayPath, outDir string) error {
 	filesMap := make(map[string][]*defRecord)
 	for _, defName := range slices.Sorted(maps.Keys(resolvedDefs)) {
 		rec := resolvedDefs[defName]
-		owner := sanitizeFileBase(chooseOwnerFile(rec, schemaStems))
+		owner := rec.ownerHint
+		if owner == "" {
+			owner = chooseOwnerFile(rec, schemaStems)
+		}
+		owner = sanitizeFileBase(owner)
 		filesMap[owner] = append(filesMap[owner], rec)
 	}
 
@@ -619,7 +640,177 @@ func applyTypeOverlay(typeName string, node *schemaNode, overlay OverlayConfig) 
 		if pOv.Pointer != nil {
 			prop.GoPointer = *pOv.Pointer
 		}
+		if len(pOv.ExtraEnum) > 0 {
+			for _, ev := range pOv.ExtraEnum {
+				if !slices.Contains(prop.Enum, ev) {
+					prop.Enum = append(prop.Enum, ev)
+				}
+			}
+		}
 	}
+}
+
+func resolveDraftSpecDir(explicit, specRoot string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed
+	}
+	if strings.TrimSpace(specRoot) == "" {
+		return ""
+	}
+	candidate := filepath.Join(specRoot, "draft")
+	if info, err := os.Stat(filepath.Join(candidate, "lock.json")); err == nil && !info.IsDir() {
+		return candidate
+	}
+	return ""
+}
+
+func draftOwnerFile(stem string) string {
+	clean := strings.TrimPrefix(filepath.ToSlash(stem), "./")
+	seg, _, _ := strings.Cut(clean, "/")
+	prefix, _, _ := strings.Cut(seg, ".")
+	if prefix == "" {
+		return "draft"
+	}
+	return prefix
+}
+
+func loadDraftDefs(draftSpecDir string, overlay OverlayConfig, stableDefs, resolvedDefs map[string]*defRecord) error {
+	rootFS, err := os.OpenRoot(draftSpecDir)
+	if err != nil {
+		return fmt.Errorf("opening draft spec dir %s: %w", draftSpecDir, err)
+	}
+	defer func() { _ = rootFS.Close() }()
+
+	lockBytes, err := rootFS.ReadFile("lock.json")
+	if err != nil {
+		return fmt.Errorf("reading draft lock.json: %w", err)
+	}
+	var lock LockFile
+	if err := json.Unmarshal(lockBytes, &lock); err != nil {
+		return fmt.Errorf("parsing draft lock.json: %w", err)
+	}
+	if lock.Version == "" {
+		return errors.New("draft lock.json missing version")
+	}
+	if lock.Spec != "" && lock.Spec != "UCP" {
+		return fmt.Errorf("draft lock.json spec = %q, want %q", lock.Spec, "UCP")
+	}
+
+	schemaPaths := make([]string, 0, len(lock.Files))
+	for _, relPath := range slices.Sorted(maps.Keys(lock.Files)) {
+		if strings.HasPrefix(relPath, "schemas/") && strings.HasSuffix(relPath, ".json") {
+			schemaPaths = append(schemaPaths, relPath)
+		}
+	}
+	if len(schemaPaths) == 0 {
+		return errors.New("draft lock.json contains no schemas/*.json entries")
+	}
+
+	draftBundle := &bundleIndex{
+		byID: make(map[string]*schemaDoc, len(schemaPaths)*4),
+	}
+	for _, relPath := range schemaPaths {
+		wantSum := strings.ToLower(strings.TrimSpace(lock.Files[relPath].SHA256))
+		if wantSum == "" {
+			return fmt.Errorf("draft lock.json missing sha256 for %s", relPath)
+		}
+		raw, err := rootFS.ReadFile(relPath)
+		if err != nil {
+			return fmt.Errorf("reading draft %s: %w", relPath, err)
+		}
+		sum := sha256.Sum256(raw)
+		if gotSum := hex.EncodeToString(sum[:]); gotSum != wantSum {
+			return fmt.Errorf("draft sha256 mismatch for %s: got %s, want %s", relPath, gotSum, wantSum)
+		}
+
+		var root schemaNode
+		if err := json.Unmarshal(raw, &root); err != nil {
+			return fmt.Errorf("parsing draft %s: %w", relPath, err)
+		}
+
+		stem := schemaStemFromRelPath(relPath)
+		doc := &schemaDoc{
+			relPath: relPath,
+			stem:    stem,
+			baseURI: normalizeRefURI(root.ID),
+			root:    &root,
+		}
+		draftBundle.addDoc(doc)
+	}
+
+	draftDefs := make(map[string]*defRecord)
+	addDraftDef := func(defName string, def *schemaNode, doc *schemaDoc, isRoot bool) error {
+		canonBytes, err := json.Marshal(def)
+		if err != nil {
+			return fmt.Errorf("canonicalizing draft %s.%s: %w", doc.stem, defName, err)
+		}
+		canonStr := string(canonBytes)
+		if stable, collides := stableDefs[defName]; collides {
+			if stable.rawCanon != canonStr {
+				return fmt.Errorf("draft schema %s defines %s which collides with stable schema type; namespace draft types (e.g. Food*)", doc.stem, defName)
+			}
+			return nil
+		}
+		if _, existsResolved := resolvedDefs[defName]; existsResolved {
+			return fmt.Errorf("draft schema %s defines %s which collides with generated stable schema type", doc.stem, defName)
+		}
+		rec, exists := draftDefs[defName]
+		if exists {
+			if rec.rawCanon != canonStr {
+				return fmt.Errorf("conflicting draft $defs/%s across %v and %s", defName, rec.files, doc.stem)
+			}
+			if !slices.Contains(rec.files, doc.stem) {
+				rec.files = append(rec.files, doc.stem)
+			}
+		} else {
+			rec = &defRecord{
+				name:      defName,
+				node:      def,
+				doc:       doc,
+				rawCanon:  canonStr,
+				files:     []string{doc.stem},
+				ownerHint: draftOwnerFile(doc.stem),
+			}
+			draftDefs[defName] = rec
+		}
+		if isRoot && !slices.Contains(rec.rootIn, doc.stem) {
+			rec.rootIn = append(rec.rootIn, doc.stem)
+		}
+		return nil
+	}
+
+	for _, doc := range draftBundle.docs {
+		rootTarget := ""
+		if doc.root.Ref != "" {
+			if name, _, _, err := draftBundle.resolveRefTarget(doc, doc.root.Ref); err == nil {
+				rootTarget = name
+			}
+		}
+		for _, defName := range slices.Sorted(maps.Keys(doc.root.Defs)) {
+			if err := addDraftDef(defName, doc.root.Defs[defName], doc, defName == rootTarget); err != nil {
+				return err
+			}
+		}
+		if doc.root.Ref == "" && (doc.root.Type.primary() == "object" || len(doc.root.Properties.order) > 0 || len(doc.root.AllOf) > 0) {
+			name := rootTypeName(doc)
+			if err := addDraftDef(name, doc.root, doc, true); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, defName := range slices.Sorted(maps.Keys(draftDefs)) {
+		rec := draftDefs[defName]
+		flattened, err := flattenNode(draftBundle, rec.doc, rec.node, 0)
+		if err != nil {
+			return fmt.Errorf("resolving draft %s: %w", defName, err)
+		}
+		applyTypeOverlay(defName, flattened, overlay)
+		cp := *rec
+		cp.node = flattened
+		resolvedDefs[defName] = &cp
+	}
+	return nil
 }
 
 func cloneNode(n *schemaNode) *schemaNode {
@@ -872,7 +1063,7 @@ func discoverSpecVersions(specRoot, fallbackVersion string) []string {
 	defer func() { _ = rootFS.Close() }()
 
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || entry.Name() == "draft" {
 			continue
 		}
 		raw, err := rootFS.ReadFile(filepath.Join(entry.Name(), "lock.json"))
@@ -883,7 +1074,7 @@ func discoverSpecVersions(specRoot, fallbackVersion string) []string {
 		if err := json.Unmarshal(raw, &sub); err != nil {
 			continue
 		}
-		if sub.Version != "" && (sub.Spec == "" || sub.Spec == "UCP") {
+		if sub.Version != "" && sub.Version != "draft" && (sub.Spec == "" || sub.Spec == "UCP") {
 			versions[sub.Version] = struct{}{}
 		}
 	}

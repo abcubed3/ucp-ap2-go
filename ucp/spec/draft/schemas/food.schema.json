@@ -1,0 +1,263 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ucp.dev/draft/schemas/food.schema.json",
+  "title": "FoodExtension",
+  "description": "UCP Food Vertical (Draft) core service, menu item dietary/allergen metadata, and modifier schemas (dev.ucp.food).",
+  "$ref": "#/$defs/FoodExtension",
+  "$defs": {
+    "FoodModifierOption": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "title"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "price_delta": {
+          "type": "integer"
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "min_quantity": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_quantity": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "default_quantity": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "calories": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "available": {
+          "type": "boolean"
+        }
+      }
+    },
+    "FoodModifierGroup": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "title",
+        "options"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "min_selections": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_selections": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/FoodModifierOption"
+          }
+        }
+      }
+    },
+    "FoodModifierSelection": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "option_id",
+        "quantity"
+      ],
+      "properties": {
+        "group_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "option_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string"
+        },
+        "quantity": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "unit_price_delta": {
+          "type": "integer"
+        },
+        "total_price_delta": {
+          "type": "integer"
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        }
+      }
+    },
+    "FoodNutritionInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "calories": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "serving_size": {
+          "type": "string"
+        }
+      }
+    },
+    "FoodMenuItemMetadata": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dietary_tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "vegetarian",
+              "vegan",
+              "gluten_free",
+              "dairy_free",
+              "halal",
+              "kosher",
+              "keto",
+              "low_sodium",
+              "nut_free",
+              "spicy",
+              "organic"
+            ]
+          }
+        },
+        "allergens": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "milk",
+              "eggs",
+              "fish",
+              "shellfish",
+              "tree_nuts",
+              "peanuts",
+              "wheat",
+              "soybeans",
+              "sesame",
+              "gluten",
+              "mustard",
+              "celery",
+              "lupin",
+              "molluscs",
+              "sulfites"
+            ]
+          }
+        },
+        "allergen_disclaimer": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "spice_level": {
+          "type": "string",
+          "enum": [
+            "none",
+            "mild",
+            "medium",
+            "hot",
+            "extra_hot"
+          ]
+        },
+        "prep_time_minutes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nutrition": {
+          "$ref": "#/$defs/FoodNutritionInfo"
+        },
+        "modifier_groups": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FoodModifierGroup"
+          }
+        },
+        "customizable": {
+          "type": "boolean"
+        },
+        "age_restricted": {
+          "type": "boolean"
+        }
+      }
+    },
+    "FoodExtension": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "establishment_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cuisine_types": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "accepting_orders": {
+          "type": "boolean"
+        },
+        "estimated_prep_minutes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "menu_item": {
+          "$ref": "#/$defs/FoodMenuItemMetadata"
+        },
+        "modifier_selections": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FoodModifierSelection"
+          }
+        }
+      }
+    }
+  }
+}

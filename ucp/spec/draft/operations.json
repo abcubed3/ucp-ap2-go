@@ -1,0 +1,106 @@
+{
+  "version": "draft",
+  "operations": {
+    "create_checkout": {
+      "request": {
+        "schema": "food.checkout#/$defs/FoodCreateCheckoutRequest"
+      },
+      "response": {
+        "schema": "food.checkout#/$defs/FoodCheckoutPayload"
+      }
+    },
+    "get_checkout": {
+      "request": {
+        "id_only": true,
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "food.checkout#/$defs/FoodCheckoutPayload"
+      }
+    },
+    "update_checkout": {
+      "request": {
+        "schema": "food.checkout#/$defs/FoodUpdateCheckoutRequest"
+      },
+      "response": {
+        "schema": "food.checkout#/$defs/FoodCheckoutPayload"
+      }
+    },
+    "complete_checkout": {
+      "request": {
+        "schema": "food.checkout#/$defs/FoodCompleteCheckoutRequest",
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "food.checkout#/$defs/FoodCheckoutPayload"
+      }
+    },
+    "cancel_checkout": {
+      "request": {
+        "id_only": true,
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "food.checkout#/$defs/FoodCheckoutPayload"
+      }
+    }
+  },
+  "extensions": {
+    "dev.ucp.food": {
+      "schema": "food",
+      "properties": [
+        "food",
+        "dev.ucp.food"
+      ],
+      "operations": [
+        "create_checkout",
+        "get_checkout",
+        "update_checkout",
+        "complete_checkout",
+        "cancel_checkout"
+      ]
+    },
+    "dev.ucp.food.checkout": {
+      "schema": "food.checkout",
+      "properties": [
+        "food_checkout",
+        "dev.ucp.food.checkout"
+      ],
+      "operations": [
+        "create_checkout",
+        "get_checkout",
+        "update_checkout",
+        "complete_checkout",
+        "cancel_checkout"
+      ]
+    },
+    "dev.ucp.food.fulfillment": {
+      "schema": "food.fulfillment",
+      "properties": [
+        "food_fulfillment",
+        "dev.ucp.food.fulfillment"
+      ],
+      "operations": [
+        "create_checkout",
+        "get_checkout",
+        "update_checkout",
+        "complete_checkout",
+        "cancel_checkout"
+      ]
+    },
+    "dev.ucp.food.tip": {
+      "schema": "food.tip",
+      "properties": [
+        "food_tip",
+        "dev.ucp.food.tip"
+      ],
+      "operations": [
+        "create_checkout",
+        "get_checkout",
+        "update_checkout",
+        "complete_checkout",
+        "cancel_checkout"
+      ]
+    }
+  }
+}

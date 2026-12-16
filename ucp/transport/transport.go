@@ -269,6 +269,11 @@ type profileBuildConfig struct {
 	commonRESTEndpoint    string
 	commonMCPEndpoint     string
 	commonA2AEndpoint     string
+	foodRESTEndpoint      string
+	foodMCPEndpoint       string
+	foodA2AEndpoint       string
+	foodCapabilities      []string
+	foodVersion           string
 	orderWebhookURL       string
 	allowInsecureLoopback bool
 }
@@ -382,6 +387,64 @@ func WithProfileCommonMCPEndpoint(endpoint string) ProfileOption {
 func WithProfileCommonA2AEndpoint(endpoint string) ProfileOption {
 	return func(c *profileBuildConfig) {
 		c.commonA2AEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithProfileFoodRESTEndpoint declares the REST transport endpoint for the
+// dev.ucp.food draft service on the built profile. When omitted and dev.ucp.food
+// capabilities are declared, it defaults to [WithProfileRESTEndpoint].
+func WithProfileFoodRESTEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.foodRESTEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithProfileFoodMCPEndpoint declares the MCP transport endpoint for the
+// dev.ucp.food draft service on the built profile. When omitted and dev.ucp.food
+// capabilities are declared, it defaults to [WithProfileMCPEndpoint].
+func WithProfileFoodMCPEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.foodMCPEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithProfileFoodA2AEndpoint declares the A2A transport endpoint for the
+// dev.ucp.food draft service on the built profile. When omitted and dev.ucp.food
+// capabilities are declared, it defaults to [WithProfileA2AEndpoint].
+func WithProfileFoodA2AEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.foodA2AEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithProfileFoodCapabilities opts in to advertising draft dev.ucp.food.*
+// capabilities (such as [schema.CapabilityFoodCheckoutID],
+// [schema.FoodFulfillmentExtensionID], and [schema.FoodTipExtensionID]) and
+// registers the dev.ucp.food service bindings on the built profile.
+// When called with no arguments, it registers checkout, fulfillment, and tip.
+func WithProfileFoodCapabilities(caps ...string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		if len(caps) == 0 {
+			c.foodCapabilities = append(c.foodCapabilities,
+				schema.CapabilityFoodCheckoutID,
+				schema.FoodFulfillmentExtensionID,
+				schema.FoodTipExtensionID,
+			)
+			return
+		}
+		for _, capID := range caps {
+			if trimmed := strings.TrimSpace(capID); trimmed != "" {
+				c.foodCapabilities = append(c.foodCapabilities, trimmed)
+			}
+		}
+	}
+}
+
+// WithProfileFoodVersion overrides the version label advertised on draft
+// dev.ucp.food service bindings and capabilities (defaults to "draft").
+func WithProfileFoodVersion(version string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.foodVersion = strings.TrimSpace(version)
 	}
 }
 
@@ -551,6 +614,64 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 		}
 	}
 
+	foodVer := cmp.Or(cfg.foodVersion, detectFoodCapabilityVersion(caps), "draft")
+	for _, capID := range cfg.foodCapabilities {
+		if len(caps[capID]) > 0 {
+			continue
+		}
+		entry := buildFoodCapabilityEntry(capID, foodVer)
+		caps[capID] = []discovery.CapabilityEntry{entry}
+	}
+
+	if hasFoodServiceCapability(caps) || cfg.foodRESTEndpoint != "" || cfg.foodMCPEndpoint != "" || cfg.foodA2AEndpoint != "" {
+		var foodBindings []discovery.ServiceBinding
+		foodREST := cmp.Or(cfg.foodRESTEndpoint, cfg.restEndpoint)
+		if foodREST != "" {
+			u, err := discovery.ValidateEndpointURLWithOptions(foodREST, urlOpts)
+			if err != nil {
+				return nil, fmt.Errorf("transport: invalid food REST endpoint %q: %w", foodREST, err)
+			}
+			foodBindings = append(foodBindings, discovery.ServiceBinding{
+				Version:   foodVer,
+				Spec:      "https://ucp.dev/" + foodVer + "/specification/food",
+				Transport: string(TransportREST),
+				Schema:    "https://ucp.dev/" + foodVer + "/services/food/rest.openapi.json",
+				Endpoint:  u.String(),
+			})
+		}
+		foodMCP := cmp.Or(cfg.foodMCPEndpoint, cfg.mcpEndpoint)
+		if foodMCP != "" {
+			u, err := discovery.ValidateEndpointURLWithOptions(foodMCP, urlOpts)
+			if err != nil {
+				return nil, fmt.Errorf("transport: invalid food MCP endpoint %q: %w", foodMCP, err)
+			}
+			foodBindings = append(foodBindings, discovery.ServiceBinding{
+				Version:   foodVer,
+				Spec:      "https://ucp.dev/" + foodVer + "/specification/food",
+				Transport: string(TransportMCP),
+				Schema:    "https://ucp.dev/" + foodVer + "/services/food/mcp.openrpc.json",
+				Endpoint:  u.String(),
+			})
+		}
+		foodA2A := cmp.Or(cfg.foodA2AEndpoint, cfg.a2aEndpoint)
+		if foodA2A != "" {
+			u, err := discovery.ValidateEndpointURLWithOptions(foodA2A, urlOpts)
+			if err != nil {
+				return nil, fmt.Errorf("transport: invalid food A2A endpoint %q: %w", foodA2A, err)
+			}
+			foodBindings = append(foodBindings, discovery.ServiceBinding{
+				Version:   foodVer,
+				Spec:      "https://ucp.dev/" + foodVer + "/specification/food",
+				Transport: string(TransportA2A),
+				Schema:    "https://ucp.dev/" + foodVer + "/services/food/a2a.agent.json",
+				Endpoint:  u.String(),
+			})
+		}
+		if len(foodBindings) > 0 {
+			services[DefaultFoodService] = foodBindings
+		}
+	}
+
 	if hasCommonServiceCapability(caps) || cfg.commonRESTEndpoint != "" || cfg.commonMCPEndpoint != "" || cfg.commonA2AEndpoint != "" {
 		var commonBindings []discovery.ServiceBinding
 		commonREST := cmp.Or(cfg.commonRESTEndpoint, cfg.restEndpoint)
@@ -656,6 +777,63 @@ func hasCommonServiceCapability(caps map[string][]discovery.CapabilityEntry) boo
 		}
 	}
 	return false
+}
+
+func hasFoodServiceCapability(caps map[string][]discovery.CapabilityEntry) bool {
+	for name, entries := range caps {
+		if len(entries) == 0 {
+			continue
+		}
+		if name == DefaultFoodService || strings.HasPrefix(name, DefaultFoodService+".") {
+			return true
+		}
+	}
+	return false
+}
+
+func detectFoodCapabilityVersion(caps map[string][]discovery.CapabilityEntry) string {
+	for _, name := range slices.Sorted(maps.Keys(caps)) {
+		if name != DefaultFoodService && !strings.HasPrefix(name, DefaultFoodService+".") {
+			continue
+		}
+		for _, entry := range caps[name] {
+			if strings.TrimSpace(entry.Version) != "" {
+				return strings.TrimSpace(entry.Version)
+			}
+		}
+	}
+	return ""
+}
+
+func buildFoodCapabilityEntry(capID, version string) discovery.CapabilityEntry {
+	switch capID {
+	case schema.CapabilityFoodCheckoutID:
+		return discovery.CapabilityEntry{
+			Version: version,
+			Spec:    "https://ucp.dev/" + version + "/specification/food/checkout",
+			Schema:  "https://ucp.dev/" + version + "/schemas/food.checkout.schema.json",
+		}
+	case schema.FoodFulfillmentExtensionID:
+		return discovery.CapabilityEntry{
+			Version: version,
+			Spec:    "https://ucp.dev/" + version + "/specification/food/fulfillment",
+			Schema:  "https://ucp.dev/" + version + "/schemas/food.fulfillment.schema.json",
+			Extends: []string{schema.CapabilityFoodCheckoutID},
+		}
+	case schema.FoodTipExtensionID:
+		return discovery.CapabilityEntry{
+			Version: version,
+			Spec:    "https://ucp.dev/" + version + "/specification/food/tip",
+			Schema:  "https://ucp.dev/" + version + "/schemas/food.tip.schema.json",
+			Extends: []string{schema.CapabilityFoodCheckoutID},
+		}
+	default:
+		return discovery.CapabilityEntry{
+			Version: version,
+			Spec:    "https://ucp.dev/" + version + "/specification/food",
+			Schema:  "https://ucp.dev/" + version + "/schemas/food.schema.json",
+		}
+	}
 }
 
 type idempotencyContextKey struct{}

@@ -91,6 +91,114 @@
     "DiscountsExtension": {
       "extensible": true
     },
+    "FoodCheckoutExtension": {
+      "extensible": true,
+      "properties": {
+        "estimated_prep_minutes": {
+          "pointer": true
+        },
+        "napkins_requested": {
+          "pointer": true
+        },
+        "utensils_requested": {
+          "pointer": true
+        }
+      }
+    },
+    "FoodCheckoutPayload": {
+      "extensible": true
+    },
+    "FoodCompleteCheckoutRequest": {
+      "extensible": true
+    },
+    "FoodCreateCheckoutRequest": {
+      "extensible": true
+    },
+    "FoodExtension": {
+      "extensible": true,
+      "properties": {
+        "accepting_orders": {
+          "pointer": true
+        },
+        "estimated_prep_minutes": {
+          "pointer": true
+        }
+      }
+    },
+    "FoodFulfillmentExtension": {
+      "extensible": true,
+      "properties": {
+        "delivery_fee": {
+          "pointer": true
+        }
+      }
+    },
+    "FoodLineItemCustomization": {
+      "extensible": true
+    },
+    "FoodMenuItemMetadata": {
+      "extensible": true,
+      "properties": {
+        "prep_time_minutes": {
+          "pointer": true
+        }
+      }
+    },
+    "FoodModifierGroup": {
+      "extensible": true
+    },
+    "FoodModifierOption": {
+      "extensible": true,
+      "properties": {
+        "available": {
+          "pointer": true
+        },
+        "price_delta": {
+          "pointer": true
+        }
+      }
+    },
+    "FoodModifierSelection": {
+      "extensible": true,
+      "properties": {
+        "total_price_delta": {
+          "pointer": true
+        },
+        "unit_price_delta": {
+          "pointer": true
+        }
+      }
+    },
+    "FoodTipExtension": {
+      "extensible": true,
+      "properties": {
+        "amount": {
+          "pointer": true
+        },
+        "custom_amount": {
+          "pointer": true
+        },
+        "max_amount": {
+          "pointer": true
+        },
+        "min_amount": {
+          "pointer": true
+        },
+        "percentage_bps": {
+          "pointer": true
+        }
+      }
+    },
+    "FoodTipPreset": {
+      "properties": {
+        "percentage_bps": {
+          "pointer": true
+        }
+      }
+    },
+    "FoodUpdateCheckoutRequest": {
+      "extensible": true
+    },
     "Fulfillment": {
       "extensible": true
     },
@@ -224,6 +332,16 @@
     },
     "ThreeDSChallengeConfig": {
       "extensible": true
+    },
+    "Total": {
+      "properties": {
+        "type": {
+          "extra_enum": [
+            "fee",
+            "tip"
+          ]
+        }
+      }
     },
     "UCPMeta": {
       "extensible": true

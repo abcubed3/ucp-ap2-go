@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ucp.dev/draft/schemas/food.tip.schema.json",
+  "title": "FoodTipExtension",
+  "description": "UCP Food Vertical (Draft) gratuity and tip presets/custom minor-unit extension schema (dev.ucp.food.tip).",
+  "$ref": "#/$defs/FoodTipExtension",
+  "$defs": {
+    "FoodTipPreset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "amount"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "percentage_bps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "default": {
+          "type": "boolean"
+        }
+      }
+    },
+    "FoodTipAdjustment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "amount"
+      ],
+      "properties": {
+        "amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "adjusted_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "FoodTipExtension": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "preset",
+            "custom",
+            "none"
+          ]
+        },
+        "selected_preset_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "custom_amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "percentage_bps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "recipient": {
+          "type": "string",
+          "enum": [
+            "courier",
+            "kitchen",
+            "staff",
+            "split"
+          ]
+        },
+        "timing": {
+          "type": "string",
+          "enum": [
+            "pre_checkout",
+            "post_checkout"
+          ]
+        },
+        "taxable": {
+          "type": "boolean"
+        },
+        "editable_post_checkout": {
+          "type": "boolean"
+        },
+        "post_checkout_window_minutes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "min_amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "presets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FoodTipPreset"
+          }
+        },
+        "adjustments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FoodTipAdjustment"
+          }
+        }
+      }
+    }
+  }
+}

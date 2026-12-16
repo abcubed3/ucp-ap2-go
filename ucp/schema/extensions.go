@@ -449,6 +449,9 @@ func validateKnownExtensions(ext map[string]json.RawMessage) error {
 			}
 		}
 	}
+	if err := validateKnownFoodExtensions(ext); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
 }
 

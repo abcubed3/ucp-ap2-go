@@ -64,6 +64,8 @@ var (
 	ipv4Pattern       = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	ipv6Pattern       = regexp.MustCompile(`(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}`)
 	urlUserinfoRegexp = regexp.MustCompile(`https?://[^/\s@]+@`)
+	accessCodePattern = regexp.MustCompile(`(?i)\b((?:gate|door|entry|access|buzzer|building|keypad|lockbox)\s+(?:code|pin|number)(?:\s+is)?\s*[:=#]?\s*)(?:#?[0-9*#][0-9A-Za-z*#-]{1,11})`)
+	accessHashPattern = regexp.MustCompile(`(?i)\b((?:gate|door|entry|access|buzzer|building|keypad|lockbox)\s*)#[0-9*#]{2,12}`)
 )
 
 // RecoverableError represents a UCP recoverable payment or checkout decline
@@ -133,6 +135,8 @@ func SanitizeMessage(s string) string {
 	s = emailPattern.ReplaceAllString(s, "[REDACTED]")
 	s = pii.RedactPANs(s)
 	s = phonePattern.ReplaceAllString(s, "[REDACTED]")
+	s = accessCodePattern.ReplaceAllString(s, "${1}[REDACTED]")
+	s = accessHashPattern.ReplaceAllString(s, "${1}[REDACTED]")
 	s = ipv4Pattern.ReplaceAllStringFunc(s, func(m string) string {
 		if addr, err := netip.ParseAddr(m); err == nil && addr.Is4() {
 			return "[REDACTED]"
@@ -290,7 +294,9 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, verify.ErrMerchantDisallowed),
 		errors.Is(err, verify.ErrInstrumentDisallowed),
 		errors.Is(err, verify.ErrHumanApprovalRequired),
-		errors.Is(err, payment.ErrInvalidSplitAllocation):
+		errors.Is(err, payment.ErrInvalidSplitAllocation),
+		errors.Is(err, schema.ErrFoodTipMismatch),
+		errors.Is(err, schema.ErrFoodTipInvalid):
 		return http.StatusUnprocessableEntity
 	default:
 		return http.StatusInternalServerError

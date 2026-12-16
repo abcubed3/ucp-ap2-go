@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ucp.dev/draft/schemas/food.checkout.schema.json",
+  "title": "FoodCheckoutExtension",
+  "description": "UCP Food Vertical (Draft) checkout extension and draft food checkout operation schemas (dev.ucp.food.checkout).",
+  "$ref": "#/$defs/FoodCheckoutExtension",
+  "$defs": {
+    "FoodLineItemCustomization": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "line_item_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "modifiers": {
+          "type": "array",
+          "items": {
+            "$ref": "food.schema.json#/$defs/FoodModifierSelection"
+          }
+        },
+        "special_instructions": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "allergen_notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "for_person": {
+          "type": "string",
+          "maxLength": 100
+        }
+      }
+    },
+    "FoodCheckoutExtension": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "establishment_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "establishment_name": {
+          "type": "string"
+        },
+        "order_mode": {
+          "type": "string",
+          "enum": [
+            "asap",
+            "scheduled"
+          ]
+        },
+        "scheduled_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "estimated_prep_minutes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ready_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "kitchen_instructions": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "utensils_requested": {
+          "type": "boolean"
+        },
+        "napkins_requested": {
+          "type": "boolean"
+        },
+        "allergen_notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "item_customizations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FoodLineItemCustomization"
+          }
+        }
+      }
+    },
+    "FoodTotal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "amount"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "subtotal",
+            "discount",
+            "tax",
+            "fulfillment",
+            "fee",
+            "tip",
+            "deposit",
+            "due_now",
+            "total"
+          ]
+        },
+        "display_text": {
+          "type": "string"
+        },
+        "amount": {
+          "type": "integer"
+        }
+      }
+    },
+    "FoodCreateCheckoutRequest": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "currency"
+      ],
+      "properties": {
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "food_checkout": {
+          "$ref": "#/$defs/FoodCheckoutExtension"
+        }
+      }
+    },
+    "FoodUpdateCheckoutRequest": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "food_checkout": {
+          "$ref": "#/$defs/FoodCheckoutExtension"
+        }
+      }
+    },
+    "FoodCompleteCheckoutRequest": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "FoodCheckoutPayload": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "status",
+        "currency",
+        "line_items",
+        "totals"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "incomplete",
+            "requires_escalation",
+            "ready_for_complete",
+            "complete_in_progress",
+            "completed",
+            "canceled"
+          ]
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "line_items": {
+          "type": "array"
+        },
+        "totals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FoodTotal"
+          }
+        },
+        "continue_url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    }
+  }
+}

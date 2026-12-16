@@ -805,6 +805,10 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		}
 	}
 
+	if err := schema.ValidateFoodCheckoutRaw(res.RawBody); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidResponse, err)
+	}
+
 	var existingUCP *schema.UCPMeta
 	if rawUCP, hasUCP := top["ucp"]; hasUCP && isNonNullJSON(rawUCP) {
 		ucpMeta, uErr := e.unmarshalResponseUCPMeta(specVersion, op, rawUCP)

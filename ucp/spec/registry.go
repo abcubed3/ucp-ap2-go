@@ -21,11 +21,15 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/internal/schematest"
 )
 
-//go:embed [0-9]*
+//go:embed [0-9]* draft
 var embeddedSpecs embed.FS
 
 // BuiltinVersion20260825 is the embedded UCP 2026-08-25 specification version.
 const BuiltinVersion20260825 = "2026-08-25"
+
+// BuiltinVersionDraft is the opt-in embedded UCP draft specification bundle
+// containing industry vertical draft schemas (such as dev.ucp.food.*).
+const BuiltinVersionDraft = "draft"
 
 var idOnlySchema = mustCompileIDOnlySchema()
 
@@ -111,35 +115,85 @@ var (
 	defaultReg     *Registry
 )
 
-// DefaultRegistry returns the shared registry pre-loaded with all embedded UCP
-// specification version directories discovered under this package.
+// RegistryOption configures [NewRegistry].
+type RegistryOption func(*registryConfig)
+
+type registryConfig struct {
+	includeDraft bool
+}
+
+// WithIncludeDraft configures [NewRegistry] to pre-load all embedded UCP
+// specification bundles including the opt-in "draft" bundle (verified against
+// each bundle's SHA-256 lock.json). When false (the default), [NewRegistry]
+// returns an empty registry.
+func WithIncludeDraft(include bool) RegistryOption {
+	return func(c *registryConfig) {
+		c.includeDraft = include
+	}
+}
+
+// DefaultRegistry returns the shared registry pre-loaded with all stable
+// embedded UCP specification version directories discovered under this package.
+// Draft specification bundles (such as [BuiltinVersionDraft]) are excluded by
+// default; use [NewRegistry] with [WithIncludeDraft](true) to opt in.
 func DefaultRegistry() *Registry {
 	defaultRegOnce.Do(func() {
 		reg := NewRegistry()
-		versions, err := discoverEmbeddedVersions(embeddedSpecs)
-		if err != nil {
-			panic(fmt.Sprintf("spec: discovering embedded bundles: %v", err))
-		}
-		for _, ver := range versions {
-			bundle, err := loadEmbeddedBundle(embeddedSpecs, ver)
-			if err != nil {
-				panic(fmt.Sprintf("spec: loading embedded bundle %s: %v", ver, err))
-			}
-			if err := reg.Register(bundle); err != nil {
-				panic(fmt.Sprintf("spec: registering embedded bundle %s: %v", ver, err))
-			}
+		if err := loadEmbeddedIntoRegistry(reg, false); err != nil {
+			panic(err.Error())
 		}
 		defaultReg = reg
 	})
 	return defaultReg
 }
 
-// NewRegistry creates an empty specification registry.
-func NewRegistry() *Registry {
-	return &Registry{
+// NewRegistry creates a specification registry. By default (with no options),
+// it returns an empty registry. Passing [WithIncludeDraft](true) pre-loads all
+// embedded specification bundles including the opt-in "draft" bundle.
+func NewRegistry(opts ...RegistryOption) *Registry {
+	var cfg registryConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	reg := &Registry{
 		bundles: make(map[string]*compiledBundle),
 		cache:   newCompositionCache(defaultCompositionCacheCapacity),
 	}
+	if cfg.includeDraft {
+		if err := loadEmbeddedIntoRegistry(reg, true); err != nil {
+			panic(err.Error())
+		}
+	}
+	return reg
+}
+
+func loadEmbeddedIntoRegistry(reg *Registry, includeDraft bool) error {
+	versions, err := discoverEmbeddedVersions(embeddedSpecs, includeDraft)
+	if err != nil {
+		return fmt.Errorf("spec: discovering embedded bundles: %w", err)
+	}
+	for _, ver := range versions {
+		bundle, err := loadEmbeddedBundle(embeddedSpecs, ver)
+		if err != nil {
+			return fmt.Errorf("spec: loading embedded bundle %s: %w", ver, err)
+		}
+		if err := reg.Register(bundle); err != nil {
+			return fmt.Errorf("spec: registering embedded bundle %s: %w", ver, err)
+		}
+	}
+	return nil
+}
+
+// LoadEmbeddedBundle loads the raw embedded [Bundle] for version (including
+// [BuiltinVersionDraft]) without registering it.
+func LoadEmbeddedBundle(version string) (Bundle, error) {
+	clean := strings.TrimSpace(version)
+	if clean == "" || strings.Contains(clean, "/") || strings.Contains(clean, "..") {
+		return Bundle{}, fmt.Errorf("spec: invalid embedded bundle version %q", version)
+	}
+	return loadEmbeddedBundle(embeddedSpecs, clean)
 }
 
 func (r *Registry) compositionCache() *compositionCache {
@@ -163,7 +217,7 @@ func SupportedVersions() []string {
 	return DefaultRegistry().SupportedVersions()
 }
 
-func discoverEmbeddedVersions(fsys fs.FS) ([]string, error) {
+func discoverEmbeddedVersions(fsys fs.FS, includeDraft bool) ([]string, error) {
 	entries, err := fs.ReadDir(fsys, ".")
 	if err != nil {
 		return nil, err
@@ -171,6 +225,9 @@ func discoverEmbeddedVersions(fsys fs.FS) ([]string, error) {
 	var versions []string
 	for _, entry := range entries {
 		if !entry.IsDir() {
+			continue
+		}
+		if !includeDraft && entry.Name() == BuiltinVersionDraft {
 			continue
 		}
 		lockPath := path.Join(entry.Name(), "lock.json")

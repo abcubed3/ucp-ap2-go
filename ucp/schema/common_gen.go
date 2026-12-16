@@ -1477,7 +1477,7 @@ func (v *Total) Validate() error {
 	}
 	if v.Type != "" {
 		switch v.Type {
-		case "subtotal", "discount", "tax", "fulfillment", "deposit", "due_now", "total":
+		case "subtotal", "discount", "tax", "fulfillment", "deposit", "due_now", "total", "fee", "tip":
 		default:
 			errs = append(errs, fmt.Errorf("type: invalid enum value %q", v.Type))
 		}

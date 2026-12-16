@@ -1442,7 +1442,7 @@ func requiredCapabilitiesForOperation(op string) []string {
 	case OpCreateCart, OpGetCart, OpUpdateCart, OpCancelCart:
 		return []string{schema.CapabilityCartID}
 	case OpCreateCheckout, OpGetCheckout, OpUpdateCheckout, OpCompleteCheckout, OpCancelCheckout:
-		return []string{schema.CapabilityCheckoutID}
+		return []string{schema.CapabilityCheckoutID, schema.CapabilityFoodCheckoutID}
 	case OpGetOrder, OpUpdateOrder, OpCancelOrder:
 		return []string{schema.CapabilityOrderID}
 	default:
