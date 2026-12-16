@@ -77,6 +77,94 @@ func ParseIdentityLinkingConfig(entry CapabilityEntry) (*IdentityLinkingConfig, 
 	return &cfg, nil
 }
 
+// EmbeddedBindingConfig models the optional config object carried on an
+// embedded [ServiceBinding] in a /.well-known/ucp profile.
+type EmbeddedBindingConfig struct {
+	ECVersion      string         `json:"ec_version,omitzero"`
+	Delegate       []string       `json:"delegate,omitzero"`
+	DelegateConfig map[string]any `json:"delegate_config,omitzero"`
+}
+
+// ParseEmbeddedBindingConfig decodes the optional config payload of an embedded
+// [ServiceBinding]. It supports both array form ("delegate": ["payment.credential"])
+// and map form ("delegate": {"payment.credential": true, ...}), as well as an
+// explicit "delegate_config" object.
+func ParseEmbeddedBindingConfig(binding ServiceBinding) (*EmbeddedBindingConfig, error) {
+	trimmed := bytes.TrimSpace(binding.Config)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return &EmbeddedBindingConfig{}, nil
+	}
+	if trimmed[0] != '{' {
+		return nil, errors.New("schema: embedded binding config must be a JSON object")
+	}
+	var raw struct {
+		ECVersion      string          `json:"ec_version"`
+		Delegate       json.RawMessage `json:"delegate"`
+		DelegateConfig map[string]any  `json:"delegate_config"`
+	}
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return nil, fmt.Errorf("schema: decoding embedded binding config: %w", err)
+	}
+	cfg := &EmbeddedBindingConfig{
+		ECVersion:      raw.ECVersion,
+		DelegateConfig: raw.DelegateConfig,
+	}
+	if dRaw := bytes.TrimSpace(raw.Delegate); len(dRaw) > 0 && !bytes.Equal(dRaw, []byte("null")) {
+		switch dRaw[0] {
+		case '[':
+			var list []string
+			if err := json.Unmarshal(dRaw, &list); err != nil {
+				return nil, fmt.Errorf("schema: decoding embedded binding config.delegate array: %w", err)
+			}
+			cfg.Delegate = dedupeNonEmptyStrings(list)
+		case '{':
+			var obj map[string]any
+			if err := json.Unmarshal(dRaw, &obj); err != nil {
+				return nil, fmt.Errorf("schema: decoding embedded binding config.delegate object: %w", err)
+			}
+			if cfg.DelegateConfig == nil {
+				cfg.DelegateConfig = obj
+			}
+			var enabled []string
+			for _, k := range slices.Sorted(maps.Keys(obj)) {
+				v := obj[k]
+				if b, ok := v.(bool); ok && !b {
+					continue
+				}
+				if v != nil {
+					enabled = append(enabled, k)
+				}
+			}
+			cfg.Delegate = dedupeNonEmptyStrings(enabled)
+		default:
+			return nil, errors.New("schema: embedded binding config.delegate must be a JSON array or object")
+		}
+	}
+	return cfg, nil
+}
+
+func dedupeNonEmptyStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, s := range in {
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // Standard UCP 2026-08-25 message presentation hints.
 const (
 	MessagePresentationInline     = "inline"

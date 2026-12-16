@@ -884,13 +884,16 @@ func callResultFromRaw[T any](res *RawCallResult, typedVal any, session *negotia
 		out.ContinueURL = res.Recoverable.ContinueURL
 		if res.Recoverable.ContinueURL != "" {
 			sid := ""
+			ecVer := ""
 			if ucpMeta != nil {
 				sid = ucpMeta.SessionID
+				ecVer = ucpMeta.Version
 			}
 			out.Embedded = &EmbeddedHandoffDescriptor{
 				ContinueURL:    res.Recoverable.ContinueURL,
 				AllowedOrigins: slices.Clone(allowedOrigins),
 				SessionID:      sid,
+				ECVersion:      ecVer,
 			}
 		}
 		return out, nil
@@ -916,14 +919,21 @@ func callResultFromRaw[T any](res *RawCallResult, typedVal any, session *negotia
 		}
 		if chk.ContinueURL != "" {
 			sid := chk.ID
-			if chk.UCP != nil && chk.UCP.SessionID != "" {
-				sid = chk.UCP.SessionID
+			ecVer := ""
+			if chk.UCP != nil {
+				if chk.UCP.SessionID != "" {
+					sid = chk.UCP.SessionID
+				}
+				ecVer = chk.UCP.Version
+			} else if session != nil {
+				ecVer = session.Version
 			}
 			out.ContinueURL = chk.ContinueURL
 			out.Embedded = &EmbeddedHandoffDescriptor{
 				ContinueURL:    chk.ContinueURL,
 				AllowedOrigins: slices.Clone(allowedOrigins),
 				SessionID:      sid,
+				ECVersion:      ecVer,
 			}
 		}
 	} else if cart, ok := any(valPtr).(*schema.Cart); ok && cart != nil && cart.UCP != nil {

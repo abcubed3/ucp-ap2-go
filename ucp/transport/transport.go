@@ -266,6 +266,9 @@ type profileBuildConfig struct {
 	restEndpoint          string
 	mcpEndpoint           string
 	a2aEndpoint           string
+	embeddedContinueURL   string
+	embeddedOrigins       []string
+	embeddedConfig        json.RawMessage
 	commonRESTEndpoint    string
 	commonMCPEndpoint     string
 	commonA2AEndpoint     string
@@ -360,6 +363,19 @@ func WithProfileMCPEndpoint(endpoint string) ProfileOption {
 func WithProfileA2AEndpoint(endpoint string) ProfileOption {
 	return func(c *profileBuildConfig) {
 		c.a2aEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithProfileEmbeddedBinding declares the UCP Embedded Checkout Protocol (ECP)
+// transport binding on the built profile with its continue_url, strict
+// allowed_origins list, and optional binding config JSON.
+func WithProfileEmbeddedBinding(continueURL string, allowedOrigins []string, config ...json.RawMessage) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.embeddedContinueURL = strings.TrimSpace(continueURL)
+		c.embeddedOrigins = slices.Clone(allowedOrigins)
+		if len(config) > 0 {
+			c.embeddedConfig = bytes.Clone(config[0])
+		}
 	}
 }
 
@@ -521,6 +537,30 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 			Schema:    "https://ucp.dev/" + ver + "/services/shopping/a2a.agent.json",
 			Endpoint:  u.String(),
 		})
+	}
+	if cfg.embeddedContinueURL != "" {
+		desc := &EmbeddedHandoffDescriptor{
+			ContinueURL:    cfg.embeddedContinueURL,
+			AllowedOrigins: slices.Clone(cfg.embeddedOrigins),
+		}
+		if err := desc.ValidateWithOptions(urlOpts); err != nil {
+			return nil, fmt.Errorf("transport: invalid embedded binding: %w", err)
+		}
+		binding := discovery.ServiceBinding{
+			Version:        ver,
+			Spec:           "https://ucp.dev/" + ver + "/specification/overview",
+			Transport:      string(TransportEmbedded),
+			Schema:         "https://ucp.dev/" + ver + "/services/shopping/embedded.json",
+			ContinueURL:    cfg.embeddedContinueURL,
+			AllowedOrigins: slices.Clone(cfg.embeddedOrigins),
+			Config:         bytes.Clone(cfg.embeddedConfig),
+		}
+		if len(bytes.TrimSpace(binding.Config)) > 0 {
+			if _, err := schema.ParseEmbeddedBindingConfig(binding); err != nil {
+				return nil, fmt.Errorf("transport: invalid embedded binding config: %w", err)
+			}
+		}
+		shoppingBindings = append(shoppingBindings, binding)
 	}
 	services := make(map[string][]discovery.ServiceBinding)
 	if len(shoppingBindings) > 0 {

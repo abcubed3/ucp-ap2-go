@@ -609,6 +609,9 @@ func (s *Server) AgentCardURL() string { return s.baseURL + a2a.WellKnownAgentCa
 // PermalinkEndpoint returns the merchant's dev.ucp.shopping.permalink endpoint URL.
 func (s *Server) PermalinkEndpoint() string { return s.baseURL + "/permalink" }
 
+// EmbeddedContinueURL returns the merchant's embedded checkout continue_url base.
+func (s *Server) EmbeddedContinueURL() string { return s.baseURL + "/embedded/checkout" }
+
 // SigningKeyID returns the merchant's advertised signing key ID.
 func (s *Server) SigningKeyID() string { return s.signingKeyID }
 

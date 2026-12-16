@@ -2,10 +2,15 @@ package transport
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -43,21 +48,49 @@ const (
 type ServiceBindings = map[TransportKind]*schema.ServiceBinding
 
 // EmbeddedHandoffDescriptor captures validated browser/WebView handoff metadata
-// for UCP embedded checkout escalations.
+// for UCP embedded checkout escalations (ECP).
 type EmbeddedHandoffDescriptor struct {
-	ContinueURL    string   `json:"continue_url"`
-	AllowedOrigins []string `json:"allowed_origins,omitzero"`
-	SessionID      string   `json:"session_id,omitzero"`
+	ContinueURL    string         `json:"continue_url"`
+	AllowedOrigins []string       `json:"allowed_origins,omitzero"`
+	SessionID      string         `json:"session_id,omitzero"`
+	ECVersion      string         `json:"ec_version,omitzero"`
+	Delegate       []string       `json:"ec_delegate,omitzero"`
+	DelegateConfig map[string]any `json:"delegate_config,omitzero"`
+}
+
+// WithECPParams returns a shallow-cloned copy of d populated with the given
+// ECP version, delegated capability scopes, and optional delegate config.
+func (d *EmbeddedHandoffDescriptor) WithECPParams(ecVersion string, delegate []string, delegateConfig map[string]any) *EmbeddedHandoffDescriptor {
+	var cp EmbeddedHandoffDescriptor
+	if d != nil {
+		cp = *d
+		cp.AllowedOrigins = slices.Clone(d.AllowedOrigins)
+	}
+	if strings.TrimSpace(ecVersion) != "" {
+		cp.ECVersion = strings.TrimSpace(ecVersion)
+	}
+	if len(delegate) > 0 {
+		cp.Delegate = normalizeDelegateList(delegate)
+	} else if d != nil {
+		cp.Delegate = slices.Clone(d.Delegate)
+	}
+	if len(delegateConfig) > 0 {
+		cp.DelegateConfig = cloneAnyMap(delegateConfig)
+	} else if d != nil {
+		cp.DelegateConfig = cloneAnyMap(d.DelegateConfig)
+	}
+	return &cp
 }
 
 // Validate verifies that ContinueURL is a valid HTTPS URL without userinfo and
-// that all AllowedOrigins entries are well-formed.
+// that all AllowedOrigins entries are strict, well-formed HTTPS origins.
 func (d *EmbeddedHandoffDescriptor) Validate() error {
 	return d.ValidateWithOptions(discovery.URLValidationOptions{})
 }
 
-// ValidateWithOptions verifies ContinueURL and AllowedOrigins using the scheme
-// policy configured in opts without permitting userinfo.
+// ValidateWithOptions verifies ContinueURL, AllowedOrigins, and ECP delegation
+// fields using the scheme policy configured in opts without permitting userinfo,
+// wildcards, null origins, or path/query/fragment suffixes on origins.
 func (d *EmbeddedHandoffDescriptor) ValidateWithOptions(opts discovery.URLValidationOptions) error {
 	if d == nil {
 		return fmt.Errorf("%w: nil EmbeddedHandoffDescriptor", ErrInvalidContinueURL)
@@ -66,16 +99,224 @@ func (d *EmbeddedHandoffDescriptor) ValidateWithOptions(opts discovery.URLValida
 		return err
 	}
 	for i, origin := range d.AllowedOrigins {
-		if strings.TrimSpace(origin) == "" {
-			return fmt.Errorf("%w: allowed_origins[%d] is empty", ErrInvalidRequest, i)
+		if err := validateOriginStrict(origin, opts); err != nil {
+			return fmt.Errorf("%w: allowed_origins[%d]: %w", ErrInvalidRequest, i, err)
 		}
-		if strings.Contains(origin, "://") {
-			if _, err := discovery.ValidateURLWithOptions(origin, opts); err != nil {
-				return fmt.Errorf("%w: allowed_origins[%d]: %w", ErrInvalidRequest, i, err)
-			}
+	}
+	for i, scope := range d.Delegate {
+		trimmed := strings.TrimSpace(scope)
+		if trimmed == "" || strings.ContainsAny(trimmed, ", \t\r\n") {
+			return fmt.Errorf("%w: ec_delegate[%d] is empty or contains invalid characters", ErrInvalidRequest, i)
 		}
 	}
 	return nil
+}
+
+// BuildContinueURL constructs a validated ECP continue_url with ec_version,
+// ec_delegate, and config.delegate query parameters safely merged alongside any
+// existing merchant query parameters.
+func (d *EmbeddedHandoffDescriptor) BuildContinueURL() (string, error) {
+	return d.BuildContinueURLWithOptions(discovery.URLValidationOptions{})
+}
+
+// BuildContinueURLWithOptions constructs a validated ECP continue_url under
+// opts with ec_version, ec_delegate, and config.delegate safely merged without
+// double-encoding or clobbering unrelated merchant query parameters.
+func (d *EmbeddedHandoffDescriptor) BuildContinueURLWithOptions(opts discovery.URLValidationOptions) (string, error) {
+	if err := d.ValidateWithOptions(opts); err != nil {
+		return "", err
+	}
+	u, err := ValidateContinueURLWithOptions(d.ContinueURL, opts)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	if ver := strings.TrimSpace(d.ECVersion); ver != "" {
+		q.Set("ec_version", ver)
+	}
+	if delegates := normalizeDelegateList(d.Delegate); len(delegates) > 0 {
+		q.Set("ec_delegate", strings.Join(delegates, ","))
+	}
+	if len(d.DelegateConfig) > 0 {
+		rawCfg, mErr := json.Marshal(d.DelegateConfig)
+		if mErr != nil {
+			return "", fmt.Errorf("%w: encoding delegate_config: %w", ErrInvalidRequest, mErr)
+		}
+		q.Set("config.delegate", base64.RawURLEncoding.EncodeToString(rawCfg))
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+// ParseHandoffURL validates rawURL as a strict HTTPS continue_url and extracts
+// ECP ec_version, ec_delegate, and config.delegate / config parameters while
+// preserving all unrelated merchant query parameters on the returned
+// [EmbeddedHandoffDescriptor.ContinueURL].
+func ParseHandoffURL(rawURL string) (*EmbeddedHandoffDescriptor, error) {
+	return ParseHandoffURLWithOptions(rawURL, discovery.URLValidationOptions{})
+}
+
+// ParseHandoffURLWithOptions validates rawURL under opts and extracts ECP query
+// parameters into an [EmbeddedHandoffDescriptor].
+func ParseHandoffURLWithOptions(rawURL string, opts discovery.URLValidationOptions) (*EmbeddedHandoffDescriptor, error) {
+	u, err := ValidateContinueURLWithOptions(rawURL, opts)
+	if err != nil {
+		return nil, err
+	}
+	q := u.Query()
+	desc := &EmbeddedHandoffDescriptor{
+		ECVersion: strings.TrimSpace(q.Get("ec_version")),
+	}
+
+	if rawDelegates, ok := q["ec_delegate"]; ok {
+		var scopes []string
+		for _, entry := range rawDelegates {
+			for part := range strings.SplitSeq(entry, ",") {
+				trimmed := strings.TrimSpace(part)
+				if trimmed == "" {
+					continue
+				}
+				if strings.ContainsAny(trimmed, " \t\r\n") {
+					return nil, fmt.Errorf("%w: invalid ec_delegate value %q", ErrInvalidRequest, trimmed)
+				}
+				scopes = append(scopes, trimmed)
+			}
+		}
+		desc.Delegate = normalizeDelegateList(scopes)
+	}
+
+	usedTopConfig := false
+	if rawCfg := strings.TrimSpace(q.Get("config.delegate")); rawCfg != "" {
+		cfgMap, decErr := decodeDelegateConfigParam(rawCfg)
+		if decErr != nil {
+			return nil, fmt.Errorf("%w: config.delegate: %w", ErrInvalidRequest, decErr)
+		}
+		desc.DelegateConfig = cfgMap
+	} else if rawTopCfg := strings.TrimSpace(q.Get("config")); rawTopCfg != "" {
+		cfgMap, decErr := decodeDelegateConfigParam(rawTopCfg)
+		if decErr != nil {
+			return nil, fmt.Errorf("%w: config: %w", ErrInvalidRequest, decErr)
+		}
+		usedTopConfig = true
+		if nested, ok := cfgMap["delegate"].(map[string]any); ok {
+			desc.DelegateConfig = nested
+		} else {
+			desc.DelegateConfig = cfgMap
+		}
+	}
+
+	// Strip only ECP-owned query parameters while preserving merchant params.
+	q.Del("ec_version")
+	q.Del("ec_delegate")
+	q.Del("config.delegate")
+	if usedTopConfig {
+		q.Del("config")
+	}
+	u.RawQuery = q.Encode()
+	desc.ContinueURL = u.String()
+	if err := desc.ValidateWithOptions(opts); err != nil {
+		return nil, err
+	}
+	return desc, nil
+}
+
+func decodeDelegateConfigParam(raw string) (map[string]any, error) {
+	var data []byte
+	if strings.HasPrefix(raw, "{") {
+		data = []byte(raw)
+	} else {
+		var err error
+		data, err = base64.RawURLEncoding.Strict().DecodeString(raw)
+		if err != nil {
+			data, err = base64.URLEncoding.Strict().DecodeString(raw)
+			if err != nil {
+				return nil, fmt.Errorf("must be JSON object or base64url-encoded JSON object: %w", err)
+			}
+		}
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("expected JSON object")
+	}
+	var out map[string]any
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, fmt.Errorf("expected non-null JSON object")
+	}
+	return out, nil
+}
+
+func validateOriginStrict(origin string, opts discovery.URLValidationOptions) error {
+	trimmed := strings.TrimSpace(origin)
+	if trimmed == "" || trimmed != origin {
+		return fmt.Errorf("origin is empty or contains surrounding whitespace")
+	}
+	if strings.EqualFold(trimmed, "null") || trimmed == "*" || strings.Contains(trimmed, "*") {
+		return fmt.Errorf("wildcard or null origin %q is disallowed", origin)
+	}
+	if !strings.Contains(trimmed, "://") {
+		return fmt.Errorf("origin %q must include scheme (https://)", origin)
+	}
+	if strings.ContainsAny(trimmed, "?#") {
+		return fmt.Errorf("origin %q must not contain query or fragment", origin)
+	}
+	u, err := discovery.ValidateURLWithOptions(trimmed, opts)
+	if err != nil {
+		return err
+	}
+	if u.Path != "" || u.RawPath != "" || strings.HasSuffix(trimmed, "/") {
+		return fmt.Errorf("origin %q must not contain a path or trailing slash", origin)
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("origin %q must not contain query or fragment", origin)
+	}
+	if port := u.Port(); port != "" {
+		p, pErr := strconv.Atoi(port)
+		if pErr != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("origin %q has invalid port %q", origin, port)
+		}
+	}
+	return nil
+}
+
+func normalizeDelegateList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, s := range in {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func cloneAnyMap(m map[string]any) map[string]any {
+	if len(m) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return maps.Clone(m)
+	}
+	var cp map[string]any
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		return maps.Clone(m)
+	}
+	return cp
 }
 
 // TransportAdapter connects a discovered [schema.ServiceBinding] to a UCP [CommerceClient].
@@ -385,11 +626,18 @@ func (r *TransportRegistry) ResolveA2AWithOptions(ctx context.Context, profile *
 // [EmbeddedHandoffDescriptor] from binding and checkout when no custom adapter
 // is registered).
 func (r *TransportRegistry) ResolveEmbedded(ctx context.Context, profile *discovery.Profile, service string, checkout *schema.Checkout) (*EmbeddedHandoffDescriptor, error) {
+	return r.ResolveEmbeddedWithOptions(ctx, profile, service, checkout, discovery.URLValidationOptions{})
+}
+
+// ResolveEmbeddedWithOptions resolves the profile's embedded service binding
+// under opts and delegates to a registered [EmbeddedCheckoutAdapter] or builds
+// a validated default [EmbeddedHandoffDescriptor].
+func (r *TransportRegistry) ResolveEmbeddedWithOptions(ctx context.Context, profile *discovery.Profile, service string, checkout *schema.Checkout, opts discovery.URLValidationOptions) (*EmbeddedHandoffDescriptor, error) {
 	svc := service
 	if svc == "" {
 		svc = DefaultShoppingService
 	}
-	bindings, err := DiscoverServiceBindings(profile, svc)
+	bindings, err := DiscoverServiceBindingsWithOptions(profile, svc, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -416,42 +664,69 @@ func (r *TransportRegistry) ResolveEmbedded(ctx context.Context, profile *discov
 			return nil, err
 		}
 	} else {
-		desc, err = defaultEmbeddedHandoff(binding, checkout)
+		desc, err = defaultEmbeddedHandoff(profile, binding, checkout)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if err := desc.Validate(); err != nil {
+	if err := desc.ValidateWithOptions(opts); err != nil {
 		return nil, err
 	}
 	return desc, nil
 }
 
-func defaultEmbeddedHandoff(binding *schema.ServiceBinding, checkout *schema.Checkout) (*EmbeddedHandoffDescriptor, error) {
+func defaultEmbeddedHandoff(profile *discovery.Profile, binding *schema.ServiceBinding, checkout *schema.Checkout) (*EmbeddedHandoffDescriptor, error) {
 	continueURL := ""
 	var sessionID string
+	var checkoutVer string
 	if checkout != nil {
 		continueURL = checkout.ContinueURL
-		if checkout.UCP != nil && checkout.UCP.SessionID != "" {
-			sessionID = checkout.UCP.SessionID
+		if checkout.UCP != nil {
+			checkoutVer = checkout.UCP.Version
+			if checkout.UCP.SessionID != "" {
+				sessionID = checkout.UCP.SessionID
+			} else {
+				sessionID = checkout.ID
+			}
 		} else {
 			sessionID = checkout.ID
 		}
 	}
-	if continueURL == "" && binding != nil {
-		continueURL = binding.ContinueURL
+	var (
+		origins        []string
+		ecVersion      string
+		delegate       []string
+		delegateConfig map[string]any
+		bindingVer     string
+	)
+	if binding != nil {
 		if continueURL == "" {
-			continueURL = binding.Endpoint
+			continueURL = cmp.Or(binding.ContinueURL, binding.Endpoint)
+		}
+		origins = slices.Clone(binding.AllowedOrigins)
+		bindingVer = binding.Version
+		if len(bytes.TrimSpace(binding.Config)) > 0 {
+			cfg, err := schema.ParseEmbeddedBindingConfig(*binding)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+			}
+			ecVersion = cfg.ECVersion
+			delegate = slices.Clone(cfg.Delegate)
+			delegateConfig = cloneAnyMap(cfg.DelegateConfig)
 		}
 	}
-	var origins []string
-	if binding != nil {
-		origins = slices.Clone(binding.AllowedOrigins)
+	var profileVer string
+	if profile != nil {
+		profileVer = profile.UCP.Version
 	}
+	ecVersion = cmp.Or(strings.TrimSpace(ecVersion), strings.TrimSpace(checkoutVer), strings.TrimSpace(bindingVer), strings.TrimSpace(profileVer))
 	return &EmbeddedHandoffDescriptor{
 		ContinueURL:    continueURL,
 		AllowedOrigins: origins,
 		SessionID:      sessionID,
+		ECVersion:      ecVersion,
+		Delegate:       delegate,
+		DelegateConfig: delegateConfig,
 	}, nil
 }
 
@@ -477,6 +752,11 @@ func validateBindingWithOptions(service string, kind TransportKind, b *schema.Se
 	if b.ContinueURL != "" {
 		if _, err := ValidateContinueURLWithOptions(b.ContinueURL, opts); err != nil {
 			return fmt.Errorf("service %q (%s) continue_url: %w", service, kind, err)
+		}
+	}
+	for i, origin := range b.AllowedOrigins {
+		if err := validateOriginStrict(origin, opts); err != nil {
+			return fmt.Errorf("%w: service %q (%s) allowed_origins[%d]: %w", ErrInvalidRequest, service, kind, i, err)
 		}
 	}
 	return nil

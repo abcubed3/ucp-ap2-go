@@ -2480,3 +2480,75 @@ func (c stubVersionCodec) DecodeRequest(_ string, raw []byte, dst any) error {
 func (c stubVersionCodec) EncodeResponse(_ string, src any) ([]byte, error) {
 	return json.Marshal(src)
 }
+
+func TestEmbeddedHandoffDescriptorECPAndProfileBinding(t *testing.T) {
+	ctx := t.Context()
+
+	prof, err := BuildMerchantProfile(
+		"https://shop.merchant.example",
+		schema.SpecVersion,
+		Handlers{Checkout: &fullStubMerchant{}},
+		WithProfileRESTEndpoint("https://shop.merchant.example/ucp"),
+		WithProfileEmbeddedBinding(
+			"https://shop.merchant.example/embedded/checkout?store=us",
+			[]string{"https://host.platform.example"},
+			json.RawMessage(`{"ec_version":"2026-08-25","delegate":["payment.credential","buyer.address"],"delegate_config":{"threeds":true}}`),
+		),
+	)
+	if err != nil {
+		t.Fatalf("BuildMerchantProfile(embedded): %v", err)
+	}
+
+	reg := NewTransportRegistry()
+	desc, err := reg.ResolveEmbedded(ctx, prof, DefaultShoppingService, &schema.Checkout{
+		ID:          "chk_ecp_1",
+		Status:      "requires_escalation",
+		ContinueURL: "https://shop.merchant.example/embedded/checkout?session=chk_ecp_1",
+	})
+	if err != nil {
+		t.Fatalf("ResolveEmbedded: %v", err)
+	}
+	if desc.ECVersion != schema.SpecVersion {
+		t.Fatalf("desc.ECVersion = %q, want %q", desc.ECVersion, schema.SpecVersion)
+	}
+	if !slices.Equal(desc.Delegate, []string{"payment.credential", "buyer.address"}) {
+		t.Fatalf("desc.Delegate = %v", desc.Delegate)
+	}
+	if desc.DelegateConfig["threeds"] != true {
+		t.Fatalf("desc.DelegateConfig = %+v", desc.DelegateConfig)
+	}
+
+	builtURL, err := desc.BuildContinueURL()
+	if err != nil {
+		t.Fatalf("BuildContinueURL: %v", err)
+	}
+	parsed, err := ParseHandoffURL(builtURL)
+	if err != nil {
+		t.Fatalf("ParseHandoffURL: %v", err)
+	}
+	if parsed.ContinueURL != "https://shop.merchant.example/embedded/checkout?session=chk_ecp_1" {
+		t.Fatalf("parsed.ContinueURL = %q", parsed.ContinueURL)
+	}
+	if parsed.ECVersion != schema.SpecVersion || !slices.Equal(parsed.Delegate, desc.Delegate) {
+		t.Fatalf("parsed mismatch: %+v", parsed)
+	}
+
+	// Reject wildcard, null, userinfo, and path suffixes on AllowedOrigins.
+	for _, badOrigin := range []string{
+		"*",
+		"https://*.example.com",
+		"null",
+		"https://user@host.example",
+		"https://host.example/path",
+		"https://host.example/",
+		"host.example",
+	} {
+		bad := &EmbeddedHandoffDescriptor{
+			ContinueURL:    "https://shop.merchant.example/embedded",
+			AllowedOrigins: []string{badOrigin},
+		}
+		if err := bad.Validate(); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("Validate(badOrigin=%q) err = %v, want ErrInvalidRequest", badOrigin, err)
+		}
+	}
+}
