@@ -63,20 +63,30 @@ func benchmarkCheckoutJSON(withExtensions bool) []byte {
 	}
 	lineItems := []schema.LineItem{
 		{
-			ID:         "li_1",
-			ItemID:     "item_1",
-			Title:      "Single Origin Espresso",
-			Quantity:   2,
-			UnitPrice:  schema.Money{Amount: 1850, Currency: "USD"},
-			TotalPrice: schema.Money{Amount: 3700, Currency: "USD"},
+			ID: "li_1",
+			Item: schema.ItemRef{
+				ID:    "item_1",
+				Title: "Single Origin Espresso",
+				Price: 1850,
+			},
+			Quantity: 2,
+			Totals: []schema.Total{
+				{Type: "subtotal", Amount: 3700},
+				{Type: "total", Amount: 3700},
+			},
 		},
 		{
-			ID:         "li_2",
-			ItemID:     "item_2",
-			Title:      "Ceramic Pour-Over Dripper",
-			Quantity:   1,
-			UnitPrice:  schema.Money{Amount: 2400, Currency: "USD"},
-			TotalPrice: schema.Money{Amount: 2400, Currency: "USD"},
+			ID: "li_2",
+			Item: schema.ItemRef{
+				ID:    "item_2",
+				Title: "Ceramic Pour-Over Dripper",
+				Price: 2400,
+			},
+			Quantity: 1,
+			Totals: []schema.Total{
+				{Type: "subtotal", Amount: 2400},
+				{Type: "total", Amount: 2400},
+			},
 		},
 	}
 	totals := []schema.Total{

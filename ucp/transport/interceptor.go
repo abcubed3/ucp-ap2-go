@@ -1160,5 +1160,12 @@ func validateCheckoutContinueURLsWithOptions(chk *schema.Checkout, opts discover
 			}
 		}
 	}
+	for i := range chk.Actions {
+		if chk.Actions[i].ContinueURL != "" {
+			if _, err := ValidateContinueURLWithOptions(chk.Actions[i].ContinueURL, opts); err != nil {
+				return fmt.Errorf("actions[%d].continue_url: %w", i, err)
+			}
+		}
+	}
 	return nil
 }

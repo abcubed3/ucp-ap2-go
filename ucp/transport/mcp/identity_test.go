@@ -33,12 +33,10 @@ func (s *mcpIdentityCheckout) CreateCheckout(ctx context.Context, req *schema.Cr
 		Currency: req.Currency,
 		LineItems: []schema.LineItem{
 			{
-				ID:         "li_1",
-				ItemID:     "sku_1",
-				Title:      "Coffee",
-				Quantity:   1,
-				UnitPrice:  schema.Money{Amount: 1200, Currency: "USD"},
-				TotalPrice: schema.Money{Amount: 1200, Currency: "USD"},
+				ID:       "li_1",
+				Item:     schema.ItemRef{ID: "sku_1", Title: "Coffee", Price: 1200},
+				Quantity: 1,
+				Totals:   []schema.Total{{Type: "total", Amount: 1200}},
 			},
 		},
 		Totals: []schema.Total{{Type: "total", Amount: 1200}},
@@ -123,7 +121,7 @@ func TestMCPIdentityLinkingVerificationAndScopes(t *testing.T) {
 	reqBody := &schema.CreateCheckoutRequest{
 		Currency: "USD",
 		LineItems: []schema.LineItemInput{
-			{ItemID: "sku_1", Quantity: 1},
+			{Item: schema.ItemRefInput{ID: "sku_1"}, Quantity: 1},
 		},
 	}
 

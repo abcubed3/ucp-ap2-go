@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strings"
 
@@ -59,6 +60,8 @@ var (
 	emailPattern      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	panPattern        = regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`)
 	phonePattern      = regexp.MustCompile(`(?:\+\d{1,3}[\s.-]?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}|\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}|\b\d{10})\b`)
+	ipv4Pattern       = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	ipv6Pattern       = regexp.MustCompile(`(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}`)
 	urlUserinfoRegexp = regexp.MustCompile(`https?://[^/\s@]+@`)
 )
 
@@ -134,6 +137,21 @@ func SanitizeMessage(s string) string {
 		return m
 	})
 	s = phonePattern.ReplaceAllString(s, "[REDACTED]")
+	s = ipv4Pattern.ReplaceAllStringFunc(s, func(m string) string {
+		if addr, err := netip.ParseAddr(m); err == nil && addr.Is4() {
+			return "[REDACTED]"
+		}
+		return m
+	})
+	s = ipv6Pattern.ReplaceAllStringFunc(s, func(m string) string {
+		if m == "::" || strings.Count(m, ":") < 2 {
+			return m
+		}
+		if addr, err := netip.ParseAddr(m); err == nil && addr.Is6() {
+			return "[REDACTED]"
+		}
+		return m
+	})
 	return s
 }
 

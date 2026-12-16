@@ -73,7 +73,7 @@ func ExampleNewRESTProxyHandler() {
 		return
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/ucp/checkout-sessions", bytes.NewBufferString(`{"currency":"USD","line_items":[{"item_id":"sku_espresso","quantity":1}]}`))
+	req := httptest.NewRequest(http.MethodPost, "/ucp/checkout-sessions", bytes.NewBufferString(`{"currency":"USD","line_items":[{"item":{"id":"sku_espresso"},"quantity":1}]}`))
 	req.Header.Set("UCP-Agent", `profile="https://agent.example/.well-known/ucp", version="2026-08-25"`)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)

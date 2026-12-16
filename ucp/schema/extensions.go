@@ -58,6 +58,15 @@ func ParseIdentityLinkingConfig(entry CapabilityEntry) (*IdentityLinkingConfig, 
 	return &cfg, nil
 }
 
+// Standard UCP 2026-08-25 message presentation hints.
+const (
+	MessagePresentationInline     = "inline"
+	MessagePresentationDisclosure = "disclosure"
+)
+
+// Message is an alias for [CheckoutMessage], matching UCP's shared message primitive.
+type Message = CheckoutMessage
+
 // Error implements the error interface for RecoverableError without exposing buyer PII
 // (only structured code and severity are included; callers should format sanitized messages explicitly).
 func (e *RecoverableError) Error() string {

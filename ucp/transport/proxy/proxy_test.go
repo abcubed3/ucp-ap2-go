@@ -503,11 +503,11 @@ func TestRESTProxyTwoPodsNonGoBackendCrossVersionAP2AndRollback(t *testing.T) {
 
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/checkout-sessions":
-			writeWithDigestHeaders(http.StatusCreated, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Espresso","quantity":1,"unit_price":{"amount":3500,"currency":"USD"},"total_price":{"amount":3500,"currency":"USD"}}],"totals":[{"type":"total","amount":3500}],"messages":[{"type":"info","message":"Support contact: support@shop.example.com"}],"com.merchant.loyalty_tier":"platinum","custom_score":99.5}`)
+			writeWithDigestHeaders(http.StatusCreated, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"Espresso","price":3500},"quantity":1,"totals":[{"type":"total","amount":3500}]}],"totals":[{"type":"total","amount":3500}],"messages":[{"type":"info","message":"Support contact: support@shop.example.com"}],"com.merchant.loyalty_tier":"platinum","custom_score":99.5}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/checkout-sessions/chk_py_1":
-			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Espresso","quantity":1,"unit_price":{"amount":3500,"currency":"USD"},"total_price":{"amount":3500,"currency":"USD"}}],"totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum"}`)
+			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"Espresso","price":3500},"quantity":1,"totals":[{"type":"total","amount":3500}]}],"totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum"}`)
 		case r.Method == http.MethodPut && r.URL.Path == "/api/checkout-sessions/chk_py_1":
-			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Espresso","quantity":1,"unit_price":{"amount":3500,"currency":"USD"},"total_price":{"amount":3500,"currency":"USD"}}],"totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum","updated_flag":true}`)
+			writeWithDigestHeaders(http.StatusOK, `{"id":"chk_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"Espresso","price":3500},"quantity":1,"totals":[{"type":"total","amount":3500}]}],"totals":[{"type":"total","amount":3500}],"com.merchant.loyalty_tier":"platinum","updated_flag":true}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/checkout-sessions/chk_py_1/complete":
 			if fail502.Load() {
 				w.WriteHeader(http.StatusBadGateway)
@@ -645,7 +645,7 @@ func TestRESTProxyTwoPodsNonGoBackendCrossVersionAP2AndRollback(t *testing.T) {
 		{http.MethodGet, "/catalog/items/SKU-1", nil},
 		{http.MethodPost, "/locations/search", []byte(`{}`)},
 		{http.MethodGet, "/locations/loc_1", nil},
-		{http.MethodPost, "/carts", []byte(`{"currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}]}`)},
+		{http.MethodPost, "/carts", []byte(`{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}`)},
 	} {
 		r, _ := doSignedREST(podB, tc.method, tc.path, "https://agent-a.example/.well-known/ucp", schema.SpecVersion, "", "agent-a-k1", fx.agentAHTTPPriv, tc.body)
 		if r.StatusCode >= 300 {
@@ -654,7 +654,7 @@ func TestRESTProxyTwoPodsNonGoBackendCrossVersionAP2AndRollback(t *testing.T) {
 	}
 
 	// 3. Cross-pod CreateCheckout on Pod A (2026-08-25) -> verify "ucp" spliced, PII in messages scrubbed BEFORE signing, ap2.merchant_authorization valid, custom keys preserved, headers stripped.
-	createResp, createBody := doSignedREST(podA, http.MethodPost, "/checkout-sessions", "https://agent-a.example/.well-known/ucp", schema.SpecVersion, "idem_rest_create_1", "agent-a-k1", fx.agentAHTTPPriv, []byte(`{"currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}]}`))
+	createResp, createBody := doSignedREST(podA, http.MethodPost, "/checkout-sessions", "https://agent-a.example/.well-known/ucp", schema.SpecVersion, "idem_rest_create_1", "agent-a-k1", fx.agentAHTTPPriv, []byte(`{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}`))
 	if createResp.StatusCode != http.StatusCreated {
 		t.Fatalf("CreateCheckout status = %d, body = %s", createResp.StatusCode, createBody)
 	}
@@ -752,7 +752,7 @@ func TestRESTProxyTwoPodsNonGoBackendCrossVersionAP2AndRollback(t *testing.T) {
 	}
 
 	// Idempotent replay of CreateCheckout on Pod B hits IdempotencyStore without calling upstream.
-	replayCreateResp, replayCreateBody := doSignedREST(podB, http.MethodPost, "/checkout-sessions", "https://agent-a.example/.well-known/ucp", schema.SpecVersion, "idem_rest_create_1", "agent-a-k1", fx.agentAHTTPPriv, []byte(`{"currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}]}`))
+	replayCreateResp, replayCreateBody := doSignedREST(podB, http.MethodPost, "/checkout-sessions", "https://agent-a.example/.well-known/ucp", schema.SpecVersion, "idem_rest_create_1", "agent-a-k1", fx.agentAHTTPPriv, []byte(`{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}`))
 	if replayCreateResp.StatusCode != http.StatusCreated || !bytes.Equal(replayCreateBody, createBody) {
 		t.Fatalf("idempotent CreateCheckout replay mismatch: status=%d", replayCreateResp.StatusCode)
 	}
@@ -850,7 +850,7 @@ func TestMCPProxyTwoPodsJSONAndSessionStoreAndRollback(t *testing.T) {
 			}
 			switch params.Name {
 			case mcp.ToolCreateCheckout, mcp.ToolGetCheckout, mcp.ToolUpdateCheckout:
-				writeTool(`{"id":"chk_mcp_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Espresso","quantity":1,"unit_price":{"amount":4200,"currency":"USD"},"total_price":{"amount":4200,"currency":"USD"}}],"totals":[{"type":"total","amount":4200}],"com.merchant.mcp_tag":"vip"}`)
+				writeTool(`{"id":"chk_mcp_py_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"Espresso","price":4200},"quantity":1,"totals":[{"type":"total","amount":4200}]}],"totals":[{"type":"total","amount":4200}],"com.merchant.mcp_tag":"vip"}`)
 			case mcp.ToolCompleteCheckout:
 				if fail502.Load() {
 					w.WriteHeader(http.StatusBadGateway)
@@ -1200,7 +1200,7 @@ func TestMCPProxySSECheckoutFrameTransformAndUnbufferedGetStreaming(t *testing.T
 			case <-r.Context().Done():
 				return
 			}
-			_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"structuredContent\":{\"id\":\"chk_sse_1\",\"status\":\"ready_for_complete\",\"currency\":\"USD\",\"line_items\":[{\"id\":\"li_1\",\"item_id\":\"SKU-1\",\"title\":\"Espresso\",\"quantity\":1,\"unit_price\":{\"amount\":2900,\"currency\":\"USD\"},\"total_price\":{\"amount\":2900,\"currency\":\"USD\"}}],\"totals\":[{\"type\":\"total\",\"amount\":2900}],\"com.vendor.sse\":true}}}\n\n")
+			_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"structuredContent\":{\"id\":\"chk_sse_1\",\"status\":\"ready_for_complete\",\"currency\":\"USD\",\"line_items\":[{\"id\":\"li_1\",\"item\":{\"id\":\"SKU-1\",\"title\":\"Espresso\",\"price\":2900},\"quantity\":1,\"totals\":[{\"type\":\"total\",\"amount\":2900}]}],\"totals\":[{\"type\":\"total\",\"amount\":2900}],\"com.vendor.sse\":true}}}\n\n")
 			flusher.Flush()
 			return
 		}
@@ -2607,7 +2607,7 @@ func TestProxyCheckoutSessionStoreResolution(t *testing.T) {
 			switch {
 			case r.Method == http.MethodPost && r.URL.Path == "/checkout-sessions":
 				w.WriteHeader(http.StatusCreated)
-				_, _ = io.WriteString(w, `{"id":"chk_shared_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Espresso","quantity":1,"unit_price":{"amount":3500,"currency":"USD"},"total_price":{"amount":3500,"currency":"USD"}}],"totals":[{"type":"total","amount":3500}]}`)
+				_, _ = io.WriteString(w, `{"id":"chk_shared_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"Espresso","price":3500},"quantity":1,"totals":[{"type":"total","amount":3500}]}],"totals":[{"type":"total","amount":3500}]}`)
 			case r.Method == http.MethodPost && r.URL.Path == "/checkout-sessions/chk_shared_1/complete":
 				w.WriteHeader(http.StatusOK)
 				_, _ = io.WriteString(w, `{"id":"chk_shared_1","status":"completed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}],"order_id":"ord_shared_1","order":{"id":"ord_shared_1","checkout_id":"chk_shared_1","status":"confirmed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}]}}`)
@@ -2655,7 +2655,7 @@ func TestProxyCheckoutSessionStoreResolution(t *testing.T) {
 			t.Context(),
 			http.MethodPost,
 			"https://gateway.example/checkout-sessions",
-			strings.NewReader(`{"currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}]}`),
+			strings.NewReader(`{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}`),
 		)
 		createReq.Header.Set("Content-Type", "application/json")
 		createReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
@@ -2847,9 +2847,9 @@ func TestMCPProxyAll13UCPOperationsParity(t *testing.T) {
 			payload = `{"id":"loc_1","name":"Downtown Cafe","x_merchant_tag":"custom_val"}`
 		case transport.OpCreateCart, transport.OpGetCart, transport.OpUpdateCart, transport.OpCancelCart:
 			// Include a messages field with an email to verify non-checkout skips preScrubCheckoutMessages.
-			payload = `{"id":"cart_1","currency":"USD","line_items":[{"id":"li_1","item_id":"sku_1","title":"Espresso","quantity":1,"unit_price":{"amount":3500,"currency":"USD"},"total_price":{"amount":3500,"currency":"USD"}}],"totals":[{"type":"total","amount":3500}],"messages":[{"type":"info","message":"contact support@example.com"}],"x_merchant_tag":"custom_val"}`
+			payload = `{"id":"cart_1","currency":"USD","line_items":[{"id":"li_1","item":{"id":"sku_1","title":"Espresso","price":3500},"quantity":1,"totals":[{"type":"total","amount":3500}]}],"totals":[{"type":"total","amount":3500}],"messages":[{"type":"info","message":"contact support@example.com"}],"x_merchant_tag":"custom_val"}`
 		case transport.OpCreateCheckout, transport.OpGetCheckout, transport.OpUpdateCheckout, transport.OpCompleteCheckout, transport.OpCancelCheckout:
-			payload = `{"id":"chk_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"sku_1","title":"Espresso","quantity":1,"unit_price":{"amount":3500,"currency":"USD"},"total_price":{"amount":3500,"currency":"USD"}}],"totals":[{"type":"total","amount":3500}],"x_merchant_tag":"custom_val"}`
+			payload = `{"id":"chk_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"sku_1","title":"Espresso","price":3500},"quantity":1,"totals":[{"type":"total","amount":3500}]}],"totals":[{"type":"total","amount":3500}],"x_merchant_tag":"custom_val"}`
 		default:
 			payload = `{"custom_tool":"` + toolName + `","points":42}`
 		}
@@ -2925,13 +2925,13 @@ func TestMCPProxyAll13UCPOperationsParity(t *testing.T) {
 			{transport.OpLookupCatalogItem, `{"id":"sku_1"}`, "sku_1"},
 			{transport.OpSearchLocations, `{"query":"downtown"}`, ""},
 			{transport.OpLookupLocation, `{"id":"loc_1"}`, "loc_1"},
-			{transport.OpCreateCart, `{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]}`, ""},
+			{transport.OpCreateCart, `{"currency":"USD","line_items":[{"item":{"id":"sku_1"},"quantity":1}]}`, ""},
 			{transport.OpGetCart, `{"id":"cart_1"}`, "cart_1"},
-			{transport.OpUpdateCart, `{"id":"cart_1","cart":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":2}]}}`, "cart_1"},
+			{transport.OpUpdateCart, `{"id":"cart_1","cart":{"currency":"USD","line_items":[{"item":{"id":"sku_1"},"quantity":2}]}}`, "cart_1"},
 			{transport.OpCancelCart, `{"id":"cart_1"}`, "cart_1"},
-			{transport.OpCreateCheckout, `{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]}`, ""},
+			{transport.OpCreateCheckout, `{"currency":"USD","line_items":[{"item":{"id":"sku_1"},"quantity":1}]}`, ""},
 			{transport.OpGetCheckout, `{"id":"chk_1"}`, "chk_1"},
-			{transport.OpUpdateCheckout, `{"id":"chk_1","checkout":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":2}]}}`, "chk_1"},
+			{transport.OpUpdateCheckout, `{"id":"chk_1","checkout":{"currency":"USD","line_items":[{"item":{"id":"sku_1"},"quantity":2}]}}`, "chk_1"},
 			{transport.OpCompleteCheckout, `{"id":"chk_1"}`, "chk_1"},
 			{transport.OpCancelCheckout, `{"id":"chk_1"}`, "chk_1"},
 		}
@@ -3003,7 +3003,7 @@ func TestMCPProxyAll13UCPOperationsParity(t *testing.T) {
 		resetCalls()
 
 		// 1. create_cart with HTTP Idempotency-Key header.
-		createBody := `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_cart","arguments":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]}}}`
+		createBody := `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_cart","arguments":{"currency":"USD","line_items":[{"item":{"id":"sku_1"},"quantity":1}]}}}`
 		hdrs := map[string]string{
 			"UCP-Agent":       `profile="` + fullAgentURL + `"`,
 			"Idempotency-Key": "idem-create-cart-1",
@@ -3022,7 +3022,7 @@ func TestMCPProxyAll13UCPOperationsParity(t *testing.T) {
 
 		// 2. update_cart with arguments.meta.idempotency-key.
 		resetCalls()
-		updateBody := `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"update_cart","arguments":{"id":"cart_1","cart":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":2}]},"meta":{"ucp-agent":{"profile":"` + fullAgentURL + `"},"idempotency-key":"idem-update-cart-1"}}}}`
+		updateBody := `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"update_cart","arguments":{"id":"cart_1","cart":{"currency":"USD","line_items":[{"item":{"id":"sku_1"},"quantity":2}]},"meta":{"ucp-agent":{"profile":"` + fullAgentURL + `"},"idempotency-key":"idem-update-cart-1"}}}}`
 		u1 := postRPC(updateBody, nil)
 		u2 := postRPC(updateBody, nil)
 		if u1.Code != http.StatusOK || u2.Code != http.StatusOK {

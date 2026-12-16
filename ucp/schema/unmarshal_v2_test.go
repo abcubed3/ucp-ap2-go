@@ -111,11 +111,13 @@ func TestUnmarshalV2CaseInsensitiveFieldMatching(t *testing.T) {
 		"Line_Items": [
 			{
 				"ID": "li_1",
-				"ITEM_ID": "item_1",
-				"Title": "Tea",
+				"Item": {
+					"ID": "item_1",
+					"Title": "Tea",
+					"Price": 500
+				},
 				"Quantity": 1,
-				"Unit_Price": {"Amount": 500, "Currency": "GBP"},
-				"Total_Price": {"Amount": 500, "Currency": "GBP"}
+				"Totals": [{"Type": "total", "Amount": 500}]
 			}
 		],
 		"TOTALS": [{"Type": "total", "Amount": 500}]
@@ -136,7 +138,7 @@ func TestUnmarshalV2CaseInsensitiveFieldMatching(t *testing.T) {
 			if chk.ID != "chk_ci" || chk.Status != "ready_for_complete" || chk.Currency != "GBP" {
 				t.Fatalf("unexpected top-level fields: %+v", chk)
 			}
-			if len(chk.LineItems) != 1 || chk.LineItems[0].ID != "li_1" || chk.LineItems[0].ItemID != "item_1" {
+			if len(chk.LineItems) != 1 || chk.LineItems[0].ID != "li_1" || chk.LineItems[0].Item.ID != "item_1" {
 				t.Fatalf("unexpected LineItems: %+v", chk.LineItems)
 			}
 			if chk.Extensions != nil {
@@ -215,7 +217,7 @@ func TestUnmarshalV2DefensiveCloningOfExtensions(t *testing.T) {
 		{"encoding/json/v2", func(b []byte, v any) error { return jsonv2.Unmarshal(b, v) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			input := []byte(`{"id":"chk_clone","status":"incomplete","currency":"USD","line_items":[{"id":"li_1","item_id":"i1","title":"T","quantity":1,"unit_price":{"amount":100,"currency":"USD"},"total_price":{"amount":100,"currency":"USD"},"com.vendor.nested":{"secret":"keep"}}],"totals":[],"com.vendor.root":{"note":"original"}}`)
+			input := []byte(`{"id":"chk_clone","status":"incomplete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"i1","title":"T","price":100},"quantity":1,"totals":[{"type":"total","amount":100}],"com.vendor.nested":{"secret":"keep"}}],"totals":[],"com.vendor.root":{"note":"original"}}`)
 			var chk schema.Checkout
 			if err := tc.unmarshal(input, &chk); err != nil {
 				t.Fatalf("Unmarshal: %v", err)

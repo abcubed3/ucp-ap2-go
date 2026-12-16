@@ -1,5 +1,13 @@
 {
   "types": {
+    "Action": {
+      "extensible": true,
+      "properties": {
+        "config": {
+          "go_type": "json.RawMessage"
+        }
+      }
+    },
     "CapabilityEntry": {
       "extensible": true,
       "properties": {
@@ -25,13 +33,23 @@
       "raw_json": true
     },
     "CompleteCheckoutRequest": {
-      "extensible": true
+      "extensible": true,
+      "properties": {
+        "signals": {
+          "go_type": "map[string]json.RawMessage"
+        }
+      }
     },
     "CreateCartRequest": {
       "extensible": true
     },
     "CreateCheckoutRequest": {
-      "extensible": true
+      "extensible": true,
+      "properties": {
+        "signals": {
+          "go_type": "map[string]json.RawMessage"
+        }
+      }
     },
     "DiscountsExtension": {
       "extensible": true
@@ -39,7 +57,21 @@
     "Fulfillment": {
       "extensible": true
     },
+    "ItemRef": {
+      "extensible": true
+    },
+    "ItemRefInput": {
+      "extensible": true,
+      "properties": {
+        "price": {
+          "pointer": true
+        }
+      }
+    },
     "LineItem": {
+      "extensible": true
+    },
+    "LineItemInput": {
       "extensible": true
     },
     "Location": {
@@ -102,14 +134,6 @@
     "RecoverableError": {
       "extensible": true
     },
-    "RiskSignals": {
-      "extensible": true,
-      "properties": {
-        "session_risk_score": {
-          "pointer": true
-        }
-      }
-    },
     "ServiceBinding": {
       "properties": {
         "config": {
@@ -124,7 +148,12 @@
       "extensible": true
     },
     "UpdateCheckoutRequest": {
-      "extensible": true
+      "extensible": true,
+      "properties": {
+        "signals": {
+          "go_type": "map[string]json.RawMessage"
+        }
+      }
     }
   }
 }

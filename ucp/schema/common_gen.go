@@ -16,6 +16,87 @@ import (
 var patternMoneyCurrency = regexp.MustCompile("^[A-Z]{3}$")
 var patternPostalAddressCountry = regexp.MustCompile("^[A-Z]{2}$")
 
+// Action represents the UCP Action schema type.
+type Action struct {
+	ID          string                     `json:"id"`
+	Type        string                     `json:"type"`
+	Target      string                     `json:"target,omitzero"`
+	Config      json.RawMessage            `json:"config,omitzero"`
+	ContinueURL string                     `json:"continue_url,omitzero"`
+	Extensions  map[string]json.RawMessage `json:"-"`
+}
+
+var actionKnownKeys = map[string]struct{}{
+	"id":           {},
+	"type":         {},
+	"target":       {},
+	"config":       {},
+	"continue_url": {},
+}
+
+type actionAlias Action
+
+type actionUnmarshal struct {
+	actionAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v Action) MarshalJSON() ([]byte, error) {
+	type alias Action
+	return marshalWithExtensions(alias(v), v.Extensions, actionKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *Action) UnmarshalJSON(data []byte) error {
+	var a actionUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = Action(a.actionAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *Action) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a actionUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = Action(a.actionAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on Action.
+func (v *Action) Validate() error {
+	if v == nil {
+		return errors.New("Action: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.Type == "" {
+		errs = append(errs, errors.New("type: required"))
+	}
+	if v.ContinueURL != "" {
+		if err := validateStringFormat("continue_url", "uri", v.ContinueURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
 // AppliedDiscount represents the UCP AppliedDiscount schema type.
 type AppliedDiscount struct {
 	Code        string               `json:"code,omitzero"`
@@ -144,24 +225,183 @@ func (v *CapabilityEntry) Validate() error {
 	return nil
 }
 
+// ItemRef represents the UCP ItemRef schema type.
+type ItemRef struct {
+	ID         string                     `json:"id"`
+	Title      string                     `json:"title"`
+	Price      int64                      `json:"price"`
+	ImageURL   string                     `json:"image_url,omitzero"`
+	Extensions map[string]json.RawMessage `json:"-"`
+}
+
+var itemRefKnownKeys = map[string]struct{}{
+	"id":        {},
+	"title":     {},
+	"price":     {},
+	"image_url": {},
+}
+
+type itemRefAlias ItemRef
+
+type itemRefUnmarshal struct {
+	itemRefAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v ItemRef) MarshalJSON() ([]byte, error) {
+	type alias ItemRef
+	return marshalWithExtensions(alias(v), v.Extensions, itemRefKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *ItemRef) UnmarshalJSON(data []byte) error {
+	var a itemRefUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = ItemRef(a.itemRefAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *ItemRef) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a itemRefUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = ItemRef(a.itemRefAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on ItemRef.
+func (v *ItemRef) Validate() error {
+	if v == nil {
+		return errors.New("ItemRef: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.Title == "" {
+		errs = append(errs, errors.New("title: required"))
+	}
+	if v.Price < 0 {
+		errs = append(errs, fmt.Errorf("price: minimum is %d", 0))
+	}
+	if v.ImageURL != "" {
+		if err := validateStringFormat("image_url", "uri", v.ImageURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// ItemRefInput represents the UCP ItemRefInput schema type.
+type ItemRefInput struct {
+	ID         string                     `json:"id"`
+	Title      string                     `json:"title,omitzero"`
+	Price      *int64                     `json:"price,omitzero"`
+	ImageURL   string                     `json:"image_url,omitzero"`
+	Extensions map[string]json.RawMessage `json:"-"`
+}
+
+var itemRefInputKnownKeys = map[string]struct{}{
+	"id":        {},
+	"title":     {},
+	"price":     {},
+	"image_url": {},
+}
+
+type itemRefInputAlias ItemRefInput
+
+type itemRefInputUnmarshal struct {
+	itemRefInputAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v ItemRefInput) MarshalJSON() ([]byte, error) {
+	type alias ItemRefInput
+	return marshalWithExtensions(alias(v), v.Extensions, itemRefInputKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *ItemRefInput) UnmarshalJSON(data []byte) error {
+	var a itemRefInputUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = ItemRefInput(a.itemRefInputAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *ItemRefInput) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a itemRefInputUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = ItemRefInput(a.itemRefInputAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on ItemRefInput.
+func (v *ItemRefInput) Validate() error {
+	if v == nil {
+		return errors.New("ItemRefInput: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.Price != nil {
+		if *v.Price < 0 {
+			errs = append(errs, fmt.Errorf("price: minimum is %d", 0))
+		}
+	}
+	if v.ImageURL != "" {
+		if err := validateStringFormat("image_url", "uri", v.ImageURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
 // LineItem represents the UCP LineItem schema type.
 type LineItem struct {
 	ID         string                     `json:"id"`
-	ItemID     string                     `json:"item_id"`
-	Title      string                     `json:"title"`
+	Item       ItemRef                    `json:"item"`
 	Quantity   int64                      `json:"quantity"`
-	UnitPrice  Money                      `json:"unit_price"`
-	TotalPrice Money                      `json:"total_price"`
+	Totals     []Total                    `json:"totals"`
 	Extensions map[string]json.RawMessage `json:"-"`
 }
 
 var lineItemKnownKeys = map[string]struct{}{
-	"id":          {},
-	"item_id":     {},
-	"title":       {},
-	"quantity":    {},
-	"unit_price":  {},
-	"total_price": {},
+	"id":       {},
+	"item":     {},
+	"quantity": {},
+	"totals":   {},
 }
 
 type lineItemAlias LineItem
@@ -210,20 +450,19 @@ func (v *LineItem) Validate() error {
 	if v.ID == "" {
 		errs = append(errs, errors.New("id: required"))
 	}
-	if v.ItemID == "" {
-		errs = append(errs, errors.New("item_id: required"))
-	}
-	if v.Title == "" {
-		errs = append(errs, errors.New("title: required"))
+	if err := v.Item.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("item: %w", err))
 	}
 	if v.Quantity < 1 {
 		errs = append(errs, fmt.Errorf("quantity: minimum is %d", 1))
 	}
-	if err := v.UnitPrice.Validate(); err != nil {
-		errs = append(errs, fmt.Errorf("unit_price: %w", err))
+	if v.Totals == nil {
+		errs = append(errs, errors.New("totals: required"))
 	}
-	if err := v.TotalPrice.Validate(); err != nil {
-		errs = append(errs, fmt.Errorf("total_price: %w", err))
+	for i := range v.Totals {
+		if err := v.Totals[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("totals[%d]: %w", i, err))
+		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
@@ -236,10 +475,51 @@ func (v *LineItem) Validate() error {
 
 // LineItemInput represents the UCP LineItemInput schema type.
 type LineItemInput struct {
-	ItemID    string `json:"item_id"`
-	Quantity  int64  `json:"quantity"`
-	Title     string `json:"title,omitzero"`
-	UnitPrice *Money `json:"unit_price,omitzero"`
+	Item       ItemRefInput               `json:"item"`
+	Quantity   int64                      `json:"quantity"`
+	Extensions map[string]json.RawMessage `json:"-"`
+}
+
+var lineItemInputKnownKeys = map[string]struct{}{
+	"item":     {},
+	"quantity": {},
+}
+
+type lineItemInputAlias LineItemInput
+
+type lineItemInputUnmarshal struct {
+	lineItemInputAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v LineItemInput) MarshalJSON() ([]byte, error) {
+	type alias LineItemInput
+	return marshalWithExtensions(alias(v), v.Extensions, lineItemInputKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *LineItemInput) UnmarshalJSON(data []byte) error {
+	var a lineItemInputUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = LineItemInput(a.lineItemInputAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *LineItemInput) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a lineItemInputUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = LineItemInput(a.lineItemInputAlias)
+	v.Extensions = a.Extensions
+	return nil
 }
 
 // Validate checks schema constraints on LineItemInput.
@@ -248,16 +528,14 @@ func (v *LineItemInput) Validate() error {
 		return errors.New("LineItemInput: nil value")
 	}
 	var errs []error
-	if v.ItemID == "" {
-		errs = append(errs, errors.New("item_id: required"))
+	if err := v.Item.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("item: %w", err))
 	}
 	if v.Quantity < 1 {
 		errs = append(errs, fmt.Errorf("quantity: minimum is %d", 1))
 	}
-	if v.UnitPrice != nil {
-		if err := v.UnitPrice.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("unit_price: %w", err))
-		}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)

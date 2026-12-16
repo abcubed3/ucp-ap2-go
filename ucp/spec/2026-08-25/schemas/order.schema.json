@@ -52,23 +52,16 @@
         }
       }
     },
-    "LineItem": {
+    "ItemRef": {
       "type": "object",
       "additionalProperties": true,
       "required": [
         "id",
-        "item_id",
         "title",
-        "quantity",
-        "unit_price",
-        "total_price"
+        "price"
       ],
       "properties": {
         "id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "item_id": {
           "type": "string",
           "minLength": 1
         },
@@ -76,15 +69,42 @@
           "type": "string",
           "minLength": 1
         },
+        "price": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "image_url": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
+    "LineItem": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "item",
+        "quantity",
+        "totals"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "item": {
+          "$ref": "#/$defs/ItemRef"
+        },
         "quantity": {
           "type": "integer",
           "minimum": 1
         },
-        "unit_price": {
-          "$ref": "#/$defs/Money"
-        },
-        "total_price": {
-          "$ref": "#/$defs/Money"
+        "totals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Total"
+          }
         }
       }
     },

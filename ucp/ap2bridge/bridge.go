@@ -2254,10 +2254,19 @@ func extractLineItemSKUsFromSchema(items []schema.LineItem) []string {
 }
 
 func extractSingleLineItemSKUFromSchema(item schema.LineItem) (string, bool) {
-	if strings.TrimSpace(item.ItemID) == "" {
+	sku := strings.TrimSpace(item.Item.ID)
+	if sku == "" {
+		if rawSKU, ok := item.Item.Extensions["sku"]; ok && isNonNullJSON(rawSKU) {
+			var s string
+			if err := json.Unmarshal(rawSKU, &s); err != nil || strings.TrimSpace(s) == "" {
+				return "", false
+			}
+			sku = s
+		}
+	}
+	if sku == "" {
 		return "", false
 	}
-	sku := item.ItemID
 	if len(item.Extensions) == 0 {
 		return sku, true
 	}
@@ -2274,14 +2283,8 @@ func extractSingleLineItemSKUFromSchema(item schema.LineItem) (string, bool) {
 	if raw, ok := item.Extensions["sku"]; ok && !checkCandidate(raw) {
 		return "", false
 	}
-	if raw, ok := item.Extensions["item"]; ok && isNonNullJSON(raw) {
-		var itemObj map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &itemObj); err != nil || itemObj == nil {
-			return "", false
-		}
-		if rawID, hasID := itemObj["id"]; hasID && !checkCandidate(rawID) {
-			return "", false
-		}
+	if raw, ok := item.Extensions["item_id"]; ok && !checkCandidate(raw) {
+		return "", false
 	}
 	return sku, true
 }
@@ -2322,20 +2325,26 @@ func extractSingleLineItemSKU(rawItem json.RawMessage) (string, bool) {
 		candidates = append(candidates, s)
 		return true
 	}
-	if raw, ok := fields["sku"]; ok && !addCandidate(raw) {
-		return "", false
-	}
-	if raw, ok := fields["item_id"]; ok && !addCandidate(raw) {
-		return "", false
-	}
 	if raw, ok := fields["item"]; ok && isNonNullJSON(raw) {
 		var itemObj map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &itemObj); err != nil || itemObj == nil {
 			return "", false
 		}
-		if rawID, hasID := itemObj["id"]; hasID && !addCandidate(rawID) {
-			return "", false
+		if rawID, hasID := itemObj["id"]; hasID && isNonNullJSON(rawID) {
+			if !addCandidate(rawID) {
+				return "", false
+			}
+		} else if rawSKU, hasSKU := itemObj["sku"]; hasSKU && isNonNullJSON(rawSKU) {
+			if !addCandidate(rawSKU) {
+				return "", false
+			}
 		}
+	}
+	if raw, ok := fields["sku"]; ok && !addCandidate(raw) {
+		return "", false
+	}
+	if raw, ok := fields["item_id"]; ok && !addCandidate(raw) {
+		return "", false
 	}
 	if len(candidates) == 0 {
 		return "", false

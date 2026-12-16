@@ -11,7 +11,7 @@ func ExampleDefaultRegistry() {
 	err := reg.ValidateOperationRequest(
 		spec.BuiltinVersion20260825,
 		"create_checkout",
-		[]byte(`{"currency":"USD","line_items":[{"item_id":"sku_espresso","quantity":1}]}`),
+		[]byte(`{"currency":"USD","line_items":[{"item":{"id":"sku_espresso"},"quantity":1}]}`),
 	)
 
 	fmt.Printf("versions=%v valid=%v\n", reg.SupportedVersions(), err == nil)

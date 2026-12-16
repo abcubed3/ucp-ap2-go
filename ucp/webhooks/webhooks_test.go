@@ -72,9 +72,10 @@ func sampleOrderEvent(id string, at time.Time) webhooks.Event {
 			Status:     "confirmed",
 			Currency:   "USD",
 			LineItems: []schema.LineItem{{
-				ID: "li_1", ItemID: "sku_1", Title: "Espresso", Quantity: 1,
-				UnitPrice:  schema.Money{Amount: 1850, Currency: "USD"},
-				TotalPrice: schema.Money{Amount: 1850, Currency: "USD"},
+				ID:       "li_1",
+				Item:     schema.ItemRef{ID: "sku_1", Title: "Espresso", Price: 1850},
+				Quantity: 1,
+				Totals:   []schema.Total{{Type: "total", Amount: 1850}},
 			}},
 			Totals: []schema.Total{{Type: "total", Amount: 1850}},
 		},
@@ -706,10 +707,10 @@ type traceCtxKey struct{}
 
 type webhookTraceSpy struct {
 	telemetry.NopHook
-	mu       sync.Mutex
-	started  []string
-	ended    []telemetry.WebhookEvent
-	injected bool
+	mu        sync.Mutex
+	started   []string
+	ended     []telemetry.WebhookEvent
+	injected  bool
 	extracted bool
 }
 
@@ -1184,4 +1185,3 @@ func TestWebhookDeliveryWithQueryStringCoversAndRequiresQuery(t *testing.T) {
 		t.Fatalf("missing @query status = %d, want 400", respMissing.StatusCode)
 	}
 }
-

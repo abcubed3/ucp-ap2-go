@@ -94,8 +94,10 @@ func (m *stubMCPMerchant) CreateCart(ctx context.Context, req *schema.CreateCart
 		Status:   "active",
 		Currency: req.Currency,
 		LineItems: []schema.LineItem{{
-			ID: "li_1", ItemID: req.LineItems[0].ItemID, Title: "Beans", Quantity: req.LineItems[0].Quantity,
-			UnitPrice: schema.Money{Amount: 1850, Currency: req.Currency}, TotalPrice: schema.Money{Amount: 1850 * req.LineItems[0].Quantity, Currency: req.Currency},
+			ID:       "li_1",
+			Item:     schema.ItemRef{ID: req.LineItems[0].Item.ID, Title: "Beans", Price: 1850},
+			Quantity: req.LineItems[0].Quantity,
+			Totals:   []schema.Total{{Type: "total", Amount: 1850 * req.LineItems[0].Quantity}},
 		}},
 		Totals: []schema.Total{{Type: "total", Amount: 1850 * req.LineItems[0].Quantity}},
 	}
@@ -147,8 +149,10 @@ func (m *stubMCPMerchant) CreateCheckout(_ context.Context, req *schema.CreateCh
 		Status:   "ready_for_complete",
 		Currency: req.Currency,
 		LineItems: []schema.LineItem{{
-			ID: "li_1", ItemID: "sku_1", Title: "Beans", Quantity: 1,
-			UnitPrice: schema.Money{Amount: 1850, Currency: req.Currency}, TotalPrice: schema.Money{Amount: 1850, Currency: req.Currency},
+			ID:       "li_1",
+			Item:     schema.ItemRef{ID: "sku_1", Title: "Beans", Price: 1850},
+			Quantity: 1,
+			Totals:   []schema.Total{{Type: "total", Amount: 1850}},
 		}},
 		Totals: []schema.Total{{Type: "total", Amount: 1850}},
 	}
@@ -345,7 +349,7 @@ func TestMCPStreamableHTTPAllOperationsAndSessionLock(t *testing.T) {
 	idemCtx := transport.WithIdempotencyKey(t.Context(), "idem_mcp_cart_1")
 	cart, err := client.CreateCart(idemCtx, &schema.CreateCartRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "sku_1", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_1"}, Quantity: 1}},
 	})
 	if err != nil {
 		t.Fatalf("CreateCart: %v", err)
@@ -356,7 +360,7 @@ func TestMCPStreamableHTTPAllOperationsAndSessionLock(t *testing.T) {
 	if _, err := client.GetCart(t.Context(), cart.ID); err != nil {
 		t.Fatalf("GetCart: %v", err)
 	}
-	if _, err := client.UpdateCart(t.Context(), cart.ID, &schema.UpdateCartRequest{LineItems: []schema.LineItemInput{{ItemID: "sku_1", Quantity: 2}}}); err != nil {
+	if _, err := client.UpdateCart(t.Context(), cart.ID, &schema.UpdateCartRequest{LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_1"}, Quantity: 2}}}); err != nil {
 		t.Fatalf("UpdateCart: %v", err)
 	}
 	canceledCart, err := client.CancelCart(t.Context(), cart.ID)
@@ -2072,14 +2076,14 @@ func TestMCPServerRejectsConflictingAgentHeadersAndLegacyMetaOption(t *testing.T
 	}
 
 	// 3. Conflicting idempotency keys across arguments.meta and _meta.ucp -> rejected.
-	idemConflictBody := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_cart","arguments":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}],"meta":{"ucp-agent":{"profile":"https://agent-a.example/.well-known/ucp"},"idempotency-key":"idem-a"}},"_meta":{"ucp":{"idempotency_key":"idem-b"}}}}`
+	idemConflictBody := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_cart","arguments":{"currency":"USD","line_items":[{"item":{"id":"sku_1"},"quantity":1}],"meta":{"ucp-agent":{"profile":"https://agent-a.example/.well-known/ucp"},"idempotency-key":"idem-a"}},"_meta":{"ucp":{"idempotency_key":"idem-b"}}}}`
 	if r := postCall(legacyHandler, idemConflictBody, nil); r.Error == nil || r.Error.Code != mcp.CodeInvalidParams {
 		t.Fatalf("conflicting idempotency-key resp = %+v, want invalid params error", r)
 	}
 
 	// 4. Legacy-only params._meta.ucp (no UCP-Agent header, no arguments.meta):
 	// rejected in default strict mode, accepted when WithAcceptLegacyMeta(true).
-	legacyOnlyBody := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_cart","arguments":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]},"_meta":{"ucp":{"profile":"https://agent-a.example/.well-known/ucp","idempotency_key":"idem-legacy-1"}}}}`
+	legacyOnlyBody := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_cart","arguments":{"currency":"USD","line_items":[{"item":{"id":"sku_1"},"quantity":1}]},"_meta":{"ucp":{"profile":"https://agent-a.example/.well-known/ucp","idempotency_key":"idem-legacy-1"}}}}`
 	if r := postCall(strictHandler, legacyOnlyBody, nil); r.Error == nil {
 		t.Fatalf("strict mode should reject legacy-only _meta.ucp without UCP-Agent, got result=%s", r.Result)
 	}

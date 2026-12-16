@@ -98,3 +98,38 @@ func ToAP2PaymentInstrument(pi schema.PaymentInstrument) (mandate.PaymentInstrum
 	}
 	return out, nil
 }
+
+// ToAP2LineItem converts a UCP [schema.LineItem] and ISO-4217 checkout currency
+// into a validated AP2 [mandate.LineItem].
+func ToAP2LineItem(li schema.LineItem, currency string) (mandate.LineItem, error) {
+	out := mandate.LineItem{
+		SKU:      li.Item.ID,
+		Name:     li.Item.Title,
+		Quantity: li.Quantity,
+		UnitPrice: mandate.Money{
+			AmountMinor: li.Item.Price,
+			Currency:    currency,
+		},
+	}
+	if err := out.Validate(); err != nil {
+		return mandate.LineItem{}, err
+	}
+	return out, nil
+}
+
+// ToAP2LineItems converts UCP [schema.LineItem] entries and ISO-4217 checkout
+// currency into validated AP2 [mandate.LineItem] entries.
+func ToAP2LineItems(items []schema.LineItem, currency string) ([]mandate.LineItem, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	out := make([]mandate.LineItem, 0, len(items))
+	for i, li := range items {
+		converted, err := ToAP2LineItem(li, currency)
+		if err != nil {
+			return nil, fmt.Errorf("line_items[%d]: %w", i, err)
+		}
+		out = append(out, converted)
+	}
+	return out, nil
+}

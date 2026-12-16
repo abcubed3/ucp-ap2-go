@@ -25,6 +25,7 @@ type Cart struct {
 	LocationID string                     `json:"location_id,omitzero"`
 	Discounts  *DiscountsExtension        `json:"discounts,omitzero"`
 	Loyalty    *LoyaltyExtension          `json:"loyalty,omitzero"`
+	Actions    []Action                   `json:"actions,omitzero"`
 	ExpiresAt  string                     `json:"expires_at,omitzero"`
 	Extensions map[string]json.RawMessage `json:"-"`
 }
@@ -39,6 +40,7 @@ var cartKnownKeys = map[string]struct{}{
 	"location_id": {},
 	"discounts":   {},
 	"loyalty":     {},
+	"actions":     {},
 	"expires_at":  {},
 }
 
@@ -141,6 +143,11 @@ func (v *Cart) Validate() error {
 	if v.Loyalty != nil {
 		if err := v.Loyalty.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("loyalty: %w", err))
+		}
+	}
+	for i := range v.Actions {
+		if err := v.Actions[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("actions[%d]: %w", i, err))
 		}
 	}
 	if v.ExpiresAt != "" {

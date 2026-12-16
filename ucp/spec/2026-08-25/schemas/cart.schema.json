@@ -25,27 +25,71 @@
         }
       }
     },
-    "LineItemInput": {
+    "ItemRefInput": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": [
-        "item_id",
-        "quantity"
+        "id"
       ],
       "properties": {
-        "item_id": {
+        "id": {
           "type": "string",
           "minLength": 1
-        },
-        "quantity": {
-          "type": "integer",
-          "minimum": 1
         },
         "title": {
           "type": "string"
         },
-        "unit_price": {
-          "$ref": "#/$defs/Money"
+        "price": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "image_url": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
+    "ItemRef": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "title",
+        "price"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "price": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "image_url": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
+    "LineItemInput": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "item",
+        "quantity"
+      ],
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/ItemRefInput"
+        },
+        "quantity": {
+          "type": "integer",
+          "minimum": 1
         }
       }
     },
@@ -54,34 +98,53 @@
       "additionalProperties": true,
       "required": [
         "id",
-        "item_id",
-        "title",
+        "item",
         "quantity",
-        "unit_price",
-        "total_price"
+        "totals"
       ],
       "properties": {
         "id": {
           "type": "string",
           "minLength": 1
         },
-        "item_id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "title": {
-          "type": "string",
-          "minLength": 1
+        "item": {
+          "$ref": "#/$defs/ItemRef"
         },
         "quantity": {
           "type": "integer",
           "minimum": 1
         },
-        "unit_price": {
-          "$ref": "#/$defs/Money"
+        "totals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Total"
+          }
+        }
+      }
+    },
+    "Action": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "type"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
         },
-        "total_price": {
-          "$ref": "#/$defs/Money"
+        "type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string"
+        },
+        "config": {},
+        "continue_url": {
+          "type": "string",
+          "format": "uri"
         }
       }
     },
@@ -389,6 +452,12 @@
         },
         "loyalty": {
           "$ref": "#/$defs/LoyaltyExtension"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Action"
+          }
         },
         "expires_at": {
           "type": "string",

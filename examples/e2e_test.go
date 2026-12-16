@@ -545,7 +545,7 @@ func TestEndToEndProxyMCPSSEFrontingMerchant(t *testing.T) {
 		t.Fatalf("SSE MCP initialize = (%d, sid=%q)", initResp.StatusCode, sid)
 	}
 
-	createBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD","line_items":[{"item_id":"sku_espresso","quantity":2}]}}}`
+	createBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD","line_items":[{"item":{"id":"sku_espresso"},"quantity":2}]}}}`
 	sseResp := doSignedMCP(sid, true, createBody)
 	defer func() { _ = sseResp.Body.Close() }()
 	if sseResp.StatusCode != http.StatusOK {

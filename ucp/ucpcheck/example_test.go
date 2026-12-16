@@ -15,7 +15,7 @@ func ExampleNewMerchant() {
 
 	chk, err := merchant.CreateCheckout(context.Background(), &schema.CreateCheckoutRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "sku_espresso", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 1}},
 	})
 	if err != nil {
 		fmt.Println("checkout error:", err)

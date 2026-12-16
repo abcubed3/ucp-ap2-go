@@ -88,7 +88,7 @@
               "payment": {
                 "type": "object"
               },
-              "risk_signals": {
+              "signals": {
                 "type": "object"
               }
             },
@@ -195,7 +195,7 @@
               "payment": {
                 "type": "object"
               },
-              "risk_signals": {
+              "signals": {
                 "type": "object"
               }
             },
@@ -248,7 +248,7 @@
               "payment_data": {
                 "type": "object"
               },
-              "risk_signals": {
+              "signals": {
                 "type": "object"
               }
             },
@@ -338,7 +338,9 @@
         "currency": "USD",
         "line_items": [
           {
-            "item_id": "sku_espresso",
+            "item": {
+              "id": "sku_espresso"
+            },
             "quantity": 2
           }
         ],
@@ -358,13 +360,13 @@
     "result": {
       "content": [
         {
-          "text": "{\"ap2\":{\"merchant_authorization\":\"eyJhbGciOiJFUzI1NiIsImtpZCI6Im1lcmNoYW50LXZlY3Rvci1rMSJ9..AuqhKxSj7cedJJ2BT9Y1GPzz04vY3Suy6upVF_gEb44Jjnl8mze3Fw9xXCaRmXIsv0lE-LK9eYIyMkBDozt6yw\"},\"buyer\":{\"email\":\"ada@example.com\",\"first_name\":\"Ada\",\"last_name\":\"Lovelace\"},\"com.vendor.note\":{\"channel\":\"vector-fixture\"},\"currency\":\"USD\",\"discounts\":{\"applied\":[{\"allocations\":[{\"amount\":370,\"line_item_id\":\"li_1\",\"target\":\"line_item\"}],\"amount\":370,\"code\":\"SAVE10\",\"method\":\"across\",\"title\":\"10% Off Order\"}],\"codes\":[\"SAVE10\"]},\"expires_at\":\"2026-08-25T12:30:00Z\",\"id\":\"chk_vec_1\",\"line_items\":[{\"id\":\"li_1\",\"item_id\":\"sku_espresso\",\"quantity\":2,\"title\":\"Single Origin Espresso\",\"total_price\":{\"amount\":3700,\"currency\":\"USD\"},\"unit_price\":{\"amount\":1850,\"currency\":\"USD\"}}],\"loyalty\":{\"account\":{\"currency_value\":{\"amount\":5000,\"currency\":\"USD\"},\"member_id\":\"mem_42\",\"points_balance\":5000,\"program_id\":\"prog_gold\",\"tier\":\"gold\"},\"points_earned\":28,\"redemptions\":[{\"discount_amount\":{\"amount\":500,\"currency\":\"USD\"},\"points_to_redeem\":500,\"program_id\":\"prog_gold\",\"status\":\"applied\"}]},\"payment\":{\"handlers\":[{\"id\":\"card\",\"name\":\"com.example.card\",\"version\":\"1.0\"},{\"id\":\"ap2_mandate\",\"name\":\"dev.ucp.common.payment.ap2_mandate\",\"version\":\"2026-08-25\"}],\"selected_instrument_id\":\"card_1\"},\"status\":\"ready_for_complete\",\"totals\":[{\"amount\":3700,\"display_text\":\"Subtotal\",\"type\":\"subtotal\"},{\"amount\":-870,\"display_text\":\"Discounts \\u0026 Loyalty\",\"type\":\"discount\"},{\"amount\":2830,\"display_text\":\"Total\",\"type\":\"total\"}],\"ucp\":{\"capabilities\":{\"dev.ucp.common.loyalty\":[{\"extends\":[\"dev.ucp.shopping.checkout\"],\"spec\":\"https://ucp.dev/2026-08-25/specification/loyalty\",\"version\":\"2026-08-25\"}],\"dev.ucp.common.payment.ap2_mandate\":[{\"extends\":[\"dev.ucp.shopping.checkout\"],\"spec\":\"https://ucp.dev/2026-08-25/specification/ap2-mandate\",\"version\":\"2026-08-25\"}],\"dev.ucp.shopping.checkout\":[{\"spec\":\"https://ucp.dev/2026-08-25/specification/checkout\",\"version\":\"2026-08-25\"}],\"dev.ucp.shopping.discount\":[{\"extends\":[\"dev.ucp.shopping.checkout\"],\"spec\":\"https://ucp.dev/2026-08-25/specification/discount\",\"version\":\"2026-08-25\"}]},\"session_id\":\"chk_vec_1\",\"version\":\"2026-08-25\"}}",
+          "text": "{\"ap2\":{\"merchant_authorization\":\"eyJhbGciOiJFUzI1NiIsImtpZCI6Im1lcmNoYW50LXZlY3Rvci1rMSJ9..aPKN7vnpU2famBGB82Xdj2RXbdnjxANM7uYKc-lBoXUH0gAoZR3TGJq891zsEFxaRvo7veceslJStDuBWOJYYw\"},\"buyer\":{\"email\":\"ada@example.com\",\"first_name\":\"Ada\",\"last_name\":\"Lovelace\"},\"com.vendor.note\":{\"channel\":\"vector-fixture\"},\"currency\":\"USD\",\"discounts\":{\"applied\":[{\"allocations\":[{\"amount\":370,\"line_item_id\":\"li_1\",\"target\":\"line_item\"}],\"amount\":370,\"code\":\"SAVE10\",\"method\":\"across\",\"title\":\"10% Off Order\"}],\"codes\":[\"SAVE10\"]},\"expires_at\":\"2026-08-25T12:30:00Z\",\"id\":\"chk_vec_1\",\"line_items\":[{\"id\":\"li_1\",\"item\":{\"id\":\"sku_espresso\",\"image_url\":\"https://merchant.example/images/espresso.jpg\",\"price\":1850,\"title\":\"Single Origin Espresso\"},\"quantity\":2,\"totals\":[{\"amount\":3700,\"display_text\":\"Subtotal\",\"type\":\"subtotal\"},{\"amount\":3700,\"display_text\":\"Total\",\"type\":\"total\"}]}],\"loyalty\":{\"account\":{\"currency_value\":{\"amount\":5000,\"currency\":\"USD\"},\"member_id\":\"mem_42\",\"points_balance\":5000,\"program_id\":\"prog_gold\",\"tier\":\"gold\"},\"points_earned\":28,\"redemptions\":[{\"discount_amount\":{\"amount\":500,\"currency\":\"USD\"},\"points_to_redeem\":500,\"program_id\":\"prog_gold\",\"status\":\"applied\"}]},\"payment\":{\"handlers\":[{\"id\":\"card\",\"name\":\"com.example.card\",\"version\":\"1.0\"},{\"id\":\"ap2_mandate\",\"name\":\"dev.ucp.common.payment.ap2_mandate\",\"version\":\"2026-08-25\"}],\"selected_instrument_id\":\"card_1\"},\"status\":\"ready_for_complete\",\"totals\":[{\"amount\":3700,\"display_text\":\"Subtotal\",\"type\":\"subtotal\"},{\"amount\":-870,\"display_text\":\"Discounts \\u0026 Loyalty\",\"type\":\"discount\"},{\"amount\":2830,\"display_text\":\"Total\",\"type\":\"total\"}],\"ucp\":{\"capabilities\":{\"dev.ucp.common.loyalty\":[{\"extends\":[\"dev.ucp.shopping.checkout\"],\"spec\":\"https://ucp.dev/2026-08-25/specification/loyalty\",\"version\":\"2026-08-25\"}],\"dev.ucp.common.payment.ap2_mandate\":[{\"extends\":[\"dev.ucp.shopping.checkout\"],\"spec\":\"https://ucp.dev/2026-08-25/specification/ap2-mandate\",\"version\":\"2026-08-25\"}],\"dev.ucp.shopping.checkout\":[{\"spec\":\"https://ucp.dev/2026-08-25/specification/checkout\",\"version\":\"2026-08-25\"}],\"dev.ucp.shopping.discount\":[{\"extends\":[\"dev.ucp.shopping.checkout\"],\"spec\":\"https://ucp.dev/2026-08-25/specification/discount\",\"version\":\"2026-08-25\"}]},\"session_id\":\"chk_vec_1\",\"version\":\"2026-08-25\"}}",
           "type": "text"
         }
       ],
       "structuredContent": {
         "ap2": {
-          "merchant_authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6Im1lcmNoYW50LXZlY3Rvci1rMSJ9..AuqhKxSj7cedJJ2BT9Y1GPzz04vY3Suy6upVF_gEb44Jjnl8mze3Fw9xXCaRmXIsv0lE-LK9eYIyMkBDozt6yw"
+          "merchant_authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6Im1lcmNoYW50LXZlY3Rvci1rMSJ9..aPKN7vnpU2famBGB82Xdj2RXbdnjxANM7uYKc-lBoXUH0gAoZR3TGJq891zsEFxaRvo7veceslJStDuBWOJYYw"
         },
         "buyer": {
           "email": "ada@example.com",
@@ -400,17 +402,25 @@
         "line_items": [
           {
             "id": "li_1",
-            "item_id": "sku_espresso",
-            "quantity": 2,
-            "title": "Single Origin Espresso",
-            "total_price": {
-              "amount": 3700,
-              "currency": "USD"
+            "item": {
+              "id": "sku_espresso",
+              "image_url": "https://merchant.example/images/espresso.jpg",
+              "price": 1850,
+              "title": "Single Origin Espresso"
             },
-            "unit_price": {
-              "amount": 1850,
-              "currency": "USD"
-            }
+            "quantity": 2,
+            "totals": [
+              {
+                "amount": 3700,
+                "display_text": "Subtotal",
+                "type": "subtotal"
+              },
+              {
+                "amount": 3700,
+                "display_text": "Total",
+                "type": "total"
+              }
+            ]
           }
         ],
         "loyalty": {
@@ -461,7 +471,7 @@
           },
           {
             "amount": -870,
-            "display_text": "Discounts & Loyalty",
+            "display_text": "Discounts \u0026 Loyalty",
             "type": "discount"
           },
           {
@@ -980,7 +990,7 @@
               "payment": {
                 "type": "object"
               },
-              "risk_signals": {
+              "signals": {
                 "type": "object"
               }
             },
@@ -1087,7 +1097,7 @@
               "payment": {
                 "type": "object"
               },
-              "risk_signals": {
+              "signals": {
                 "type": "object"
               }
             },
@@ -1136,7 +1146,7 @@
               "payment_data": {
                 "type": "object"
               },
-              "risk_signals": {
+              "signals": {
                 "type": "object"
               }
             },

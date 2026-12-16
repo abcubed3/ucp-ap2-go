@@ -328,7 +328,7 @@ func BenchmarkValidateSessionOperation(b *testing.B) {
 	exts := []string{"dev.ucp.shopping.discount", "dev.ucp.common.loyalty"}
 	payload := []byte(`{
 		"currency": "USD",
-		"line_items": [{"item_id": "sku_1", "quantity": 1}],
+		"line_items": [{"item": {"id": "sku_1"}, "quantity": 1}],
 		"discounts": {"codes": ["SAVE10"]},
 		"dev.ucp.shopping.discount": {"codes": ["SAVE10"]},
 		"loyalty": {"account": {"program_id": "vip", "member_id": "mem_1"}}

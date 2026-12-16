@@ -22,6 +22,7 @@ type CatalogItem struct {
 	QuantityAvailable int64                      `json:"quantity_available,omitzero"`
 	ImageURL          string                     `json:"image_url,omitzero"`
 	LocationIDs       []string                   `json:"location_ids,omitzero"`
+	Actions           []Action                   `json:"actions,omitzero"`
 	Extensions        map[string]json.RawMessage `json:"-"`
 }
 
@@ -36,6 +37,7 @@ var catalogItemKnownKeys = map[string]struct{}{
 	"quantity_available": {},
 	"image_url":          {},
 	"location_ids":       {},
+	"actions":            {},
 }
 
 type catalogItemAlias CatalogItem
@@ -101,6 +103,11 @@ func (v *CatalogItem) Validate() error {
 	for i, elem := range v.LocationIDs {
 		if utf8.RuneCountInString(elem) < 1 {
 			errs = append(errs, fmt.Errorf("location_ids[%d]: minLength is %d", i, 1))
+		}
+	}
+	for i := range v.Actions {
+		if err := v.Actions[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("actions[%d]: %w", i, err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
@@ -194,6 +201,7 @@ type CatalogSearchResponse struct {
 	Items      []CatalogItem              `json:"items"`
 	NextCursor string                     `json:"next_cursor,omitzero"`
 	Total      int64                      `json:"total,omitzero"`
+	Actions    []Action                   `json:"actions,omitzero"`
 	Extensions map[string]json.RawMessage `json:"-"`
 }
 
@@ -202,6 +210,7 @@ var catalogSearchResponseKnownKeys = map[string]struct{}{
 	"items":       {},
 	"next_cursor": {},
 	"total":       {},
+	"actions":     {},
 }
 
 type catalogSearchResponseAlias CatalogSearchResponse
@@ -262,6 +271,11 @@ func (v *CatalogSearchResponse) Validate() error {
 	}
 	if v.Total < 0 {
 		errs = append(errs, fmt.Errorf("total: minimum is %d", 0))
+	}
+	for i := range v.Actions {
+		if err := v.Actions[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("actions[%d]: %w", i, err))
+		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)

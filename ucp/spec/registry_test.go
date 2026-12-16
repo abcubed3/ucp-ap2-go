@@ -249,7 +249,7 @@ func TestValidateAllThirteenOperationMappings(t *testing.T) {
 		},
 		{
 			op:          "create_cart",
-			validReqs:   []string{`{"currency":"USD","line_items":[{"item_id":"item_1","quantity":1}]}`},
+			validReqs:   []string{`{"currency":"USD","line_items":[{"item":{"id":"item_1"},"quantity":1}]}`},
 			invalidReqs: []string{`{}`, `{"currency":"USD","line_items":[]}`},
 			validResps:  []string{validCart},
 			invalidResp: []string{`{"id":"cart_1"}`},
@@ -263,8 +263,8 @@ func TestValidateAllThirteenOperationMappings(t *testing.T) {
 		},
 		{
 			op:          "update_cart",
-			validReqs:   []string{`{"line_items":[{"item_id":"item_1","quantity":2}]}`},
-			invalidReqs: []string{`{"line_items":[{"item_id":"item_1","quantity":0}]}`, `not-json`},
+			validReqs:   []string{`{"line_items":[{"item":{"id":"item_1"},"quantity":2}]}`},
+			invalidReqs: []string{`{"line_items":[{"item":{"id":"item_1"},"quantity":0}]}`, `not-json`},
 			validResps:  []string{validCart},
 			invalidResp: []string{`{"id":"cart_1"}`},
 		},
@@ -524,5 +524,85 @@ func TestValidateOrderOperationsAndCustomDeclarativeBundle(t *testing.T) {
 	}
 	if err := customReg.ValidateOperationResponse("2026-10-01", "create_subscription", []byte(`{"id":"sub_1","price":{"amount":999,"currency":"USD"}}`)); err != nil {
 		t.Fatalf("custom create_subscription valid response failed: %v", err)
+	}
+}
+
+func TestSignalsArbitraryReverseDNSKeysAndActionsValidation(t *testing.T) {
+	reg := spec.DefaultRegistry()
+	const ver = spec.BuiltinVersion20260825
+
+	createReq := []byte(`{
+		"currency": "USD",
+		"line_items": [{"item": {"id": "sku_espresso"}, "quantity": 2}],
+		"signals": {
+			"dev.ucp.buyer_ip": "203.0.113.10",
+			"dev.ucp.device_type": "mobile",
+			"com.vendor.custom_risk": {"score": 9, "tier": "low"},
+			"org.example.flags": ["fast_checkout", "trusted"]
+		}
+	}`)
+	if err := reg.ValidateOperationRequest(ver, "create_checkout", createReq); err != nil {
+		t.Fatalf("create_checkout with arbitrary reverse-DNS signals failed: %v", err)
+	}
+
+	updateReq := []byte(`{
+		"signals": {
+			"com.vendor.custom_risk": {"score": 15}
+		}
+	}`)
+	if err := reg.ValidateOperationRequest(ver, "update_checkout", updateReq); err != nil {
+		t.Fatalf("update_checkout with arbitrary reverse-DNS signals failed: %v", err)
+	}
+
+	completeReq := []byte(`{
+		"payment_data": {"handler_id": "card", "type": "card", "token": "tok_ok"},
+		"signals": {
+			"dev.ucp.buyer_ip": "2001:db8::1",
+			"com.vendor.custom_risk": true
+		}
+	}`)
+	if err := reg.ValidateOperationRequest(ver, "complete_checkout", completeReq); err != nil {
+		t.Fatalf("complete_checkout with arbitrary reverse-DNS signals failed: %v", err)
+	}
+
+	// Non-object signals must still be rejected.
+	if err := reg.ValidateOperationRequest(ver, "create_checkout", []byte(`{"currency":"USD","signals":["not-an-object"]}`)); err == nil {
+		t.Fatal("expected create_checkout with array signals to fail validation")
+	}
+
+	// Checkout response with nested line_items[].item, actions[], and messages[].presentation.
+	checkoutResp := []byte(`{
+		"id": "chk_1",
+		"status": "requires_escalation",
+		"currency": "USD",
+		"line_items": [{
+			"id": "li_1",
+			"item": {"id": "sku_espresso", "title": "Single Origin Espresso", "price": 1850, "image_url": "https://merchant.example/images/espresso.jpg"},
+			"quantity": 2,
+			"totals": [{"type": "subtotal", "amount": 3700}, {"type": "total", "amount": 3700}]
+		}],
+		"totals": [{"type": "total", "amount": 3700}],
+		"messages": [{
+			"type": "info",
+			"code": "fee_disclosure",
+			"presentation": "disclosure",
+			"message": "Includes local delivery fee.",
+			"path": "$.line_items[0]"
+		}],
+		"actions": [{
+			"id": "act_1",
+			"type": "dev.ucp.common.payment.three_ds_challenge",
+			"target": "$.payment",
+			"config": {"version": "2.2.0"},
+			"continue_url": "https://merchant.example/3ds/act_1"
+		}]
+	}`)
+	if err := reg.ValidateOperationResponse(ver, "create_checkout", checkoutResp); err != nil {
+		t.Fatalf("create_checkout response with nested item, messages, actions failed: %v", err)
+	}
+
+	// Legacy flat item_id without nested item must be rejected on 2026-08-25 requests.
+	if err := reg.ValidateOperationRequest(ver, "create_cart", []byte(`{"currency":"USD","line_items":[{"item_id":"sku_espresso","quantity":1}]}`)); err == nil {
+		t.Fatal("expected flat line_items[].item_id request to fail 2026-08-25 schema validation")
 	}
 }

@@ -70,7 +70,7 @@ func TestUCPCheckServerIdentityLinkingConformanceMode(t *testing.T) {
 	req := &schema.CreateCheckoutRequest{
 		Currency: "USD",
 		LineItems: []schema.LineItemInput{
-			{ItemID: "sku_espresso", Quantity: 1},
+			{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 1},
 		},
 	}
 

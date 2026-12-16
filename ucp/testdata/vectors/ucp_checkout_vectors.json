@@ -26,17 +26,25 @@
     "line_items": [
       {
         "id": "li_1",
-        "item_id": "sku_espresso",
-        "quantity": 2,
-        "title": "Single Origin Espresso",
-        "total_price": {
-          "amount": 3700,
-          "currency": "USD"
+        "item": {
+          "id": "sku_espresso",
+          "image_url": "https://merchant.example/images/espresso.jpg",
+          "price": 1850,
+          "title": "Single Origin Espresso"
         },
-        "unit_price": {
-          "amount": 1850,
-          "currency": "USD"
-        }
+        "quantity": 2,
+        "totals": [
+          {
+            "amount": 3700,
+            "display_text": "Subtotal",
+            "type": "subtotal"
+          },
+          {
+            "amount": 3700,
+            "display_text": "Total",
+            "type": "total"
+          }
+        ]
       }
     ],
     "location_id": "loc_nyc",
@@ -73,7 +81,7 @@
       },
       {
         "amount": -870,
-        "display_text": "Discounts & Loyalty",
+        "display_text": "Discounts \u0026 Loyalty",
         "type": "discount"
       },
       {
@@ -100,10 +108,10 @@
     "sku": "COF-ESP-001",
     "title": "Single Origin Espresso"
   },
-  "checkout_jcs_digest": "re1tk1WkH8H_WnQalRkvv-kbLHP1crJUOFT5WQ5KgpQ",
+  "checkout_jcs_digest": "rk65xj47TQaa8uDHv4Tdr4QWdleBK9e_EJVkmADBR9Y",
   "checkout_with_ap2": {
     "ap2": {
-      "merchant_authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6Im1lcmNoYW50LXZlY3Rvci1rMSJ9..AuqhKxSj7cedJJ2BT9Y1GPzz04vY3Suy6upVF_gEb44Jjnl8mze3Fw9xXCaRmXIsv0lE-LK9eYIyMkBDozt6yw"
+      "merchant_authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6Im1lcmNoYW50LXZlY3Rvci1rMSJ9..aPKN7vnpU2famBGB82Xdj2RXbdnjxANM7uYKc-lBoXUH0gAoZR3TGJq891zsEFxaRvo7veceslJStDuBWOJYYw"
     },
     "buyer": {
       "email": "ada@example.com",
@@ -139,17 +147,25 @@
     "line_items": [
       {
         "id": "li_1",
-        "item_id": "sku_espresso",
-        "quantity": 2,
-        "title": "Single Origin Espresso",
-        "total_price": {
-          "amount": 3700,
-          "currency": "USD"
+        "item": {
+          "id": "sku_espresso",
+          "image_url": "https://merchant.example/images/espresso.jpg",
+          "price": 1850,
+          "title": "Single Origin Espresso"
         },
-        "unit_price": {
-          "amount": 1850,
-          "currency": "USD"
-        }
+        "quantity": 2,
+        "totals": [
+          {
+            "amount": 3700,
+            "display_text": "Subtotal",
+            "type": "subtotal"
+          },
+          {
+            "amount": 3700,
+            "display_text": "Total",
+            "type": "total"
+          }
+        ]
       }
     ],
     "loyalty": {
@@ -200,7 +216,7 @@
       },
       {
         "amount": -870,
-        "display_text": "Discounts & Loyalty",
+        "display_text": "Discounts \u0026 Loyalty",
         "type": "discount"
       },
       {
@@ -272,13 +288,13 @@
   "discovery_profile": {
     "keys": [
       {
-        "alg": "",
+        "alg": "ES256",
         "crv": "P-256",
         "kid": "merchant-vector-k1",
         "kty": "EC",
         "use": "sig",
-        "x": "Pqg2b1zZYRjyIJAUwqD_WDMGkgsTATaZX5ay93-skxc",
-        "y": "sqbVjhrLw75Z71HrLhDrpZ1UJ5jRIhHnMDTVXgvwGOE"
+        "x": "4aKpM6ZY55plt9KfFH5hIZ_ESJnFF8oExHrKzUxE4Qg",
+        "y": "bX_GxIeO1YUEp4JVmT8lkCsOIoFj25GGjNS9Qd51yu4"
       }
     ],
     "ucp": {
@@ -444,13 +460,13 @@
     ]
   },
   "merchant_jwk": {
-    "alg": "",
+    "alg": "ES256",
     "crv": "P-256",
     "kid": "merchant-vector-k1",
     "kty": "EC",
     "use": "sig",
-    "x": "Pqg2b1zZYRjyIJAUwqD_WDMGkgsTATaZX5ay93-skxc",
-    "y": "sqbVjhrLw75Z71HrLhDrpZ1UJ5jRIhHnMDTVXgvwGOE"
+    "x": "4aKpM6ZY55plt9KfFH5hIZ_ESJnFF8oExHrKzUxE4Qg",
+    "y": "bX_GxIeO1YUEp4JVmT8lkCsOIoFj25GGjNS9Qd51yu4"
   },
   "recoverable_decline": {
     "code": "payment_declined",

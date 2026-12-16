@@ -637,7 +637,7 @@ func (r *Runner) prepareCart(ctx context.Context, client transport.CommerceClien
 		LocationID:    "loc_nyc",
 		DiscountCodes: slices.Clone(cfg.DiscountCodes),
 		LineItems: []schema.LineItemInput{
-			{ItemID: cfg.ItemID, Quantity: initialQty},
+			{Item: schema.ItemRefInput{ID: cfg.ItemID}, Quantity: initialQty},
 		},
 		Loyalty: &schema.LoyaltyExtension{
 			Account: &schema.LoyaltyAccount{
@@ -655,7 +655,7 @@ func (r *Runner) prepareCart(ctx context.Context, client transport.CommerceClien
 	}
 
 	updated, err := client.UpdateCart(ctx, cart.ID, &schema.UpdateCartRequest{
-		LineItems:     []schema.LineItemInput{{ItemID: cfg.ItemID, Quantity: cfg.Quantity}},
+		LineItems:     []schema.LineItemInput{{Item: schema.ItemRefInput{ID: cfg.ItemID}, Quantity: cfg.Quantity}},
 		DiscountCodes: slices.Clone(cfg.DiscountCodes),
 	})
 	if err != nil {
@@ -719,24 +719,14 @@ func (r *Runner) buildCompletionRequest(
 		NotBefore(nbf).
 		ExpiresAt(exp)
 	for _, li := range chk.LineItems {
-		sku := li.ItemID
-		if sku == "" && item != nil && item.SKU != "" {
-			sku = item.SKU
+		if li.Item.ID == "" && item != nil && item.SKU != "" {
+			li.Item.ID = item.SKU
 		}
-		unitMoney := li.UnitPrice
-		if unitMoney.Currency == "" {
-			unitMoney.Currency = chk.Currency
-		}
-		ap2Unit, err := ap2bridge.ToAP2Money(unitMoney)
+		ap2Item, err := ap2bridge.ToAP2LineItem(li, chk.Currency)
 		if err != nil {
-			return nil, "", "", fmt.Errorf("agent: converting line item price for %q: %w", sku, err)
+			return nil, "", "", fmt.Errorf("agent: converting line item %q: %w", li.Item.ID, err)
 		}
-		ccBuilder.AddLineItem(mandate.LineItem{
-			SKU:       sku,
-			Name:      li.Title,
-			Quantity:  li.Quantity,
-			UnitPrice: ap2Unit,
-		})
+		ccBuilder.AddLineItem(ap2Item)
 	}
 	cc, err := ccBuilder.Build()
 	if err != nil {

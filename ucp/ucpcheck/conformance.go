@@ -77,7 +77,7 @@ func RunConformanceSuite(t *testing.T, client transport.CommerceClient, profile 
 		LocationID:    "loc_nyc",
 		DiscountCodes: []string{"SAVE10"},
 		LineItems: []schema.LineItemInput{
-			{ItemID: "sku_espresso", Quantity: 2}, // 2 * 1850 = 3700
+			{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 2}, // 2 * 1850 = 3700
 		},
 		Loyalty: &schema.LoyaltyExtension{
 			Account: &schema.LoyaltyAccount{
@@ -98,7 +98,7 @@ func RunConformanceSuite(t *testing.T, client transport.CommerceClient, profile 
 	}
 	// Update cart quantity -> 4 * 1850 = 7400; SAVE10 = 740; Loyalty 500 -> total 6160.
 	updatedCart, err := client.UpdateCart(ctx, cart.ID, &schema.UpdateCartRequest{
-		LineItems:     []schema.LineItemInput{{ItemID: "sku_espresso", Quantity: 4}},
+		LineItems:     []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 4}},
 		DiscountCodes: []string{"SAVE10"},
 	})
 	if err != nil {
@@ -202,7 +202,7 @@ func RunConformanceSuite(t *testing.T, client transport.CommerceClient, profile 
 	// 8. Standalone cart and checkout cancellation lifecycle.
 	cartToCancel, err := client.CreateCart(ctx, &schema.CreateCartRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "sku_filters", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_filters"}, Quantity: 1}},
 	})
 	if err != nil {
 		t.Fatalf("CreateCart(cancel): %v", err)
@@ -214,7 +214,7 @@ func RunConformanceSuite(t *testing.T, client transport.CommerceClient, profile 
 
 	chkToCancel, err := client.CreateCheckout(ctx, &schema.CreateCheckoutRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "sku_filters", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_filters"}, Quantity: 1}},
 	})
 	if err != nil {
 		t.Fatalf("CreateCheckout(cancel): %v", err)
@@ -363,11 +363,14 @@ func AssertPartialCapabilityConformance(t *testing.T, profile *discovery.Profile
 		assertRESTRouteUnmounted(t, transport.OpLookupLocation, err)
 	}
 
+	probePrice := int64(1000)
 	probeItems := []schema.LineItemInput{{
-		ItemID:    "sku_probe",
-		Title:     "Probe Item",
-		Quantity:  1,
-		UnitPrice: &schema.Money{Amount: 1000, Currency: "USD"},
+		Item: schema.ItemRefInput{
+			ID:    "sku_probe",
+			Title: "Probe Item",
+			Price: &probePrice,
+		},
+		Quantity: 1,
 	}}
 
 	if hasCap(schema.CapabilityCartID) {

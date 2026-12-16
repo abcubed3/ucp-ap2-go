@@ -237,7 +237,7 @@ func TestSchemaDraft202012Conformance(t *testing.T) {
 
 	createCart := schema.CreateCartRequest{
 		Currency:      "USD",
-		LineItems:     []schema.LineItemInput{{ItemID: "item_1", Quantity: 2}},
+		LineItems:     []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "item_1"}, Quantity: 2}},
 		LocationID:    "loc_1",
 		DiscountCodes: []string{"SAVE10"},
 		Discounts:     discounts,
@@ -246,24 +246,30 @@ func TestSchemaDraft202012Conformance(t *testing.T) {
 	mustMarshalAndValidate(t, cartSchema, "CreateCartRequest", &createCart)
 
 	updateCart := schema.UpdateCartRequest{
-		LineItems: []schema.LineItemInput{{ItemID: "item_1", Quantity: 3}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "item_1"}, Quantity: 3}},
 		Discounts: discounts,
 	}
 	mustMarshalAndValidate(t, cartSchema, "UpdateCartRequest", &updateCart)
 
 	cart := schema.Cart{
-		UCP:    &schema.UCPMeta{Version: schema.SpecVersion, SessionID: "sess_1"},
-		ID:     "cart_1",
-		Status: "active",
+		UCP:      &schema.UCPMeta{Version: schema.SpecVersion, SessionID: "sess_1"},
+		ID:       "cart_1",
+		Status:   "active",
 		Currency: "USD",
 		LineItems: []schema.LineItem{
 			{
-				ID:         "li_1",
-				ItemID:     "item_1",
-				Title:      "Single Origin Espresso",
-				Quantity:   2,
-				UnitPrice:  schema.Money{Amount: 1850, Currency: "USD"},
-				TotalPrice: schema.Money{Amount: 3700, Currency: "USD"},
+				ID: "li_1",
+				Item: schema.ItemRef{
+					ID:       "item_1",
+					Title:    "Single Origin Espresso",
+					Price:    1850,
+					ImageURL: "https://shop.example.com/images/espresso.jpg",
+				},
+				Quantity: 2,
+				Totals: []schema.Total{
+					{Type: "subtotal", Amount: 3700},
+					{Type: "total", Amount: 3700},
+				},
 			},
 		},
 		Totals: []schema.Total{
@@ -274,28 +280,38 @@ func TestSchemaDraft202012Conformance(t *testing.T) {
 		LocationID: "loc_1",
 		Discounts:  discounts,
 		Loyalty:    loyalty,
+		Actions: []schema.Action{
+			{
+				ID:          "act_cart_1",
+				Type:        "dev.ucp.shopping.cart.verify_age",
+				Target:      "$.line_items[0]",
+				Config:      json.RawMessage(`{"min_age":21}`),
+				ContinueURL: "https://shop.example.com/verify",
+			},
+		},
 	}
 	mustMarshalAndValidate(t, cartSchema, "", &cart)
 
-	riskScore := int64(12)
-	risk := &schema.RiskSignals{
-		IPAddress:        "203.0.113.10",
-		UserAgent:        "ucp-agent/1.0",
-		DeviceID:         "dev_99",
-		SessionRiskScore: &riskScore,
-		AgentAttested:    true,
+	signals := map[string]json.RawMessage{}
+	if err := schema.SetSignal(&signals, schema.SignalBuyerIPKey, "203.0.113.10"); err != nil {
+		t.Fatalf("SetSignal(buyer_ip): %v", err)
 	}
-	mustMarshalAndValidate(t, checkoutSchema, "RiskSignals", risk)
+	if err := schema.SetSignal(&signals, schema.SignalDeviceTypeKey, "desktop"); err != nil {
+		t.Fatalf("SetSignal(device_type): %v", err)
+	}
+	if err := schema.SetSignal(&signals, "com.vendor.custom_risk", map[string]any{"score": 12}); err != nil {
+		t.Fatalf("SetSignal(custom_risk): %v", err)
+	}
 
 	createChk := schema.CreateCheckoutRequest{
 		CartID:      "cart_1",
 		Currency:    "USD",
-		LineItems:   []schema.LineItemInput{{ItemID: "item_1", Quantity: 2}},
+		LineItems:   []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "item_1"}, Quantity: 2}},
 		Buyer:       &schema.Buyer{FirstName: "Ada", LastName: "Lovelace", Email: "ada@example.com"},
 		Fulfillment: fulfillment,
 		Discounts:   discounts,
 		Loyalty:     loyalty,
-		RiskSignals: risk,
+		Signals:     signals,
 	}
 	mustMarshalAndValidate(t, checkoutSchema, "CreateCheckoutRequest", &createChk)
 
@@ -303,6 +319,7 @@ func TestSchemaDraft202012Conformance(t *testing.T) {
 		Fulfillment: fulfillment,
 		Discounts:   discounts,
 		Loyalty:     loyalty,
+		Signals:     signals,
 	}
 	mustMarshalAndValidate(t, checkoutSchema, "UpdateCheckoutRequest", &updateChk)
 
@@ -313,7 +330,7 @@ func TestSchemaDraft202012Conformance(t *testing.T) {
 			Type:      "ap2_mandate",
 			Token:     "tok_123",
 		},
-		RiskSignals: risk,
+		Signals: signals,
 	}
 	mustMarshalAndValidate(t, checkoutSchema, "CompleteCheckoutRequest", &completeChk)
 
@@ -388,11 +405,13 @@ func TestExtensionsUnknownKeysPreserved(t *testing.T) {
 		"currency": "USD",
 		"line_items": [{
 			"id": "li_1",
-			"item_id": "sku_1",
-			"title": "Widget",
+			"item": {
+				"id": "sku_1",
+				"title": "Widget",
+				"price": 2500
+			},
 			"quantity": 1,
-			"unit_price": {"amount": 2500, "currency": "USD"},
-			"total_price": {"amount": 2500, "currency": "USD"},
+			"totals": [{"type": "total", "amount": 2500}],
 			"com.vendor.gift_wrap": true
 		}],
 		"totals": [{"type": "total", "amount": 2500}],
@@ -465,12 +484,10 @@ func TestValidateKnownExtensionsInExtensionsMap(t *testing.T) {
 			Status:   "ready_for_complete",
 			Currency: "USD",
 			LineItems: []schema.LineItem{{
-				ID:         "li_1",
-				ItemID:     "sku_1",
-				Title:      "Widget",
-				Quantity:   1,
-				UnitPrice:  schema.Money{Amount: 1000, Currency: "USD"},
-				TotalPrice: schema.Money{Amount: 1000, Currency: "USD"},
+				ID:       "li_1",
+				Item:     schema.ItemRef{ID: "sku_1", Title: "Widget", Price: 1000},
+				Quantity: 1,
+				Totals:   []schema.Total{{Type: "total", Amount: 1000}},
 			}},
 			Totals: []schema.Total{{Type: "total", Amount: 1000}},
 		}
@@ -763,23 +780,23 @@ func TestExtensionsAndCodecEdgeCases(t *testing.T) {
 	}
 
 	// marshalWithExtensions error and edge cases (whitespace extension, known key ignored, empty base `{}`).
-	rs := schema.RiskSignals{
+	reqEmpty := schema.CompleteCheckoutRequest{
 		Extensions: map[string]json.RawMessage{
-			"ip_address": json.RawMessage(`"1.2.3.4"`), // known key skipped
-			"empty":      json.RawMessage("   "),       // whitespace skipped
-			"com.a":      json.RawMessage(`1`),
-			"com.b":      json.RawMessage(`2`),
+			"signals": json.RawMessage(`{}`),  // known key skipped
+			"empty":   json.RawMessage("   "), // whitespace skipped
+			"com.a":   json.RawMessage(`1`),
+			"com.b":   json.RawMessage(`2`),
 		},
 	}
-	b, err := json.Marshal(rs)
+	b, err := json.Marshal(reqEmpty)
 	if err != nil {
-		t.Fatalf("Marshal RiskSignals with extensions: %v", err)
+		t.Fatalf("Marshal CompleteCheckoutRequest with extensions: %v", err)
 	}
 	if string(b) != `{"com.a":1,"com.b":2}` {
-		t.Fatalf("RiskSignals JSON = %s, want {\"com.a\":1,\"com.b\":2}", b)
+		t.Fatalf("CompleteCheckoutRequest JSON = %s, want {\"com.a\":1,\"com.b\":2}", b)
 	}
-	rsBad := schema.RiskSignals{Extensions: map[string]json.RawMessage{"com.bad": json.RawMessage(`{bad`)}}
-	if _, err := json.Marshal(rsBad); err == nil {
+	reqBad := schema.CompleteCheckoutRequest{Extensions: map[string]json.RawMessage{"com.bad": json.RawMessage(`{bad`)}}
+	if _, err := json.Marshal(reqBad); err == nil {
 		t.Fatal("expected Marshal error for invalid JSON in Extensions")
 	}
 
@@ -920,8 +937,11 @@ func TestAllSchemaTypesJSONRoundTripAndErrors(t *testing.T) {
 		{"Checkout", func() any { return &schema.Checkout{} }},
 		{"CompleteCheckoutRequest", func() any { return &schema.CompleteCheckoutRequest{} }},
 		{"CreateCheckoutRequest", func() any { return &schema.CreateCheckoutRequest{} }},
+		{"Action", func() any { return &schema.Action{} }},
+		{"ItemRef", func() any { return &schema.ItemRef{} }},
+		{"ItemRefInput", func() any { return &schema.ItemRefInput{} }},
+		{"LineItemInput", func() any { return &schema.LineItemInput{} }},
 		{"PaymentInstrument", func() any { return &schema.PaymentInstrument{} }},
-		{"RiskSignals", func() any { return &schema.RiskSignals{} }},
 		{"UpdateCheckoutRequest", func() any { return &schema.UpdateCheckoutRequest{} }},
 		{"CapabilityEntry", func() any { return &schema.CapabilityEntry{} }},
 		{"LineItem", func() any { return &schema.LineItem{} }},
@@ -977,9 +997,11 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 		(*schema.CheckoutMessage)(nil),
 		(*schema.CompleteCheckoutRequest)(nil),
 		(*schema.CreateCheckoutRequest)(nil),
+		(*schema.Action)(nil),
+		(*schema.ItemRef)(nil),
+		(*schema.ItemRefInput)(nil),
 		(*schema.PaymentBlock)(nil),
 		(*schema.PaymentInstrument)(nil),
-		(*schema.RiskSignals)(nil),
 		(*schema.UpdateCheckoutRequest)(nil),
 		(*schema.AppliedDiscount)(nil),
 		(*schema.CapabilityEntry)(nil),
@@ -1021,14 +1043,13 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 	badMoney := schema.Money{Amount: -1, Currency: "us"}
 	badMoney2 := schema.Money{Amount: 0, Currency: "USDD"}
 	badLineItem := schema.LineItem{}
-	badLineItemIn := schema.LineItemInput{UnitPrice: &badMoney}
+	badLineItemIn := schema.LineItemInput{Item: schema.ItemRefInput{Price: ptrInt64(-1)}, Extensions: badExt}
 	badTotal := schema.Total{Type: "bogus"}
 	badUCP := schema.UCPMeta{Capabilities: map[string][]schema.CapabilityEntry{"x": {{}}}, MapOrder: map[string][]string{"services": {""}}, Extensions: badExt}
 	badDisc := &schema.DiscountsExtension{Codes: []string{""}, Applied: []schema.AppliedDiscount{{Amount: -1, Method: "bad", Allocations: []schema.DiscountAllocation{{Target: "bad", Amount: -1}}}}}
 	badLoy := &schema.LoyaltyExtension{PointsEarned: -1, Account: &schema.LoyaltyAccount{PointsBalance: -1, CurrencyValue: &badMoney}, Redemptions: []schema.LoyaltyRedemption{{Status: "bad", DiscountAmount: &badMoney}}}
 	badFul := &schema.Fulfillment{Methods: []string{"teleport"}, Options: []schema.FulfillmentOption{{Cost: badMoney}}, Destination: &schema.PostalAddress{Country: "U"}, Extensions: badExt}
-	badRisk := &schema.RiskSignals{SessionRiskScore: ptrInt64(-1), Extensions: badExt}
-	badRiskHi := &schema.RiskSignals{SessionRiskScore: ptrInt64(101)}
+	badAction := schema.Action{ContinueURL: "not-a-uri", Extensions: badExt}
 	badPay := &schema.PaymentBlock{Handlers: []schema.PaymentHandlerRef{{}}, Instruments: []schema.PaymentInstrument{{Extensions: badExt}}}
 	badOrder := &schema.Order{UCP: &badUCP, Status: "bad", Currency: "U", LineItems: []schema.LineItem{badLineItem}, Totals: []schema.Total{badTotal}, Fulfillment: badFul, Discounts: badDisc, Loyalty: badLoy, Extensions: badExt}
 
@@ -1036,6 +1057,9 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 		name string
 		v    interface{ Validate() error }
 	}{
+		{"Action empty/bad", &badAction},
+		{"ItemRef empty/bad", &schema.ItemRef{Price: -1, ImageURL: "not-a-uri", Extensions: badExt}},
+		{"ItemRefInput empty/bad", &schema.ItemRefInput{Price: ptrInt64(-1), ImageURL: "not-a-uri", Extensions: badExt}},
 		{"Money empty/bad", &badMoney},
 		{"Money maxLen", &badMoney2},
 		{"Money required", &schema.Money{}},
@@ -1045,7 +1069,7 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 		{"Total empty", &schema.Total{}},
 		{"Total bad enum", &badTotal},
 		{"LineItemInput", &badLineItemIn},
-		{"LineItem", &schema.LineItem{UnitPrice: badMoney, TotalPrice: badMoney, Extensions: badExt}},
+		{"LineItem", &schema.LineItem{Item: schema.ItemRef{Price: -1}, Totals: []schema.Total{badTotal}, Extensions: badExt}},
 		{"CapabilityEntry empty", &schema.CapabilityEntry{Extends: []string{"ab"}, Extensions: badExt}},
 		{"CapabilityEntry bad spec", &schema.CapabilityEntry{Version: "1", Spec: "not-a-uri"}},
 		{"UCPMeta", &badUCP},
@@ -1056,10 +1080,10 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 		{"RecoverableError bad severity", &schema.RecoverableError{Code: "c", Severity: "fatal", Message: "m"}},
 		{"Fulfillment", badFul},
 		{"FulfillmentOption", &schema.FulfillmentOption{Cost: badMoney}},
-		{"CatalogItem", &schema.CatalogItem{Price: badMoney, QuantityAvailable: -1, LocationIDs: []string{""}, Extensions: badExt}},
+		{"CatalogItem", &schema.CatalogItem{Price: badMoney, QuantityAvailable: -1, LocationIDs: []string{""}, Actions: []schema.Action{badAction}, Extensions: badExt}},
 		{"CatalogSearchRequest low", &schema.CatalogSearchRequest{Limit: -1, Extensions: badExt}},
 		{"CatalogSearchRequest high", &schema.CatalogSearchRequest{Limit: 101}},
-		{"CatalogSearchResponse", &schema.CatalogSearchResponse{UCP: &badUCP, Items: []schema.CatalogItem{{}}, Total: -1, Extensions: badExt}},
+		{"CatalogSearchResponse", &schema.CatalogSearchResponse{UCP: &badUCP, Items: []schema.CatalogItem{{}}, Total: -1, Actions: []schema.Action{badAction}, Extensions: badExt}},
 		{"Location", &schema.Location{Address: schema.PostalAddress{Country: "12"}, Extensions: badExt}},
 		{"LocationSearchRequest low", &schema.LocationSearchRequest{Country: "U", Latitude: ptrFloat64(-91), Longitude: ptrFloat64(-181), RadiusMeters: -1, Limit: -1, Extensions: badExt}},
 		{"LocationSearchRequest high", &schema.LocationSearchRequest{Country: "USA", Latitude: ptrFloat64(91), Longitude: ptrFloat64(181), Limit: 101}},
@@ -1067,7 +1091,7 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 		{"LoyaltyAccount", &schema.LoyaltyAccount{PointsBalance: -1, CurrencyValue: &badMoney, Extensions: badExt}},
 		{"LoyaltyExtension", &schema.LoyaltyExtension{Account: &schema.LoyaltyAccount{}, Redemptions: []schema.LoyaltyRedemption{{}}, PointsEarned: -1, Extensions: badExt}},
 		{"LoyaltyRedemption", &schema.LoyaltyRedemption{DiscountAmount: &badMoney, Status: "bad", Extensions: badExt}},
-		{"Cart empty", &schema.Cart{UCP: &badUCP, LineItems: []schema.LineItem{badLineItem}, Totals: []schema.Total{badTotal}, Discounts: badDisc, Loyalty: badLoy, Extensions: badExt}},
+		{"Cart empty", &schema.Cart{UCP: &badUCP, LineItems: []schema.LineItem{badLineItem}, Totals: []schema.Total{badTotal}, Discounts: badDisc, Loyalty: badLoy, Actions: []schema.Action{badAction}, Extensions: badExt}},
 		{"Cart bad currency/status", &schema.Cart{ID: "c", Status: "bad", Currency: "US"}},
 		{"Cart long currency", &schema.Cart{ID: "c", Status: "active", Currency: "USDD"}},
 		{"CreateCartRequest empty", &schema.CreateCartRequest{DiscountCodes: []string{""}, Discounts: badDisc, Loyalty: badLoy, Extensions: badExt}},
@@ -1075,14 +1099,13 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 		{"CreateCartRequest long currency", &schema.CreateCartRequest{Currency: "USDD"}},
 		{"UpdateCartRequest", &schema.UpdateCartRequest{LineItems: []schema.LineItemInput{badLineItemIn}, DiscountCodes: []string{""}, Discounts: badDisc, Loyalty: badLoy, Extensions: badExt}},
 		{"CheckoutMessage empty", &schema.CheckoutMessage{}},
-		{"CheckoutMessage bad enums", &schema.CheckoutMessage{Type: "bad", Code: "c", Severity: "bad", Message: "m"}},
-		{"CompleteCheckoutRequest", &schema.CompleteCheckoutRequest{PaymentData: &schema.PaymentInstrument{}, RiskSignals: badRisk, Extensions: badExt}},
-		{"CreateCheckoutRequest empty", &schema.CreateCheckoutRequest{LineItems: []schema.LineItemInput{badLineItemIn}, Fulfillment: badFul, Payment: badPay, Discounts: badDisc, Loyalty: badLoy, RiskSignals: badRisk, Extensions: badExt}},
+		{"CheckoutMessage bad enums", &schema.CheckoutMessage{Type: "bad", Code: "c", Severity: "bad", Presentation: "bad", Message: "m", Path: "not-jsonpath"}},
+		{"CompleteCheckoutRequest", &schema.CompleteCheckoutRequest{PaymentData: &schema.PaymentInstrument{}, Extensions: badExt}},
+		{"CreateCheckoutRequest empty", &schema.CreateCheckoutRequest{LineItems: []schema.LineItemInput{badLineItemIn}, Fulfillment: badFul, Payment: badPay, Discounts: badDisc, Loyalty: badLoy, Extensions: badExt}},
 		{"CreateCheckoutRequest bad currency", &schema.CreateCheckoutRequest{Currency: "U"}},
 		{"CreateCheckoutRequest long currency", &schema.CreateCheckoutRequest{Currency: "USDD"}},
-		{"UpdateCheckoutRequest", &schema.UpdateCheckoutRequest{LineItems: []schema.LineItemInput{badLineItemIn}, Fulfillment: badFul, Payment: badPay, Discounts: badDisc, Loyalty: badLoy, RiskSignals: badRisk, Extensions: badExt}},
-		{"RiskSignals hi", badRiskHi},
-		{"Checkout", &schema.Checkout{UCP: &badUCP, Currency: "USDD", LineItems: []schema.LineItem{badLineItem}, Totals: []schema.Total{badTotal}, Fulfillment: badFul, Payment: badPay, Discounts: badDisc, Loyalty: badLoy, Order: badOrder, Messages: []schema.CheckoutMessage{{}}, Extensions: badExt}},
+		{"UpdateCheckoutRequest", &schema.UpdateCheckoutRequest{LineItems: []schema.LineItemInput{badLineItemIn}, Fulfillment: badFul, Payment: badPay, Discounts: badDisc, Loyalty: badLoy, Extensions: badExt}},
+		{"Checkout", &schema.Checkout{UCP: &badUCP, Currency: "USDD", LineItems: []schema.LineItem{badLineItem}, Totals: []schema.Total{badTotal}, Fulfillment: badFul, Payment: badPay, Discounts: badDisc, Loyalty: badLoy, Order: badOrder, Messages: []schema.CheckoutMessage{{}}, Actions: []schema.Action{badAction}, Extensions: badExt}},
 		{"Checkout short currency", &schema.Checkout{ID: "1", Status: "completed", Currency: "U"}},
 		{"Order", badOrder},
 		{"Order short currency", &schema.Order{ID: "1", Status: "confirmed", Currency: "U"}},

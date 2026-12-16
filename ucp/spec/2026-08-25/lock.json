@@ -5,13 +5,13 @@
   "ref": "v2026-08-25",
   "files": {
     "schemas/cart.schema.json": {
-      "sha256": "c7fdd2c4d6f407b5c83186b94099ac3d9a78f602be69711cd534cc81aa40f1cc"
+      "sha256": "255dbdd98b2a0dfb1a921038427551807884e024787222ad4939f95c0435837b"
     },
     "schemas/catalog.schema.json": {
-      "sha256": "2b4851342539e03b64fae26b036d933785d045fe4a325a73d4659ccbb84ddc5f"
+      "sha256": "8024c80ab67344c1f45f908ad85bc1a6bbb9d240a1f9d6f2b5adfce8f4624f6f"
     },
     "schemas/checkout.schema.json": {
-      "sha256": "a5c2b84b2a79864300f8ca2c025a30fe205877df91960f928afa54bab47a7ff3"
+      "sha256": "d8a873c7a31dfdd31553ed7bcb9fed7918e353f36bd415c3c2842fe927ddd975"
     },
     "schemas/discount.schema.json": {
       "sha256": "a601464be7a7666904570abaf34c99f63f53fba6b5f6c06e4915729e7418fffc"
@@ -29,13 +29,13 @@
       "sha256": "6e9e463f1dad59e7e4636b433197b2ab5b1eb5840fede7a6b75ad8f88b939eec"
     },
     "schemas/order.schema.json": {
-      "sha256": "29b14c6f983ac46516c4123ff58cf981daf24bcf29c833bf8b0ce6f8f8071343"
+      "sha256": "3eb8c42b6e23e23a91a9b8dda1c66ce697cf18b2a5a5195867b6dbceec1511d6"
     },
     "schemas/profile.schema.json": {
       "sha256": "ad7a4324d6855f11c89b6fc58068510d7d69523886cd3f24f28bc9617720d6ea"
     },
     "services/shopping/mcp.openrpc.json": {
-      "sha256": "80ca56b2dbd225f208a9913ce342c273a5ca0b862cddad31d78895c968b4a081"
+      "sha256": "a292e279895da6db2a2c7515838e904cc9a417e625eb7af199a7541bcffc6111"
     }
   }
 }

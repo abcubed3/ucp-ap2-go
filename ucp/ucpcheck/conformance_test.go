@@ -399,7 +399,7 @@ func TestMultiVersionNegotiation(t *testing.T) {
 	}
 	chkV2, err := restV2.CreateCheckout(t.Context(), &schema.CreateCheckoutRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "sku_espresso", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 1}},
 	})
 	if err != nil {
 		t.Fatalf("CreateCheckout(v2): %v", err)
@@ -420,7 +420,7 @@ func TestMultiVersionNegotiation(t *testing.T) {
 	}
 	chkV1, err := mcpV1.CreateCheckout(t.Context(), &schema.CreateCheckoutRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "sku_espresso", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 1}},
 	})
 	if err != nil {
 		t.Fatalf("MCP CreateCheckout(v1): %v", err)
@@ -699,7 +699,7 @@ func TestServerWithAP2CompletionAndEdgePaths(t *testing.T) {
 	// CreateCheckout returns merchant_authorization signed by KMS signer.
 	chk, err := client.CreateCheckout(t.Context(), &schema.CreateCheckoutRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "sku_espresso", Quantity: 2}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 2}},
 		Discounts: &schema.DiscountsExtension{Codes: []string{"SAVE500"}},
 	})
 	if err != nil {
@@ -810,7 +810,7 @@ func TestServerWithAP2CompletionAndEdgePaths(t *testing.T) {
 	// TokenDeclineRecoverable, Token3DSChallenge, TokenRequiresEscalation.
 	chk2, err := m.CreateCheckout(t.Context(), &schema.CreateCheckoutRequest{
 		Currency:    "USD",
-		LineItems:   []schema.LineItemInput{{ItemID: "sku_espresso", Quantity: 1}},
+		LineItems:   []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 1}},
 		Fulfillment: &schema.Fulfillment{SelectedOptionID: "ship_std"},
 		Discounts:   &schema.DiscountsExtension{Codes: []string{"COFFEE20"}},
 		Loyalty: &schema.LoyaltyExtension{
@@ -822,10 +822,22 @@ func TestServerWithAP2CompletionAndEdgePaths(t *testing.T) {
 		t.Fatalf("Merchant.CreateCheckout(edge): %v", err)
 	}
 	for _, tok := range []string{ucpcheck.TokenDeclineRecoverable, ucpcheck.Token3DSChallenge} {
-		if _, err := m.CompleteCheckout(t.Context(), chk2.ID, &schema.CompleteCheckoutRequest{
+		_, err := m.CompleteCheckout(t.Context(), chk2.ID, &schema.CompleteCheckoutRequest{
 			PaymentData: &schema.PaymentInstrument{Token: tok},
-		}); err == nil {
+		})
+		if err == nil {
 			t.Fatalf("expected error for %s", tok)
+		}
+		if tok == ucpcheck.Token3DSChallenge {
+			var rec *schema.RecoverableError
+			if !errors.As(err, &rec) || rec.Path != "$.payment" {
+				t.Fatalf("Token3DSChallenge err = %v, want RecoverableError with path $.payment", err)
+			}
+			var actions []schema.Action
+			ok, decErr := schema.DecodeExtension(rec.Extensions, "actions", &actions)
+			if decErr != nil || !ok || len(actions) != 1 || actions[0].Type != "dev.ucp.common.payment.three_ds_challenge" {
+				t.Fatalf("Token3DSChallenge actions = (%+v, ok=%v, err=%v)", actions, ok, decErr)
+			}
 		}
 	}
 	esc, err := m.CompleteCheckout(t.Context(), chk2.ID, &schema.CompleteCheckoutRequest{
@@ -833,6 +845,12 @@ func TestServerWithAP2CompletionAndEdgePaths(t *testing.T) {
 	})
 	if err != nil || esc.Status != "requires_escalation" {
 		t.Fatalf("TokenRequiresEscalation = (%+v, %v)", esc, err)
+	}
+	if len(esc.Actions) != 1 || esc.Actions[0].Target != "$.line_items[0]" || esc.Actions[0].ContinueURL == "" {
+		t.Fatalf("TokenRequiresEscalation actions = %+v", esc.Actions)
+	}
+	if len(esc.Messages) != 1 || esc.Messages[0].Presentation != schema.MessagePresentationDisclosure || esc.Messages[0].Path != "$.line_items[0]" {
+		t.Fatalf("TokenRequiresEscalation messages = %+v", esc.Messages)
 	}
 
 	if err := ucpcheck.RunLiveSmoke(t.Context(), "http://insecure.example"); err == nil {

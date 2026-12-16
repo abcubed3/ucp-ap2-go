@@ -25,6 +25,32 @@
         }
       }
     },
+    "Action": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "type"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string"
+        },
+        "config": {},
+        "continue_url": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
     "CatalogSearchRequest": {
       "type": "object",
       "additionalProperties": true,
@@ -70,6 +96,12 @@
         "total": {
           "type": "integer",
           "minimum": 0
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Action"
+          }
         }
       }
     },
@@ -118,6 +150,12 @@
           "items": {
             "type": "string",
             "minLength": 1
+          }
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Action"
           }
         }
       }

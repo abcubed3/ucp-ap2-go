@@ -22,6 +22,10 @@ func validateStringFormat(field, formatName, val string) error {
 		if _, err := time.Parse(time.RFC3339, val); err != nil {
 			return fmt.Errorf("%s: invalid date-time %q", field, val)
 		}
+	case "jsonpath":
+		if err := ValidateJSONPath(val); err != nil {
+			return fmt.Errorf("%s: %w", field, err)
+		}
 	}
 	return nil
 }

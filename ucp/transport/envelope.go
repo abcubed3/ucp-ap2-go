@@ -349,6 +349,10 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 			ev.Err = err
 			return nil, err
 		}
+	} else if err := validateResponseActionsContinueURLs(op, res.RawBody, urlOpts); err != nil {
+		ev.StatusCode = HTTPStatusForError(err)
+		ev.Err = err
+		return nil, err
 	}
 
 	if vErr := e.validateResponse(env.SpecVersion, op, env.Session, res.RawBody); vErr != nil {
@@ -680,6 +684,12 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		}
 	}
 
+	if rawActions, hasActions := top["actions"]; hasActions && isNonNullJSON(rawActions) {
+		if err := validateActionsContinueURLsRaw("actions", rawActions, urlOpts); err != nil {
+			return err
+		}
+	}
+
 	var existingUCP *schema.UCPMeta
 	if rawUCP, hasUCP := top["ucp"]; hasUCP && isNonNullJSON(rawUCP) {
 		var ucpMeta schema.UCPMeta
@@ -916,20 +926,26 @@ func extractSingleLineItemSKU(rawItem json.RawMessage) (string, bool) {
 		candidates = append(candidates, s)
 		return true
 	}
-	if raw, ok := fields["sku"]; ok && !addCandidate(raw) {
-		return "", false
-	}
-	if raw, ok := fields["item_id"]; ok && !addCandidate(raw) {
-		return "", false
-	}
 	if raw, ok := fields["item"]; ok && isNonNullJSON(raw) {
 		var itemObj map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &itemObj); err != nil || itemObj == nil {
 			return "", false
 		}
-		if rawID, hasID := itemObj["id"]; hasID && !addCandidate(rawID) {
-			return "", false
+		if rawID, hasID := itemObj["id"]; hasID && isNonNullJSON(rawID) {
+			if !addCandidate(rawID) {
+				return "", false
+			}
+		} else if rawSKU, hasSKU := itemObj["sku"]; hasSKU && isNonNullJSON(rawSKU) {
+			if !addCandidate(rawSKU) {
+				return "", false
+			}
 		}
+	}
+	if raw, ok := fields["sku"]; ok && !addCandidate(raw) {
+		return "", false
+	}
+	if raw, ok := fields["item_id"]; ok && !addCandidate(raw) {
+		return "", false
 	}
 	if len(candidates) == 0 {
 		return "", false
@@ -941,6 +957,61 @@ func extractSingleLineItemSKU(rawItem json.RawMessage) (string, bool) {
 		}
 	}
 	return sku, true
+}
+
+func validateResponseActionsContinueURLs(op string, rawBody []byte, urlOpts discovery.URLValidationOptions) error {
+	switch op {
+	case OpSearchCatalog, OpLookupCatalogItem, OpCreateCart, OpGetCart, OpUpdateCart, OpCancelCart:
+	default:
+		return nil
+	}
+	if len(bytes.TrimSpace(rawBody)) == 0 {
+		return nil
+	}
+	top, err := schema.ParseTopLevelEnvelope(rawBody)
+	if err != nil {
+		return nil
+	}
+	if rawActions, ok := top["actions"]; ok && isNonNullJSON(rawActions) {
+		if err := validateActionsContinueURLsRaw("actions", rawActions, urlOpts); err != nil {
+			return err
+		}
+	}
+	if op == OpSearchCatalog {
+		if rawItems, ok := top["items"]; ok && isNonNullJSON(rawItems) {
+			var items []json.RawMessage
+			if err := json.Unmarshal(rawItems, &items); err == nil {
+				for i, rawItem := range items {
+					itemTop, iErr := schema.ParseTopLevelEnvelope(rawItem)
+					if iErr != nil {
+						continue
+					}
+					if itemActions, has := itemTop["actions"]; has && isNonNullJSON(itemActions) {
+						prefix := fmt.Sprintf("items[%d].actions", i)
+						if err := validateActionsContinueURLsRaw(prefix, itemActions, urlOpts); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateActionsContinueURLsRaw(prefix string, rawActions json.RawMessage, urlOpts discovery.URLValidationOptions) error {
+	var actions []schema.Action
+	if err := json.Unmarshal(rawActions, &actions); err != nil {
+		return fmt.Errorf("%w: invalid %s: %w", ErrInvalidRequest, prefix, err)
+	}
+	for i := range actions {
+		if actions[i].ContinueURL != "" {
+			if _, err := ValidateContinueURLWithOptions(actions[i].ContinueURL, urlOpts); err != nil {
+				return fmt.Errorf("%s[%d].continue_url: %w", prefix, i, err)
+			}
+		}
+	}
+	return nil
 }
 
 func resolveSessionFromMeta(checkoutID string, session *negotiate.NegotiatedSession, ucpMeta *schema.UCPMeta) *negotiate.NegotiatedSession {

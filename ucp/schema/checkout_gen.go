@@ -57,6 +57,7 @@ type Checkout struct {
 	OrderID     string                     `json:"order_id,omitzero"`
 	Order       *Order                     `json:"order,omitzero"`
 	Messages    []CheckoutMessage          `json:"messages,omitzero"`
+	Actions     []Action                   `json:"actions,omitzero"`
 	ExpiresAt   string                     `json:"expires_at,omitzero"`
 	Extensions  map[string]json.RawMessage `json:"-"`
 	wireJSON    []byte
@@ -78,6 +79,7 @@ var checkoutKnownKeys = map[string]struct{}{
 	"order_id":     {},
 	"order":        {},
 	"messages":     {},
+	"actions":      {},
 	"expires_at":   {},
 }
 
@@ -237,6 +239,11 @@ func (v *Checkout) Validate() error {
 			errs = append(errs, fmt.Errorf("messages[%d]: %w", i, err))
 		}
 	}
+	for i := range v.Actions {
+		if err := v.Actions[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("actions[%d]: %w", i, err))
+		}
+	}
 	if v.ExpiresAt != "" {
 		if err := validateStringFormat("expires_at", "date-time", v.ExpiresAt); err != nil {
 			errs = append(errs, err)
@@ -253,12 +260,13 @@ func (v *Checkout) Validate() error {
 
 // CheckoutMessage represents the UCP CheckoutMessage schema type.
 type CheckoutMessage struct {
-	Type        string `json:"type"`
-	Code        string `json:"code"`
-	Severity    string `json:"severity,omitzero"`
-	Message     string `json:"message"`
-	Path        string `json:"path,omitzero"`
-	ContinueURL string `json:"continue_url,omitzero"`
+	Type         string `json:"type"`
+	Code         string `json:"code"`
+	Severity     string `json:"severity,omitzero"`
+	Presentation string `json:"presentation,omitzero"`
+	Message      string `json:"message"`
+	Path         string `json:"path,omitzero"`
+	ContinueURL  string `json:"continue_url,omitzero"`
 }
 
 // Validate checks schema constraints on CheckoutMessage.
@@ -287,8 +295,20 @@ func (v *CheckoutMessage) Validate() error {
 			errs = append(errs, fmt.Errorf("severity: invalid enum value %q", v.Severity))
 		}
 	}
+	if v.Presentation != "" {
+		switch v.Presentation {
+		case "inline", "disclosure":
+		default:
+			errs = append(errs, fmt.Errorf("presentation: invalid enum value %q", v.Presentation))
+		}
+	}
 	if v.Message == "" {
 		errs = append(errs, errors.New("message: required"))
+	}
+	if v.Path != "" {
+		if err := validateStringFormat("path", "jsonpath", v.Path); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if v.ContinueURL != "" {
 		if err := validateStringFormat("continue_url", "uri", v.ContinueURL); err != nil {
@@ -304,13 +324,13 @@ func (v *CheckoutMessage) Validate() error {
 // CompleteCheckoutRequest represents the UCP CompleteCheckoutRequest schema type.
 type CompleteCheckoutRequest struct {
 	PaymentData *PaymentInstrument         `json:"payment_data,omitzero"`
-	RiskSignals *RiskSignals               `json:"risk_signals,omitzero"`
+	Signals     map[string]json.RawMessage `json:"signals,omitzero"`
 	Extensions  map[string]json.RawMessage `json:"-"`
 }
 
 var completeCheckoutRequestKnownKeys = map[string]struct{}{
 	"payment_data": {},
-	"risk_signals": {},
+	"signals":      {},
 }
 
 type completeCheckoutRequestAlias CompleteCheckoutRequest
@@ -361,11 +381,6 @@ func (v *CompleteCheckoutRequest) Validate() error {
 			errs = append(errs, fmt.Errorf("payment_data: %w", err))
 		}
 	}
-	if v.RiskSignals != nil {
-		if err := v.RiskSignals.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("risk_signals: %w", err))
-		}
-	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
 	}
@@ -385,20 +400,20 @@ type CreateCheckoutRequest struct {
 	Payment     *PaymentBlock              `json:"payment,omitzero"`
 	Discounts   *DiscountsExtension        `json:"discounts,omitzero"`
 	Loyalty     *LoyaltyExtension          `json:"loyalty,omitzero"`
-	RiskSignals *RiskSignals               `json:"risk_signals,omitzero"`
+	Signals     map[string]json.RawMessage `json:"signals,omitzero"`
 	Extensions  map[string]json.RawMessage `json:"-"`
 }
 
 var createCheckoutRequestKnownKeys = map[string]struct{}{
-	"cart_id":      {},
-	"currency":     {},
-	"line_items":   {},
-	"buyer":        {},
-	"fulfillment":  {},
-	"payment":      {},
-	"discounts":    {},
-	"loyalty":      {},
-	"risk_signals": {},
+	"cart_id":     {},
+	"currency":    {},
+	"line_items":  {},
+	"buyer":       {},
+	"fulfillment": {},
+	"payment":     {},
+	"discounts":   {},
+	"loyalty":     {},
+	"signals":     {},
 }
 
 type createCheckoutRequestAlias CreateCheckoutRequest
@@ -486,11 +501,6 @@ func (v *CreateCheckoutRequest) Validate() error {
 	if v.Loyalty != nil {
 		if err := v.Loyalty.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("loyalty: %w", err))
-		}
-	}
-	if v.RiskSignals != nil {
-		if err := v.RiskSignals.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("risk_signals: %w", err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
@@ -633,84 +643,6 @@ func (v *PaymentInstrument) Validate() error {
 	return nil
 }
 
-// RiskSignals represents the UCP RiskSignals schema type.
-type RiskSignals struct {
-	IPAddress        string                     `json:"ip_address,omitzero"`
-	UserAgent        string                     `json:"user_agent,omitzero"`
-	DeviceID         string                     `json:"device_id,omitzero"`
-	SessionRiskScore *int64                     `json:"session_risk_score,omitzero"`
-	AgentAttested    bool                       `json:"agent_attested,omitzero"`
-	Extensions       map[string]json.RawMessage `json:"-"`
-}
-
-var riskSignalsKnownKeys = map[string]struct{}{
-	"ip_address":         {},
-	"user_agent":         {},
-	"device_id":          {},
-	"session_risk_score": {},
-	"agent_attested":     {},
-}
-
-type riskSignalsAlias RiskSignals
-
-type riskSignalsUnmarshal struct {
-	riskSignalsAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
-}
-
-// MarshalJSON implements json.Marshaler while preserving Extensions.
-func (v RiskSignals) MarshalJSON() ([]byte, error) {
-	type alias RiskSignals
-	return marshalWithExtensions(alias(v), v.Extensions, riskSignalsKnownKeys)
-}
-
-// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
-func (v *RiskSignals) UnmarshalJSON(data []byte) error {
-	var a riskSignalsUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
-	}
-	*v = RiskSignals(a.riskSignalsAlias)
-	v.Extensions = a.Extensions
-	return nil
-}
-
-// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
-func (v *RiskSignals) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a riskSignalsUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
-	}
-	*v = RiskSignals(a.riskSignalsAlias)
-	v.Extensions = a.Extensions
-	return nil
-}
-
-// Validate checks schema constraints on RiskSignals.
-func (v *RiskSignals) Validate() error {
-	if v == nil {
-		return errors.New("RiskSignals: nil value")
-	}
-	var errs []error
-	if v.SessionRiskScore != nil {
-		if *v.SessionRiskScore < 0 {
-			errs = append(errs, fmt.Errorf("session_risk_score: minimum is %d", 0))
-		}
-		if *v.SessionRiskScore > 100 {
-			errs = append(errs, fmt.Errorf("session_risk_score: maximum is %d", 100))
-		}
-	}
-	if err := validateKnownExtensions(v.Extensions); err != nil {
-		errs = append(errs, err)
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
-}
-
 // UpdateCheckoutRequest represents the UCP UpdateCheckoutRequest schema type.
 type UpdateCheckoutRequest struct {
 	LineItems   []LineItemInput            `json:"line_items,omitzero"`
@@ -719,18 +651,18 @@ type UpdateCheckoutRequest struct {
 	Payment     *PaymentBlock              `json:"payment,omitzero"`
 	Discounts   *DiscountsExtension        `json:"discounts,omitzero"`
 	Loyalty     *LoyaltyExtension          `json:"loyalty,omitzero"`
-	RiskSignals *RiskSignals               `json:"risk_signals,omitzero"`
+	Signals     map[string]json.RawMessage `json:"signals,omitzero"`
 	Extensions  map[string]json.RawMessage `json:"-"`
 }
 
 var updateCheckoutRequestKnownKeys = map[string]struct{}{
-	"line_items":   {},
-	"buyer":        {},
-	"fulfillment":  {},
-	"payment":      {},
-	"discounts":    {},
-	"loyalty":      {},
-	"risk_signals": {},
+	"line_items":  {},
+	"buyer":       {},
+	"fulfillment": {},
+	"payment":     {},
+	"discounts":   {},
+	"loyalty":     {},
+	"signals":     {},
 }
 
 type updateCheckoutRequestAlias UpdateCheckoutRequest
@@ -804,11 +736,6 @@ func (v *UpdateCheckoutRequest) Validate() error {
 	if v.Loyalty != nil {
 		if err := v.Loyalty.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("loyalty: %w", err))
-		}
-	}
-	if v.RiskSignals != nil {
-		if err := v.RiskSignals.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("risk_signals: %w", err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {

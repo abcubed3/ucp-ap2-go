@@ -395,7 +395,7 @@
           }
         },
         {
-          "name": "risk_signals",
+          "name": "signals",
           "required": false,
           "schema": {
             "type": "object"
@@ -484,7 +484,7 @@
           }
         },
         {
-          "name": "risk_signals",
+          "name": "signals",
           "required": false,
           "schema": {
             "type": "object"
@@ -518,7 +518,7 @@
           }
         },
         {
-          "name": "risk_signals",
+          "name": "signals",
           "required": false,
           "schema": {
             "type": "object"

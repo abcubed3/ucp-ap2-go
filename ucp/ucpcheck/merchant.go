@@ -1367,6 +1367,8 @@ func (m *Merchant) UpdateCheckout(ctx context.Context, id string, req *schema.Up
 	} else {
 		chk.Status = "ready_for_complete"
 		chk.ContinueURL = ""
+		chk.Actions = nil
+		chk.Messages = nil
 	}
 
 	m.checkouts[id] = chk
@@ -1406,14 +1408,22 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 				Retryable: true,
 			}
 		case Token3DSChallenge:
-			return nil, &schema.RecoverableError{
+			continueURL := m.baseURL + "/embedded/checkout?session=" + chk.ID
+			rec := &schema.RecoverableError{
 				Code:        "challenge_required",
 				Severity:    "requires_buyer_review",
 				Message:     "3DS verification required before completing checkout.",
-				Path:        "$.payment_data",
+				Path:        "$.payment",
 				Retryable:   true,
-				ContinueURL: m.baseURL + "/embedded/checkout?session=" + chk.ID,
+				ContinueURL: continueURL,
 			}
+			_ = schema.EncodeExtension(&rec.Extensions, "actions", []schema.Action{{
+				ID:          "act_3ds_" + chk.ID,
+				Type:        "dev.ucp.common.payment.three_ds_challenge",
+				Target:      "$.payment",
+				ContinueURL: continueURL,
+			}})
+			return nil, rec
 		case TokenRequiresEscalation:
 			m.markRequiresEscalation(&chk)
 			m.checkouts[id] = chk
@@ -1466,6 +1476,8 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 
 	chk.Status = "completed"
 	chk.ContinueURL = ""
+	chk.Actions = nil
+	chk.Messages = nil
 	chk.OrderID = ordID
 	chk.Order = &ord
 	m.checkouts[id] = chk
@@ -1482,6 +1494,8 @@ func (m *Merchant) CancelCheckout(_ context.Context, id string) (*schema.Checkou
 	}
 	chk.Status = "canceled"
 	chk.ContinueURL = ""
+	chk.Actions = nil
+	chk.Messages = nil
 	m.checkouts[id] = chk
 	return &chk, nil
 }
@@ -1489,53 +1503,72 @@ func (m *Merchant) CancelCheckout(_ context.Context, id string) (*schema.Checkou
 func (m *Merchant) markRequiresEscalation(chk *schema.Checkout) {
 	chk.Status = "requires_escalation"
 	chk.ContinueURL = m.baseURL + "/embedded/checkout?session=" + chk.ID
+	path := "$.payment"
+	if len(chk.LineItems) > 0 && (chk.Payment == nil || chk.Payment.SelectedInstrumentID != InstrumentEmbedded) {
+		path = "$.line_items[0]"
+	}
 	chk.Messages = []schema.CheckoutMessage{{
-		Type:        "info",
-		Code:        "embedded_handoff_required",
-		Severity:    "requires_buyer_review",
-		Message:     "Complete buyer confirmation in merchant embedded checkout.",
+		Type:         "info",
+		Code:         "embedded_handoff_required",
+		Severity:     "requires_buyer_review",
+		Presentation: schema.MessagePresentationDisclosure,
+		Message:      "Complete buyer confirmation in merchant embedded checkout.",
+		Path:         path,
+		ContinueURL:  chk.ContinueURL,
+	}}
+	chk.Actions = []schema.Action{{
+		ID:          "act_escalate_" + chk.ID,
+		Type:        "dev.ucp.shopping.checkout.buyer_confirmation",
+		Target:      path,
 		ContinueURL: chk.ContinueURL,
 	}}
 }
 
-func (m *Merchant) buildLineItems(currency string, inputs []schema.LineItemInput) ([]schema.LineItem, int64, error) {
+func (m *Merchant) buildLineItems(_ string, inputs []schema.LineItemInput) ([]schema.LineItem, int64, error) {
 	out := make([]schema.LineItem, 0, len(inputs))
 	var subtotal int64
 	for i, in := range inputs {
-		var unitPrice schema.Money
-		title := in.Title
+		var unitPrice int64
+		title := in.Item.Title
+		imageURL := in.Item.ImageURL
 		found := false
 		for _, cat := range m.catalog {
-			if cat.ID == in.ItemID {
-				unitPrice = cat.Price
+			if cat.ID == in.Item.ID {
+				unitPrice = cat.Price.Amount
 				if title == "" {
 					title = cat.Title
+				}
+				if imageURL == "" {
+					imageURL = cat.ImageURL
 				}
 				found = true
 				break
 			}
 		}
 		if !found {
-			if in.UnitPrice == nil {
-				return nil, 0, fmt.Errorf("%w: unknown catalog item %q", transport.ErrNotFound, in.ItemID)
+			if in.Item.Price == nil {
+				return nil, 0, fmt.Errorf("%w: unknown catalog item %q", transport.ErrNotFound, in.Item.ID)
 			}
-			unitPrice = *in.UnitPrice
+			unitPrice = *in.Item.Price
 			if title == "" {
-				title = in.ItemID
+				title = in.Item.ID
 			}
 		}
-		if currency != "" && unitPrice.Currency != currency {
-			unitPrice.Currency = currency
-		}
-		total := unitPrice.Amount * in.Quantity
+		total := unitPrice * in.Quantity
 		subtotal += total
 		out = append(out, schema.LineItem{
-			ID:         fmt.Sprintf("li_%d", i+1),
-			ItemID:     in.ItemID,
-			Title:      title,
-			Quantity:   in.Quantity,
-			UnitPrice:  unitPrice,
-			TotalPrice: schema.Money{Amount: total, Currency: unitPrice.Currency},
+			ID: fmt.Sprintf("li_%d", i+1),
+			Item: schema.ItemRef{
+				ID:       in.Item.ID,
+				Title:    title,
+				Price:    unitPrice,
+				ImageURL: imageURL,
+			},
+			Quantity: in.Quantity,
+			Totals: []schema.Total{
+				{Type: "subtotal", DisplayText: "Subtotal", Amount: total},
+				{Type: "total", DisplayText: "Total", Amount: total},
+			},
 		})
 	}
 	return out, subtotal, nil
@@ -1694,7 +1727,13 @@ func selectedFulfillmentCost(f *schema.Fulfillment) int64 {
 func sumLineItems(items []schema.LineItem) int64 {
 	var total int64
 	for _, it := range items {
-		total += it.TotalPrice.Amount
+		if amt := findTotalAmount(it.Totals, "total"); amt > 0 {
+			total += amt
+		} else if sub := findTotalAmount(it.Totals, "subtotal"); sub > 0 {
+			total += sub
+		} else {
+			total += it.Item.Price * it.Quantity
+		}
 	}
 	return total
 }

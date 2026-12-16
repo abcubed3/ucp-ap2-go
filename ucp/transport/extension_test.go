@@ -328,9 +328,10 @@ func TestServiceWrapperSessionLockAndPIIScrubbing(t *testing.T) {
 			Status:   "ready_for_complete",
 			Currency: "USD",
 			LineItems: []schema.LineItem{{
-				ID: "li_1", ItemID: "sku_1", Title: "Widget", Quantity: 1,
-				UnitPrice:  schema.Money{Amount: 1000, Currency: "USD"},
-				TotalPrice: schema.Money{Amount: 1000, Currency: "USD"},
+				ID:       "li_1",
+				Item:     schema.ItemRef{ID: "sku_1", Title: "Widget", Price: 1000},
+				Quantity: 1,
+				Totals:   []schema.Total{{Type: "total", Amount: 1000}},
 			}},
 			Totals: []schema.Total{{Type: "total", Amount: 1000}},
 		},
@@ -447,7 +448,7 @@ func TestServiceWrapperOperationCapabilityEnforcement(t *testing.T) {
 	// CreateCart, CreateCheckout, and SearchLocations must be rejected with ErrUnsupportedCapability.
 	if _, err := wrapper.CreateCart(ctx, meta, &schema.CreateCartRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "sku_1", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_1"}, Quantity: 1}},
 	}); !errors.Is(err, ErrUnsupportedCapability) {
 		t.Fatalf("CreateCart(catalog-only agent) err = %v, want ErrUnsupportedCapability", err)
 	}
@@ -508,7 +509,7 @@ func TestServiceWrapperRefreshesStaleCheckoutRawJSON(t *testing.T) {
 		"id":"chk_raw_1",
 		"status":"ready_for_complete",
 		"currency":"USD",
-		"line_items":[{"id":"li_1","item_id":"sku_1","title":"Widget","quantity":1,"unit_price":{"amount":1000,"currency":"USD"},"total_price":{"amount":1000,"currency":"USD"}}],
+		"line_items":[{"id":"li_1","item":{"id":"sku_1","title":"Widget","price":1000},"quantity":1,"totals":[{"type":"total","amount":1000}]}],
 		"totals":[{"type":"total","amount":1000}]
 	}`), &stored); err != nil {
 		t.Fatalf("Unmarshal initial checkout: %v", err)
@@ -910,7 +911,7 @@ func TestPartialHandlersAndBuildMerchantProfile(t *testing.T) {
 	}
 	if _, err := wrapper.CreateCart(t.Context(), meta, &schema.CreateCartRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "sku_1", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_1"}, Quantity: 1}},
 	}); !errors.Is(err, ErrUnsupportedCapability) {
 		t.Fatalf("CreateCart on checkout-only handler err = %v, want ErrUnsupportedCapability", err)
 	}
@@ -945,9 +946,9 @@ func TestIdempotencyStoreJCSWhitespaceInvariance(t *testing.T) {
 		Key:        "idem-jcs-1",
 	}
 
-	reqCompact := []byte(`{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]}`)
-	reqSpaced := []byte("{\n  \"line_items\": [\n    { \"quantity\": 1, \"item_id\": \"sku_1\" }\n  ],\n  \"currency\": \"USD\"\n}")
-	reqDifferent := []byte(`{"currency":"EUR","line_items":[{"item_id":"sku_1","quantity":1}]}`)
+	reqCompact := []byte(`{"currency":"USD","line_items":[{"item":{"id":"sku_1"},"quantity":1}]}`)
+	reqSpaced := []byte("{\n  \"line_items\": [\n    { \"quantity\": 1, \"item\": { \"id\": \"sku_1\" } }\n  ],\n  \"currency\": \"USD\"\n}")
+	reqDifferent := []byte(`{"currency":"EUR","line_items":[{"item":{"id":"sku_1"},"quantity":1}]}`)
 
 	hash1, err := HashCanonicalRequest(reqCompact)
 	if err != nil {
@@ -1570,7 +1571,7 @@ func TestTypedEnvelopeAdapterAll13OpsAndEdgeCases(t *testing.T) {
 	loc := &schema.Location{ID: "loc_1", Name: "HQ", Address: schema.PostalAddress{Country: "US"}}
 	cart := &schema.Cart{
 		ID: "cart_1", Status: "active", Currency: "USD",
-		LineItems: []schema.LineItem{{ID: "li_1", ItemID: "sku_1", Title: "Coffee", Quantity: 1, UnitPrice: item.Price, TotalPrice: item.Price}},
+		LineItems: []schema.LineItem{{ID: "li_1", Item: schema.ItemRef{ID: "sku_1", Title: "Coffee", Price: item.Price.Amount}, Quantity: 1, Totals: []schema.Total{{Type: "total", Amount: item.Price.Amount}}}},
 		Totals:    []schema.Total{{Type: "total", Amount: 500}},
 	}
 	chk := &schema.Checkout{
@@ -1624,9 +1625,9 @@ func TestTypedEnvelopeAdapterAll13OpsAndEdgeCases(t *testing.T) {
 		{OpLookupCatalogItem, "sku_1", ``, ""},
 		{OpSearchLocations, "", `{"country":"US"}`, ""},
 		{OpLookupLocation, "loc_1", ``, ""},
-		{OpCreateCart, "", `{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]}`, "idem-c1"},
+		{OpCreateCart, "", `{"currency":"USD","line_items":[{"item":{"id":"sku_1"},"quantity":1}]}`, "idem-c1"},
 		{OpGetCart, "cart_1", ``, ""},
-		{OpUpdateCart, "cart_1", `{"line_items":[{"item_id":"sku_1","quantity":2}]}`, "idem-u1"},
+		{OpUpdateCart, "cart_1", `{"line_items":[{"item":{"id":"sku_1"},"quantity":2}]}`, "idem-u1"},
 		{OpCancelCart, "cart_1", ``, "idem-x1"},
 		{OpCreateCheckout, "", `{"currency":"USD"}`, "idem-chk1"},
 		{OpGetCheckout, "chk_typed_1", ``, ""},

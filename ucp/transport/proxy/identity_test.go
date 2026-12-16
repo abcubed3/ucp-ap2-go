@@ -39,12 +39,10 @@ func TestRESTProxyIdentityVerificationForwardingAndHeaderSpoofProtection(t *test
 			Currency: "USD",
 			LineItems: []schema.LineItem{
 				{
-					ID:         "li_1",
-					ItemID:     "sku_1",
-					Title:      "Coffee",
-					Quantity:   1,
-					UnitPrice:  schema.Money{Amount: 1000, Currency: "USD"},
-					TotalPrice: schema.Money{Amount: 1000, Currency: "USD"},
+					ID:       "li_1",
+					Item:     schema.ItemRef{ID: "sku_1", Title: "Coffee", Price: 1000},
+					Quantity: 1,
+					Totals:   []schema.Total{{Type: "total", Amount: 1000}},
 				},
 			},
 			Totals: []schema.Total{{Type: "total", Amount: 1000}},
@@ -89,7 +87,7 @@ func TestRESTProxyIdentityVerificationForwardingAndHeaderSpoofProtection(t *test
 		t.Fatalf("NewRESTProxyHandler: %v", err)
 	}
 
-	body := `{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]}`
+	body := `{"currency":"USD","line_items":[{"item":{"id":"sku_1"},"quantity":1}]}`
 
 	// 1. Missing token -> rejected at proxy (401) without contacting upstream.
 	rec := httptest.NewRecorder()
@@ -143,7 +141,7 @@ func TestMCPProxyIdentityVerificationAndHeaderForwarding(t *testing.T) {
 		gotAuth = r.Header.Get("Authorization")
 		gotSub = r.Header.Get("UCP-Identity-Subject")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"id":"chk_mcp_p1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"sku_1","title":"Coffee","quantity":1,"unit_price":{"amount":1000,"currency":"USD"},"total_price":{"amount":1000,"currency":"USD"}}],"totals":[{"type":"total","amount":1000}]}}}`))
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"id":"chk_mcp_p1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"sku_1","title":"Coffee","price":1000},"quantity":1,"totals":[{"type":"total","amount":1000}]}],"totals":[{"type":"total","amount":1000}]}}}`))
 	}))
 
 	verifier := identity.TokenVerifierFunc(func(_ context.Context, token string) (*identity.LinkedIdentity, error) {
@@ -175,7 +173,7 @@ func TestMCPProxyIdentityVerificationAndHeaderForwarding(t *testing.T) {
 		t.Fatalf("NewMCPProxyHandler: %v", err)
 	}
 
-	rpcBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD","line_items":[{"item_id":"sku_1","quantity":1}]}}}`
+	rpcBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_checkout","arguments":{"currency":"USD","line_items":[{"item":{"id":"sku_1"},"quantity":1}]}}}`
 
 	// Missing token -> 401 + WWW-Authenticate, upstream not called.
 	rec := httptest.NewRecorder()

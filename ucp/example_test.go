@@ -61,12 +61,12 @@ func Example_checkoutOnlyHandler() {
 		),
 	)
 
-	cartReq := httptest.NewRequest(http.MethodPost, "/carts", bytes.NewBufferString(`{"currency":"USD","line_items":[{"item_id":"sku_espresso","quantity":1}]}`))
+	cartReq := httptest.NewRequest(http.MethodPost, "/carts", bytes.NewBufferString(`{"currency":"USD","line_items":[{"item":{"id":"sku_espresso"},"quantity":1}]}`))
 	cartReq.Header.Set("UCP-Agent", `profile="https://agent.example/.well-known/ucp"`)
 	cartRec := httptest.NewRecorder()
 	handler.ServeHTTP(cartRec, cartReq)
 
-	chkReq := httptest.NewRequest(http.MethodPost, "/checkout-sessions", bytes.NewBufferString(`{"currency":"USD","line_items":[{"item_id":"sku_espresso","quantity":1}]}`))
+	chkReq := httptest.NewRequest(http.MethodPost, "/checkout-sessions", bytes.NewBufferString(`{"currency":"USD","line_items":[{"item":{"id":"sku_espresso"},"quantity":1}]}`))
 	chkReq.Header.Set("UCP-Agent", `profile="https://agent.example/.well-known/ucp"`)
 	chkRec := httptest.NewRecorder()
 	handler.ServeHTTP(chkRec, chkReq)
@@ -192,7 +192,7 @@ func Example_wrapCheckoutService() {
 	meta := transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/.well-known/ucp"`}
 	created, err := wrapper.CreateCheckout(context.Background(), meta, &schema.CreateCheckoutRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "sku_espresso", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 1}},
 	})
 	if err != nil {
 		fmt.Println("create error:", err)
@@ -297,7 +297,7 @@ func Example_restProxyHandler() {
 		return
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/checkout-sessions", bytes.NewBufferString(`{"currency":"USD","line_items":[{"item_id":"sku_espresso","quantity":1}]}`))
+	req := httptest.NewRequest(http.MethodPost, "/checkout-sessions", bytes.NewBufferString(`{"currency":"USD","line_items":[{"item":{"id":"sku_espresso"},"quantity":1}]}`))
 	req.Header.Set("UCP-Agent", `profile="https://agent.example/.well-known/ucp", version="2026-08-25"`)
 	rec := httptest.NewRecorder()
 	proxyHandler.ServeHTTP(rec, req)

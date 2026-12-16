@@ -80,9 +80,10 @@ func TestRetryBackoffSynctest(t *testing.T) {
 				Status:   "active",
 				Currency: "USD",
 				LineItems: []schema.LineItem{{
-					ID: "li_1", ItemID: "sku_1", Title: "Coffee", Quantity: 1,
-					UnitPrice:  schema.Money{Amount: 1500, Currency: "USD"},
-					TotalPrice: schema.Money{Amount: 1500, Currency: "USD"},
+					ID:       "li_1",
+					Item:     schema.ItemRef{ID: "sku_1", Title: "Coffee", Price: 1500},
+					Quantity: 1,
+					Totals:   []schema.Total{{Type: "total", Amount: 1500}},
 				}},
 				Totals: []schema.Total{{Type: "total", Amount: 1500}},
 			})
@@ -102,7 +103,7 @@ func TestRetryBackoffSynctest(t *testing.T) {
 		start := time.Now()
 		cart, err := client.CreateCart(t.Context(), &schema.CreateCartRequest{
 			Currency:  "USD",
-			LineItems: []schema.LineItemInput{{ItemID: "sku_1", Quantity: 1}},
+			LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_1"}, Quantity: 1}},
 		})
 		if err != nil {
 			t.Fatalf("CreateCart: %v", err)
@@ -240,8 +241,10 @@ func (m *fakeRESTMerchant) CreateCart(_ context.Context, req *schema.CreateCartR
 		Status:   "active",
 		Currency: req.Currency,
 		LineItems: []schema.LineItem{{
-			ID: "li_1", ItemID: req.LineItems[0].ItemID, Title: "Item", Quantity: req.LineItems[0].Quantity,
-			UnitPrice: schema.Money{Amount: 1000, Currency: req.Currency}, TotalPrice: schema.Money{Amount: 1000 * req.LineItems[0].Quantity, Currency: req.Currency},
+			ID:       "li_1",
+			Item:     schema.ItemRef{ID: req.LineItems[0].Item.ID, Title: "Item", Price: 1000},
+			Quantity: req.LineItems[0].Quantity,
+			Totals:   []schema.Total{{Type: "total", Amount: 1000 * req.LineItems[0].Quantity}},
 		}},
 		Totals: []schema.Total{{Type: "total", Amount: 1000 * req.LineItems[0].Quantity}},
 	}
@@ -293,8 +296,10 @@ func (m *fakeRESTMerchant) CreateCheckout(_ context.Context, req *schema.CreateC
 		Status:   "ready_for_complete",
 		Currency: req.Currency,
 		LineItems: []schema.LineItem{{
-			ID: "li_1", ItemID: "sku_1", Title: "Item", Quantity: 1,
-			UnitPrice: schema.Money{Amount: 1000, Currency: req.Currency}, TotalPrice: schema.Money{Amount: 1000, Currency: req.Currency},
+			ID:       "li_1",
+			Item:     schema.ItemRef{ID: "sku_1", Title: "Item", Price: 1000},
+			Quantity: 1,
+			Totals:   []schema.Total{{Type: "total", Amount: 1000}},
 		}},
 		Totals: []schema.Total{{Type: "total", Amount: 1000}},
 	}
@@ -514,7 +519,7 @@ func (s *restSpanSpy) InjectHTTP(_ context.Context, h http.Header) {
 	h.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
 }
 func (s *restSpanSpy) ExtractMeta(ctx context.Context, _ map[string]any) context.Context { return ctx }
-func (s *restSpanSpy) InjectMeta(context.Context, map[string]any)                       {}
+func (s *restSpanSpy) InjectMeta(context.Context, map[string]any)                        {}
 
 func TestRESTPartialHandlersSingleProfileFetchAndEagerSignerValidation(t *testing.T) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -603,7 +608,7 @@ func TestRESTPartialHandlersSingleProfileFetchAndEagerSignerValidation(t *testin
 	// Unimplemented capability route (/carts) is not mounted and returns 404.
 	_, err = client.CreateCart(t.Context(), &schema.CreateCartRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "sku_1", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_1"}, Quantity: 1}},
 	})
 	var stErr *transport.StatusError
 	if !errors.As(err, &stErr) || stErr.StatusCode != http.StatusNotFound {
@@ -783,7 +788,7 @@ func TestRESTAllOperationsOptionsAndErrorPaths(t *testing.T) {
 		}
 		cart, err := client.CreateCart(ctx, &schema.CreateCartRequest{
 			Currency:  "USD",
-			LineItems: []schema.LineItemInput{{ItemID: "sku_1", Quantity: 1}},
+			LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_1"}, Quantity: 1}},
 		})
 		if err != nil {
 			t.Fatalf("CreateCart: %v", err)
@@ -791,7 +796,7 @@ func TestRESTAllOperationsOptionsAndErrorPaths(t *testing.T) {
 		if _, err := client.GetCart(ctx, cart.ID); err != nil {
 			t.Fatalf("GetCart: %v", err)
 		}
-		if _, err := client.UpdateCart(ctx, cart.ID, &schema.UpdateCartRequest{LineItems: []schema.LineItemInput{{ItemID: "sku_1", Quantity: 2}}}); err != nil {
+		if _, err := client.UpdateCart(ctx, cart.ID, &schema.UpdateCartRequest{LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_1"}, Quantity: 2}}}); err != nil {
 			t.Fatalf("UpdateCart: %v", err)
 		}
 		if _, err := client.CancelCart(ctx, cart.ID); err != nil {

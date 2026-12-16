@@ -119,11 +119,13 @@ func TestDetachedMerchantAuthExcludesAP2KeyAndPreservesDiscountsLoyalty(t *testi
 		"line_items": [
 			{
 				"id": "li_1",
-				"item_id": "SKU-COFFEE-1",
-				"title": "Single Origin Espresso",
+				"item": {
+					"id": "SKU-COFFEE-1",
+					"title": "Single Origin Espresso",
+					"price": 2000
+				},
 				"quantity": 2,
-				"unit_price": {"amount": 2000, "currency": "USD"},
-				"total_price": {"amount": 4000, "currency": "USD"},
+				"totals": [{"type": "total", "amount": 4000}],
 				"com.vendor.gift_wrap": true
 			}
 		],
@@ -593,12 +595,10 @@ func (f *autonomousBridgeFixture) buildClosedCompletion(t *testing.T, checkoutID
 		Currency: "USD",
 		LineItems: []schema.LineItem{
 			{
-				ID:         "li_1",
-				ItemID:     "SKU-1",
-				Title:      "Espresso",
-				Quantity:   1,
-				UnitPrice:  schema.Money{Amount: amountMinor, Currency: "USD"},
-				TotalPrice: schema.Money{Amount: amountMinor, Currency: "USD"},
+				ID:       "li_1",
+				Item:     schema.ItemRef{ID: "SKU-1", Title: "Espresso", Price: amountMinor},
+				Quantity: 1,
+				Totals:   []schema.Total{{Type: "total", Amount: amountMinor}},
 			},
 		},
 		Totals: []schema.Total{
@@ -899,12 +899,10 @@ func TestVerifyCompletionDirectFlowAndTamperedCheckout(t *testing.T) {
 		Currency: "USD",
 		LineItems: []schema.LineItem{
 			{
-				ID:         "li_dir",
-				ItemID:     "SKU-DIR",
-				Title:      "Roast",
-				Quantity:   1,
-				UnitPrice:  schema.Money{Amount: 4200, Currency: "USD"},
-				TotalPrice: schema.Money{Amount: 4200, Currency: "USD"},
+				ID:       "li_dir",
+				Item:     schema.ItemRef{ID: "SKU-DIR", Title: "Roast", Price: 4200},
+				Quantity: 1,
+				Totals:   []schema.Total{{Type: "total", Amount: 4200}},
 			},
 		},
 		Totals: []schema.Total{{Type: "total", Amount: 4200}},
@@ -1621,18 +1619,16 @@ func (s *stubCheckoutService) CreateCheckout(_ context.Context, req *schema.Crea
 		Currency: "USD",
 		LineItems: []schema.LineItem{
 			{
-				ID:         "li_1",
-				ItemID:     "SKU-1",
-				Title:      "Espresso",
-				Quantity:   1,
-				UnitPrice:  schema.Money{Amount: 5000, Currency: "USD"},
-				TotalPrice: schema.Money{Amount: 5000, Currency: "USD"},
+				ID:       "li_1",
+				Item:     schema.ItemRef{ID: "SKU-1", Title: "Espresso", Price: 5000},
+				Quantity: 1,
+				Totals:   []schema.Total{{Type: "total", Amount: 5000}},
 			},
 		},
 		Totals: []schema.Total{{Type: "total", Amount: 5000}},
 	}
 	if req != nil && len(req.LineItems) > 0 {
-		chk.LineItems[0].ItemID = req.LineItems[0].ItemID
+		chk.LineItems[0].Item.ID = req.LineItems[0].Item.ID
 	}
 	s.checkouts[chk.ID] = chk
 	return chk, nil
@@ -1819,7 +1815,7 @@ func TestWrapCheckoutServiceWithEnvelopeEngine(t *testing.T) {
 	// 1. Non-AP2 CreateCheckout passes through unsigned; unsolicited "ap2" is rejected with 400 ErrAP2NotNegotiated.
 	plainRes, err := wrapper.CreateCheckout(t.Context(), plainMeta, &schema.CreateCheckoutRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "SKU-1"}, Quantity: 1}},
 	})
 	if err != nil {
 		t.Fatalf("plain CreateCheckout failed: %v", err)
@@ -1842,7 +1838,7 @@ func TestWrapCheckoutServiceWithEnvelopeEngine(t *testing.T) {
 	// 2. AP2 CreateCheckout + UpdateCheckout populate "ucp" before SignCheckout so merchant_authorization stays valid through EnvelopeEngine!
 	created, err := wrapper.CreateCheckout(t.Context(), ap2Meta, &schema.CreateCheckoutRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "SKU-1"}, Quantity: 1}},
 	})
 	if err != nil {
 		t.Fatalf("AP2 CreateCheckout failed: %v", err)
@@ -1934,7 +1930,7 @@ func TestWrapEnvelopeHandlerRawAP2AndNonAP2(t *testing.T) {
 			return &transport.RawCallResult{
 				StatusCode: http.StatusCreated,
 				Headers:    hdr,
-				RawBody:    json.RawMessage(`{"id":"chk_env_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Item 1","quantity":1,"unit_price":{"amount":7200,"currency":"USD"},"total_price":{"amount":7200,"currency":"USD"}}],"totals":[{"type":"total","amount":7200}],"custom_merchant_field":42.5}`),
+				RawBody:    json.RawMessage(`{"id":"chk_env_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"Item 1","price":7200},"quantity":1,"totals":[{"type":"total","amount":7200}]}],"totals":[{"type":"total","amount":7200}],"custom_merchant_field":42.5}`),
 			}, nil
 		case transport.OpCompleteCheckout:
 			if downstreamFail.Load() {
@@ -2020,7 +2016,7 @@ func TestWrapEnvelopeHandlerRawAP2AndNonAP2(t *testing.T) {
 	plainRes, err := wrapper.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
 		Operation:  transport.OpCreateCheckout,
 		Meta:       transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/plain"`},
-		RawRequest: json.RawMessage(`{"currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}]}`),
+		RawRequest: json.RawMessage(`{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}`),
 	})
 	if err != nil {
 		t.Fatalf("plain envelope CreateCheckout failed: %v", err)
@@ -2042,7 +2038,7 @@ func TestWrapEnvelopeHandlerRawAP2AndNonAP2(t *testing.T) {
 	ap2Res, err := wrapper.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
 		Operation:  transport.OpCreateCheckout,
 		Meta:       transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/ap2"`},
-		RawRequest: json.RawMessage(`{"currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}]}`),
+		RawRequest: json.RawMessage(`{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}`),
 	})
 	if err != nil {
 		t.Fatalf("AP2 envelope CreateCheckout failed: %v", err)
@@ -2369,7 +2365,7 @@ func TestRedemptionGuardReserveErrorPathsAndMiddlewareLifecycle(t *testing.T) {
 	plainMeta := transport.RequestMeta{AgentProfileHeader: `profile="https://agent.example/plain"`}
 
 	// Unsolicited ap2 on plain CreateCheckout / UpdateCheckout rejected.
-	badCreate := &schema.CreateCheckoutRequest{Currency: "USD", LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}}}
+	badCreate := &schema.CreateCheckoutRequest{Currency: "USD", LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "SKU-1"}, Quantity: 1}}}
 	_ = schema.EncodeExtension(&badCreate.Extensions, ap2bridge.AP2BlockKey, ap2bridge.AP2CheckoutBlock{CheckoutMandate: "x"})
 	if _, err := wrapper.CreateCheckout(t.Context(), plainMeta, badCreate); !errors.Is(err, ap2bridge.ErrAP2NotNegotiated) {
 		t.Fatalf("plain CreateCheckout with ap2: got %v", err)
@@ -2377,7 +2373,7 @@ func TestRedemptionGuardReserveErrorPathsAndMiddlewareLifecycle(t *testing.T) {
 
 	plainCreated, err := wrapper.CreateCheckout(t.Context(), plainMeta, &schema.CreateCheckoutRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "SKU-1"}, Quantity: 1}},
 	})
 	if err != nil {
 		t.Fatalf("plain CreateCheckout: %v", err)
@@ -2397,7 +2393,7 @@ func TestRedemptionGuardReserveErrorPathsAndMiddlewareLifecycle(t *testing.T) {
 	// AP2 Create -> Get -> Cancel cleans up session.
 	ap2Created, err := wrapper.CreateCheckout(t.Context(), ap2Meta, &schema.CreateCheckoutRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "SKU-1"}, Quantity: 1}},
 	})
 	if err != nil {
 		t.Fatalf("AP2 CreateCheckout: %v", err)
@@ -2420,7 +2416,7 @@ func TestRedemptionGuardReserveErrorPathsAndMiddlewareLifecycle(t *testing.T) {
 		case transport.OpCreateCheckout, transport.OpGetCheckout, transport.OpUpdateCheckout:
 			return &transport.RawCallResult{
 				StatusCode: http.StatusOK,
-				RawBody:    json.RawMessage(`{"id":"chk_env_lc","status":"ready_for_complete","currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}],"totals":[{"type":"total","amount":5000}]}`),
+				RawBody:    json.RawMessage(`{"id":"chk_env_lc","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"Item 1","price":5000},"quantity":1,"totals":[{"type":"total","amount":5000}]}],"totals":[{"type":"total","amount":5000}]}`),
 			}, nil
 		case transport.OpCompleteCheckout:
 			if returnRecoverable.Load() {
@@ -2777,9 +2773,9 @@ func TestMiddlewareSessionMetadataAndDigestConsistency(t *testing.T) {
 					LineItems: []schema.LineItem{
 						{
 							ID:       "li_1",
-							ItemID:   "SKU-1",
-							Title:    "Espresso Beans",
+							Item:     schema.ItemRef{ID: "SKU-1", Title: "Espresso Beans", Price: 2000},
 							Quantity: 2,
+							Totals:   []schema.Total{{Type: "total", Amount: 4000}},
 						},
 					},
 					Totals: []schema.Total{
@@ -3110,9 +3106,9 @@ func BenchmarkWrapCheckoutServiceCreateCheckout(b *testing.B) {
 				Currency:  "USD",
 				ExpiresAt: expiresAt,
 				LineItems: []schema.LineItem{
-					{ID: "li_1", ItemID: "SKU-COFFEE-1", Title: "Single Origin Espresso Beans 1kg", Quantity: 2},
-					{ID: "li_2", ItemID: "SKU-GRINDER-2", Title: "Conical Burr Coffee Grinder", Quantity: 1},
-					{ID: "li_3", ItemID: "SKU-FILTERS-3", Title: "Unbleached Paper Filters (100ct)", Quantity: 3},
+					{ID: "li_1", Item: schema.ItemRef{ID: "SKU-COFFEE-1", Title: "Single Origin Espresso Beans 1kg", Price: 2500}, Quantity: 2, Totals: []schema.Total{{Type: "total", Amount: 5000}}},
+					{ID: "li_2", Item: schema.ItemRef{ID: "SKU-GRINDER-2", Title: "Conical Burr Coffee Grinder", Price: 12000}, Quantity: 1, Totals: []schema.Total{{Type: "total", Amount: 12000}}},
+					{ID: "li_3", Item: schema.ItemRef{ID: "SKU-FILTERS-3", Title: "Unbleached Paper Filters (100ct)", Price: 500}, Quantity: 3, Totals: []schema.Total{{Type: "total", Amount: 1500}}},
 				},
 				Totals: []schema.Total{
 					{Type: "subtotal", Amount: 18500},
@@ -3166,9 +3162,9 @@ func BenchmarkWrapEnvelopeHandlerCreateCheckout(b *testing.B) {
 		"currency": "USD",
 		"expires_at": "` + expiresAt + `",
 		"line_items": [
-			{"id": "li_1", "item_id": "SKU-COFFEE-1", "title": "Single Origin Espresso Beans 1kg", "quantity": 2, "unit_price": {"amount": 2500, "currency": "USD"}, "total_price": {"amount": 5000, "currency": "USD"}},
-			{"id": "li_2", "item_id": "SKU-GRINDER-2", "title": "Conical Burr Coffee Grinder", "quantity": 1, "unit_price": {"amount": 12000, "currency": "USD"}, "total_price": {"amount": 12000, "currency": "USD"}},
-			{"id": "li_3", "item_id": "SKU-FILTERS-3", "title": "Unbleached Paper Filters (100ct)", "quantity": 3, "unit_price": {"amount": 500, "currency": "USD"}, "total_price": {"amount": 1500, "currency": "USD"}}
+			{"id": "li_1", "item": {"id": "SKU-COFFEE-1", "title": "Single Origin Espresso Beans 1kg", "price": 2500}, "quantity": 2, "totals": [{"type": "total", "amount": 5000}]},
+			{"id": "li_2", "item": {"id": "SKU-GRINDER-2", "title": "Conical Burr Coffee Grinder", "price": 12000}, "quantity": 1, "totals": [{"type": "total", "amount": 12000}]},
+			{"id": "li_3", "item": {"id": "SKU-FILTERS-3", "title": "Unbleached Paper Filters (100ct)", "price": 500}, "quantity": 3, "totals": [{"type": "total", "amount": 1500}]}
 		],
 		"totals": [
 			{"type": "subtotal", "amount": 18500},
@@ -3450,7 +3446,7 @@ func TestVerifyCompletionAndFastPathAllowedSKUsBinding(t *testing.T) {
 	callCtx := transport.ContextWithCall(t.Context(), &transport.CallContext{Session: ap2Session})
 	createdChk, err := wrappedSvc.CreateCheckout(callCtx, &schema.CreateCheckoutRequest{
 		Currency:  "USD",
-		LineItems: []schema.LineItemInput{{ItemID: "SKU-GIFT-CARD", Quantity: 1}},
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "SKU-GIFT-CARD"}, Quantity: 1}},
 	})
 	if err != nil {
 		t.Fatalf("CreateCheckout: %v", err)
@@ -3476,7 +3472,7 @@ func TestVerifyCompletionAndFastPathAllowedSKUsBinding(t *testing.T) {
 		case transport.OpCreateCheckout:
 			return &transport.RawCallResult{
 				StatusCode: http.StatusCreated,
-				RawBody:    json.RawMessage(`{"id":"chk_fast_env_sku","status":"ready_for_complete","currency":"USD","line_items":[{"item_id":"SKU-GIFT-CARD","quantity":1}],"totals":[{"type":"total","amount":2500}]}`),
+				RawBody:    json.RawMessage(`{"id":"chk_fast_env_sku","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"SKU-GIFT-CARD","title":"Gift Card","price":2500},"quantity":1,"totals":[{"type":"total","amount":2500}]}],"totals":[{"type":"total","amount":2500}]}`),
 			}, nil
 		case transport.OpCompleteCheckout:
 			envBackendCompleted.Store(true)
@@ -3598,7 +3594,7 @@ func TestCompleteCheckoutCommitsRedemptionOnCanceledContext(t *testing.T) {
 
 		created, err := wrapper.CreateCheckout(t.Context(), ap2Meta, &schema.CreateCheckoutRequest{
 			Currency:  "USD",
-			LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+			LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "SKU-1"}, Quantity: 1}},
 		})
 		if err != nil {
 			t.Fatalf("CreateCheckout: %v", err)
@@ -3662,7 +3658,7 @@ func TestCompleteCheckoutCommitsRedemptionOnCanceledContext(t *testing.T) {
 			case transport.OpCreateCheckout:
 				return &transport.RawCallResult{
 					StatusCode: http.StatusCreated,
-					RawBody:    json.RawMessage(`{"id":"chk_cancel_env","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Item 1","quantity":1,"unit_price":{"amount":5500,"currency":"USD"},"total_price":{"amount":5500,"currency":"USD"}}],"totals":[{"type":"total","amount":5500}]}`),
+					RawBody:    json.RawMessage(`{"id":"chk_cancel_env","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"Item 1","price":5500},"quantity":1,"totals":[{"type":"total","amount":5500}]}],"totals":[{"type":"total","amount":5500}]}`),
 				}, nil
 			case transport.OpCompleteCheckout:
 				if cancelReq != nil {
@@ -3706,7 +3702,7 @@ func TestCompleteCheckoutCommitsRedemptionOnCanceledContext(t *testing.T) {
 			Operation:  transport.OpCreateCheckout,
 			Meta:       ap2Meta,
 			Session:    ap2Session,
-			RawRequest: json.RawMessage(`{"currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}]}`),
+			RawRequest: json.RawMessage(`{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}`),
 		})
 		if err != nil {
 			t.Fatalf("HandleEnvelope(CreateCheckout): %v", err)
@@ -3822,7 +3818,7 @@ func TestCompleteCheckoutCacheMissRecovery(t *testing.T) {
 
 		created, err := wrapper.CreateCheckout(t.Context(), ap2Meta, &schema.CreateCheckoutRequest{
 			Currency:  "USD",
-			LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+			LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "SKU-1"}, Quantity: 1}},
 		})
 		if err != nil {
 			t.Fatalf("CreateCheckout: %v", err)
@@ -3885,7 +3881,7 @@ func TestCompleteCheckoutCacheMissRecovery(t *testing.T) {
 			case transport.OpCreateCheckout:
 				return &transport.RawCallResult{
 					StatusCode: http.StatusCreated,
-					RawBody:    json.RawMessage(`{"id":"chk_miss_env","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item_id":"SKU-1","title":"Item 1","quantity":1,"unit_price":{"amount":5500,"currency":"USD"},"total_price":{"amount":5500,"currency":"USD"}}],"totals":[{"type":"total","amount":5500}]}`),
+					RawBody:    json.RawMessage(`{"id":"chk_miss_env","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"Item 1","price":5500},"quantity":1,"totals":[{"type":"total","amount":5500}]}],"totals":[{"type":"total","amount":5500}]}`),
 				}, nil
 			case transport.OpCompleteCheckout:
 				return &transport.RawCallResult{
@@ -3942,7 +3938,7 @@ func TestCompleteCheckoutCacheMissRecovery(t *testing.T) {
 		created, err := engine.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
 			Operation:  transport.OpCreateCheckout,
 			Meta:       ap2Meta,
-			RawRequest: json.RawMessage(`{"currency":"USD","line_items":[{"item_id":"SKU-1","quantity":1}]}`),
+			RawRequest: json.RawMessage(`{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}`),
 		})
 		if err != nil {
 			t.Fatalf("HandleEnvelope(CreateCheckout): %v", err)
@@ -4027,7 +4023,7 @@ func TestCompleteCheckoutCacheMissRecovery(t *testing.T) {
 		callCtx := transport.ContextWithCall(t.Context(), &transport.CallContext{Session: ap2Session})
 		created, err := wrappedSvc.CreateCheckout(callCtx, &schema.CreateCheckoutRequest{
 			Currency:  "USD",
-			LineItems: []schema.LineItemInput{{ItemID: "SKU-1", Quantity: 1}},
+			LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "SKU-1"}, Quantity: 1}},
 		})
 		if err != nil {
 			t.Fatalf("CreateCheckout: %v", err)
@@ -4157,3 +4153,45 @@ func TestCompleteCheckoutCacheMissRecovery(t *testing.T) {
 	})
 }
 
+func TestToAP2LineItemsConversion(t *testing.T) {
+	t.Parallel()
+
+	items := []schema.LineItem{
+		{
+			ID:       "li_1",
+			Item:     schema.ItemRef{ID: "sku_espresso", Title: "Single Origin Espresso", Price: 1850},
+			Quantity: 2,
+			Totals:   []schema.Total{{Type: "total", Amount: 3700}},
+		},
+		{
+			ID:       "li_2",
+			Item:     schema.ItemRef{ID: "sku_filters", Title: "Paper Filters", Price: 850},
+			Quantity: 1,
+			Totals:   []schema.Total{{Type: "total", Amount: 850}},
+		},
+	}
+
+	got, err := ap2bridge.ToAP2LineItems(items, "USD")
+	if err != nil {
+		t.Fatalf("ToAP2LineItems: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len(got) = %d, want 2", len(got))
+	}
+	if got[0].SKU != "sku_espresso" || got[0].Name != "Single Origin Espresso" || got[0].Quantity != 2 || got[0].UnitPrice.AmountMinor != 1850 || got[0].UnitPrice.Currency != "USD" {
+		t.Fatalf("unexpected converted line item[0]: %+v", got[0])
+	}
+	if got[1].SKU != "sku_filters" || got[1].UnitPrice.AmountMinor != 850 {
+		t.Fatalf("unexpected converted line item[1]: %+v", got[1])
+	}
+
+	if empty, err := ap2bridge.ToAP2LineItems(nil, "USD"); err != nil || empty != nil {
+		t.Fatalf("ToAP2LineItems(nil) = (%v, %v), want (nil, nil)", empty, err)
+	}
+	if _, err := ap2bridge.ToAP2LineItem(schema.LineItem{Quantity: 1}, "USD"); err == nil {
+		t.Fatal("expected error for missing item.id")
+	}
+	if _, err := ap2bridge.ToAP2LineItem(items[0], "bad"); err == nil {
+		t.Fatal("expected error for invalid currency")
+	}
+}
