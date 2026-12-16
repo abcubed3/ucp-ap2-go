@@ -424,6 +424,14 @@ func NewEnvelopeWrapper(h EnvelopeHandler, opts ...WrapperOption) *ServiceWrappe
 	}
 }
 
+// Engine returns the underlying [*EnvelopeEngine].
+func (w *ServiceWrapper) Engine() *EnvelopeEngine {
+	if w == nil {
+		return nil
+	}
+	return w.engine
+}
+
 // Service returns the underlying [MerchantService], or nil when constructed
 // from partial [Handlers] or an [EnvelopeHandler].
 func (w *ServiceWrapper) Service() MerchantService {

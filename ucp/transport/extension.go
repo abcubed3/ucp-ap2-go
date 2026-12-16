@@ -310,6 +310,12 @@ func (r *TransportRegistry) Bind(ctx context.Context, kind TransportKind, profil
 // ResolveA2A resolves the profile's A2A service binding and invokes the
 // registered [A2ATransportAdapter] to construct a [CommerceClient].
 func (r *TransportRegistry) ResolveA2A(ctx context.Context, profile *discovery.Profile, service string) (CommerceClient, *schema.ServiceBinding, error) {
+	return r.ResolveA2AWithOptions(ctx, profile, service, discovery.URLValidationOptions{})
+}
+
+// ResolveA2AWithOptions resolves the profile's A2A service binding under opts
+// and invokes the registered [A2ATransportAdapter] to construct a [CommerceClient].
+func (r *TransportRegistry) ResolveA2AWithOptions(ctx context.Context, profile *discovery.Profile, service string, opts discovery.URLValidationOptions) (CommerceClient, *schema.ServiceBinding, error) {
 	if r == nil {
 		return nil, nil, fmt.Errorf("%w: nil transport registry", ErrUnsupportedTransport)
 	}
@@ -317,7 +323,7 @@ func (r *TransportRegistry) ResolveA2A(ctx context.Context, profile *discovery.P
 	if svc == "" {
 		svc = DefaultShoppingService
 	}
-	bindings, err := DiscoverServiceBindings(profile, svc)
+	bindings, err := DiscoverServiceBindingsWithOptions(profile, svc, opts)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -30,6 +30,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/a2a"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
 )
@@ -259,6 +260,7 @@ type Server struct {
 	wrapper      *transport.ServiceWrapper
 	restHandler  http.Handler
 	mcpHandler   http.Handler
+	a2aHandler   http.Handler
 	oauthMeta    *identity.AuthorizationServerMetadata
 	mockVerifier *memoryTokenVerifier
 	mux          *http.ServeMux
@@ -461,6 +463,16 @@ func NewServer(opts ...Option) (*Server, error) {
 		mcp.WithRequireSignatures(cfg.requireSignatures),
 		mcp.WithRequireSession(true),
 	)
+	a2aHandler := a2a.NewHandlerFromWrapper(
+		wrapper,
+		a2a.WithBasePath("/a2a"),
+		a2a.WithRequireSignatures(cfg.requireSignatures),
+		a2a.WithAgentCardProfile(primaryProfile, a2a.AgentCardOptions{
+			Name:                  "ucpcheck Reference Merchant",
+			Endpoint:              cfg.baseURL + "/a2a",
+			AllowInsecureLoopback: cfg.allowInsecureLoopback,
+		}),
+	)
 
 	s := &Server{
 		baseURL:      cfg.baseURL,
@@ -476,11 +488,13 @@ func NewServer(opts ...Option) (*Server, error) {
 		wrapper:      wrapper,
 		restHandler:  restHandler,
 		mcpHandler:   mcpHandler,
+		a2aHandler:   a2aHandler,
 		oauthMeta:    oauthMeta,
 		mockVerifier: mockVerifier,
 		mux:          http.NewServeMux(),
 	}
 	s.mux.HandleFunc("GET /.well-known/ucp", s.handleWellKnown)
+	s.mux.Handle(a2a.WellKnownAgentCardPath, a2aHandler)
 	if oauthMeta != nil {
 		s.mux.Handle(identity.WellKnownOAuthPath, identity.NewMetadataHandler(*oauthMeta))
 	}
@@ -510,6 +524,7 @@ func NewServer(opts ...Option) (*Server, error) {
 	}
 	s.mux.Handle("/ucp/", restHandler)
 	s.mux.Handle("/mcp", mcpHandler)
+	s.mux.Handle("/a2a", a2aHandler)
 	return s, nil
 }
 
@@ -529,6 +544,9 @@ func (s *Server) RESTHandler() http.Handler { return s.restHandler }
 
 // MCPHandler returns the mounted MCP [http.Handler].
 func (s *Server) MCPHandler() http.Handler { return s.mcpHandler }
+
+// A2AHandler returns the mounted A2A JSON-RPC and Agent Card [http.Handler].
+func (s *Server) A2AHandler() http.Handler { return s.a2aHandler }
 
 // Profile returns a deep copy of the advertised merchant discovery profile.
 func (s *Server) Profile() *discovery.Profile { return discovery.CloneProfile(s.profile) }
@@ -550,6 +568,12 @@ func (s *Server) RESTEndpoint() string { return s.baseURL + "/ucp" }
 
 // MCPEndpoint returns the merchant's MCP endpoint URL.
 func (s *Server) MCPEndpoint() string { return s.baseURL + "/mcp" }
+
+// A2AEndpoint returns the merchant's A2A JSON-RPC endpoint URL.
+func (s *Server) A2AEndpoint() string { return s.baseURL + "/a2a" }
+
+// AgentCardURL returns the merchant's /.well-known/agent-card.json discovery URL.
+func (s *Server) AgentCardURL() string { return s.baseURL + a2a.WellKnownAgentCardPath }
 
 // PermalinkEndpoint returns the merchant's dev.ucp.shopping.permalink endpoint URL.
 func (s *Server) PermalinkEndpoint() string { return s.baseURL + "/permalink" }

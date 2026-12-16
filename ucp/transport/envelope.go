@@ -80,6 +80,39 @@ func NewEnvelopeEngine(h EnvelopeHandler, opts ...WrapperOption) *EnvelopeEngine
 	}
 }
 
+// TelemetryHook returns the configured safe [telemetry.Hook].
+func (e *EnvelopeEngine) TelemetryHook() telemetry.Hook {
+	if e == nil || e.cfg.hook == nil {
+		return telemetry.Nop()
+	}
+	return e.cfg.hook
+}
+
+// Clock returns the configured clock function.
+func (e *EnvelopeEngine) Clock() func() time.Time {
+	if e == nil || e.cfg.clock == nil {
+		return time.Now
+	}
+	return e.cfg.clock
+}
+
+// AllowInsecureLoopback reports whether plain HTTP loopback URLs are permitted.
+func (e *EnvelopeEngine) AllowInsecureLoopback() bool {
+	if e == nil {
+		return false
+	}
+	return e.cfg.allowInsecureLoopback
+}
+
+// ResolveAgentProfileWithVersion resolves and validates the agent profile and
+// optional UCP-Agent version hint declared in meta.
+func (e *EnvelopeEngine) ResolveAgentProfileWithVersion(ctx context.Context, meta RequestMeta) (string, *discovery.Profile, string, error) {
+	if e == nil {
+		return "", nil, "", fmt.Errorf("%w: nil envelope engine", ErrInvalidRequest)
+	}
+	return e.resolveAgentProfile(ctx, meta)
+}
+
 // HandleEnvelope enforces UCP protocol checks, executes the underlying
 // [EnvelopeHandler], and applies post-processing to raw JSON responses.
 func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvelope) (*RawCallResult, error) {

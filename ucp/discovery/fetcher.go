@@ -334,6 +334,74 @@ func (f *Fetcher) urlValidationOpts() URLValidationOptions {
 	return URLValidationOptions{AllowInsecureLoopback: f.allowInsecureLoopback}
 }
 
+// URLValidationOptions returns the URL validation policy configured on f.
+func (f *Fetcher) URLValidationOptions() URLValidationOptions {
+	if f == nil {
+		return URLValidationOptions{}
+	}
+	return f.urlValidationOpts()
+}
+
+// FetchDocument performs an SSRF-hardened, redirect-blocked, size-bounded
+// HTTP GET for rawURL using f's configured HTTP client, URL validation policy,
+// concurrency semaphore, and request timeout.
+func (f *Fetcher) FetchDocument(ctx context.Context, rawURL string) ([]byte, error) {
+	if f == nil {
+		return nil, fmt.Errorf("%w: nil discovery fetcher", ErrInvalidURL)
+	}
+	targetURL, err := ValidateProfileURLWithOptions(rawURL, f.urlValidationOpts())
+	if err != nil {
+		return nil, err
+	}
+	if f.sem != nil {
+		select {
+		case f.sem <- struct{}{}:
+			defer func() { <-f.sem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	reqCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && f.requestTimeout > 0 {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithTimeout(ctx, f.requestTimeout)
+		defer cancel()
+	}
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("discovery: building request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	telemetry.InjectHTTP(reqCtx, f.hook, req.Header)
+
+	resp, err := f.client.Do(req) // #nosec G107,G704 -- URL validated by ValidateProfileURLWithOptions and dialer hardened by SSRFDialControl
+	if err != nil {
+		return nil, fmt.Errorf("discovery: fetching %s: %w", ScrubURLForTelemetry(targetURL.String()), err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, fmt.Errorf("%w: HTTP %d", ErrRedirectBlocked, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: HTTP %d", ErrUnexpectedStatus, resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, f.maxBodyBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("discovery: reading response: %w", err)
+	}
+	if int64(len(body)) > f.maxBodyBytes {
+		return nil, fmt.Errorf("%w: exceeded %d bytes", ErrResponseTooLarge, f.maxBodyBytes)
+	}
+	return body, nil
+}
+
 func (f *Fetcher) buildHTTPClient() *http.Client {
 	rejectRedirects := func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse

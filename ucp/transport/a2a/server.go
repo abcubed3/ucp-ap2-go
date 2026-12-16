@@ -1,0 +1,1133 @@
+package a2a
+
+import (
+	"bytes"
+	"cmp"
+	"container/list"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	ap2a2a "github.com/abcubed3/ucp-ap2-go/ap2/a2a"
+	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
+	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+)
+
+const (
+	defaultMaxBodyBytes int64 = 1 << 20
+	defaultMaxTasks     int   = 1024
+	defaultTaskTTL            = 1 * time.Hour
+)
+
+// TaskRecord captures an A2A [Task] and its owning agent scope stored by a [TaskStore].
+type TaskRecord struct {
+	Task       Task
+	Owner      string
+	Operation  string
+	ResourceID string
+	UpdatedAt  time.Time
+	ExpiresAt  time.Time
+}
+
+// TaskStore persists A2A tasks across requests for tasks/get and multi-replica
+// deployments. When nil, the server operates in stateless mode and resolves
+// checkout tasks deterministically via get_checkout.
+type TaskStore interface {
+	Put(ctx context.Context, rec TaskRecord, ttl time.Duration) error
+	Get(ctx context.Context, taskID, owner string) (*TaskRecord, error)
+}
+
+// ServerOption configures an inbound UCP A2A HTTP JSON-RPC server.
+type ServerOption func(*serverConfig)
+
+type serverConfig struct {
+	basePath               string
+	wrapperOpts            []transport.WrapperOption
+	verifyOpts             *signing.VerifyOptions
+	requireSignatures      bool
+	maxBodyBytes           int64
+	extensionURI           string
+	requireExtensionHeader bool
+	agentCard              *AgentCard
+	cardProfile            *schema.Profile
+	cardOpts               *AgentCardOptions
+	supportedOps           map[string]bool
+	taskStore              TaskStore
+	taskTTL                time.Duration
+}
+
+// WithBasePath mounts the A2A JSON-RPC endpoint under prefix (for example, "/a2a")
+// without requiring http.StripPrefix so RFC 9421 request signatures verify against
+// the original request path.
+func WithBasePath(prefix string) ServerOption {
+	return func(c *serverConfig) {
+		p := strings.TrimSpace(prefix)
+		if p != "" && !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		c.basePath = strings.TrimSuffix(p, "/")
+	}
+}
+
+// WithWrapperOptions forwards [transport.WrapperOption] values when constructing
+// a [transport.ServiceWrapper] via [NewHandler] or [NewHandlerFromHandlers].
+func WithWrapperOptions(opts ...transport.WrapperOption) ServerOption {
+	return func(c *serverConfig) { c.wrapperOpts = append(c.wrapperOpts, opts...) }
+}
+
+// WithVerifySignatures enforces RFC 9421 + Content-Digest verification on inbound
+// A2A JSON-RPC requests.
+func WithVerifySignatures(opts signing.VerifyOptions) ServerOption {
+	return func(c *serverConfig) {
+		cp := opts
+		c.verifyOpts = &cp
+		c.requireSignatures = true
+	}
+}
+
+// WithRequireSignatures enables RFC 9421 verification against the resolved
+// UCP-Agent profile's keys when true.
+func WithRequireSignatures(required bool) ServerOption {
+	return func(c *serverConfig) { c.requireSignatures = required }
+}
+
+// WithMaxBodyBytes caps inbound A2A JSON-RPC request body sizes (default 1 MiB).
+func WithMaxBodyBytes(n int64) ServerOption {
+	return func(c *serverConfig) {
+		if n > 0 {
+			c.maxBodyBytes = n
+		}
+	}
+}
+
+// WithServerExtensionURI overrides the UCP A2A extension URI echoed on responses
+// and embedded in outbound UCP DataParts (defaults to [DefaultExtensionURI]).
+func WithServerExtensionURI(uri string) ServerOption {
+	return func(c *serverConfig) { c.extensionURI = strings.TrimSpace(uri) }
+}
+
+// WithRequireExtensionHeader enforces that inbound A2A JSON-RPC requests
+// advertise the active UCP extension URI in the X-A2A-Extensions HTTP header.
+func WithRequireExtensionHeader(required bool) ServerOption {
+	return func(c *serverConfig) { c.requireExtensionHeader = required }
+}
+
+// WithAgentCard enables serving GET/HEAD /.well-known/agent-card.json with card.
+func WithAgentCard(card *AgentCard) ServerOption {
+	return func(c *serverConfig) { c.agentCard = card.Clone() }
+}
+
+// WithAgentCardProfile builds and serves GET/HEAD /.well-known/agent-card.json
+// from profile and opts (automatically inheriting SupportedOperations from the
+// underlying ServiceWrapper when opts.SupportedOperations is nil).
+func WithAgentCardProfile(profile *schema.Profile, opts AgentCardOptions) ServerOption {
+	return func(c *serverConfig) {
+		c.cardProfile = profile
+		cp := opts
+		c.cardOpts = &cp
+	}
+}
+
+// WithSupportedOperations restricts accepted UCP operations on the A2A server
+// to the keys mapped to true in ops.
+func WithSupportedOperations(ops map[string]bool) ServerOption {
+	return func(c *serverConfig) {
+		if ops == nil {
+			c.supportedOps = nil
+			return
+		}
+		c.supportedOps = maps.Clone(ops)
+	}
+}
+
+// WithTaskStore injects a pluggable [TaskStore] for persisting A2A tasks across
+// tasks/get lookups. When nil (default), the server runs statelessly and resolves
+// checkout tasks deterministically via get_checkout.
+func WithTaskStore(store TaskStore) ServerOption {
+	return func(c *serverConfig) { c.taskStore = store }
+}
+
+// WithTaskTTL sets the retention TTL passed to [TaskStore.Put] (default 1h).
+func WithTaskTTL(ttl time.Duration) ServerOption {
+	return func(c *serverConfig) {
+		if ttl > 0 {
+			c.taskTTL = ttl
+		}
+	}
+}
+
+// WithTokenVerifier configures an [identity.TokenVerifier] for inbound Bearer
+// access token authentication on the underlying [transport.ServiceWrapper].
+func WithTokenVerifier(v identity.TokenVerifier) ServerOption {
+	return func(c *serverConfig) {
+		c.wrapperOpts = append(c.wrapperOpts, transport.WithTokenVerifier(v))
+	}
+}
+
+// WithRequireLinkedIdentity enforces OAuth 2.0 Bearer authentication on inbound
+// A2A operations (all operations when ops is empty, or the listed ops).
+func WithRequireLinkedIdentity(ops ...string) ServerOption {
+	return func(c *serverConfig) {
+		c.wrapperOpts = append(c.wrapperOpts, transport.WithRequireLinkedIdentity(ops...))
+	}
+}
+
+// Server serves UCP 2026-08-25 commerce operations over A2A JSON-RPC 2.0
+// backed by a [*transport.EnvelopeEngine] and optional /.well-known/agent-card.json.
+type Server struct {
+	engine                 *transport.EnvelopeEngine
+	supportedOps           map[string]bool
+	basePath               string
+	verifyOpts             *signing.VerifyOptions
+	requireSignatures      bool
+	maxBodyBytes           int64
+	extensionURI           string
+	requireExtensionHeader bool
+	agentCard              *AgentCard
+	agentCardHandler       http.Handler
+	taskStore              TaskStore
+	taskTTL                time.Duration
+}
+
+// NewServer constructs an A2A JSON-RPC [http.Handler] wrapping engine directly.
+func NewServer(engine *transport.EnvelopeEngine, opts ...ServerOption) http.Handler {
+	var cfg serverConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return newServer(engine, cfg)
+}
+
+// NewHandler constructs a UCP 2026-08-25 A2A [http.Handler] backed by svc.
+func NewHandler(svc transport.MerchantService, opts ...ServerOption) http.Handler {
+	var cfg serverConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	wrapper := transport.NewServiceWrapper(svc, cfg.wrapperOpts...)
+	return newHandlerFromWrapper(wrapper, cfg)
+}
+
+// NewHandlerFromHandlers constructs a UCP 2026-08-25 A2A [http.Handler] backed
+// by capability-scoped handlers h, gating both Agent Card skills and inbound
+// A2A dispatch strictly to implemented operations.
+func NewHandlerFromHandlers(h transport.Handlers, opts ...ServerOption) http.Handler {
+	var cfg serverConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	wrapper := transport.NewServiceWrapperFromHandlers(h, cfg.wrapperOpts...)
+	return newHandlerFromWrapper(wrapper, cfg)
+}
+
+// NewHandlerFromWrapper constructs a UCP 2026-08-25 A2A [http.Handler] sharing
+// an existing [*transport.ServiceWrapper] (allowing REST, MCP, and A2A handlers
+// to share AP2 session locks and idempotency state).
+func NewHandlerFromWrapper(wrapper *transport.ServiceWrapper, opts ...ServerOption) http.Handler {
+	var cfg serverConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return newHandlerFromWrapper(wrapper, cfg)
+}
+
+func newHandlerFromWrapper(wrapper *transport.ServiceWrapper, cfg serverConfig) *Server {
+	var engine *transport.EnvelopeEngine
+	if wrapper != nil {
+		engine = wrapper.Engine()
+		if cfg.supportedOps == nil {
+			cfg.supportedOps = wrapper.SupportedOperations()
+		}
+	}
+	return newServer(engine, cfg)
+}
+
+func newServer(engine *transport.EnvelopeEngine, cfg serverConfig) *Server {
+	if cfg.maxBodyBytes <= 0 {
+		cfg.maxBodyBytes = defaultMaxBodyBytes
+	}
+	if cfg.taskTTL <= 0 {
+		cfg.taskTTL = defaultTaskTTL
+	}
+	extURI := cmp.Or(strings.TrimSpace(cfg.extensionURI), DefaultExtensionURI)
+
+	card := cfg.agentCard
+	if card == nil && cfg.cardOpts != nil {
+		cardOpts := *cfg.cardOpts
+		if cardOpts.SupportedOperations == nil && cfg.supportedOps != nil {
+			cardOpts.SupportedOperations = cfg.supportedOps
+		}
+		if !cardOpts.AllowInsecureLoopback && engine != nil && engine.AllowInsecureLoopback() {
+			cardOpts.AllowInsecureLoopback = true
+		}
+		if cardOpts.ExtensionURI == "" && cfg.extensionURI != "" {
+			cardOpts.ExtensionURI = cfg.extensionURI
+		}
+		if built, err := BuildAgentCard(cfg.cardProfile, cardOpts); err == nil {
+			card = built
+		}
+	}
+
+	var cardHandler http.Handler
+	if card != nil {
+		cardHandler = AgentCardHandler(card)
+	}
+
+	return &Server{
+		engine:                 engine,
+		supportedOps:           cfg.supportedOps,
+		basePath:               cfg.basePath,
+		verifyOpts:             cfg.verifyOpts,
+		requireSignatures:      cfg.requireSignatures,
+		maxBodyBytes:           cfg.maxBodyBytes,
+		extensionURI:           extURI,
+		requireExtensionHeader: cfg.requireExtensionHeader,
+		agentCard:              card,
+		agentCardHandler:       cardHandler,
+		taskStore:              cfg.taskStore,
+		taskTTL:                cfg.taskTTL,
+	}
+}
+
+// AgentCard returns a copy of the configured [AgentCard], or nil if disabled.
+func (s *Server) AgentCard() *AgentCard {
+	if s == nil {
+		return nil
+	}
+	return s.agentCard.Clone()
+}
+
+// ServeHTTP implements [http.Handler].
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	hook := s.telemetryHook()
+	ctx := telemetry.ExtractHTTP(r.Context(), hook, r.Header)
+	if ctx != r.Context() {
+		r = r.WithContext(ctx)
+	}
+
+	if s.isAgentCardPath(r.URL.Path) {
+		if s.agentCardHandler == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.agentCardHandler.ServeHTTP(w, r)
+		return
+	}
+
+	if !s.isRPCPath(r.URL.Path) {
+		http.NotFound(w, r)
+		return
+	}
+
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	s.handlePost(w, r)
+}
+
+func (s *Server) isAgentCardPath(path string) bool {
+	if path == WellKnownAgentCardPath {
+		return true
+	}
+	if s.basePath != "" && path == s.basePath+WellKnownAgentCardPath {
+		return true
+	}
+	return false
+}
+
+func (s *Server) isRPCPath(path string) bool {
+	if s.basePath == "" {
+		return path == "/" || path == ""
+	}
+	return path == s.basePath || path == s.basePath+"/"
+}
+
+func (s *Server) telemetryHook() telemetry.Hook {
+	if s == nil || s.engine == nil {
+		return telemetry.Nop()
+	}
+	return s.engine.TelemetryHook()
+}
+
+func (s *Server) clock() func() time.Time {
+	if s == nil || s.engine == nil {
+		return time.Now
+	}
+	return s.engine.Clock()
+}
+
+func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
+	var (
+		verifyRes *signing.VerifyResult
+		body      []byte
+		err       error
+	)
+	if s.requireSignatures || s.verifyOpts != nil {
+		var nextCtx context.Context
+		verifyRes, nextCtx, err = s.verifyRequest(r)
+		if err != nil {
+			reqID := peekRequestID(r, s.maxBodyBytes)
+			writeRPCError(w, transport.HTTPStatusForError(err), reqID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
+			return
+		}
+		if nextCtx != r.Context() {
+			r = r.WithContext(nextCtx)
+		}
+		if verifyRes != nil {
+			body = verifyRes.Body
+		}
+	} else {
+		if r.Body == nil || r.Body == http.NoBody {
+			writeRPCError(w, http.StatusBadRequest, nil, CodeInvalidRequest, "empty request body", s.extensionURI)
+			return
+		}
+		body, err = io.ReadAll(io.LimitReader(r.Body, s.maxBodyBytes+1))
+		if err != nil {
+			writeRPCError(w, http.StatusBadRequest, nil, CodeParseError, "failed to read body", s.extensionURI)
+			return
+		}
+	}
+
+	if int64(len(body)) > s.maxBodyBytes {
+		writeRPCError(w, http.StatusRequestEntityTooLarge, nil, CodeInvalidRequest, "request body exceeds limit", s.extensionURI)
+		return
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		writeRPCError(w, http.StatusBadRequest, nil, CodeInvalidRequest, "empty request body", s.extensionURI)
+		return
+	}
+
+	var req RPCRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeRPCError(w, http.StatusBadRequest, nil, CodeParseError, "invalid JSON-RPC payload", s.extensionURI)
+		return
+	}
+	if req.JSONRPC != JSONRPCVersion || req.Method == "" {
+		writeRPCError(w, http.StatusBadRequest, req.ID, CodeInvalidRequest, "invalid JSON-RPC 2.0 envelope", s.extensionURI)
+		return
+	}
+
+	if s.requireExtensionHeader && !headerHasExtension(r.Header, s.extensionURI) {
+		writeRPCError(w, http.StatusBadRequest, req.ID, CodeInvalidRequest, fmt.Sprintf("%s: %s header must include %s", ErrMissingExtension.Error(), HeaderA2AExtensions, s.extensionURI), s.extensionURI)
+		return
+	}
+
+	owner := taskOwner(r, verifyRes)
+
+	switch req.Method {
+	case MethodMessageSend, MethodTasksSend:
+		s.handleMessageSend(w, r, req, owner)
+	case MethodTasksGet:
+		s.handleTasksGet(w, r, req, owner)
+	case MethodTasksCancel:
+		s.handleTasksCancel(w, r, req, owner)
+	default:
+		writeRPCError(w, http.StatusOK, req.ID, CodeMethodNotFound, fmt.Sprintf("method not found: %s", req.Method), s.extensionURI)
+	}
+}
+
+func (s *Server) handleMessageSend(w http.ResponseWriter, r *http.Request, req RPCRequest, owner string) {
+	if s.engine == nil {
+		writeRPCError(w, http.StatusOK, req.ID, CodeInternalError, "A2A server has no configured EnvelopeEngine", s.extensionURI)
+		return
+	}
+	var params SendMessageParams
+	if len(bytes.TrimSpace(req.Params)) == 0 {
+		writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, "missing params", s.extensionURI)
+		return
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, fmt.Sprintf("invalid params: %v", err), s.extensionURI)
+		return
+	}
+
+	ctx := r.Context()
+	hook := s.telemetryHook()
+	if len(params.Metadata) > 0 {
+		ctx = telemetry.ExtractMeta(ctx, hook, params.Metadata)
+	}
+	if len(params.Message.Metadata) > 0 {
+		ctx = telemetry.ExtractMeta(ctx, hook, params.Message.Metadata)
+	}
+
+	if params.ID != "" && params.Message.TaskID == "" {
+		params.Message.TaskID = params.ID
+	}
+
+	action, err := decodeInboundMessageAction(params.Message)
+	if err != nil {
+		writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
+		return
+	}
+
+	if s.supportedOps != nil && !s.supportedOps[action.Operation] {
+		writeRPCError(w, http.StatusOK, req.ID, CodeUnsupportedOperation, fmt.Sprintf("operation %q is not supported by this A2A agent", action.Operation), s.extensionURI)
+		return
+	}
+
+	reqMeta, err := buildRequestMeta(r.Header, action)
+	if err != nil {
+		writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
+		return
+	}
+
+	env := &transport.OperationEnvelope{
+		Operation:  action.Operation,
+		ResourceID: action.ResourceID,
+		Meta:       reqMeta,
+		RawRequest: action.RawPayload,
+	}
+
+	rawRes, err := s.engine.HandleEnvelope(ctx, env)
+	if err != nil {
+		writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
+		return
+	}
+
+	task, ap2Attached, err := s.buildTaskFromResult(action.Operation, action.ResourceID, params.Message, rawRes)
+	if err != nil {
+		writeRPCError(w, http.StatusOK, req.ID, CodeInternalError, err.Error(), s.extensionURI)
+		return
+	}
+
+	if s.taskStore != nil {
+		now := s.clock()().UTC()
+		_ = s.taskStore.Put(ctx, TaskRecord{
+			Task:       *task,
+			Owner:      owner,
+			Operation:  action.Operation,
+			ResourceID: cmp.Or(extractEntityID(rawRes.RawBody), action.ResourceID),
+			UpdatedAt:  now,
+			ExpiresAt:  now.Add(s.taskTTL),
+		}, s.taskTTL)
+	}
+
+	extHeader := s.extensionURI
+	if ap2Attached {
+		extHeader = extHeader + ", " + AP2ExtensionURI
+	}
+	writeRPCResult(w, req.ID, task, extHeader)
+}
+
+func (s *Server) handleTasksGet(w http.ResponseWriter, r *http.Request, req RPCRequest, owner string) {
+	var params TaskQueryParams
+	if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.ID) == "" {
+		writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, "task id is required", s.extensionURI)
+		return
+	}
+	taskID := strings.TrimSpace(params.ID)
+
+	if s.taskStore != nil {
+		rec, err := s.taskStore.Get(r.Context(), taskID, owner)
+		if err == nil && rec != nil {
+			task := rec.Task
+			if params.HistoryLength > 0 && len(task.History) > params.HistoryLength {
+				task.History = task.History[len(task.History)-params.HistoryLength:]
+			}
+			writeRPCResult(w, req.ID, &task, s.extensionURI)
+			return
+		}
+		if err != nil && !errors.Is(err, ErrTaskNotFound) && !errors.Is(err, transport.ErrNotFound) {
+			writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
+			return
+		}
+	}
+
+	// Stateless fallback: deterministically derive checkout ID from ucp-checkout-<id> task IDs.
+	if chkID, ok := checkoutIDFromTaskID(taskID); ok && s.engine != nil && (s.supportedOps == nil || s.supportedOps[transport.OpGetCheckout]) {
+		env := &transport.OperationEnvelope{
+			Operation:  transport.OpGetCheckout,
+			ResourceID: chkID,
+			Meta: transport.RequestMeta{
+				Transport:          transport.TransportA2A,
+				Operation:          transport.OpGetCheckout,
+				ResourceID:         chkID,
+				AgentProfileHeader: r.Header.Get("UCP-Agent"),
+				Headers:            r.Header,
+			},
+		}
+		rawRes, err := s.engine.HandleEnvelope(r.Context(), env)
+		if err != nil {
+			code := mapTransportErrorToRPCCode(err)
+			if errors.Is(err, transport.ErrNotFound) {
+				code = CodeTaskNotFound
+			}
+			writeRPCError(w, http.StatusOK, req.ID, code, err.Error(), s.extensionURI)
+			return
+		}
+		task, ap2Attached, err := s.buildTaskFromResult(transport.OpGetCheckout, chkID, Message{TaskID: taskID, ContextID: chkID}, rawRes)
+		if err != nil {
+			writeRPCError(w, http.StatusOK, req.ID, CodeInternalError, err.Error(), s.extensionURI)
+			return
+		}
+		extHeader := s.extensionURI
+		if ap2Attached {
+			extHeader = extHeader + ", " + AP2ExtensionURI
+		}
+		writeRPCResult(w, req.ID, task, extHeader)
+		return
+	}
+
+	writeRPCError(w, http.StatusOK, req.ID, CodeTaskNotFound, fmt.Sprintf("task %q not found", taskID), s.extensionURI)
+}
+
+func (s *Server) handleTasksCancel(w http.ResponseWriter, r *http.Request, req RPCRequest, owner string) {
+	var params TaskQueryParams
+	if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.ID) == "" {
+		writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, "task id is required", s.extensionURI)
+		return
+	}
+	taskID := strings.TrimSpace(params.ID)
+
+	var checkoutID string
+	if s.taskStore != nil {
+		rec, err := s.taskStore.Get(r.Context(), taskID, owner)
+		if err != nil && !errors.Is(err, ErrTaskNotFound) && !errors.Is(err, transport.ErrNotFound) {
+			writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
+			return
+		}
+		if rec != nil && isCheckoutOp(rec.Operation) {
+			checkoutID = rec.ResourceID
+		}
+	}
+	if checkoutID == "" {
+		if id, ok := checkoutIDFromTaskID(taskID); ok {
+			checkoutID = id
+		}
+	}
+	if checkoutID == "" || s.engine == nil || (s.supportedOps != nil && !s.supportedOps[transport.OpCancelCheckout]) {
+		writeRPCError(w, http.StatusOK, req.ID, CodeTaskNotCancelable, fmt.Sprintf("task %q cannot be canceled", taskID), s.extensionURI)
+		return
+	}
+
+	env := &transport.OperationEnvelope{
+		Operation:  transport.OpCancelCheckout,
+		ResourceID: checkoutID,
+		Meta: transport.RequestMeta{
+			Transport:          transport.TransportA2A,
+			Operation:          transport.OpCancelCheckout,
+			ResourceID:         checkoutID,
+			AgentProfileHeader: r.Header.Get("UCP-Agent"),
+			IdempotencyKey:     r.Header.Get("Idempotency-Key"),
+			Headers:            r.Header,
+		},
+	}
+	rawRes, err := s.engine.HandleEnvelope(r.Context(), env)
+	if err != nil {
+		writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
+		return
+	}
+	task, _, err := s.buildTaskFromResult(transport.OpCancelCheckout, checkoutID, Message{TaskID: taskID, ContextID: checkoutID}, rawRes)
+	if err != nil {
+		writeRPCError(w, http.StatusOK, req.ID, CodeInternalError, err.Error(), s.extensionURI)
+		return
+	}
+	if s.taskStore != nil {
+		now := s.clock()().UTC()
+		_ = s.taskStore.Put(r.Context(), TaskRecord{
+			Task:       *task,
+			Owner:      owner,
+			Operation:  transport.OpCancelCheckout,
+			ResourceID: checkoutID,
+			UpdatedAt:  now,
+			ExpiresAt:  now.Add(s.taskTTL),
+		}, s.taskTTL)
+	}
+	writeRPCResult(w, req.ID, task, s.extensionURI)
+}
+
+func (s *Server) buildTaskFromResult(op, resourceID string, inMsg Message, res *transport.RawCallResult) (*Task, bool, error) {
+	nowStr := s.clock()().UTC().Format(time.RFC3339Nano)
+	entityID := cmp.Or(extractEntityID(res.RawBody), resourceID)
+
+	taskID := strings.TrimSpace(inMsg.TaskID)
+	if taskID == "" {
+		if isCheckoutOp(op) && entityID != "" {
+			taskID = taskIDForCheckout(entityID)
+		} else {
+			var err error
+			taskID, err = randomTaskID()
+			if err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	contextID := cmp.Or(strings.TrimSpace(inMsg.ContextID), entityID, taskID)
+
+	if res.Recoverable != nil {
+		sanitizedMsg := transport.SanitizeMessage(res.Recoverable.Message)
+		errPart, err := EncodeUCPDataPart(DataKeyError, res.RawBody, s.extensionURI)
+		if err != nil {
+			return nil, false, err
+		}
+		state := TaskStateInputRequired
+		if strings.EqualFold(res.Recoverable.Severity, "fatal") {
+			state = TaskStateFailed
+		}
+		return &Task{
+			Kind:      EntityKindTask,
+			ID:        taskID,
+			ContextID: contextID,
+			Status: TaskStatus{
+				State:     state,
+				Timestamp: nowStr,
+				Message: &Message{
+					Kind:      EntityKindMessage,
+					Role:      RoleAgent,
+					TaskID:    taskID,
+					ContextID: contextID,
+					Parts: []Part{
+						{Kind: PartKindText, Text: sanitizedMsg},
+						errPart,
+					},
+				},
+			},
+			Artifacts: []Artifact{
+				{
+					ArtifactID: taskID + "-error",
+					Name:       DataKeyError,
+					Parts:      []Part{errPart},
+				},
+			},
+			Metadata: map[string]any{
+				"ucp_operation":   op,
+				"ucp_resource_id": entityID,
+			},
+		}, false, nil
+	}
+
+	_, respKey := DataKeyForOperation(op)
+	dataPart, err := EncodeUCPDataPart(respKey, res.RawBody, s.extensionURI)
+	if err != nil {
+		return nil, false, err
+	}
+	parts := []Part{dataPart}
+
+	ap2Attached := false
+	if isCheckoutOp(op) || isOrderOp(op) {
+		if block, ok, bErr := ap2bridge.ExtractAP2BlockFromJSON(res.RawBody); bErr == nil && ok && block != nil {
+			if block.CheckoutReceipt != "" || block.PaymentReceipt != "" {
+				receiptPart, rErr := EmbedAP2ReceiptBundle(ap2a2a.ReceiptBundle{
+					CheckoutReceipt: block.CheckoutReceipt,
+					PaymentReceipt:  block.PaymentReceipt,
+				})
+				if rErr != nil {
+					return nil, false, rErr
+				}
+				parts = append(parts, receiptPart)
+				ap2Attached = true
+			}
+		}
+	}
+
+	state := taskStateForResult(op, res.RawBody)
+	return &Task{
+		Kind:      EntityKindTask,
+		ID:        taskID,
+		ContextID: contextID,
+		Status: TaskStatus{
+			State:     state,
+			Timestamp: nowStr,
+		},
+		Artifacts: []Artifact{
+			{
+				ArtifactID: taskID + "-result",
+				Name:       respKey,
+				Parts:      parts,
+			},
+		},
+		Metadata: map[string]any{
+			"ucp_operation":   op,
+			"ucp_resource_id": entityID,
+		},
+	}, ap2Attached, nil
+}
+
+func (s *Server) verifyRequest(r *http.Request) (*signing.VerifyResult, context.Context, error) {
+	ctx := r.Context()
+	opts := signing.VerifyOptions{
+		RequireContentDigest: true,
+		MaxBodyBytes:         s.maxBodyBytes,
+		Clock:                s.clock(),
+	}
+	if s.verifyOpts != nil {
+		opts = *s.verifyOpts
+	}
+	var (
+		agentURL  string
+		agentProf *discovery.Profile
+		reqVer    string
+		err       error
+	)
+	if opts.Resolver == nil && opts.PublicKey == nil && s.engine != nil {
+		meta := transport.RequestMeta{
+			Transport:          transport.TransportA2A,
+			AgentProfileHeader: r.Header.Get("UCP-Agent"),
+			Headers:            r.Header,
+		}
+		agentURL, agentProf, reqVer, err = s.engine.ResolveAgentProfileWithVersion(ctx, meta)
+		if err != nil {
+			telemetry.RecordSignatureReject(ctx, s.telemetryHook(), telemetry.SignatureRejectEvent{
+				Transport:  string(transport.TransportA2A),
+				ReasonCode: signing.ErrorCode(err),
+				Err:        err,
+			})
+			return nil, ctx, err
+		}
+	}
+	res, err := transport.VerifyInboundHTTPRequestWithTelemetry(r, &opts, agentProf, transport.TransportA2A, "", s.telemetryHook())
+	if err != nil {
+		return nil, ctx, err
+	}
+	var keyID string
+	if res != nil {
+		keyID = res.KeyID
+	}
+	if agentURL != "" || agentProf != nil {
+		ctx = transport.ContextWithVerifiedAgent(ctx, agentURL, agentProf, keyID, reqVer)
+	}
+	return res, ctx, nil
+}
+
+func buildRequestMeta(headers http.Header, action *decodedActionRequest) (transport.RequestMeta, error) {
+	var (
+		metaProfile string
+		metaVersion string
+		metaIdem    string
+	)
+	if action.Meta != nil {
+		metaIdem = strings.TrimSpace(action.Meta.IdempotencyKey)
+		if action.Meta.UCPAgent != nil {
+			metaProfile = strings.TrimSpace(action.Meta.UCPAgent.Profile)
+			metaVersion = strings.TrimSpace(action.Meta.UCPAgent.Version)
+		}
+	}
+	var hdrAgent, hdrIdem string
+	if headers != nil {
+		hdrAgent = headers.Get("UCP-Agent")
+		hdrIdem = strings.TrimSpace(headers.Get("Idempotency-Key"))
+	}
+	if hdrIdem != "" && metaIdem != "" && hdrIdem != metaIdem {
+		return transport.RequestMeta{}, fmt.Errorf("%w: conflicting Idempotency-Key header and a2a.ucp.meta.idempotency_key values", transport.ErrInvalidRequest)
+	}
+	return transport.RequestMeta{
+		Transport:          transport.TransportA2A,
+		Operation:          action.Operation,
+		ResourceID:         action.ResourceID,
+		AgentProfileHeader: hdrAgent,
+		AgentProfileURL:    metaProfile,
+		AgentVersion:       metaVersion,
+		IdempotencyKey:     cmp.Or(metaIdem, hdrIdem),
+		RawRequest:         action.RawPayload,
+		Headers:            headers,
+	}, nil
+}
+
+func taskStateForResult(op string, rawBody json.RawMessage) TaskState {
+	status := extractEntityStatus(rawBody)
+	switch {
+	case isCheckoutOp(op):
+		return MapCheckoutStatusToTaskState(status)
+	case op == transport.OpCancelCart || op == transport.OpCancelOrder || strings.EqualFold(status, "canceled"):
+		return TaskStateCanceled
+	default:
+		return TaskStateCompleted
+	}
+}
+
+func extractEntityID(raw json.RawMessage) string {
+	top, err := schema.ParseTopLevelEnvelope(raw)
+	if err != nil {
+		return ""
+	}
+	rawID, ok := top["id"]
+	if !ok {
+		return ""
+	}
+	var id string
+	if err := json.Unmarshal(rawID, &id); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(id)
+}
+
+func extractEntityStatus(raw json.RawMessage) string {
+	top, err := schema.ParseTopLevelEnvelope(raw)
+	if err != nil {
+		return ""
+	}
+	rawStatus, ok := top["status"]
+	if !ok {
+		return ""
+	}
+	var status string
+	if err := json.Unmarshal(rawStatus, &status); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(status)
+}
+
+func isCheckoutOp(op string) bool {
+	switch op {
+	case transport.OpCreateCheckout, transport.OpGetCheckout, transport.OpUpdateCheckout, transport.OpCompleteCheckout, transport.OpCancelCheckout:
+		return true
+	default:
+		return false
+	}
+}
+
+func isOrderOp(op string) bool {
+	switch op {
+	case transport.OpGetOrder, transport.OpUpdateOrder, transport.OpCancelOrder:
+		return true
+	default:
+		return false
+	}
+}
+
+func headerHasExtension(h http.Header, extURI string) bool {
+	if h == nil || extURI == "" {
+		return false
+	}
+	for _, val := range h.Values(HeaderA2AExtensions) {
+		for item := range strings.SplitSeq(val, ",") {
+			if strings.TrimSpace(item) == extURI {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func taskOwner(r *http.Request, verifyRes *signing.VerifyResult) string {
+	if verifyRes == nil {
+		return ""
+	}
+	var agent string
+	if r != nil && slices.Contains(verifyRes.CoveredComponents, "ucp-agent") {
+		agent = strings.TrimSpace(r.Header.Get("UCP-Agent"))
+	}
+	switch {
+	case verifyRes.KeyID != "" && agent != "":
+		return "kid:" + verifyRes.KeyID + "|agent:" + agent
+	case verifyRes.KeyID != "":
+		return "kid:" + verifyRes.KeyID
+	case agent != "":
+		return "agent:" + agent
+	default:
+		return ""
+	}
+}
+
+func peekRequestID(r *http.Request, maxBodyBytes int64) json.RawMessage {
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	if err != nil || len(data) == 0 || int64(len(data)) > maxBodyBytes {
+		return nil
+	}
+	r.Body = io.NopCloser(bytes.NewReader(data))
+	var probe struct {
+		ID json.RawMessage `json:"id"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return nil
+	}
+	return probe.ID
+}
+
+func randomTaskID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("a2a: generating task ID: %w", err)
+	}
+	return "task_" + hex.EncodeToString(b[:]), nil
+}
+
+func mapTransportErrorToRPCCode(err error) int {
+	if errors.Is(err, ErrTaskNotFound) {
+		return CodeTaskNotFound
+	}
+	if errors.Is(err, transport.ErrSessionLocked) ||
+		errors.Is(err, negotiate.ErrAP2SessionLockViolation) ||
+		errors.Is(err, transport.ErrAP2SessionStateUnknown) {
+		return CodeAppSessionLock
+	}
+	if errors.Is(err, transport.ErrUnsupportedCapability) {
+		return CodeUnsupportedOperation
+	}
+	switch transport.HTTPStatusForError(err) {
+	case http.StatusNotFound:
+		return CodeAppNotFound
+	case http.StatusServiceUnavailable:
+		return CodeAppCapacityExceeded
+	case http.StatusConflict:
+		return CodeAppConflict
+	case http.StatusUnauthorized:
+		return CodeAppUnauthorized
+	case http.StatusForbidden:
+		return CodeAppForbidden
+	case http.StatusUnprocessableEntity:
+		return CodeAppUnprocessable
+	case http.StatusBadRequest:
+		return CodeInvalidParams
+	default:
+		return CodeInternalError
+	}
+}
+
+func writeRPCResult(w http.ResponseWriter, id json.RawMessage, result any, extHeader string) {
+	rawResult, err := json.Marshal(result)
+	if err != nil {
+		writeRPCError(w, http.StatusInternalServerError, id, CodeInternalError, "encoding task result", extHeader)
+		return
+	}
+	if extHeader != "" {
+		w.Header().Set(HeaderA2AExtensions, extHeader)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(RPCResponse{
+		JSONRPC: JSONRPCVersion,
+		ID:      id,
+		Result:  rawResult,
+	})
+}
+
+func writeRPCError(w http.ResponseWriter, statusCode int, id json.RawMessage, code int, message, extHeader string) {
+	if extHeader != "" {
+		w.Header().Set(HeaderA2AExtensions, extHeader)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(RPCResponse{
+		JSONRPC: JSONRPCVersion,
+		ID:      id,
+		Error: &RPCError{
+			Code:    code,
+			Message: transport.SanitizeMessage(message),
+		},
+	})
+}
+
+type memoryTaskEntry struct {
+	rec     TaskRecord
+	lruElem *list.Element
+}
+
+type memoryTaskStore struct {
+	mu       sync.Mutex
+	maxTasks int
+	clock    func() time.Time
+	tasks    map[string]*memoryTaskEntry
+	lru      *list.List
+}
+
+// NewMemoryTaskStore constructs a bounded, concurrency-safe in-memory [TaskStore]
+// with TTL expiry, owner enforcement, and LRU eviction.
+func NewMemoryTaskStore(maxTasks int, clock func() time.Time) TaskStore {
+	if maxTasks <= 0 {
+		maxTasks = defaultMaxTasks
+	}
+	if clock == nil {
+		clock = time.Now
+	}
+	return &memoryTaskStore{
+		maxTasks: maxTasks,
+		clock:    clock,
+		tasks:    make(map[string]*memoryTaskEntry),
+		lru:      list.New(),
+	}
+}
+
+func (s *memoryTaskStore) Put(ctx context.Context, rec TaskRecord, ttl time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if rec.Task.ID == "" {
+		return fmt.Errorf("%w: empty task ID", transport.ErrInvalidRequest)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.clock()
+	if rec.UpdatedAt.IsZero() {
+		rec.UpdatedAt = now
+	}
+	if ttl > 0 && rec.ExpiresAt.IsZero() {
+		rec.ExpiresAt = now.Add(ttl)
+	}
+	if ent, exists := s.tasks[rec.Task.ID]; exists {
+		if ent.rec.Owner != "" && ent.rec.Owner != rec.Owner {
+			return fmt.Errorf("%w: A2A task belongs to another agent", transport.ErrUnauthorized)
+		}
+		ent.rec = rec
+		s.lru.MoveToFront(ent.lruElem)
+		return nil
+	}
+	if s.lru.Len() >= s.maxTasks {
+		if back := s.lru.Back(); back != nil {
+			if evicted, ok := back.Value.(*memoryTaskEntry); ok {
+				delete(s.tasks, evicted.rec.Task.ID)
+			}
+			s.lru.Remove(back)
+		}
+	}
+	ent := &memoryTaskEntry{rec: rec}
+	ent.lruElem = s.lru.PushFront(ent)
+	s.tasks[rec.Task.ID] = ent
+	return nil
+}
+
+func (s *memoryTaskStore) Get(ctx context.Context, taskID, owner string) (*TaskRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ent, ok := s.tasks[taskID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrTaskNotFound, taskID)
+	}
+	now := s.clock()
+	if !ent.rec.ExpiresAt.IsZero() && !now.Before(ent.rec.ExpiresAt) {
+		delete(s.tasks, taskID)
+		s.lru.Remove(ent.lruElem)
+		return nil, fmt.Errorf("%w: expired task %s", ErrTaskNotFound, taskID)
+	}
+	if ent.rec.Owner != "" && ent.rec.Owner != owner {
+		return nil, fmt.Errorf("%w: A2A task belongs to another agent", transport.ErrUnauthorized)
+	}
+	s.lru.MoveToFront(ent.lruElem)
+	cp := ent.rec
+	return &cp, nil
+}

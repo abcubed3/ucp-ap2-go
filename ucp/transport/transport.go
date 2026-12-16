@@ -265,8 +265,10 @@ type profileBuildConfig struct {
 	mapOrder              map[string][]string
 	restEndpoint          string
 	mcpEndpoint           string
+	a2aEndpoint           string
 	commonRESTEndpoint    string
 	commonMCPEndpoint     string
+	commonA2AEndpoint     string
 	orderWebhookURL       string
 	allowInsecureLoopback bool
 }
@@ -348,6 +350,14 @@ func WithProfileMCPEndpoint(endpoint string) ProfileOption {
 	}
 }
 
+// WithProfileA2AEndpoint declares the A2A transport endpoint (Agent Card URL or
+// A2A JSON-RPC endpoint) on the built profile.
+func WithProfileA2AEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.a2aEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
 // WithProfileCommonRESTEndpoint declares the REST transport endpoint for the
 // dev.ucp.common service on the built profile. When omitted, common
 // capabilities default to the endpoint configured by [WithProfileRESTEndpoint].
@@ -363,6 +373,15 @@ func WithProfileCommonRESTEndpoint(endpoint string) ProfileOption {
 func WithProfileCommonMCPEndpoint(endpoint string) ProfileOption {
 	return func(c *profileBuildConfig) {
 		c.commonMCPEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithProfileCommonA2AEndpoint declares the A2A transport endpoint for the
+// dev.ucp.common service on the built profile. When omitted, common
+// capabilities default to the endpoint configured by [WithProfileA2AEndpoint].
+func WithProfileCommonA2AEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.commonA2AEndpoint = strings.TrimSpace(endpoint)
 	}
 }
 
@@ -424,6 +443,19 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 			Spec:      "https://ucp.dev/" + ver + "/specification/overview",
 			Transport: string(TransportMCP),
 			Schema:    "https://ucp.dev/" + ver + "/services/shopping/mcp.openrpc.json",
+			Endpoint:  u.String(),
+		})
+	}
+	if cfg.a2aEndpoint != "" {
+		u, err := discovery.ValidateEndpointURLWithOptions(cfg.a2aEndpoint, urlOpts)
+		if err != nil {
+			return nil, fmt.Errorf("transport: invalid A2A endpoint %q: %w", cfg.a2aEndpoint, err)
+		}
+		shoppingBindings = append(shoppingBindings, discovery.ServiceBinding{
+			Version:   ver,
+			Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+			Transport: string(TransportA2A),
+			Schema:    "https://ucp.dev/" + ver + "/services/shopping/a2a.agent.json",
 			Endpoint:  u.String(),
 		})
 	}
@@ -519,7 +551,7 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 		}
 	}
 
-	if hasCommonServiceCapability(caps) || cfg.commonRESTEndpoint != "" || cfg.commonMCPEndpoint != "" {
+	if hasCommonServiceCapability(caps) || cfg.commonRESTEndpoint != "" || cfg.commonMCPEndpoint != "" || cfg.commonA2AEndpoint != "" {
 		var commonBindings []discovery.ServiceBinding
 		commonREST := cmp.Or(cfg.commonRESTEndpoint, cfg.restEndpoint)
 		if commonREST != "" {
@@ -546,6 +578,20 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 				Spec:      "https://ucp.dev/" + ver + "/specification/overview",
 				Transport: string(TransportMCP),
 				Schema:    "https://ucp.dev/" + ver + "/services/common/mcp.openrpc.json",
+				Endpoint:  u.String(),
+			})
+		}
+		commonA2A := cmp.Or(cfg.commonA2AEndpoint, cfg.a2aEndpoint)
+		if commonA2A != "" {
+			u, err := discovery.ValidateEndpointURLWithOptions(commonA2A, urlOpts)
+			if err != nil {
+				return nil, fmt.Errorf("transport: invalid common A2A endpoint %q: %w", commonA2A, err)
+			}
+			commonBindings = append(commonBindings, discovery.ServiceBinding{
+				Version:   ver,
+				Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+				Transport: string(TransportA2A),
+				Schema:    "https://ucp.dev/" + ver + "/services/common/a2a.agent.json",
 				Endpoint:  u.String(),
 			})
 		}
