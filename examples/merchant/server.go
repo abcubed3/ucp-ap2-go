@@ -617,6 +617,16 @@ func buildProfile(baseURL string, signingKeys ...discovery.SigningKey) *discover
 					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
 					Schema:  "https://ucp.dev/2026-08-25/schemas/catalog.schema.json",
 				}},
+				schema.CapabilityCatalogSearchID: {{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/catalog.schema.json",
+				}},
+				schema.CapabilityCatalogLookupID: {{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/catalog.schema.json",
+				}},
 				schema.CapabilityLocationID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/location",

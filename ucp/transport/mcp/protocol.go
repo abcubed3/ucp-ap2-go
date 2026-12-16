@@ -71,6 +71,8 @@ const (
 // UCP MCP shopping tool names matching services/shopping/mcp.openrpc.json.
 const (
 	ToolSearchCatalog     = transport.OpSearchCatalog
+	ToolLookupCatalog     = transport.OpLookupCatalog
+	ToolGetProduct        = transport.OpGetProduct
 	ToolLookupCatalogItem = transport.OpLookupCatalogItem
 	ToolSearchLocations   = transport.OpSearchLocations
 	ToolLookupLocation    = transport.OpLookupLocation

@@ -56,6 +56,35 @@ func RunConformanceSuite(t *testing.T, client transport.CommerceClient, profile 
 		t.Fatalf("LookupCatalogItem(sku_espresso) = (%+v, %v)", lookedUpItem, err)
 	}
 
+	// 1b. Batch LookupCatalog with deduplication, SKU correlation, and unmatched IDs.
+	batchResp, err := client.LookupCatalog(ctx, &schema.CatalogLookupRequest{
+		IDs: []string{"sku_espresso", "sku_espresso", "COF-ESP-001", "missing_sku"},
+	})
+	if err != nil {
+		t.Fatalf("LookupCatalog: %v", err)
+	}
+	if len(batchResp.Items) != 1 || batchResp.Items[0].Product == nil || batchResp.Items[0].Product.ID != "sku_espresso" {
+		t.Fatalf("LookupCatalog items = %+v, want 1 deduplicated sku_espresso entry", batchResp.Items)
+	}
+	if !slices.Equal(batchResp.Items[0].Inputs, []string{"sku_espresso", "COF-ESP-001"}) {
+		t.Fatalf("LookupCatalog inputs = %v, want [sku_espresso COF-ESP-001]", batchResp.Items[0].Inputs)
+	}
+	if !slices.Equal(batchResp.UnmatchedIDs, []string{"missing_sku"}) {
+		t.Fatalf("LookupCatalog unmatched_ids = %v, want [missing_sku]", batchResp.UnmatchedIDs)
+	}
+
+	// 1c. GetProduct with variant option filtering.
+	prodDetail, err := client.GetProduct(ctx, &schema.GetProductRequest{
+		ID:      "sku_espresso",
+		Options: map[string]string{"size": "12oz"},
+	})
+	if err != nil {
+		t.Fatalf("GetProduct(sku_espresso): %v", err)
+	}
+	if len(prodDetail.Variants) != 1 || prodDetail.Variants[0].ID != "var_espresso_12oz" {
+		t.Fatalf("GetProduct filtered variants = %+v, want [var_espresso_12oz]", prodDetail.Variants)
+	}
+
 	// 2. Location iter.Seq2 pagination across multiple pages.
 	for loc, err := range client.SearchLocations(ctx, &schema.LocationSearchRequest{Limit: 2}) {
 		if err != nil {
@@ -284,24 +313,39 @@ func ExpectedOperationsForProfile(profile *discovery.Profile) []string {
 			has[name] = true
 		}
 	}
-	var ops []string
+	opSet := make(map[string]struct{}, 15)
+	addOp := func(op string) { opSet[op] = struct{}{} }
+	if has[schema.CapabilityCatalogSearchID] {
+		addOp(transport.OpSearchCatalog)
+	}
+	if has[schema.CapabilityCatalogLookupID] {
+		addOp(transport.OpLookupCatalog)
+		addOp(transport.OpGetProduct)
+	}
 	if has[schema.CapabilityCatalogID] {
-		ops = append(ops, transport.OpSearchCatalog, transport.OpLookupCatalogItem)
+		addOp(transport.OpSearchCatalog)
+		addOp(transport.OpLookupCatalogItem)
 	}
 	if has[schema.CapabilityLocationID] {
-		ops = append(ops, transport.OpSearchLocations, transport.OpLookupLocation)
+		addOp(transport.OpSearchLocations)
+		addOp(transport.OpLookupLocation)
 	}
 	if has[schema.CapabilityCartID] {
-		ops = append(ops, transport.OpCreateCart, transport.OpGetCart, transport.OpUpdateCart, transport.OpCancelCart)
+		addOp(transport.OpCreateCart)
+		addOp(transport.OpGetCart)
+		addOp(transport.OpUpdateCart)
+		addOp(transport.OpCancelCart)
 	}
 	if has[schema.CapabilityCheckoutID] {
-		ops = append(ops,
-			transport.OpCreateCheckout,
-			transport.OpGetCheckout,
-			transport.OpUpdateCheckout,
-			transport.OpCompleteCheckout,
-			transport.OpCancelCheckout,
-		)
+		addOp(transport.OpCreateCheckout)
+		addOp(transport.OpGetCheckout)
+		addOp(transport.OpUpdateCheckout)
+		addOp(transport.OpCompleteCheckout)
+		addOp(transport.OpCancelCheckout)
+	}
+	ops := make([]string, 0, len(opSet))
+	for op := range opSet {
+		ops = append(ops, op)
 	}
 	slices.Sort(ops)
 	return ops
@@ -341,14 +385,35 @@ func AssertPartialCapabilityConformance(t *testing.T, profile *discovery.Profile
 		return len(profile.UCP.Capabilities[capID]) > 0
 	}
 
-	if hasCap(schema.CapabilityCatalogID) {
+	hasCatalogSearch := hasCap(schema.CapabilityCatalogSearchID) || hasCap(schema.CapabilityCatalogID)
+	hasCatalogLookup := hasCap(schema.CapabilityCatalogLookupID)
+	hasLegacyCatalog := hasCap(schema.CapabilityCatalogID)
+
+	if hasCatalogSearch {
 		if _, err := restClient.SearchCatalogPage(ctx, &schema.CatalogSearchRequest{Limit: 1}); err != nil {
-			t.Fatalf("REST SearchCatalogPage on catalog-enabled server: %v", err)
+			t.Fatalf("REST SearchCatalogPage on catalog-search-enabled server: %v", err)
 		}
 	} else {
 		_, err := restClient.SearchCatalogPage(ctx, &schema.CatalogSearchRequest{Limit: 1})
 		assertRESTRouteUnmounted(t, transport.OpSearchCatalog, err)
-		_, err = restClient.LookupCatalogItem(ctx, "sku_espresso")
+	}
+
+	if hasCatalogLookup {
+		if _, err := restClient.LookupCatalog(ctx, &schema.CatalogLookupRequest{IDs: []string{"sku_espresso"}}); err != nil {
+			t.Fatalf("REST LookupCatalog on catalog-lookup-enabled server: %v", err)
+		}
+		if _, err := restClient.GetProduct(ctx, &schema.GetProductRequest{ID: "sku_espresso"}); err != nil {
+			t.Fatalf("REST GetProduct on catalog-lookup-enabled server: %v", err)
+		}
+	} else {
+		_, err := restClient.LookupCatalog(ctx, &schema.CatalogLookupRequest{IDs: []string{"sku_espresso"}})
+		assertRESTRouteUnmounted(t, transport.OpLookupCatalog, err)
+		_, err = restClient.GetProduct(ctx, &schema.GetProductRequest{ID: "sku_espresso"})
+		assertRESTRouteUnmounted(t, transport.OpGetProduct, err)
+	}
+
+	if !hasLegacyCatalog {
+		_, err := restClient.LookupCatalogItem(ctx, "sku_espresso")
 		assertRESTRouteUnmounted(t, transport.OpLookupCatalogItem, err)
 	}
 

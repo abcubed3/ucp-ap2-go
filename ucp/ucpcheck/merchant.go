@@ -306,10 +306,12 @@ func NewServer(opts ...Option) (*Server, error) {
 
 	merchant := NewMerchant(cfg.baseURL, cfg.clock)
 	handlers := transport.Handlers{
-		Catalog:  merchant,
-		Location: merchant,
-		Cart:     merchant,
-		Checkout: merchant,
+		Catalog:       merchant,
+		CatalogSearch: merchant,
+		CatalogLookup: merchant,
+		Location:      merchant,
+		Cart:          merchant,
+		Checkout:      merchant,
 	}
 	if cfg.handlers != nil {
 		handlers = *cfg.handlers
@@ -561,6 +563,14 @@ func filterHandlersByCapabilities(merchant *Merchant, caps []string) transport.H
 	var h transport.Handlers
 	if slices.Contains(caps, schema.CapabilityCatalogID) {
 		h.Catalog = merchant
+		h.CatalogSearch = merchant
+		h.CatalogLookup = merchant
+	}
+	if slices.Contains(caps, schema.CapabilityCatalogSearchID) {
+		h.CatalogSearch = merchant
+	}
+	if slices.Contains(caps, schema.CapabilityCatalogLookupID) {
+		h.CatalogLookup = merchant
 	}
 	if slices.Contains(caps, schema.CapabilityLocationID) {
 		h.Location = merchant
@@ -615,6 +625,22 @@ func buildMerchantProfileForVersion(
 			},
 		},
 		{
+			name: schema.CapabilityCatalogSearchID,
+			entry: discovery.CapabilityEntry{
+				Version: ver,
+				Spec:    "https://ucp.dev/" + ver + "/specification/catalog",
+				Schema:  "https://ucp.dev/" + ver + "/schemas/catalog.schema.json",
+			},
+		},
+		{
+			name: schema.CapabilityCatalogLookupID,
+			entry: discovery.CapabilityEntry{
+				Version: ver,
+				Spec:    "https://ucp.dev/" + ver + "/specification/catalog",
+				Schema:  "https://ucp.dev/" + ver + "/schemas/catalog.schema.json",
+			},
+		},
+		{
 			name: schema.CapabilityLocationID,
 			entry: discovery.CapabilityEntry{
 				Version: ver,
@@ -658,12 +684,20 @@ func buildMerchantProfileForVersion(
 		},
 	}
 
+	hasCatalogLookup := handlers.CatalogLookup != nil
+	if !hasCatalogLookup && handlers.Catalog != nil {
+		_, hasCatalogLookup = handlers.Catalog.(transport.CatalogLookupService)
+	}
 	caps := make(map[string][]discovery.CapabilityEntry, len(allCaps))
 	for _, c := range allCaps {
 		include := false
 		switch c.name {
 		case schema.CapabilityCatalogID:
 			include = handlers.Catalog != nil
+		case schema.CapabilityCatalogSearchID:
+			include = handlers.CatalogSearch != nil || handlers.Catalog != nil
+		case schema.CapabilityCatalogLookupID:
+			include = hasCatalogLookup
 		case schema.CapabilityLocationID:
 			include = handlers.Location != nil
 		case schema.CapabilityCartID:
@@ -885,15 +919,26 @@ func (v *memoryTokenVerifier) VerifyAccessToken(_ context.Context, token string)
 	return id.Clone(), nil
 }
 
-var _ transport.MerchantService = (*Merchant)(nil)
+var (
+	_ transport.MerchantService      = (*Merchant)(nil)
+	_ transport.CatalogSearchService = (*Merchant)(nil)
+	_ transport.CatalogLookupService = (*Merchant)(nil)
+)
+
+func int64Ptr(v int64) *int64 { return &v }
 
 // NewMerchant initializes a seeded in-memory UCP merchant.
 func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 	if clock == nil {
 		clock = time.Now
 	}
+	cleanBase := strings.TrimSuffix(baseURL, "/")
+	mediaBase := cleanBase
+	if mediaBase == "" {
+		mediaBase = DefaultBaseURL
+	}
 	return &Merchant{
-		baseURL: strings.TrimSuffix(baseURL, "/"),
+		baseURL: cleanBase,
 		clock:   clock,
 		catalog: []schema.CatalogItem{
 			{
@@ -905,7 +950,69 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 				Price:             schema.Money{Amount: 1850, Currency: "USD"},
 				InStock:           true,
 				QuantityAvailable: 25,
-				LocationIDs:       []string{"loc_nyc", "loc_sf"},
+				Availability: &schema.Availability{
+					Available: true,
+					Status:    "in_stock",
+					Quantity:  int64Ptr(25),
+				},
+				ImageURL: mediaBase + "/media/espresso-hero.jpg",
+				Media: []schema.MediaAsset{
+					{
+						Type:     "image",
+						URL:      mediaBase + "/media/espresso-hero.jpg",
+						AltText:  "Single Origin Espresso bag",
+						MimeType: "image/jpeg",
+						Width:    1200,
+						Height:   900,
+					},
+					{
+						Type:     "video",
+						URL:      mediaBase + "/media/espresso-brew.mp4",
+						AltText:  "Espresso extraction guide",
+						MimeType: "video/mp4",
+						Width:    1920,
+						Height:   1080,
+					},
+				},
+				Variants: []schema.ProductVariant{
+					{
+						ID:      "var_espresso_12oz",
+						SKU:     "COF-ESP-001-12OZ",
+						Title:   "12oz Whole Bean",
+						Options: map[string]string{"size": "12oz", "grind": "whole_bean"},
+						Price:   schema.Money{Amount: 1850, Currency: "USD"},
+						Availability: schema.Availability{
+							Available: true,
+							Status:    "in_stock",
+							Quantity:  int64Ptr(15),
+						},
+						Media: []schema.MediaAsset{
+							{
+								Type:     "image",
+								URL:      mediaBase + "/media/espresso-12oz.jpg",
+								AltText:  "12oz Espresso bag",
+								MimeType: "image/jpeg",
+								Width:    800,
+								Height:   800,
+							},
+						},
+						LocationIDs: []string{"loc_nyc", "loc_sf"},
+					},
+					{
+						ID:      "var_espresso_24oz",
+						SKU:     "COF-ESP-001-24OZ",
+						Title:   "24oz Whole Bean",
+						Options: map[string]string{"size": "24oz", "grind": "whole_bean"},
+						Price:   schema.Money{Amount: 3400, Currency: "USD"},
+						Availability: schema.Availability{
+							Available: true,
+							Status:    "in_stock",
+							Quantity:  int64Ptr(10),
+						},
+						LocationIDs: []string{"loc_sf"},
+					},
+				},
+				LocationIDs: []string{"loc_nyc", "loc_sf"},
 			},
 			{
 				ID:                "sku_matcha",
@@ -916,7 +1023,38 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 				Price:             schema.Money{Amount: 2400, Currency: "USD"},
 				InStock:           true,
 				QuantityAvailable: 15,
-				LocationIDs:       []string{"loc_nyc", "loc_la"},
+				Availability: &schema.Availability{
+					Available: true,
+					Status:    "in_stock",
+					Quantity:  int64Ptr(15),
+				},
+				ImageURL: mediaBase + "/media/matcha-hero.jpg",
+				Media: []schema.MediaAsset{
+					{
+						Type:     "image",
+						URL:      mediaBase + "/media/matcha-hero.jpg",
+						AltText:  "Ceremonial Matcha Tin",
+						MimeType: "image/jpeg",
+						Width:    1000,
+						Height:   1000,
+					},
+				},
+				Variants: []schema.ProductVariant{
+					{
+						ID:      "var_matcha_30g",
+						SKU:     "TEA-MAT-002-30G",
+						Title:   "30g Ceremonial Tin",
+						Options: map[string]string{"size": "30g"},
+						Price:   schema.Money{Amount: 2400, Currency: "USD"},
+						Availability: schema.Availability{
+							Available: true,
+							Status:    "in_stock",
+							Quantity:  int64Ptr(15),
+						},
+						LocationIDs: []string{"loc_nyc", "loc_la"},
+					},
+				},
+				LocationIDs: []string{"loc_nyc", "loc_la"},
 			},
 			{
 				ID:                "sku_mug",
@@ -927,7 +1065,57 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 				Price:             schema.Money{Amount: 3200, Currency: "USD"},
 				InStock:           true,
 				QuantityAvailable: 40,
-				LocationIDs:       []string{"loc_nyc", "loc_sf", "loc_la"},
+				Availability: &schema.Availability{
+					Available: true,
+					Status:    "in_stock",
+					Quantity:  int64Ptr(40),
+				},
+				ImageURL: mediaBase + "/media/mug-hero.jpg",
+				Media: []schema.MediaAsset{
+					{
+						Type:     "image",
+						URL:      mediaBase + "/media/mug-hero.jpg",
+						AltText:  "Ceramic Pour-Over Mug",
+						MimeType: "image/jpeg",
+						Width:    1200,
+						Height:   1200,
+					},
+					{
+						Type:     "model_3d",
+						URL:      mediaBase + "/media/mug.glb",
+						AltText:  "3D stoneware mug preview",
+						MimeType: "model/gltf-binary",
+					},
+				},
+				Variants: []schema.ProductVariant{
+					{
+						ID:      "var_mug_12oz_matte",
+						SKU:     "KIT-MUG-003-12OZ",
+						Title:   "12oz Matte Black",
+						Options: map[string]string{"size": "12oz", "color": "matte_black"},
+						Price:   schema.Money{Amount: 3200, Currency: "USD"},
+						Availability: schema.Availability{
+							Available: true,
+							Status:    "in_stock",
+							Quantity:  int64Ptr(25),
+						},
+						LocationIDs: []string{"loc_nyc", "loc_sf", "loc_la"},
+					},
+					{
+						ID:      "var_mug_16oz_cream",
+						SKU:     "KIT-MUG-003-16OZ",
+						Title:   "16oz Cream",
+						Options: map[string]string{"size": "16oz", "color": "cream"},
+						Price:   schema.Money{Amount: 3600, Currency: "USD"},
+						Availability: schema.Availability{
+							Available: true,
+							Status:    "in_stock",
+							Quantity:  int64Ptr(15),
+						},
+						LocationIDs: []string{"loc_nyc", "loc_la"},
+					},
+				},
+				LocationIDs: []string{"loc_nyc", "loc_sf", "loc_la"},
 			},
 			{
 				ID:                "sku_grinder",
@@ -938,7 +1126,22 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 				Price:             schema.Money{Amount: 12000, Currency: "USD"},
 				InStock:           true,
 				QuantityAvailable: 8,
-				LocationIDs:       []string{"loc_sf"},
+				Availability: &schema.Availability{
+					Available: true,
+					Status:    "in_stock",
+					Quantity:  int64Ptr(8),
+				},
+				Media: []schema.MediaAsset{
+					{
+						Type:     "image",
+						URL:      mediaBase + "/media/grinder-hero.jpg",
+						AltText:  "Precision Burr Grinder",
+						MimeType: "image/jpeg",
+						Width:    1000,
+						Height:   1000,
+					},
+				},
+				LocationIDs: []string{"loc_sf"},
 			},
 			{
 				ID:                "sku_filters",
@@ -949,7 +1152,22 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 				Price:             schema.Money{Amount: 850, Currency: "USD"},
 				InStock:           true,
 				QuantityAvailable: 100,
-				LocationIDs:       []string{"loc_nyc", "loc_sf", "loc_la", "loc_chi"},
+				Availability: &schema.Availability{
+					Available: true,
+					Status:    "in_stock",
+					Quantity:  int64Ptr(100),
+				},
+				Media: []schema.MediaAsset{
+					{
+						Type:     "image",
+						URL:      mediaBase + "/media/filters-hero.jpg",
+						AltText:  "Unbleached Paper Filters",
+						MimeType: "image/jpeg",
+						Width:    800,
+						Height:   800,
+					},
+				},
+				LocationIDs: []string{"loc_nyc", "loc_sf", "loc_la", "loc_chi"},
 			},
 		},
 		locations: []schema.Location{
@@ -1033,7 +1251,7 @@ func (m *Merchant) nextID(prefix string) string {
 	return fmt.Sprintf("%s_%d", prefix, m.seq)
 }
 
-// SearchCatalog implements [transport.MerchantService].
+// SearchCatalog implements [transport.MerchantService] and [transport.CatalogSearchService].
 func (m *Merchant) SearchCatalog(ctx context.Context, req *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1042,6 +1260,10 @@ func (m *Merchant) SearchCatalog(ctx context.Context, req *schema.CatalogSearchR
 	var matched []schema.CatalogItem
 	q := strings.ToLower(strings.TrimSpace(req.Query))
 	cat := strings.ToLower(strings.TrimSpace(req.Category))
+	locID := req.LocationID
+	if locID == "" && req.Context != nil {
+		locID = req.Context.LocationID
+	}
 	for _, it := range m.catalog {
 		if q != "" && !strings.Contains(strings.ToLower(it.Title+" "+it.Description+" "+it.SKU), q) {
 			continue
@@ -1049,10 +1271,10 @@ func (m *Merchant) SearchCatalog(ctx context.Context, req *schema.CatalogSearchR
 		if cat != "" && strings.ToLower(it.Category) != cat {
 			continue
 		}
-		if req.LocationID != "" && !slices.Contains(it.LocationIDs, req.LocationID) {
+		if locID != "" && !slices.Contains(it.LocationIDs, locID) {
 			continue
 		}
-		matched = append(matched, it)
+		matched = append(matched, applyBuyerContextToItem(cloneCatalogItem(it), req.Context))
 	}
 
 	page, next := paginateSlice(matched, req.Cursor, int(req.Limit))
@@ -1063,17 +1285,230 @@ func (m *Merchant) SearchCatalog(ctx context.Context, req *schema.CatalogSearchR
 	}, nil
 }
 
-// LookupCatalogItem implements [transport.MerchantService].
-func (m *Merchant) LookupCatalogItem(_ context.Context, id string) (*schema.CatalogItem, error) {
+// LookupCatalog implements [transport.CatalogLookupService], resolving batch
+// product IDs, variant IDs, and SKUs with server-side deduplication and
+// inputs correlation.
+func (m *Merchant) LookupCatalog(ctx context.Context, req *schema.CatalogLookupRequest) (*schema.CatalogLookupResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
+
+	entries := make([]schema.CatalogLookupEntry, 0, len(req.IDs))
+	entryIdxByKey := make(map[string]int, len(req.IDs))
+	seenInputs := make(map[string]struct{}, len(req.IDs))
+	var unmatched []string
+
+	for _, rawID := range req.IDs {
+		if _, dup := seenInputs[rawID]; dup {
+			continue
+		}
+		seenInputs[rawID] = struct{}{}
+
+		prod, variant, found := m.findCatalogMatchLocked(rawID)
+		if !found {
+			unmatched = append(unmatched, rawID)
+			continue
+		}
+
+		groupKey := "product:" + prod.ID
+		if variant != nil {
+			groupKey = "variant:" + prod.ID + ":" + variant.ID
+		}
+		if idx, exists := entryIdxByKey[groupKey]; exists {
+			entries[idx].Inputs = append(entries[idx].Inputs, rawID)
+			continue
+		}
+
+		itemCopy := applyBuyerContextToItem(cloneCatalogItem(prod), req.Context)
+		entry := schema.CatalogLookupEntry{
+			Product: &itemCopy,
+			Inputs:  []string{rawID},
+		}
+		if variant != nil {
+			vCopy := applyBuyerContextToVariant(cloneProductVariant(*variant), req.Context)
+			entry.Variant = &vCopy
+		}
+		entryIdxByKey[groupKey] = len(entries)
+		entries = append(entries, entry)
+	}
+
+	return &schema.CatalogLookupResponse{
+		Items:        entries,
+		UnmatchedIDs: unmatched,
+	}, nil
+}
+
+// GetProduct implements [transport.CatalogLookupService], returning product
+// details with optional variant option filtering and provisional buyer context.
+func (m *Merchant) GetProduct(ctx context.Context, req *schema.GetProductRequest) (*schema.CatalogItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
+
+	prod, _, found := m.findCatalogMatchLocked(req.ID)
+	if !found {
+		return nil, fmt.Errorf("%w: product %q", transport.ErrNotFound, req.ID)
+	}
+
+	item := cloneCatalogItem(prod)
+	if len(req.Options) > 0 && len(item.Variants) > 0 {
+		filtered := make([]schema.ProductVariant, 0, len(item.Variants))
+		for _, v := range item.Variants {
+			if variantMatchesOptions(v, req.Options) {
+				filtered = append(filtered, v)
+			}
+		}
+		item.Variants = filtered
+	}
+	item = applyBuyerContextToItem(item, req.Context)
+	return &item, nil
+}
+
+// LookupCatalogItem implements [transport.MerchantService].
+func (m *Merchant) LookupCatalogItem(ctx context.Context, id string) (*schema.CatalogItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
 	for i := range m.catalog {
 		if m.catalog[i].ID == id {
-			cp := m.catalog[i]
+			cp := cloneCatalogItem(m.catalog[i])
 			return &cp, nil
 		}
 	}
 	return nil, fmt.Errorf("%w: catalog item %q", transport.ErrNotFound, id)
+}
+
+func (m *Merchant) findCatalogMatchLocked(id string) (schema.CatalogItem, *schema.ProductVariant, bool) {
+	for i := range m.catalog {
+		it := m.catalog[i]
+		if it.ID == id || (it.SKU != "" && it.SKU == id) {
+			return it, nil, true
+		}
+		for j := range it.Variants {
+			v := it.Variants[j]
+			if v.ID == id || (v.SKU != "" && v.SKU == id) {
+				vCopy := v
+				return it, &vCopy, true
+			}
+		}
+	}
+	return schema.CatalogItem{}, nil, false
+}
+
+func variantMatchesOptions(v schema.ProductVariant, filters map[string]string) bool {
+	for k, want := range filters {
+		got, ok := v.Options[k]
+		if !ok || got != want {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneCatalogItem(it schema.CatalogItem) schema.CatalogItem {
+	cp := it
+	if it.Availability != nil {
+		av := cloneAvailability(*it.Availability)
+		cp.Availability = &av
+	}
+	cp.Media = slices.Clone(it.Media)
+	if len(it.Variants) > 0 {
+		cp.Variants = make([]schema.ProductVariant, len(it.Variants))
+		for i, v := range it.Variants {
+			cp.Variants[i] = cloneProductVariant(v)
+		}
+	}
+	cp.LocationIDs = slices.Clone(it.LocationIDs)
+	cp.Actions = slices.Clone(it.Actions)
+	cp.Extensions = schema.CloneExtensions(it.Extensions)
+	return cp
+}
+
+func cloneProductVariant(v schema.ProductVariant) schema.ProductVariant {
+	cp := v
+	if len(v.Options) > 0 {
+		cp.Options = make(map[string]string, len(v.Options))
+		for k, val := range v.Options {
+			cp.Options[k] = val
+		}
+	}
+	cp.Availability = cloneAvailability(v.Availability)
+	cp.Media = slices.Clone(v.Media)
+	cp.LocationIDs = slices.Clone(v.LocationIDs)
+	cp.Extensions = schema.CloneExtensions(v.Extensions)
+	return cp
+}
+
+func cloneAvailability(av schema.Availability) schema.Availability {
+	cp := av
+	if av.Quantity != nil {
+		q := *av.Quantity
+		cp.Quantity = &q
+	}
+	return cp
+}
+
+func convertProvisionalMoney(m schema.Money, targetCurrency string) schema.Money {
+	if targetCurrency == "" || targetCurrency == m.Currency {
+		return m
+	}
+	// Deterministic integer minor-unit provisional conversion for testing BuyerContext.
+	var num, den int64
+	switch targetCurrency {
+	case "EUR":
+		num, den = 92, 100
+	case "GBP":
+		num, den = 79, 100
+	case "CAD":
+		num, den = 136, 100
+	default:
+		return schema.Money{Amount: m.Amount, Currency: targetCurrency}
+	}
+	return schema.Money{
+		Amount:   (m.Amount*num + den/2) / den,
+		Currency: targetCurrency,
+	}
+}
+
+func applyBuyerContextToItem(it schema.CatalogItem, buyerCtx *schema.BuyerContext) schema.CatalogItem {
+	if buyerCtx == nil {
+		return it
+	}
+	if buyerCtx.Currency != "" {
+		it.Price = convertProvisionalMoney(it.Price, buyerCtx.Currency)
+	}
+	if buyerCtx.LocationID != "" && len(it.LocationIDs) > 0 && !slices.Contains(it.LocationIDs, buyerCtx.LocationID) {
+		it.InStock = false
+		it.QuantityAvailable = 0
+		zero := int64(0)
+		it.Availability = &schema.Availability{
+			Available: false,
+			Status:    "out_of_stock",
+			Quantity:  &zero,
+		}
+	}
+	for i := range it.Variants {
+		it.Variants[i] = applyBuyerContextToVariant(it.Variants[i], buyerCtx)
+	}
+	return it
+}
+
+func applyBuyerContextToVariant(v schema.ProductVariant, buyerCtx *schema.BuyerContext) schema.ProductVariant {
+	if buyerCtx == nil {
+		return v
+	}
+	if buyerCtx.Currency != "" {
+		v.Price = convertProvisionalMoney(v.Price, buyerCtx.Currency)
+	}
+	if buyerCtx.LocationID != "" && len(v.LocationIDs) > 0 && !slices.Contains(v.LocationIDs, buyerCtx.LocationID) {
+		zero := int64(0)
+		v.Availability = schema.Availability{
+			Available: false,
+			Status:    "out_of_stock",
+			Quantity:  &zero,
+		}
+	}
+	return v
 }
 
 // SearchLocations implements [transport.MerchantService].

@@ -1231,8 +1231,8 @@ func TestMCPProtocolServerLifecycleAndValidationEdgeCases(t *testing.T) {
 		t.Fatalf("RPCError leaked PAN: %q", rpcErr.Error())
 	}
 	allDefs := mcp.ToolDefinitions()
-	if len(allDefs) != 16 {
-		t.Fatalf("ToolDefinitions() len = %d, want 16 (OpenRPC shopping tools including order ops)", len(allDefs))
+	if len(allDefs) != 18 {
+		t.Fatalf("ToolDefinitions() len = %d, want 18 (OpenRPC shopping tools including order ops)", len(allDefs))
 	}
 	for _, def := range allDefs {
 		if !strings.Contains(string(def.InputSchema), `"ucp-agent"`) || !strings.Contains(string(def.InputSchema), `"idempotency-key"`) {

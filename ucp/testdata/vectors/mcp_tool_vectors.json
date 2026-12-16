@@ -539,6 +539,9 @@
               "category": {
                 "type": "string"
               },
+              "context": {
+                "type": "object"
+              },
               "cursor": {
                 "type": "string"
               },
@@ -584,6 +587,108 @@
             "type": "object"
           },
           "name": "search_catalog"
+        },
+        {
+          "description": "Batch look up products, variants, or SKUs with server-side deduplication, input correlation, and optional buyer context.",
+          "inputSchema": {
+            "properties": {
+              "context": {
+                "type": "object"
+              },
+              "ids": {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "ids"
+            ],
+            "type": "object"
+          },
+          "name": "lookup_catalog"
+        },
+        {
+          "description": "Retrieve detailed product information including variants, media, and availability with optional variant option filters and buyer context.",
+          "inputSchema": {
+            "properties": {
+              "context": {
+                "type": "object"
+              },
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "meta": {
+                "description": "UCP protocol request metadata.",
+                "properties": {
+                  "idempotency-key": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ucp-agent": {
+                    "description": "Agent profile and optional UCP protocol version hint.",
+                    "properties": {
+                      "profile": {
+                        "format": "uri",
+                        "type": "string"
+                      },
+                      "version": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "profile"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
+              "options": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "type": "object"
+          },
+          "name": "get_product"
         },
         {
           "description": "Look up a single catalog item by ID.",

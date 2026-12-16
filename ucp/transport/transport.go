@@ -21,7 +21,11 @@ import (
 
 // Standard UCP operation identifiers used for routing, telemetry, and MCP mapping.
 const (
-	OpSearchCatalog     = "search_catalog"
+	OpSearchCatalog = "search_catalog"
+	OpLookupCatalog = "lookup_catalog"
+	OpGetProduct    = "get_product"
+	// OpLookupCatalogItem is the legacy single-item catalog lookup operation
+	// retained for backward compatibility; prefer [OpLookupCatalog] or [OpGetProduct].
 	OpLookupCatalogItem = "lookup_catalog_item"
 	OpSearchLocations   = "search_locations"
 	OpLookupLocation    = "lookup_location"
@@ -36,10 +40,27 @@ const (
 	OpCancelCheckout    = "cancel_checkout"
 )
 
-// CatalogClient exposes UCP catalog search and item lookup operations.
-type CatalogClient interface {
+// CatalogSearchClient exposes UCP catalog search operations
+// (dev.ucp.shopping.catalog.search).
+type CatalogSearchClient interface {
 	SearchCatalog(ctx context.Context, req *schema.CatalogSearchRequest) iter.Seq2[*schema.CatalogItem, error]
 	SearchCatalogPage(ctx context.Context, req *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error)
+}
+
+// CatalogLookupClient exposes UCP catalog batch lookup and product detail
+// operations (dev.ucp.shopping.catalog.lookup).
+type CatalogLookupClient interface {
+	LookupCatalog(ctx context.Context, req *schema.CatalogLookupRequest) (*schema.CatalogLookupResponse, error)
+	GetProduct(ctx context.Context, req *schema.GetProductRequest) (*schema.CatalogItem, error)
+}
+
+// CatalogClient exposes UCP catalog search, batch lookup, product detail,
+// and legacy single-item lookup operations.
+type CatalogClient interface {
+	CatalogSearchClient
+	CatalogLookupClient
+	// LookupCatalogItem retrieves a single catalog item by ID (legacy alias;
+	// prefer [CatalogLookupClient.LookupCatalog] or [CatalogLookupClient.GetProduct]).
 	LookupCatalogItem(ctx context.Context, id string) (*schema.CatalogItem, error)
 }
 
@@ -75,7 +96,23 @@ type CommerceClient interface {
 	CheckoutClient
 }
 
-// CatalogService defines the server-side UCP catalog capability handlers.
+// CatalogSearchService defines the server-side UCP catalog search capability
+// handler (dev.ucp.shopping.catalog.search).
+type CatalogSearchService interface {
+	SearchCatalog(ctx context.Context, req *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error)
+}
+
+// CatalogLookupService defines the server-side UCP catalog batch lookup and
+// product detail handlers (dev.ucp.shopping.catalog.lookup).
+type CatalogLookupService interface {
+	LookupCatalog(ctx context.Context, req *schema.CatalogLookupRequest) (*schema.CatalogLookupResponse, error)
+	GetProduct(ctx context.Context, req *schema.GetProductRequest) (*schema.CatalogItem, error)
+}
+
+// CatalogService defines the backward-compatible server-side UCP catalog
+// capability handlers. Implementations that also satisfy [CatalogLookupService]
+// automatically expose batch lookup and product detail operations when wired
+// via [Handlers.Catalog] or [MerchantService].
 type CatalogService interface {
 	SearchCatalog(ctx context.Context, req *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error)
 	LookupCatalogItem(ctx context.Context, id string) (*schema.CatalogItem, error)
@@ -114,12 +151,34 @@ type MerchantService interface {
 }
 
 // Handlers groups optional capability-scoped server handlers for merchants that
-// implement a subset of UCP capabilities (for example, Checkout-only).
+// implement a subset of UCP capabilities (for example, Checkout-only or
+// CatalogSearch-only).
 type Handlers struct {
-	Catalog  CatalogService
-	Location LocationService
-	Cart     CartService
-	Checkout CheckoutService
+	Catalog       CatalogService
+	CatalogSearch CatalogSearchService
+	CatalogLookup CatalogLookupService
+	Location      LocationService
+	Cart          CartService
+	Checkout      CheckoutService
+}
+
+func (h Handlers) catalogSearchService() CatalogSearchService {
+	if h.CatalogSearch != nil {
+		return h.CatalogSearch
+	}
+	return h.Catalog
+}
+
+func (h Handlers) catalogLookupService() CatalogLookupService {
+	if h.CatalogLookup != nil {
+		return h.CatalogLookup
+	}
+	if h.Catalog != nil {
+		if svc, ok := h.Catalog.(CatalogLookupService); ok {
+			return svc
+		}
+	}
+	return nil
 }
 
 // ProfileOption configures [BuildMerchantProfile].
@@ -272,6 +331,20 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 	caps := make(map[string][]discovery.CapabilityEntry)
 	if h.Catalog != nil {
 		caps[schema.CapabilityCatalogID] = []discovery.CapabilityEntry{{
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/catalog",
+			Schema:  "https://ucp.dev/" + ver + "/schemas/catalog.schema.json",
+		}}
+	}
+	if h.catalogSearchService() != nil {
+		caps[schema.CapabilityCatalogSearchID] = []discovery.CapabilityEntry{{
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/catalog",
+			Schema:  "https://ucp.dev/" + ver + "/schemas/catalog.schema.json",
+		}}
+	}
+	if h.catalogLookupService() != nil {
+		caps[schema.CapabilityCatalogLookupID] = []discovery.CapabilityEntry{{
 			Version: ver,
 			Spec:    "https://ucp.dev/" + ver + "/specification/catalog",
 			Schema:  "https://ucp.dev/" + ver + "/schemas/catalog.schema.json",

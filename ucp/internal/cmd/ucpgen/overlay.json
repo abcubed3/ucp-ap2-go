@@ -8,6 +8,16 @@
         }
       }
     },
+    "Availability": {
+      "properties": {
+        "quantity": {
+          "pointer": true
+        }
+      }
+    },
+    "BuyerContext": {
+      "extensible": true
+    },
     "CapabilityEntry": {
       "extensible": true,
       "properties": {
@@ -20,6 +30,15 @@
       "extensible": true
     },
     "CatalogItem": {
+      "extensible": true
+    },
+    "CatalogLookupEntry": {
+      "extensible": true
+    },
+    "CatalogLookupRequest": {
+      "extensible": true
+    },
+    "CatalogLookupResponse": {
       "extensible": true
     },
     "CatalogSearchRequest": {
@@ -55,6 +74,9 @@
       "extensible": true
     },
     "Fulfillment": {
+      "extensible": true
+    },
+    "GetProductRequest": {
       "extensible": true
     },
     "ItemRef": {
@@ -124,6 +146,9 @@
           "go_type": "json.RawMessage"
         }
       }
+    },
+    "ProductVariant": {
+      "extensible": true
     },
     "Profile": {
       "extensible": true

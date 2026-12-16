@@ -155,7 +155,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 			ev.Err = err
 			return nil, err
 		}
-		if reqCap := requiredCapabilityForOperation(op); reqCap != "" && !session.HasCapability(reqCap) {
+		if reqCap := requiredCapabilityForOperation(op); reqCap != "" && !e.sessionHasCapabilityForOp(session, reqCap) {
 			err = fmt.Errorf("%w: operation %s requires capability %s", ErrUnsupportedCapability, op, reqCap)
 			ev.StatusCode = HTTPStatusForError(err)
 			ev.Err = err
@@ -959,9 +959,22 @@ func extractSingleLineItemSKU(rawItem json.RawMessage) (string, bool) {
 	return sku, true
 }
 
+func (e *EnvelopeEngine) sessionHasCapabilityForOp(session *negotiate.NegotiatedSession, reqCap string) bool {
+	if session == nil || reqCap == "" {
+		return true
+	}
+	if session.HasCapability(reqCap) {
+		return true
+	}
+	if !e.cfg.strictCapabilityMatching && (reqCap == schema.CapabilityCatalogSearchID || reqCap == schema.CapabilityCatalogLookupID) {
+		return session.HasCapability(schema.CapabilityCatalogID)
+	}
+	return false
+}
+
 func validateResponseActionsContinueURLs(op string, rawBody []byte, urlOpts discovery.URLValidationOptions) error {
 	switch op {
-	case OpSearchCatalog, OpLookupCatalogItem, OpCreateCart, OpGetCart, OpUpdateCart, OpCancelCart:
+	case OpSearchCatalog, OpLookupCatalog, OpGetProduct, OpLookupCatalogItem, OpCreateCart, OpGetCart, OpUpdateCart, OpCancelCart:
 	default:
 		return nil
 	}
@@ -989,6 +1002,33 @@ func validateResponseActionsContinueURLs(op string, rawBody []byte, urlOpts disc
 					if itemActions, has := itemTop["actions"]; has && isNonNullJSON(itemActions) {
 						prefix := fmt.Sprintf("items[%d].actions", i)
 						if err := validateActionsContinueURLsRaw(prefix, itemActions, urlOpts); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+	}
+	if op == OpLookupCatalog {
+		if rawItems, ok := top["items"]; ok && isNonNullJSON(rawItems) {
+			var entries []json.RawMessage
+			if err := json.Unmarshal(rawItems, &entries); err == nil {
+				for i, rawEntry := range entries {
+					entryTop, eErr := schema.ParseTopLevelEnvelope(rawEntry)
+					if eErr != nil {
+						continue
+					}
+					rawProd, hasProd := entryTop["product"]
+					if !hasProd || !isNonNullJSON(rawProd) {
+						continue
+					}
+					prodTop, pErr := schema.ParseTopLevelEnvelope(rawProd)
+					if pErr != nil {
+						continue
+					}
+					if prodActions, has := prodTop["actions"]; has && isNonNullJSON(prodActions) {
+						prefix := fmt.Sprintf("items[%d].product.actions", i)
+						if err := validateActionsContinueURLsRaw(prefix, prodActions, urlOpts); err != nil {
 							return err
 						}
 					}

@@ -467,9 +467,9 @@ func (r *Runner) RunAutonomousCheckout(ctx context.Context, cfg CheckoutConfig) 
 		defer func() { _ = closer.Close() }()
 	}
 
-	item, err := client.LookupCatalogItem(ctx, cfg.ItemID)
+	item, err := client.GetProduct(ctx, &schema.GetProductRequest{ID: cfg.ItemID})
 	if err != nil {
-		return nil, fmt.Errorf("agent: LookupCatalogItem(%q): %w", cfg.ItemID, err)
+		return nil, fmt.Errorf("agent: GetProduct(%q): %w", cfg.ItemID, err)
 	}
 	loc, err := client.LookupLocation(ctx, "loc_nyc")
 	if err != nil {
@@ -920,6 +920,14 @@ func buildAgentProfile(jwk discovery.SigningKey, webhookURL string) *discovery.P
 					Spec:    "https://ucp.dev/2026-08-25/specification/cart",
 				}},
 				schema.CapabilityCatalogID: {{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
+				}},
+				schema.CapabilityCatalogSearchID: {{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
+				}},
+				schema.CapabilityCatalogLookupID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
 				}},

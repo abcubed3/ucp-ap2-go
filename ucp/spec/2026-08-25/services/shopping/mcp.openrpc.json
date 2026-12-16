@@ -51,10 +51,90 @@
             "minimum": 1,
             "maximum": 100
           }
+        },
+        {
+          "name": "context",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
         }
       ],
       "result": {
         "name": "catalog_search_response",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "lookup_catalog",
+      "summary": "Batch look up catalog items by IDs",
+      "description": "Batch look up products, variants, or SKUs with server-side deduplication, input correlation, and optional buyer context.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "name": "ids",
+          "required": true,
+          "schema": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "name": "context",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "catalog_lookup_response",
+        "schema": {
+          "type": "object"
+        }
+      }
+    },
+    {
+      "name": "get_product",
+      "summary": "Retrieve detailed product information with optional variant filtering",
+      "description": "Retrieve detailed product information including variants, media, and availability with optional variant option filters and buyer context.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "$ref": "#/components/contentDescriptors/Meta"
+        },
+        {
+          "$ref": "#/components/contentDescriptors/ID"
+        },
+        {
+          "name": "options",
+          "required": false,
+          "schema": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "name": "context",
+          "required": false,
+          "schema": {
+            "type": "object"
+          }
+        }
+      ],
+      "result": {
+        "name": "catalog_item",
         "schema": {
           "type": "object"
         }

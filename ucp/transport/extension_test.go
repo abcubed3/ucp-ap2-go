@@ -46,6 +46,16 @@ func (s *stubA2ACommerceClient) SearchCatalogPage(_ context.Context, _ *schema.C
 	return &schema.CatalogSearchResponse{Items: []schema.CatalogItem{*s.item}, Total: 1}, nil
 }
 
+func (s *stubA2ACommerceClient) LookupCatalog(_ context.Context, req *schema.CatalogLookupRequest) (*schema.CatalogLookupResponse, error) {
+	return &schema.CatalogLookupResponse{
+		Items: []schema.CatalogLookupEntry{{Product: s.item, Inputs: req.IDs}},
+	}, nil
+}
+
+func (s *stubA2ACommerceClient) GetProduct(_ context.Context, _ *schema.GetProductRequest) (*schema.CatalogItem, error) {
+	return s.item, nil
+}
+
 func (s *stubA2ACommerceClient) LookupCatalogItem(_ context.Context, _ string) (*schema.CatalogItem, error) {
 	return s.item, nil
 }
@@ -1477,8 +1487,8 @@ func TestEnvelopeWrapperAllOperationsAndOptions(t *testing.T) {
 			return profV1, nil
 		}),
 	)
-	if len(envWrap.SupportedOperations()) != 13 {
-		t.Fatalf("envWrap SupportedOperations len = %d, want 13", len(envWrap.SupportedOperations()))
+	if len(envWrap.SupportedOperations()) != 15 {
+		t.Fatalf("envWrap SupportedOperations len = %d, want 15", len(envWrap.SupportedOperations()))
 	}
 
 	// Case A: pre-signed "ucp" + "ap2.merchant_authorization" preserved byte-for-byte.

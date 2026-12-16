@@ -157,6 +157,8 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 		}
 	}
 	mount(transport.OpSearchCatalog, "POST /catalog/search", s.handleSearchCatalog)
+	mount(transport.OpLookupCatalog, "POST /catalog/lookup", s.handleLookupCatalog)
+	mount(transport.OpGetProduct, "GET /catalog/products/{id}", s.handleGetProduct)
 	mount(transport.OpLookupCatalogItem, "GET /catalog/items/{id}", s.handleLookupCatalogItem)
 	mount(transport.OpSearchLocations, "POST /locations/search", s.handleSearchLocations)
 	mount(transport.OpLookupLocation, "GET /locations/{id}", s.handleLookupLocation)
@@ -314,6 +316,55 @@ func (s *restServer) handleSearchCatalog(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	res, err := s.wrapper.SearchCatalog(r.Context(), s.meta(r, raw), &req)
+	writeCallResult(w, http.StatusOK, res, err)
+}
+
+func (s *restServer) handleLookupCatalog(w http.ResponseWriter, r *http.Request) {
+	var req schema.CatalogLookupRequest
+	raw, err := s.decodeBody(r, &req, false)
+	if err != nil {
+		transport.WriteJSONError(w, err)
+		return
+	}
+	res, err := s.wrapper.LookupCatalog(r.Context(), s.meta(r, raw), &req)
+	writeCallResult(w, http.StatusOK, res, err)
+}
+
+func (s *restServer) handleGetProduct(w http.ResponseWriter, r *http.Request) {
+	req := schema.GetProductRequest{
+		ID: r.PathValue("id"),
+	}
+	q := r.URL.Query()
+	for k, vals := range q {
+		if len(vals) == 0 {
+			continue
+		}
+		if strings.HasPrefix(k, "option[") && strings.HasSuffix(k, "]") {
+			optName := k[len("option[") : len(k)-1]
+			if optName != "" {
+				if req.Options == nil {
+					req.Options = make(map[string]string)
+				}
+				req.Options[optName] = vals[0]
+			}
+		}
+	}
+	buyerCtx := schema.BuyerContext{
+		AddressCountry: q.Get("address_country"),
+		Region:         q.Get("region"),
+		PostalCode:     q.Get("postal_code"),
+		Currency:       q.Get("currency"),
+		Locale:         q.Get("locale"),
+		LocationID:     q.Get("location_id"),
+	}
+	if buyerCtx.AddressCountry == "" {
+		buyerCtx.AddressCountry = q.Get("country")
+	}
+	if buyerCtx.AddressCountry != "" || buyerCtx.Region != "" || buyerCtx.PostalCode != "" ||
+		buyerCtx.Currency != "" || buyerCtx.Locale != "" || buyerCtx.LocationID != "" {
+		req.Context = &buyerCtx
+	}
+	res, err := s.wrapper.GetProduct(r.Context(), s.meta(r, nil), &req)
 	writeCallResult(w, http.StatusOK, res, err)
 }
 

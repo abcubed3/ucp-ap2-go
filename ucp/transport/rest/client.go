@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -213,6 +214,59 @@ func (c *Client) SearchCatalog(ctx context.Context, req *schema.CatalogSearchReq
 			curReq.Cursor = resp.NextCursor
 		}
 	}
+}
+
+// LookupCatalog resolves a batch of product, variant, or SKU IDs via POST /catalog/lookup.
+func (c *Client) LookupCatalog(ctx context.Context, req *schema.CatalogLookupRequest) (*schema.CatalogLookupResponse, error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: catalog lookup request is required", transport.ErrInvalidRequest)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	}
+	return doJSON[schema.CatalogLookupResponse](ctx, c, http.MethodPost, "/catalog/lookup", transport.OpLookupCatalog, req, false)
+}
+
+// GetProduct retrieves detailed product information via GET /catalog/products/{id},
+// encoding optional variant option filters (?option[k]=v) and buyer context parameters.
+func (c *Client) GetProduct(ctx context.Context, req *schema.GetProductRequest) (*schema.CatalogItem, error) {
+	if req == nil || req.ID == "" {
+		return nil, fmt.Errorf("%w: product id is required", transport.ErrInvalidRequest)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	}
+	path := "/catalog/products/" + url.PathEscape(req.ID)
+	q := url.Values{}
+	for _, k := range slices.Sorted(maps.Keys(req.Options)) {
+		if k != "" {
+			q.Set("option["+k+"]", req.Options[k])
+		}
+	}
+	if req.Context != nil {
+		if req.Context.AddressCountry != "" {
+			q.Set("address_country", req.Context.AddressCountry)
+		}
+		if req.Context.Region != "" {
+			q.Set("region", req.Context.Region)
+		}
+		if req.Context.PostalCode != "" {
+			q.Set("postal_code", req.Context.PostalCode)
+		}
+		if req.Context.Currency != "" {
+			q.Set("currency", req.Context.Currency)
+		}
+		if req.Context.Locale != "" {
+			q.Set("locale", req.Context.Locale)
+		}
+		if req.Context.LocationID != "" {
+			q.Set("location_id", req.Context.LocationID)
+		}
+	}
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	return doJSON[schema.CatalogItem](ctx, c, http.MethodGet, path, transport.OpGetProduct, nil, false)
 }
 
 // LookupCatalogItem fetches a single catalog item via GET /catalog/items/{id}.

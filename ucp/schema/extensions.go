@@ -14,8 +14,14 @@ import (
 
 // Standard UCP 2026-08-25 capability and extension identifiers.
 const (
-	CapabilityCheckoutID        = "dev.ucp.shopping.checkout"
-	CapabilityCartID            = "dev.ucp.shopping.cart"
+	CapabilityCheckoutID      = "dev.ucp.shopping.checkout"
+	CapabilityCartID          = "dev.ucp.shopping.cart"
+	CapabilityCatalogSearchID = "dev.ucp.shopping.catalog.search"
+	CapabilityCatalogLookupID = "dev.ucp.shopping.catalog.lookup"
+	CapabilityCatalogFeedID   = "dev.ucp.shopping.catalog.feed"
+	// CapabilityCatalogID is the legacy umbrella catalog capability identifier
+	// retained for backward compatibility; prefer [CapabilityCatalogSearchID],
+	// [CapabilityCatalogLookupID], and [CapabilityCatalogFeedID].
 	CapabilityCatalogID         = "dev.ucp.shopping.catalog"
 	CapabilityLocationID        = "dev.ucp.common.location"
 	CapabilityOrderID           = "dev.ucp.shopping.order"

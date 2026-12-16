@@ -426,6 +426,8 @@ func NewRESTProxyHandler(upstreamURL string, opts ...Option) (http.Handler, erro
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /catalog/search", rp.handleOp(transport.OpSearchCatalog, true))
+	mux.HandleFunc("POST /catalog/lookup", rp.handleOp(transport.OpLookupCatalog, false))
+	mux.HandleFunc("GET /catalog/products/{id}", rp.handleOp(transport.OpGetProduct, true))
 	mux.HandleFunc("GET /catalog/items/{id}", rp.handleOp(transport.OpLookupCatalogItem, true))
 	mux.HandleFunc("POST /locations/search", rp.handleOp(transport.OpSearchLocations, true))
 	mux.HandleFunc("GET /locations/{id}", rp.handleOp(transport.OpLookupLocation, true))
@@ -840,9 +842,18 @@ func (mp *mcpProxy) handleUCPToolCall(
 	var opReq json.RawMessage
 	switch op {
 	case transport.OpSearchCatalog,
+		transport.OpLookupCatalog,
 		transport.OpSearchLocations,
 		transport.OpCreateCart,
 		transport.OpCreateCheckout:
+		opReq = strippedArgs
+	case transport.OpGetProduct:
+		id, _, err := splitMCPIDAndBody(strippedArgs)
+		if err != nil {
+			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
+			return
+		}
+		resID = id
 		opReq = strippedArgs
 	case transport.OpLookupCatalogItem,
 		transport.OpLookupLocation,
@@ -1600,6 +1611,8 @@ func isHopByHopHeader(k string) bool {
 func isUCPOp(op string) bool {
 	switch op {
 	case transport.OpSearchCatalog,
+		transport.OpLookupCatalog,
+		transport.OpGetProduct,
 		transport.OpLookupCatalogItem,
 		transport.OpSearchLocations,
 		transport.OpLookupLocation,

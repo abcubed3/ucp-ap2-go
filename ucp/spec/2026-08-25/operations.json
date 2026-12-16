@@ -10,6 +10,23 @@
         "schema": "catalog#/$defs/CatalogSearchResponse"
       }
     },
+    "lookup_catalog": {
+      "request": {
+        "schema": "catalog#/$defs/CatalogLookupRequest"
+      },
+      "response": {
+        "schema": "catalog#/$defs/CatalogLookupResponse"
+      }
+    },
+    "get_product": {
+      "request": {
+        "schema": "catalog#/$defs/GetProductRequest",
+        "allow_empty": true
+      },
+      "response": {
+        "schema": "catalog"
+      }
+    },
     "lookup_catalog_item": {
       "request": {
         "id_only": true,

@@ -419,6 +419,14 @@ func defaultGatewayProfile(baseURL string) *discovery.Profile {
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
 				}},
+				schema.CapabilityCatalogSearchID: {{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
+				}},
+				schema.CapabilityCatalogLookupID: {{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
+				}},
 				schema.CapabilityLocationID: {{
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/location",

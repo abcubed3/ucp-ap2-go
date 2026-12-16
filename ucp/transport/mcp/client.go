@@ -378,6 +378,28 @@ func (c *Client) SearchCatalog(ctx context.Context, req *schema.CatalogSearchReq
 	}
 }
 
+// LookupCatalog invokes the lookup_catalog batch lookup tool.
+func (c *Client) LookupCatalog(ctx context.Context, req *schema.CatalogLookupRequest) (*schema.CatalogLookupResponse, error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: catalog lookup request is required", transport.ErrInvalidRequest)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	}
+	return callToolJSON[schema.CatalogLookupResponse](ctx, c, ToolLookupCatalog, req, false)
+}
+
+// GetProduct invokes the get_product detail tool.
+func (c *Client) GetProduct(ctx context.Context, req *schema.GetProductRequest) (*schema.CatalogItem, error) {
+	if req == nil || req.ID == "" {
+		return nil, fmt.Errorf("%w: product id is required", transport.ErrInvalidRequest)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	}
+	return callToolJSON[schema.CatalogItem](ctx, c, ToolGetProduct, req, false)
+}
+
 // LookupCatalogItem invokes the lookup_catalog_item tool.
 func (c *Client) LookupCatalogItem(ctx context.Context, id string) (*schema.CatalogItem, error) {
 	if id == "" {

@@ -74,34 +74,35 @@ const (
 )
 
 type wrapperConfig struct {
-	serverProfiles          []*discovery.Profile
-	merchantProfileResolver MerchantProfileResolver
-	checkoutStateResolver   CheckoutStateResolver
-	merchantURL             string
-	fetcher                 *discovery.Fetcher
-	agentResolver           AgentProfileResolver
-	requireAgent            bool
-	allowedOrigins          []string
-	hook                    telemetry.Hook
-	clock                   func() time.Time
-	maxIdemEntries          int
-	maxSessions             int
-	defaultSessionTTL       time.Duration
-	sessionTTLSkew          time.Duration
-	idempotencyLeaseTTL     time.Duration
-	idempotencyRecordTTL    time.Duration
-	checkoutSessionStore    CheckoutSessionStore
-	idempotencyStore        IdempotencyStore
-	specRegistry            *spec.Registry
-	specRegistrySet         bool
-	wireValidationMode      WireValidationMode
-	codecRegistry           *schema.CodecRegistry
-	allowCodecFallback      bool
-	allowInsecureLoopback   bool
-	tokenVerifier           identity.TokenVerifier
-	requireIdentityAll      bool
-	requireIdentityOps      map[string]bool
-	operationScopes         map[string][]string
+	serverProfiles           []*discovery.Profile
+	merchantProfileResolver  MerchantProfileResolver
+	checkoutStateResolver    CheckoutStateResolver
+	merchantURL              string
+	fetcher                  *discovery.Fetcher
+	agentResolver            AgentProfileResolver
+	requireAgent             bool
+	allowedOrigins           []string
+	hook                     telemetry.Hook
+	clock                    func() time.Time
+	maxIdemEntries           int
+	maxSessions              int
+	defaultSessionTTL        time.Duration
+	sessionTTLSkew           time.Duration
+	idempotencyLeaseTTL      time.Duration
+	idempotencyRecordTTL     time.Duration
+	checkoutSessionStore     CheckoutSessionStore
+	idempotencyStore         IdempotencyStore
+	specRegistry             *spec.Registry
+	specRegistrySet          bool
+	wireValidationMode       WireValidationMode
+	codecRegistry            *schema.CodecRegistry
+	allowCodecFallback       bool
+	allowInsecureLoopback    bool
+	tokenVerifier            identity.TokenVerifier
+	requireIdentityAll       bool
+	requireIdentityOps       map[string]bool
+	operationScopes          map[string][]string
+	strictCapabilityMatching bool
 }
 
 func defaultWrapperConfig() wrapperConfig {
@@ -351,6 +352,13 @@ func WithOperationScopes(op string, scopes ...string) WrapperOption {
 	}
 }
 
+// WithStrictCapabilityMatching disables backward-compatible parent capability
+// matching (for example, accepting dev.ucp.shopping.catalog in place of
+// dev.ucp.shopping.catalog.search or dev.ucp.shopping.catalog.lookup).
+func WithStrictCapabilityMatching(strict bool) WrapperOption {
+	return func(c *wrapperConfig) { c.strictCapabilityMatching = strict }
+}
+
 // ServiceWrapper adapts typed [Handlers] / [MerchantService] implementations or
 // raw [EnvelopeHandler] backends onto [EnvelopeEngine].
 type ServiceWrapper struct {
@@ -366,10 +374,14 @@ func NewServiceWrapper(svc MerchantService, opts ...WrapperOption) *ServiceWrapp
 	var h Handlers
 	if svc != nil {
 		h = Handlers{
-			Catalog:  svc,
-			Location: svc,
-			Cart:     svc,
-			Checkout: svc,
+			Catalog:       svc,
+			CatalogSearch: svc,
+			Location:      svc,
+			Cart:          svc,
+			Checkout:      svc,
+		}
+		if lookupSvc, ok := svc.(CatalogLookupService); ok {
+			h.CatalogLookup = lookupSvc
 		}
 	}
 	w := NewServiceWrapperFromHandlers(h, opts...)
@@ -390,7 +402,7 @@ func NewServiceWrapperFromHandlers(h Handlers, opts ...WrapperOption) *ServiceWr
 	adapter.codecRegistry = engine.cfg.codecRegistry
 	adapter.allowCodecFallback = engine.cfg.allowCodecFallback
 	adapter.allowInsecureLoopback = engine.cfg.allowInsecureLoopback
-	if h.Catalog == nil && h.Location == nil && h.Cart == nil && h.Checkout == nil {
+	if h.Catalog == nil && h.CatalogSearch == nil && h.CatalogLookup == nil && h.Location == nil && h.Cart == nil && h.Checkout == nil {
 		engine.handler = nil
 	}
 	w.engine = engine
@@ -468,7 +480,7 @@ func (w *ServiceWrapper) AP2Enabled() bool {
 // SupportedOperations returns the set of UCP operation identifiers implemented
 // by this wrapper's configured handlers.
 func (w *ServiceWrapper) SupportedOperations() map[string]bool {
-	ops := make(map[string]bool, 13)
+	ops := make(map[string]bool, 15)
 	if w == nil {
 		return ops
 	}
@@ -481,8 +493,14 @@ func (w *ServiceWrapper) SupportedOperations() map[string]bool {
 		}
 		return ops
 	}
-	if w.handlers.Catalog != nil {
+	if w.handlers.catalogSearchService() != nil {
 		ops[OpSearchCatalog] = true
+	}
+	if w.handlers.catalogLookupService() != nil {
+		ops[OpLookupCatalog] = true
+		ops[OpGetProduct] = true
+	}
+	if w.handlers.Catalog != nil {
 		ops[OpLookupCatalogItem] = true
 	}
 	if w.handlers.Location != nil {
@@ -508,6 +526,8 @@ func (w *ServiceWrapper) SupportedOperations() map[string]bool {
 func allStandardOperations() []string {
 	return []string{
 		OpSearchCatalog,
+		OpLookupCatalog,
+		OpGetProduct,
 		OpLookupCatalogItem,
 		OpSearchLocations,
 		OpLookupLocation,
@@ -560,6 +580,28 @@ func (w *ServiceWrapper) SearchCatalog(ctx context.Context, meta RequestMeta, re
 // SearchCatalogPage wraps [CatalogService.SearchCatalog] as an alias matching [CatalogClient.SearchCatalogPage].
 func (w *ServiceWrapper) SearchCatalogPage(ctx context.Context, meta RequestMeta, req *schema.CatalogSearchRequest) (*CallResult[schema.CatalogSearchResponse], error) {
 	return w.SearchCatalog(ctx, meta, req)
+}
+
+// LookupCatalog wraps [CatalogLookupService.LookupCatalog].
+func (w *ServiceWrapper) LookupCatalog(ctx context.Context, meta RequestMeta, req *schema.CatalogLookupRequest) (*CallResult[schema.CatalogLookupResponse], error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: catalog lookup request is required", ErrInvalidRequest)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	}
+	return invokeTyped[schema.CatalogLookupResponse](ctx, w, meta, OpLookupCatalog, "", req)
+}
+
+// GetProduct wraps [CatalogLookupService.GetProduct].
+func (w *ServiceWrapper) GetProduct(ctx context.Context, meta RequestMeta, req *schema.GetProductRequest) (*CallResult[schema.CatalogItem], error) {
+	if req == nil || req.ID == "" {
+		return nil, fmt.Errorf("%w: product id is required", ErrInvalidRequest)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	}
+	return invokeTyped[schema.CatalogItem](ctx, w, meta, OpGetProduct, req.ID, req)
 }
 
 // LookupCatalogItem wraps [CatalogService.LookupCatalogItem].
@@ -780,6 +822,8 @@ func callResultFromRaw[T any](res *RawCallResult, typedVal any, session *negotia
 		out.Negotiated = cart.UCP
 	} else if catResp, ok := any(valPtr).(*schema.CatalogSearchResponse); ok && catResp != nil && catResp.UCP != nil {
 		out.Negotiated = catResp.UCP
+	} else if lookupResp, ok := any(valPtr).(*schema.CatalogLookupResponse); ok && lookupResp != nil && lookupResp.UCP != nil {
+		out.Negotiated = lookupResp.UCP
 	} else if locResp, ok := any(valPtr).(*schema.LocationSearchResponse); ok && locResp != nil && locResp.UCP != nil {
 		out.Negotiated = locResp.UCP
 	}
@@ -857,7 +901,8 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 
 	switch op {
 	case OpSearchCatalog:
-		if a.handlers.Catalog == nil {
+		searchSvc := a.handlers.catalogSearchService()
+		if searchSvc == nil {
 			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
 		}
 		req, err := decodeTypedRequest[schema.CatalogSearchRequest](codec, op, env.RawRequest, carrier, false)
@@ -867,12 +912,54 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err := req.Validate(); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 		}
-		resp, err := a.handlers.Catalog.SearchCatalog(ctx, req)
+		resp, err := searchSvc.SearchCatalog(ctx, req)
 		if err != nil {
 			return nil, err
 		}
 		if resp != nil && resp.UCP == nil && session != nil {
 			resp.UCP = session.ToUCPMeta("")
+		}
+		return marshalTypedResult(codec, op, resp, carrier)
+
+	case OpLookupCatalog:
+		lookupSvc := a.handlers.catalogLookupService()
+		if lookupSvc == nil {
+			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
+		}
+		req, err := decodeTypedRequest[schema.CatalogLookupRequest](codec, op, env.RawRequest, carrier, true)
+		if err != nil {
+			return nil, err
+		}
+		if err := req.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+		}
+		resp, err := lookupSvc.LookupCatalog(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		if resp != nil && resp.UCP == nil && session != nil {
+			resp.UCP = session.ToUCPMeta("")
+		}
+		return marshalTypedResult(codec, op, resp, carrier)
+
+	case OpGetProduct:
+		lookupSvc := a.handlers.catalogLookupService()
+		if lookupSvc == nil {
+			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
+		}
+		req, err := decodeTypedRequest[schema.GetProductRequest](codec, op, env.RawRequest, carrier, false)
+		if err != nil {
+			return nil, err
+		}
+		if req.ID == "" {
+			req.ID = env.ResourceID
+		}
+		if err := req.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+		}
+		resp, err := lookupSvc.GetProduct(ctx, req)
+		if err != nil {
+			return nil, err
 		}
 		return marshalTypedResult(codec, op, resp, carrier)
 
@@ -1130,8 +1217,10 @@ func (a *typedEnvelopeAdapter) finalizeCheckout(
 
 func requiredCapabilityForOperation(op string) string {
 	switch op {
-	case OpSearchCatalog, OpLookupCatalogItem:
-		return schema.CapabilityCatalogID
+	case OpSearchCatalog:
+		return schema.CapabilityCatalogSearchID
+	case OpLookupCatalog, OpGetProduct, OpLookupCatalogItem:
+		return schema.CapabilityCatalogLookupID
 	case OpSearchLocations, OpLookupLocation:
 		return schema.CapabilityLocationID
 	case OpCreateCart, OpGetCart, OpUpdateCart, OpCancelCart:

@@ -139,8 +139,8 @@ func TestTransportConformanceMCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(tools) != 13 {
-		t.Fatalf("MCP tools count = %d, want 13", len(tools))
+	if len(tools) != 15 {
+		t.Fatalf("MCP tools count = %d, want 15", len(tools))
 	}
 	mcpOut := ucpcheck.RunConformanceSuite(t, mcpClient, prof)
 
@@ -463,10 +463,12 @@ func TestPartialCapabilityConformance(t *testing.T) {
 			Version:  schema.SpecVersion,
 			Services: map[string][]discovery.ServiceBinding{},
 			Capabilities: map[string][]discovery.CapabilityEntry{
-				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
-				schema.CapabilityCartID:     {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"}},
-				schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
-				schema.CapabilityLocationID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"}},
+				schema.CapabilityCheckoutID:      {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+				schema.CapabilityCartID:          {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"}},
+				schema.CapabilityCatalogID:       {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+				schema.CapabilityCatalogSearchID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+				schema.CapabilityCatalogLookupID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+				schema.CapabilityLocationID:      {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"}},
 			},
 			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
@@ -493,10 +495,27 @@ func TestPartialCapabilityConformance(t *testing.T) {
 			name: "catalog_and_location",
 			opts: []ucpcheck.Option{ucpcheck.WithCapabilities(schema.CapabilityCatalogID, schema.CapabilityLocationID)},
 			want: []string{
+				transport.OpGetProduct,
+				transport.OpLookupCatalog,
 				transport.OpLookupCatalogItem,
 				transport.OpLookupLocation,
 				transport.OpSearchCatalog,
 				transport.OpSearchLocations,
+			},
+		},
+		{
+			name: "catalog_search_only",
+			opts: []ucpcheck.Option{ucpcheck.WithCapabilities(schema.CapabilityCatalogSearchID)},
+			want: []string{
+				transport.OpSearchCatalog,
+			},
+		},
+		{
+			name: "catalog_lookup_only",
+			opts: []ucpcheck.Option{ucpcheck.WithCapabilities(schema.CapabilityCatalogLookupID)},
+			want: []string{
+				transport.OpGetProduct,
+				transport.OpLookupCatalog,
 			},
 		},
 		{
@@ -889,5 +908,118 @@ func TestRunLiveSmokeLoopback(t *testing.T) {
 	// Non-loopback plain HTTP URLs must remain rejected even with WithAllowInsecureLoopback(true).
 	if err := ucpcheck.RunLiveSmoke(t.Context(), "http://insecure.example", discovery.WithAllowInsecureLoopback(true)); !errors.Is(err, discovery.ErrInsecureScheme) {
 		t.Fatalf("RunLiveSmoke(non-loopback) = %v, want discovery.ErrInsecureScheme", err)
+	}
+}
+
+func TestCatalogBatchLookupVariantsMediaAndBuyerContext(t *testing.T) {
+	t.Parallel()
+
+	_, prof, agentKey, httpClient := setupConformanceHarness(t)
+	bindings, err := transport.DiscoverServiceBindings(prof, transport.DefaultShoppingService)
+	if err != nil {
+		t.Fatalf("DiscoverServiceBindings: %v", err)
+	}
+
+	restClient, err := rest.NewClient(
+		bindings[transport.TransportREST].Endpoint,
+		rest.WithHTTPClient(httpClient),
+		rest.WithAgentProfileURL("https://agent.example/agent/.well-known/ucp"),
+		rest.WithSigningKey("agent-conf-k1", agentKey),
+	)
+	if err != nil {
+		t.Fatalf("rest.NewClient: %v", err)
+	}
+	mcpClient, err := mcp.NewClient(
+		bindings[transport.TransportMCP].Endpoint,
+		mcp.WithHTTPClient(httpClient),
+		mcp.WithAgentProfileURL("https://agent.example/agent/.well-known/ucp"),
+		mcp.WithSigningKey("agent-conf-k1", agentKey),
+	)
+	if err != nil {
+		t.Fatalf("mcp.NewClient: %v", err)
+	}
+	defer func() { _ = mcpClient.Close() }()
+
+	clients := []struct {
+		name   string
+		client transport.CatalogClient
+	}{
+		{"rest", restClient},
+		{"mcp", mcpClient},
+	}
+
+	for _, tc := range clients {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+
+			// Batch lookup with duplicate product ID, SKU alias, variant ID, and missing SKU.
+			lookup, err := tc.client.LookupCatalog(ctx, &schema.CatalogLookupRequest{
+				IDs: []string{"sku_espresso", "sku_espresso", "COF-ESP-001", "var_mug_16oz_cream", "missing_sku"},
+				Context: &schema.BuyerContext{
+					AddressCountry: "DE",
+					PostalCode:     "10115",
+					Currency:       "EUR",
+					Locale:         "de-DE",
+				},
+			})
+			if err != nil {
+				t.Fatalf("%s LookupCatalog: %v", tc.name, err)
+			}
+			if len(lookup.Items) != 2 {
+				t.Fatalf("%s LookupCatalog items = %d, want 2", tc.name, len(lookup.Items))
+			}
+			if !slices.Equal(lookup.Items[0].Inputs, []string{"sku_espresso", "COF-ESP-001"}) {
+				t.Fatalf("%s items[0].inputs = %v, want [sku_espresso COF-ESP-001]", tc.name, lookup.Items[0].Inputs)
+			}
+			if lookup.Items[0].Product == nil || lookup.Items[0].Product.Price.Currency != "EUR" {
+				t.Fatalf("%s items[0].product price = %+v, want EUR", tc.name, lookup.Items[0].Product)
+			}
+			if lookup.Items[1].Variant == nil || lookup.Items[1].Variant.ID != "var_mug_16oz_cream" {
+				t.Fatalf("%s items[1].variant = %+v, want var_mug_16oz_cream", tc.name, lookup.Items[1].Variant)
+			}
+			if !slices.Equal(lookup.UnmatchedIDs, []string{"missing_sku"}) {
+				t.Fatalf("%s unmatched_ids = %v, want [missing_sku]", tc.name, lookup.UnmatchedIDs)
+			}
+
+			// GetProduct option filtering (?option[size]=12oz) + provisional BuyerContext availability.
+			mug, err := tc.client.GetProduct(ctx, &schema.GetProductRequest{
+				ID:      "sku_mug",
+				Options: map[string]string{"size": "12oz"},
+				Context: &schema.BuyerContext{
+					AddressCountry: "GB",
+					Currency:       "GBP",
+					LocationID:     "loc_chi",
+				},
+			})
+			if err != nil {
+				t.Fatalf("%s GetProduct(sku_mug): %v", tc.name, err)
+			}
+			if len(mug.Variants) != 1 || mug.Variants[0].ID != "var_mug_12oz_matte" {
+				t.Fatalf("%s GetProduct variants = %+v, want [var_mug_12oz_matte]", tc.name, mug.Variants)
+			}
+			if mug.Price.Currency != "GBP" || mug.Variants[0].Price.Currency != "GBP" {
+				t.Fatalf("%s GetProduct currency = (%s, %s), want GBP", tc.name, mug.Price.Currency, mug.Variants[0].Price.Currency)
+			}
+			if mug.Availability == nil || mug.Availability.Available || mug.Availability.Status != "out_of_stock" {
+				t.Fatalf("%s GetProduct availability at loc_chi = %+v, want out_of_stock", tc.name, mug.Availability)
+			}
+			if len(mug.Media) != 2 || mug.Media[0].Type != "image" || mug.Media[1].Type != "model_3d" {
+				t.Fatalf("%s GetProduct media = %+v, want [image, model_3d]", tc.name, mug.Media)
+			}
+
+			// SearchCatalog with BuyerContext.
+			searchResp, err := tc.client.SearchCatalogPage(ctx, &schema.CatalogSearchRequest{
+				Context: &schema.BuyerContext{
+					LocationID: "loc_chi",
+					Currency:   "CAD",
+				},
+			})
+			if err != nil {
+				t.Fatalf("%s SearchCatalogPage(context): %v", tc.name, err)
+			}
+			if len(searchResp.Items) != 1 || searchResp.Items[0].ID != "sku_filters" || searchResp.Items[0].Price.Currency != "CAD" {
+				t.Fatalf("%s SearchCatalogPage(loc_chi, CAD) = %+v, want [sku_filters in CAD]", tc.name, searchResp.Items)
+			}
+		})
 	}
 }

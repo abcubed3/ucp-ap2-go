@@ -19,6 +19,8 @@ func TestDefaultRegistryOpenRPCToolsShopping(t *testing.T) {
 
 	wantNames := []string{
 		"search_catalog",
+		"lookup_catalog",
+		"get_product",
 		"lookup_catalog_item",
 		"search_locations",
 		"lookup_location",
