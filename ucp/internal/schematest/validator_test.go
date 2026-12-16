@@ -599,4 +599,37 @@ func TestDraft202012Keywords(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("string_format_jsonpath", func(t *testing.T) {
+		s, err := Compile([]byte(`{
+			"type": "object",
+			"properties": {
+				"p": { "type": "string", "format": "jsonpath" }
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		for _, good := range []string{
+			`{"p":"$"}`,
+			`{"p":"$.line_items[0]"}`,
+			`{"p":"$.payment.instruments[*].id"}`,
+			`{"p":"$['totals'][-1]"}`,
+		} {
+			if err := s.ValidateJSON([]byte(good)); err != nil {
+				t.Fatalf("valid jsonpath %s rejected: %v", good, err)
+			}
+		}
+		for _, bad := range []string{
+			`{"p":""}`,
+			`{"p":"not-jsonpath"}`,
+			`{"p":"line_items[0]"}`,
+			`{"p":"$.line_items["}`,
+			`{"p":"$.."}`,
+		} {
+			if err := s.ValidateJSON([]byte(bad)); err == nil {
+				t.Fatalf("expected jsonpath format failure for %s", bad)
+			}
+		}
+	})
 }

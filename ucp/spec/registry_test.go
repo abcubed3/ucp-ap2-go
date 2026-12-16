@@ -1,6 +1,7 @@
 package spec_test
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -599,6 +600,19 @@ func TestSignalsArbitraryReverseDNSKeysAndActionsValidation(t *testing.T) {
 	}`)
 	if err := reg.ValidateOperationResponse(ver, "create_checkout", checkoutResp); err != nil {
 		t.Fatalf("create_checkout response with nested item, messages, actions failed: %v", err)
+	}
+
+	// Malformed RFC 9535 messages[].path must be rejected by raw-wire validation
+	// (format "jsonpath"), matching typed CheckoutMessage.Validate().
+	badPathResp := bytes.Replace(checkoutResp, []byte(`"path": "$.line_items[0]"`), []byte(`"path": "not-jsonpath"`), 1)
+	if bytes.Equal(badPathResp, checkoutResp) {
+		t.Fatal("test setup: failed to substitute messages[].path")
+	}
+	if err := reg.ValidateOperationResponse(ver, "create_checkout", badPathResp); err == nil {
+		t.Fatal("expected malformed messages[].path to fail raw-wire jsonpath format validation")
+	}
+	if err := reg.ValidateWirePayload(ver, "checkout", badPathResp); err == nil {
+		t.Fatal("expected malformed messages[].path to fail ValidateWirePayload(checkout)")
 	}
 
 	// Legacy flat item_id without nested item must be rejected on 2026-08-25 requests.

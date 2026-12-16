@@ -20,6 +20,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/abcubed3/ucp-ap2-go/ucp/internal/jsonpath"
 )
 
 // Bundle represents a compiled set of interconnected Draft 2020-12 JSON Schema
@@ -701,6 +703,10 @@ func validateFormat(path, formatName, val string) error {
 	case "uuid":
 		if !isValidUUID(val) {
 			return fmt.Errorf("%s: invalid uuid %q", path, val)
+		}
+	case "jsonpath":
+		if err := jsonpath.Validate(val); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
 		}
 	}
 	return nil
