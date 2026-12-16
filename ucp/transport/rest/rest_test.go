@@ -233,6 +233,32 @@ func (m *fakeRESTMerchant) LookupLocation(_ context.Context, id string) (*schema
 	return nil, transport.ErrNotFound
 }
 
+func (m *fakeRESTMerchant) LookupLocations(_ context.Context, req *schema.LocationLookupRequest) (*schema.LocationLookupResponse, error) {
+	locs := make([]schema.Location, 0, len(req.IDs))
+	inputs := make([]schema.LocationLookupInput, 0, len(req.IDs))
+	var unmatched []string
+	for _, id := range req.IDs {
+		found := false
+		for i := range m.locs {
+			if m.locs[i].ID == id {
+				locs = append(locs, m.locs[i])
+				inputs = append(inputs, schema.LocationLookupInput{ID: id, Matched: true, LocationID: id})
+				found = true
+				break
+			}
+		}
+		if !found {
+			inputs = append(inputs, schema.LocationLookupInput{ID: id, Matched: false})
+			unmatched = append(unmatched, id)
+		}
+	}
+	return &schema.LocationLookupResponse{
+		Locations:    locs,
+		Inputs:       inputs,
+		UnmatchedIDs: unmatched,
+	}, nil
+}
+
 func (m *fakeRESTMerchant) CreateCart(_ context.Context, req *schema.CreateCartRequest) (*schema.Cart, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

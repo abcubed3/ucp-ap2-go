@@ -907,6 +907,20 @@ func dispatchTool(ctx context.Context, wrapper *transport.ServiceWrapper, meta t
 		}
 		res, err := wrapper.LookupLocation(ctx, meta, id)
 		return rawResultOrErr(res, err)
+	case ToolLookupLocations:
+		var req schema.LocationLookupRequest
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+		}
+		res, err := wrapper.LookupLocations(ctx, meta, &req)
+		return rawResultOrErr(res, err)
+	case ToolAsk:
+		var req schema.AskRequest
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+		}
+		res, err := wrapper.Ask(ctx, meta, &req)
+		return rawResultOrErr(res, err)
 	case ToolCreateCart:
 		var req schema.CreateCartRequest
 		if err := json.Unmarshal(rawArgs, &req); err != nil {

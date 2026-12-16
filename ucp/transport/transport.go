@@ -29,6 +29,8 @@ const (
 	OpLookupCatalogItem = "lookup_catalog_item"
 	OpSearchLocations   = "search_locations"
 	OpLookupLocation    = "lookup_location"
+	OpLookupLocations   = "lookup_locations"
+	OpAsk               = "ask"
 	OpCreateCart        = "create_cart"
 	OpGetCart           = "get_cart"
 	OpUpdateCart        = "update_cart"
@@ -39,6 +41,40 @@ const (
 	OpCompleteCheckout  = "complete_checkout"
 	OpCancelCheckout    = "cancel_checkout"
 )
+
+// AskCodeOperationNotPerformed is the UCP message code signaling that a
+// read-only dev.ucp.common.ask request declined to perform a state mutation.
+const AskCodeOperationNotPerformed = "operation_not_performed"
+
+// AskOperationNotPerformedMessage constructs a sanitized [schema.CheckoutMessage]
+// with code "operation_not_performed" for read-only dev.ucp.common.ask handlers
+// when a caller prompt asks to execute a state-mutating action.
+func AskOperationNotPerformedMessage(detail string) schema.CheckoutMessage {
+	msg := SanitizeMessage(detail)
+	if msg == "" {
+		msg = "ask is read-only and cannot perform state-changing operations"
+	}
+	return schema.CheckoutMessage{
+		Type:         "warning",
+		Code:         AskCodeOperationNotPerformed,
+		Presentation: schema.MessagePresentationInline,
+		Message:      msg,
+	}
+}
+
+// AskCanPersonalize reports whether ctx carries a verified linked identity
+// holding the dev.ucp.common.ask:read OAuth scope permitting personalized
+// dev.ucp.common.ask responses.
+func AskCanPersonalize(ctx context.Context) (*identity.LinkedIdentity, bool) {
+	call, ok := CallFromContext(ctx)
+	if !ok || call.Identity == nil {
+		return nil, false
+	}
+	if !call.Identity.HasScope(identity.ScopeAskRead) {
+		return nil, false
+	}
+	return call.Identity, true
+}
 
 // CatalogSearchClient exposes UCP catalog search operations
 // (dev.ucp.shopping.catalog.search).
@@ -69,6 +105,12 @@ type LocationClient interface {
 	SearchLocations(ctx context.Context, req *schema.LocationSearchRequest) iter.Seq2[*schema.Location, error]
 	SearchLocationsPage(ctx context.Context, req *schema.LocationSearchRequest) (*schema.LocationSearchResponse, error)
 	LookupLocation(ctx context.Context, id string) (*schema.Location, error)
+	LookupLocations(ctx context.Context, req *schema.LocationLookupRequest) (*schema.LocationLookupResponse, error)
+}
+
+// AskClient exposes UCP read-only Q&A operations (dev.ucp.common.ask).
+type AskClient interface {
+	Ask(ctx context.Context, req *schema.AskRequest) (*schema.AskResponse, error)
 }
 
 // CartClient exposes UCP shopping cart lifecycle operations.
@@ -122,6 +164,12 @@ type CatalogService interface {
 type LocationService interface {
 	SearchLocations(ctx context.Context, req *schema.LocationSearchRequest) (*schema.LocationSearchResponse, error)
 	LookupLocation(ctx context.Context, id string) (*schema.Location, error)
+	LookupLocations(ctx context.Context, req *schema.LocationLookupRequest) (*schema.LocationLookupResponse, error)
+}
+
+// AskService defines the server-side UCP read-only Q&A capability handler (dev.ucp.common.ask).
+type AskService interface {
+	Ask(ctx context.Context, req *schema.AskRequest) (*schema.AskResponse, error)
 }
 
 // CartService defines the server-side UCP shopping cart capability handlers.
@@ -158,6 +206,7 @@ type Handlers struct {
 	CatalogSearch CatalogSearchService
 	CatalogLookup CatalogLookupService
 	Location      LocationService
+	Ask           AskService
 	Cart          CartService
 	Checkout      CheckoutService
 }
@@ -191,6 +240,8 @@ type profileBuildConfig struct {
 	mapOrder              map[string][]string
 	restEndpoint          string
 	mcpEndpoint           string
+	commonRESTEndpoint    string
+	commonMCPEndpoint     string
 	allowInsecureLoopback bool
 }
 
@@ -268,6 +319,24 @@ func WithProfileRESTEndpoint(endpoint string) ProfileOption {
 func WithProfileMCPEndpoint(endpoint string) ProfileOption {
 	return func(c *profileBuildConfig) {
 		c.mcpEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithProfileCommonRESTEndpoint declares the REST transport endpoint for the
+// dev.ucp.common service on the built profile. When omitted, common
+// capabilities default to the endpoint configured by [WithProfileRESTEndpoint].
+func WithProfileCommonRESTEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.commonRESTEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithProfileCommonMCPEndpoint declares the MCP transport endpoint for the
+// dev.ucp.common service on the built profile. When omitted, common
+// capabilities default to the endpoint configured by [WithProfileMCPEndpoint].
+func WithProfileCommonMCPEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.commonMCPEndpoint = strings.TrimSpace(endpoint)
 	}
 }
 
@@ -351,10 +420,20 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 		}}
 	}
 	if h.Location != nil {
-		caps[schema.CapabilityLocationID] = []discovery.CapabilityEntry{{
+		locEntry := discovery.CapabilityEntry{
 			Version: ver,
 			Spec:    "https://ucp.dev/" + ver + "/specification/location",
 			Schema:  "https://ucp.dev/" + ver + "/schemas/location.schema.json",
+		}
+		caps[schema.CapabilityLocationID] = []discovery.CapabilityEntry{locEntry}
+		caps[schema.CapabilityLocationSearchID] = []discovery.CapabilityEntry{locEntry}
+		caps[schema.CapabilityLocationLookupID] = []discovery.CapabilityEntry{locEntry}
+	}
+	if h.Ask != nil {
+		caps[schema.CapabilityAskID] = []discovery.CapabilityEntry{{
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/ask",
+			Schema:  "https://ucp.dev/" + ver + "/schemas/ask.schema.json",
 		}}
 	}
 	if h.Cart != nil {
@@ -381,6 +460,41 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 			cp.Config = bytes.Clone(ext.Config)
 			cp.Extensions = schema.CloneExtensions(ext.Extensions)
 			caps[name] = append(caps[name], cp)
+		}
+	}
+
+	if hasCommonServiceCapability(caps) || cfg.commonRESTEndpoint != "" || cfg.commonMCPEndpoint != "" {
+		var commonBindings []discovery.ServiceBinding
+		commonREST := cmp.Or(cfg.commonRESTEndpoint, cfg.restEndpoint)
+		if commonREST != "" {
+			u, err := discovery.ValidateEndpointURLWithOptions(commonREST, urlOpts)
+			if err != nil {
+				return nil, fmt.Errorf("transport: invalid common REST endpoint %q: %w", commonREST, err)
+			}
+			commonBindings = append(commonBindings, discovery.ServiceBinding{
+				Version:   ver,
+				Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+				Transport: string(TransportREST),
+				Schema:    "https://ucp.dev/" + ver + "/services/common/rest.openapi.json",
+				Endpoint:  u.String(),
+			})
+		}
+		commonMCP := cmp.Or(cfg.commonMCPEndpoint, cfg.mcpEndpoint)
+		if commonMCP != "" {
+			u, err := discovery.ValidateEndpointURLWithOptions(commonMCP, urlOpts)
+			if err != nil {
+				return nil, fmt.Errorf("transport: invalid common MCP endpoint %q: %w", commonMCP, err)
+			}
+			commonBindings = append(commonBindings, discovery.ServiceBinding{
+				Version:   ver,
+				Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+				Transport: string(TransportMCP),
+				Schema:    "https://ucp.dev/" + ver + "/services/common/mcp.openrpc.json",
+				Endpoint:  u.String(),
+			})
+		}
+		if len(commonBindings) > 0 {
+			services[DefaultCommonService] = commonBindings
 		}
 	}
 
@@ -418,6 +532,28 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 		return nil, err
 	}
 	return prof, nil
+}
+
+func hasCommonServiceCapability(caps map[string][]discovery.CapabilityEntry) bool {
+	for name, entries := range caps {
+		if len(entries) == 0 || !strings.HasPrefix(name, DefaultCommonService+".") {
+			continue
+		}
+		switch name {
+		case schema.CapabilityLocationID,
+			schema.CapabilityLocationSearchID,
+			schema.CapabilityLocationLookupID,
+			schema.CapabilityAskID,
+			schema.CapabilityIdentityLinkingID:
+			return true
+		}
+		for _, entry := range entries {
+			if len(entry.Extends) == 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type idempotencyContextKey struct{}

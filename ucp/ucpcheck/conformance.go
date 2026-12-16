@@ -96,8 +96,14 @@ func RunConformanceSuite(t *testing.T, client transport.CommerceClient, profile 
 		t.Fatalf("SearchLocations count = %d (%v), want 4", len(out.LocationIDs), out.LocationIDs)
 	}
 	lookedUpLoc, err := client.LookupLocation(ctx, "loc_nyc")
-	if err != nil || !lookedUpLoc.PickupEnabled {
+	if err != nil || !lookedUpLoc.PickupEnabled || lookedUpLoc.OperatingHours == nil || len(lookedUpLoc.Amenities) == 0 {
 		t.Fatalf("LookupLocation(loc_nyc) = (%+v, %v)", lookedUpLoc, err)
+	}
+	batchLocs, err := client.LookupLocations(ctx, &schema.LocationLookupRequest{
+		IDs: []string{"loc_nyc", "loc_sf", "loc_missing"},
+	})
+	if err != nil || len(batchLocs.Locations) != 2 || len(batchLocs.UnmatchedIDs) != 1 || batchLocs.UnmatchedIDs[0] != "loc_missing" {
+		t.Fatalf("LookupLocations = (%+v, %v)", batchLocs, err)
 	}
 
 	// 3. Cart creation & update with promo Discounts ("SAVE10") and Loyalty.
@@ -326,9 +332,15 @@ func ExpectedOperationsForProfile(profile *discovery.Profile) []string {
 		addOp(transport.OpSearchCatalog)
 		addOp(transport.OpLookupCatalogItem)
 	}
-	if has[schema.CapabilityLocationID] {
+	if has[schema.CapabilityLocationID] || has[schema.CapabilityLocationSearchID] {
 		addOp(transport.OpSearchLocations)
+	}
+	if has[schema.CapabilityLocationID] || has[schema.CapabilityLocationLookupID] {
 		addOp(transport.OpLookupLocation)
+		addOp(transport.OpLookupLocations)
+	}
+	if has[schema.CapabilityAskID] {
+		addOp(transport.OpAsk)
 	}
 	if has[schema.CapabilityCartID] {
 		addOp(transport.OpCreateCart)
@@ -417,15 +429,34 @@ func AssertPartialCapabilityConformance(t *testing.T, profile *discovery.Profile
 		assertRESTRouteUnmounted(t, transport.OpLookupCatalogItem, err)
 	}
 
-	if hasCap(schema.CapabilityLocationID) {
+	hasLocationSearch := hasCap(schema.CapabilityLocationID) || hasCap(schema.CapabilityLocationSearchID)
+	hasLocationLookup := hasCap(schema.CapabilityLocationID) || hasCap(schema.CapabilityLocationLookupID)
+	if hasLocationSearch {
 		if _, err := restClient.SearchLocationsPage(ctx, &schema.LocationSearchRequest{Limit: 1}); err != nil {
 			t.Fatalf("REST SearchLocationsPage on location-enabled server: %v", err)
 		}
 	} else {
 		_, err := restClient.SearchLocationsPage(ctx, &schema.LocationSearchRequest{Limit: 1})
 		assertRESTRouteUnmounted(t, transport.OpSearchLocations, err)
-		_, err = restClient.LookupLocation(ctx, "loc_nyc")
+	}
+	if hasLocationLookup {
+		if _, err := restClient.LookupLocations(ctx, &schema.LocationLookupRequest{IDs: []string{"loc_nyc"}}); err != nil {
+			t.Fatalf("REST LookupLocations on location-enabled server: %v", err)
+		}
+	} else {
+		_, err := restClient.LookupLocation(ctx, "loc_nyc")
 		assertRESTRouteUnmounted(t, transport.OpLookupLocation, err)
+		_, err = restClient.LookupLocations(ctx, &schema.LocationLookupRequest{IDs: []string{"loc_nyc"}})
+		assertRESTRouteUnmounted(t, transport.OpLookupLocations, err)
+	}
+
+	if hasCap(schema.CapabilityAskID) {
+		if _, err := restClient.Ask(ctx, &schema.AskRequest{Query: "What are your hours?"}); err != nil {
+			t.Fatalf("REST Ask on ask-enabled server: %v", err)
+		}
+	} else {
+		_, err := restClient.Ask(ctx, &schema.AskRequest{Query: "What are your hours?"})
+		assertRESTRouteUnmounted(t, transport.OpAsk, err)
 	}
 
 	probePrice := int64(1000)

@@ -72,6 +72,10 @@ func (s *stubA2ACommerceClient) LookupLocation(_ context.Context, id string) (*s
 	return &schema.Location{ID: id, Name: "A2A Store", Address: schema.PostalAddress{Country: "US"}}, nil
 }
 
+func (s *stubA2ACommerceClient) LookupLocations(_ context.Context, _ *schema.LocationLookupRequest) (*schema.LocationLookupResponse, error) {
+	return &schema.LocationLookupResponse{Locations: []schema.Location{}}, nil
+}
+
 func (s *stubA2ACommerceClient) CreateCart(_ context.Context, _ *schema.CreateCartRequest) (*schema.Cart, error) {
 	return &schema.Cart{ID: "cart_a2a", Status: "active", Currency: "USD"}, nil
 }
@@ -260,6 +264,9 @@ func (s *stubMerchantSvc) SearchLocations(context.Context, *schema.LocationSearc
 }
 func (s *stubMerchantSvc) LookupLocation(context.Context, string) (*schema.Location, error) {
 	return nil, ErrNotFound
+}
+func (s *stubMerchantSvc) LookupLocations(context.Context, *schema.LocationLookupRequest) (*schema.LocationLookupResponse, error) {
+	return &schema.LocationLookupResponse{Locations: []schema.Location{}}, nil
 }
 func (s *stubMerchantSvc) CreateCart(context.Context, *schema.CreateCartRequest) (*schema.Cart, error) {
 	return nil, ErrNotFound
@@ -1487,8 +1494,8 @@ func TestEnvelopeWrapperAllOperationsAndOptions(t *testing.T) {
 			return profV1, nil
 		}),
 	)
-	if len(envWrap.SupportedOperations()) != 15 {
-		t.Fatalf("envWrap SupportedOperations len = %d, want 15", len(envWrap.SupportedOperations()))
+	if len(envWrap.SupportedOperations()) != 17 {
+		t.Fatalf("envWrap SupportedOperations len = %d, want 17", len(envWrap.SupportedOperations()))
 	}
 
 	// Case A: pre-signed "ucp" + "ap2.merchant_authorization" preserved byte-for-byte.
@@ -1803,6 +1810,9 @@ func (f *fullStubMerchant) SearchLocations(context.Context, *schema.LocationSear
 }
 func (f *fullStubMerchant) LookupLocation(context.Context, string) (*schema.Location, error) {
 	return f.loc, nil
+}
+func (f *fullStubMerchant) LookupLocations(context.Context, *schema.LocationLookupRequest) (*schema.LocationLookupResponse, error) {
+	return &schema.LocationLookupResponse{Locations: []schema.Location{*f.loc}}, nil
 }
 func (f *fullStubMerchant) CreateCart(context.Context, *schema.CreateCartRequest) (*schema.Cart, error) {
 	return normalizeStubCart(f.cart), nil

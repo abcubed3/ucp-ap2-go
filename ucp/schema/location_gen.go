@@ -11,17 +11,95 @@ import (
 	"unicode/utf8"
 )
 
+var patternHolidayOverrideDate = regexp.MustCompile("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+var patternHolidayOverrideOpenTime = regexp.MustCompile("^([01][0-9]|2[0-3]):[0-5][0-9]$")
+var patternHolidayOverrideCloseTime = regexp.MustCompile("^([01][0-9]|2[0-3]):[0-5][0-9]$")
 var patternLocationSearchRequestCountry = regexp.MustCompile("^[A-Z]{2}$")
+var patternWeeklyScheduleEntryOpenTime = regexp.MustCompile("^([01][0-9]|2[0-3]):[0-5][0-9]$")
+var patternWeeklyScheduleEntryCloseTime = regexp.MustCompile("^([01][0-9]|2[0-3]):[0-5][0-9]$")
+
+// GeoPoint represents the UCP GeoPoint schema type.
+type GeoPoint struct {
+	Latitude  float64 `json:"latitude"`
+	Longitude float64 `json:"longitude"`
+}
+
+// Validate checks schema constraints on GeoPoint.
+func (v *GeoPoint) Validate() error {
+	if v == nil {
+		return errors.New("GeoPoint: nil value")
+	}
+	var errs []error
+	if v.Latitude < -90 {
+		errs = append(errs, fmt.Errorf("latitude: minimum is %v", -90))
+	}
+	if v.Latitude > 90 {
+		errs = append(errs, fmt.Errorf("latitude: maximum is %v", 90))
+	}
+	if v.Longitude < -180 {
+		errs = append(errs, fmt.Errorf("longitude: minimum is %v", -180))
+	}
+	if v.Longitude > 180 {
+		errs = append(errs, fmt.Errorf("longitude: maximum is %v", 180))
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// HolidayOverride represents the UCP HolidayOverride schema type.
+type HolidayOverride struct {
+	Date      string `json:"date"`
+	Label     string `json:"label,omitzero"`
+	OpenTime  string `json:"open_time,omitzero"`
+	CloseTime string `json:"close_time,omitzero"`
+	Closed    bool   `json:"closed,omitzero"`
+}
+
+// Validate checks schema constraints on HolidayOverride.
+func (v *HolidayOverride) Validate() error {
+	if v == nil {
+		return errors.New("HolidayOverride: nil value")
+	}
+	var errs []error
+	if v.Date == "" {
+		errs = append(errs, errors.New("date: required"))
+	}
+	if v.Date != "" {
+		if !patternHolidayOverrideDate.MatchString(v.Date) {
+			errs = append(errs, fmt.Errorf("date: value %q does not match pattern", v.Date))
+		}
+	}
+	if v.OpenTime != "" {
+		if !patternHolidayOverrideOpenTime.MatchString(v.OpenTime) {
+			errs = append(errs, fmt.Errorf("open_time: value %q does not match pattern", v.OpenTime))
+		}
+	}
+	if v.CloseTime != "" {
+		if !patternHolidayOverrideCloseTime.MatchString(v.CloseTime) {
+			errs = append(errs, fmt.Errorf("close_time: value %q does not match pattern", v.CloseTime))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
 
 // Location represents the UCP Location schema type.
 type Location struct {
 	ID              string                     `json:"id"`
 	Name            string                     `json:"name"`
 	Address         PostalAddress              `json:"address"`
+	GeoPoint        *GeoPoint                  `json:"geo_point,omitzero"`
 	Phone           string                     `json:"phone,omitzero"`
 	PickupEnabled   bool                       `json:"pickup_enabled,omitzero"`
 	DeliveryEnabled bool                       `json:"delivery_enabled,omitzero"`
 	Hours           string                     `json:"hours,omitzero"`
+	OperatingHours  *OperatingHours            `json:"operating_hours,omitzero"`
+	Amenities       []string                   `json:"amenities,omitzero"`
+	DistanceMeters  *int64                     `json:"distance_meters,omitzero"`
 	Extensions      map[string]json.RawMessage `json:"-"`
 }
 
@@ -29,10 +107,14 @@ var locationKnownKeys = map[string]struct{}{
 	"id":               {},
 	"name":             {},
 	"address":          {},
+	"geo_point":        {},
 	"phone":            {},
 	"pickup_enabled":   {},
 	"delivery_enabled": {},
 	"hours":            {},
+	"operating_hours":  {},
+	"amenities":        {},
+	"distance_meters":  {},
 }
 
 type locationAlias Location
@@ -87,6 +169,228 @@ func (v *Location) Validate() error {
 	if err := v.Address.Validate(); err != nil {
 		errs = append(errs, fmt.Errorf("address: %w", err))
 	}
+	if v.GeoPoint != nil {
+		if err := v.GeoPoint.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("geo_point: %w", err))
+		}
+	}
+	if v.OperatingHours != nil {
+		if err := v.OperatingHours.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("operating_hours: %w", err))
+		}
+	}
+	for i, elem := range v.Amenities {
+		if utf8.RuneCountInString(elem) < 1 {
+			errs = append(errs, fmt.Errorf("amenities[%d]: minLength is %d", i, 1))
+		}
+	}
+	if v.DistanceMeters != nil {
+		if *v.DistanceMeters < 0 {
+			errs = append(errs, fmt.Errorf("distance_meters: minimum is %d", 0))
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// LocationLookupInput represents the UCP LocationLookupInput schema type.
+type LocationLookupInput struct {
+	ID         string `json:"id"`
+	Matched    bool   `json:"matched,omitzero"`
+	LocationID string `json:"location_id,omitzero"`
+}
+
+// Validate checks schema constraints on LocationLookupInput.
+func (v *LocationLookupInput) Validate() error {
+	if v == nil {
+		return errors.New("LocationLookupInput: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.LocationID != "" {
+		if utf8.RuneCountInString(v.LocationID) < 1 {
+			errs = append(errs, fmt.Errorf("location_id: minLength is %d", 1))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// LocationLookupRequest represents the UCP LocationLookupRequest schema type.
+type LocationLookupRequest struct {
+	IDs        []string                   `json:"ids"`
+	Spatial    *SpatialRelation           `json:"spatial,omitzero"`
+	ItemIDs    []string                   `json:"item_ids,omitzero"`
+	Extensions map[string]json.RawMessage `json:"-"`
+}
+
+var locationLookupRequestKnownKeys = map[string]struct{}{
+	"ids":      {},
+	"spatial":  {},
+	"item_ids": {},
+}
+
+type locationLookupRequestAlias LocationLookupRequest
+
+type locationLookupRequestUnmarshal struct {
+	locationLookupRequestAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v LocationLookupRequest) MarshalJSON() ([]byte, error) {
+	type alias LocationLookupRequest
+	return marshalWithExtensions(alias(v), v.Extensions, locationLookupRequestKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *LocationLookupRequest) UnmarshalJSON(data []byte) error {
+	var a locationLookupRequestUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = LocationLookupRequest(a.locationLookupRequestAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *LocationLookupRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a locationLookupRequestUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = LocationLookupRequest(a.locationLookupRequestAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on LocationLookupRequest.
+func (v *LocationLookupRequest) Validate() error {
+	if v == nil {
+		return errors.New("LocationLookupRequest: nil value")
+	}
+	var errs []error
+	if len(v.IDs) < 1 {
+		errs = append(errs, fmt.Errorf("ids: requires at least %d item(s)", 1))
+	}
+	for i, elem := range v.IDs {
+		if utf8.RuneCountInString(elem) < 1 {
+			errs = append(errs, fmt.Errorf("ids[%d]: minLength is %d", i, 1))
+		}
+	}
+	if v.Spatial != nil {
+		if err := v.Spatial.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("spatial: %w", err))
+		}
+	}
+	for i, elem := range v.ItemIDs {
+		if utf8.RuneCountInString(elem) < 1 {
+			errs = append(errs, fmt.Errorf("item_ids[%d]: minLength is %d", i, 1))
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// LocationLookupResponse represents the UCP LocationLookupResponse schema type.
+type LocationLookupResponse struct {
+	UCP          *UCPMeta                   `json:"ucp,omitzero"`
+	Locations    []Location                 `json:"locations"`
+	Inputs       []LocationLookupInput      `json:"inputs,omitzero"`
+	UnmatchedIDs []string                   `json:"unmatched_ids,omitzero"`
+	Extensions   map[string]json.RawMessage `json:"-"`
+}
+
+var locationLookupResponseKnownKeys = map[string]struct{}{
+	"ucp":           {},
+	"locations":     {},
+	"inputs":        {},
+	"unmatched_ids": {},
+}
+
+type locationLookupResponseAlias LocationLookupResponse
+
+type locationLookupResponseUnmarshal struct {
+	locationLookupResponseAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v LocationLookupResponse) MarshalJSON() ([]byte, error) {
+	type alias LocationLookupResponse
+	return marshalWithExtensions(alias(v), v.Extensions, locationLookupResponseKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *LocationLookupResponse) UnmarshalJSON(data []byte) error {
+	var a locationLookupResponseUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = LocationLookupResponse(a.locationLookupResponseAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *LocationLookupResponse) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a locationLookupResponseUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = LocationLookupResponse(a.locationLookupResponseAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on LocationLookupResponse.
+func (v *LocationLookupResponse) Validate() error {
+	if v == nil {
+		return errors.New("LocationLookupResponse: nil value")
+	}
+	var errs []error
+	if v.UCP != nil {
+		if err := v.UCP.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("ucp: %w", err))
+		}
+	}
+	if v.Locations == nil {
+		errs = append(errs, errors.New("locations: required"))
+	}
+	for i := range v.Locations {
+		if err := v.Locations[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("locations[%d]: %w", i, err))
+		}
+	}
+	for i := range v.Inputs {
+		if err := v.Inputs[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("inputs[%d]: %w", i, err))
+		}
+	}
+	for i, elem := range v.UnmatchedIDs {
+		if utf8.RuneCountInString(elem) < 1 {
+			errs = append(errs, fmt.Errorf("unmatched_ids[%d]: minLength is %d", i, 1))
+		}
+	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
 	}
@@ -104,6 +408,10 @@ type LocationSearchRequest struct {
 	Latitude     *float64                   `json:"latitude,omitzero"`
 	Longitude    *float64                   `json:"longitude,omitzero"`
 	RadiusMeters int64                      `json:"radius_meters,omitzero"`
+	Spatial      *SpatialRelation           `json:"spatial,omitzero"`
+	Amenities    []string                   `json:"amenities,omitzero"`
+	OpenNow      bool                       `json:"open_now,omitzero"`
+	ItemIDs      []string                   `json:"item_ids,omitzero"`
 	Cursor       string                     `json:"cursor,omitzero"`
 	Limit        int64                      `json:"limit,omitzero"`
 	Extensions   map[string]json.RawMessage `json:"-"`
@@ -116,6 +424,10 @@ var locationSearchRequestKnownKeys = map[string]struct{}{
 	"latitude":      {},
 	"longitude":     {},
 	"radius_meters": {},
+	"spatial":       {},
+	"amenities":     {},
+	"open_now":      {},
+	"item_ids":      {},
 	"cursor":        {},
 	"limit":         {},
 }
@@ -192,6 +504,21 @@ func (v *LocationSearchRequest) Validate() error {
 	}
 	if v.RadiusMeters != 0 && v.RadiusMeters < 1 {
 		errs = append(errs, fmt.Errorf("radius_meters: minimum is %d", 1))
+	}
+	if v.Spatial != nil {
+		if err := v.Spatial.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("spatial: %w", err))
+		}
+	}
+	for i, elem := range v.Amenities {
+		if utf8.RuneCountInString(elem) < 1 {
+			errs = append(errs, fmt.Errorf("amenities[%d]: minLength is %d", i, 1))
+		}
+	}
+	for i, elem := range v.ItemIDs {
+		if utf8.RuneCountInString(elem) < 1 {
+			errs = append(errs, fmt.Errorf("item_ids[%d]: minLength is %d", i, 1))
+		}
 	}
 	if v.Limit != 0 && v.Limit < 1 {
 		errs = append(errs, fmt.Errorf("limit: minimum is %d", 1))
@@ -280,6 +607,123 @@ func (v *LocationSearchResponse) Validate() error {
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// OperatingHours represents the UCP OperatingHours schema type.
+type OperatingHours struct {
+	Timezone         string                `json:"timezone,omitzero"`
+	WeeklySchedule   []WeeklyScheduleEntry `json:"weekly_schedule,omitzero"`
+	HolidayOverrides []HolidayOverride     `json:"holiday_overrides,omitzero"`
+}
+
+// Validate checks schema constraints on OperatingHours.
+func (v *OperatingHours) Validate() error {
+	if v == nil {
+		return errors.New("OperatingHours: nil value")
+	}
+	var errs []error
+	if v.Timezone != "" {
+		if utf8.RuneCountInString(v.Timezone) < 1 {
+			errs = append(errs, fmt.Errorf("timezone: minLength is %d", 1))
+		}
+	}
+	for i := range v.WeeklySchedule {
+		if err := v.WeeklySchedule[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("weekly_schedule[%d]: %w", i, err))
+		}
+	}
+	for i := range v.HolidayOverrides {
+		if err := v.HolidayOverrides[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("holiday_overrides[%d]: %w", i, err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// SpatialRelation represents the UCP SpatialRelation schema type.
+type SpatialRelation struct {
+	Type              string         `json:"type"`
+	PostalAddress     *PostalAddress `json:"postal_address,omitzero"`
+	GeoPoint          *GeoPoint      `json:"geo_point,omitzero"`
+	MaxDistanceMeters int64          `json:"max_distance_meters,omitzero"`
+}
+
+// Validate checks schema constraints on SpatialRelation.
+func (v *SpatialRelation) Validate() error {
+	if v == nil {
+		return errors.New("SpatialRelation: nil value")
+	}
+	var errs []error
+	if v.Type == "" {
+		errs = append(errs, errors.New("type: required"))
+	}
+	if v.Type != "" {
+		switch v.Type {
+		case "distance", "serves":
+		default:
+			errs = append(errs, fmt.Errorf("type: invalid enum value %q", v.Type))
+		}
+	}
+	if v.PostalAddress != nil {
+		if err := v.PostalAddress.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("postal_address: %w", err))
+		}
+	}
+	if v.GeoPoint != nil {
+		if err := v.GeoPoint.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("geo_point: %w", err))
+		}
+	}
+	if v.MaxDistanceMeters != 0 && v.MaxDistanceMeters < 1 {
+		errs = append(errs, fmt.Errorf("max_distance_meters: minimum is %d", 1))
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// WeeklyScheduleEntry represents the UCP WeeklyScheduleEntry schema type.
+type WeeklyScheduleEntry struct {
+	DayOfWeek string `json:"day_of_week"`
+	OpenTime  string `json:"open_time,omitzero"`
+	CloseTime string `json:"close_time,omitzero"`
+	Closed    bool   `json:"closed,omitzero"`
+}
+
+// Validate checks schema constraints on WeeklyScheduleEntry.
+func (v *WeeklyScheduleEntry) Validate() error {
+	if v == nil {
+		return errors.New("WeeklyScheduleEntry: nil value")
+	}
+	var errs []error
+	if v.DayOfWeek == "" {
+		errs = append(errs, errors.New("day_of_week: required"))
+	}
+	if v.DayOfWeek != "" {
+		switch v.DayOfWeek {
+		case "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday":
+		default:
+			errs = append(errs, fmt.Errorf("day_of_week: invalid enum value %q", v.DayOfWeek))
+		}
+	}
+	if v.OpenTime != "" {
+		if !patternWeeklyScheduleEntryOpenTime.MatchString(v.OpenTime) {
+			errs = append(errs, fmt.Errorf("open_time: value %q does not match pattern", v.OpenTime))
+		}
+	}
+	if v.CloseTime != "" {
+		if !patternWeeklyScheduleEntryCloseTime.MatchString(v.CloseTime) {
+			errs = append(errs, fmt.Errorf("close_time: value %q does not match pattern", v.CloseTime))
+		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)

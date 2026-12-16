@@ -16,6 +16,10 @@ import (
 // shopping MCP OpenRPC definitions (services/shopping/mcp.openrpc.json).
 const DefaultShoppingServiceName = "shopping"
 
+// DefaultCommonServiceName is the canonical service directory name for UCP
+// common MCP OpenRPC definitions (services/common/mcp.openrpc.json).
+const DefaultCommonServiceName = "common"
+
 // OpenRPCTool represents a single MCP tool definition parsed from a versioned
 // UCP OpenRPC service manifest (services/<service>/mcp.openrpc.json).
 type OpenRPCTool struct {

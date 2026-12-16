@@ -32,6 +32,133 @@
         }
       }
     },
+    "GeoPoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "latitude",
+        "longitude"
+      ],
+      "properties": {
+        "latitude": {
+          "type": "number",
+          "minimum": -90,
+          "maximum": 90
+        },
+        "longitude": {
+          "type": "number",
+          "minimum": -180,
+          "maximum": 180
+        }
+      }
+    },
+    "WeeklyScheduleEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "day_of_week"
+      ],
+      "properties": {
+        "day_of_week": {
+          "type": "string",
+          "enum": [
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday"
+          ]
+        },
+        "open_time": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "close_time": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "closed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "HolidayOverride": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "date"
+      ],
+      "properties": {
+        "date": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "label": {
+          "type": "string"
+        },
+        "open_time": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "close_time": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "closed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "OperatingHours": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "timezone": {
+          "type": "string",
+          "minLength": 1
+        },
+        "weekly_schedule": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WeeklyScheduleEntry"
+          }
+        },
+        "holiday_overrides": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HolidayOverride"
+          }
+        }
+      }
+    },
+    "SpatialRelation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "distance",
+            "serves"
+          ]
+        },
+        "postal_address": {
+          "$ref": "#/$defs/PostalAddress"
+        },
+        "geo_point": {
+          "$ref": "#/$defs/GeoPoint"
+        },
+        "max_distance_meters": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
     "LocationSearchRequest": {
       "type": "object",
       "additionalProperties": true,
@@ -61,6 +188,26 @@
         "radius_meters": {
           "type": "integer",
           "minimum": 1
+        },
+        "spatial": {
+          "$ref": "#/$defs/SpatialRelation"
+        },
+        "amenities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "open_now": {
+          "type": "boolean"
+        },
+        "item_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         },
         "cursor": {
           "type": "string"
@@ -93,6 +240,84 @@
         }
       }
     },
+    "LocationLookupRequest": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "ids"
+      ],
+      "properties": {
+        "ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "spatial": {
+          "$ref": "#/$defs/SpatialRelation"
+        },
+        "item_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "LocationLookupInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "matched": {
+          "type": "boolean"
+        },
+        "location_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "LocationLookupResponse": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "locations"
+      ],
+      "properties": {
+        "ucp": {
+          "$ref": "#/$defs/UCPMeta"
+        },
+        "locations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Location"
+          }
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LocationLookupInput"
+          }
+        },
+        "unmatched_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
     "Location": {
       "type": "object",
       "additionalProperties": true,
@@ -113,6 +338,9 @@
         "address": {
           "$ref": "#/$defs/PostalAddress"
         },
+        "geo_point": {
+          "$ref": "#/$defs/GeoPoint"
+        },
         "phone": {
           "type": "string"
         },
@@ -124,6 +352,20 @@
         },
         "hours": {
           "type": "string"
+        },
+        "operating_hours": {
+          "$ref": "#/$defs/OperatingHours"
+        },
+        "amenities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "distance_meters": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     },

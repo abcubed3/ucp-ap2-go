@@ -8,6 +8,12 @@
         }
       }
     },
+    "AskRequest": {
+      "extensible": true
+    },
+    "AskResponse": {
+      "extensible": true
+    },
     "Availability": {
       "properties": {
         "quantity": {
@@ -97,6 +103,17 @@
       "extensible": true
     },
     "Location": {
+      "extensible": true,
+      "properties": {
+        "distance_meters": {
+          "pointer": true
+        }
+      }
+    },
+    "LocationLookupRequest": {
+      "extensible": true
+    },
+    "LocationLookupResponse": {
       "extensible": true
     },
     "LocationSearchRequest": {

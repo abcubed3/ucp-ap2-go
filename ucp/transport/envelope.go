@@ -155,8 +155,8 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 			ev.Err = err
 			return nil, err
 		}
-		if reqCap := requiredCapabilityForOperation(op); reqCap != "" && !e.sessionHasCapabilityForOp(session, reqCap) {
-			err = fmt.Errorf("%w: operation %s requires capability %s", ErrUnsupportedCapability, op, reqCap)
+		if reqCaps := requiredCapabilitiesForOperation(op); len(reqCaps) > 0 && !e.sessionHasAnyCapabilityForOp(session, reqCaps) {
+			err = fmt.Errorf("%w: operation %s requires capability %s", ErrUnsupportedCapability, op, strings.Join(reqCaps, " or "))
 			ev.StatusCode = HTTPStatusForError(err)
 			ev.Err = err
 			return nil, err
@@ -345,6 +345,12 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 
 	if isCheckoutOperation(op) {
 		if err := e.processCheckoutResponse(spanCtx, merchantID, resID, op, res, session, urlOpts); err != nil {
+			ev.StatusCode = HTTPStatusForError(err)
+			ev.Err = err
+			return nil, err
+		}
+	} else if op == OpAsk {
+		if err := e.processAskResponse(res, session, linkedID, urlOpts); err != nil {
 			ev.StatusCode = HTTPStatusForError(err)
 			ev.Err = err
 			return nil, err
@@ -761,6 +767,116 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		LineItemSKUs: lineItemSKUs,
 		ExpiresAt:    expiresAt,
 	})
+}
+
+func (e *EnvelopeEngine) processAskResponse(
+	res *RawCallResult,
+	session *negotiate.NegotiatedSession,
+	linkedID *identity.LinkedIdentity,
+	urlOpts discovery.URLValidationOptions,
+) error {
+	if len(bytes.TrimSpace(res.RawBody)) == 0 {
+		return nil
+	}
+	top, err := schema.ParseTopLevelEnvelope(res.RawBody)
+	if err != nil {
+		return fmt.Errorf("%w: invalid ask JSON response: %w", ErrInvalidResponse, err)
+	}
+
+	if rawPers, ok := top["personalized"]; ok && isNonNullJSON(rawPers) {
+		var personalized bool
+		if err := json.Unmarshal(rawPers, &personalized); err == nil && personalized {
+			if linkedID == nil || !linkedID.HasScope(identity.ScopeAskRead) {
+				return fmt.Errorf("%w: personalized ask response requires verified %s scope", ErrForbidden, identity.ScopeAskRead)
+			}
+		}
+	}
+
+	if rawCites, hasCites := top["citations"]; hasCites && isNonNullJSON(rawCites) {
+		var cites []schema.AskCitation
+		if err := json.Unmarshal(rawCites, &cites); err != nil {
+			return fmt.Errorf("%w: invalid ask citations: %w", ErrInvalidResponse, err)
+		}
+		for i := range cites {
+			if cites[i].URL != "" {
+				if _, err := discovery.ValidateURLWithOptions(cites[i].URL, urlOpts); err != nil {
+					return fmt.Errorf("%w: citations[%d].url: %w", ErrInvalidResponse, i, err)
+				}
+			}
+		}
+	}
+
+	var spliceUpdates map[string]json.RawMessage
+	if rawMsgs, hasMsgs := top["messages"]; hasMsgs && isNonNullJSON(rawMsgs) {
+		var msgs []schema.CheckoutMessage
+		if err := json.Unmarshal(rawMsgs, &msgs); err != nil {
+			return fmt.Errorf("%w: invalid ask messages: %w", ErrInvalidResponse, err)
+		}
+		changed := false
+		for i := range msgs {
+			if msgs[i].ContinueURL != "" {
+				if _, err := ValidateContinueURLWithOptions(msgs[i].ContinueURL, urlOpts); err != nil {
+					return fmt.Errorf("messages[%d].continue_url: %w", i, err)
+				}
+			}
+			clean := SanitizeMessage(msgs[i].Message)
+			if clean != msgs[i].Message {
+				msgs[i].Message = clean
+				changed = true
+			}
+		}
+		if changed {
+			b, mErr := json.Marshal(msgs)
+			if mErr != nil {
+				return fmt.Errorf("transport: marshaling sanitized ask messages: %w", mErr)
+			}
+			if spliceUpdates == nil {
+				spliceUpdates = make(map[string]json.RawMessage, 2)
+			}
+			spliceUpdates["messages"] = b
+		}
+	}
+
+	if rawUCP, hasUCP := top["ucp"]; hasUCP && isNonNullJSON(rawUCP) {
+		var ucpMeta schema.UCPMeta
+		if err := json.Unmarshal(rawUCP, &ucpMeta); err != nil {
+			return fmt.Errorf("%w: invalid ask ucp metadata: %w", ErrInvalidResponse, err)
+		}
+		if session != nil && ucpMeta.Version != "" && ucpMeta.Version != session.Version {
+			return fmt.Errorf("%w: response ucp.version %q does not match negotiated %q", negotiate.ErrVersionMismatch, ucpMeta.Version, session.Version)
+		}
+	} else if session != nil {
+		ucpMeta := session.ToUCPMeta("")
+		ucpBytes, mErr := json.Marshal(ucpMeta)
+		if mErr != nil {
+			return fmt.Errorf("transport: marshaling ucp metadata: %w", mErr)
+		}
+		if spliceUpdates == nil {
+			spliceUpdates = make(map[string]json.RawMessage, 2)
+		}
+		spliceUpdates["ucp"] = ucpBytes
+	}
+
+	if len(spliceUpdates) > 0 {
+		spliced, sErr := schema.SpliceTopLevelFields(res.RawBody, spliceUpdates)
+		if sErr != nil {
+			return fmt.Errorf("transport: splicing ask fields: %w", sErr)
+		}
+		res.RawBody = spliced
+	}
+	return nil
+}
+
+func (e *EnvelopeEngine) sessionHasAnyCapabilityForOp(session *negotiate.NegotiatedSession, caps []string) bool {
+	if session == nil {
+		return false
+	}
+	for _, capID := range caps {
+		if e.sessionHasCapabilityForOp(session, capID) {
+			return true
+		}
+	}
+	return false
 }
 
 func extractAgentProfileURLWithOptions(meta RequestMeta, allowLoopback bool) (string, string, error) {

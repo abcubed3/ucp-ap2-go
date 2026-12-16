@@ -12,7 +12,9 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +23,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
+	"github.com/abcubed3/ucp-ap2-go/ucp/permalink"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
@@ -98,6 +101,7 @@ type serverOptions struct {
 	clock                 func() time.Time
 	identityEnabled       bool
 	identityOpts          IdentityLinkingOptions
+	permalinkEnabled      bool
 }
 
 // WithBaseURL overrides the merchant base URL advertised in /.well-known/ucp
@@ -224,6 +228,15 @@ func WithIdentityLinking(opts IdentityLinkingOptions) Option {
 	}
 }
 
+// WithPermalink enables the dev.ucp.shopping.permalink capability on [Server],
+// advertising config.endpoint at <baseURL>/permalink and serving a GET/HEAD-only
+// storefront redirect handler at /permalink.
+func WithPermalink(enabled bool) Option {
+	return func(o *serverOptions) {
+		o.permalinkEnabled = enabled
+	}
+}
+
 // Server hosts a seeded in-process UCP merchant exposing /.well-known/ucp,
 // REST (/ucp/...), and MCP Streamable HTTP (/mcp) handlers sharing a single
 // [transport.ServiceWrapper].
@@ -310,6 +323,7 @@ func NewServer(opts ...Option) (*Server, error) {
 		CatalogSearch: merchant,
 		CatalogLookup: merchant,
 		Location:      merchant,
+		Ask:           merchant,
 		Cart:          merchant,
 		Checkout:      merchant,
 	}
@@ -375,9 +389,19 @@ func NewServer(opts ...Option) (*Server, error) {
 		idCapConfig = encodedCfg
 	}
 
+	permalinkEnabled := cfg.permalinkEnabled || (cfg.capabilitiesSet && slices.Contains(cfg.capabilities, schema.CapabilityPermalinkID))
+	var permalinkCapConfig json.RawMessage
+	if permalinkEnabled {
+		rawCfg, mErr := json.Marshal(permalink.Config{Endpoint: cfg.baseURL + "/permalink"})
+		if mErr != nil {
+			return nil, fmt.Errorf("ucpcheck: encoding permalink capability config: %w", mErr)
+		}
+		permalinkCapConfig = rawCfg
+	}
+
 	profiles := make([]*discovery.Profile, 0, len(versions))
 	for _, ver := range versions {
-		profile := buildMerchantProfileForVersion(cfg.baseURL, ver, jwk, handlers, cfg.capabilitiesSet, cfg.capabilities, cfg.identityEnabled, idCapConfig)
+		profile := buildMerchantProfileForVersion(cfg.baseURL, ver, jwk, handlers, cfg.capabilitiesSet, cfg.capabilities, cfg.identityEnabled, idCapConfig, permalinkEnabled, permalinkCapConfig)
 		if err := discovery.VerifyProfileAuthoritiesWithOptions(profile, urlOpts); err != nil {
 			return nil, fmt.Errorf("ucpcheck: internal profile authority check failed: %w", err)
 		}
@@ -454,6 +478,30 @@ func NewServer(opts ...Option) (*Server, error) {
 	if oauthMeta != nil {
 		s.mux.Handle(identity.WellKnownOAuthPath, identity.NewMetadataHandler(*oauthMeta))
 	}
+	if permalinkEnabled {
+		permalinkHandler := permalink.NewRedirectHandler(
+			func(_ context.Context, intent *permalink.PermalinkIntent) (string, error) {
+				q := url.Values{}
+				for _, it := range intent.Items {
+					q.Add("item", fmt.Sprintf("%s:%d", it.Item.ID, it.Quantity))
+				}
+				for _, code := range intent.DiscountCodes {
+					q.Add("discount", code)
+				}
+				if intent.LocationID != "" {
+					q.Set("location_id", intent.LocationID)
+				}
+				target := cfg.baseURL + "/storefront/cart"
+				if encoded := q.Encode(); encoded != "" {
+					target += "?" + encoded
+				}
+				return target, nil
+			},
+			permalink.WithAllowedRedirectOrigins(cfg.baseURL),
+			permalink.WithAllowInsecureLoopback(cfg.allowInsecureLoopback),
+		)
+		s.mux.Handle("/permalink", permalinkHandler)
+	}
 	s.mux.Handle("/ucp/", restHandler)
 	s.mux.Handle("/mcp", mcpHandler)
 	return s, nil
@@ -496,6 +544,9 @@ func (s *Server) RESTEndpoint() string { return s.baseURL + "/ucp" }
 
 // MCPEndpoint returns the merchant's MCP endpoint URL.
 func (s *Server) MCPEndpoint() string { return s.baseURL + "/mcp" }
+
+// PermalinkEndpoint returns the merchant's dev.ucp.shopping.permalink endpoint URL.
+func (s *Server) PermalinkEndpoint() string { return s.baseURL + "/permalink" }
 
 // SigningKeyID returns the merchant's advertised signing key ID.
 func (s *Server) SigningKeyID() string { return s.signingKeyID }
@@ -572,8 +623,13 @@ func filterHandlersByCapabilities(merchant *Merchant, caps []string) transport.H
 	if slices.Contains(caps, schema.CapabilityCatalogLookupID) {
 		h.CatalogLookup = merchant
 	}
-	if slices.Contains(caps, schema.CapabilityLocationID) {
+	if slices.Contains(caps, schema.CapabilityLocationID) ||
+		slices.Contains(caps, schema.CapabilityLocationSearchID) ||
+		slices.Contains(caps, schema.CapabilityLocationLookupID) {
 		h.Location = merchant
+	}
+	if slices.Contains(caps, schema.CapabilityAskID) {
+		h.Ask = merchant
 	}
 	if slices.Contains(caps, schema.CapabilityCartID) {
 		h.Cart = merchant
@@ -593,11 +649,18 @@ func buildMerchantProfileForVersion(
 	requestedCaps []string,
 	identityEnabled bool,
 	identityCapConfig json.RawMessage,
+	permalinkEnabled bool,
+	permalinkCapConfig json.RawMessage,
 ) *discovery.Profile {
 	ver := cmp.Or(strings.TrimSpace(version), schema.SpecVersion)
 	type namedCap struct {
 		name  string
 		entry discovery.CapabilityEntry
+	}
+	locEntry := discovery.CapabilityEntry{
+		Version: ver,
+		Spec:    "https://ucp.dev/" + ver + "/specification/location",
+		Schema:  "https://ucp.dev/" + ver + "/schemas/location.schema.json",
 	}
 	allCaps := []namedCap{
 		{
@@ -641,11 +704,23 @@ func buildMerchantProfileForVersion(
 			},
 		},
 		{
-			name: schema.CapabilityLocationID,
+			name:  schema.CapabilityLocationID,
+			entry: locEntry,
+		},
+		{
+			name:  schema.CapabilityLocationSearchID,
+			entry: locEntry,
+		},
+		{
+			name:  schema.CapabilityLocationLookupID,
+			entry: locEntry,
+		},
+		{
+			name: schema.CapabilityAskID,
 			entry: discovery.CapabilityEntry{
 				Version: ver,
-				Spec:    "https://ucp.dev/" + ver + "/specification/location",
-				Schema:  "https://ucp.dev/" + ver + "/schemas/location.schema.json",
+				Spec:    "https://ucp.dev/" + ver + "/specification/ask",
+				Schema:  "https://ucp.dev/" + ver + "/schemas/ask.schema.json",
 			},
 		},
 		{
@@ -699,7 +774,25 @@ func buildMerchantProfileForVersion(
 		case schema.CapabilityCatalogLookupID:
 			include = hasCatalogLookup
 		case schema.CapabilityLocationID:
-			include = handlers.Location != nil
+			if capabilitiesSet {
+				include = handlers.Location != nil && slices.Contains(requestedCaps, schema.CapabilityLocationID)
+			} else {
+				include = handlers.Location != nil
+			}
+		case schema.CapabilityLocationSearchID:
+			if capabilitiesSet {
+				include = handlers.Location != nil && (slices.Contains(requestedCaps, schema.CapabilityLocationSearchID) || slices.Contains(requestedCaps, schema.CapabilityLocationID))
+			} else {
+				include = handlers.Location != nil
+			}
+		case schema.CapabilityLocationLookupID:
+			if capabilitiesSet {
+				include = handlers.Location != nil && (slices.Contains(requestedCaps, schema.CapabilityLocationLookupID) || slices.Contains(requestedCaps, schema.CapabilityLocationID))
+			} else {
+				include = handlers.Location != nil
+			}
+		case schema.CapabilityAskID:
+			include = handlers.Ask != nil
 		case schema.CapabilityCartID:
 			include = handlers.Cart != nil
 		case schema.CapabilityCheckoutID:
@@ -729,6 +822,13 @@ func buildMerchantProfileForVersion(
 			Config:  identityCapConfig,
 		}}
 	}
+	if permalinkEnabled {
+		caps[schema.CapabilityPermalinkID] = []discovery.CapabilityEntry{{
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/permalink",
+			Config:  permalinkCapConfig,
+		}}
+	}
 
 	paymentHandlers := make(map[string][]discovery.PaymentHandlerEntry)
 	if handlers.Checkout != nil {
@@ -740,42 +840,63 @@ func buildMerchantProfileForVersion(
 		}
 	}
 
+	services := map[string][]discovery.ServiceBinding{
+		transport.DefaultShoppingService: {
+			{
+				Version:   ver,
+				Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+				Transport: string(transport.TransportREST),
+				Schema:    "https://ucp.dev/" + ver + "/services/shopping/rest.openapi.json",
+				Endpoint:  baseURL + "/ucp",
+			},
+			{
+				Version:   ver,
+				Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+				Transport: string(transport.TransportMCP),
+				Schema:    "https://ucp.dev/" + ver + "/services/shopping/mcp.openrpc.json",
+				Endpoint:  baseURL + "/mcp",
+			},
+			{
+				Version:   ver,
+				Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+				Transport: string(transport.TransportA2A),
+				Schema:    "https://ucp.dev/" + ver + "/services/shopping/a2a.agent.json",
+				Endpoint:  baseURL + "/a2a",
+			},
+			{
+				Version:        ver,
+				Spec:           "https://ucp.dev/" + ver + "/specification/overview",
+				Transport:      string(transport.TransportEmbedded),
+				Schema:         "https://ucp.dev/" + ver + "/services/shopping/embedded.json",
+				ContinueURL:    baseURL + "/embedded/checkout",
+				AllowedOrigins: []string{"https://agent.example"},
+			},
+		},
+	}
+
+	if handlers.Location != nil || handlers.Ask != nil || identityEnabled {
+		services[transport.DefaultCommonService] = []discovery.ServiceBinding{
+			{
+				Version:   ver,
+				Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+				Transport: string(transport.TransportREST),
+				Schema:    "https://ucp.dev/" + ver + "/services/common/rest.openapi.json",
+				Endpoint:  baseURL + "/ucp",
+			},
+			{
+				Version:   ver,
+				Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+				Transport: string(transport.TransportMCP),
+				Schema:    "https://ucp.dev/" + ver + "/services/common/mcp.openrpc.json",
+				Endpoint:  baseURL + "/mcp",
+			},
+		}
+	}
+
 	return &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version: ver,
-			Services: map[string][]discovery.ServiceBinding{
-				transport.DefaultShoppingService: {
-					{
-						Version:   ver,
-						Spec:      "https://ucp.dev/" + ver + "/specification/overview",
-						Transport: string(transport.TransportREST),
-						Schema:    "https://ucp.dev/" + ver + "/services/shopping/rest.openapi.json",
-						Endpoint:  baseURL + "/ucp",
-					},
-					{
-						Version:   ver,
-						Spec:      "https://ucp.dev/" + ver + "/specification/overview",
-						Transport: string(transport.TransportMCP),
-						Schema:    "https://ucp.dev/" + ver + "/services/shopping/mcp.openrpc.json",
-						Endpoint:  baseURL + "/mcp",
-					},
-					{
-						Version:   ver,
-						Spec:      "https://ucp.dev/" + ver + "/specification/overview",
-						Transport: string(transport.TransportA2A),
-						Schema:    "https://ucp.dev/" + ver + "/services/shopping/a2a.agent.json",
-						Endpoint:  baseURL + "/a2a",
-					},
-					{
-						Version:        ver,
-						Spec:           "https://ucp.dev/" + ver + "/specification/overview",
-						Transport:      string(transport.TransportEmbedded),
-						Schema:         "https://ucp.dev/" + ver + "/services/shopping/embedded.json",
-						ContinueURL:    baseURL + "/embedded/checkout",
-						AllowedOrigins: []string{"https://agent.example"},
-					},
-				},
-			},
+			Version:         ver,
+			Services:        services,
 			Capabilities:    caps,
 			PaymentHandlers: paymentHandlers,
 		},
@@ -923,6 +1044,7 @@ var (
 	_ transport.MerchantService      = (*Merchant)(nil)
 	_ transport.CatalogSearchService = (*Merchant)(nil)
 	_ transport.CatalogLookupService = (*Merchant)(nil)
+	_ transport.AskService           = (*Merchant)(nil)
 )
 
 func int64Ptr(v int64) *int64 { return &v }
@@ -1181,9 +1303,19 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 					PostalCode:    "10012",
 					Country:       "US",
 				},
+				GeoPoint:        &schema.GeoPoint{Latitude: 40.7233, Longitude: -74.0005},
 				PickupEnabled:   true,
 				DeliveryEnabled: true,
 				Hours:           "Mon-Sun 08:00-20:00",
+				OperatingHours: &schema.OperatingHours{
+					Timezone: "America/New_York",
+					WeeklySchedule: dailySchedule("08:00", "20:00",
+						"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"),
+					HolidayOverrides: []schema.HolidayOverride{
+						{Date: "2026-12-25", Label: "Christmas Day", Closed: true},
+					},
+				},
+				Amenities: []string{"wifi", "curbside_pickup", "tasting_bar", "wheelchair_accessible"},
 			},
 			{
 				ID:   "loc_sf",
@@ -1195,9 +1327,19 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 					PostalCode:    "94110",
 					Country:       "US",
 				},
+				GeoPoint:        &schema.GeoPoint{Latitude: 37.7611, Longitude: -122.4216},
 				PickupEnabled:   true,
 				DeliveryEnabled: true,
 				Hours:           "Mon-Sun 07:30-19:00",
+				OperatingHours: &schema.OperatingHours{
+					Timezone: "America/Los_Angeles",
+					WeeklySchedule: dailySchedule("07:30", "19:00",
+						"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"),
+					HolidayOverrides: []schema.HolidayOverride{
+						{Date: "2026-11-26", Label: "Thanksgiving", OpenTime: "08:00", CloseTime: "14:00"},
+					},
+				},
+				Amenities: []string{"wifi", "roastery_tours", "wheelchair_accessible"},
 			},
 			{
 				ID:   "loc_la",
@@ -1209,9 +1351,18 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 					PostalCode:    "90021",
 					Country:       "US",
 				},
+				GeoPoint:        &schema.GeoPoint{Latitude: 34.0398, Longitude: -118.2325},
 				PickupEnabled:   true,
 				DeliveryEnabled: false,
 				Hours:           "Tue-Sun 08:00-18:00",
+				OperatingHours: &schema.OperatingHours{
+					Timezone: "America/Los_Angeles",
+					WeeklySchedule: append(
+						[]schema.WeeklyScheduleEntry{{DayOfWeek: "monday", Closed: true}},
+						dailySchedule("08:00", "18:00", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")...,
+					),
+				},
+				Amenities: []string{"patio", "curbside_pickup"},
 			},
 			{
 				ID:   "loc_chi",
@@ -1223,9 +1374,18 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 					PostalCode:    "60607",
 					Country:       "US",
 				},
+				GeoPoint:        &schema.GeoPoint{Latitude: 41.8867, Longitude: -87.6502},
 				PickupEnabled:   false,
 				DeliveryEnabled: true,
 				Hours:           "Mon-Sat 08:00-19:00",
+				OperatingHours: &schema.OperatingHours{
+					Timezone: "America/Chicago",
+					WeeklySchedule: append(
+						dailySchedule("08:00", "19:00", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"),
+						schema.WeeklyScheduleEntry{DayOfWeek: "sunday", Closed: true},
+					),
+				},
+				Amenities: []string{"wifi", "express_delivery"},
 			},
 		},
 		promos: map[string]promoRule{
@@ -1512,12 +1672,14 @@ func applyBuyerContextToVariant(v schema.ProductVariant, buyerCtx *schema.BuyerC
 }
 
 // SearchLocations implements [transport.MerchantService].
-func (m *Merchant) SearchLocations(_ context.Context, req *schema.LocationSearchRequest) (*schema.LocationSearchResponse, error) {
+func (m *Merchant) SearchLocations(ctx context.Context, req *schema.LocationSearchRequest) (*schema.LocationSearchResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
 
 	var matched []schema.Location
 	q := strings.ToLower(strings.TrimSpace(req.Query))
+	now := m.clock()
 	for _, loc := range m.locations {
 		if q != "" && !strings.Contains(strings.ToLower(loc.Name+" "+loc.Address.Locality), q) {
 			continue
@@ -1528,10 +1690,36 @@ func (m *Merchant) SearchLocations(_ context.Context, req *schema.LocationSearch
 		if req.Country != "" && loc.Address.Country != req.Country {
 			continue
 		}
-		matched = append(matched, loc)
+		if !hasAllAmenities(loc.Amenities, req.Amenities) {
+			continue
+		}
+		if req.OpenNow && !isLocationOpenAt(loc.OperatingHours, now) {
+			continue
+		}
+		if !m.locationHasAllItemsLocked(loc.ID, req.ItemIDs) {
+			continue
+		}
+		cp := cloneLocation(loc)
+		if req.Spatial != nil {
+			ok, dist := matchSpatialRelation(&cp, req.Spatial)
+			if !ok {
+				continue
+			}
+			cp.DistanceMeters = dist
+		} else if req.Latitude != nil && req.Longitude != nil && cp.GeoPoint != nil {
+			d := haversineMeters(cp.GeoPoint.Latitude, cp.GeoPoint.Longitude, *req.Latitude, *req.Longitude)
+			if req.RadiusMeters > 0 && d > req.RadiusMeters {
+				continue
+			}
+			cp.DistanceMeters = &d
+		}
+		matched = append(matched, cp)
 	}
 
 	page, next := paginateSlice(matched, req.Cursor, int(req.Limit))
+	if page == nil {
+		page = []schema.Location{}
+	}
 	return &schema.LocationSearchResponse{
 		Locations:  page,
 		NextCursor: next,
@@ -1539,16 +1727,306 @@ func (m *Merchant) SearchLocations(_ context.Context, req *schema.LocationSearch
 }
 
 // LookupLocation implements [transport.MerchantService].
-func (m *Merchant) LookupLocation(_ context.Context, id string) (*schema.Location, error) {
+func (m *Merchant) LookupLocation(ctx context.Context, id string) (*schema.Location, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
 	for i := range m.locations {
 		if m.locations[i].ID == id {
-			cp := m.locations[i]
+			cp := cloneLocation(m.locations[i])
 			return &cp, nil
 		}
 	}
 	return nil, fmt.Errorf("%w: location %q", transport.ErrNotFound, id)
+}
+
+// LookupLocations implements [transport.LocationService] batch lookup.
+func (m *Merchant) LookupLocations(ctx context.Context, req *schema.LocationLookupRequest) (*schema.LocationLookupResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
+
+	locations := make([]schema.Location, 0, len(req.IDs))
+	inputs := make([]schema.LocationLookupInput, 0, len(req.IDs))
+	var unmatched []string
+	added := make(map[string]bool, len(req.IDs))
+
+	for _, id := range req.IDs {
+		idx := -1
+		for i := range m.locations {
+			if m.locations[i].ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 || !m.locationHasAllItemsLocked(id, req.ItemIDs) {
+			inputs = append(inputs, schema.LocationLookupInput{ID: id, Matched: false})
+			unmatched = append(unmatched, id)
+			continue
+		}
+		cp := cloneLocation(m.locations[idx])
+		if req.Spatial != nil {
+			ok, dist := matchSpatialRelation(&cp, req.Spatial)
+			if !ok {
+				inputs = append(inputs, schema.LocationLookupInput{ID: id, Matched: false})
+				unmatched = append(unmatched, id)
+				continue
+			}
+			cp.DistanceMeters = dist
+		}
+		inputs = append(inputs, schema.LocationLookupInput{
+			ID:         id,
+			Matched:    true,
+			LocationID: cp.ID,
+		})
+		if !added[cp.ID] {
+			locations = append(locations, cp)
+			added[cp.ID] = true
+		}
+	}
+
+	return &schema.LocationLookupResponse{
+		Locations:    locations,
+		Inputs:       inputs,
+		UnmatchedIDs: unmatched,
+	}, nil
+}
+
+// Ask implements [transport.AskService] read-only Q&A with
+// operation_not_performed mutation guards and dev.ucp.common.ask:read
+// personalization checks.
+func (m *Merchant) Ask(ctx context.Context, req *schema.AskRequest) (*schema.AskResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
+
+	qLower := strings.ToLower(strings.TrimSpace(req.Query))
+	if looksLikeMutationQuery(qLower) {
+		return &schema.AskResponse{
+			Answer: "This endpoint is read-only and did not execute any order, cart, or checkout mutation. Use the checkout or order APIs to make changes.",
+			Messages: []schema.CheckoutMessage{
+				transport.AskOperationNotPerformedMessage("ask is read-only; requested mutation was not performed"),
+			},
+			Personalized: false,
+		}, nil
+	}
+
+	linked, canPersonalize := transport.AskCanPersonalize(ctx)
+	if canPersonalize && (strings.Contains(qLower, "loyalty") || strings.Contains(qLower, "points") || strings.Contains(qLower, "my account") || strings.Contains(qLower, "my ")) {
+		bal := m.loyalty[loyaltyKey(DefaultLoyaltyProgramID, DefaultLoyaltyMemberID)]
+		return &schema.AskResponse{
+			Answer: fmt.Sprintf("Account %s currently has %d loyalty points available in program %s.", linked.Subject, bal, DefaultLoyaltyProgramID),
+			Citations: []schema.AskCitation{{
+				Title:   "Loyalty Program Overview",
+				URL:     m.baseURL + "/docs/loyalty",
+				Snippet: "Earn and redeem points on eligible purchases.",
+			}},
+			Personalized: true,
+		}, nil
+	}
+
+	if req.Context != nil && req.Context.LocationID != "" {
+		for _, loc := range m.locations {
+			if loc.ID == req.Context.LocationID {
+				return &schema.AskResponse{
+					Answer: fmt.Sprintf("%s (%s, %s) hours: %s.", loc.Name, loc.Address.Locality, loc.Address.Region, loc.Hours),
+					Citations: []schema.AskCitation{{
+						Title:   loc.Name,
+						URL:     m.baseURL + "/locations/" + loc.ID,
+						Snippet: loc.Hours,
+					}},
+					Personalized: false,
+				}, nil
+			}
+		}
+	}
+
+	return &schema.AskResponse{
+		Answer: "We offer specialty coffee, tea, and brewing equipment with pickup and delivery across our US locations.",
+		Citations: []schema.AskCitation{{
+			Title:   "Store Help Center",
+			URL:     m.baseURL + "/help",
+			Snippet: "Public store catalog, hours, and policies.",
+		}},
+		Personalized: false,
+	}, nil
+}
+
+func dailySchedule(openTime, closeTime string, days ...string) []schema.WeeklyScheduleEntry {
+	out := make([]schema.WeeklyScheduleEntry, 0, len(days))
+	for _, day := range days {
+		out = append(out, schema.WeeklyScheduleEntry{
+			DayOfWeek: day,
+			OpenTime:  openTime,
+			CloseTime: closeTime,
+		})
+	}
+	return out
+}
+
+func cloneLocation(loc schema.Location) schema.Location {
+	cp := loc
+	if loc.GeoPoint != nil {
+		gp := *loc.GeoPoint
+		cp.GeoPoint = &gp
+	}
+	if loc.OperatingHours != nil {
+		oh := *loc.OperatingHours
+		oh.WeeklySchedule = slices.Clone(loc.OperatingHours.WeeklySchedule)
+		oh.HolidayOverrides = slices.Clone(loc.OperatingHours.HolidayOverrides)
+		cp.OperatingHours = &oh
+	}
+	cp.Amenities = slices.Clone(loc.Amenities)
+	if loc.DistanceMeters != nil {
+		d := *loc.DistanceMeters
+		cp.DistanceMeters = &d
+	}
+	cp.Extensions = schema.CloneExtensions(loc.Extensions)
+	return cp
+}
+
+func (m *Merchant) locationHasAllItemsLocked(locationID string, itemIDs []string) bool {
+	if len(itemIDs) == 0 {
+		return true
+	}
+	for _, itemID := range itemIDs {
+		found := false
+		for _, it := range m.catalog {
+			if it.ID == itemID && it.InStock && slices.Contains(it.LocationIDs, locationID) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func hasAllAmenities(have, want []string) bool {
+	if len(want) == 0 {
+		return true
+	}
+	for _, w := range want {
+		matched := false
+		for _, h := range have {
+			if strings.EqualFold(h, w) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func isLocationOpenAt(oh *schema.OperatingHours, now time.Time) bool {
+	if oh == nil {
+		return true
+	}
+	local := now.UTC()
+	if oh.Timezone != "" {
+		if tz, err := time.LoadLocation(oh.Timezone); err == nil {
+			local = now.In(tz)
+		}
+	}
+	dateStr := local.Format("2006-01-02")
+	hhmm := local.Format("15:04")
+	for _, ov := range oh.HolidayOverrides {
+		if ov.Date == dateStr {
+			if ov.Closed {
+				return false
+			}
+			return hhmm >= ov.OpenTime && hhmm < ov.CloseTime
+		}
+	}
+	dayName := strings.ToLower(local.Weekday().String())
+	for _, entry := range oh.WeeklySchedule {
+		if entry.DayOfWeek == dayName {
+			if entry.Closed {
+				return false
+			}
+			return hhmm >= entry.OpenTime && hhmm < entry.CloseTime
+		}
+	}
+	return false
+}
+
+func matchSpatialRelation(loc *schema.Location, rel *schema.SpatialRelation) (bool, *int64) {
+	if rel == nil {
+		return true, nil
+	}
+	switch rel.Type {
+	case "distance":
+		if rel.GeoPoint == nil || loc.GeoPoint == nil {
+			return false, nil
+		}
+		d := haversineMeters(loc.GeoPoint.Latitude, loc.GeoPoint.Longitude, rel.GeoPoint.Latitude, rel.GeoPoint.Longitude)
+		if rel.MaxDistanceMeters > 0 && d > rel.MaxDistanceMeters {
+			return false, nil
+		}
+		return true, &d
+	case "serves":
+		if rel.PostalAddress != nil {
+			if rel.PostalAddress.Country != "" && !strings.EqualFold(loc.Address.Country, rel.PostalAddress.Country) {
+				return false, nil
+			}
+			if rel.PostalAddress.Region != "" && !strings.EqualFold(loc.Address.Region, rel.PostalAddress.Region) {
+				return false, nil
+			}
+			if rel.PostalAddress.Locality != "" && !strings.EqualFold(loc.Address.Locality, rel.PostalAddress.Locality) {
+				return false, nil
+			}
+			if rel.PostalAddress.PostalCode != "" && loc.Address.PostalCode != rel.PostalAddress.PostalCode {
+				return false, nil
+			}
+		}
+		if rel.GeoPoint != nil && loc.GeoPoint != nil && rel.MaxDistanceMeters > 0 {
+			d := haversineMeters(loc.GeoPoint.Latitude, loc.GeoPoint.Longitude, rel.GeoPoint.Latitude, rel.GeoPoint.Longitude)
+			if d > rel.MaxDistanceMeters {
+				return false, nil
+			}
+			return true, &d
+		}
+		return loc.DeliveryEnabled || loc.PickupEnabled, nil
+	default:
+		return false, nil
+	}
+}
+
+func haversineMeters(lat1, lon1, lat2, lon2 float64) int64 {
+	const earthRadiusMeters = 6371000.0
+	dLat := (lat2 - lat1) * math.Pi / 180.0
+	dLon := (lon2 - lon1) * math.Pi / 180.0
+	rLat1 := lat1 * math.Pi / 180.0
+	rLat2 := lat2 * math.Pi / 180.0
+	a := math.Sin(dLat/2)*math.Sin(dLat/2) + math.Cos(rLat1)*math.Cos(rLat2)*math.Sin(dLon/2)*math.Sin(dLon/2)
+	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
+	return int64(math.Round(earthRadiusMeters * c))
+}
+
+func looksLikeMutationQuery(qLower string) bool {
+	mutationPhrases := []string{
+		"cancel my order",
+		"cancel order",
+		"place order",
+		"place an order",
+		"charge my card",
+		"refund my",
+		"delete my cart",
+		"complete checkout",
+		"buy now",
+		"update order",
+	}
+	for _, phrase := range mutationPhrases {
+		if strings.Contains(qLower, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 // CreateCart implements [transport.MerchantService].

@@ -431,6 +431,8 @@ func NewRESTProxyHandler(upstreamURL string, opts ...Option) (http.Handler, erro
 	mux.HandleFunc("GET /catalog/items/{id}", rp.handleOp(transport.OpLookupCatalogItem, true))
 	mux.HandleFunc("POST /locations/search", rp.handleOp(transport.OpSearchLocations, true))
 	mux.HandleFunc("GET /locations/{id}", rp.handleOp(transport.OpLookupLocation, true))
+	mux.HandleFunc("POST /locations/lookup", rp.handleOp(transport.OpLookupLocations, false))
+	mux.HandleFunc("POST /ask", rp.handleOp(transport.OpAsk, false))
 	mux.HandleFunc("POST /carts", rp.handleOp(transport.OpCreateCart, false))
 	mux.HandleFunc("GET /carts/{id}", rp.handleOp(transport.OpGetCart, true))
 	mux.HandleFunc("PUT /carts/{id}", rp.handleOp(transport.OpUpdateCart, false))
@@ -570,7 +572,7 @@ func writeRESTResult(w http.ResponseWriter, op string, res *transport.RawCallRes
 		transport.WriteJSONError(w, fmt.Errorf("%w: empty proxy result", transport.ErrInvalidRequest))
 		return
 	}
-	stripInvalidated := isCheckoutOp(op) || res.Recoverable != nil
+	stripInvalidated := isCheckoutOp(op) || op == transport.OpAsk || res.Recoverable != nil
 	copyResponseHeaders(w.Header(), res.Headers, stripInvalidated)
 	if len(res.RawBody) > 0 && w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", "application/json")
@@ -844,6 +846,8 @@ func (mp *mcpProxy) handleUCPToolCall(
 	case transport.OpSearchCatalog,
 		transport.OpLookupCatalog,
 		transport.OpSearchLocations,
+		transport.OpLookupLocations,
+		transport.OpAsk,
 		transport.OpCreateCart,
 		transport.OpCreateCheckout:
 		opReq = strippedArgs
@@ -1616,6 +1620,8 @@ func isUCPOp(op string) bool {
 		transport.OpLookupCatalogItem,
 		transport.OpSearchLocations,
 		transport.OpLookupLocation,
+		transport.OpLookupLocations,
+		transport.OpAsk,
 		transport.OpCreateCart,
 		transport.OpGetCart,
 		transport.OpUpdateCart,

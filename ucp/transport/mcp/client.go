@@ -153,7 +153,10 @@ type Client struct {
 	inflightInit *initCall
 }
 
-var _ transport.CommerceClient = (*Client)(nil)
+var (
+	_ transport.CommerceClient = (*Client)(nil)
+	_ transport.AskClient      = (*Client)(nil)
+)
 
 // NewClient constructs a UCP MCP Streamable HTTP client bound to endpoint.
 // Any configured signer is eagerly validated to be ECDSA P-256.
@@ -204,6 +207,49 @@ func NewClient(endpoint string, opts ...ClientOption) (*Client, error) {
 	}
 	c.sdkClient = sdkmcp.NewClient(defaultImplementation(), nil)
 	return c, nil
+}
+
+// NewClientFromProfile resolves the MCP transport binding for
+// [transport.DefaultShoppingService] from profile and constructs a [*Client].
+func NewClientFromProfile(profile *discovery.Profile, opts ...ClientOption) (*Client, error) {
+	return newClientFromProfileService(profile, transport.DefaultShoppingService, false, opts...)
+}
+
+// NewCommonClientFromProfile resolves the MCP transport binding for
+// [transport.DefaultCommonService] (for Location and Ask capabilities) from
+// profile, falling back to [transport.DefaultShoppingService] only when legacy
+// profiles omit dev.ucp.common.
+func NewCommonClientFromProfile(profile *discovery.Profile, opts ...ClientOption) (*Client, error) {
+	return newClientFromProfileService(profile, transport.DefaultCommonService, true, opts...)
+}
+
+func newClientFromProfileService(profile *discovery.Profile, service string, fallbackCommon bool, opts ...ClientOption) (*Client, error) {
+	probe := &Client{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(probe)
+		}
+	}
+	urlOpts := discovery.URLValidationOptions{
+		AllowInsecureLoopback: probe.cfg.AllowInsecureLoopback,
+	}
+	var (
+		bindings transport.ServiceBindings
+		err      error
+	)
+	if fallbackCommon {
+		bindings, err = transport.DiscoverCommonServiceBindingsWithOptions(profile, urlOpts)
+	} else {
+		bindings, err = transport.DiscoverServiceBindingsWithOptions(profile, service, urlOpts)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("mcp: discovering %s binding: %w", service, err)
+	}
+	binding, ok := bindings[transport.TransportMCP]
+	if !ok || binding == nil || binding.Endpoint == "" {
+		return nil, fmt.Errorf("%w: service %q has no mcp endpoint", transport.ErrUnsupportedTransport, service)
+	}
+	return NewClient(binding.Endpoint, opts...)
 }
 
 // Close closes the active MCP client session (sending DELETE when stateful).
@@ -461,6 +507,28 @@ func (c *Client) LookupLocation(ctx context.Context, id string) (*schema.Locatio
 		return nil, fmt.Errorf("%w: location id is required", transport.ErrInvalidRequest)
 	}
 	return callToolJSON[schema.Location](ctx, c, ToolLookupLocation, map[string]string{"id": id}, false)
+}
+
+// LookupLocations invokes the lookup_locations batch tool.
+func (c *Client) LookupLocations(ctx context.Context, req *schema.LocationLookupRequest) (*schema.LocationLookupResponse, error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: location lookup request is required", transport.ErrInvalidRequest)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	}
+	return callToolJSON[schema.LocationLookupResponse](ctx, c, ToolLookupLocations, req, false)
+}
+
+// Ask invokes the read-only ask tool (dev.ucp.common.ask).
+func (c *Client) Ask(ctx context.Context, req *schema.AskRequest) (*schema.AskResponse, error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: ask request is required", transport.ErrInvalidRequest)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	}
+	return callToolJSON[schema.AskResponse](ctx, c, ToolAsk, req, false)
 }
 
 // CreateCart invokes the create_cart tool.

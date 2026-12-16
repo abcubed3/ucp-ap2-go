@@ -24,6 +24,10 @@ const (
 	// [CapabilityCatalogLookupID], and [CapabilityCatalogFeedID].
 	CapabilityCatalogID         = "dev.ucp.shopping.catalog"
 	CapabilityLocationID        = "dev.ucp.common.location"
+	CapabilityLocationSearchID  = "dev.ucp.common.location.search"
+	CapabilityLocationLookupID  = "dev.ucp.common.location.lookup"
+	CapabilityAskID             = "dev.ucp.common.ask"
+	CapabilityPermalinkID       = "dev.ucp.shopping.permalink"
 	CapabilityOrderID           = "dev.ucp.shopping.order"
 	CapabilityIdentityLinkingID = "dev.ucp.common.identity_linking"
 	DiscountExtensionID         = "dev.ucp.shopping.discount"

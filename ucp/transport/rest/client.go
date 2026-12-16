@@ -123,7 +123,10 @@ type Client struct {
 	cfg      transport.HTTPClientConfig
 }
 
-var _ transport.CommerceClient = (*Client)(nil)
+var (
+	_ transport.CommerceClient = (*Client)(nil)
+	_ transport.AskClient      = (*Client)(nil)
+)
 
 // NewClient constructs a UCP REST client bound to endpoint (validated with
 // [discovery.ValidateEndpointURLWithOptions]: HTTPS-only unless
@@ -165,6 +168,49 @@ func NewClient(endpoint string, opts ...ClientOption) (*Client, error) {
 	}
 	c.cfg.Normalize()
 	return c, nil
+}
+
+// NewClientFromProfile resolves the REST transport binding for
+// [transport.DefaultShoppingService] from profile and constructs a [*Client].
+func NewClientFromProfile(profile *discovery.Profile, opts ...ClientOption) (*Client, error) {
+	return newClientFromProfileService(profile, transport.DefaultShoppingService, false, opts...)
+}
+
+// NewCommonClientFromProfile resolves the REST transport binding for
+// [transport.DefaultCommonService] (for Location and Ask capabilities) from
+// profile, falling back to [transport.DefaultShoppingService] only when legacy
+// profiles omit dev.ucp.common.
+func NewCommonClientFromProfile(profile *discovery.Profile, opts ...ClientOption) (*Client, error) {
+	return newClientFromProfileService(profile, transport.DefaultCommonService, true, opts...)
+}
+
+func newClientFromProfileService(profile *discovery.Profile, service string, fallbackCommon bool, opts ...ClientOption) (*Client, error) {
+	probe := &Client{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(probe)
+		}
+	}
+	urlOpts := discovery.URLValidationOptions{
+		AllowInsecureLoopback: probe.cfg.AllowInsecureLoopback,
+	}
+	var (
+		bindings transport.ServiceBindings
+		err      error
+	)
+	if fallbackCommon {
+		bindings, err = transport.DiscoverCommonServiceBindingsWithOptions(profile, urlOpts)
+	} else {
+		bindings, err = transport.DiscoverServiceBindingsWithOptions(profile, service, urlOpts)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("rest: discovering %s binding: %w", service, err)
+	}
+	binding, ok := bindings[transport.TransportREST]
+	if !ok || binding == nil || binding.Endpoint == "" {
+		return nil, fmt.Errorf("%w: service %q has no rest endpoint", transport.ErrUnsupportedTransport, service)
+	}
+	return NewClient(binding.Endpoint, opts...)
 }
 
 const maxPaginationPages = 1000
@@ -330,6 +376,28 @@ func (c *Client) LookupLocation(ctx context.Context, id string) (*schema.Locatio
 		return nil, fmt.Errorf("%w: location id is required", transport.ErrInvalidRequest)
 	}
 	return doJSON[schema.Location](ctx, c, http.MethodGet, "/locations/"+url.PathEscape(id), transport.OpLookupLocation, nil, false)
+}
+
+// LookupLocations batch-fetches locations via POST /locations/lookup.
+func (c *Client) LookupLocations(ctx context.Context, req *schema.LocationLookupRequest) (*schema.LocationLookupResponse, error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: location lookup request is required", transport.ErrInvalidRequest)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	}
+	return doJSON[schema.LocationLookupResponse](ctx, c, http.MethodPost, "/locations/lookup", transport.OpLookupLocations, req, false)
+}
+
+// Ask sends a read-only dev.ucp.common.ask query via POST /ask.
+func (c *Client) Ask(ctx context.Context, req *schema.AskRequest) (*schema.AskResponse, error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: ask request is required", transport.ErrInvalidRequest)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	}
+	return doJSON[schema.AskResponse](ctx, c, http.MethodPost, "/ask", transport.OpAsk, req, false)
 }
 
 // CreateCart creates a shopping cart via POST /carts.

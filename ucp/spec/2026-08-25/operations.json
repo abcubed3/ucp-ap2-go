@@ -54,6 +54,22 @@
         "schema": "location"
       }
     },
+    "lookup_locations": {
+      "request": {
+        "schema": "location#/$defs/LocationLookupRequest"
+      },
+      "response": {
+        "schema": "location#/$defs/LocationLookupResponse"
+      }
+    },
+    "ask": {
+      "request": {
+        "schema": "ask#/$defs/AskRequest"
+      },
+      "response": {
+        "schema": "ask#/$defs/AskResponse"
+      }
+    },
     "create_cart": {
       "request": {
         "schema": "cart#/$defs/CreateCartRequest"

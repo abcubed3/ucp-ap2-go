@@ -83,6 +83,32 @@ func (m *stubMCPMerchant) LookupLocation(_ context.Context, id string) (*schema.
 	return nil, transport.ErrNotFound
 }
 
+func (m *stubMCPMerchant) LookupLocations(_ context.Context, req *schema.LocationLookupRequest) (*schema.LocationLookupResponse, error) {
+	locs := make([]schema.Location, 0, len(req.IDs))
+	inputs := make([]schema.LocationLookupInput, 0, len(req.IDs))
+	var unmatched []string
+	for _, id := range req.IDs {
+		found := false
+		for i := range m.locs {
+			if m.locs[i].ID == id {
+				locs = append(locs, m.locs[i])
+				inputs = append(inputs, schema.LocationLookupInput{ID: id, Matched: true, LocationID: id})
+				found = true
+				break
+			}
+		}
+		if !found {
+			inputs = append(inputs, schema.LocationLookupInput{ID: id, Matched: false})
+			unmatched = append(unmatched, id)
+		}
+	}
+	return &schema.LocationLookupResponse{
+		Locations:    locs,
+		Inputs:       inputs,
+		UnmatchedIDs: unmatched,
+	}, nil
+}
+
 func (m *stubMCPMerchant) CreateCart(ctx context.Context, req *schema.CreateCartRequest) (*schema.Cart, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -307,8 +333,8 @@ func TestMCPStreamableHTTPAllOperationsAndSessionLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(tools) != 13 {
-		t.Fatalf("tools/list count = %d, want 13", len(tools))
+	if len(tools) != 14 {
+		t.Fatalf("tools/list count = %d, want 14", len(tools))
 	}
 
 	// Verify missing session ID rejected when RequireSession is true.
@@ -639,8 +665,8 @@ func TestOfficialSDKClientInteropAndCrossAgentSessionProtection(t *testing.T) {
 		t.Fatal("expected non-empty MCP session ID from official SDK handshake")
 	}
 	listRes, err := rawSess.ListTools(t.Context(), nil)
-	if err != nil || len(listRes.Tools) != 13 {
-		t.Fatalf("raw sdkmcp ListTools = (%d, %v), want 13 tools", len(listRes.Tools), err)
+	if err != nil || len(listRes.Tools) != 14 {
+		t.Fatalf("raw sdkmcp ListTools = (%d, %v), want 14 tools", len(listRes.Tools), err)
 	}
 	callRes, err := rawSess.CallTool(t.Context(), &sdkmcp.CallToolParams{
 		Name:      mcp.ToolLookupCatalogItem,

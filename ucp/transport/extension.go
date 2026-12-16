@@ -16,6 +16,10 @@ import (
 // DefaultShoppingService is the standard UCP 2026-08-25 shopping service key.
 const DefaultShoppingService = "dev.ucp.shopping"
 
+// DefaultCommonService is the standard UCP 2026-08-25 common service key
+// hosting cross-vertical capabilities (location, ask, identity_linking).
+const DefaultCommonService = "dev.ucp.common"
+
 // TransportKind identifies a UCP transport binding protocol.
 type TransportKind string //nolint:revive // Exported name specified by UCP SDK API.
 
@@ -216,6 +220,26 @@ func DiscoverServiceBindingsWithOptions(profile *discovery.Profile, serviceName 
 		return nil, fmt.Errorf("%w: service %q declares no transport bindings", ErrUnsupportedTransport, svcName)
 	}
 	return out, nil
+}
+
+// DiscoverCommonServiceBindings extracts and validates transport bindings for
+// [DefaultCommonService] from profile, falling back to [DefaultShoppingService]
+// only when a legacy profile omits [DefaultCommonService].
+func DiscoverCommonServiceBindings(profile *discovery.Profile) (ServiceBindings, error) {
+	return DiscoverCommonServiceBindingsWithOptions(profile, discovery.URLValidationOptions{})
+}
+
+// DiscoverCommonServiceBindingsWithOptions extracts and validates transport
+// bindings for [DefaultCommonService] from profile using opts, falling back to
+// [DefaultShoppingService] only when a legacy profile omits [DefaultCommonService].
+func DiscoverCommonServiceBindingsWithOptions(profile *discovery.Profile, opts discovery.URLValidationOptions) (ServiceBindings, error) {
+	if profile == nil {
+		return nil, fmt.Errorf("%w: nil discovery profile", ErrInvalidRequest)
+	}
+	if len(profile.UCP.Services[DefaultCommonService]) > 0 {
+		return DiscoverServiceBindingsWithOptions(profile, DefaultCommonService, opts)
+	}
+	return DiscoverServiceBindingsWithOptions(profile, DefaultShoppingService, opts)
 }
 
 // SupportedTransports lists the transport kinds declared on profile for service

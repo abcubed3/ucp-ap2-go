@@ -76,6 +76,8 @@ const (
 	ToolLookupCatalogItem = transport.OpLookupCatalogItem
 	ToolSearchLocations   = transport.OpSearchLocations
 	ToolLookupLocation    = transport.OpLookupLocation
+	ToolLookupLocations   = transport.OpLookupLocations
+	ToolAsk               = transport.OpAsk
 	ToolCreateCart        = transport.OpCreateCart
 	ToolGetCart           = transport.OpGetCart
 	ToolUpdateCart        = transport.OpUpdateCart
@@ -336,12 +338,19 @@ func ToolDefinitions() []ToolDefinition {
 	return toolDefinitions(false)
 }
 
+// CommonToolDefinitions returns all UCP 2026-08-25 common service
+// (dev.ucp.common) MCP tool definitions loaded from the embedded OpenRPC
+// manifest in deterministic order.
+func CommonToolDefinitions() []ToolDefinition {
+	return toolDefinitionsFromRegistry(spec.DefaultRegistry(), spec.BuiltinVersion20260825, spec.DefaultCommonServiceName, false)
+}
+
 // ToolDefinitionsForOperations returns MCP tool definitions loaded from the
-// embedded OpenRPC manifest and filtered to operations present and true in
-// supported. When ap2Enabled is true and complete_checkout is supported, its
-// inputSchema includes an "ap2" extension schema hint.
+// embedded shopping and common OpenRPC manifests and filtered to operations
+// present and true in supported. When ap2Enabled is true and complete_checkout
+// is supported, its inputSchema includes an "ap2" extension schema hint.
 func ToolDefinitionsForOperations(supported map[string]bool, ap2Enabled bool) []ToolDefinition {
-	all := toolDefinitions(ap2Enabled)
+	all := mergedToolDefinitions(ap2Enabled)
 	if len(supported) == 0 {
 		return nil
 	}
@@ -349,6 +358,35 @@ func ToolDefinitionsForOperations(supported map[string]bool, ap2Enabled bool) []
 	for _, def := range all {
 		if supported[def.Name] {
 			out = append(out, def)
+		}
+	}
+	return out
+}
+
+func mergedToolDefinitions(ap2Enabled bool) []ToolDefinition {
+	shopping := toolDefinitions(ap2Enabled)
+	common := CommonToolDefinitions()
+	if len(common) == 0 {
+		return shopping
+	}
+	commonByName := make(map[string]ToolDefinition, len(common))
+	for _, def := range common {
+		commonByName[def.Name] = def
+	}
+	seen := make(map[string]bool, len(shopping)+len(common))
+	out := make([]ToolDefinition, 0, len(shopping)+len(common))
+	for _, def := range shopping {
+		if override, ok := commonByName[def.Name]; ok {
+			out = append(out, override)
+		} else {
+			out = append(out, def)
+		}
+		seen[def.Name] = true
+	}
+	for _, def := range common {
+		if !seen[def.Name] {
+			out = append(out, def)
+			seen[def.Name] = true
 		}
 	}
 	return out

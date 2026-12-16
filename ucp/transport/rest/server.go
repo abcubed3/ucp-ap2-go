@@ -162,6 +162,8 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 	mount(transport.OpLookupCatalogItem, "GET /catalog/items/{id}", s.handleLookupCatalogItem)
 	mount(transport.OpSearchLocations, "POST /locations/search", s.handleSearchLocations)
 	mount(transport.OpLookupLocation, "GET /locations/{id}", s.handleLookupLocation)
+	mount(transport.OpLookupLocations, "POST /locations/lookup", s.handleLookupLocations)
+	mount(transport.OpAsk, "POST /ask", s.handleAsk)
 	mount(transport.OpCreateCart, "POST /carts", s.handleCreateCart)
 	mount(transport.OpGetCart, "GET /carts/{id}", s.handleGetCart)
 	mount(transport.OpUpdateCart, "PUT /carts/{id}", s.handleUpdateCart)
@@ -386,6 +388,28 @@ func (s *restServer) handleSearchLocations(w http.ResponseWriter, r *http.Reques
 
 func (s *restServer) handleLookupLocation(w http.ResponseWriter, r *http.Request) {
 	res, err := s.wrapper.LookupLocation(r.Context(), s.meta(r, nil), r.PathValue("id"))
+	writeCallResult(w, http.StatusOK, res, err)
+}
+
+func (s *restServer) handleLookupLocations(w http.ResponseWriter, r *http.Request) {
+	var req schema.LocationLookupRequest
+	raw, err := s.decodeBody(r, &req, false)
+	if err != nil {
+		transport.WriteJSONError(w, err)
+		return
+	}
+	res, err := s.wrapper.LookupLocations(r.Context(), s.meta(r, raw), &req)
+	writeCallResult(w, http.StatusOK, res, err)
+}
+
+func (s *restServer) handleAsk(w http.ResponseWriter, r *http.Request) {
+	var req schema.AskRequest
+	raw, err := s.decodeBody(r, &req, false)
+	if err != nil {
+		transport.WriteJSONError(w, err)
+		return
+	}
+	res, err := s.wrapper.Ask(r.Context(), s.meta(r, raw), &req)
 	writeCallResult(w, http.StatusOK, res, err)
 }
 

@@ -383,6 +383,9 @@ func NewServiceWrapper(svc MerchantService, opts ...WrapperOption) *ServiceWrapp
 		if lookupSvc, ok := svc.(CatalogLookupService); ok {
 			h.CatalogLookup = lookupSvc
 		}
+		if askSvc, ok := svc.(AskService); ok {
+			h.Ask = askSvc
+		}
 	}
 	w := NewServiceWrapperFromHandlers(h, opts...)
 	w.svc = svc
@@ -402,7 +405,7 @@ func NewServiceWrapperFromHandlers(h Handlers, opts ...WrapperOption) *ServiceWr
 	adapter.codecRegistry = engine.cfg.codecRegistry
 	adapter.allowCodecFallback = engine.cfg.allowCodecFallback
 	adapter.allowInsecureLoopback = engine.cfg.allowInsecureLoopback
-	if h.Catalog == nil && h.CatalogSearch == nil && h.CatalogLookup == nil && h.Location == nil && h.Cart == nil && h.Checkout == nil {
+	if h.Catalog == nil && h.CatalogSearch == nil && h.CatalogLookup == nil && h.Location == nil && h.Ask == nil && h.Cart == nil && h.Checkout == nil {
 		engine.handler = nil
 	}
 	w.engine = engine
@@ -506,6 +509,10 @@ func (w *ServiceWrapper) SupportedOperations() map[string]bool {
 	if w.handlers.Location != nil {
 		ops[OpSearchLocations] = true
 		ops[OpLookupLocation] = true
+		ops[OpLookupLocations] = true
+	}
+	if w.handlers.Ask != nil {
+		ops[OpAsk] = true
 	}
 	if w.handlers.Cart != nil {
 		ops[OpCreateCart] = true
@@ -531,6 +538,8 @@ func allStandardOperations() []string {
 		OpLookupCatalogItem,
 		OpSearchLocations,
 		OpLookupLocation,
+		OpLookupLocations,
+		OpAsk,
 		OpCreateCart,
 		OpGetCart,
 		OpUpdateCart,
@@ -629,6 +638,28 @@ func (w *ServiceWrapper) LookupLocation(ctx context.Context, meta RequestMeta, i
 		return nil, fmt.Errorf("%w: location id is required", ErrInvalidRequest)
 	}
 	return invokeTyped[schema.Location](ctx, w, meta, OpLookupLocation, id, nil)
+}
+
+// LookupLocations wraps [LocationService.LookupLocations].
+func (w *ServiceWrapper) LookupLocations(ctx context.Context, meta RequestMeta, req *schema.LocationLookupRequest) (*CallResult[schema.LocationLookupResponse], error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: request body is required", ErrInvalidRequest)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	}
+	return invokeTyped[schema.LocationLookupResponse](ctx, w, meta, OpLookupLocations, "", req)
+}
+
+// Ask wraps [AskService.Ask].
+func (w *ServiceWrapper) Ask(ctx context.Context, meta RequestMeta, req *schema.AskRequest) (*CallResult[schema.AskResponse], error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: request body is required", ErrInvalidRequest)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	}
+	return invokeTyped[schema.AskResponse](ctx, w, meta, OpAsk, "", req)
 }
 
 // CreateCart wraps [CartService.CreateCart].
@@ -826,6 +857,10 @@ func callResultFromRaw[T any](res *RawCallResult, typedVal any, session *negotia
 		out.Negotiated = lookupResp.UCP
 	} else if locResp, ok := any(valPtr).(*schema.LocationSearchResponse); ok && locResp != nil && locResp.UCP != nil {
 		out.Negotiated = locResp.UCP
+	} else if locLookupResp, ok := any(valPtr).(*schema.LocationLookupResponse); ok && locLookupResp != nil && locLookupResp.UCP != nil {
+		out.Negotiated = locLookupResp.UCP
+	} else if askResp, ok := any(valPtr).(*schema.AskResponse); ok && askResp != nil && askResp.UCP != nil {
+		out.Negotiated = askResp.UCP
 	}
 
 	return out, nil
@@ -1006,6 +1041,46 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		resp, err := a.handlers.Location.LookupLocation(ctx, env.ResourceID)
 		if err != nil {
 			return nil, err
+		}
+		return marshalTypedResult(codec, op, resp, carrier)
+
+	case OpLookupLocations:
+		if a.handlers.Location == nil {
+			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
+		}
+		req, err := decodeTypedRequest[schema.LocationLookupRequest](codec, op, env.RawRequest, carrier, true)
+		if err != nil {
+			return nil, err
+		}
+		if err := req.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+		}
+		resp, err := a.handlers.Location.LookupLocations(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		if resp != nil && resp.UCP == nil && session != nil {
+			resp.UCP = session.ToUCPMeta("")
+		}
+		return marshalTypedResult(codec, op, resp, carrier)
+
+	case OpAsk:
+		if a.handlers.Ask == nil {
+			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
+		}
+		req, err := decodeTypedRequest[schema.AskRequest](codec, op, env.RawRequest, carrier, true)
+		if err != nil {
+			return nil, err
+		}
+		if err := req.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+		}
+		resp, err := a.handlers.Ask.Ask(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		if resp != nil && resp.UCP == nil && session != nil {
+			resp.UCP = session.ToUCPMeta("")
 		}
 		return marshalTypedResult(codec, op, resp, carrier)
 
@@ -1215,20 +1290,24 @@ func (a *typedEnvelopeAdapter) finalizeCheckout(
 	}, nil
 }
 
-func requiredCapabilityForOperation(op string) string {
+func requiredCapabilitiesForOperation(op string) []string {
 	switch op {
 	case OpSearchCatalog:
-		return schema.CapabilityCatalogSearchID
+		return []string{schema.CapabilityCatalogSearchID}
 	case OpLookupCatalog, OpGetProduct, OpLookupCatalogItem:
-		return schema.CapabilityCatalogLookupID
-	case OpSearchLocations, OpLookupLocation:
-		return schema.CapabilityLocationID
+		return []string{schema.CapabilityCatalogLookupID}
+	case OpSearchLocations:
+		return []string{schema.CapabilityLocationSearchID, schema.CapabilityLocationID}
+	case OpLookupLocation, OpLookupLocations:
+		return []string{schema.CapabilityLocationLookupID, schema.CapabilityLocationID}
+	case OpAsk:
+		return []string{schema.CapabilityAskID}
 	case OpCreateCart, OpGetCart, OpUpdateCart, OpCancelCart:
-		return schema.CapabilityCartID
+		return []string{schema.CapabilityCartID}
 	case OpCreateCheckout, OpGetCheckout, OpUpdateCheckout, OpCompleteCheckout, OpCancelCheckout:
-		return schema.CapabilityCheckoutID
+		return []string{schema.CapabilityCheckoutID}
 	default:
-		return ""
+		return nil
 	}
 }
 

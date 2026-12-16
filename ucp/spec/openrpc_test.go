@@ -99,6 +99,33 @@ func TestDefaultRegistryOpenRPCToolsShopping(t *testing.T) {
 	}
 }
 
+func TestDefaultRegistryOpenRPCToolsCommon(t *testing.T) {
+	t.Parallel()
+
+	reg := spec.DefaultRegistry()
+	tools, err := reg.OpenRPCTools(spec.BuiltinVersion20260825, spec.DefaultCommonServiceName)
+	if err != nil {
+		t.Fatalf("OpenRPCTools(2026-08-25, common): %v", err)
+	}
+	wantNames := []string{
+		"search_locations",
+		"lookup_location",
+		"lookup_locations",
+		"ask",
+	}
+	gotNames := make([]string, len(tools))
+	for i, tool := range tools {
+		gotNames[i] = tool.Name
+	}
+	if !slices.Equal(gotNames, wantNames) {
+		t.Fatalf("OpenRPCTools(common) names = %v, want %v", gotNames, wantNames)
+	}
+	aliasTools, err := reg.OpenRPCTools(spec.BuiltinVersion20260825, "dev.ucp.common")
+	if err != nil || len(aliasTools) != len(tools) {
+		t.Fatalf("OpenRPCTools(dev.ucp.common) = (%d, %v), want %d", len(aliasTools), err, len(tools))
+	}
+}
+
 func TestOpenRPCParserValidationErrors(t *testing.T) {
 	t.Parallel()
 

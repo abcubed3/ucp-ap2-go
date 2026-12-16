@@ -139,8 +139,8 @@ func TestTransportConformanceMCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(tools) != 15 {
-		t.Fatalf("MCP tools count = %d, want 15", len(tools))
+	if len(tools) != 17 {
+		t.Fatalf("MCP tools count = %d, want 17", len(tools))
 	}
 	mcpOut := ucpcheck.RunConformanceSuite(t, mcpClient, prof)
 
@@ -499,6 +499,7 @@ func TestPartialCapabilityConformance(t *testing.T) {
 				transport.OpLookupCatalog,
 				transport.OpLookupCatalogItem,
 				transport.OpLookupLocation,
+				transport.OpLookupLocations,
 				transport.OpSearchCatalog,
 				transport.OpSearchLocations,
 			},

@@ -4,6 +4,9 @@
   "repository": "https://github.com/Universal-Commerce-Protocol/ucp",
   "ref": "v2026-08-25",
   "files": {
+    "schemas/ask.schema.json": {
+      "sha256": "ceb807b8f9d75ae24fa601644008dea555ad8f316f3c01da8c13690f6e31dc31"
+    },
     "schemas/cart.schema.json": {
       "sha256": "255dbdd98b2a0dfb1a921038427551807884e024787222ad4939f95c0435837b"
     },
@@ -23,7 +26,7 @@
       "sha256": "dcf65eb17c17ee8e01547d651ad871b7720798c1adf60d385f06e9bb4ad660a7"
     },
     "schemas/location.schema.json": {
-      "sha256": "ccfabd726bc5a4fb6d484d8d5aad6f6b3c2db63f59fe9b34fa9c8d735f0320b1"
+      "sha256": "c382d9af1d4fca1262abc4efadf9580bc740c5f933f7ee2189caac54945cb901"
     },
     "schemas/loyalty.schema.json": {
       "sha256": "6e9e463f1dad59e7e4636b433197b2ab5b1eb5840fede7a6b75ad8f88b939eec"
@@ -33,6 +36,9 @@
     },
     "schemas/profile.schema.json": {
       "sha256": "ad7a4324d6855f11c89b6fc58068510d7d69523886cd3f24f28bc9617720d6ea"
+    },
+    "services/common/mcp.openrpc.json": {
+      "sha256": "4b90eb89209ac45ebe9144f321a0e810e252a2df9aaa9fab3258b2d7d15c3397"
     },
     "services/shopping/mcp.openrpc.json": {
       "sha256": "6798fe5ae602f2f5798e09b2a0fbd58ee8332c231a604dffaf1cb9242a0bded6"
