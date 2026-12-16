@@ -23,12 +23,12 @@ func TestDraftFoodRegistryOptInAndLockIntegrity(t *testing.T) {
 		t.Fatal("DefaultRegistry() unexpectedly accepted draft version without opt-in")
 	}
 
-	// NewRegistry() and NewRegistry(WithIncludeDraft(false)) remain empty.
+	// NewRegistry() remains empty; NewRegistry(WithIncludeDraft(false)) loads stable only.
 	if got := spec.NewRegistry().SupportedVersions(); len(got) != 0 {
 		t.Fatalf("NewRegistry().SupportedVersions() = %v, want empty", got)
 	}
-	if got := spec.NewRegistry(spec.WithIncludeDraft(false)).SupportedVersions(); len(got) != 0 {
-		t.Fatalf("NewRegistry(WithIncludeDraft(false)).SupportedVersions() = %v, want empty", got)
+	if got := spec.NewRegistry(spec.WithIncludeDraft(false)).SupportedVersions(); !slices.Equal(got, []string{spec.BuiltinVersion20260825}) {
+		t.Fatalf("NewRegistry(WithIncludeDraft(false)).SupportedVersions() = %v, want [%s]", got, spec.BuiltinVersion20260825)
 	}
 
 	// NewRegistry(WithIncludeDraft(true)) loads both 2026-08-25 and draft.

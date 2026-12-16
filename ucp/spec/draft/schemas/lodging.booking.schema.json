@@ -1,0 +1,242 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ucp.dev/draft/schemas/lodging.booking.schema.json",
+  "title": "LodgingBooking",
+  "description": "UCP Draft dev.ucp.lodging.booking checkout extension schema snapshot.",
+  "$ref": "#/$defs/LodgingBooking",
+  "$defs": {
+    "StayPeriod": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "check_in",
+        "check_out"
+      ],
+      "properties": {
+        "check_in": {
+          "type": "string",
+          "format": "date"
+        },
+        "check_out": {
+          "type": "string",
+          "format": "date"
+        },
+        "check_in_time": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "check_out_time": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nights": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "GuestOccupancy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "adults"
+      ],
+      "properties": {
+        "adults": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "children": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "children_ages": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 17
+          }
+        },
+        "rooms": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "LodgingNightlyRate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "date",
+        "amount"
+      ],
+      "properties": {
+        "date": {
+          "type": "string",
+          "format": "date"
+        },
+        "amount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "LodgingFee": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "amount"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "nightly_rate",
+            "occupancy_tax",
+            "resort_fee",
+            "cleaning_fee",
+            "service_fee",
+            "city_tax",
+            "parking_fee",
+            "pet_fee",
+            "extra_guest_fee",
+            "other"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "collected_at": {
+          "type": "string",
+          "enum": [
+            "booking",
+            "property"
+          ]
+        },
+        "per_night": {
+          "type": "boolean"
+        },
+        "included_in_total": {
+          "type": "boolean"
+        }
+      }
+    },
+    "RateBreakdown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "currency"
+      ],
+      "properties": {
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "nightly_rate": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "nightly_rates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LodgingNightlyRate"
+          }
+        },
+        "room_subtotal": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "taxes_amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fees_amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fees": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LodgingFee"
+          }
+        },
+        "applies_to": {
+          "type": "string",
+          "format": "jsonpath"
+        }
+      }
+    },
+    "LodgingBooking": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "stay",
+        "occupancy"
+      ],
+      "properties": {
+        "stay": {
+          "$ref": "#/$defs/StayPeriod"
+        },
+        "occupancy": {
+          "$ref": "#/$defs/GuestOccupancy"
+        },
+        "property": {
+          "$ref": "lodging.schema.json#/$defs/LodgingProperty"
+        },
+        "rooms": {
+          "type": "array",
+          "items": {
+            "$ref": "lodging.schema.json#/$defs/LodgingRoomType"
+          }
+        },
+        "rate_plan_id": {
+          "type": "string"
+        },
+        "rate_plan_name": {
+          "type": "string"
+        },
+        "room_type_id": {
+          "type": "string"
+        },
+        "room_type_name": {
+          "type": "string"
+        },
+        "rate_breakdown": {
+          "$ref": "#/$defs/RateBreakdown"
+        },
+        "check_in_instructions": {
+          "type": "string"
+        },
+        "special_requests": {
+          "type": "string"
+        },
+        "applies_to": {
+          "type": "string",
+          "format": "jsonpath"
+        }
+      }
+    }
+  }
+}

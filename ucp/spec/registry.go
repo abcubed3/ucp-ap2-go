@@ -28,7 +28,8 @@ var embeddedSpecs embed.FS
 const BuiltinVersion20260825 = "2026-08-25"
 
 // BuiltinVersionDraft is the opt-in embedded UCP draft specification bundle
-// containing industry vertical draft schemas (such as dev.ucp.food.*).
+// containing industry vertical draft schemas (such as dev.ucp.food.* and
+// dev.ucp.lodging.*).
 const BuiltinVersionDraft = "draft"
 
 var idOnlySchema = mustCompileIDOnlySchema()
@@ -119,37 +120,34 @@ var (
 type RegistryOption func(*registryConfig)
 
 type registryConfig struct {
+	loadEmbedded bool
 	includeDraft bool
 }
 
-// WithIncludeDraft configures [NewRegistry] to pre-load all embedded UCP
-// specification bundles including the opt-in "draft" bundle (verified against
-// each bundle's SHA-256 lock.json). When false (the default), [NewRegistry]
-// returns an empty registry.
+// WithIncludeDraft configures [NewRegistry] to preload embedded UCP
+// specification bundles and controls whether the opt-in "draft" bundle
+// ([BuiltinVersionDraft]) is loaded alongside stable dated releases.
 func WithIncludeDraft(include bool) RegistryOption {
 	return func(c *registryConfig) {
+		c.loadEmbedded = true
 		c.includeDraft = include
 	}
 }
 
 // DefaultRegistry returns the shared registry pre-loaded with all stable
 // embedded UCP specification version directories discovered under this package.
-// Draft specification bundles (such as [BuiltinVersionDraft]) are excluded by
-// default; use [NewRegistry] with [WithIncludeDraft](true) to opt in.
+// Draft schemas are excluded by default; use [NewRegistry]([WithIncludeDraft](true))
+// to opt into [BuiltinVersionDraft].
 func DefaultRegistry() *Registry {
 	defaultRegOnce.Do(func() {
-		reg := NewRegistry()
-		if err := loadEmbeddedIntoRegistry(reg, false); err != nil {
-			panic(err.Error())
-		}
-		defaultReg = reg
+		defaultReg = NewRegistry(WithIncludeDraft(false))
 	})
 	return defaultReg
 }
 
-// NewRegistry creates a specification registry. By default (with no options),
-// it returns an empty registry. Passing [WithIncludeDraft](true) pre-loads all
-// embedded specification bundles including the opt-in "draft" bundle.
+// NewRegistry creates a specification registry. With no options it returns an
+// empty registry; pass [WithIncludeDraft] to preload embedded specification
+// bundles with optional draft vertical support.
 func NewRegistry(opts ...RegistryOption) *Registry {
 	var cfg registryConfig
 	for _, opt := range opts {
@@ -161,8 +159,8 @@ func NewRegistry(opts ...RegistryOption) *Registry {
 		bundles: make(map[string]*compiledBundle),
 		cache:   newCompositionCache(defaultCompositionCacheCapacity),
 	}
-	if cfg.includeDraft {
-		if err := loadEmbeddedIntoRegistry(reg, true); err != nil {
+	if cfg.loadEmbedded {
+		if err := loadEmbeddedIntoRegistry(reg, cfg.includeDraft); err != nil {
 			panic(err.Error())
 		}
 	}

@@ -285,7 +285,13 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, payment.ErrRawPANDetected),
 		errors.Is(err, payment.ErrInvalidCredential),
 		errors.Is(err, payment.ErrInvalidAuthAction),
-		errors.Is(err, payment.ErrUnsupportedHandler):
+		errors.Is(err, payment.ErrUnsupportedHandler),
+		errors.Is(err, schema.ErrInvalidStayDates),
+		errors.Is(err, schema.ErrInvalidOccupancy),
+		errors.Is(err, schema.ErrInvalidRefundability),
+		errors.Is(err, schema.ErrInvalidCancellationPenalty),
+		errors.Is(err, schema.ErrInvalidPolicyURL),
+		errors.Is(err, schema.ErrInvalidLodgingAmount):
 		return http.StatusBadRequest
 	case errors.Is(err, ErrUnprocessable),
 		errors.Is(err, verify.ErrCheckoutDigestMismatch),

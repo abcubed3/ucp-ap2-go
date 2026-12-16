@@ -3,6 +3,7 @@ package spec
 import (
 	"bytes"
 	"container/list"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -147,7 +148,7 @@ func (r *Registry) validateSessionOperation(
 
 	primaryErr := compiled.ValidateJSON(raw)
 	if primaryErr == nil {
-		return nil
+		return r.validateDraftExtensionsOnPayload(b, op, activeExtensions, raw)
 	}
 	if payloadBinding.ErrorSchema != "" {
 		errSchemaErr := validateBundlePayload(b, payloadBinding.ErrorSchema, raw)
@@ -300,4 +301,77 @@ func normalizeActiveExtensions(raw []string) ([]string, string) {
 		return out, out[0]
 	}
 	return out, strings.Join(out, ",")
+}
+
+func (r *Registry) validateDraftExtensionsOnPayload(
+	primary *compiledBundle,
+	op string,
+	activeExtensions []string,
+	raw []byte,
+) error {
+	if primary == nil || primary.version == BuiltinVersionDraft || len(activeExtensions) == 0 {
+		return nil
+	}
+	draftBundle, err := r.lookupBundle(BuiltinVersionDraft)
+	if err != nil || len(draftBundle.extensions) == 0 {
+		return nil
+	}
+
+	sortedExts, _ := normalizeActiveExtensions(activeExtensions)
+	var draftBindings []struct {
+		id  string
+		ext extensionBinding
+	}
+	for _, extID := range sortedExts {
+		if _, inPrimary := primary.extensions[extID]; inPrimary {
+			continue
+		}
+		ext, inDraft := draftBundle.extensions[extID]
+		if !inDraft || ext.Schema == "" {
+			continue
+		}
+		if len(ext.Operations) > 0 && !slices.Contains(ext.Operations, op) {
+			continue
+		}
+		draftBindings = append(draftBindings, struct {
+			id  string
+			ext extensionBinding
+		}{id: extID, ext: ext})
+	}
+	if len(draftBindings) == 0 {
+		return nil
+	}
+
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil
+	}
+	for _, b := range draftBindings {
+		props := collectExtensionMountProps(b.ext)
+		if len(props) == 0 {
+			props = []string{b.id}
+		}
+		for _, propName := range props {
+			if propRaw, ok := top[propName]; ok && len(bytes.TrimSpace(propRaw)) > 0 && !bytes.Equal(bytes.TrimSpace(propRaw), []byte("null")) {
+				if err := validateBundlePayload(draftBundle, b.ext.Schema, propRaw); err != nil {
+					return fmt.Errorf("spec: draft extension %q (%s): %w", b.id, propName, err)
+				}
+			}
+		}
+		if rawItems, ok := top["line_items"]; ok && len(bytes.TrimSpace(rawItems)) > 0 {
+			var items []map[string]json.RawMessage
+			if err := json.Unmarshal(rawItems, &items); err == nil {
+				for i, item := range items {
+					for _, propName := range props {
+						if propRaw, exists := item[propName]; exists && len(bytes.TrimSpace(propRaw)) > 0 && !bytes.Equal(bytes.TrimSpace(propRaw), []byte("null")) {
+							if err := validateBundlePayload(draftBundle, b.ext.Schema, propRaw); err != nil {
+								return fmt.Errorf("spec: draft extension %q (line_items[%d].%s): %w", b.id, i, propName, err)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
 }

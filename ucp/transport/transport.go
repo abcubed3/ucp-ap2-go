@@ -277,6 +277,11 @@ type profileBuildConfig struct {
 	foodA2AEndpoint       string
 	foodCapabilities      []string
 	foodVersion           string
+	lodgingRESTEndpoint   string
+	lodgingMCPEndpoint    string
+	lodgingA2AEndpoint    string
+	lodgingEnabled        bool
+	lodgingCancellation   bool
 	orderWebhookURL       string
 	allowInsecureLoopback bool
 }
@@ -464,6 +469,44 @@ func WithProfileFoodVersion(version string) ProfileOption {
 	}
 }
 
+// WithProfileLodgingCapabilities advertises UCP Draft lodging vertical
+// capabilities (dev.ucp.lodging, dev.ucp.lodging.booking, and optionally
+// dev.ucp.lodging.policy.cancellation) and registers [DefaultLodgingService]
+// bindings on the built profile.
+func WithProfileLodgingCapabilities(includeCancellationPolicy bool) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.lodgingEnabled = true
+		c.lodgingCancellation = includeCancellationPolicy
+	}
+}
+
+// WithProfileLodgingRESTEndpoint declares the REST transport endpoint for the
+// dev.ucp.lodging service on the built profile. When omitted, lodging
+// capabilities default to the endpoint configured by [WithProfileRESTEndpoint].
+func WithProfileLodgingRESTEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.lodgingRESTEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithProfileLodgingMCPEndpoint declares the MCP transport endpoint for the
+// dev.ucp.lodging service on the built profile. When omitted, lodging
+// capabilities default to the endpoint configured by [WithProfileMCPEndpoint].
+func WithProfileLodgingMCPEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.lodgingMCPEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithProfileLodgingA2AEndpoint declares the A2A transport endpoint for the
+// dev.ucp.lodging service on the built profile. When omitted, lodging
+// capabilities default to the endpoint configured by [WithProfileA2AEndpoint].
+func WithProfileLodgingA2AEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.lodgingA2AEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
 // WithOrderWebhookURL configures config.webhook_url on the advertised
 // dev.ucp.shopping.order capability entry (commonly used for platform/agent
 // profiles that receive signed order lifecycle webhooks).
@@ -641,6 +684,12 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 		}
 		caps[schema.CapabilityOrderID] = []discovery.CapabilityEntry{entry}
 	}
+	if cfg.lodgingEnabled {
+		lodgingCaps := negotiate.LodgingCapabilities(ver, cfg.lodgingCancellation)
+		for _, name := range slices.Sorted(maps.Keys(lodgingCaps)) {
+			caps[name] = append(caps[name], lodgingCaps[name]...)
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(cfg.extensions)) {
 		for _, ext := range cfg.extensions[name] {
 			cp := ext
@@ -761,6 +810,55 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 		}
 	}
 
+	if hasLodgingServiceCapability(caps) || cfg.lodgingRESTEndpoint != "" || cfg.lodgingMCPEndpoint != "" || cfg.lodgingA2AEndpoint != "" {
+		var lodgingBindings []discovery.ServiceBinding
+		lodgingREST := cmp.Or(cfg.lodgingRESTEndpoint, cfg.restEndpoint)
+		if lodgingREST != "" {
+			u, err := discovery.ValidateEndpointURLWithOptions(lodgingREST, urlOpts)
+			if err != nil {
+				return nil, fmt.Errorf("transport: invalid lodging REST endpoint %q: %w", lodgingREST, err)
+			}
+			lodgingBindings = append(lodgingBindings, discovery.ServiceBinding{
+				Version:   ver,
+				Spec:      "https://ucp.dev/draft/specification/lodging",
+				Transport: string(TransportREST),
+				Schema:    "https://ucp.dev/draft/schemas/lodging.schema.json",
+				Endpoint:  u.String(),
+			})
+		}
+		lodgingMCP := cmp.Or(cfg.lodgingMCPEndpoint, cfg.mcpEndpoint)
+		if lodgingMCP != "" {
+			u, err := discovery.ValidateEndpointURLWithOptions(lodgingMCP, urlOpts)
+			if err != nil {
+				return nil, fmt.Errorf("transport: invalid lodging MCP endpoint %q: %w", lodgingMCP, err)
+			}
+			lodgingBindings = append(lodgingBindings, discovery.ServiceBinding{
+				Version:   ver,
+				Spec:      "https://ucp.dev/draft/specification/lodging",
+				Transport: string(TransportMCP),
+				Schema:    "https://ucp.dev/draft/schemas/lodging.schema.json",
+				Endpoint:  u.String(),
+			})
+		}
+		lodgingA2A := cmp.Or(cfg.lodgingA2AEndpoint, cfg.a2aEndpoint)
+		if lodgingA2A != "" {
+			u, err := discovery.ValidateEndpointURLWithOptions(lodgingA2A, urlOpts)
+			if err != nil {
+				return nil, fmt.Errorf("transport: invalid lodging A2A endpoint %q: %w", lodgingA2A, err)
+			}
+			lodgingBindings = append(lodgingBindings, discovery.ServiceBinding{
+				Version:   ver,
+				Spec:      "https://ucp.dev/draft/specification/lodging",
+				Transport: string(TransportA2A),
+				Schema:    "https://ucp.dev/draft/schemas/lodging.schema.json",
+				Endpoint:  u.String(),
+			})
+		}
+		if len(lodgingBindings) > 0 {
+			services[DefaultLodgingService] = lodgingBindings
+		}
+	}
+
 	paymentHandlers := make(map[string][]discovery.PaymentHandlerEntry, len(cfg.paymentHandlers))
 	for _, name := range slices.Sorted(maps.Keys(cfg.paymentHandlers)) {
 		for _, hEntry := range cfg.paymentHandlers[name] {
@@ -874,6 +972,18 @@ func buildFoodCapabilityEntry(capID, version string) discovery.CapabilityEntry {
 			Schema:  "https://ucp.dev/" + version + "/schemas/food.schema.json",
 		}
 	}
+}
+
+func hasLodgingServiceCapability(caps map[string][]discovery.CapabilityEntry) bool {
+	for name, entries := range caps {
+		if len(entries) == 0 {
+			continue
+		}
+		if name == DefaultLodgingService || strings.HasPrefix(name, DefaultLodgingService+".") {
+			return true
+		}
+	}
+	return false
 }
 
 type idempotencyContextKey struct{}

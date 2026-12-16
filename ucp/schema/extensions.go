@@ -540,6 +540,42 @@ func validateKnownExtensions(ext map[string]json.RawMessage) error {
 	if err := validateKnownFoodExtensions(ext); err != nil {
 		errs = append(errs, err)
 	}
+	if rawBooking, ok := ext[LodgingBookingExtensionID]; ok {
+		trimmed := bytes.TrimSpace(rawBooking)
+		if len(trimmed) > 0 {
+			if trimmed[0] != '{' {
+				errs = append(errs, fmt.Errorf("%s: expected JSON object", LodgingBookingExtensionID))
+			} else {
+				var lb LodgingBooking
+				if err := json.Unmarshal(trimmed, &lb); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", LodgingBookingExtensionID, err))
+				} else if err := ValidateLodgingBooking(&lb); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", LodgingBookingExtensionID, err))
+				}
+			}
+		}
+	}
+	if rawCancel, ok := ext[LodgingCancellationExtensionID]; ok {
+		trimmed := bytes.TrimSpace(rawCancel)
+		if len(trimmed) > 0 {
+			policies, _, err := decodeLodgingCancellationPolicies(map[string]json.RawMessage{
+				LodgingCancellationExtensionID: trimmed,
+			})
+			if err != nil {
+				errs = append(errs, err)
+			} else {
+				var stay *StayPeriod
+				if b, hasB, bErr := decodeLodgingBooking(ext); bErr == nil && hasB {
+					stay = &b.Stay
+				}
+				for i := range policies {
+					if err := ValidateCancellationPolicy(&policies[i], stay); err != nil {
+						errs = append(errs, fmt.Errorf("%s[%d]: %w", LodgingCancellationExtensionID, i, err))
+					}
+				}
+			}
+		}
+	}
 	return errors.Join(errs...)
 }
 

@@ -45,6 +45,15 @@
       }
     }
   },
+  "capabilities": {
+    "dev.ucp.lodging": {
+      "schema": "lodging",
+      "properties": [
+        "lodging",
+        "dev.ucp.lodging"
+      ]
+    }
+  },
   "extensions": {
     "dev.ucp.food": {
       "schema": "food",
@@ -100,6 +109,40 @@
         "update_checkout",
         "complete_checkout",
         "cancel_checkout"
+      ]
+    },
+    "dev.ucp.lodging.booking": {
+      "schema": "lodging.booking",
+      "properties": [
+        "lodging_booking",
+        "dev.ucp.lodging.booking"
+      ],
+      "operations": [
+        "create_checkout",
+        "get_checkout",
+        "update_checkout",
+        "complete_checkout",
+        "cancel_checkout",
+        "get_order",
+        "update_order",
+        "cancel_order"
+      ]
+    },
+    "dev.ucp.lodging.policy.cancellation": {
+      "schema": "lodging.policy.cancellation",
+      "properties": [
+        "cancellation_policy",
+        "dev.ucp.lodging.policy.cancellation"
+      ],
+      "operations": [
+        "create_checkout",
+        "get_checkout",
+        "update_checkout",
+        "complete_checkout",
+        "cancel_checkout",
+        "get_order",
+        "update_order",
+        "cancel_order"
       ]
     }
   }

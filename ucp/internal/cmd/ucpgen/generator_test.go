@@ -885,3 +885,110 @@ func TestGenerateExplicitOverlayDirectionalTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateDraftVerticalEnumAndPresentation(t *testing.T) {
+	tmpRoot := t.TempDir()
+	stableDir := filepath.Join(tmpRoot, "2026-08-25")
+	draftDir := filepath.Join(tmpRoot, "draft")
+	if err := os.MkdirAll(filepath.Join(stableDir, "schemas"), 0o750); err != nil {
+		t.Fatalf("MkdirAll stable: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(draftDir, "schemas"), 0o750); err != nil {
+		t.Fatalf("MkdirAll draft: %v", err)
+	}
+
+	stableSchema := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$ref": "#/$defs/BaseItem",
+		"$defs": {
+			"BaseItem": {
+				"type": "object",
+				"required": ["id"],
+				"properties": { "id": { "type": "string" } }
+			}
+		}
+	}`)
+	draftSchema := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$id": "https://ucp.dev/draft/schemas/lodging.policy.cancellation.schema.json",
+		"x-ucp-presentation": "disclosure",
+		"$defs": {
+			"Refundability": {
+				"type": "string",
+				"enum": ["refundable", "partially_refundable", "non_refundable"]
+			},
+			"LodgingCancellationPolicy": {
+				"type": "object",
+				"x-ucp-presentation": "disclosure",
+				"required": ["refundability"],
+				"properties": {
+					"refundability": { "$ref": "#/$defs/Refundability" }
+				}
+			}
+		}
+	}`)
+
+	if err := os.WriteFile(filepath.Join(stableDir, "schemas", "base.schema.json"), stableSchema, 0o600); err != nil {
+		t.Fatalf("WriteFile stable: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(draftDir, "schemas", "lodging.policy.cancellation.schema.json"), draftSchema, 0o600); err != nil {
+		t.Fatalf("WriteFile draft: %v", err)
+	}
+
+	sSum := sha256.Sum256(stableSchema)
+	dSum := sha256.Sum256(draftSchema)
+	stableLock := fmt.Sprintf(`{"spec":"UCP","version":"2026-08-25","files":{"schemas/base.schema.json":{"sha256":%q}}}`, hex.EncodeToString(sSum[:]))
+	draftLock := fmt.Sprintf(`{"spec":"UCP","version":"draft","files":{"schemas/lodging.policy.cancellation.schema.json":{"sha256":%q}}}`, hex.EncodeToString(dSum[:]))
+	if err := os.WriteFile(filepath.Join(stableDir, "lock.json"), []byte(stableLock), 0o600); err != nil {
+		t.Fatalf("WriteFile stable lock: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(draftDir, "lock.json"), []byte(draftLock), 0o600); err != nil {
+		t.Fatalf("WriteFile draft lock: %v", err)
+	}
+
+	overlayPath := filepath.Join(tmpRoot, "overlay.json")
+	overlayJSON := `{"types":{"Refundability":{"enum_type":true,"owner":"lodging"},"LodgingCancellationPolicy":{"owner":"lodging"}}}`
+	if err := os.WriteFile(overlayPath, []byte(overlayJSON), 0o600); err != nil {
+		t.Fatalf("WriteFile overlay: %v", err)
+	}
+
+	outDir := t.TempDir()
+	if err := GenerateWithOverlay(stableDir, tmpRoot, overlayPath, outDir); err != nil {
+		t.Fatalf("GenerateWithOverlay: %v", err)
+	}
+
+	verBytes, err := os.ReadFile(filepath.Join(outDir, "version_gen.go"))
+	if err != nil {
+		t.Fatalf("ReadFile version_gen.go: %v", err)
+	}
+	if strings.Contains(string(verBytes), `"draft"`) {
+		t.Fatalf("version_gen.go must exclude draft from SupportedSpecVersions:\n%s", verBytes)
+	}
+
+	lodgingBytes, err := os.ReadFile(filepath.Join(outDir, "lodging_gen.go"))
+	if err != nil {
+		t.Fatalf("ReadFile lodging_gen.go: %v", err)
+	}
+	src := string(lodgingBytes)
+	for _, want := range []string{
+		"type Refundability string",
+		`RefundabilityRefundable`,
+		`RefundabilityPartiallyRefundable`,
+		`RefundabilityNonRefundable`,
+		`func (LodgingCancellationPolicy) SchemaPresentation() string`,
+		`return "disclosure"`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("lodging_gen.go missing %q:\n%s", want, src)
+		}
+	}
+
+	// Tampered draft lock.json SHA-256 must fail generation.
+	badDraftLock := strings.Replace(draftLock, hex.EncodeToString(dSum[:]), strings.Repeat("f", 64), 1)
+	if err := os.WriteFile(filepath.Join(draftDir, "lock.json"), []byte(badDraftLock), 0o600); err != nil {
+		t.Fatalf("WriteFile bad draft lock: %v", err)
+	}
+	if err := GenerateWithOverlay(stableDir, tmpRoot, overlayPath, t.TempDir()); err == nil {
+		t.Fatal("expected GenerateWithOverlay to fail on tampered draft lock.json")
+	}
+}

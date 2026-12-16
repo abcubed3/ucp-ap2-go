@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ucp.dev/draft/schemas/lodging.schema.json",
+  "title": "LodgingProperty",
+  "description": "UCP Draft dev.ucp.lodging property and room-type schema snapshot.",
+  "$ref": "#/$defs/LodgingProperty",
+  "$defs": {
+    "Money": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "amount",
+        "currency"
+      ],
+      "properties": {
+        "amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        }
+      }
+    },
+    "PostalAddress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "country"
+      ],
+      "properties": {
+        "street_address": {
+          "type": "string"
+        },
+        "locality": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        },
+        "postal_code": {
+          "type": "string"
+        },
+        "country": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 2,
+          "pattern": "^[A-Z]{2}$"
+        }
+      }
+    },
+    "LinkRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ],
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "rel": {
+          "type": "string"
+        }
+      }
+    },
+    "LodgingProperty": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "property_type": {
+          "type": "string",
+          "enum": [
+            "hotel",
+            "resort",
+            "vacation_rental",
+            "hostel",
+            "bed_and_breakfast",
+            "aparthotel",
+            "motel",
+            "other"
+          ]
+        },
+        "address": {
+          "$ref": "#/$defs/PostalAddress"
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1
+        },
+        "check_in_time": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "check_out_time": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "check_in_instructions": {
+          "type": "string"
+        },
+        "property_url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LinkRef"
+          }
+        }
+      }
+    },
+    "LodgingRoomType": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "bed_configuration": {
+          "type": "string"
+        },
+        "max_occupancy": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "rate_plan_id": {
+          "type": "string"
+        },
+        "rate_plan_name": {
+          "type": "string"
+        },
+        "board_basis": {
+          "type": "string",
+          "enum": [
+            "room_only",
+            "breakfast_included",
+            "half_board",
+            "full_board",
+            "all_inclusive"
+          ]
+        },
+        "applies_to": {
+          "type": "string",
+          "format": "jsonpath"
+        }
+      }
+    }
+  }
+}

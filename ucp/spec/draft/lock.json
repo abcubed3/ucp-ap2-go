@@ -2,7 +2,7 @@
   "spec": "UCP",
   "version": "draft",
   "repository": "https://github.com/Universal-Commerce-Protocol/ucp",
-  "ref": "draft-food-2026-11",
+  "ref": "draft-verticals-2026-11",
   "files": {
     "schemas/food.checkout.schema.json": {
       "sha256": "064d0c02f13a177b857e837ae55b51496d90e15ecafdd16f54025fb0c7fb3ddd"
@@ -15,6 +15,15 @@
     },
     "schemas/food.tip.schema.json": {
       "sha256": "3624c989bce99146b6dd4fd4efa1226e17c32d76051ec1a82729ac88098f5288"
+    },
+    "schemas/lodging.booking.schema.json": {
+      "sha256": "62e6c2791a8941a36416a9a03517beaeeda2e72ba77708e6e8b54aa14f75cdb9"
+    },
+    "schemas/lodging.policy.cancellation.schema.json": {
+      "sha256": "73e6c4518dc3c60686caa23fd5dc62310dfa7a7cee3242a58557304bca0f0b05"
+    },
+    "schemas/lodging.schema.json": {
+      "sha256": "d4ac26751532931bd3eeaab79ebb52fa7e78f352a89b155e88eb4f300739909f"
     }
   }
 }

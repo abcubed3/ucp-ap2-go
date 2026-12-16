@@ -27,6 +27,21 @@
     "BuyerContext": {
       "extensible": true
     },
+    "CancellationPenaltyRule": {
+      "extensible": true,
+      "owner": "lodging",
+      "properties": {
+        "penalty_amount": {
+          "pointer": true
+        },
+        "penalty_nights": {
+          "pointer": true
+        },
+        "penalty_percentage_bps": {
+          "pointer": true
+        }
+      }
+    },
     "CapabilityEntry": {
       "extensible": true,
       "properties": {
@@ -214,6 +229,9 @@
     "GetProductRequest": {
       "extensible": true
     },
+    "GuestOccupancy": {
+      "owner": "lodging"
+    },
     "ItemRef": {
       "extensible": true
     },
@@ -258,6 +276,28 @@
     },
     "LocationSearchResponse": {
       "extensible": true
+    },
+    "LodgingBooking": {
+      "extensible": true,
+      "owner": "lodging"
+    },
+    "LodgingCancellationPolicy": {
+      "extensible": true,
+      "owner": "lodging"
+    },
+    "LodgingFee": {
+      "owner": "lodging"
+    },
+    "LodgingNightlyRate": {
+      "owner": "lodging"
+    },
+    "LodgingProperty": {
+      "extensible": true,
+      "owner": "lodging"
+    },
+    "LodgingRoomType": {
+      "extensible": true,
+      "owner": "lodging"
     },
     "LoyaltyAccount": {
       "extensible": true
@@ -320,8 +360,15 @@
     "ProfileUCPMeta": {
       "extensible": true
     },
+    "RateBreakdown": {
+      "owner": "lodging"
+    },
     "RecoverableError": {
       "extensible": true
+    },
+    "Refundability": {
+      "enum_type": true,
+      "owner": "lodging"
     },
     "ServiceBinding": {
       "properties": {
@@ -329,6 +376,9 @@
           "go_type": "json.RawMessage"
         }
       }
+    },
+    "StayPeriod": {
+      "owner": "lodging"
     },
     "ThreeDSChallengeConfig": {
       "extensible": true

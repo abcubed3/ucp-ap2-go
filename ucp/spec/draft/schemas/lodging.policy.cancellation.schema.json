@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ucp.dev/draft/schemas/lodging.policy.cancellation.schema.json",
+  "title": "LodgingCancellationPolicy",
+  "description": "UCP Draft dev.ucp.lodging.policy.cancellation disclosure extension schema snapshot.",
+  "x-ucp-presentation": "disclosure",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/LodgingCancellationPolicy"
+    },
+    {
+      "$ref": "#/$defs/LodgingCancellationPolicyList"
+    }
+  ],
+  "$defs": {
+    "Refundability": {
+      "type": "string",
+      "enum": [
+        "refundable",
+        "partially_refundable",
+        "non_refundable"
+      ],
+      "description": "Tri-state refundability classification; never collapsed to a boolean."
+    },
+    "CancellationPenaltyRule": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "deadline": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "penalty_amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "penalty_nights": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "penalty_percentage_bps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "no_show": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        }
+      }
+    },
+    "LodgingCancellationPolicy": {
+      "type": "object",
+      "additionalProperties": true,
+      "x-ucp-presentation": "disclosure",
+      "required": [
+        "refundability"
+      ],
+      "properties": {
+        "presentation": {
+          "type": "string",
+          "enum": [
+            "disclosure"
+          ]
+        },
+        "applies_to": {
+          "type": "string",
+          "format": "jsonpath"
+        },
+        "refundability": {
+          "$ref": "#/$defs/Refundability"
+        },
+        "free_cancellation_until": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "penalties": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CancellationPenaltyRule"
+          }
+        },
+        "summary": {
+          "type": "string"
+        },
+        "policy_url": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
+    "LodgingCancellationPolicyList": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/LodgingCancellationPolicy"
+      }
+    }
+  }
+}

@@ -58,6 +58,8 @@ type DirectionalTypeOverlay struct {
 type TypeOverlay struct {
 	Extensible *bool                      `json:"extensible,omitempty"`
 	RawJSON    *bool                      `json:"raw_json,omitempty"`
+	EnumType   *bool                      `json:"enum_type,omitempty"`
+	Owner      string                     `json:"owner,omitempty"`
 	Properties map[string]PropertyOverlay `json:"properties,omitempty"`
 }
 
@@ -200,10 +202,12 @@ type schemaNode struct {
 	Defs                 map[string]*schemaNode `json:"$defs,omitempty"`
 	UCPRequest           json.RawMessage        `json:"ucp_request,omitempty"`
 	UCPResponse          json.RawMessage        `json:"ucp_response,omitempty"`
+	UCPPresentation      string                 `json:"x-ucp-presentation,omitempty"`
 	GoType               string                 `json:"x-go-type,omitempty"`
 	GoPointer            bool                   `json:"x-go-pointer,omitempty"`
 	Extensible           bool                   `json:"x-ucp-extensible,omitempty"`
 	RawJSON              bool                   `json:"x-ucp-raw-json,omitempty"`
+	EnumType             bool                   `json:"-"`
 }
 
 type schemaDoc struct {
@@ -464,6 +468,8 @@ func GenerateWithDraftOverlay(specDir, specRoot, draftSpecDir, overlayPath, outD
 		bundle.addDoc(doc)
 	}
 
+	// Load optional draft vertical schemas below after stable defs are resolved.
+
 	defs := make(map[string]*defRecord)
 	addDef := func(defName string, def *schemaNode, doc *schemaDoc, isRoot bool) error {
 		canonBytes, err := json.Marshal(def)
@@ -517,14 +523,18 @@ func GenerateWithDraftOverlay(specDir, specRoot, draftSpecDir, overlayPath, outD
 	}
 
 	// Flatten allOf composition and apply Go overlay hints onto cloned nodes.
+	enumTypes := collectOverlayEnumTypes(overlay)
 	resolvedDefs := make(map[string]*defRecord, len(defs))
 	for _, defName := range slices.Sorted(maps.Keys(defs)) {
 		rec := defs[defName]
-		flattened, err := flattenNode(bundle, rec.doc, rec.node, 0)
+		flattened, err := flattenNode(bundle, rec.doc, rec.node, enumTypes, 0)
 		if err != nil {
 			return fmt.Errorf("resolving %s: %w", defName, err)
 		}
 		applyTypeOverlay(defName, flattened, overlay)
+		if !isObjectSchemaNode(flattened) && !flattened.EnumType {
+			continue
+		}
 		cp := *rec
 		cp.node = flattened
 		resolvedDefs[defName] = &cp
@@ -534,9 +544,9 @@ func GenerateWithDraftOverlay(specDir, specRoot, draftSpecDir, overlayPath, outD
 		return err
 	}
 
-	resolvedDraftDir := resolveDraftSpecDir(draftSpecDir, specRoot)
+	resolvedDraftDir := resolveDraftSpecDir(draftSpecDir, specDir, specRoot)
 	if resolvedDraftDir != "" {
-		if err := loadDraftDefs(resolvedDraftDir, overlay, defs, resolvedDefs); err != nil {
+		if err := loadDraftDefs(resolvedDraftDir, overlay, enumTypes, defs, resolvedDefs); err != nil {
 			return err
 		}
 	}
@@ -548,9 +558,15 @@ func GenerateWithDraftOverlay(specDir, specRoot, draftSpecDir, overlayPath, outD
 	filesMap := make(map[string][]*defRecord)
 	for _, defName := range slices.Sorted(maps.Keys(resolvedDefs)) {
 		rec := resolvedDefs[defName]
-		owner := rec.ownerHint
+		owner := ""
+		if tOv, ok := overlay.Types[rec.name]; ok && strings.TrimSpace(tOv.Owner) != "" {
+			owner = strings.TrimSpace(tOv.Owner)
+		}
 		if owner == "" {
-			owner = chooseOwnerFile(rec, schemaStems)
+			owner = rec.ownerHint
+		}
+		if owner == "" {
+			owner = chooseOwnerFile(rec, schemaStems, overlay)
 		}
 		owner = sanitizeFileBase(owner)
 		filesMap[owner] = append(filesMap[owner], rec)
@@ -569,7 +585,7 @@ func GenerateWithDraftOverlay(specDir, specRoot, draftSpecDir, overlayPath, outD
 		slices.SortFunc(recs, func(a, b *defRecord) int {
 			return strings.Compare(a.name, b.name)
 		})
-		src := renderTypesFile(recs)
+		src := renderTypesFile(recs, enumTypes)
 		formatted, err := formatGo(src)
 		if err != nil {
 			return fmt.Errorf("formatting %s_gen.go: %w\n%s", fileBase, err, src)
@@ -618,6 +634,16 @@ func loadOverlayConfig(specRootFS *os.Root, overlayPath string) (OverlayConfig, 
 	return cfg, nil
 }
 
+func collectOverlayEnumTypes(overlay OverlayConfig) map[string]bool {
+	out := make(map[string]bool)
+	for name, tOv := range overlay.Types {
+		if tOv.EnumType != nil && *tOv.EnumType {
+			out[name] = true
+		}
+	}
+	return out
+}
+
 func applyTypeOverlay(typeName string, node *schemaNode, overlay OverlayConfig) {
 	tOv, ok := overlay.Types[typeName]
 	if !ok || node == nil {
@@ -628,6 +654,9 @@ func applyTypeOverlay(typeName string, node *schemaNode, overlay OverlayConfig) 
 	}
 	if tOv.RawJSON != nil {
 		node.RawJSON = *tOv.RawJSON
+	}
+	if tOv.EnumType != nil {
+		node.EnumType = *tOv.EnumType
 	}
 	for propName, pOv := range tOv.Properties {
 		prop, exists := node.Properties.m[propName]
@@ -650,14 +679,20 @@ func applyTypeOverlay(typeName string, node *schemaNode, overlay OverlayConfig) 
 	}
 }
 
-func resolveDraftSpecDir(explicit, specRoot string) string {
+func resolveDraftSpecDir(explicit, specDir, specRoot string) string {
 	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		if filepath.Clean(trimmed) == filepath.Clean(specDir) {
+			return ""
+		}
 		return trimmed
 	}
 	if strings.TrimSpace(specRoot) == "" {
 		return ""
 	}
-	candidate := filepath.Join(specRoot, "draft")
+	candidate := filepath.Join(filepath.Clean(specRoot), "draft")
+	if filepath.Clean(specDir) == candidate {
+		return ""
+	}
 	if info, err := os.Stat(filepath.Join(candidate, "lock.json")); err == nil && !info.IsDir() {
 		return candidate
 	}
@@ -674,7 +709,7 @@ func draftOwnerFile(stem string) string {
 	return prefix
 }
 
-func loadDraftDefs(draftSpecDir string, overlay OverlayConfig, stableDefs, resolvedDefs map[string]*defRecord) error {
+func loadDraftDefs(draftSpecDir string, overlay OverlayConfig, enumTypes map[string]bool, stableDefs, resolvedDefs map[string]*defRecord) error {
 	rootFS, err := os.OpenRoot(draftSpecDir)
 	if err != nil {
 		return fmt.Errorf("opening draft spec dir %s: %w", draftSpecDir, err)
@@ -801,11 +836,14 @@ func loadDraftDefs(draftSpecDir string, overlay OverlayConfig, stableDefs, resol
 
 	for _, defName := range slices.Sorted(maps.Keys(draftDefs)) {
 		rec := draftDefs[defName]
-		flattened, err := flattenNode(draftBundle, rec.doc, rec.node, 0)
+		flattened, err := flattenNode(draftBundle, rec.doc, rec.node, enumTypes, 0)
 		if err != nil {
 			return fmt.Errorf("resolving draft %s: %w", defName, err)
 		}
 		applyTypeOverlay(defName, flattened, overlay)
+		if !isObjectSchemaNode(flattened) && !flattened.EnumType {
+			continue
+		}
 		cp := *rec
 		cp.node = flattened
 		resolvedDefs[defName] = &cp
@@ -853,7 +891,7 @@ func cloneNode(n *schemaNode) *schemaNode {
 	return &cp
 }
 
-func flattenNode(bundle *bundleIndex, doc *schemaDoc, n *schemaNode, depth int) (*schemaNode, error) {
+func flattenNode(bundle *bundleIndex, doc *schemaDoc, n *schemaNode, enumTypes map[string]bool, depth int) (*schemaNode, error) {
 	if n == nil {
 		return nil, nil
 	}
@@ -862,7 +900,7 @@ func flattenNode(bundle *bundleIndex, doc *schemaDoc, n *schemaNode, depth int) 
 	}
 	out := cloneNode(n)
 	if len(out.AllOf) == 0 {
-		if err := normalizeExternalRefs(bundle, doc, out); err != nil {
+		if err := normalizeExternalRefs(bundle, doc, out, enumTypes); err != nil {
 			return nil, err
 		}
 		return out, nil
@@ -873,8 +911,10 @@ func flattenNode(bundle *bundleIndex, doc *schemaDoc, n *schemaNode, depth int) 
 		Description:          out.Description,
 		Type:                 out.Type,
 		AdditionalProperties: out.AdditionalProperties,
+		UCPPresentation:      out.UCPPresentation,
 		Extensible:           out.Extensible,
 		RawJSON:              out.RawJSON,
+		EnumType:             out.EnumType,
 		GoType:               out.GoType,
 		GoPointer:            out.GoPointer,
 		Properties:           orderedProps{m: make(map[string]*schemaNode)},
@@ -889,23 +929,26 @@ func flattenNode(bundle *bundleIndex, doc *schemaDoc, n *schemaNode, depth int) 
 			if err != nil {
 				return err
 			}
-			flatTarget, err := flattenNode(bundle, targetDoc, targetNode, depth+1)
+			flatTarget, err := flattenNode(bundle, targetDoc, targetNode, enumTypes, depth+1)
 			if err != nil {
 				return err
 			}
-			if err := normalizeExternalRefs(bundle, targetDoc, flatTarget); err != nil {
+			if err := normalizeExternalRefs(bundle, targetDoc, flatTarget, enumTypes); err != nil {
 				return err
 			}
 			branch = flatTarget
 		} else if len(branch.AllOf) > 0 {
 			var err error
-			branch, err = flattenNode(bundle, branchDoc, branch, depth+1)
+			branch, err = flattenNode(bundle, branchDoc, branch, enumTypes, depth+1)
 			if err != nil {
 				return err
 			}
 		}
 		if merged.Type.primary() == "" && branch.Type.primary() != "" {
 			merged.Type = branch.Type
+		}
+		if merged.UCPPresentation == "" && branch.UCPPresentation != "" {
+			merged.UCPPresentation = branch.UCPPresentation
 		}
 		if branch.Extensible {
 			merged.Extensible = true
@@ -921,7 +964,7 @@ func flattenNode(bundle *bundleIndex, doc *schemaDoc, n *schemaNode, depth int) 
 		}
 		for _, propName := range branch.Properties.order {
 			prop := cloneNode(branch.Properties.m[propName])
-			if err := normalizeExternalRefs(bundle, branchDoc, prop); err != nil {
+			if err := normalizeExternalRefs(bundle, branchDoc, prop, enumTypes); err != nil {
 				return err
 			}
 			if _, exists := merged.Properties.m[propName]; !exists {
@@ -946,7 +989,7 @@ func flattenNode(bundle *bundleIndex, doc *schemaDoc, n *schemaNode, depth int) 
 	}
 	for _, propName := range out.Properties.order {
 		prop := cloneNode(out.Properties.m[propName])
-		if err := normalizeExternalRefs(bundle, doc, prop); err != nil {
+		if err := normalizeExternalRefs(bundle, doc, prop, enumTypes); err != nil {
 			return nil, err
 		}
 		if _, exists := merged.Properties.m[propName]; !exists {
@@ -957,7 +1000,7 @@ func flattenNode(bundle *bundleIndex, doc *schemaDoc, n *schemaNode, depth int) 
 	return merged, nil
 }
 
-func normalizeExternalRefs(bundle *bundleIndex, doc *schemaDoc, n *schemaNode) error {
+func normalizeExternalRefs(bundle *bundleIndex, doc *schemaDoc, n *schemaNode, enumTypes map[string]bool) error {
 	if n == nil {
 		return nil
 	}
@@ -966,9 +1009,9 @@ func normalizeExternalRefs(bundle *bundleIndex, doc *schemaDoc, n *schemaNode) e
 		if err != nil {
 			return err
 		}
-		if targetNode != nil && !isObjectSchemaNode(targetNode) && targetNode.Ref == "" {
+		if targetNode != nil && !isObjectSchemaNode(targetNode) && !enumTypes[name] && targetNode.Ref == "" {
 			inlined := cloneNode(targetNode)
-			if err := normalizeExternalRefs(bundle, targetDoc, inlined); err != nil {
+			if err := normalizeExternalRefs(bundle, targetDoc, inlined, enumTypes); err != nil {
 				return err
 			}
 			inlined.GoType = cmp.Or(n.GoType, inlined.GoType)
@@ -981,12 +1024,12 @@ func normalizeExternalRefs(bundle *bundleIndex, doc *schemaDoc, n *schemaNode) e
 	}
 	for _, propName := range n.Properties.order {
 		prop := n.Properties.m[propName]
-		if err := normalizeExternalRefs(bundle, doc, prop); err != nil {
+		if err := normalizeExternalRefs(bundle, doc, prop, enumTypes); err != nil {
 			return err
 		}
 	}
 	if n.Items != nil {
-		if err := normalizeExternalRefs(bundle, doc, n.Items); err != nil {
+		if err := normalizeExternalRefs(bundle, doc, n.Items, enumTypes); err != nil {
 			return err
 		}
 	}
@@ -995,7 +1038,7 @@ func normalizeExternalRefs(bundle *bundleIndex, doc *schemaDoc, n *schemaNode) e
 		if len(trimmed) > 0 && trimmed[0] == '{' {
 			var sub schemaNode
 			if err := json.Unmarshal(trimmed, &sub); err == nil && (sub.Ref != "" || (sub.Items != nil && sub.Items.Ref != "")) {
-				if err := normalizeExternalRefs(bundle, doc, &sub); err != nil {
+				if err := normalizeExternalRefs(bundle, doc, &sub, enumTypes); err != nil {
 					return err
 				}
 				if b, mErr := json.Marshal(&sub); mErr == nil {
@@ -1005,12 +1048,12 @@ func normalizeExternalRefs(bundle *bundleIndex, doc *schemaDoc, n *schemaNode) e
 		}
 	}
 	for _, sub := range n.OneOf {
-		if err := normalizeExternalRefs(bundle, doc, sub); err != nil {
+		if err := normalizeExternalRefs(bundle, doc, sub, enumTypes); err != nil {
 			return err
 		}
 	}
 	for _, sub := range n.AnyOf {
-		if err := normalizeExternalRefs(bundle, doc, sub); err != nil {
+		if err := normalizeExternalRefs(bundle, doc, sub, enumTypes); err != nil {
 			return err
 		}
 	}
@@ -1018,14 +1061,20 @@ func normalizeExternalRefs(bundle *bundleIndex, doc *schemaDoc, n *schemaNode) e
 }
 
 func sanitizeFileBase(owner string) string {
-	clean := strings.NewReplacer("/", "_", "-", "_").Replace(strings.TrimSpace(owner))
+	clean := strings.NewReplacer("/", "_", "-", "_", ".", "_").Replace(strings.TrimSpace(owner))
 	if clean == "" {
 		return "common"
 	}
 	return clean
 }
 
-func chooseOwnerFile(rec *defRecord, stems []string) string {
+func chooseOwnerFile(rec *defRecord, stems []string, overlay OverlayConfig) string {
+	if tOv, ok := overlay.Types[rec.name]; ok && strings.TrimSpace(tOv.Owner) != "" {
+		return strings.TrimSpace(tOv.Owner)
+	}
+	if prefix, ok := sharedDottedVerticalPrefix(rec.files); ok {
+		return prefix
+	}
 	if len(rec.files) == 1 {
 		return rec.files[0]
 	}
@@ -1039,6 +1088,29 @@ func chooseOwnerFile(rec *defRecord, stems []string) string {
 		}
 	}
 	return "common"
+}
+
+func sharedDottedVerticalPrefix(files []string) (string, bool) {
+	if len(files) == 0 {
+		return "", false
+	}
+	prefix := ""
+	hasDotted := false
+	for _, f := range files {
+		head, _, dotted := strings.Cut(f, ".")
+		if dotted {
+			hasDotted = true
+		}
+		if prefix == "" {
+			prefix = head
+		} else if prefix != head {
+			return "", false
+		}
+	}
+	if !hasDotted || prefix == "" {
+		return "", false
+	}
+	return prefix, true
 }
 
 func formatGo(src string) ([]byte, error) {
@@ -1066,6 +1138,9 @@ func discoverSpecVersions(specRoot, fallbackVersion string) []string {
 		if !entry.IsDir() || entry.Name() == "draft" {
 			continue
 		}
+		if entry.Name() == "draft" && fallbackVersion != "draft" {
+			continue
+		}
 		raw, err := rootFS.ReadFile(filepath.Join(entry.Name(), "lock.json"))
 		if err != nil {
 			continue
@@ -1074,7 +1149,10 @@ func discoverSpecVersions(specRoot, fallbackVersion string) []string {
 		if err := json.Unmarshal(raw, &sub); err != nil {
 			continue
 		}
-		if sub.Version != "" && sub.Version != "draft" && (sub.Spec == "" || sub.Spec == "UCP") {
+		if sub.Version == "draft" && fallbackVersion != "draft" {
+			continue
+		}
+		if sub.Version != "" && (sub.Spec == "" || sub.Spec == "UCP") {
 			versions[sub.Version] = struct{}{}
 		}
 	}
@@ -1115,13 +1193,17 @@ func (it *importTracker) sorted() []string {
 	return slices.Sorted(maps.Keys(it.used))
 }
 
-func renderTypesFile(recs []*defRecord) string {
+func renderTypesFile(recs []*defRecord, enumTypes map[string]bool) string {
 	imps := newImportTracker()
 	var patterns strings.Builder
 	var body strings.Builder
 
 	for _, rec := range recs {
-		renderStruct(&body, &patterns, imps, rec.name, rec.node)
+		if rec.node.EnumType {
+			renderEnumType(&body, imps, rec.name, rec.node)
+		} else {
+			renderStruct(&body, &patterns, imps, rec.name, rec.node, enumTypes)
+		}
 		body.WriteByte('\n')
 	}
 
@@ -1143,7 +1225,47 @@ func renderTypesFile(recs []*defRecord) string {
 	return out.String()
 }
 
-func renderStruct(body, patterns *strings.Builder, imps *importTracker, name string, s *schemaNode) {
+func renderEnumType(body *strings.Builder, imps *importTracker, name string, s *schemaNode) {
+	strEnums := stringEnumValues(s.Enum)
+	imps.add("errors")
+	imps.add("fmt")
+
+	fmt.Fprintf(body, "// %s represents the UCP %s enum type.\n", name, name)
+	fmt.Fprintf(body, "type %s string\n\n", name)
+	if len(strEnums) > 0 {
+		fmt.Fprintf(body, "// Allowed values for [%s].\n", name)
+		body.WriteString("const (\n")
+		for _, ev := range strEnums {
+			constName := name + goIdentifier(ev)
+			fmt.Fprintf(body, "\t%s %s = %q\n", constName, name, ev)
+		}
+		body.WriteString(")\n\n")
+	}
+	fmt.Fprintf(body, "// Valid reports whether v is a recognized [%s] value.\n", name)
+	fmt.Fprintf(body, "func (v %s) Valid() bool {\n", name)
+	if len(strEnums) > 0 {
+		body.WriteString("\tswitch v {\n\tcase ")
+		for i, ev := range strEnums {
+			if i > 0 {
+				body.WriteString(", ")
+			}
+			body.WriteString(name + goIdentifier(ev))
+		}
+		body.WriteString(":\n\t\treturn true\n\tdefault:\n\t\treturn false\n\t}\n")
+	} else {
+		body.WriteString("\treturn v != \"\"\n")
+	}
+	body.WriteString("}\n\n")
+
+	fmt.Fprintf(body, "// Validate checks schema constraints on [%s].\n", name)
+	fmt.Fprintf(body, "func (v %s) Validate() error {\n", name)
+	fmt.Fprintf(body, "\tif v == \"\" {\n\t\treturn errors.New(%q)\n\t}\n", name+": required")
+	fmt.Fprintf(body, "\tif !v.Valid() {\n\t\treturn fmt.Errorf(%q, string(v))\n\t}\n", name+": invalid enum value %q")
+	body.WriteString("\treturn nil\n")
+	body.WriteString("}\n")
+}
+
+func renderStruct(body, patterns *strings.Builder, imps *importTracker, name string, s *schemaNode, enumTypes map[string]bool) {
 	reqSet := make(map[string]bool, len(s.Required))
 	for _, r := range s.Required {
 		reqSet[r] = true
@@ -1155,7 +1277,7 @@ func renderStruct(body, patterns *strings.Builder, imps *importTracker, name str
 		prop := s.Properties.m[propName]
 		req := reqSet[propName]
 		goName := goIdentifier(propName)
-		goType := resolveGoType(imps, prop, req)
+		goType := resolveGoType(imps, prop, req, enumTypes)
 		tag := propName
 		if !req {
 			tag += ",omitzero"
@@ -1171,6 +1293,10 @@ func renderStruct(body, patterns *strings.Builder, imps *importTracker, name str
 	}
 	body.WriteString("}\n\n")
 
+	if s.UCPPresentation != "" {
+		fmt.Fprintf(body, "// SchemaPresentation returns the UCP x-ucp-presentation hint declared by the schema for %s.\n", name)
+		fmt.Fprintf(body, "func (%s) SchemaPresentation() string {\n\treturn %q\n}\n\n", name, s.UCPPresentation)
+	}
 	if s.Extensible {
 		renderExtensibleMethods(body, imps, name, s)
 	} else if s.RawJSON {
@@ -1179,7 +1305,7 @@ func renderStruct(body, patterns *strings.Builder, imps *importTracker, name str
 	if s.RawJSON {
 		renderRawJSONAccessors(body, imps, name)
 	}
-	renderValidateMethod(body, patterns, imps, name, s, reqSet)
+	renderValidateMethod(body, patterns, imps, name, s, reqSet, enumTypes)
 }
 
 func renderExtensibleMethods(body *strings.Builder, imps *importTracker, name string, s *schemaNode) {
@@ -1287,7 +1413,7 @@ func renderRawJSONAccessors(body *strings.Builder, imps *importTracker, name str
 	body.WriteString("}\n\n")
 }
 
-func renderValidateMethod(body, patterns *strings.Builder, imps *importTracker, name string, s *schemaNode, reqSet map[string]bool) {
+func renderValidateMethod(body, patterns *strings.Builder, imps *importTracker, name string, s *schemaNode, reqSet map[string]bool, enumTypes map[string]bool) {
 	imps.add("errors")
 	fmt.Fprintf(body, "// Validate checks schema constraints on %s.\n", name)
 	fmt.Fprintf(body, "func (v *%s) Validate() error {\n", name)
@@ -1298,7 +1424,7 @@ func renderValidateMethod(body, patterns *strings.Builder, imps *importTracker, 
 		prop := s.Properties.m[propName]
 		req := reqSet[propName]
 		goName := goIdentifier(propName)
-		renderFieldValidation(body, patterns, imps, name, goName, propName, prop, req)
+		renderFieldValidation(body, patterns, imps, name, goName, propName, prop, req, enumTypes)
 	}
 	if s.Extensible {
 		body.WriteString("\tif err := validateKnownExtensions(v.Extensions); err != nil {\n\t\terrs = append(errs, err)\n\t}\n")
@@ -1326,20 +1452,34 @@ func unwrapNullableUnion(prop *schemaNode) (*schemaNode, bool) {
 	return nil, false
 }
 
-func renderFieldValidation(body, patterns *strings.Builder, imps *importTracker, structName, goName, jsonName string, prop *schemaNode, req bool) {
+func renderFieldValidation(body, patterns *strings.Builder, imps *importTracker, structName, goName, jsonName string, prop *schemaNode, req bool, enumTypes map[string]bool) {
 	if prop.GoType != "" {
 		return
 	}
 	if inner, isNullUnion := unwrapNullableUnion(prop); isNullUnion {
 		cp := cloneNode(inner)
 		cp.GoPointer = true
-		renderFieldValidation(body, patterns, imps, structName, goName, jsonName, cp, false)
+		renderFieldValidation(body, patterns, imps, structName, goName, jsonName, cp, false, enumTypes)
 		return
 	}
 	if len(prop.OneOf) > 0 || len(prop.AnyOf) > 0 {
 		return
 	}
 	if prop.Ref != "" {
+		target := strings.TrimPrefix(prop.Ref, "#/$defs/")
+		if enumTypes[target] {
+			imps.add("fmt")
+			isPtr := prop.GoPointer || prop.Type.nullable()
+			switch {
+			case isPtr:
+				fmt.Fprintf(body, "\tif v.%s != nil {\n\t\tif err := v.%s.Validate(); err != nil {\n\t\t\terrs = append(errs, fmt.Errorf(%q, err))\n\t\t}\n\t}\n", goName, goName, jsonName+": %w")
+			case req:
+				fmt.Fprintf(body, "\tif err := v.%s.Validate(); err != nil {\n\t\terrs = append(errs, fmt.Errorf(%q, err))\n\t}\n", goName, jsonName+": %w")
+			default:
+				fmt.Fprintf(body, "\tif v.%s != \"\" {\n\t\tif err := v.%s.Validate(); err != nil {\n\t\t\terrs = append(errs, fmt.Errorf(%q, err))\n\t\t}\n\t}\n", goName, goName, jsonName+": %w")
+			}
+			return
+		}
 		if req && !prop.GoPointer {
 			imps.add("fmt")
 			fmt.Fprintf(body, "\tif err := v.%s.Validate(); err != nil {\n\t\terrs = append(errs, fmt.Errorf(%q, err))\n\t}\n", goName, jsonName+": %w")
@@ -1628,9 +1768,22 @@ func renderSliceItemValidation(body *strings.Builder, imps *importTracker, goNam
 		}
 		body.WriteString("\t}\n")
 	}
+	if item.Type.primary() == "integer" && (item.Minimum != nil || item.Maximum != nil) {
+		imps.add("fmt")
+		fmt.Fprintf(body, "\tfor i, elem := range v.%s {\n", goName)
+		if item.Minimum != nil {
+			minVal := int64(*item.Minimum)
+			fmt.Fprintf(body, "\t\tif elem < %d {\n\t\t\terrs = append(errs, fmt.Errorf(%q, i, %d))\n\t\t}\n", minVal, jsonName+"[%d]: minimum is %d", minVal)
+		}
+		if item.Maximum != nil {
+			maxVal := int64(*item.Maximum)
+			fmt.Fprintf(body, "\t\tif elem > %d {\n\t\t\terrs = append(errs, fmt.Errorf(%q, i, %d))\n\t\t}\n", maxVal, jsonName+"[%d]: maximum is %d", maxVal)
+		}
+		body.WriteString("\t}\n")
+	}
 }
 
-func resolveGoType(imps *importTracker, prop *schemaNode, req bool) string {
+func resolveGoType(imps *importTracker, prop *schemaNode, req bool, enumTypes map[string]bool) string {
 	if prop.GoType != "" {
 		if strings.Contains(prop.GoType, "json.") {
 			imps.add("encoding/json")
@@ -1640,7 +1793,7 @@ func resolveGoType(imps *importTracker, prop *schemaNode, req bool) string {
 	if inner, isNullUnion := unwrapNullableUnion(prop); isNullUnion {
 		cp := cloneNode(inner)
 		cp.GoPointer = true
-		return resolveGoType(imps, cp, false)
+		return resolveGoType(imps, cp, false, enumTypes)
 	}
 	if len(prop.OneOf) > 0 || len(prop.AnyOf) > 0 {
 		imps.add("encoding/json")
@@ -1648,6 +1801,12 @@ func resolveGoType(imps *importTracker, prop *schemaNode, req bool) string {
 	}
 	if prop.Ref != "" {
 		target := strings.TrimPrefix(prop.Ref, "#/$defs/")
+		if enumTypes[target] {
+			if prop.GoPointer || prop.Type.nullable() {
+				return "*" + target
+			}
+			return target
+		}
 		if req && !prop.GoPointer {
 			return target
 		}
@@ -1679,13 +1838,13 @@ func resolveGoType(imps *importTracker, prop *schemaNode, req bool) string {
 		if prop.Items == nil {
 			return "[]any"
 		}
-		return "[]" + resolveArrayItemType(imps, prop.Items)
+		return "[]" + resolveArrayItemType(imps, prop.Items, enumTypes)
 	case "object":
 		if valSchema, ok := mapValueSchema(prop); ok {
 			if valSchema.Ref != "" {
 				return "map[string]" + strings.TrimPrefix(valSchema.Ref, "#/$defs/")
 			}
-			return "map[string]" + resolveGoType(imps, valSchema, true)
+			return "map[string]" + resolveGoType(imps, valSchema, true, enumTypes)
 		}
 		return "map[string]any"
 	default:
@@ -1693,11 +1852,11 @@ func resolveGoType(imps *importTracker, prop *schemaNode, req bool) string {
 	}
 }
 
-func resolveArrayItemType(imps *importTracker, item *schemaNode) string {
+func resolveArrayItemType(imps *importTracker, item *schemaNode, enumTypes map[string]bool) string {
 	if item.Ref != "" {
 		return strings.TrimPrefix(item.Ref, "#/$defs/")
 	}
-	return resolveGoType(imps, item, true)
+	return resolveGoType(imps, item, true, enumTypes)
 }
 
 func mapValueSchema(prop *schemaNode) (*schemaNode, bool) {
