@@ -502,8 +502,7 @@ func TestMTLSLiveCertAndCARotation(t *testing.T) {
 		resp, err := client.Get("https://merchant.example/ucp")
 		if err != nil {
 			_ = cliConn.Close()
-			<-srvErrCh
-			return err
+			return errors.Join(err, <-srvErrCh)
 		}
 		_, _ = io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
