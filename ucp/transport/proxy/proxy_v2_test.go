@@ -29,12 +29,12 @@ type rtFunc func(*http.Request) (*http.Response, error)
 
 func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-type p15CheckoutSvc struct {
+type checkoutSvc struct {
 	gotReqID string
 	gotReq   *schema.CreateCheckoutRequest
 }
 
-func (s *p15CheckoutSvc) CreateCheckout(ctx context.Context, req *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
+func (s *checkoutSvc) CreateCheckout(ctx context.Context, req *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
 	s.gotReqID = transport.RequestIDFromContext(ctx)
 	s.gotReq = req
 	return &schema.Checkout{
@@ -54,19 +54,19 @@ func (s *p15CheckoutSvc) CreateCheckout(ctx context.Context, req *schema.CreateC
 	}, nil
 }
 
-func (s *p15CheckoutSvc) GetCheckout(context.Context, string) (*schema.Checkout, error) {
+func (s *checkoutSvc) GetCheckout(context.Context, string) (*schema.Checkout, error) {
 	return nil, transport.ErrNotFound
 }
 
-func (s *p15CheckoutSvc) UpdateCheckout(context.Context, string, *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
+func (s *checkoutSvc) UpdateCheckout(context.Context, string, *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
 	return nil, transport.ErrNotFound
 }
 
-func (s *p15CheckoutSvc) CompleteCheckout(context.Context, string, *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+func (s *checkoutSvc) CompleteCheckout(context.Context, string, *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
 	return nil, transport.ErrNotFound
 }
 
-func (s *p15CheckoutSvc) CancelCheckout(context.Context, string) (*schema.Checkout, error) {
+func (s *checkoutSvc) CancelCheckout(context.Context, string) (*schema.Checkout, error) {
 	return nil, transport.ErrNotFound
 }
 
@@ -95,7 +95,7 @@ func TestProxyResponseSigningAfterAP2AndLegacyDownconvert(t *testing.T) {
 	}
 
 	// Canonical 2026-08-25 upstream REST service (completely unaware of 2026-01-11!).
-	upstreamSvc := &p15CheckoutSvc{}
+	upstreamSvc := &checkoutSvc{}
 	profCanonical, err := transport.BuildMerchantProfile(
 		"https://backend.example",
 		schema.SpecVersion,

@@ -20,12 +20,12 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
 )
 
-type plan15CheckoutSvc struct {
+type CheckoutSvc struct {
 	lastReqID string
 	lastReq   *schema.CreateCheckoutRequest
 }
 
-func (s *plan15CheckoutSvc) CreateCheckout(ctx context.Context, req *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
+func (s *CheckoutSvc) CreateCheckout(ctx context.Context, req *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
 	s.lastReqID = transport.RequestIDFromContext(ctx)
 	s.lastReq = req
 	item := schema.ItemRef{ID: "sku_1", Title: "Widget", Price: 1500}
@@ -54,19 +54,19 @@ func (s *plan15CheckoutSvc) CreateCheckout(ctx context.Context, req *schema.Crea
 	}, nil
 }
 
-func (s *plan15CheckoutSvc) GetCheckout(context.Context, string) (*schema.Checkout, error) {
+func (s *CheckoutSvc) GetCheckout(context.Context, string) (*schema.Checkout, error) {
 	return nil, transport.ErrNotFound
 }
 
-func (s *plan15CheckoutSvc) UpdateCheckout(context.Context, string, *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
+func (s *CheckoutSvc) UpdateCheckout(context.Context, string, *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
 	return nil, transport.ErrNotFound
 }
 
-func (s *plan15CheckoutSvc) CompleteCheckout(context.Context, string, *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+func (s *CheckoutSvc) CompleteCheckout(context.Context, string, *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
 	return nil, transport.ErrNotFound
 }
 
-func (s *plan15CheckoutSvc) CancelCheckout(context.Context, string) (*schema.Checkout, error) {
+func (s *CheckoutSvc) CancelCheckout(context.Context, string) (*schema.Checkout, error) {
 	return nil, transport.ErrNotFound
 }
 
@@ -78,7 +78,7 @@ func TestRESTResponseSigningRequestIDAndLegacyCodecs(t *testing.T) {
 	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	svc := &plan15CheckoutSvc{}
+	svc := &CheckoutSvc{}
 	profCanonical, err := transport.BuildMerchantProfile(
 		"https://shop.example",
 		schema.SpecVersion,

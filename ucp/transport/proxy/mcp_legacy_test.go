@@ -35,7 +35,7 @@ func TestMCPProxyLegacyCodecTranslation(t *testing.T) {
 	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	upstreamSvc := &p15CheckoutSvc{}
+	upstreamSvc := &checkoutSvc{}
 	profCanonical, err := transport.BuildMerchantProfile(
 		"https://upstream.example",
 		schema.SpecVersion,
