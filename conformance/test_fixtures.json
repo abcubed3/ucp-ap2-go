@@ -1,0 +1,31 @@
+{
+  "test_fixtures": {
+    "valid_item": {
+      "sku": "sku_espresso",
+      "expected_price": 18.5,
+      "quantity": 1
+    },
+    "valid_discount_code": "SAVE10",
+    "expected_discount_percentage": 10.0,
+    "valid_discount_code_2": "COFFEE20",
+    "expected_discount_percentage_2": 20.0,
+    "valid_fixed_discount_code": "SAVE500",
+    "expected_fixed_discount_reduction": 5.0,
+    "order_update_request": {
+      "method": "POST",
+      "url": "/testing/simulate-shipping/{order_id}",
+      "headers": {
+        "Simulation-Secret": "{simulation_secret}"
+      }
+    }
+  },
+  "shipping_locations": {
+    "domestic_destination": {
+      "street": "100 Mercer St",
+      "city": "New York",
+      "state": "NY",
+      "postal_code": "10012",
+      "country": "US"
+    }
+  }
+}

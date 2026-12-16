@@ -1,0 +1,66 @@
+{
+  "ucp_version": "2026-08-25",
+  "required_capabilities": [
+    "dev.ucp.shopping.checkout",
+    "dev.ucp.shopping.cart",
+    "dev.ucp.shopping.catalog",
+    "dev.ucp.shopping.catalog.search",
+    "dev.ucp.shopping.catalog.lookup",
+    "dev.ucp.shopping.order",
+    "dev.ucp.shopping.discount"
+  ],
+  "currency": "USD",
+  "allow_unreachable_urls": [
+    "example.com/ucp/",
+    "ucp.dev/2026-08-25/"
+  ],
+  "items": [
+    {
+      "id": "sku_espresso",
+      "title": "Single Origin Espresso",
+      "price": 1850
+    },
+    {
+      "id": "sku_matcha",
+      "title": "Ceremonial Matcha Tin",
+      "price": 2400
+    },
+    {
+      "id": "sku_mug",
+      "title": "Ceramic Pour-Over Mug",
+      "price": 3200
+    },
+    {
+      "id": "sku_grinder",
+      "title": "Precision Burr Grinder",
+      "price": 12000
+    },
+    {
+      "id": "sku_filters",
+      "title": "Unbleached Paper Filters",
+      "price": 850
+    }
+  ],
+  "out_of_stock_item": {
+    "id": "sku_out_of_stock",
+    "title": "Seasonal Reserve Espresso (Out of Stock)"
+  },
+  "non_existent_item": {
+    "id": "sku_non_existent",
+    "title": "Non-Existent Item"
+  },
+  "catalog": {
+    "search_query": "Espresso",
+    "max_lookup_ids": 100
+  },
+  "locations": [
+    {
+      "id": "loc_nyc",
+      "name": "Manhattan SoHo Flagship"
+    },
+    {
+      "id": "loc_sf",
+      "name": "San Francisco Mission Roastery"
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+id,customer_id,street_address,city,state,postal_code,country
+addr_1,customer_1,100 Mercer St,New York,NY,10012,US
+addr_2,customer_1,742 Valencia St,San Francisco,CA,94110,US
+addr_3,customer_2,620 Mateo St,Los Angeles,CA,90021,US

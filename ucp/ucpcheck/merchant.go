@@ -33,6 +33,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/a2a"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
+	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
 )
 
 const (
@@ -108,6 +109,8 @@ type serverOptions struct {
 	identityEnabled       bool
 	identityOpts          IdentityLinkingOptions
 	permalinkEnabled      bool
+	simulationSecret      string
+	webhookHTTPClient     *http.Client
 }
 
 // WithBaseURL overrides the merchant base URL advertised in /.well-known/ucp
@@ -370,6 +373,31 @@ func NewServer(opts ...Option) (*Server, error) {
 		handlers.Checkout = wrappedCheckout
 	}
 
+	var sim *conformanceSimulation
+	if cfg.simulationSecret != "" {
+		senderOpts := []webhooks.SenderOption{
+			webhooks.WithSigner(cfg.signingKeyID, cachedSigner),
+			webhooks.WithMerchantProfileURL(cfg.baseURL + "/.well-known/ucp"),
+			webhooks.WithAllowInsecureLoopback(cfg.allowInsecureLoopback),
+			webhooks.WithClock(cfg.clock),
+			webhooks.WithTelemetryHook(cfg.hook),
+		}
+		if cfg.webhookHTTPClient != nil {
+			senderOpts = append(senderOpts, webhooks.WithHTTPClient(cfg.webhookHTTPClient))
+		}
+		sender, err := webhooks.NewSender(senderOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("ucpcheck: wiring conformance webhook sender: %w", err)
+		}
+		sim = newConformanceSimulation(cfg.simulationSecret, merchant, sender, cfg.allowInsecureLoopback)
+		if handlers.Checkout != nil {
+			handlers.Checkout = &simulationCheckoutService{
+				next: handlers.Checkout,
+				sim:  sim,
+			}
+		}
+	}
+
 	var (
 		oauthMeta     *identity.AuthorizationServerMetadata
 		mockVerifier  *memoryTokenVerifier
@@ -525,6 +553,9 @@ func NewServer(opts ...Option) (*Server, error) {
 	s.mux.Handle("/ucp/", restHandler)
 	s.mux.Handle("/mcp", mcpHandler)
 	s.mux.Handle("/a2a", a2aHandler)
+	if sim != nil {
+		s.mux.HandleFunc("POST /testing/simulate-shipping/{id}", sim.handleSimulateShipping)
+	}
 	return s, nil
 }
 

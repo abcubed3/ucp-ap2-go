@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
-"""Bidirectional UCP 2026-08-25 conformance interop server and client.
+"""RFC 9421 + MCP signed-request interop tool for UCP 2026-08-25.
+
+Upstream Universal-Commerce-Protocol/conformance (pytest/ucp-conformance) and
+Universal-Commerce-Protocol/samples (Flower Shop FastAPI server) exercise the
+protocol lifecycle and schema conformance, while upstream conformance does not
+yet sign requests with RFC 9421 ecdsa-p256-sha256 + UCP-Agent. This tool
+complements them with signed-request cryptographic interop checks:
 
 Subcommands:
   server --port <port> --spec-dir <dir>
       Validates pinned upstream UCP 2026-08-25 schemas/services in --spec-dir,
-      then serves /.well-known/ucp, POST /ucp/catalog/search, and POST /mcp.
+      then serves a minimal RFC 9421 + MCP signed-request verifier for Go
+      clients and proxies.
 
   client
-      Exercises discovery, direct & proxied REST, and direct & proxied MCP
-      against the Go ucpcheck server + ucp/transport/proxy endpoints using
-      RFC 9421 ecdsa-p256-sha256 + RFC 9530 Content-Digest request signing.
+      Exercises RFC 9421 ecdsa-p256-sha256 + RFC 9530 Content-Digest + UCP-Agent
+      signed requests against Go ucpcheck.Server and ucp/transport/proxy across:
+        - Discovery (/.well-known/ucp)
+        - Direct & Proxied REST (catalog search, cart, checkout create/update/complete, get order)
+        - Direct & Proxied MCP (initialize, tools/list, tools/call search_catalog)
 """
 
 from __future__ import annotations
@@ -27,6 +36,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -115,7 +125,7 @@ def sign_request(
     out_headers = dict(headers)
     lowered = {k.lower(): v.strip() for k, v in out_headers.items()}
 
-    if body or method.upper() == "POST":
+    if body or method.upper() in ("POST", "PUT", "PATCH"):
         cd = compute_content_digest(body)
         out_headers["Content-Digest"] = cd
         lowered["content-digest"] = cd
@@ -127,6 +137,8 @@ def sign_request(
         components.append("content-digest")
     if "ucp-agent" in lowered:
         components.append("ucp-agent")
+    if "idempotency-key" in lowered:
+        components.append("idempotency-key")
 
     created = int(time.time())
     sig_params = (
@@ -299,7 +311,6 @@ def run_server(port: int, spec_dir: Path) -> None:
 
     server_priv = ec.generate_private_key(ec.SECP256R1())
     server_jwk = public_key_to_jwk(server_priv.public_key(), "py-upstream-k1")
-
     agent_pub_path = os.environ.get("UCP_AGENT_PUB_JWK_FILE", "").strip()
 
     def load_agent_pub() -> tuple[ec.EllipticCurvePublicKey | None, str | None]:
@@ -366,27 +377,6 @@ def run_server(port: int, spec_dir: Path) -> None:
                                 "schema": f"https://ucp.dev/{UCP_VERSION}/schemas/catalog.schema.json",
                             }
                         ],
-                        "dev.ucp.shopping.checkout": [
-                            {
-                                "version": UCP_VERSION,
-                                "spec": f"https://ucp.dev/{UCP_VERSION}/specification/checkout",
-                                "schema": f"https://ucp.dev/{UCP_VERSION}/schemas/checkout.schema.json",
-                            }
-                        ],
-                        "dev.ucp.shopping.cart": [
-                            {
-                                "version": UCP_VERSION,
-                                "spec": f"https://ucp.dev/{UCP_VERSION}/specification/cart",
-                                "schema": f"https://ucp.dev/{UCP_VERSION}/schemas/cart.schema.json",
-                            }
-                        ],
-                        "dev.ucp.shopping.order": [
-                            {
-                                "version": UCP_VERSION,
-                                "spec": f"https://ucp.dev/{UCP_VERSION}/specification/order",
-                                "schema": f"https://ucp.dev/{UCP_VERSION}/schemas/order.schema.json",
-                            }
-                        ],
                     },
                     "payment_handlers": {},
                 },
@@ -424,10 +414,9 @@ def run_server(port: int, spec_dir: Path) -> None:
                     except Exception as exc:
                         self._send_json(401, {"error": "signature_invalid", "detail": str(exc)})
                         return
-                else:
-                    if not lowered.get("ucp-negotiated-version"):
-                        self._send_json(400, {"error": "missing_ucp_negotiated_version"})
-                        return
+                elif not lowered.get("ucp-negotiated-version"):
+                    self._send_json(400, {"error": "missing_ucp_negotiated_version"})
+                    return
 
                 self._send_json(
                     200,
@@ -436,7 +425,7 @@ def run_server(port: int, spec_dir: Path) -> None:
                         "items": [
                             {
                                 "id": "sku_py_1",
-                                "title": "Upstream Python Espresso",
+                                "title": "Signed RFC 9421 Interop Espresso",
                                 "price": {"amount": 1850, "currency": "USD"},
                                 "in_stock": True,
                             }
@@ -467,7 +456,7 @@ def run_server(port: int, spec_dir: Path) -> None:
                             "result": {
                                 "protocolVersion": MCP_PROTOCOL_VERSION,
                                 "capabilities": {"tools": {}},
-                                "serverInfo": {"name": "ucp-conformance-py", "version": UCP_VERSION},
+                                "serverInfo": {"name": "ucp-sig-verifier-py", "version": UCP_VERSION},
                             },
                         },
                         {"Mcp-Session-Id": "py-mcp-session-1"},
@@ -506,7 +495,7 @@ def run_server(port: int, spec_dir: Path) -> None:
             sys.stderr.write(f"[ucp_interop server] {fmt % args}\n")
 
     srv = http.server.ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print(f"UCP interop server listening on 0.0.0.0:{port}", flush=True)
+    print(f"UCP RFC 9421 + MCP interop verifier listening on 0.0.0.0:{port}", flush=True)
     srv.serve_forever()
 
 
@@ -533,10 +522,83 @@ def http_call(
         raise RuntimeError(f"{method} {url_str} returned HTTP {err.code}: {err_body.decode('utf-8', 'replace')}") from err
 
 
+def check_signed_rest_lifecycle(
+    label: str,
+    rest_base: str,
+    ucp_agent_hdr: str,
+    ssl_ctx: ssl.SSLContext,
+    priv_key: ec.EllipticCurvePrivateKey,
+    kid: str,
+) -> None:
+    base_headers = {"Content-Type": "application/json", "UCP-Agent": ucp_agent_hdr}
+
+    # 1. Signed catalog search
+    s_status, _, s_raw = http_call(
+        "POST", f"{rest_base}/catalog/search", base_headers, json.dumps({"limit": 2}).encode("utf-8"), ssl_ctx, priv_key, kid
+    )
+    if s_status != 200 or not json.loads(s_raw.decode("utf-8")).get("items"):
+        raise AssertionError(f"{label} catalog/search failed: status={s_status} body={s_raw!r}")
+
+    # 2. Signed checkout create -> update -> complete -> get order
+    create_hdrs = {**base_headers, "Idempotency-Key": f"idem-create-{uuid.uuid4()}"}
+    create_body = json.dumps(
+        {
+            "currency": "USD",
+            "line_items": [{"item": {"id": "sku_espresso"}, "quantity": 1}],
+        }
+    ).encode("utf-8")
+    c_status, _, c_raw = http_call(
+        "POST", f"{rest_base}/checkout-sessions", create_hdrs, create_body, ssl_ctx, priv_key, kid
+    )
+    if c_status not in (200, 201):
+        raise AssertionError(f"{label} create checkout status={c_status}")
+    chk = json.loads(c_raw.decode("utf-8"))
+    chk_id = chk.get("id")
+    if not chk_id:
+        raise AssertionError(f"{label} create checkout missing id: {chk}")
+
+    update_hdrs = {**base_headers, "Idempotency-Key": f"idem-update-{uuid.uuid4()}"}
+    update_body = json.dumps(
+        {
+            "line_items": [{"item": {"id": "sku_espresso"}, "quantity": 2}],
+            "discounts": {"codes": ["SAVE10"]},
+        }
+    ).encode("utf-8")
+    u_status, _, u_raw = http_call(
+        "PUT", f"{rest_base}/checkout-sessions/{chk_id}", update_hdrs, update_body, ssl_ctx, priv_key, kid
+    )
+    if u_status != 200:
+        raise AssertionError(f"{label} update checkout status={u_status}")
+
+    complete_hdrs = {**base_headers, "Idempotency-Key": f"idem-complete-{uuid.uuid4()}"}
+    complete_body = json.dumps({}).encode("utf-8")
+    comp_status, _, comp_raw = http_call(
+        "POST", f"{rest_base}/checkout-sessions/{chk_id}/complete", complete_hdrs, complete_body, ssl_ctx, priv_key, kid
+    )
+    if comp_status != 200:
+        raise AssertionError(f"{label} complete checkout status={comp_status}")
+    comp_json = json.loads(comp_raw.decode("utf-8"))
+    order_id = (comp_json.get("order") or {}).get("id") or comp_json.get("order_id")
+    if not order_id:
+        raise AssertionError(f"{label} complete checkout missing order id: {comp_json}")
+
+    o_status, _, o_raw = http_call(
+        "GET", f"{rest_base}/orders/{order_id}", {"UCP-Agent": ucp_agent_hdr}, None, ssl_ctx, priv_key, kid
+    )
+    if o_status != 200 or json.loads(o_raw.decode("utf-8")).get("id") != order_id:
+        raise AssertionError(f"{label} get order failed: status={o_status} body={o_raw!r}")
+
+    print(
+        f"PASS [{label}]: signed RFC 9421 catalog + checkout ({chk_id}) + order ({order_id})",
+        flush=True,
+    )
+
+
 def check_mcp_sequence(
     label: str,
     mcp_url: str,
     ucp_agent_hdr: str,
+    agent_profile_url: str,
     ssl_ctx: ssl.SSLContext,
     priv_key: ec.EllipticCurvePrivateKey,
     kid: str,
@@ -581,10 +643,35 @@ def check_mcp_sequence(
         raise AssertionError(f"{label} tools/list status {l_status}")
     tools_resp = json.loads(l_raw.decode("utf-8"))
     tool_names = {t["name"] for t in tools_resp.get("result", {}).get("tools", [])}
-    for required_tool in ("search_catalog", "create_checkout"):
+    for required_tool in ("search_catalog", "create_checkout", "get_order"):
         if required_tool not in tool_names:
             raise AssertionError(f"{label} tools/list missing {required_tool!r}, got {sorted(tool_names)}")
-    print(f"PASS [{label}]: MCP initialize + tools/list ({len(tool_names)} tools, session={session_id})", flush=True)
+
+    call_body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "search_catalog",
+                "arguments": {
+                    "limit": 2,
+                    "meta": {"ucp-agent": {"profile": agent_profile_url}},
+                },
+            },
+        }
+    ).encode("utf-8")
+    c_status, _, c_raw = http_call("POST", mcp_url, session_headers, call_body, ssl_ctx, priv_key, kid)
+    if c_status != 200:
+        raise AssertionError(f"{label} tools/call status {c_status}")
+    call_resp = json.loads(c_raw.decode("utf-8"))
+    if call_resp.get("error") or call_resp.get("result", {}).get("isError"):
+        raise AssertionError(f"{label} tools/call returned error: {call_resp}")
+
+    print(
+        f"PASS [{label}]: signed RFC 9421 MCP initialize + tools/list ({len(tool_names)} tools) + tools/call (session={session_id})",
+        flush=True,
+    )
 
 
 def run_client() -> None:
@@ -622,48 +709,30 @@ def run_client() -> None:
         raise AssertionError("discovery missing keys")
     print("PASS [Discovery]: /.well-known/ucp valid 2026-08-25 profile", flush=True)
 
-    # 2. Direct REST
-    rest_headers = {"Content-Type": "application/json", "UCP-Agent": ucp_agent_hdr}
-    search_body = json.dumps({"limit": 2}).encode("utf-8")
-    r_status, _, r_raw = http_call(
-        "POST", f"{rest_url}/catalog/search", rest_headers, search_body, ssl_ctx, priv_key, kid
-    )
-    if r_status != 200:
-        raise AssertionError(f"direct REST status {r_status}")
-    r_json = json.loads(r_raw.decode("utf-8"))
-    if not r_json.get("items"):
-        raise AssertionError(f"direct REST returned empty items: {r_json}")
-    print(f"PASS [Direct REST]: POST /ucp/catalog/search returned {len(r_json['items'])} items", flush=True)
+    # 2. Direct signed REST full checkout + order lifecycle
+    check_signed_rest_lifecycle("Direct REST", rest_url, ucp_agent_hdr, ssl_ctx, priv_key, kid)
 
-    # 3. Proxied REST (signed over /proxy/ucp/catalog/search -> WithBasePath("/proxy/ucp"))
-    pr_status, _, pr_raw = http_call(
-        "POST", f"{proxy_url}/ucp/catalog/search", rest_headers, search_body, ssl_ctx, priv_key, kid
-    )
-    if pr_status != 200:
-        raise AssertionError(f"proxied REST status {pr_status}")
-    pr_json = json.loads(pr_raw.decode("utf-8"))
-    if not pr_json.get("items"):
-        raise AssertionError(f"proxied REST returned empty items: {pr_json}")
-    print(f"PASS [Proxied REST]: POST /proxy/ucp/catalog/search returned {len(pr_json['items'])} items", flush=True)
+    # 3. Proxied signed REST (signed over /proxy/ucp/... -> WithBasePath("/proxy/ucp"))
+    check_signed_rest_lifecycle("Proxied REST", f"{proxy_url}/ucp", ucp_agent_hdr, ssl_ctx, priv_key, kid)
 
-    # 4. Direct MCP
-    check_mcp_sequence("Direct MCP", mcp_url, ucp_agent_hdr, ssl_ctx, priv_key, kid)
+    # 4. Direct signed MCP
+    check_mcp_sequence("Direct MCP", mcp_url, ucp_agent_hdr, agent_profile_url, ssl_ctx, priv_key, kid)
 
-    # 5. Proxied MCP
-    check_mcp_sequence("Proxied MCP", f"{proxy_url}/mcp", ucp_agent_hdr, ssl_ctx, priv_key, kid)
+    # 5. Proxied signed MCP
+    check_mcp_sequence("Proxied MCP", f"{proxy_url}/mcp", ucp_agent_hdr, agent_profile_url, ssl_ctx, priv_key, kid)
 
-    print("All Direction B Python -> Go UCP checks passed.", flush=True)
+    print("All RFC 9421 + MCP signed Python -> Go UCP checks passed.", flush=True)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="UCP 2026-08-25 bidirectional conformance tool")
+    parser = argparse.ArgumentParser(description="UCP 2026-08-25 RFC 9421 + MCP signed interop tool")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    srv_p = sub.add_parser("server", help="Run UCP conformance interop server")
+    srv_p = sub.add_parser("server", help="Run UCP RFC 9421 + MCP signed-request verifier")
     srv_p.add_argument("--port", type=int, default=8443)
     srv_p.add_argument("--spec-dir", type=Path, default=Path("/workspace"))
 
-    sub.add_parser("client", help="Run UCP conformance client against Go server/proxy")
+    sub.add_parser("client", help="Run signed RFC 9421 + MCP client against Go server/proxy")
 
     args = parser.parse_args()
     if args.cmd == "server":

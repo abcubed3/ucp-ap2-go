@@ -34,7 +34,7 @@ permissions:
 
 jobs:
   conformance:
-    name: Bidirectional Upstream UCP & AP2 Conformance
+    name: Four-Target Upstream UCP, Samples, Schema & AP2 Conformance
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -45,11 +45,21 @@ jobs:
         with:
           go-version-file: go.work
 
+      - name: Cache upstream conformance tarballs
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ucp-ap2-conformance
+          key: ${{ runner.os }}-upstream-conformance-${{ hashFiles('conformance/upstream-lock.json') }}
+
       - name: Verify Docker is available
         run: docker info
 
-      - name: Run containerized upstream conformance suite
-        run: ./scripts/run-upstream-conformance.sh
+      - name: Run four-target containerized upstream conformance suite
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: |
+          mkdir -p "$HOME/.cache/ucp-ap2-conformance"
+          CONFORMANCE_CACHE_DIR="$HOME/.cache/ucp-ap2-conformance" ./scripts/run-upstream-conformance.sh
 
   ucp-schema:
     name: UCP Schema Lint & Golden Vector Validation
@@ -70,10 +80,10 @@ jobs:
             ~/.cargo/bin/ucp-schema
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-          key: ${{ runner.os }}-ucp-schema-2.1.0
+          key: ${{ runner.os }}-ucp-schema-2.2.0
 
       - name: Lint UCP schemas and validate golden vectors with ucp-schema
         env:
           INSTALL_UCP_SCHEMA: "1"
-          UCP_SCHEMA_VERSION: "2.1.0"
+          UCP_SCHEMA_VERSION: "2.2.0"
         run: ./scripts/check-ucp-schema.sh

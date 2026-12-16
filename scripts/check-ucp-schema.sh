@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
 cd "$ROOT_DIR"
 
-UCP_SCHEMA_VERSION="${UCP_SCHEMA_VERSION:-2.1.0}"
+UCP_SCHEMA_VERSION="${UCP_SCHEMA_VERSION:-2.2.0}"
 UCP_SPEC_VERSION="${UCP_SPEC_VERSION:-2026-08-25}"
 SCHEMAS_DIR="${ROOT_DIR}/ucp/spec/${UCP_SPEC_VERSION}/schemas"
 VECTORS_FILE="${ROOT_DIR}/ucp/testdata/vectors/ucp_checkout_vectors.json"

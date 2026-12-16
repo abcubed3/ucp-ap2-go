@@ -22,6 +22,65 @@
         "client"
       ]
     },
+    "conformance": {
+      "repository": "https://github.com/Universal-Commerce-Protocol/conformance",
+      "spec_version": "2026-08-25",
+      "git_ref": "main",
+      "commit_sha": "d095437d699d4f4167905e01eff60ae81979dc8d",
+      "tarball_sha256": "e3fd342c9fc4cf413c482f2c24ff2a06031f43bc0f8a4c6f3f5be75ed30a3c5e",
+      "runtime_image": "python:3.12-slim",
+      "runner_cmd": [
+        "ucp-conformance",
+        "--suite=all",
+        "-v"
+      ]
+    },
+    "samples": {
+      "repository": "https://github.com/Universal-Commerce-Protocol/samples",
+      "spec_version": "2026-04-08",
+      "git_ref": "main",
+      "commit_sha": "63b930a220d00c5837e237be2e88849371462fe0",
+      "tarball_sha256": "03367fc71dd01173d8d7cdc02ee849bd97034640dcb9c4874d4620f70bc2e6e3",
+      "runtime_image": "python:3.12-slim",
+      "seed_cmd": [
+        "python",
+        "/workspace/rest/python/server/import_csv.py",
+        "--products_db_path=/tmp/ucp_flower/products.db",
+        "--transactions_db_path=/tmp/ucp_flower/transactions.db",
+        "--data_dir=/workspace/rest/python/test_data/flower_shop"
+      ],
+      "server_cmd": [
+        "python",
+        "/workspace/rest/python/server/server.py",
+        "--products_db_path=/tmp/ucp_flower/products.db",
+        "--transactions_db_path=/tmp/ucp_flower/transactions.db",
+        "--port=8182"
+      ]
+    },
+    "python_sdk": {
+      "repository": "https://github.com/Universal-Commerce-Protocol/python-sdk",
+      "spec_version": "2026-04-08",
+      "git_ref": "v2026-04-08-6",
+      "commit_sha": "51bf73cec92cfe321a9282b8f49fc8f647068c2e",
+      "tarball_sha256": "403ff705418800cdf3c1a5404b5c501e303bc282f818ceb2085d8eb493a174ef",
+      "runtime_image": "python:3.12-slim"
+    },
+    "ucp_schema": {
+      "repository": "https://github.com/Universal-Commerce-Protocol/ucp-schema",
+      "spec_version": "2.2.0",
+      "git_ref": "v2.2.0",
+      "commit_sha": "7a476b6004dae56db569a7e0aff28d3989d5bbc1",
+      "tarball_sha256": "697931eea196826d1764dc77b24a4c34426a9d34c502667986ab9b0f5bdaa028",
+      "runtime_image": "rust:1.91-slim",
+      "lint_cmd": [
+        "ucp-schema",
+        "lint"
+      ],
+      "validate_cmd": [
+        "ucp-schema",
+        "validate"
+      ]
+    },
     "ap2": {
       "repository": "https://github.com/google-agentic-commerce/AP2",
       "spec_version": "v0.2",
