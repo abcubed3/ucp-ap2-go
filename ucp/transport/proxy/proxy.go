@@ -61,26 +61,28 @@ const (
 // Config holds reverse-proxy configuration shared by [NewRESTProxyHandler] and
 // [NewMCPProxyHandler].
 type Config struct {
-	HTTPClient            *http.Client
-	RoundTripper          http.RoundTripper
-	BasePath              string
-	AllowInsecureLoopback bool
-	AllowPrivateNetworks  bool
-	WrapperOptions        []transport.WrapperOption
-	AP2Config             ap2bridge.CheckoutMiddlewareConfig
-	MCPSessionStore       mcp.SessionStore
-	VerifyOptions         *signing.VerifyOptions
-	RequireSignatures     bool
-	RequireMCPSession     bool
-	requireMCPSessionSet  bool
-	AcceptLegacyMeta      bool
-	SessionTimeout        time.Duration
-	MaxSessions           int
-	MaxBodyBytes          int64
-	MaxResponseBytes      int64
-	ForwardIdentityHeader bool
-	StripAuthorization    bool
-	UpstreamTokenSource   identity.TokenSource
+	HTTPClient              *http.Client
+	RoundTripper            http.RoundTripper
+	BasePath                string
+	AllowInsecureLoopback   bool
+	AllowPrivateNetworks    bool
+	WrapperOptions          []transport.WrapperOption
+	AP2Config               ap2bridge.CheckoutMiddlewareConfig
+	MCPSessionStore         mcp.SessionStore
+	VerifyOptions           *signing.VerifyOptions
+	ResponseSignOptions     *signing.SignOptions
+	RequireSignatures       bool
+	RequireMCPSession       bool
+	requireMCPSessionSet    bool
+	AcceptLegacyMeta        bool
+	SessionTimeout          time.Duration
+	MaxSessions             int
+	MaxBodyBytes            int64
+	MaxResponseBytes        int64
+	ForwardIdentityHeader   bool
+	StripAuthorization      bool
+	UpstreamTokenSource     identity.TokenSource
+	TranslateLegacyUpstream bool
 }
 
 // Option configures a [Config] passed to [NewRESTProxyHandler] or
@@ -168,6 +170,18 @@ func WithRequireSignatures(required bool) Option {
 		if !required {
 			c.VerifyOptions = nil
 		}
+	}
+}
+
+// WithSignResponses configures RFC 9421 ecdsa-p256-sha256 signing for outbound
+// proxy HTTP responses, executing strictly after [transport.EnvelopeEngine] and
+// [ap2bridge.WrapEnvelopeHandler] complete body splicing and invalidated
+// upstream headers (Content-Length, Content-Digest, ETag, Signature,
+// Signature-Input) are stripped.
+func WithSignResponses(opts signing.SignOptions) Option {
+	return func(c *Config) {
+		cp := opts
+		c.ResponseSignOptions = &cp
 	}
 }
 
@@ -261,6 +275,24 @@ func WithUpstreamTokenSource(ts identity.TokenSource) Option {
 	return func(c *Config) { c.UpstreamTokenSource = ts }
 }
 
+// WithLegacyCodecs enables the built-in down-level UCP "2026-04-08" and
+// "2026-01-11" [schema.VersionCodec] adapters on the proxy's [transport.EnvelopeEngine]
+// and translates legacy wire requests/responses to and from a canonical
+// "2026-08-25" upstream backend before AP2 signing and response signing execute.
+func WithLegacyCodecs() Option {
+	return func(c *Config) {
+		c.WrapperOptions = append(c.WrapperOptions, transport.WithLegacyCodecs())
+		c.TranslateLegacyUpstream = true
+	}
+}
+
+// WithTranslateLegacyUpstream enables translating negotiated legacy wire
+// versions registered in the proxy's [*schema.CodecRegistry] to and from a
+// canonical "2026-08-25" upstream backend.
+func WithTranslateLegacyUpstream(enabled bool) Option {
+	return func(c *Config) { c.TranslateLegacyUpstream = enabled }
+}
+
 type verifiedBodyKey struct{}
 type sigVerifiedKey struct{}
 type sseStreamStateKey struct{}
@@ -277,6 +309,7 @@ type resolvedProxy struct {
 	allowLoopback  bool
 	mcpStore       mcp.SessionStore
 	requireSession bool
+	respSignOpts   *signing.SignOptions
 }
 
 type probeSentinelCheckoutStore struct {
@@ -395,6 +428,28 @@ func buildResolvedProxy(upstreamURL string, upstreamHandler transport.EnvelopeHa
 	engine := transport.NewEnvelopeEngine(wrappedUpstream, wrapperOpts...)
 	wrapper := transport.NewEnvelopeWrapper(wrappedUpstream, wrapperOpts...)
 
+	var respSignOpts *signing.SignOptions
+	if cfg.ResponseSignOptions != nil {
+		cp := *cfg.ResponseSignOptions
+		if cp.Clock == nil {
+			cp.Clock = clock
+		}
+		if cp.KeyID == "" {
+			return nil, fmt.Errorf("proxy: response signing requires KeyID: %w", signing.ErrKeyNotFound)
+		}
+		signer := cp.Signer
+		if signer == nil && cp.PrivateKey != nil {
+			signer = cp.PrivateKey
+		}
+		cached, err := signing.ValidateP256Signer(signer)
+		if err != nil {
+			return nil, fmt.Errorf("proxy: invalid response signer: %w", err)
+		}
+		cp.Signer = cached
+		cp.PrivateKey = nil
+		respSignOpts = &cp
+	}
+
 	mcpStore := cfg.MCPSessionStore
 	if cfg.RequireMCPSession && mcpStore == nil {
 		mcpStore = newMemoryMCPSessionStore(cfg.MaxSessions, clock)
@@ -411,6 +466,7 @@ func buildResolvedProxy(upstreamURL string, upstreamHandler transport.EnvelopeHa
 		allowLoopback:  allowLoopback,
 		mcpStore:       mcpStore,
 		requireSession: cfg.RequireMCPSession,
+		respSignOpts:   respSignOpts,
 	}, nil
 }
 
@@ -452,6 +508,11 @@ func NewRESTProxyHandler(upstreamURL string, opts ...Option) (http.Handler, erro
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := transport.ResolveOrGenerateRequestID(r.Context(), r.Header)
+		if reqID != "" {
+			w.Header().Set(transport.HeaderRequestID, reqID)
+			r = r.WithContext(transport.ContextWithRequestID(r.Context(), reqID))
+		}
 		ctx := telemetry.ExtractHTTP(r.Context(), resolved.hook, r.Header)
 		if ctx != r.Context() {
 			r = r.WithContext(ctx)
@@ -499,6 +560,7 @@ func (rp *restProxy) handleOp(op string, allowEmpty bool) http.HandlerFunc {
 				Transport:          transport.TransportREST,
 				Operation:          op,
 				ResourceID:         resID,
+				RequestID:          transport.RequestIDFromContext(r.Context()),
 				AgentProfileHeader: r.Header.Get("UCP-Agent"),
 				IdempotencyKey:     r.Header.Get("Idempotency-Key"),
 				RawRequest:         rawBody,
@@ -512,7 +574,7 @@ func (rp *restProxy) handleOp(op string, allowEmpty bool) http.HandlerFunc {
 			transport.WriteJSONError(w, err)
 			return
 		}
-		writeRESTResult(w, op, res)
+		writeRESTResult(w, r, op, res, rp.p.respSignOpts)
 	}
 }
 
@@ -522,10 +584,38 @@ func (rp *restProxy) HandleEnvelope(ctx context.Context, env *transport.Operatio
 		return nil, fmt.Errorf("%w: missing inbound HTTP request context", transport.ErrInvalidRequest)
 	}
 
+	rawCodec := rp.p.rawCodecFor(env.SpecVersion)
+	reqBody := env.RawRequest
+	outEnv := env
+	if rawCodec != nil {
+		if len(bytes.TrimSpace(reqBody)) > 0 {
+			normBody, normErr := rawCodec.NormalizeRequestJSON(env.Operation, reqBody)
+			if normErr != nil {
+				return nil, fmt.Errorf("%w: translating %s request: %w", transport.ErrInvalidRequest, env.SpecVersion, normErr)
+			}
+			reqBody = normBody
+		}
+		cpEnv := *env
+		cpEnv.SpecVersion = schema.SpecVersion
+		outEnv = &cpEnv
+	}
+
 	targetURL := joinUpstreamPath(rp.p.upstream, inbound.URL.EscapedPath(), inbound.URL.RawQuery)
-	outReq, err := buildUpstreamRequest(ctx, targetURL, inbound, env.RawRequest, env, rp.p.hook, rp.p.cfg)
+	outReq, err := buildUpstreamRequest(ctx, targetURL, inbound, reqBody, outEnv, rp.p.hook, rp.p.cfg)
 	if err != nil {
 		return nil, transport.NewStatusError(http.StatusBadGateway, "upstream_request_error", err.Error(), err)
+	}
+	if rawCodec != nil {
+		if !bytes.Equal(reqBody, env.RawRequest) {
+			outReq.Header.Del("Content-Digest")
+		}
+		if agentHdr := outReq.Header.Get("UCP-Agent"); agentHdr != "" {
+			if parsed, pErr := signing.ParseUCPAgentWithOptions(agentHdr, rp.p.allowLoopback); pErr == nil && parsed.Version != "" && parsed.Version != schema.SpecVersion {
+				if rewritten, fErr := signing.FormatUCPAgentWithOptions(parsed.Profile, schema.SpecVersion, rp.p.allowLoopback); fErr == nil {
+					outReq.Header.Set("UCP-Agent", rewritten)
+				}
+			}
+		}
 	}
 
 	resp, err := rp.p.httpClient.Do(outReq) // #nosec G107,G704 -- URL validated by discovery and dialer guarded by SSRFDialControl
@@ -563,6 +653,30 @@ func (rp *restProxy) HandleEnvelope(ctx context.Context, env *transport.Operatio
 		body = preScrubCheckoutMessages(body)
 	}
 
+	if rawCodec != nil && len(bytes.TrimSpace(body)) > 0 {
+		// Attach canonical ucp metadata before down-conversion so legacy wire
+		// responses carry the negotiated version's ucp shape prior to AP2
+		// SignCheckoutRaw hashing.
+		if env.Session != nil {
+			if top, pErr := schema.ParseTopLevelEnvelope(body); pErr == nil {
+				if _, hasUCP := top["ucp"]; !hasUCP {
+					resID := cmp.Or(decodeJSONString(top["id"]), env.ResourceID)
+					if ucpBytes, mErr := json.Marshal(env.Session.ToUCPMeta(resID)); mErr == nil {
+						if spliced, sErr := schema.SpliceTopLevelFields(body, map[string]json.RawMessage{"ucp": ucpBytes}); sErr == nil {
+							body = spliced
+						}
+					}
+				}
+			}
+		}
+		downBody, downErr := rawCodec.DownconvertResponseJSON(env.Operation, body)
+		if downErr != nil {
+			return nil, fmt.Errorf("proxy: down-converting %s response: %w", env.SpecVersion, downErr)
+		}
+		body = downBody
+		clearInvalidatedHeaders(hdr)
+	}
+
 	return &transport.RawCallResult{
 		StatusCode: resp.StatusCode,
 		Headers:    hdr,
@@ -570,18 +684,50 @@ func (rp *restProxy) HandleEnvelope(ctx context.Context, env *transport.Operatio
 	}, nil
 }
 
-func writeRESTResult(w http.ResponseWriter, op string, res *transport.RawCallResult) {
+func (p *resolvedProxy) rawCodecFor(version string) schema.RawVersionCodec {
+	if p == nil || !p.cfg.TranslateLegacyUpstream || version == "" || version == schema.SpecVersion {
+		return nil
+	}
+	reg := p.wrapper.CodecRegistry()
+	if reg == nil {
+		return nil
+	}
+	c, ok := reg.Codec(version)
+	if !ok || c == nil {
+		return nil
+	}
+	rc, _ := c.(schema.RawVersionCodec)
+	return rc
+}
+
+func writeRESTResult(w http.ResponseWriter, r *http.Request, op string, res *transport.RawCallResult, respSignOpts *signing.SignOptions) {
 	if res == nil {
 		transport.WriteJSONError(w, fmt.Errorf("%w: empty proxy result", transport.ErrInvalidRequest))
 		return
 	}
-	stripInvalidated := isCheckoutOp(op) || op == transport.OpAsk || res.Recoverable != nil
+	stripInvalidated := isCheckoutOp(op) || op == transport.OpAsk || res.Recoverable != nil || respSignOpts != nil
 	copyResponseHeaders(w.Header(), res.Headers, stripInvalidated)
+	if reqID := transport.RequestIDFromContext(r.Context()); reqID != "" {
+		w.Header().Set(transport.HeaderRequestID, reqID)
+	}
+	if respSignOpts != nil {
+		w.Header().Del("Signature")
+		w.Header().Del("Signature-Input")
+	}
 	if len(res.RawBody) > 0 && w.Header().Get("Content-Type") == "" {
 		w.Header().Set("Content-Type", "application/json")
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	status := cmp.Or(res.StatusCode, http.StatusOK)
+	if respSignOpts != nil {
+		if err := signing.SignResponseHeaders(w.Header(), status, res.RawBody, r, *respSignOpts); err != nil {
+			w.Header().Del("Content-Digest")
+			w.Header().Del("Signature")
+			w.Header().Del("Signature-Input")
+			transport.WriteJSONError(w, fmt.Errorf("proxy: signing response: %w", err))
+			return
+		}
+	}
 	w.WriteHeader(status)
 	if len(res.RawBody) > 0 {
 		_, _ = w.Write(res.RawBody) // #nosec G705 -- JSON API response with nosniff header
@@ -607,6 +753,11 @@ func NewMCPProxyHandler(upstreamURL string, opts ...Option) (http.Handler, error
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := transport.ResolveOrGenerateRequestID(r.Context(), r.Header)
+		if reqID != "" {
+			w.Header().Set(transport.HeaderRequestID, reqID)
+			r = r.WithContext(transport.ContextWithRequestID(r.Context(), reqID))
+		}
 		ctx := telemetry.ExtractHTTP(r.Context(), resolved.hook, r.Header)
 		if resolved.cfg.BasePath != "" && r.URL != nil {
 			origURL := *r.URL
@@ -898,6 +1049,7 @@ func (mp *mcpProxy) handleUCPToolCall(
 
 	meta.Operation = op
 	meta.ResourceID = resID
+	meta.RequestID = transport.RequestIDFromContext(r.Context())
 	meta.RawRequest = opReq
 
 	env := &transport.OperationEnvelope{
@@ -968,9 +1120,24 @@ func (mp *mcpProxy) handleUCPToolCall(
 		return
 	}
 	copyResponseHeaders(w.Header(), res.Headers, true)
+	if reqID := transport.RequestIDFromContext(r.Context()); reqID != "" {
+		w.Header().Set(transport.HeaderRequestID, reqID)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(cmp.Or(res.StatusCode, http.StatusOK))
+	status := cmp.Or(res.StatusCode, http.StatusOK)
+	if mp.p.respSignOpts != nil {
+		w.Header().Del("Signature")
+		w.Header().Del("Signature-Input")
+		if err := signing.SignResponseHeaders(w.Header(), status, wrappedRPC, r, *mp.p.respSignOpts); err != nil {
+			w.Header().Del("Content-Digest")
+			w.Header().Del("Signature")
+			w.Header().Del("Signature-Input")
+			writeMCPRPCError(w, http.StatusInternalServerError, rpcReq.ID, mcp.CodeInternalError, "failed to sign response")
+			return
+		}
+	}
+	w.WriteHeader(status)
 	_, _ = w.Write(wrappedRPC) // #nosec G705 -- JSON-RPC response with application/json and nosniff
 }
 
@@ -1249,6 +1416,9 @@ func (mp *mcpProxy) forwardPassthrough(w http.ResponseWriter, r *http.Request, b
 	}
 
 	copyResponseHeaders(targetWriter.Header(), resp.Header, isSSE)
+	if reqID := transport.RequestIDFromContext(r.Context()); reqID != "" {
+		targetWriter.Header().Set(transport.HeaderRequestID, reqID)
+	}
 	targetWriter.WriteHeader(resp.StatusCode)
 	if flusher, ok := targetWriter.(http.Flusher); ok {
 		flusher.Flush()
@@ -1484,6 +1654,11 @@ func buildUpstreamRequest(
 	}
 
 	telemetry.InjectHTTP(ctx, hook, req.Header)
+	if reqID := transport.RequestIDFromContext(ctx); reqID != "" {
+		req.Header.Set(transport.HeaderRequestID, reqID)
+	} else {
+		req.Header.Del(transport.HeaderRequestID)
+	}
 
 	if env != nil {
 		if ver := cmp.Or(env.SpecVersion, sessionVersion(env.Session)); ver != "" {

@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -52,6 +53,64 @@ func FuzzVerifyHTTPSignature(f *testing.F) {
 			req.Header.Set("UCP-Agent", ucpAgent)
 		}
 		_, _ = VerifyRequest(req, VerifyOptions{
+			PublicKey: &priv.PublicKey,
+			Clock:     clock,
+		})
+	})
+}
+
+func FuzzVerifyHTTPResponseSignature(f *testing.F) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		f.Fatalf("GenerateKey: %v", err)
+	}
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	seedReq := httptest.NewRequest(http.MethodPost, "https://merchant.example.com/ucp/checkout-sessions", nil)
+	seedReq.Host = "merchant.example.com"
+	seedBody := []byte(`{"id":"chk_1","status":"incomplete"}`)
+	seedResp := &http.Response{
+		StatusCode: http.StatusCreated,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(bytes.NewReader(seedBody)),
+	}
+	_ = SignResponse(seedResp, seedReq, SignOptions{
+		KeyID:             "merchant-key",
+		PrivateKey:        priv,
+		Clock:             clock,
+		CoveredComponents: []string{"@status", "content-digest", `"@method";req`, `"@authority";req`},
+	})
+
+	f.Add(
+		http.StatusCreated,
+		seedResp.Header.Get("Signature-Input"),
+		seedResp.Header.Get("Signature"),
+		seedResp.Header.Get("Content-Digest"),
+		seedBody,
+	)
+	f.Add(http.StatusOK, "", "", "", []byte{})
+	f.Add(http.StatusOK, `sig1=("@status");alg="ed25519"`, `sig1=:AAAA:`, `sha-256=:AAAA:`, []byte(`{}`))
+	f.Add(999, `sig1=("@status";req);alg="none"`, `sig1=:AAAA:`, ``, []byte(`{}`))
+
+	f.Fuzz(func(_ *testing.T, status int, sigInput, sig, contentDigest string, body []byte) {
+		req := httptest.NewRequest(http.MethodPost, "https://merchant.example.com/ucp/checkout-sessions", nil)
+		req.Host = "merchant.example.com"
+		resp := &http.Response{
+			StatusCode: status,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(body)),
+		}
+		if sigInput != "" {
+			resp.Header.Set("Signature-Input", sigInput)
+		}
+		if sig != "" {
+			resp.Header.Set("Signature", sig)
+		}
+		if contentDigest != "" {
+			resp.Header.Set("Content-Digest", contentDigest)
+		}
+		_, _ = VerifyResponse(resp, req, VerifyOptions{
 			PublicKey: &priv.PublicKey,
 			Clock:     clock,
 		})

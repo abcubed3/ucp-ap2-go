@@ -61,6 +61,7 @@ type TransportEvent struct {
 	Transport          string
 	Operation          string
 	SpecVersion        string
+	RequestID          string
 	CacheOutcome       string
 	StatusCode         int
 	RecoverableDecline bool
@@ -76,6 +77,7 @@ type WebhookEvent struct {
 	Direction  string
 	EventID    string
 	EventType  string
+	RequestID  string
 	Attempt    int
 	StatusCode int
 	Duration   time.Duration

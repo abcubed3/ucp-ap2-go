@@ -18,9 +18,14 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 )
+
+// HeaderNegotiatedVersion is the HTTP header carrying the negotiated UCP
+// specification version (for example injected by reverse proxies).
+const HeaderNegotiatedVersion = "UCP-Negotiated-Version"
 
 // OperationEnvelope carries a transport-agnostic inbound UCP operation
 // request and negotiated protocol metadata through [EnvelopeEngine].
@@ -131,6 +136,18 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		env.Meta.RawRequest = env.RawRequest
 	}
 
+	reqID := SanitizeRequestID(env.Meta.RequestID)
+	if reqID == "" {
+		reqID = RequestIDFromContext(ctx)
+	}
+	if reqID == "" && env.Meta.Headers != nil {
+		reqID = SanitizeRequestID(env.Meta.Headers.Get(HeaderRequestID))
+	}
+	if reqID != "" {
+		env.Meta.RequestID = reqID
+		ctx = ContextWithRequestID(ctx, reqID)
+	}
+
 	transportName := cmp.Or(string(env.Meta.Transport), string(TransportREST))
 	start := e.cfg.clock()
 	spanCtx, endSpan := telemetry.StartTransportCall(ctx, e.cfg.hook, "server", transportName, op)
@@ -139,6 +156,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		Transport:   transportName,
 		Operation:   op,
 		SpecVersion: env.SpecVersion,
+		RequestID:   reqID,
 	}
 	defer func() {
 		ev.Duration = e.cfg.clock().Sub(start)
@@ -201,9 +219,15 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 	if session != nil && session.Version != "" {
 		env.SpecVersion = session.Version
 	} else if env.SpecVersion == "" {
+		var hdrVersion string
+		if env.Meta.Headers != nil {
+			hdrVersion = strings.TrimSpace(env.Meta.Headers.Get(HeaderNegotiatedVersion))
+		}
 		switch {
 		case reqVersion != "":
 			env.SpecVersion = reqVersion
+		case hdrVersion != "":
+			env.SpecVersion = hdrVersion
 		case len(profiles) > 0 && profiles[0] != nil && profiles[0].UCP.Version != "":
 			env.SpecVersion = profiles[0].UCP.Version
 		default:
@@ -257,6 +281,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		Transport:       env.Meta.Transport,
 		Operation:       op,
 		ResourceID:      resID,
+		RequestID:       reqID,
 		AgentProfileURL: agentURL,
 		AgentProfile:    agentProf,
 		Session:         session,
@@ -385,13 +410,13 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 	}
 
 	if isCheckoutOperation(op) {
-		if err := e.processCheckoutResponse(spanCtx, merchantID, resID, op, res, session, urlOpts); err != nil {
+		if err := e.processCheckoutResponse(spanCtx, merchantID, resID, op, env.SpecVersion, res, session, urlOpts); err != nil {
 			ev.StatusCode = HTTPStatusForError(err)
 			ev.Err = err
 			return nil, err
 		}
 	} else if op == OpAsk {
-		if err := e.processAskResponse(res, session, linkedID, urlOpts); err != nil {
+		if err := e.processAskResponse(env.SpecVersion, res, session, linkedID, urlOpts); err != nil {
 			ev.StatusCode = HTTPStatusForError(err)
 			ev.Err = err
 			return nil, err
@@ -505,11 +530,26 @@ func (e *EnvelopeEngine) validateRequest(specVersion, op string, session *negoti
 	if e.cfg.specRegistry == nil || e.cfg.wireValidationMode == WireValidationDisabled {
 		return nil
 	}
+	valVersion := specVersion
+	valRaw := raw
+	if !slices.Contains(e.cfg.specRegistry.SupportedVersions(), specVersion) {
+		if rc, ok := e.rawCodecFor(specVersion); ok {
+			normalized, normErr := rc.NormalizeRequestJSON(op, raw)
+			if normErr != nil {
+				if e.cfg.wireValidationMode == WireValidationWarnOnly {
+					return nil
+				}
+				return fmt.Errorf("%w: %w", ErrInvalidRequest, normErr)
+			}
+			valVersion = schema.SpecVersion
+			valRaw = normalized
+		}
+	}
 	var err error
 	if session != nil {
-		err = e.cfg.specRegistry.ValidateSessionOperationRequest(specVersion, op, session.ActiveExtensions, raw)
+		err = e.cfg.specRegistry.ValidateSessionOperationRequest(valVersion, op, session.ActiveExtensions, valRaw)
 	} else {
-		err = e.cfg.specRegistry.ValidateOperationRequest(specVersion, op, raw)
+		err = e.cfg.specRegistry.ValidateOperationRequest(valVersion, op, valRaw)
 	}
 	if err != nil {
 		if e.cfg.wireValidationMode == WireValidationWarnOnly {
@@ -526,11 +566,26 @@ func (e *EnvelopeEngine) validateResponse(specVersion, op string, session *negot
 		e.cfg.wireValidationMode == WireValidationRequestOnly {
 		return nil
 	}
+	valVersion := specVersion
+	valRaw := raw
+	if !slices.Contains(e.cfg.specRegistry.SupportedVersions(), specVersion) {
+		if rc, ok := e.rawCodecFor(specVersion); ok {
+			normalized, normErr := rc.NormalizeRequestJSON(op, raw)
+			if normErr != nil {
+				if e.cfg.wireValidationMode == WireValidationWarnOnly {
+					return nil
+				}
+				return fmt.Errorf("%w: %w", ErrInvalidResponse, normErr)
+			}
+			valVersion = schema.SpecVersion
+			valRaw = normalized
+		}
+	}
 	var err error
 	if session != nil {
-		err = e.cfg.specRegistry.ValidateSessionOperationResponse(specVersion, op, session.ActiveExtensions, raw)
+		err = e.cfg.specRegistry.ValidateSessionOperationResponse(valVersion, op, session.ActiveExtensions, valRaw)
 	} else {
-		err = e.cfg.specRegistry.ValidateOperationResponse(specVersion, op, raw)
+		err = e.cfg.specRegistry.ValidateOperationResponse(valVersion, op, valRaw)
 	}
 	if err != nil {
 		if e.cfg.wireValidationMode == WireValidationWarnOnly {
@@ -539,6 +594,18 @@ func (e *EnvelopeEngine) validateResponse(specVersion, op string, session *negot
 		return fmt.Errorf("%w: %w", ErrInvalidResponse, err)
 	}
 	return nil
+}
+
+func (e *EnvelopeEngine) rawCodecFor(version string) (schema.RawVersionCodec, bool) {
+	if e.cfg.codecRegistry == nil || version == "" || version == schema.SpecVersion {
+		return nil, false
+	}
+	c, ok := e.cfg.codecRegistry.Codec(version)
+	if !ok || c == nil {
+		return nil, false
+	}
+	rc, ok := c.(schema.RawVersionCodec)
+	return rc, ok
 }
 
 func (e *EnvelopeEngine) resolveMerchantProfiles(ctx context.Context, meta RequestMeta) ([]*discovery.Profile, string, error) {
@@ -680,6 +747,7 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 	merchantID string,
 	resourceID string,
 	op string,
+	specVersion string,
 	res *RawCallResult,
 	session *negotiate.NegotiatedSession,
 	urlOpts discovery.URLValidationOptions,
@@ -739,17 +807,17 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 
 	var existingUCP *schema.UCPMeta
 	if rawUCP, hasUCP := top["ucp"]; hasUCP && isNonNullJSON(rawUCP) {
-		var ucpMeta schema.UCPMeta
-		if err := json.Unmarshal(rawUCP, &ucpMeta); err != nil {
-			return fmt.Errorf("%w: invalid checkout ucp metadata: %w", ErrInvalidRequest, err)
+		ucpMeta, uErr := e.unmarshalResponseUCPMeta(specVersion, op, rawUCP)
+		if uErr != nil {
+			return fmt.Errorf("%w: invalid checkout ucp metadata: %w", ErrInvalidRequest, uErr)
 		}
 		if session != nil && ucpMeta.Version != "" && ucpMeta.Version != session.Version {
 			return fmt.Errorf("%w: response ucp.version %q does not match negotiated %q", negotiate.ErrVersionMismatch, ucpMeta.Version, session.Version)
 		}
-		existingUCP = &ucpMeta
+		existingUCP = ucpMeta
 	} else if session != nil {
 		ucpMeta := session.ToUCPMeta(checkoutID)
-		ucpBytes, mErr := json.Marshal(ucpMeta)
+		ucpBytes, mErr := e.marshalVersionedUCPMeta(specVersion, op, ucpMeta)
 		if mErr != nil {
 			return fmt.Errorf("transport: marshaling ucp metadata: %w", mErr)
 		}
@@ -821,6 +889,7 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 }
 
 func (e *EnvelopeEngine) processAskResponse(
+	specVersion string,
 	res *RawCallResult,
 	session *negotiate.NegotiatedSession,
 	linkedID *identity.LinkedIdentity,
@@ -889,16 +958,16 @@ func (e *EnvelopeEngine) processAskResponse(
 	}
 
 	if rawUCP, hasUCP := top["ucp"]; hasUCP && isNonNullJSON(rawUCP) {
-		var ucpMeta schema.UCPMeta
-		if err := json.Unmarshal(rawUCP, &ucpMeta); err != nil {
-			return fmt.Errorf("%w: invalid ask ucp metadata: %w", ErrInvalidResponse, err)
+		ucpMeta, uErr := e.unmarshalResponseUCPMeta(specVersion, OpAsk, rawUCP)
+		if uErr != nil {
+			return fmt.Errorf("%w: invalid ask ucp metadata: %w", ErrInvalidResponse, uErr)
 		}
 		if session != nil && ucpMeta.Version != "" && ucpMeta.Version != session.Version {
 			return fmt.Errorf("%w: response ucp.version %q does not match negotiated %q", negotiate.ErrVersionMismatch, ucpMeta.Version, session.Version)
 		}
 	} else if session != nil {
 		ucpMeta := session.ToUCPMeta("")
-		ucpBytes, mErr := json.Marshal(ucpMeta)
+		ucpBytes, mErr := e.marshalVersionedUCPMeta(specVersion, OpAsk, ucpMeta)
 		if mErr != nil {
 			return fmt.Errorf("transport: marshaling ucp metadata: %w", mErr)
 		}
@@ -916,6 +985,72 @@ func (e *EnvelopeEngine) processAskResponse(
 		res.RawBody = spliced
 	}
 	return nil
+}
+
+func (e *EnvelopeEngine) unmarshalResponseUCPMeta(specVersion, op string, rawUCP json.RawMessage) (*schema.UCPMeta, error) {
+	var ucpMeta schema.UCPMeta
+	if err := json.Unmarshal(rawUCP, &ucpMeta); err == nil {
+		return &ucpMeta, nil
+	} else if specVersion == "" || specVersion == schema.SpecVersion {
+		return nil, err
+	}
+
+	wrapped, mErr := json.Marshal(struct {
+		UCP json.RawMessage `json:"ucp"`
+	}{UCP: rawUCP})
+	if mErr != nil {
+		return nil, mErr
+	}
+	var normalized []byte
+	if rc, ok := e.rawCodecFor(specVersion); ok {
+		var nErr error
+		normalized, nErr = rc.NormalizeRequestJSON(op, wrapped)
+		if nErr != nil {
+			return nil, nErr
+		}
+	} else {
+		var nErr error
+		normalized, nErr = legacy.Codec20260111{}.NormalizeRequestJSON(op, wrapped)
+		if nErr != nil {
+			return nil, nErr
+		}
+	}
+	var env struct {
+		UCP schema.UCPMeta `json:"ucp"`
+	}
+	if err := json.Unmarshal(normalized, &env); err != nil {
+		return nil, err
+	}
+	return &env.UCP, nil
+}
+
+func (e *EnvelopeEngine) marshalVersionedUCPMeta(specVersion, op string, ucpMeta *schema.UCPMeta) ([]byte, error) {
+	ucpBytes, err := json.Marshal(ucpMeta)
+	if err != nil {
+		return nil, err
+	}
+	rc, ok := e.rawCodecFor(specVersion)
+	if !ok {
+		return ucpBytes, nil
+	}
+	wrapped, err := json.Marshal(struct {
+		UCP json.RawMessage `json:"ucp"`
+	}{UCP: ucpBytes})
+	if err != nil {
+		return nil, err
+	}
+	down, err := rc.DownconvertResponseJSON(op, wrapped)
+	if err != nil {
+		return nil, err
+	}
+	top, err := schema.ParseTopLevelEnvelope(down)
+	if err != nil {
+		return nil, err
+	}
+	if downUCP, has := top["ucp"]; has && isNonNullJSON(downUCP) {
+		return downUCP, nil
+	}
+	return ucpBytes, nil
 }
 
 func (e *EnvelopeEngine) sessionHasAnyCapabilityForOp(session *negotiate.NegotiatedSession, caps []string) bool {

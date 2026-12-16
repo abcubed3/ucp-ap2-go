@@ -189,12 +189,14 @@ func DoHTTPWithRetry(
 	buildReq func(ctx context.Context) (*http.Request, error),
 ) (int, http.Header, []byte, error) {
 	start := cfg.Clock()
+	reqID := RequestIDFromContext(ctx)
 	spanCtx, endSpan := telemetry.StartTransportCall(ctx, cfg.TelemetryHook, "client", string(transportKind), operation)
 	ev := telemetry.TransportEvent{
 		Role:        "client",
 		Transport:   string(transportKind),
 		Operation:   operation,
 		SpecVersion: cfg.NegotiatedVersion,
+		RequestID:   reqID,
 	}
 	defer func() {
 		ev.Duration = cfg.Clock().Sub(start)
@@ -231,6 +233,19 @@ func DoHTTPWithRetry(
 		if req.Host == "" && req.URL != nil {
 			req.Host = req.URL.Host
 		}
+		if hdrID := SanitizeRequestID(req.Header.Get(HeaderRequestID)); hdrID != "" {
+			reqID = hdrID
+		} else {
+			if reqID == "" {
+				reqID = ResolveOrGenerateRequestID(spanCtx, nil)
+			}
+			if reqID != "" {
+				req.Header.Set(HeaderRequestID, reqID)
+			} else {
+				req.Header.Del(HeaderRequestID)
+			}
+		}
+		ev.RequestID = reqID
 		if cfg.AgentProfileURL != "" && req.Header.Get("UCP-Agent") == "" {
 			hdr, err := signing.FormatUCPAgentWithOptions(cfg.AgentProfileURL, cfg.NegotiatedVersion, cfg.AllowInsecureLoopback)
 			if err != nil {

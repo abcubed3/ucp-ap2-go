@@ -15,6 +15,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
 	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 )
@@ -42,6 +43,7 @@ type RequestMeta struct {
 	Transport          TransportKind
 	Operation          string
 	ResourceID         string
+	RequestID          string
 	AgentProfileHeader string
 	AgentProfileURL    string
 	AgentVersion       string
@@ -297,6 +299,23 @@ func WithCodecRegistry(reg *schema.CodecRegistry) WrapperOption {
 	return func(c *wrapperConfig) { c.codecRegistry = reg }
 }
 
+// WithLegacyCodecs registers the built-in down-level UCP "2026-04-08" and
+// "2026-01-11" [schema.VersionCodec] adapters onto the wrapper's codec registry
+// (cloning [schema.DefaultCodecRegistry] if none was configured so shared
+// global state is never mutated).
+func WithLegacyCodecs() WrapperOption {
+	return func(c *wrapperConfig) {
+		var reg *schema.CodecRegistry
+		if c.codecRegistry != nil {
+			reg = c.codecRegistry.Clone()
+		} else {
+			reg = schema.DefaultCodecRegistry().Clone()
+		}
+		legacy.Register(reg)
+		c.codecRegistry = reg
+	}
+}
+
 // WithAllowCodecFallback enables explicit fallback to the canonical
 // [schema.SpecVersion] codec when a negotiated UCP version has no registered
 // [schema.VersionCodec]. Defaults to false (fail closed with [ErrUnsupportedCodec]).
@@ -472,6 +491,15 @@ func (w *ServiceWrapper) CheckoutSessionStore() CheckoutSessionStore {
 		return nil
 	}
 	return w.engine.cfg.checkoutSessionStore
+}
+
+// CodecRegistry returns the configured [*schema.CodecRegistry], or nil if the
+// wrapper is nil or uninitialized.
+func (w *ServiceWrapper) CodecRegistry() *schema.CodecRegistry {
+	if w == nil || w.engine == nil {
+		return nil
+	}
+	return w.engine.cfg.codecRegistry
 }
 
 // AP2Enabled reports whether any configured server profile declares the AP2

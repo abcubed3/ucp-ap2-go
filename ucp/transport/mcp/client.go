@@ -736,6 +736,10 @@ func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mut
 	}
 
 	start := c.cfg.Clock()
+	reqID := transport.ResolveOrGenerateRequestID(ctx, nil)
+	if reqID != "" {
+		ctx = transport.ContextWithRequestID(ctx, reqID)
+	}
 	spanCtx, endSpan := telemetry.StartTransportCall(ctx, c.cfg.TelemetryHook, "client", string(transport.TransportMCP), toolName)
 	spanState := &transportSpanState{}
 	defer func() {
@@ -745,6 +749,7 @@ func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mut
 			Transport:          string(transport.TransportMCP),
 			Operation:          toolName,
 			SpecVersion:        c.cfg.NegotiatedVersion,
+			RequestID:          reqID,
 			StatusCode:         spanState.statusCode,
 			RecoverableDecline: spanState.recoverableDecline,
 			DeclineCode:        spanState.declineCode,
@@ -929,12 +934,14 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 	}
 
 	spanState, hasOuterSpan := ctx.Value(transportSpanStateKey{}).(*transportSpanState)
+	reqID := transport.ResolveOrGenerateRequestID(ctx, origReq.Header)
 	spanCtx := ctx
 	ev := telemetry.TransportEvent{
 		Role:        "client",
 		Transport:   string(transport.TransportMCP),
 		Operation:   opName,
 		SpecVersion: rt.cfg.NegotiatedVersion,
+		RequestID:   reqID,
 	}
 	var endSpan func(telemetry.TransportEvent)
 	if !hasOuterSpan {
@@ -972,6 +979,11 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 		attemptReq.RequestURI = ""
 		if attemptReq.Host == "" && attemptReq.URL != nil {
 			attemptReq.Host = attemptReq.URL.Host
+		}
+		if reqID != "" {
+			attemptReq.Header.Set(transport.HeaderRequestID, reqID)
+		} else {
+			attemptReq.Header.Del(transport.HeaderRequestID)
 		}
 		if len(reqBody) > 0 {
 			attemptReq.Body = io.NopCloser(bytes.NewReader(reqBody))

@@ -334,6 +334,11 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig, opts []Serv
 }
 
 func (s *mcpServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	reqID := transport.ResolveOrGenerateRequestID(r.Context(), r.Header)
+	if reqID != "" {
+		w.Header().Set(transport.HeaderRequestID, reqID)
+		r = r.WithContext(transport.ContextWithRequestID(r.Context(), reqID))
+	}
 	ctx := telemetry.ExtractHTTP(r.Context(), s.wrapper.TelemetryHook(), r.Header)
 	if ctx != r.Context() {
 		r = r.WithContext(ctx)
@@ -860,179 +865,80 @@ func buildToolRequestMeta(req *sdkmcp.CallToolRequest, acceptLegacyMeta bool) (j
 }
 
 func dispatchTool(ctx context.Context, wrapper *transport.ServiceWrapper, meta transport.RequestMeta, toolName string, rawArgs json.RawMessage) (json.RawMessage, error) {
+	var (
+		op    string
+		resID string
+		body  []byte
+		err   error
+	)
 	switch toolName {
 	case ToolSearchCatalog:
-		var req schema.CatalogSearchRequest
-		if len(bytes.TrimSpace(rawArgs)) > 0 {
-			if err := json.Unmarshal(rawArgs, &req); err != nil {
-				return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
-			}
-		}
-		res, err := wrapper.SearchCatalog(ctx, meta, &req)
-		return rawResultOrErr(res, err)
+		op, body = transport.OpSearchCatalog, rawArgs
 	case ToolLookupCatalog:
-		var req schema.CatalogLookupRequest
-		if err := json.Unmarshal(rawArgs, &req); err != nil {
-			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
-		}
-		res, err := wrapper.LookupCatalog(ctx, meta, &req)
-		return rawResultOrErr(res, err)
+		op, body = transport.OpLookupCatalog, rawArgs
 	case ToolGetProduct:
-		var req schema.GetProductRequest
-		if err := json.Unmarshal(rawArgs, &req); err != nil {
-			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
-		}
-		res, err := wrapper.GetProduct(ctx, meta, &req)
-		return rawResultOrErr(res, err)
+		op, body = transport.OpGetProduct, rawArgs
 	case ToolLookupCatalogItem:
-		id, _, err := splitIDAndBody(rawArgs)
-		if err != nil {
-			return nil, err
-		}
-		res, err := wrapper.LookupCatalogItem(ctx, meta, id)
-		return rawResultOrErr(res, err)
+		op = transport.OpLookupCatalogItem
+		resID, _, err = splitIDAndBody(rawArgs)
 	case ToolSearchLocations:
-		var req schema.LocationSearchRequest
-		if len(bytes.TrimSpace(rawArgs)) > 0 {
-			if err := json.Unmarshal(rawArgs, &req); err != nil {
-				return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
-			}
-		}
-		res, err := wrapper.SearchLocations(ctx, meta, &req)
-		return rawResultOrErr(res, err)
+		op, body = transport.OpSearchLocations, rawArgs
 	case ToolLookupLocation:
-		id, _, err := splitIDAndBody(rawArgs)
-		if err != nil {
-			return nil, err
-		}
-		res, err := wrapper.LookupLocation(ctx, meta, id)
-		return rawResultOrErr(res, err)
+		op = transport.OpLookupLocation
+		resID, _, err = splitIDAndBody(rawArgs)
 	case ToolLookupLocations:
-		var req schema.LocationLookupRequest
-		if err := json.Unmarshal(rawArgs, &req); err != nil {
-			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
-		}
-		res, err := wrapper.LookupLocations(ctx, meta, &req)
-		return rawResultOrErr(res, err)
+		op, body = transport.OpLookupLocations, rawArgs
 	case ToolAsk:
-		var req schema.AskRequest
-		if err := json.Unmarshal(rawArgs, &req); err != nil {
-			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
-		}
-		res, err := wrapper.Ask(ctx, meta, &req)
-		return rawResultOrErr(res, err)
+		op, body = transport.OpAsk, rawArgs
 	case ToolCreateCart:
-		var req schema.CreateCartRequest
-		if err := json.Unmarshal(rawArgs, &req); err != nil {
-			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
-		}
-		res, err := wrapper.CreateCart(ctx, meta, &req)
-		return rawResultOrErr(res, err)
+		op, body = transport.OpCreateCart, rawArgs
 	case ToolGetCart:
-		id, _, err := splitIDAndBody(rawArgs)
-		if err != nil {
-			return nil, err
-		}
-		res, err := wrapper.GetCart(ctx, meta, id)
-		return rawResultOrErr(res, err)
+		op = transport.OpGetCart
+		resID, _, err = splitIDAndBody(rawArgs)
 	case ToolUpdateCart:
-		id, body, err := splitIDAndBody(rawArgs)
-		if err != nil {
-			return nil, err
-		}
-		meta.RawRequest = body
-		var req schema.UpdateCartRequest
-		if err := json.Unmarshal(body, &req); err != nil {
-			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
-		}
-		res, err := wrapper.UpdateCart(ctx, meta, id, &req)
-		return rawResultOrErr(res, err)
+		op = transport.OpUpdateCart
+		resID, body, err = splitIDAndBody(rawArgs)
 	case ToolCancelCart:
-		id, _, err := splitIDAndBody(rawArgs)
-		if err != nil {
-			return nil, err
-		}
-		res, err := wrapper.CancelCart(ctx, meta, id)
-		return rawResultOrErr(res, err)
+		op = transport.OpCancelCart
+		resID, _, err = splitIDAndBody(rawArgs)
 	case ToolCreateCheckout:
-		var req schema.CreateCheckoutRequest
-		if err := json.Unmarshal(rawArgs, &req); err != nil {
-			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
-		}
-		res, err := wrapper.CreateCheckout(ctx, meta, &req)
-		return rawResultOrErr(res, err)
+		op, body = transport.OpCreateCheckout, rawArgs
 	case ToolGetCheckout:
-		id, _, err := splitIDAndBody(rawArgs)
-		if err != nil {
-			return nil, err
-		}
-		res, err := wrapper.GetCheckout(ctx, meta, id)
-		return rawResultOrErr(res, err)
+		op = transport.OpGetCheckout
+		resID, _, err = splitIDAndBody(rawArgs)
 	case ToolUpdateCheckout:
-		id, body, err := splitIDAndBody(rawArgs)
-		if err != nil {
-			return nil, err
-		}
-		meta.RawRequest = body
-		var req schema.UpdateCheckoutRequest
-		if err := json.Unmarshal(body, &req); err != nil {
-			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
-		}
-		res, err := wrapper.UpdateCheckout(ctx, meta, id, &req)
-		return rawResultOrErr(res, err)
+		op = transport.OpUpdateCheckout
+		resID, body, err = splitIDAndBody(rawArgs)
 	case ToolCompleteCheckout:
-		id, body, err := splitIDAndBody(rawArgs)
-		if err != nil {
-			return nil, err
-		}
-		meta.RawRequest = body
-		var req schema.CompleteCheckoutRequest
-		if len(bytes.TrimSpace(body)) > 0 {
-			if err := json.Unmarshal(body, &req); err != nil {
-				return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
-			}
-		}
-		res, err := wrapper.CompleteCheckout(ctx, meta, id, &req)
-		return rawResultOrErr(res, err)
+		op = transport.OpCompleteCheckout
+		resID, body, err = splitIDAndBody(rawArgs)
 	case ToolCancelCheckout:
-		id, _, err := splitIDAndBody(rawArgs)
-		if err != nil {
-			return nil, err
-		}
-		res, err := wrapper.CancelCheckout(ctx, meta, id)
-		return rawResultOrErr(res, err)
+		op = transport.OpCancelCheckout
+		resID, _, err = splitIDAndBody(rawArgs)
 	case ToolGetOrder:
-		id, _, err := splitIDAndBody(rawArgs)
-		if err != nil {
-			return nil, err
-		}
-		res, err := wrapper.GetOrder(ctx, meta, id)
-		return rawResultOrErr(res, err)
+		op = transport.OpGetOrder
+		resID, _, err = splitIDAndBody(rawArgs)
 	case ToolUpdateOrder:
-		id, body, err := splitIDAndOrderBody(rawArgs)
-		if err != nil {
-			return nil, err
-		}
-		meta.RawRequest = body
-		var req schema.Order
-		if err := json.Unmarshal(body, &req); err != nil {
-			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
-		}
-		res, err := wrapper.UpdateOrder(ctx, meta, id, &req)
-		return rawResultOrErr(res, err)
+		op = transport.OpUpdateOrder
+		resID, body, err = splitIDAndOrderBody(rawArgs)
 	case ToolCancelOrder:
-		id, _, err := splitIDAndBody(rawArgs)
-		if err != nil {
-			return nil, err
-		}
-		res, err := wrapper.CancelOrder(ctx, meta, id)
-		return rawResultOrErr(res, err)
+		op = transport.OpCancelOrder
+		resID, _, err = splitIDAndBody(rawArgs)
 	default:
 		return nil, fmt.Errorf("%w: unknown MCP tool %q", transport.ErrInvalidRequest, toolName)
 	}
-}
-
-func rawResultOrErr[T any](res *transport.CallResult[T], err error) (json.RawMessage, error) {
+	if err != nil {
+		return nil, err
+	}
+	meta.Operation = op
+	meta.ResourceID = resID
+	meta.RawRequest = body
+	res, err := wrapper.HandleEnvelope(ctx, &transport.OperationEnvelope{
+		Operation:  op,
+		ResourceID: resID,
+		Meta:       meta,
+		RawRequest: body,
+	})
 	if err != nil {
 		return nil, err
 	}

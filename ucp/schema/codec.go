@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -14,6 +16,16 @@ type VersionCodec interface {
 	Version() string
 	DecodeRequest(op string, raw []byte, dst any) error
 	EncodeResponse(op string, src any) ([]byte, error)
+}
+
+// RawVersionCodec is an optional extension of [VersionCodec] that translates
+// raw wire JSON payloads between a versioned wire format and canonical
+// [SpecVersion] JSON without requiring Go struct decoding (used by reverse
+// proxies and wire validation).
+type RawVersionCodec interface {
+	VersionCodec
+	NormalizeRequestJSON(op string, raw []byte) ([]byte, error)
+	DownconvertResponseJSON(op string, canonicalRaw []byte) ([]byte, error)
 }
 
 // CodecRegistry stores [VersionCodec] implementations keyed by UCP spec version.
@@ -45,6 +57,21 @@ func DefaultCodecRegistry() *CodecRegistry {
 	return defaultCodecReg
 }
 
+// Clone returns a shallow copy of r so callers can register additional codecs
+// without mutating the source registry.
+func (r *CodecRegistry) Clone() *CodecRegistry {
+	out := NewCodecRegistry()
+	if r == nil {
+		return out
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for k, v := range r.codecs {
+		out.codecs[k] = v
+	}
+	return out
+}
+
 // Register adds or replaces a [VersionCodec] in the registry.
 // Calls with a nil registry, nil codec, or empty Version() are ignored.
 func (r *CodecRegistry) Register(c VersionCodec) {
@@ -74,9 +101,21 @@ func (r *CodecRegistry) Codec(version string) (VersionCodec, bool) {
 	return c, ok
 }
 
+// Versions returns a sorted slice of all registered UCP versions.
+func (r *CodecRegistry) Versions() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.Sorted(maps.Keys(r.codecs))
+}
+
 type identityCodec struct {
 	version string
 }
+
+var _ RawVersionCodec = identityCodec{}
 
 func (c identityCodec) Version() string {
 	return c.version
@@ -97,4 +136,18 @@ func (c identityCodec) EncodeResponse(_ string, src any) ([]byte, error) {
 		return nil, nil
 	}
 	return json.Marshal(src)
+}
+
+func (c identityCodec) NormalizeRequestJSON(_ string, raw []byte) ([]byte, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+	return slices.Clone(raw), nil
+}
+
+func (c identityCodec) DownconvertResponseJSON(_ string, canonicalRaw []byte) ([]byte, error) {
+	if len(bytes.TrimSpace(canonicalRaw)) == 0 {
+		return nil, nil
+	}
+	return slices.Clone(canonicalRaw), nil
 }

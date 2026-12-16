@@ -28,6 +28,7 @@ type serverConfig struct {
 	basePath          string
 	wrapperOpts       []transport.WrapperOption
 	verifyOpts        *signing.VerifyOptions
+	signResponses     *signing.SignOptions
 	requireSignatures bool
 	maxBodyBytes      int64
 }
@@ -65,6 +66,16 @@ func WithVerifySignatures(opts signing.VerifyOptions) ServerOption {
 // UCP-Agent profile's keys when true.
 func WithRequireSignatures(required bool) ServerOption {
 	return func(c *serverConfig) { c.requireSignatures = required }
+}
+
+// WithSignResponses signs outbound REST HTTP responses with RFC 9421
+// ecdsa-p256-sha256 headers and freshly computed Content-Digest after
+// [transport.EnvelopeEngine] completes body splicing.
+func WithSignResponses(opts signing.SignOptions) ServerOption {
+	return func(c *serverConfig) {
+		cp := opts
+		c.signResponses = &cp
+	}
 }
 
 // WithMaxBodyBytes caps inbound REST request body sizes (default 1 MiB).
@@ -181,11 +192,19 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 	if cfg.basePath != "" {
 		handler = http.StripPrefix(cfg.basePath, mux)
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hook := s.wrapper.TelemetryHook()
-		ctx := telemetry.ExtractHTTP(r.Context(), hook, r.Header)
-		if ctx != r.Context() {
-			r = r.WithContext(ctx)
+	var respSignMW func(http.Handler) http.Handler
+	var respSignInitErr error
+	if cfg.signResponses != nil {
+		signOpts := *cfg.signResponses
+		if signOpts.Clock == nil {
+			signOpts.Clock = wrapper.Clock()
+		}
+		respSignMW, respSignInitErr = signing.NewResponseSigningMiddleware(signOpts)
+	}
+	innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if respSignInitErr != nil {
+			transport.WriteJSONError(w, respSignInitErr)
+			return
 		}
 		verifiedBody, hasVerifiedBody, nextCtx, err := s.verifyRequest(r)
 		if err != nil {
@@ -199,6 +218,23 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 			r = r.WithContext(context.WithValue(r.Context(), verifiedBodyKey{}, verifiedBody))
 		}
 		handler.ServeHTTP(w, r)
+	})
+	var serveHandler http.Handler = innerHandler
+	if respSignMW != nil {
+		serveHandler = respSignMW(innerHandler)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := transport.ResolveOrGenerateRequestID(r.Context(), r.Header)
+		if reqID != "" {
+			w.Header().Set(transport.HeaderRequestID, reqID)
+			r = r.WithContext(transport.ContextWithRequestID(r.Context(), reqID))
+		}
+		hook := s.wrapper.TelemetryHook()
+		ctx := telemetry.ExtractHTTP(r.Context(), hook, r.Header)
+		if ctx != r.Context() {
+			r = r.WithContext(ctx)
+		}
+		serveHandler.ServeHTTP(w, r)
 	})
 }
 
@@ -257,6 +293,7 @@ func (s *restServer) verifyRequest(r *http.Request) ([]byte, bool, context.Conte
 func (s *restServer) meta(r *http.Request, rawBody []byte) transport.RequestMeta {
 	return transport.RequestMeta{
 		Transport:          transport.TransportREST,
+		RequestID:          transport.RequestIDFromContext(r.Context()),
 		AgentProfileHeader: r.Header.Get("UCP-Agent"),
 		IdempotencyKey:     r.Header.Get("Idempotency-Key"),
 		RawRequest:         rawBody,
@@ -313,26 +350,44 @@ func writeCallResult[T any](w http.ResponseWriter, createdStatus int, res *trans
 	_, _ = w.Write(res.RawBody) // #nosec G705 -- JSON API response with application/json and nosniff headers
 }
 
-func (s *restServer) handleSearchCatalog(w http.ResponseWriter, r *http.Request) {
-	var req schema.CatalogSearchRequest
-	raw, err := s.decodeBody(r, &req, true)
+func (s *restServer) dispatchEnvelope(w http.ResponseWriter, r *http.Request, op, resID string, allowEmpty bool, defaultStatus int) {
+	raw, err := s.decodeBody(r, nil, allowEmpty)
 	if err != nil {
 		transport.WriteJSONError(w, err)
 		return
 	}
-	res, err := s.wrapper.SearchCatalog(r.Context(), s.meta(r, raw), &req)
-	writeCallResult(w, http.StatusOK, res, err)
+	meta := s.meta(r, raw)
+	meta.Operation = op
+	meta.ResourceID = resID
+	res, err := s.wrapper.HandleEnvelope(r.Context(), &transport.OperationEnvelope{
+		Operation:  op,
+		ResourceID: resID,
+		Meta:       meta,
+		RawRequest: raw,
+	})
+	if err != nil {
+		transport.WriteJSONError(w, err)
+		return
+	}
+	status := res.StatusCode
+	if status == 0 {
+		status = defaultStatus
+	}
+	if status == 0 || res.Recoverable != nil {
+		status = http.StatusOK
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_, _ = w.Write(res.RawBody) // #nosec G705 -- JSON API response with application/json and nosniff headers
+}
+
+func (s *restServer) handleSearchCatalog(w http.ResponseWriter, r *http.Request) {
+	s.dispatchEnvelope(w, r, transport.OpSearchCatalog, "", true, http.StatusOK)
 }
 
 func (s *restServer) handleLookupCatalog(w http.ResponseWriter, r *http.Request) {
-	var req schema.CatalogLookupRequest
-	raw, err := s.decodeBody(r, &req, false)
-	if err != nil {
-		transport.WriteJSONError(w, err)
-		return
-	}
-	res, err := s.wrapper.LookupCatalog(r.Context(), s.meta(r, raw), &req)
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpLookupCatalog, "", false, http.StatusOK)
 }
 
 func (s *restServer) handleGetProduct(w http.ResponseWriter, r *http.Request) {
@@ -374,140 +429,69 @@ func (s *restServer) handleGetProduct(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *restServer) handleLookupCatalogItem(w http.ResponseWriter, r *http.Request) {
-	res, err := s.wrapper.LookupCatalogItem(r.Context(), s.meta(r, nil), r.PathValue("id"))
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpLookupCatalogItem, r.PathValue("id"), true, http.StatusOK)
 }
 
 func (s *restServer) handleSearchLocations(w http.ResponseWriter, r *http.Request) {
-	var req schema.LocationSearchRequest
-	raw, err := s.decodeBody(r, &req, true)
-	if err != nil {
-		transport.WriteJSONError(w, err)
-		return
-	}
-	res, err := s.wrapper.SearchLocations(r.Context(), s.meta(r, raw), &req)
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpSearchLocations, "", true, http.StatusOK)
 }
 
 func (s *restServer) handleLookupLocation(w http.ResponseWriter, r *http.Request) {
-	res, err := s.wrapper.LookupLocation(r.Context(), s.meta(r, nil), r.PathValue("id"))
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpLookupLocation, r.PathValue("id"), true, http.StatusOK)
 }
 
 func (s *restServer) handleLookupLocations(w http.ResponseWriter, r *http.Request) {
-	var req schema.LocationLookupRequest
-	raw, err := s.decodeBody(r, &req, false)
-	if err != nil {
-		transport.WriteJSONError(w, err)
-		return
-	}
-	res, err := s.wrapper.LookupLocations(r.Context(), s.meta(r, raw), &req)
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpLookupLocations, "", false, http.StatusOK)
 }
 
 func (s *restServer) handleAsk(w http.ResponseWriter, r *http.Request) {
-	var req schema.AskRequest
-	raw, err := s.decodeBody(r, &req, false)
-	if err != nil {
-		transport.WriteJSONError(w, err)
-		return
-	}
-	res, err := s.wrapper.Ask(r.Context(), s.meta(r, raw), &req)
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpAsk, "", false, http.StatusOK)
 }
 
 func (s *restServer) handleCreateCart(w http.ResponseWriter, r *http.Request) {
-	var req schema.CreateCartRequest
-	raw, err := s.decodeBody(r, &req, false)
-	if err != nil {
-		transport.WriteJSONError(w, err)
-		return
-	}
-	res, err := s.wrapper.CreateCart(r.Context(), s.meta(r, raw), &req)
-	writeCallResult(w, http.StatusCreated, res, err)
+	s.dispatchEnvelope(w, r, transport.OpCreateCart, "", false, http.StatusCreated)
 }
 
 func (s *restServer) handleGetCart(w http.ResponseWriter, r *http.Request) {
-	res, err := s.wrapper.GetCart(r.Context(), s.meta(r, nil), r.PathValue("id"))
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpGetCart, r.PathValue("id"), true, http.StatusOK)
 }
 
 func (s *restServer) handleUpdateCart(w http.ResponseWriter, r *http.Request) {
-	var req schema.UpdateCartRequest
-	raw, err := s.decodeBody(r, &req, false)
-	if err != nil {
-		transport.WriteJSONError(w, err)
-		return
-	}
-	res, err := s.wrapper.UpdateCart(r.Context(), s.meta(r, raw), r.PathValue("id"), &req)
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpUpdateCart, r.PathValue("id"), false, http.StatusOK)
 }
 
 func (s *restServer) handleCancelCart(w http.ResponseWriter, r *http.Request) {
-	res, err := s.wrapper.CancelCart(r.Context(), s.meta(r, nil), r.PathValue("id"))
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpCancelCart, r.PathValue("id"), true, http.StatusOK)
 }
 
 func (s *restServer) handleCreateCheckout(w http.ResponseWriter, r *http.Request) {
-	var req schema.CreateCheckoutRequest
-	raw, err := s.decodeBody(r, &req, false)
-	if err != nil {
-		transport.WriteJSONError(w, err)
-		return
-	}
-	res, err := s.wrapper.CreateCheckout(r.Context(), s.meta(r, raw), &req)
-	writeCallResult(w, http.StatusCreated, res, err)
+	s.dispatchEnvelope(w, r, transport.OpCreateCheckout, "", false, http.StatusCreated)
 }
 
 func (s *restServer) handleGetCheckout(w http.ResponseWriter, r *http.Request) {
-	res, err := s.wrapper.GetCheckout(r.Context(), s.meta(r, nil), r.PathValue("id"))
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpGetCheckout, r.PathValue("id"), true, http.StatusOK)
 }
 
 func (s *restServer) handleUpdateCheckout(w http.ResponseWriter, r *http.Request) {
-	var req schema.UpdateCheckoutRequest
-	raw, err := s.decodeBody(r, &req, false)
-	if err != nil {
-		transport.WriteJSONError(w, err)
-		return
-	}
-	res, err := s.wrapper.UpdateCheckout(r.Context(), s.meta(r, raw), r.PathValue("id"), &req)
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpUpdateCheckout, r.PathValue("id"), false, http.StatusOK)
 }
 
 func (s *restServer) handleCompleteCheckout(w http.ResponseWriter, r *http.Request) {
-	var req schema.CompleteCheckoutRequest
-	raw, err := s.decodeBody(r, &req, true)
-	if err != nil {
-		transport.WriteJSONError(w, err)
-		return
-	}
-	res, err := s.wrapper.CompleteCheckout(r.Context(), s.meta(r, raw), r.PathValue("id"), &req)
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpCompleteCheckout, r.PathValue("id"), true, http.StatusOK)
 }
 
 func (s *restServer) handleCancelCheckout(w http.ResponseWriter, r *http.Request) {
-	res, err := s.wrapper.CancelCheckout(r.Context(), s.meta(r, nil), r.PathValue("id"))
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpCancelCheckout, r.PathValue("id"), true, http.StatusOK)
 }
 
 func (s *restServer) handleGetOrder(w http.ResponseWriter, r *http.Request) {
-	res, err := s.wrapper.GetOrder(r.Context(), s.meta(r, nil), r.PathValue("id"))
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpGetOrder, r.PathValue("id"), true, http.StatusOK)
 }
 
 func (s *restServer) handleUpdateOrder(w http.ResponseWriter, r *http.Request) {
-	var req schema.Order
-	raw, err := s.decodeBody(r, &req, false)
-	if err != nil {
-		transport.WriteJSONError(w, err)
-		return
-	}
-	res, err := s.wrapper.UpdateOrder(r.Context(), s.meta(r, raw), r.PathValue("id"), &req)
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpUpdateOrder, r.PathValue("id"), false, http.StatusOK)
 }
 
 func (s *restServer) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
-	res, err := s.wrapper.CancelOrder(r.Context(), s.meta(r, nil), r.PathValue("id"))
-	writeCallResult(w, http.StatusOK, res, err)
+	s.dispatchEnvelope(w, r, transport.OpCancelOrder, r.PathValue("id"), true, http.StatusOK)
 }

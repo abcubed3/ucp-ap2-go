@@ -206,6 +206,11 @@ func NewReceiverHandler(fn HandlerFunc, opts ...ReceiverOption) http.Handler {
 
 func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	start := r.clock()
+	reqID := transport.ResolveOrGenerateRequestID(req.Context(), req.Header)
+	if reqID != "" {
+		w.Header().Set(transport.HeaderRequestID, reqID)
+		req = req.WithContext(transport.ContextWithRequestID(req.Context(), reqID))
+	}
 	ctx := telemetry.ExtractHTTP(req.Context(), r.hook, req.Header)
 	spanCtx, endSpan := telemetry.StartWebhook(ctx, r.hook, "inbound", "")
 	if spanCtx != req.Context() {
@@ -213,6 +218,7 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	ev := telemetry.WebhookEvent{
 		Direction: "inbound",
+		RequestID: reqID,
 		Attempt:   1,
 	}
 	defer func() {

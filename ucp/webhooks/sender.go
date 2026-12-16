@@ -260,11 +260,13 @@ func (s *Sender) deliverPayload(ctx context.Context, targetURL, eventID, eventTy
 
 func (s *Sender) deliverOnce(ctx context.Context, target, eventID, eventType string, payload []byte, attempt int) (*Ack, bool, time.Duration, error) {
 	start := s.clock()
+	reqID := transport.ResolveOrGenerateRequestID(ctx, nil)
 	spanCtx, endSpan := telemetry.StartWebhook(ctx, s.hook, "outbound", eventType)
 	ev := telemetry.WebhookEvent{
 		Direction: "outbound",
 		EventID:   eventID,
 		EventType: eventType,
+		RequestID: reqID,
 		Attempt:   attempt,
 	}
 	defer func() {
@@ -290,6 +292,9 @@ func (s *Sender) deliverOnce(ctx context.Context, target, eventID, eventType str
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set(HeaderIdempotencyKey, eventID)
+	if reqID != "" {
+		req.Header.Set(transport.HeaderRequestID, reqID)
+	}
 	if s.ucpAgentHeader != "" {
 		req.Header.Set("UCP-Agent", s.ucpAgentHeader)
 	}

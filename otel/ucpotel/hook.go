@@ -475,6 +475,10 @@ func (h *hook) finishTransportCall(ctx context.Context, span trace.Span, ev ucpt
 	if ev.AuthOutcome != "" {
 		attrs = append(attrs, attribute.String("ucp.auth_outcome", boundedAuthOutcome(ev.AuthOutcome)))
 	}
+	if validRequestID(ev.RequestID) {
+		// Record Request-Id on spans only (never on metrics to avoid unbounded cardinality).
+		attrs = append(attrs, attribute.String("ucp.request_id", ev.RequestID))
+	}
 	span.SetAttributes(attrs...)
 	finishSpan(span, ev.Err, end)
 
@@ -552,13 +556,17 @@ func (h *hook) OnWebhook(ctx context.Context, ev ucptelemetry.WebhookEvent) {
 }
 
 func (h *hook) finishWebhook(ctx context.Context, span trace.Span, ev ucptelemetry.WebhookEvent, end time.Time) {
-	span.SetAttributes(
+	attrs := []attribute.KeyValue{
 		attribute.String("ucp.webhook.direction", ev.Direction),
 		attribute.String("ucp.webhook.event_id", ev.EventID),
 		attribute.String("ucp.webhook.event_type", ev.EventType),
 		attribute.Int("ucp.webhook.attempt", ev.Attempt),
 		attribute.Int("ucp.status_code", ev.StatusCode),
-	)
+	}
+	if validRequestID(ev.RequestID) {
+		attrs = append(attrs, attribute.String("ucp.request_id", ev.RequestID))
+	}
+	span.SetAttributes(attrs...)
 	finishSpan(span, ev.Err, end)
 
 	if h.webhookDeliveries != nil {
@@ -757,6 +765,23 @@ func boundedAuthOutcome(outcome string) string {
 	default:
 		return "other"
 	}
+}
+
+func validRequestID(id string) bool {
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	for i := range len(id) {
+		b := id[i]
+		if (b >= 'A' && b <= 'Z') ||
+			(b >= 'a' && b <= 'z') ||
+			(b >= '0' && b <= '9') ||
+			b == '.' || b == '_' || b == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func boundedWebhookEventType(eventType string) string {

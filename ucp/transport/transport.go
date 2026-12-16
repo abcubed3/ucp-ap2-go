@@ -683,6 +683,7 @@ type CallContext struct {
 	Transport       TransportKind
 	Operation       string
 	ResourceID      string
+	RequestID       string
 	AgentProfileURL string
 	AgentProfile    *discovery.Profile
 	Session         *negotiate.NegotiatedSession
