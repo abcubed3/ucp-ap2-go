@@ -245,6 +245,9 @@
           "items": {
             "$ref": "#/$defs/Action"
           }
+        },
+        "loyalty": {
+          "$ref": "#/$defs/LoyaltyExtension"
         }
       }
     },
@@ -288,6 +291,9 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "loyalty": {
+          "$ref": "#/$defs/LoyaltyExtension"
         }
       }
     },
@@ -319,6 +325,9 @@
           "items": {
             "$ref": "#/$defs/Action"
           }
+        },
+        "loyalty": {
+          "$ref": "#/$defs/LoyaltyExtension"
         }
       }
     },
@@ -411,6 +420,125 @@
           "items": {
             "$ref": "#/$defs/Action"
           }
+        },
+        "loyalty": {
+          "$ref": "#/$defs/LoyaltyExtension"
+        }
+      }
+    },
+    "LoyaltyAccount": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "program_id",
+        "member_id"
+      ],
+      "properties": {
+        "program_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "member_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tier": {
+          "type": "string"
+        },
+        "points_balance": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency_value": {
+          "$ref": "#/$defs/Money"
+        }
+      }
+    },
+    "LoyaltyRedemption": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "program_id",
+        "points_to_redeem"
+      ],
+      "properties": {
+        "program_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "points_to_redeem": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "discount_amount": {
+          "$ref": "#/$defs/Money"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "applied",
+            "rejected"
+          ]
+        }
+      }
+    },
+    "LoyaltyProgramEntry": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "member_id": {
+          "type": "string"
+        },
+        "tier": {
+          "type": "string"
+        },
+        "points_balance": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "points_to_earn": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "points_earned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency_value": {
+          "$ref": "#/$defs/Money"
+        },
+        "member_price": {
+          "$ref": "#/$defs/Money"
+        },
+        "enrollment_url": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
+    "LoyaltyExtension": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "account": {
+          "$ref": "#/$defs/LoyaltyAccount"
+        },
+        "programs": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/LoyaltyProgramEntry"
+          }
+        },
+        "redemptions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LoyaltyRedemption"
+          }
+        },
+        "points_earned": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     },

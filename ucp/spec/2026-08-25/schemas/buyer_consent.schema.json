@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ucp.dev/2026-08-25/schemas/buyer_consent.schema.json",
+  "title": "BuyerConsentExtension",
+  "description": "UCP 2026-08-25 dev.ucp.shopping.buyer_consent extension schema snapshot.",
+  "$ref": "#/$defs/BuyerConsentExtension",
+  "$defs": {
+    "LinkRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ],
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "rel": {
+          "type": "string"
+        }
+      }
+    },
+    "ConsentSegmentState": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "granted"
+      ],
+      "properties": {
+        "granted": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "business",
+            "platform"
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LinkRef"
+          }
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "ConsentEntry": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "granted",
+        "source",
+        "description"
+      ],
+      "properties": {
+        "granted": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "business",
+            "platform"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LinkRef"
+          }
+        },
+        "segments": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ConsentSegmentState"
+          }
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "BuyerConsentExtension": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "granted",
+        "source",
+        "description"
+      ],
+      "properties": {
+        "granted": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "business",
+            "platform"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LinkRef"
+          }
+        },
+        "segments": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ConsentSegmentState"
+          }
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConsentEntry"
+          }
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    }
+  }
+}

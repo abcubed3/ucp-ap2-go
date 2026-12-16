@@ -13,7 +13,9 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
+	"github.com/abcubed3/ucp-ap2-go/ucp/internal/pii"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
+	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 )
@@ -58,7 +60,6 @@ var (
 var (
 	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*`)
 	emailPattern      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	panPattern        = regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`)
 	phonePattern      = regexp.MustCompile(`(?:\+\d{1,3}[\s.-]?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}|\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}|\b\d{10})\b`)
 	ipv4Pattern       = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	ipv6Pattern       = regexp.MustCompile(`(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}`)
@@ -130,12 +131,7 @@ func SanitizeMessage(s string) string {
 	s = authHeaderPattern.ReplaceAllString(s, "$1 [REDACTED]")
 	s = urlUserinfoRegexp.ReplaceAllString(s, "https://[REDACTED]@")
 	s = emailPattern.ReplaceAllString(s, "[REDACTED]")
-	s = panPattern.ReplaceAllStringFunc(s, func(m string) string {
-		if passesLuhn(m) {
-			return "[REDACTED]"
-		}
-		return m
-	})
+	s = pii.RedactPANs(s)
 	s = phonePattern.ReplaceAllString(s, "[REDACTED]")
 	s = ipv4Pattern.ReplaceAllStringFunc(s, func(m string) string {
 		if addr, err := netip.ParseAddr(m); err == nil && addr.Is4() {
@@ -153,38 +149,6 @@ func SanitizeMessage(s string) string {
 		return m
 	})
 	return s
-}
-
-func passesLuhn(s string) bool {
-	var digits [19]int
-	n := 0
-	for i := range len(s) {
-		c := s[i]
-		if c >= '0' && c <= '9' {
-			if n >= len(digits) {
-				return false
-			}
-			digits[n] = int(c - '0')
-			n++
-		}
-	}
-	if n < 13 || n > 19 {
-		return false
-	}
-	sum := 0
-	dbl := false
-	for i := n - 1; i >= 0; i-- {
-		d := digits[i]
-		if dbl {
-			d *= 2
-			if d > 9 {
-				d -= 9
-			}
-		}
-		sum += d
-		dbl = !dbl
-	}
-	return sum%10 == 0
 }
 
 // Error implements error without exposing buyer PII.
@@ -313,7 +277,11 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, discovery.ErrUserinfoDisallowed),
 		errors.Is(err, mandate.ErrInvalidMandate),
 		errors.Is(err, vdc.ErrInvalidJWK),
-		errors.Is(err, verify.ErrMissingCheckoutBinding):
+		errors.Is(err, verify.ErrMissingCheckoutBinding),
+		errors.Is(err, payment.ErrRawPANDetected),
+		errors.Is(err, payment.ErrInvalidCredential),
+		errors.Is(err, payment.ErrInvalidAuthAction),
+		errors.Is(err, payment.ErrUnsupportedHandler):
 		return http.StatusBadRequest
 	case errors.Is(err, ErrUnprocessable),
 		errors.Is(err, verify.ErrCheckoutDigestMismatch),
@@ -321,7 +289,8 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, verify.ErrBudgetExceeded),
 		errors.Is(err, verify.ErrMerchantDisallowed),
 		errors.Is(err, verify.ErrInstrumentDisallowed),
-		errors.Is(err, verify.ErrHumanApprovalRequired):
+		errors.Is(err, verify.ErrHumanApprovalRequired),
+		errors.Is(err, payment.ErrInvalidSplitAllocation):
 		return http.StatusUnprocessableEntity
 	default:
 		return http.StatusInternalServerError

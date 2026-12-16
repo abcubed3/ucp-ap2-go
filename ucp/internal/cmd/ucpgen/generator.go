@@ -1543,6 +1543,12 @@ var initialisms = map[string]string{
 	"rest": "REST",
 	"mcp":  "MCP",
 	"a2a":  "A2A",
+	"acs":  "ACS",
+	"ds":   "DS",
+	"eci":  "ECI",
+	"cavv": "CAVV",
+	"creq": "CReq",
+	"cres": "CRes",
 }
 
 func goIdentifier(s string) string {

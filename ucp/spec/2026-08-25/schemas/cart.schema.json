@@ -163,6 +163,8 @@
             "discount",
             "tax",
             "fulfillment",
+            "deposit",
+            "due_now",
             "total"
           ]
         },
@@ -313,12 +315,52 @@
         }
       }
     },
+    "LoyaltyProgramEntry": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "member_id": {
+          "type": "string"
+        },
+        "tier": {
+          "type": "string"
+        },
+        "points_balance": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "points_to_earn": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "points_earned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency_value": {
+          "$ref": "#/$defs/Money"
+        },
+        "member_price": {
+          "$ref": "#/$defs/Money"
+        },
+        "enrollment_url": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
     "LoyaltyExtension": {
       "type": "object",
       "additionalProperties": true,
       "properties": {
         "account": {
           "$ref": "#/$defs/LoyaltyAccount"
+        },
+        "programs": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/LoyaltyProgramEntry"
+          }
         },
         "redemptions": {
           "type": "array",
@@ -329,6 +371,167 @@
         "points_earned": {
           "type": "integer",
           "minimum": 0
+        }
+      }
+    },
+    "LinkRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ],
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "rel": {
+          "type": "string"
+        }
+      }
+    },
+    "ConsentSegmentState": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "granted"
+      ],
+      "properties": {
+        "granted": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "business",
+            "platform"
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LinkRef"
+          }
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "ConsentEntry": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "granted",
+        "source",
+        "description"
+      ],
+      "properties": {
+        "granted": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "business",
+            "platform"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LinkRef"
+          }
+        },
+        "segments": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ConsentSegmentState"
+          }
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "BuyerConsentExtension": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "granted",
+        "source",
+        "description"
+      ],
+      "properties": {
+        "granted": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "business",
+            "platform"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LinkRef"
+          }
+        },
+        "segments": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ConsentSegmentState"
+          }
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConsentEntry"
+          }
+        },
+        "updated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "Buyer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "first_name": {
+          "type": "string"
+        },
+        "last_name": {
+          "type": "string"
+        },
+        "email": {
+          "type": "string",
+          "format": "email"
+        },
+        "phone_number": {
+          "type": "string"
+        },
+        "consent": {
+          "$ref": "#/$defs/BuyerConsentExtension"
         }
       }
     },
@@ -352,6 +555,9 @@
           "items": {
             "$ref": "#/$defs/LineItemInput"
           }
+        },
+        "buyer": {
+          "$ref": "#/$defs/Buyer"
         },
         "location_id": {
           "type": "string"
@@ -380,6 +586,9 @@
           "items": {
             "$ref": "#/$defs/LineItemInput"
           }
+        },
+        "buyer": {
+          "$ref": "#/$defs/Buyer"
         },
         "location_id": {
           "type": "string"
@@ -443,6 +652,9 @@
           "items": {
             "$ref": "#/$defs/Total"
           }
+        },
+        "buyer": {
+          "$ref": "#/$defs/Buyer"
         },
         "location_id": {
           "type": "string"

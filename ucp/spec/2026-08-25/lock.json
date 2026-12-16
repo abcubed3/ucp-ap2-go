@@ -7,14 +7,17 @@
     "schemas/ask.schema.json": {
       "sha256": "ceb807b8f9d75ae24fa601644008dea555ad8f316f3c01da8c13690f6e31dc31"
     },
+    "schemas/buyer_consent.schema.json": {
+      "sha256": "6e3ab9869baee366000aa859cdd6243ead2e9cc24a718a4ad63142dc171cf03e"
+    },
     "schemas/cart.schema.json": {
-      "sha256": "255dbdd98b2a0dfb1a921038427551807884e024787222ad4939f95c0435837b"
+      "sha256": "7363782c7940bb46564af3456a83f06996c21733684bea302be027d5e6ec5419"
     },
     "schemas/catalog.schema.json": {
-      "sha256": "71b494f687e462bf42cac8a11c79d63b87a68516344a73873fb708e265484e3c"
+      "sha256": "2228a2bdbea4799d6e570d6230258fe528c72793b9ccebcc04b2068fbaa0f888"
     },
     "schemas/checkout.schema.json": {
-      "sha256": "4c54bd61278001052e9e3aa19dbd9fa2cd37079f5e51615f9779b7b2b0750e7f"
+      "sha256": "fecf62c6afab72e58d43517512729e6b5d8c530a449904fb0364c3965ebd4b37"
     },
     "schemas/discount.schema.json": {
       "sha256": "a601464be7a7666904570abaf34c99f63f53fba6b5f6c06e4915729e7418fffc"
@@ -23,16 +26,19 @@
       "sha256": "67bdba5d420683982a4562ea8b6967ca2b681b16b19585b95d24b9368c96db2c"
     },
     "schemas/fulfillment.schema.json": {
-      "sha256": "dcf65eb17c17ee8e01547d651ad871b7720798c1adf60d385f06e9bb4ad660a7"
+      "sha256": "81baac3ed1a73777662ec5df776a476735672b6bc187d269ed81c8328c6e82bd"
     },
     "schemas/location.schema.json": {
       "sha256": "c382d9af1d4fca1262abc4efadf9580bc740c5f933f7ee2189caac54945cb901"
     },
     "schemas/loyalty.schema.json": {
-      "sha256": "6e9e463f1dad59e7e4636b433197b2ab5b1eb5840fede7a6b75ad8f88b939eec"
+      "sha256": "8c0fc85eca8bef10ea8b5ea022cf068f8d1a2a80bd4178465ca9f4c92ea97bbf"
     },
     "schemas/order.schema.json": {
-      "sha256": "3696d9d1b9e72c157224fe648b11b51581fa92c633361ed3ed24d4b1382c72af"
+      "sha256": "2278d2e9ffa8746e5f0bc5e26c5091724c9d1e449f55596974b5077c995f844a"
+    },
+    "schemas/payment_authentication.schema.json": {
+      "sha256": "5982657ecc67e37efa73168810741748868a7aa1ae76a275a5e5464f52e8e035"
     },
     "schemas/profile.schema.json": {
       "sha256": "ad7a4324d6855f11c89b6fc58068510d7d69523886cd3f24f28bc9617720d6ea"

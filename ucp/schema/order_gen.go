@@ -25,6 +25,7 @@ type Order struct {
 	Totals       []Total                    `json:"totals"`
 	Fulfillment  *OrderFulfillment          `json:"fulfillment,omitzero"`
 	Adjustments  []OrderAdjustment          `json:"adjustments,omitzero"`
+	Payment      *PaymentBlock              `json:"payment,omitzero"`
 	Discounts    *DiscountsExtension        `json:"discounts,omitzero"`
 	Loyalty      *LoyaltyExtension          `json:"loyalty,omitzero"`
 	CreatedAt    string                     `json:"created_at,omitzero"`
@@ -43,6 +44,7 @@ var orderKnownKeys = map[string]struct{}{
 	"totals":        {},
 	"fulfillment":   {},
 	"adjustments":   {},
+	"payment":       {},
 	"discounts":     {},
 	"loyalty":       {},
 	"created_at":    {},
@@ -153,6 +155,11 @@ func (v *Order) Validate() error {
 	for i := range v.Adjustments {
 		if err := v.Adjustments[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("adjustments[%d]: %w", i, err))
+		}
+	}
+	if v.Payment != nil {
+		if err := v.Payment.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("payment: %w", err))
 		}
 	}
 	if v.Discounts != nil {
@@ -307,6 +314,8 @@ type OrderFulfillment struct {
 	Destination      *PostalAddress             `json:"destination,omitzero"`
 	LocationID       string                     `json:"location_id,omitzero"`
 	Instructions     string                     `json:"instructions,omitzero"`
+	TimeWindow       *FulfillmentTimeWindow     `json:"time_window,omitzero"`
+	Groups           []FulfillmentGroup         `json:"groups,omitzero"`
 	Expectations     []FulfillmentExpectation   `json:"expectations,omitzero"`
 	Events           []FulfillmentEvent         `json:"events,omitzero"`
 	Extensions       map[string]json.RawMessage `json:"-"`
@@ -319,6 +328,8 @@ var orderFulfillmentKnownKeys = map[string]struct{}{
 	"destination":        {},
 	"location_id":        {},
 	"instructions":       {},
+	"time_window":        {},
+	"groups":             {},
 	"expectations":       {},
 	"events":             {},
 }
@@ -381,6 +392,16 @@ func (v *OrderFulfillment) Validate() error {
 	if v.Destination != nil {
 		if err := v.Destination.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("destination: %w", err))
+		}
+	}
+	if v.TimeWindow != nil {
+		if err := v.TimeWindow.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("time_window: %w", err))
+		}
+	}
+	for i := range v.Groups {
+		if err := v.Groups[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("groups[%d]: %w", i, err))
 		}
 	}
 	for i := range v.Expectations {

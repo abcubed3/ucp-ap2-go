@@ -22,17 +22,26 @@ const (
 	// CapabilityCatalogID is the legacy umbrella catalog capability identifier
 	// retained for backward compatibility; prefer [CapabilityCatalogSearchID],
 	// [CapabilityCatalogLookupID], and [CapabilityCatalogFeedID].
-	CapabilityCatalogID         = "dev.ucp.shopping.catalog"
-	CapabilityLocationID        = "dev.ucp.common.location"
-	CapabilityLocationSearchID  = "dev.ucp.common.location.search"
-	CapabilityLocationLookupID  = "dev.ucp.common.location.lookup"
-	CapabilityAskID             = "dev.ucp.common.ask"
-	CapabilityPermalinkID       = "dev.ucp.shopping.permalink"
-	CapabilityOrderID           = "dev.ucp.shopping.order"
-	CapabilityIdentityLinkingID = "dev.ucp.common.identity_linking"
-	DiscountExtensionID         = "dev.ucp.shopping.discount"
-	LoyaltyExtensionID          = "dev.ucp.common.loyalty"
-	AP2MandateExtensionID       = "dev.ucp.common.payment.ap2_mandate"
+	CapabilityCatalogID              = "dev.ucp.shopping.catalog"
+	CapabilityLocationID             = "dev.ucp.common.location"
+	CapabilityLocationSearchID       = "dev.ucp.common.location.search"
+	CapabilityLocationLookupID       = "dev.ucp.common.location.lookup"
+	CapabilityAskID                  = "dev.ucp.common.ask"
+	CapabilityPermalinkID            = "dev.ucp.shopping.permalink"
+	CapabilityOrderID                = "dev.ucp.shopping.order"
+	CapabilityIdentityLinkingID      = "dev.ucp.common.identity_linking"
+	DiscountExtensionID              = "dev.ucp.shopping.discount"
+	FulfillmentExtensionID           = "dev.ucp.shopping.fulfillment"
+	BuyerConsentExtensionID          = "dev.ucp.shopping.buyer_consent"
+	LoyaltyExtensionID               = "dev.ucp.common.loyalty"
+	PaymentAuthenticationExtensionID = "dev.ucp.common.payment.authentication"
+	AP2MandateExtensionID            = "dev.ucp.common.payment.ap2_mandate"
+)
+
+// Standard UCP 2026-08-25 reverse-DNS buyer consent segment identifiers.
+const (
+	ConsentMarketingEmail = "dev.ucp.consent.marketing.email"
+	ConsentMarketingSMS   = "dev.ucp.consent.marketing.sms"
 )
 
 // TrustedIdentityProvider describes a trusted identity provider declared under
@@ -395,7 +404,92 @@ func validateKnownExtensions(ext map[string]json.RawMessage) error {
 			}
 		}
 	}
+	if rawFul, ok := ext[FulfillmentExtensionID]; ok {
+		trimmed := bytes.TrimSpace(rawFul)
+		if len(trimmed) > 0 {
+			if trimmed[0] != '{' {
+				errs = append(errs, fmt.Errorf("%s: expected JSON object", FulfillmentExtensionID))
+			} else {
+				var f Fulfillment
+				if err := json.Unmarshal(trimmed, &f); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", FulfillmentExtensionID, err))
+				} else if err := f.Validate(); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", FulfillmentExtensionID, err))
+				}
+			}
+		}
+	}
+	if rawConsent, ok := ext[BuyerConsentExtensionID]; ok {
+		trimmed := bytes.TrimSpace(rawConsent)
+		if len(trimmed) > 0 {
+			if trimmed[0] != '{' {
+				errs = append(errs, fmt.Errorf("%s: expected JSON object", BuyerConsentExtensionID))
+			} else {
+				var bc BuyerConsentExtension
+				if err := json.Unmarshal(trimmed, &bc); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", BuyerConsentExtensionID, err))
+				} else if err := bc.Validate(); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", BuyerConsentExtensionID, err))
+				}
+			}
+		}
+	}
+	if rawAuth, ok := ext[PaymentAuthenticationExtensionID]; ok {
+		trimmed := bytes.TrimSpace(rawAuth)
+		if len(trimmed) > 0 {
+			if trimmed[0] != '{' {
+				errs = append(errs, fmt.Errorf("%s: expected JSON object", PaymentAuthenticationExtensionID))
+			} else {
+				var ar PaymentAuthenticationResult
+				if err := json.Unmarshal(trimmed, &ar); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", PaymentAuthenticationExtensionID, err))
+				} else if err := ar.Validate(); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", PaymentAuthenticationExtensionID, err))
+				}
+			}
+		}
+	}
 	return errors.Join(errs...)
+}
+
+func resolveBuyerConsent(buyer *Buyer, ext map[string]json.RawMessage) (*BuyerConsentExtension, bool, error) {
+	if buyer != nil && buyer.Consent != nil {
+		return buyer.Consent, true, nil
+	}
+	var bc BuyerConsentExtension
+	ok, err := DecodeExtension(ext, BuyerConsentExtensionID, &bc)
+	if !ok || err != nil {
+		return nil, ok, err
+	}
+	return &bc, true, nil
+}
+
+func setBuyerConsent(buyer **Buyer, ext map[string]json.RawMessage, bc *BuyerConsentExtension) {
+	if bc == nil {
+		if *buyer != nil {
+			(*buyer).Consent = nil
+		}
+	} else {
+		if *buyer == nil {
+			*buyer = &Buyer{}
+		}
+		(*buyer).Consent = bc
+	}
+	if ext != nil {
+		delete(ext, BuyerConsentExtensionID)
+	}
+}
+
+func resolveFulfillment(typed *Fulfillment, ext map[string]json.RawMessage) (*Fulfillment, bool, error) {
+	if typed != nil {
+		return typed, true, nil
+	}
+	var f Fulfillment
+	ok, err := DecodeExtension(ext, FulfillmentExtensionID, &f)
+	if !ok || err != nil {
+		return nil, ok, err
+	}
+	return &f, true, nil
 }
 
 func resolveDiscounts(typed *DiscountsExtension, ext map[string]json.RawMessage) (*DiscountsExtension, bool, error) {
@@ -544,6 +638,320 @@ func (r *CreateCheckoutRequest) LoyaltyExtension() (*LoyaltyExtension, bool, err
 
 // SetLoyaltyExtension attaches a typed Loyalty extension block.
 func (r *CreateCheckoutRequest) SetLoyaltyExtension(l *LoyaltyExtension) {
+	r.Loyalty = l
+	if r.Extensions != nil {
+		delete(r.Extensions, LoyaltyExtensionID)
+	}
+}
+
+// BuyerConsent returns the typed Buyer Consent extension block if present on
+// Buyer.Consent or Extensions[BuyerConsentExtensionID].
+func (c *Cart) BuyerConsent() (*BuyerConsentExtension, bool, error) {
+	if c == nil {
+		return nil, false, nil
+	}
+	return resolveBuyerConsent(c.Buyer, c.Extensions)
+}
+
+// SetBuyerConsent attaches a typed Buyer Consent extension block to Cart.Buyer.Consent.
+func (c *Cart) SetBuyerConsent(bc *BuyerConsentExtension) {
+	if c == nil {
+		return
+	}
+	setBuyerConsent(&c.Buyer, c.Extensions, bc)
+}
+
+// BuyerConsent returns the typed Buyer Consent extension block if present.
+func (r *CreateCartRequest) BuyerConsent() (*BuyerConsentExtension, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	return resolveBuyerConsent(r.Buyer, r.Extensions)
+}
+
+// SetBuyerConsent attaches a typed Buyer Consent extension block.
+func (r *CreateCartRequest) SetBuyerConsent(bc *BuyerConsentExtension) {
+	if r == nil {
+		return
+	}
+	setBuyerConsent(&r.Buyer, r.Extensions, bc)
+}
+
+// LoyaltyExtension returns the typed Loyalty extension block if present.
+func (r *CreateCartRequest) LoyaltyExtension() (*LoyaltyExtension, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	return resolveLoyalty(r.Loyalty, r.Extensions)
+}
+
+// SetLoyaltyExtension attaches a typed Loyalty extension block.
+func (r *CreateCartRequest) SetLoyaltyExtension(l *LoyaltyExtension) {
+	r.Loyalty = l
+	if r.Extensions != nil {
+		delete(r.Extensions, LoyaltyExtensionID)
+	}
+}
+
+// BuyerConsent returns the typed Buyer Consent extension block if present.
+func (r *UpdateCartRequest) BuyerConsent() (*BuyerConsentExtension, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	return resolveBuyerConsent(r.Buyer, r.Extensions)
+}
+
+// SetBuyerConsent attaches a typed Buyer Consent extension block.
+func (r *UpdateCartRequest) SetBuyerConsent(bc *BuyerConsentExtension) {
+	if r == nil {
+		return
+	}
+	setBuyerConsent(&r.Buyer, r.Extensions, bc)
+}
+
+// LoyaltyExtension returns the typed Loyalty extension block if present.
+func (r *UpdateCartRequest) LoyaltyExtension() (*LoyaltyExtension, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	return resolveLoyalty(r.Loyalty, r.Extensions)
+}
+
+// SetLoyaltyExtension attaches a typed Loyalty extension block.
+func (r *UpdateCartRequest) SetLoyaltyExtension(l *LoyaltyExtension) {
+	r.Loyalty = l
+	if r.Extensions != nil {
+		delete(r.Extensions, LoyaltyExtensionID)
+	}
+}
+
+// BuyerConsent returns the typed Buyer Consent extension block if present on
+// Buyer.Consent or Extensions[BuyerConsentExtensionID].
+func (c *Checkout) BuyerConsent() (*BuyerConsentExtension, bool, error) {
+	if c == nil {
+		return nil, false, nil
+	}
+	return resolveBuyerConsent(c.Buyer, c.Extensions)
+}
+
+// SetBuyerConsent attaches a typed Buyer Consent extension block to Checkout.Buyer.Consent.
+func (c *Checkout) SetBuyerConsent(bc *BuyerConsentExtension) {
+	if c == nil {
+		return
+	}
+	setBuyerConsent(&c.Buyer, c.Extensions, bc)
+}
+
+// FulfillmentExtension returns the typed Fulfillment extension block if present.
+func (c *Checkout) FulfillmentExtension() (*Fulfillment, bool, error) {
+	if c == nil {
+		return nil, false, nil
+	}
+	return resolveFulfillment(c.Fulfillment, c.Extensions)
+}
+
+// SetFulfillmentExtension attaches a typed Fulfillment extension block.
+func (c *Checkout) SetFulfillmentExtension(f *Fulfillment) {
+	c.Fulfillment = f
+	if c.Extensions != nil {
+		delete(c.Extensions, FulfillmentExtensionID)
+	}
+}
+
+// BuyerConsent returns the typed Buyer Consent extension block if present.
+func (r *CreateCheckoutRequest) BuyerConsent() (*BuyerConsentExtension, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	return resolveBuyerConsent(r.Buyer, r.Extensions)
+}
+
+// SetBuyerConsent attaches a typed Buyer Consent extension block.
+func (r *CreateCheckoutRequest) SetBuyerConsent(bc *BuyerConsentExtension) {
+	if r == nil {
+		return
+	}
+	setBuyerConsent(&r.Buyer, r.Extensions, bc)
+}
+
+// FulfillmentExtension returns the typed Fulfillment extension block if present.
+func (r *CreateCheckoutRequest) FulfillmentExtension() (*Fulfillment, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	return resolveFulfillment(r.Fulfillment, r.Extensions)
+}
+
+// SetFulfillmentExtension attaches a typed Fulfillment extension block.
+func (r *CreateCheckoutRequest) SetFulfillmentExtension(f *Fulfillment) {
+	r.Fulfillment = f
+	if r.Extensions != nil {
+		delete(r.Extensions, FulfillmentExtensionID)
+	}
+}
+
+// BuyerConsent returns the typed Buyer Consent extension block if present.
+func (r *UpdateCheckoutRequest) BuyerConsent() (*BuyerConsentExtension, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	return resolveBuyerConsent(r.Buyer, r.Extensions)
+}
+
+// SetBuyerConsent attaches a typed Buyer Consent extension block.
+func (r *UpdateCheckoutRequest) SetBuyerConsent(bc *BuyerConsentExtension) {
+	if r == nil {
+		return
+	}
+	setBuyerConsent(&r.Buyer, r.Extensions, bc)
+}
+
+// DiscountsExtension returns the typed Discounts extension block if present.
+func (r *UpdateCheckoutRequest) DiscountsExtension() (*DiscountsExtension, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	return resolveDiscounts(r.Discounts, r.Extensions)
+}
+
+// SetDiscountsExtension attaches a typed Discounts extension block.
+func (r *UpdateCheckoutRequest) SetDiscountsExtension(d *DiscountsExtension) {
+	r.Discounts = d
+	if r.Extensions != nil {
+		delete(r.Extensions, DiscountExtensionID)
+	}
+}
+
+// LoyaltyExtension returns the typed Loyalty extension block if present.
+func (r *UpdateCheckoutRequest) LoyaltyExtension() (*LoyaltyExtension, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	return resolveLoyalty(r.Loyalty, r.Extensions)
+}
+
+// SetLoyaltyExtension attaches a typed Loyalty extension block.
+func (r *UpdateCheckoutRequest) SetLoyaltyExtension(l *LoyaltyExtension) {
+	r.Loyalty = l
+	if r.Extensions != nil {
+		delete(r.Extensions, LoyaltyExtensionID)
+	}
+}
+
+// FulfillmentExtension returns the typed Fulfillment extension block if present.
+func (r *UpdateCheckoutRequest) FulfillmentExtension() (*Fulfillment, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	return resolveFulfillment(r.Fulfillment, r.Extensions)
+}
+
+// SetFulfillmentExtension attaches a typed Fulfillment extension block.
+func (r *UpdateCheckoutRequest) SetFulfillmentExtension(f *Fulfillment) {
+	r.Fulfillment = f
+	if r.Extensions != nil {
+		delete(r.Extensions, FulfillmentExtensionID)
+	}
+}
+
+// FulfillmentExtension returns the typed Fulfillment extension block if present.
+func (o *Order) FulfillmentExtension() (*Fulfillment, bool, error) {
+	if o == nil {
+		return nil, false, nil
+	}
+	var direct *Fulfillment
+	if o.Fulfillment != nil {
+		var dest *PostalAddress
+		if o.Fulfillment.Destination != nil {
+			cp := *o.Fulfillment.Destination
+			dest = &cp
+		}
+		var tw *FulfillmentTimeWindow
+		if o.Fulfillment.TimeWindow != nil {
+			cp := *o.Fulfillment.TimeWindow
+			tw = &cp
+		}
+		direct = &Fulfillment{
+			Methods:          slices.Clone(o.Fulfillment.Methods),
+			SelectedOptionID: o.Fulfillment.SelectedOptionID,
+			Options:          slices.Clone(o.Fulfillment.Options),
+			Destination:      dest,
+			LocationID:       o.Fulfillment.LocationID,
+			Instructions:     o.Fulfillment.Instructions,
+			TimeWindow:       tw,
+			Groups:           slices.Clone(o.Fulfillment.Groups),
+			Extensions:       CloneExtensions(o.Fulfillment.Extensions),
+		}
+	}
+	return resolveFulfillment(direct, o.Extensions)
+}
+
+// SetFulfillmentExtension attaches a typed Fulfillment extension block.
+func (o *Order) SetFulfillmentExtension(f *Fulfillment) {
+	o.Fulfillment = OrderFulfillmentFromFulfillment(f)
+	if o.Extensions != nil {
+		delete(o.Extensions, FulfillmentExtensionID)
+	}
+}
+
+// LoyaltyExtension returns the typed Loyalty extension block if present on CatalogItem.
+func (c *CatalogItem) LoyaltyExtension() (*LoyaltyExtension, bool, error) {
+	if c == nil {
+		return nil, false, nil
+	}
+	return resolveLoyalty(c.Loyalty, c.Extensions)
+}
+
+// SetLoyaltyExtension attaches a typed Loyalty extension block on CatalogItem.
+func (c *CatalogItem) SetLoyaltyExtension(l *LoyaltyExtension) {
+	c.Loyalty = l
+	if c.Extensions != nil {
+		delete(c.Extensions, LoyaltyExtensionID)
+	}
+}
+
+// LoyaltyExtension returns the typed Loyalty extension block if present on CatalogSearchResponse.
+func (r *CatalogSearchResponse) LoyaltyExtension() (*LoyaltyExtension, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	return resolveLoyalty(r.Loyalty, r.Extensions)
+}
+
+// SetLoyaltyExtension attaches a typed Loyalty extension block on CatalogSearchResponse.
+func (r *CatalogSearchResponse) SetLoyaltyExtension(l *LoyaltyExtension) {
+	r.Loyalty = l
+	if r.Extensions != nil {
+		delete(r.Extensions, LoyaltyExtensionID)
+	}
+}
+
+// LoyaltyExtension returns the typed Loyalty extension block if present on CatalogLookupEntry.
+func (e *CatalogLookupEntry) LoyaltyExtension() (*LoyaltyExtension, bool, error) {
+	if e == nil {
+		return nil, false, nil
+	}
+	return resolveLoyalty(e.Loyalty, e.Extensions)
+}
+
+// SetLoyaltyExtension attaches a typed Loyalty extension block on CatalogLookupEntry.
+func (e *CatalogLookupEntry) SetLoyaltyExtension(l *LoyaltyExtension) {
+	e.Loyalty = l
+	if e.Extensions != nil {
+		delete(e.Extensions, LoyaltyExtensionID)
+	}
+}
+
+// LoyaltyExtension returns the typed Loyalty extension block if present on CatalogLookupResponse.
+func (r *CatalogLookupResponse) LoyaltyExtension() (*LoyaltyExtension, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	return resolveLoyalty(r.Loyalty, r.Extensions)
+}
+
+// SetLoyaltyExtension attaches a typed Loyalty extension block on CatalogLookupResponse.
+func (r *CatalogLookupResponse) SetLoyaltyExtension(l *LoyaltyExtension) {
 	r.Loyalty = l
 	if r.Extensions != nil {
 		delete(r.Extensions, LoyaltyExtensionID)

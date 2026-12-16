@@ -156,6 +156,7 @@ type CatalogItem struct {
 	Variants          []ProductVariant           `json:"variants,omitzero"`
 	LocationIDs       []string                   `json:"location_ids,omitzero"`
 	Actions           []Action                   `json:"actions,omitzero"`
+	Loyalty           *LoyaltyExtension          `json:"loyalty,omitzero"`
 	Extensions        map[string]json.RawMessage `json:"-"`
 }
 
@@ -174,6 +175,7 @@ var catalogItemKnownKeys = map[string]struct{}{
 	"variants":           {},
 	"location_ids":       {},
 	"actions":            {},
+	"loyalty":            {},
 }
 
 type catalogItemAlias CatalogItem
@@ -261,6 +263,11 @@ func (v *CatalogItem) Validate() error {
 			errs = append(errs, fmt.Errorf("actions[%d]: %w", i, err))
 		}
 	}
+	if v.Loyalty != nil {
+		if err := v.Loyalty.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("loyalty: %w", err))
+		}
+	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
 	}
@@ -275,6 +282,7 @@ type CatalogLookupEntry struct {
 	Product    *CatalogItem               `json:"product,omitzero"`
 	Variant    *ProductVariant            `json:"variant,omitzero"`
 	Inputs     []string                   `json:"inputs"`
+	Loyalty    *LoyaltyExtension          `json:"loyalty,omitzero"`
 	Extensions map[string]json.RawMessage `json:"-"`
 }
 
@@ -282,6 +290,7 @@ var catalogLookupEntryKnownKeys = map[string]struct{}{
 	"product": {},
 	"variant": {},
 	"inputs":  {},
+	"loyalty": {},
 }
 
 type catalogLookupEntryAlias CatalogLookupEntry
@@ -343,6 +352,11 @@ func (v *CatalogLookupEntry) Validate() error {
 	for i, elem := range v.Inputs {
 		if utf8.RuneCountInString(elem) < 1 {
 			errs = append(errs, fmt.Errorf("inputs[%d]: minLength is %d", i, 1))
+		}
+	}
+	if v.Loyalty != nil {
+		if err := v.Loyalty.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("loyalty: %w", err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
@@ -437,6 +451,7 @@ type CatalogLookupResponse struct {
 	Items        []CatalogLookupEntry       `json:"items"`
 	UnmatchedIDs []string                   `json:"unmatched_ids,omitzero"`
 	Actions      []Action                   `json:"actions,omitzero"`
+	Loyalty      *LoyaltyExtension          `json:"loyalty,omitzero"`
 	Extensions   map[string]json.RawMessage `json:"-"`
 }
 
@@ -445,6 +460,7 @@ var catalogLookupResponseKnownKeys = map[string]struct{}{
 	"items":         {},
 	"unmatched_ids": {},
 	"actions":       {},
+	"loyalty":       {},
 }
 
 type catalogLookupResponseAlias CatalogLookupResponse
@@ -511,6 +527,11 @@ func (v *CatalogLookupResponse) Validate() error {
 	for i := range v.Actions {
 		if err := v.Actions[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("actions[%d]: %w", i, err))
+		}
+	}
+	if v.Loyalty != nil {
+		if err := v.Loyalty.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("loyalty: %w", err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
@@ -612,6 +633,7 @@ type CatalogSearchResponse struct {
 	NextCursor string                     `json:"next_cursor,omitzero"`
 	Total      int64                      `json:"total,omitzero"`
 	Actions    []Action                   `json:"actions,omitzero"`
+	Loyalty    *LoyaltyExtension          `json:"loyalty,omitzero"`
 	Extensions map[string]json.RawMessage `json:"-"`
 }
 
@@ -621,6 +643,7 @@ var catalogSearchResponseKnownKeys = map[string]struct{}{
 	"next_cursor": {},
 	"total":       {},
 	"actions":     {},
+	"loyalty":     {},
 }
 
 type catalogSearchResponseAlias CatalogSearchResponse
@@ -685,6 +708,11 @@ func (v *CatalogSearchResponse) Validate() error {
 	for i := range v.Actions {
 		if err := v.Actions[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("actions[%d]: %w", i, err))
+		}
+	}
+	if v.Loyalty != nil {
+		if err := v.Loyalty.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("loyalty: %w", err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {

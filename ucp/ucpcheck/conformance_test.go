@@ -26,6 +26,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
+	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
@@ -856,25 +857,27 @@ func TestServerWithAP2CompletionAndEdgePaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Merchant.CreateCheckout(edge): %v", err)
 	}
-	for _, tok := range []string{ucpcheck.TokenDeclineRecoverable, ucpcheck.Token3DSChallenge} {
-		_, err := m.CompleteCheckout(t.Context(), chk2.ID, &schema.CompleteCheckoutRequest{
-			PaymentData: &schema.PaymentInstrument{Token: tok},
-		})
-		if err == nil {
-			t.Fatalf("expected error for %s", tok)
-		}
-		if tok == ucpcheck.Token3DSChallenge {
-			var rec *schema.RecoverableError
-			if !errors.As(err, &rec) || rec.Path != "$.payment" {
-				t.Fatalf("Token3DSChallenge err = %v, want RecoverableError with path $.payment", err)
-			}
-			var actions []schema.Action
-			ok, decErr := schema.DecodeExtension(rec.Extensions, "actions", &actions)
-			if decErr != nil || !ok || len(actions) != 1 || actions[0].Type != "dev.ucp.common.payment.three_ds_challenge" {
-				t.Fatalf("Token3DSChallenge actions = (%+v, ok=%v, err=%v)", actions, ok, decErr)
-			}
-		}
+	if _, err := m.CompleteCheckout(t.Context(), chk2.ID, &schema.CompleteCheckoutRequest{
+		PaymentData: &schema.PaymentInstrument{Token: ucpcheck.TokenDeclineRecoverable},
+	}); err == nil {
+		t.Fatal("expected error for TokenDeclineRecoverable")
 	}
+
+	// Canonical 3DS2 actions[] challenge -> authenticated completion loop.
+	chalChk, err := m.CompleteCheckout(t.Context(), chk2.ID, &schema.CompleteCheckoutRequest{
+		PaymentData: &schema.PaymentInstrument{Token: ucpcheck.Token3DSChallenge},
+	})
+	if err != nil || chalChk.Status != "requires_escalation" {
+		t.Fatalf("Token3DSChallenge = (%+v, %v), want requires_escalation with 3DS2 action", chalChk, err)
+	}
+	if len(chalChk.Actions) != 1 || chalChk.Actions[0].Type != payment.ActionThreeDSChallenge {
+		t.Fatalf("Token3DSChallenge actions = %+v", chalChk.Actions)
+	}
+	chalCfg, err := payment.ParseThreeDSChallengeAction(chalChk.Actions[0])
+	if err != nil || chalCfg.ACSURL == "" || chalCfg.CReq == "" {
+		t.Fatalf("ParseThreeDSChallengeAction = (%+v, %v)", chalCfg, err)
+	}
+
 	esc, err := m.CompleteCheckout(t.Context(), chk2.ID, &schema.CompleteCheckoutRequest{
 		PaymentData: &schema.PaymentInstrument{Token: ucpcheck.TokenRequiresEscalation},
 	})
@@ -1035,6 +1038,246 @@ func TestCatalogBatchLookupVariantsMediaAndBuyerContext(t *testing.T) {
 			}
 			if len(searchResp.Items) != 1 || searchResp.Items[0].ID != "sku_filters" || searchResp.Items[0].Price.Currency != "CAD" {
 				t.Fatalf("%s SearchCatalogPage(loc_chi, CAD) = %+v, want [sku_filters in CAD]", tc.name, searchResp.Items)
+			}
+		})
+	}
+}
+
+func TestThreeDS2ActionsLoopAndPlan10Extensions(t *testing.T) {
+	t.Parallel()
+
+	srv, prof, agentKey, httpClient := setupConformanceHarness(t)
+	ctx := t.Context()
+
+	// Verify profile advertises Plan 10 extensions and ordered payment handlers.
+	for _, capID := range []string{
+		schema.FulfillmentExtensionID,
+		schema.BuyerConsentExtensionID,
+		schema.PaymentAuthenticationExtensionID,
+		schema.LoyaltyExtensionID,
+	} {
+		if len(prof.UCP.Capabilities[capID]) == 0 {
+			t.Fatalf("merchant profile missing capability %q", capID)
+		}
+	}
+	matchedHandlers := payment.NegotiatePaymentHandlers(prof, []string{"com.example.card", payment.HandlerGooglePay})
+	if len(matchedHandlers) != 2 || matchedHandlers[0].ID != "google_pay" || matchedHandlers[1].ID != "card" {
+		t.Fatalf("NegotiatePaymentHandlers = %+v, want [google_pay, card] per map_order", matchedHandlers)
+	}
+	_ = srv
+
+	bindings, err := transport.DiscoverServiceBindings(prof, transport.DefaultShoppingService)
+	if err != nil {
+		t.Fatalf("DiscoverServiceBindings: %v", err)
+	}
+	restClient, err := rest.NewClient(bindings[transport.TransportREST].Endpoint,
+		rest.WithHTTPClient(httpClient),
+		rest.WithAgentProfileURL("https://agent.example/agent/.well-known/ucp"),
+		rest.WithSigningKey("agent-conf-k1", agentKey),
+	)
+	if err != nil {
+		t.Fatalf("rest.NewClient: %v", err)
+	}
+	mcpClient, err := mcp.NewClient(bindings[transport.TransportMCP].Endpoint,
+		mcp.WithHTTPClient(httpClient),
+		mcp.WithAgentProfileURL("https://agent.example/agent/.well-known/ucp"),
+		mcp.WithSigningKey("agent-conf-k1", agentKey),
+	)
+	if err != nil {
+		t.Fatalf("mcp.NewClient: %v", err)
+	}
+
+	transports := []struct {
+		name   string
+		client transport.CommerceClient
+	}{
+		{"REST", restClient},
+		{"MCP", mcpClient},
+	}
+
+	for _, tc := range transports {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. Reverse-domain loyalty on Catalog Lookup.
+			lookup, err := tc.client.LookupCatalog(ctx, &schema.CatalogLookupRequest{IDs: []string{"sku_espresso"}})
+			if err != nil {
+				t.Fatalf("%s LookupCatalog: %v", tc.name, err)
+			}
+			if len(lookup.Items) != 1 || lookup.Items[0].Loyalty == nil {
+				t.Fatalf("%s LookupCatalog missing loyalty extension: %+v", tc.name, lookup.Items)
+			}
+			prog, ok := lookup.Items[0].Loyalty.Programs[ucpcheck.DefaultLoyaltyReverseDomainID]
+			if !ok || prog.MemberPrice == nil || prog.MemberPrice.Amount != 1650 {
+				t.Fatalf("%s LookupCatalog loyalty program = (%+v, %v)", tc.name, prog, ok)
+			}
+
+			// 2. Cart with buyer_consent and reverse-domain loyalty -> Checkout conversion.
+			cart, err := tc.client.CreateCart(ctx, &schema.CreateCartRequest{
+				Currency: "USD",
+				LineItems: []schema.LineItemInput{
+					{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 2}, // 3700
+					{Item: schema.ItemRefInput{ID: "sku_mug"}, Quantity: 1},      // 3200 -> subtotal 6900
+				},
+				Buyer: &schema.Buyer{
+					FirstName: "Grace",
+					LastName:  "Hopper",
+					Email:     "grace@example.com",
+					Consent: &schema.BuyerConsentExtension{
+						Granted:     true,
+						Source:      "platform",
+						Description: "Receive merchant updates via email",
+						Segments: map[string]schema.ConsentSegmentState{
+							schema.ConsentMarketingEmail: {Granted: true},
+							schema.ConsentMarketingSMS:   {Granted: false},
+						},
+					},
+				},
+				Loyalty: &schema.LoyaltyExtension{
+					Programs: map[string]schema.LoyaltyProgramEntry{
+						ucpcheck.DefaultLoyaltyReverseDomainID: {MemberID: ucpcheck.DefaultLoyaltyMemberID},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("%s CreateCart: %v", tc.name, err)
+			}
+			bc, ok, err := cart.BuyerConsent()
+			if err != nil || !ok || !bc.Granted || bc.Source != "platform" {
+				t.Fatalf("%s cart.BuyerConsent() = (%+v, %v, %v)", tc.name, bc, ok, err)
+			}
+
+			// 3. Checkout with multi-group fulfillment (shipping 500 + pickup 0) + deposit payment terms.
+			chk, err := tc.client.CreateCheckout(ctx, &schema.CreateCheckoutRequest{
+				CartID:   cart.ID,
+				Currency: "USD",
+				Fulfillment: &schema.Fulfillment{
+					Methods: []string{"shipping", "pickup"},
+					Groups: []schema.FulfillmentGroup{
+						{
+							ID:          "grp_ship",
+							Method:      "shipping",
+							LineItemIDs: []string{"li_1"},
+							Destination: &schema.PostalAddress{Country: "US", PostalCode: "10012"},
+						},
+						{
+							ID:          "grp_pickup",
+							Method:      "pickup",
+							LineItemIDs: []string{"li_2"},
+							LocationID:  "loc_nyc",
+							TimeWindow: &schema.FulfillmentTimeWindow{
+								Start: "2026-09-01T14:00:00Z",
+								End:   "2026-09-01T16:00:00Z",
+							},
+						},
+					},
+				},
+				Payment: &schema.PaymentBlock{
+					Terms: &schema.PaymentTerms{
+						Mode:       "deposit",
+						Deposit:    &schema.Money{Amount: 2000, Currency: "USD"},
+						ScheduleID: "sched_dep_1",
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("%s CreateCheckout: %v", tc.name, err)
+			}
+			// Buyer consent inherited from cart.
+			chkBC, ok, err := chk.BuyerConsent()
+			if err != nil || !ok || !chkBC.Granted {
+				t.Fatalf("%s checkout did not inherit buyer consent: (%+v, %v, %v)", tc.name, chkBC, ok, err)
+			}
+			// Total: subtotal 6900 + shipping 500 + pickup 0 = 7400.
+			var gotTotal int64
+			for _, tot := range chk.Totals {
+				if tot.Type == "total" {
+					gotTotal = tot.Amount
+				}
+			}
+			if gotTotal != 7400 {
+				t.Fatalf("%s checkout total = %d, want 7400", tc.name, gotTotal)
+			}
+
+			// 4. Full 3DS2 actions[] loop: DDC -> Challenge -> Authenticated split payment completion!
+			splitInstruments := []schema.PaymentInstrument{
+				{
+					ID:         "inst_card",
+					HandlerID:  "card",
+					Type:       "card",
+					Token:      ucpcheck.Token3DSDeviceData,
+					Amount:     &schema.Money{Amount: 1200, Currency: "USD"},
+					ScheduleID: "sched_dep_1",
+				},
+				{
+					ID:         "inst_gpay",
+					HandlerID:  "google_pay",
+					Type:       payment.HandlerGooglePay,
+					Token:      "gpay_tok_split_ok",
+					Amount:     &schema.Money{Amount: 800, Currency: "USD"},
+					ScheduleID: "sched_dep_1",
+				},
+			}
+
+			// Turn 1: triggers device_data_collection action.
+			ddcChk, err := tc.client.CompleteCheckout(ctx, chk.ID, &schema.CompleteCheckoutRequest{
+				Instruments: splitInstruments,
+			})
+			if err != nil || ddcChk.Status != "requires_escalation" {
+				t.Fatalf("%s 3DS2 DDC turn = (%+v, %v), want requires_escalation", tc.name, ddcChk, err)
+			}
+			authActions := payment.FindAuthenticationActions(ddcChk.Actions)
+			if len(authActions) != 1 || authActions[0].Type != payment.ActionDeviceDataCollection {
+				t.Fatalf("%s DDC actions = %+v", tc.name, authActions)
+			}
+			ddcCfg, err := payment.ParseDeviceDataCollectionAction(authActions[0])
+			if err != nil || ddcCfg.MethodURL == "" || ddcCfg.ThreeDSMethodData == "" {
+				t.Fatalf("%s ParseDeviceDataCollectionAction = (%+v, %v)", tc.name, ddcCfg, err)
+			}
+
+			// Turn 2: submit method_completed -> triggers three_ds_challenge action.
+			chalReq := &schema.CompleteCheckoutRequest{Instruments: splitInstruments}
+			if err := payment.AttachAuthenticationResult(chalReq, payment.AuthenticationResult{
+				ActionID:               authActions[0].ID,
+				Status:                 "method_completed",
+				ServerTransID:          ddcCfg.ServerTransID,
+				ThreeDSMethodCompleted: true,
+			}); err != nil {
+				t.Fatalf("%s AttachAuthenticationResult(DDC): %v", tc.name, err)
+			}
+			chalChk, err := tc.client.CompleteCheckout(ctx, chk.ID, chalReq)
+			if err != nil || chalChk.Status != "requires_escalation" {
+				t.Fatalf("%s 3DS2 challenge turn = (%+v, %v), want requires_escalation", tc.name, chalChk, err)
+			}
+			chalActions := payment.FindAuthenticationActions(chalChk.Actions)
+			if len(chalActions) != 1 || chalActions[0].Type != payment.ActionThreeDSChallenge {
+				t.Fatalf("%s challenge actions = %+v", tc.name, chalActions)
+			}
+			chalCfg, err := payment.ParseThreeDSChallengeAction(chalActions[0])
+			if err != nil || chalCfg.ACSURL == "" || chalCfg.CReq == "" {
+				t.Fatalf("%s ParseThreeDSChallengeAction = (%+v, %v)", tc.name, chalCfg, err)
+			}
+
+			// Turn 3: submit authenticated result -> checkout completes with confirmed order & payment terms!
+			finalReq := &schema.CompleteCheckoutRequest{Instruments: splitInstruments}
+			if err := payment.AttachAuthenticationResult(finalReq, payment.AuthenticationResult{
+				ActionID:       chalActions[0].ID,
+				Status:         "authenticated",
+				ServerTransID:  chalCfg.ServerTransID,
+				ACSTransID:     chalCfg.ACSTransID,
+				ThreeDSVersion: "2.2.0",
+				ECI:            "05",
+				CAVV:           "AAABBIIFmAAAAAAAAAAAAAAAAAA=",
+			}); err != nil {
+				t.Fatalf("%s AttachAuthenticationResult(challenge): %v", tc.name, err)
+			}
+			doneChk, err := tc.client.CompleteCheckout(ctx, chk.ID, finalReq)
+			if err != nil {
+				t.Fatalf("%s 3DS2 final completion: %v", tc.name, err)
+			}
+			if doneChk.Status != "completed" || doneChk.Order == nil || doneChk.Order.Status != "confirmed" {
+				t.Fatalf("%s completed checkout = %+v", tc.name, doneChk)
+			}
+			if doneChk.Order.Payment == nil || len(doneChk.Order.Payment.Instruments) != 2 || doneChk.Order.Payment.AuthenticationResult == nil || doneChk.Order.Payment.AuthenticationResult.Status != "authenticated" {
+				t.Fatalf("%s completed order payment = %+v", tc.name, doneChk.Order.Payment)
 			}
 		})
 	}

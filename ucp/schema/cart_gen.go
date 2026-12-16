@@ -22,6 +22,7 @@ type Cart struct {
 	Currency   string                     `json:"currency"`
 	LineItems  []LineItem                 `json:"line_items"`
 	Totals     []Total                    `json:"totals"`
+	Buyer      *Buyer                     `json:"buyer,omitzero"`
 	LocationID string                     `json:"location_id,omitzero"`
 	Discounts  *DiscountsExtension        `json:"discounts,omitzero"`
 	Loyalty    *LoyaltyExtension          `json:"loyalty,omitzero"`
@@ -37,6 +38,7 @@ var cartKnownKeys = map[string]struct{}{
 	"currency":    {},
 	"line_items":  {},
 	"totals":      {},
+	"buyer":       {},
 	"location_id": {},
 	"discounts":   {},
 	"loyalty":     {},
@@ -135,6 +137,11 @@ func (v *Cart) Validate() error {
 			errs = append(errs, fmt.Errorf("totals[%d]: %w", i, err))
 		}
 	}
+	if v.Buyer != nil {
+		if err := v.Buyer.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("buyer: %w", err))
+		}
+	}
 	if v.Discounts != nil {
 		if err := v.Discounts.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("discounts: %w", err))
@@ -168,6 +175,7 @@ func (v *Cart) Validate() error {
 type CreateCartRequest struct {
 	Currency      string                     `json:"currency"`
 	LineItems     []LineItemInput            `json:"line_items"`
+	Buyer         *Buyer                     `json:"buyer,omitzero"`
 	LocationID    string                     `json:"location_id,omitzero"`
 	DiscountCodes []string                   `json:"discount_codes,omitzero"`
 	Discounts     *DiscountsExtension        `json:"discounts,omitzero"`
@@ -178,6 +186,7 @@ type CreateCartRequest struct {
 var createCartRequestKnownKeys = map[string]struct{}{
 	"currency":       {},
 	"line_items":     {},
+	"buyer":          {},
 	"location_id":    {},
 	"discount_codes": {},
 	"discounts":      {},
@@ -249,6 +258,11 @@ func (v *CreateCartRequest) Validate() error {
 			errs = append(errs, fmt.Errorf("line_items[%d]: %w", i, err))
 		}
 	}
+	if v.Buyer != nil {
+		if err := v.Buyer.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("buyer: %w", err))
+		}
+	}
 	for i, elem := range v.DiscountCodes {
 		if utf8.RuneCountInString(elem) < 1 {
 			errs = append(errs, fmt.Errorf("discount_codes[%d]: minLength is %d", i, 1))
@@ -276,6 +290,7 @@ func (v *CreateCartRequest) Validate() error {
 // UpdateCartRequest represents the UCP UpdateCartRequest schema type.
 type UpdateCartRequest struct {
 	LineItems     []LineItemInput            `json:"line_items,omitzero"`
+	Buyer         *Buyer                     `json:"buyer,omitzero"`
 	LocationID    string                     `json:"location_id,omitzero"`
 	DiscountCodes []string                   `json:"discount_codes,omitzero"`
 	Discounts     *DiscountsExtension        `json:"discounts,omitzero"`
@@ -285,6 +300,7 @@ type UpdateCartRequest struct {
 
 var updateCartRequestKnownKeys = map[string]struct{}{
 	"line_items":     {},
+	"buyer":          {},
 	"location_id":    {},
 	"discount_codes": {},
 	"discounts":      {},
@@ -337,6 +353,11 @@ func (v *UpdateCartRequest) Validate() error {
 	for i := range v.LineItems {
 		if err := v.LineItems[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("line_items[%d]: %w", i, err))
+		}
+	}
+	if v.Buyer != nil {
+		if err := v.Buyer.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("buyer: %w", err))
 		}
 	}
 	for i, elem := range v.DiscountCodes {

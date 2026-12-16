@@ -7,6 +7,8 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 )
 
 // LoyaltyAccount represents the UCP LoyaltyAccount schema type.
@@ -95,14 +97,16 @@ func (v *LoyaltyAccount) Validate() error {
 
 // LoyaltyExtension represents the UCP LoyaltyExtension schema type.
 type LoyaltyExtension struct {
-	Account      *LoyaltyAccount            `json:"account,omitzero"`
-	Redemptions  []LoyaltyRedemption        `json:"redemptions,omitzero"`
-	PointsEarned int64                      `json:"points_earned,omitzero"`
-	Extensions   map[string]json.RawMessage `json:"-"`
+	Account      *LoyaltyAccount                `json:"account,omitzero"`
+	Programs     map[string]LoyaltyProgramEntry `json:"programs,omitzero"`
+	Redemptions  []LoyaltyRedemption            `json:"redemptions,omitzero"`
+	PointsEarned int64                          `json:"points_earned,omitzero"`
+	Extensions   map[string]json.RawMessage     `json:"-"`
 }
 
 var loyaltyExtensionKnownKeys = map[string]struct{}{
 	"account":       {},
+	"programs":      {},
 	"redemptions":   {},
 	"points_earned": {},
 }
@@ -155,6 +159,12 @@ func (v *LoyaltyExtension) Validate() error {
 			errs = append(errs, fmt.Errorf("account: %w", err))
 		}
 	}
+	for _, k := range slices.Sorted(maps.Keys(v.Programs)) {
+		elem := v.Programs[k]
+		if err := elem.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("programs[%q]: %w", k, err))
+		}
+	}
 	for i := range v.Redemptions {
 		if err := v.Redemptions[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("redemptions[%d]: %w", i, err))
@@ -162,6 +172,106 @@ func (v *LoyaltyExtension) Validate() error {
 	}
 	if v.PointsEarned < 0 {
 		errs = append(errs, fmt.Errorf("points_earned: minimum is %d", 0))
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// LoyaltyProgramEntry represents the UCP LoyaltyProgramEntry schema type.
+type LoyaltyProgramEntry struct {
+	MemberID      string                     `json:"member_id,omitzero"`
+	Tier          string                     `json:"tier,omitzero"`
+	PointsBalance int64                      `json:"points_balance,omitzero"`
+	PointsToEarn  int64                      `json:"points_to_earn,omitzero"`
+	PointsEarned  int64                      `json:"points_earned,omitzero"`
+	CurrencyValue *Money                     `json:"currency_value,omitzero"`
+	MemberPrice   *Money                     `json:"member_price,omitzero"`
+	EnrollmentURL string                     `json:"enrollment_url,omitzero"`
+	Extensions    map[string]json.RawMessage `json:"-"`
+}
+
+var loyaltyProgramEntryKnownKeys = map[string]struct{}{
+	"member_id":      {},
+	"tier":           {},
+	"points_balance": {},
+	"points_to_earn": {},
+	"points_earned":  {},
+	"currency_value": {},
+	"member_price":   {},
+	"enrollment_url": {},
+}
+
+type loyaltyProgramEntryAlias LoyaltyProgramEntry
+
+type loyaltyProgramEntryUnmarshal struct {
+	loyaltyProgramEntryAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v LoyaltyProgramEntry) MarshalJSON() ([]byte, error) {
+	type alias LoyaltyProgramEntry
+	return marshalWithExtensions(alias(v), v.Extensions, loyaltyProgramEntryKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *LoyaltyProgramEntry) UnmarshalJSON(data []byte) error {
+	var a loyaltyProgramEntryUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = LoyaltyProgramEntry(a.loyaltyProgramEntryAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *LoyaltyProgramEntry) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a loyaltyProgramEntryUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = LoyaltyProgramEntry(a.loyaltyProgramEntryAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on LoyaltyProgramEntry.
+func (v *LoyaltyProgramEntry) Validate() error {
+	if v == nil {
+		return errors.New("LoyaltyProgramEntry: nil value")
+	}
+	var errs []error
+	if v.PointsBalance < 0 {
+		errs = append(errs, fmt.Errorf("points_balance: minimum is %d", 0))
+	}
+	if v.PointsToEarn < 0 {
+		errs = append(errs, fmt.Errorf("points_to_earn: minimum is %d", 0))
+	}
+	if v.PointsEarned < 0 {
+		errs = append(errs, fmt.Errorf("points_earned: minimum is %d", 0))
+	}
+	if v.CurrencyValue != nil {
+		if err := v.CurrencyValue.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("currency_value: %w", err))
+		}
+	}
+	if v.MemberPrice != nil {
+		if err := v.MemberPrice.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("member_price: %w", err))
+		}
+	}
+	if v.EnrollmentURL != "" {
+		if err := validateStringFormat("enrollment_url", "uri", v.EnrollmentURL); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)

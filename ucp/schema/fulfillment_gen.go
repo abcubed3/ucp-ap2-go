@@ -7,6 +7,7 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"unicode/utf8"
 )
 
 // Fulfillment represents the UCP Fulfillment schema type.
@@ -17,6 +18,8 @@ type Fulfillment struct {
 	Destination      *PostalAddress             `json:"destination,omitzero"`
 	LocationID       string                     `json:"location_id,omitzero"`
 	Instructions     string                     `json:"instructions,omitzero"`
+	TimeWindow       *FulfillmentTimeWindow     `json:"time_window,omitzero"`
+	Groups           []FulfillmentGroup         `json:"groups,omitzero"`
 	Extensions       map[string]json.RawMessage `json:"-"`
 }
 
@@ -27,6 +30,8 @@ var fulfillmentKnownKeys = map[string]struct{}{
 	"destination":        {},
 	"location_id":        {},
 	"instructions":       {},
+	"time_window":        {},
+	"groups":             {},
 }
 
 type fulfillmentAlias Fulfillment
@@ -89,6 +94,127 @@ func (v *Fulfillment) Validate() error {
 			errs = append(errs, fmt.Errorf("destination: %w", err))
 		}
 	}
+	if v.TimeWindow != nil {
+		if err := v.TimeWindow.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("time_window: %w", err))
+		}
+	}
+	for i := range v.Groups {
+		if err := v.Groups[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("groups[%d]: %w", i, err))
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// FulfillmentGroup represents the UCP FulfillmentGroup schema type.
+type FulfillmentGroup struct {
+	ID               string                     `json:"id"`
+	Method           string                     `json:"method,omitzero"`
+	LineItemIDs      []string                   `json:"line_item_ids"`
+	SelectedOptionID string                     `json:"selected_option_id,omitzero"`
+	Options          []FulfillmentOption        `json:"options,omitzero"`
+	Destination      *PostalAddress             `json:"destination,omitzero"`
+	LocationID       string                     `json:"location_id,omitzero"`
+	TimeWindow       *FulfillmentTimeWindow     `json:"time_window,omitzero"`
+	Instructions     string                     `json:"instructions,omitzero"`
+	Extensions       map[string]json.RawMessage `json:"-"`
+}
+
+var fulfillmentGroupKnownKeys = map[string]struct{}{
+	"id":                 {},
+	"method":             {},
+	"line_item_ids":      {},
+	"selected_option_id": {},
+	"options":            {},
+	"destination":        {},
+	"location_id":        {},
+	"time_window":        {},
+	"instructions":       {},
+}
+
+type fulfillmentGroupAlias FulfillmentGroup
+
+type fulfillmentGroupUnmarshal struct {
+	fulfillmentGroupAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v FulfillmentGroup) MarshalJSON() ([]byte, error) {
+	type alias FulfillmentGroup
+	return marshalWithExtensions(alias(v), v.Extensions, fulfillmentGroupKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *FulfillmentGroup) UnmarshalJSON(data []byte) error {
+	var a fulfillmentGroupUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = FulfillmentGroup(a.fulfillmentGroupAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *FulfillmentGroup) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a fulfillmentGroupUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = FulfillmentGroup(a.fulfillmentGroupAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on FulfillmentGroup.
+func (v *FulfillmentGroup) Validate() error {
+	if v == nil {
+		return errors.New("FulfillmentGroup: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.Method != "" {
+		switch v.Method {
+		case "shipping", "pickup", "digital":
+		default:
+			errs = append(errs, fmt.Errorf("method: invalid enum value %q", v.Method))
+		}
+	}
+	if len(v.LineItemIDs) < 1 {
+		errs = append(errs, fmt.Errorf("line_item_ids: requires at least %d item(s)", 1))
+	}
+	for i, elem := range v.LineItemIDs {
+		if utf8.RuneCountInString(elem) < 1 {
+			errs = append(errs, fmt.Errorf("line_item_ids[%d]: minLength is %d", i, 1))
+		}
+	}
+	for i := range v.Options {
+		if err := v.Options[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("options[%d]: %w", i, err))
+		}
+	}
+	if v.Destination != nil {
+		if err := v.Destination.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("destination: %w", err))
+		}
+	}
+	if v.TimeWindow != nil {
+		if err := v.TimeWindow.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("time_window: %w", err))
+		}
+	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
 	}
@@ -100,11 +226,13 @@ func (v *Fulfillment) Validate() error {
 
 // FulfillmentOption represents the UCP FulfillmentOption schema type.
 type FulfillmentOption struct {
-	ID                string `json:"id"`
-	Title             string `json:"title"`
-	Description       string `json:"description,omitzero"`
-	Cost              Money  `json:"cost"`
-	EstimatedDelivery string `json:"estimated_delivery,omitzero"`
+	ID                string                 `json:"id"`
+	Title             string                 `json:"title"`
+	Description       string                 `json:"description,omitzero"`
+	Method            string                 `json:"method,omitzero"`
+	Cost              Money                  `json:"cost"`
+	EstimatedDelivery string                 `json:"estimated_delivery,omitzero"`
+	TimeWindow        *FulfillmentTimeWindow `json:"time_window,omitzero"`
 }
 
 // Validate checks schema constraints on FulfillmentOption.
@@ -119,8 +247,50 @@ func (v *FulfillmentOption) Validate() error {
 	if v.Title == "" {
 		errs = append(errs, errors.New("title: required"))
 	}
+	if v.Method != "" {
+		switch v.Method {
+		case "shipping", "pickup", "digital":
+		default:
+			errs = append(errs, fmt.Errorf("method: invalid enum value %q", v.Method))
+		}
+	}
 	if err := v.Cost.Validate(); err != nil {
 		errs = append(errs, fmt.Errorf("cost: %w", err))
+	}
+	if v.TimeWindow != nil {
+		if err := v.TimeWindow.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("time_window: %w", err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// FulfillmentTimeWindow represents the UCP FulfillmentTimeWindow schema type.
+type FulfillmentTimeWindow struct {
+	Start    string `json:"start,omitzero"`
+	End      string `json:"end,omitzero"`
+	Timezone string `json:"timezone,omitzero"`
+	Label    string `json:"label,omitzero"`
+}
+
+// Validate checks schema constraints on FulfillmentTimeWindow.
+func (v *FulfillmentTimeWindow) Validate() error {
+	if v == nil {
+		return errors.New("FulfillmentTimeWindow: nil value")
+	}
+	var errs []error
+	if v.Start != "" {
+		if err := validateStringFormat("start", "date-time", v.Start); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.End != "" {
+		if err := validateStringFormat("end", "date-time", v.End); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)

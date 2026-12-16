@@ -91,6 +91,11 @@ func OrderFulfillmentFromFulfillment(f *Fulfillment) *OrderFulfillment {
 		cp := *f.Destination
 		dest = &cp
 	}
+	var tw *FulfillmentTimeWindow
+	if f.TimeWindow != nil {
+		cp := *f.TimeWindow
+		tw = &cp
+	}
 	return &OrderFulfillment{
 		Methods:          slices.Clone(f.Methods),
 		SelectedOptionID: f.SelectedOptionID,
@@ -98,6 +103,8 @@ func OrderFulfillmentFromFulfillment(f *Fulfillment) *OrderFulfillment {
 		Destination:      dest,
 		LocationID:       f.LocationID,
 		Instructions:     f.Instructions,
+		TimeWindow:       tw,
+		Groups:           slices.Clone(f.Groups),
 		Extensions:       CloneExtensions(f.Extensions),
 	}
 }

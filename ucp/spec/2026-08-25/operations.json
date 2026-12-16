@@ -219,6 +219,33 @@
         "update_order"
       ]
     },
+    "dev.ucp.shopping.buyer_consent": {
+      "schema": "buyer_consent",
+      "properties": [
+        "dev.ucp.shopping.buyer_consent"
+      ],
+      "operations": [
+        "create_cart",
+        "get_cart",
+        "update_cart",
+        "cancel_cart",
+        "create_checkout",
+        "get_checkout",
+        "update_checkout",
+        "complete_checkout",
+        "cancel_checkout"
+      ]
+    },
+    "dev.ucp.common.payment.authentication": {
+      "schema": "payment_authentication",
+      "properties": [
+        "authentication_result",
+        "dev.ucp.common.payment.authentication"
+      ],
+      "operations": [
+        "complete_checkout"
+      ]
+    },
     "dev.ucp.common.loyalty": {
       "schema": "loyalty",
       "properties": [
@@ -226,6 +253,10 @@
         "dev.ucp.common.loyalty"
       ],
       "operations": [
+        "search_catalog",
+        "lookup_catalog",
+        "get_product",
+        "lookup_catalog_item",
         "create_cart",
         "get_cart",
         "update_cart",

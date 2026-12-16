@@ -16,6 +16,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
+	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
@@ -201,6 +202,13 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 	if isCheckoutLockCheckOp(op) && resID != "" {
 		checkoutRec, err = e.enforceCheckoutSessionLock(spanCtx, merchantID, resID, op, env.RawRequest, session)
 		if err != nil {
+			ev.StatusCode = HTTPStatusForError(err)
+			ev.Err = err
+			return nil, err
+		}
+	}
+	if op == OpCompleteCheckout && len(bytes.TrimSpace(env.RawRequest)) > 0 {
+		if err := validateCompleteRequestPaymentRaw(env.RawRequest, checkoutRec); err != nil {
 			ev.StatusCode = HTTPStatusForError(err)
 			ev.Err = err
 			return nil, err
@@ -732,7 +740,7 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 	}
 
 	key := SessionKey{MerchantID: merchantID, CheckoutID: checkoutID}
-	isTerminal := op == OpCompleteCheckout || op == OpCancelCheckout || status == "completed" || status == "canceled"
+	isTerminal := op == OpCancelCheckout || status == "completed" || status == "canceled" || (op == OpCompleteCheckout && status == "")
 	if isTerminal {
 		return e.cfg.checkoutSessionStore.Delete(ctx, key)
 	}
@@ -742,7 +750,14 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		return nil
 	}
 
-	totalAmount := extractTotalAmount(top["totals"])
+	totalAmount, authorizedAmount, paymentTerms, termsErr := extractCheckoutAmounts(top["totals"], top["payment"], currency)
+	if termsErr != nil {
+		return fmt.Errorf("%w: invalid checkout payment terms: %w", ErrInvalidResponse, termsErr)
+	}
+	paymentMode := ""
+	if paymentTerms != nil {
+		paymentMode = paymentTerms.Mode
+	}
 	lineItemSKUs := extractLineItemSKUs(top["line_items"])
 	checkoutHash, err := jcs.DigestSHA256Base64URLExcluding(res.RawBody, "ap2")
 	if err != nil {
@@ -759,13 +774,16 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 
 	ap2Locked := recSession.AP2Locked || recSession.HasCapability(schema.AP2MandateExtensionID)
 	return e.cfg.checkoutSessionStore.UpsertAndLock(ctx, key, CheckoutSessionRecord{
-		Session:      recSession,
-		AP2Locked:    ap2Locked,
-		CheckoutHash: checkoutHash,
-		TotalAmount:  totalAmount,
-		Currency:     currency,
-		LineItemSKUs: lineItemSKUs,
-		ExpiresAt:    expiresAt,
+		Session:          recSession,
+		AP2Locked:        ap2Locked,
+		CheckoutHash:     checkoutHash,
+		TotalAmount:      totalAmount,
+		AuthorizedAmount: authorizedAmount,
+		PaymentMode:      paymentMode,
+		PaymentTerms:     paymentTerms,
+		Currency:         currency,
+		LineItemSKUs:     lineItemSKUs,
+		ExpiresAt:        expiresAt,
 	})
 }
 
@@ -991,20 +1009,49 @@ func decodeJSONString(raw json.RawMessage) string {
 	return s
 }
 
-func extractTotalAmount(rawTotals json.RawMessage) int64 {
-	if !isNonNullJSON(rawTotals) {
-		return 0
-	}
+func extractCheckoutAmounts(rawTotals, rawPayment json.RawMessage, currency string) (totalAmount int64, authorizedAmount int64, terms *schema.PaymentTerms, err error) {
 	var totals []schema.Total
-	if err := json.Unmarshal(rawTotals, &totals); err != nil {
-		return 0
-	}
-	for _, t := range totals {
-		if t.Type == "total" {
-			return t.Amount
+	if isNonNullJSON(rawTotals) {
+		if uErr := json.Unmarshal(rawTotals, &totals); uErr != nil {
+			return 0, 0, nil, nil
 		}
 	}
-	return 0
+	if isNonNullJSON(rawPayment) {
+		var pb schema.PaymentBlock
+		if uErr := json.Unmarshal(rawPayment, &pb); uErr == nil && pb.Terms != nil {
+			terms = pb.Terms
+		}
+	}
+	res, err := payment.ResolvePaymentTerms(totals, terms, currency)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	return res.FullTotal, res.AuthorizedAmount, terms, nil
+}
+
+func validateCompleteRequestPaymentRaw(raw []byte, rec *CheckoutSessionRecord) error {
+	var req schema.CompleteCheckoutRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil
+	}
+	instruments := payment.ExtractCompletionInstruments(&req)
+	if len(instruments) == 0 {
+		return nil
+	}
+	expectedAmt := int64(-1)
+	expectedCurrency := ""
+	var terms *schema.PaymentTerms
+	if rec != nil {
+		expectedCurrency = rec.Currency
+		terms = rec.PaymentTerms
+		switch {
+		case rec.AuthorizedAmount > 0:
+			expectedAmt = rec.AuthorizedAmount
+		case rec.TotalAmount > 0:
+			expectedAmt = rec.TotalAmount
+		}
+	}
+	return payment.ValidateSplitInstruments(instruments, expectedAmt, expectedCurrency, terms)
 }
 
 func extractLineItemSKUs(rawLineItems json.RawMessage) []string {
@@ -1165,6 +1212,19 @@ func validateActionsContinueURLsRaw(prefix string, rawActions json.RawMessage, u
 		if actions[i].ContinueURL != "" {
 			if _, err := ValidateContinueURLWithOptions(actions[i].ContinueURL, urlOpts); err != nil {
 				return fmt.Errorf("%s[%d].continue_url: %w", prefix, i, err)
+			}
+		}
+		if (actions[i].Type == payment.ActionDeviceDataCollection || actions[i].Type == payment.ActionThreeDSChallenge) && len(bytes.TrimSpace(actions[i].Config)) > 0 {
+			if cfgTop, err := schema.ParseTopLevelEnvelope(actions[i].Config); err == nil {
+				for _, urlField := range []string{"method_url", "notification_url", "acs_url"} {
+					if rawU, has := cfgTop[urlField]; has && isNonNullJSON(rawU) {
+						if uStr := decodeJSONString(rawU); uStr != "" {
+							if _, err := ValidateContinueURLWithOptions(uStr, urlOpts); err != nil {
+								return fmt.Errorf("%s[%d].config.%s: %w", prefix, i, urlField, err)
+							}
+						}
+					}
+				}
 			}
 		}
 	}

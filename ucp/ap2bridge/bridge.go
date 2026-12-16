@@ -20,6 +20,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
+	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	ucptelemetry "github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
@@ -78,12 +79,21 @@ type CompletionInput struct {
 	CompleteRequestPayload []byte
 	CheckoutPayload        []byte
 
-	// ExpectedCheckoutDigest, ExpectedTotal, and ExpectedSKUs enable fast-path
-	// completion verification from bounded cached session state without
-	// re-fetching full checkout JSON payloads.
-	ExpectedCheckoutDigest string
-	ExpectedTotal          *mandate.Money
-	ExpectedSKUs           []string
+	// ExpectedCheckoutDigest, ExpectedTotal, ExpectedCommitmentTotal,
+	// PaymentTerms, and ExpectedSKUs enable fast-path completion verification
+	// from bounded cached session state without re-fetching full checkout JSON
+	// payloads.
+	//
+	// When PaymentTerms specifies a deposit or installment schedule,
+	// ExpectedTotal binds the immediate authorized charge amount (due_now)
+	// signed by ClosedPaymentMandate.Amount, while ExpectedCommitmentTotal
+	// binds the full checkout total commitment so neither amount can drift
+	// after signing or bypass Open Payment Mandate budgets.
+	ExpectedCheckoutDigest  string
+	ExpectedTotal           *mandate.Money
+	ExpectedCommitmentTotal *mandate.Money
+	PaymentTerms            *schema.PaymentTerms
+	ExpectedSKUs            []string
 
 	// AP2 optionally provides the parsed AP2CheckoutBlock directly. When nil,
 	// VerifyCompletion extracts "ap2" from CompleteRequestPayload,
@@ -163,6 +173,11 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *verify.
 		return nil, err
 	}
 
+	effectiveExpectedTotal, effectiveCommitment, effectiveTerms, err := resolveCompletionFinancials(in)
+	if err != nil {
+		return nil, err
+	}
+
 	vOpts := in.VerifyOptions
 	vOpts.Context = spanCtx
 
@@ -174,7 +189,7 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *verify.
 			ClosedPaymentVDC:       block.PaymentMandate,
 			CheckoutPayload:        canonPayload,
 			ExpectedCheckoutDigest: in.ExpectedCheckoutDigest,
-			ExpectedTotal:          in.ExpectedTotal,
+			ExpectedTotal:          effectiveExpectedTotal,
 			ExpectedSKUs:           in.ExpectedSKUs,
 			UserPublicKey:          in.UserPublicKey,
 			AgentPublicKey:         in.AgentPublicKey,
@@ -188,7 +203,7 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *verify.
 			ClosedPaymentVDC:       block.PaymentMandate,
 			CheckoutPayload:        canonPayload,
 			ExpectedCheckoutDigest: in.ExpectedCheckoutDigest,
-			ExpectedTotal:          in.ExpectedTotal,
+			ExpectedTotal:          effectiveExpectedTotal,
 			UserPublicKey:          in.UserPublicKey,
 			ExpectedMerchantID:     in.ExpectedMerchantID,
 			ExpectedAudience:       in.ExpectedAudience,
@@ -196,6 +211,22 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *verify.
 		}, vOpts)
 	}
 	if err != nil {
+		return nil, err
+	}
+
+	if mode == "autonomous" && !summary.OpenPaymentMaxAmount.IsZero() && effectiveCommitment != nil {
+		if effectiveCommitment.Currency != summary.OpenPaymentMaxAmount.Currency ||
+			effectiveCommitment.AmountMinor > summary.OpenPaymentMaxAmount.AmountMinor {
+			return nil, fmt.Errorf(
+				"%w: full checkout commitment %d %s exceeds open payment max_amount %d %s",
+				verify.ErrBudgetExceeded,
+				effectiveCommitment.AmountMinor, effectiveCommitment.Currency,
+				summary.OpenPaymentMaxAmount.AmountMinor, summary.OpenPaymentMaxAmount.Currency,
+			)
+		}
+	}
+
+	if err = verifyCompletionInstruments(in, summary, effectiveTerms); err != nil {
 		return nil, err
 	}
 
@@ -233,6 +264,22 @@ func resolveCompletionAP2Block(in CompletionInput) (*AP2CheckoutBlock, error) {
 				candidates = append(candidates, b)
 			}
 		}
+		for i := range in.CompleteRequest.Instruments {
+			if b, ok, err := decodeAP2FromExt(in.CompleteRequest.Instruments[i].Extensions); err != nil {
+				return nil, err
+			} else if ok {
+				candidates = append(candidates, b)
+			}
+		}
+		if in.CompleteRequest.Payment != nil {
+			for i := range in.CompleteRequest.Payment.Instruments {
+				if b, ok, err := decodeAP2FromExt(in.CompleteRequest.Payment.Instruments[i].Extensions); err != nil {
+					return nil, err
+				} else if ok {
+					candidates = append(candidates, b)
+				}
+			}
+		}
 	}
 	if in.Checkout != nil {
 		if b, ok, err := ExtractAP2Block(in.Checkout); err != nil {
@@ -268,6 +315,43 @@ func extractRequestAP2BlocksFromJSON(raw []byte) ([]*AP2CheckoutBlock, error) {
 	}
 	if rawPD, ok := top["payment_data"]; ok && isObjectJSON(rawPD) {
 		if b, ok, err := ExtractAP2BlockFromJSON(rawPD); err != nil {
+			return nil, err
+		} else if ok {
+			out = append(out, b)
+		}
+	}
+	if rawInsts, ok := top["instruments"]; ok && isNonNullJSON(rawInsts) {
+		instBlocks, err := extractAP2BlocksFromInstrumentArray(rawInsts)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, instBlocks...)
+	}
+	if rawPay, ok := top["payment"]; ok && isObjectJSON(rawPay) {
+		if payTop, err := schema.ParseTopLevelEnvelope(rawPay); err == nil {
+			if rawInsts, has := payTop["instruments"]; has && isNonNullJSON(rawInsts) {
+				instBlocks, err := extractAP2BlocksFromInstrumentArray(rawInsts)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, instBlocks...)
+			}
+		}
+	}
+	return out, nil
+}
+
+func extractAP2BlocksFromInstrumentArray(raw json.RawMessage) ([]*AP2CheckoutBlock, error) {
+	var arr []json.RawMessage
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return nil, nil
+	}
+	var out []*AP2CheckoutBlock
+	for _, elem := range arr {
+		if !isObjectJSON(elem) {
+			continue
+		}
+		if b, ok, err := ExtractAP2BlockFromJSON(elem); err != nil {
 			return nil, err
 		} else if ok {
 			out = append(out, b)
@@ -1351,8 +1435,8 @@ func validateReceiptConsistency(in VerifyReceiptsInput, chkRec *receipt.Checkout
 		if ord.Currency != "" && chkRec.Total.Currency != ord.Currency {
 			return fmt.Errorf("%w: checkout receipt currency %q != order currency %q", ErrReceiptOrderMismatch, chkRec.Total.Currency, ord.Currency)
 		}
-		if ordTotalAmount, ok := findTotalEntry(ord.Totals); ok && chkRec.Total.AmountMinor != ordTotalAmount {
-			return fmt.Errorf("%w: checkout receipt amount %d != order total %d", ErrReceiptOrderMismatch, chkRec.Total.AmountMinor, ordTotalAmount)
+		if err := validateReceiptAmountAgainstTotals("order", chkRec.Total.AmountMinor, ord.Totals, paymentTermsFromBlock(ord.Payment), ord.Currency); err != nil {
+			return err
 		}
 	}
 
@@ -1361,13 +1445,36 @@ func validateReceiptConsistency(in VerifyReceiptsInput, chkRec *receipt.Checkout
 			return fmt.Errorf("%w: checkout receipt currency %q != checkout currency %q", ErrReceiptOrderMismatch, chkRec.Total.Currency, in.Checkout.Currency)
 		}
 		if ord == nil {
-			if chkTotalAmount, ok := findTotalEntry(in.Checkout.Totals); ok && chkRec.Total.AmountMinor != chkTotalAmount {
-				return fmt.Errorf("%w: checkout receipt amount %d != checkout total %d", ErrReceiptOrderMismatch, chkRec.Total.AmountMinor, chkTotalAmount)
+			if err := validateReceiptAmountAgainstTotals("checkout", chkRec.Total.AmountMinor, in.Checkout.Totals, paymentTermsFromBlock(in.Checkout.Payment), in.Checkout.Currency); err != nil {
+				return err
 			}
 		}
 	}
 
 	return nil
+}
+
+func validateReceiptAmountAgainstTotals(label string, receiptAmt int64, totals []schema.Total, terms *schema.PaymentTerms, currency string) error {
+	totalAmt, ok := findTotalEntry(totals)
+	if !ok {
+		return nil
+	}
+	if receiptAmt == totalAmt {
+		return nil
+	}
+	if terms != nil {
+		if res, err := payment.ResolvePaymentTerms(totals, terms, currency); err == nil && receiptAmt == res.AuthorizedAmount {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: checkout receipt amount %d != %s total %d", ErrReceiptOrderMismatch, receiptAmt, label, totalAmt)
+}
+
+func paymentTermsFromBlock(pb *schema.PaymentBlock) *schema.PaymentTerms {
+	if pb == nil {
+		return nil
+	}
+	return pb.Terms
 }
 
 func findTotalEntry(totals []schema.Total) (int64, bool) {
@@ -1400,7 +1507,8 @@ func MapVerificationError(err error) error {
 		errors.Is(err, negotiate.ErrAP2SessionLockViolation),
 		errors.Is(err, negotiate.ErrAP2SessionStateUnknown):
 		return transport.NewStatusError(http.StatusConflict, code, err.Error(), err)
-	case errors.Is(err, ErrCumulativeBudgetExceeded):
+	case errors.Is(err, ErrCumulativeBudgetExceeded),
+		errors.Is(err, payment.ErrInvalidSplitAllocation):
 		return transport.NewStatusError(http.StatusUnprocessableEntity, code, err.Error(), err)
 	case errors.Is(err, ErrAP2NotNegotiated),
 		errors.Is(err, ErrMissingAP2Block),
@@ -1408,7 +1516,10 @@ func MapVerificationError(err error) error {
 		errors.Is(err, ErrInvalidCheckoutJSON),
 		errors.Is(err, ErrDuplicateJSONKey),
 		errors.Is(err, ErrMissingReceipt),
-		errors.Is(err, ErrReceiptOrderMismatch):
+		errors.Is(err, ErrReceiptOrderMismatch),
+		errors.Is(err, payment.ErrRawPANDetected),
+		errors.Is(err, payment.ErrInvalidCredential),
+		errors.Is(err, payment.ErrInvalidAuthAction):
 		return transport.NewStatusError(http.StatusBadRequest, code, err.Error(), err)
 	case errors.Is(err, ErrKeyNotFound):
 		return transport.NewStatusError(http.StatusUnauthorized, code, err.Error(), err)
@@ -1445,6 +1556,12 @@ func ap2BridgeReasonCode(err error) string {
 		errors.Is(err, ErrReceiptOrderMismatch),
 		errors.Is(err, mandate.ErrInvalidMandate):
 		return "invalid_mandate"
+	case errors.Is(err, payment.ErrInvalidSplitAllocation):
+		return "payment_binding_mismatch"
+	case errors.Is(err, payment.ErrRawPANDetected),
+		errors.Is(err, payment.ErrInvalidCredential),
+		errors.Is(err, payment.ErrInvalidAuthAction):
+		return "invalid_payment"
 	default:
 		return verify.ErrorCode(err)
 	}
@@ -1560,11 +1677,14 @@ func previousSessionFromRecord(rec transport.CheckoutSessionRecord, found bool) 
 }
 
 type sessionSaveMeta struct {
-	digest          string
-	totalAmount     int64
-	hasTotalAmount  bool
-	lineItemSKUs    []string
-	hasLineItemSKUs bool
+	digest           string
+	totalAmount      int64
+	authorizedAmount int64
+	paymentTerms     *schema.PaymentTerms
+	hasTotalAmount   bool
+	hasPaymentTerms  bool
+	lineItemSKUs     []string
+	hasLineItemSKUs  bool
 }
 
 func (m *middlewareState) saveSession(ctx context.Context, checkoutID string, raw []byte, status string, currency string, expiresAtStr string, session *negotiate.NegotiatedSession, meta sessionSaveMeta) error {
@@ -1583,22 +1703,44 @@ func (m *middlewareState) saveSession(ctx context.Context, checkoutID string, ra
 		}
 	}
 	totalAmount := meta.totalAmount
+	authorizedAmount := meta.authorizedAmount
+	paymentTerms := meta.paymentTerms
 	lineItemSKUs := meta.lineItemSKUs
-	if !meta.hasTotalAmount || !meta.hasLineItemSKUs || currency == "" || expiresAtStr == "" {
+	if !meta.hasTotalAmount || !meta.hasPaymentTerms || !meta.hasLineItemSKUs || currency == "" || expiresAtStr == "" {
 		if top, err := schema.ParseTopLevelEnvelope(raw); err == nil {
-			if !meta.hasTotalAmount {
-				totalAmount = extractTotalAmountFromRaw(top["totals"])
+			if currency == "" {
+				currency = decodeJSONString(top["currency"])
+			}
+			if !meta.hasTotalAmount || !meta.hasPaymentTerms {
+				rawTotal, rawAuth, rawTerms, tErr := extractCheckoutAmountsFromRaw(top["totals"], top["payment"], currency)
+				if tErr != nil {
+					return fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, tErr)
+				}
+				if !meta.hasTotalAmount {
+					totalAmount = rawTotal
+					authorizedAmount = rawAuth
+				}
+				if !meta.hasPaymentTerms {
+					paymentTerms = rawTerms
+					if rawAuth > 0 {
+						authorizedAmount = rawAuth
+					}
+				}
 			}
 			if !meta.hasLineItemSKUs {
 				lineItemSKUs = extractLineItemSKUsFromRaw(top["line_items"])
-			}
-			if currency == "" {
-				currency = decodeJSONString(top["currency"])
 			}
 			if expiresAtStr == "" {
 				expiresAtStr = decodeJSONString(top["expires_at"])
 			}
 		}
+	}
+	if authorizedAmount == 0 {
+		authorizedAmount = totalAmount
+	}
+	paymentMode := ""
+	if paymentTerms != nil {
+		paymentMode = paymentTerms.Mode
 	}
 	expiresAt := m.now().Add(transport.DefaultSessionTTL)
 	if expiresAtStr != "" {
@@ -1611,13 +1753,16 @@ func (m *middlewareState) saveSession(ctx context.Context, checkoutID string, ra
 		CheckoutID: checkoutID,
 	}
 	return m.cfg.CheckoutSessionStore.UpsertAndLock(ctx, key, transport.CheckoutSessionRecord{
-		Session:      session,
-		AP2Locked:    true,
-		CheckoutHash: digest,
-		TotalAmount:  totalAmount,
-		Currency:     currency,
-		LineItemSKUs: lineItemSKUs,
-		ExpiresAt:    expiresAt,
+		Session:          session,
+		AP2Locked:        true,
+		CheckoutHash:     digest,
+		TotalAmount:      totalAmount,
+		AuthorizedAmount: authorizedAmount,
+		PaymentMode:      paymentMode,
+		PaymentTerms:     paymentTerms,
+		Currency:         currency,
+		LineItemSKUs:     lineItemSKUs,
+		ExpiresAt:        expiresAt,
 	})
 }
 
@@ -1784,13 +1929,7 @@ func (w *wrappedCheckoutService) CompleteCheckout(ctx context.Context, id string
 		return nil, MapVerificationError(err)
 	}
 
-	var expectedTotal *mandate.Money
-	if found && rec.Currency != "" {
-		expectedTotal = &mandate.Money{
-			AmountMinor: rec.TotalAmount,
-			Currency:    rec.Currency,
-		}
-	}
+	expectedTotal, expectedCommitment := expectedMoneyFromSessionRecord(rec, found)
 
 	meta := requestMetaFromCtx(ctx, transport.OpCompleteCheckout, id)
 	var userKey, agentKey *vdc.JWK
@@ -1802,18 +1941,20 @@ func (w *wrappedCheckoutService) CompleteCheckout(ctx context.Context, id string
 	}
 
 	summary, err := VerifyCompletion(ctx, CompletionInput{
-		PreviousSession:        previousSessionFromRecord(rec, found),
-		CurrentSession:         session,
-		CompleteRequest:        req,
-		ExpectedCheckoutDigest: rec.CheckoutHash,
-		ExpectedTotal:          expectedTotal,
-		ExpectedSKUs:           rec.LineItemSKUs,
-		UserPublicKey:          userKey,
-		AgentPublicKey:         agentKey,
-		ExpectedMerchantID:     w.state.cfg.ExpectedMerchantID,
-		ExpectedAudience:       w.state.cfg.ExpectedAudience,
-		VerifyOptions:          w.state.cfg.VerifyOptions,
-		Telemetry:              w.state.cfg.Telemetry,
+		PreviousSession:         previousSessionFromRecord(rec, found),
+		CurrentSession:          session,
+		CompleteRequest:         req,
+		ExpectedCheckoutDigest:  rec.CheckoutHash,
+		ExpectedTotal:           expectedTotal,
+		ExpectedCommitmentTotal: expectedCommitment,
+		PaymentTerms:            rec.PaymentTerms,
+		ExpectedSKUs:            rec.LineItemSKUs,
+		UserPublicKey:           userKey,
+		AgentPublicKey:          agentKey,
+		ExpectedMerchantID:      w.state.cfg.ExpectedMerchantID,
+		ExpectedAudience:        w.state.cfg.ExpectedAudience,
+		VerifyOptions:           w.state.cfg.VerifyOptions,
+		Telemetry:               w.state.cfg.Telemetry,
 	})
 	if err != nil {
 		return nil, MapVerificationError(err)
@@ -1832,6 +1973,10 @@ func (w *wrappedCheckoutService) CompleteCheckout(ctx context.Context, id string
 	if chk == nil {
 		_ = lease.Release(context.WithoutCancel(ctx))
 		return nil, fmt.Errorf("%w: nil checkout returned by service", transport.ErrInvalidRequest)
+	}
+	if chk.Status == "requires_escalation" || chk.Status == "incomplete" {
+		_ = lease.Release(context.WithoutCancel(ctx))
+		return chk, nil
 	}
 
 	commitCtx, cancelCommit := detachedCommitContext(ctx)
@@ -1883,12 +2028,19 @@ func (w *wrappedCheckoutService) signAndSaveCheckout(ctx context.Context, chk *s
 	if chk.UCP == nil && session != nil {
 		chk.UCP = session.ToUCPMeta(chk.ID)
 	}
-	totalAmount, _ := findTotalEntry(chk.Totals)
+	terms := paymentTermsFromBlock(chk.Payment)
+	resolvedTerms, err := payment.ResolvePaymentTerms(chk.Totals, terms, chk.Currency)
+	if err != nil {
+		return MapVerificationError(fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err))
+	}
 	meta := sessionSaveMeta{
-		totalAmount:     totalAmount,
-		hasTotalAmount:  true,
-		lineItemSKUs:    extractLineItemSKUsFromSchema(chk.LineItems),
-		hasLineItemSKUs: true,
+		totalAmount:      resolvedTerms.FullTotal,
+		authorizedAmount: resolvedTerms.AuthorizedAmount,
+		paymentTerms:     terms,
+		hasTotalAmount:   true,
+		hasPaymentTerms:  true,
+		lineItemSKUs:     extractLineItemSKUsFromSchema(chk.LineItems),
+		hasLineItemSKUs:  true,
 	}
 	if w.state.cachedSigner != nil {
 		_, digest, err := signCheckoutWithDigest(w.state.cachedSigner, chk, WithKeyID(w.state.cfg.MerchantKeyID))
@@ -1996,11 +2148,18 @@ func (w *wrappedEnvelopeHandler) spliceUCPAndSignRaw(ctx context.Context, resour
 	status := decodeJSONString(top["status"])
 	currency := decodeJSONString(top["currency"])
 	expiresAt := decodeJSONString(top["expires_at"])
+	rawTotal, rawAuth, rawTerms, termsErr := extractCheckoutAmountsFromRaw(top["totals"], top["payment"], currency)
+	if termsErr != nil {
+		return MapVerificationError(fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, termsErr))
+	}
 	meta := sessionSaveMeta{
-		totalAmount:     extractTotalAmountFromRaw(top["totals"]),
-		hasTotalAmount:  true,
-		lineItemSKUs:    extractLineItemSKUsFromRaw(top["line_items"]),
-		hasLineItemSKUs: true,
+		totalAmount:      rawTotal,
+		authorizedAmount: rawAuth,
+		paymentTerms:     rawTerms,
+		hasTotalAmount:   true,
+		hasPaymentTerms:  true,
+		lineItemSKUs:     extractLineItemSKUsFromRaw(top["line_items"]),
+		hasLineItemSKUs:  true,
 	}
 
 	rawBody := res.RawBody
@@ -2039,13 +2198,7 @@ func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env
 		return nil, MapVerificationError(err)
 	}
 
-	var expectedTotal *mandate.Money
-	if found && rec.Currency != "" {
-		expectedTotal = &mandate.Money{
-			AmountMinor: rec.TotalAmount,
-			Currency:    rec.Currency,
-		}
-	}
+	expectedTotal, expectedCommitment := expectedMoneyFromSessionRecord(rec, found)
 
 	var userKey, agentKey *vdc.JWK
 	if w.state.cfg.ResolveTrustAnchors != nil {
@@ -2056,18 +2209,20 @@ func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env
 	}
 
 	summary, err := VerifyCompletion(ctx, CompletionInput{
-		PreviousSession:        previousSessionFromRecord(rec, found),
-		CurrentSession:         session,
-		CompleteRequestPayload: env.RawRequest,
-		ExpectedCheckoutDigest: rec.CheckoutHash,
-		ExpectedTotal:          expectedTotal,
-		ExpectedSKUs:           rec.LineItemSKUs,
-		UserPublicKey:          userKey,
-		AgentPublicKey:         agentKey,
-		ExpectedMerchantID:     w.state.cfg.ExpectedMerchantID,
-		ExpectedAudience:       w.state.cfg.ExpectedAudience,
-		VerifyOptions:          w.state.cfg.VerifyOptions,
-		Telemetry:              w.state.cfg.Telemetry,
+		PreviousSession:         previousSessionFromRecord(rec, found),
+		CurrentSession:          session,
+		CompleteRequestPayload:  env.RawRequest,
+		ExpectedCheckoutDigest:  rec.CheckoutHash,
+		ExpectedTotal:           expectedTotal,
+		ExpectedCommitmentTotal: expectedCommitment,
+		PaymentTerms:            rec.PaymentTerms,
+		ExpectedSKUs:            rec.LineItemSKUs,
+		UserPublicKey:           userKey,
+		AgentPublicKey:          agentKey,
+		ExpectedMerchantID:      w.state.cfg.ExpectedMerchantID,
+		ExpectedAudience:        w.state.cfg.ExpectedAudience,
+		VerifyOptions:           w.state.cfg.VerifyOptions,
+		Telemetry:               w.state.cfg.Telemetry,
 	})
 	if err != nil {
 		return nil, MapVerificationError(err)
@@ -2087,7 +2242,7 @@ func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env
 		_ = lease.Release(context.WithoutCancel(ctx))
 		return nil, fmt.Errorf("%w: nil envelope result", transport.ErrInvalidRequest)
 	}
-	if res.StatusCode >= http.StatusBadRequest || res.Recoverable != nil {
+	if res.StatusCode >= http.StatusBadRequest || res.Recoverable != nil || rawStatusRequiresAction(res.RawBody) {
 		_ = lease.Release(context.WithoutCancel(ctx))
 		return res, nil
 	}
@@ -2176,7 +2331,22 @@ func completeRequestHasAP2(req *schema.CompleteCheckoutRequest) bool {
 	if hasAP2InExtensions(req.Extensions) {
 		return true
 	}
-	return req.PaymentData != nil && hasAP2InExtensions(req.PaymentData.Extensions)
+	if req.PaymentData != nil && hasAP2InExtensions(req.PaymentData.Extensions) {
+		return true
+	}
+	for i := range req.Instruments {
+		if hasAP2InExtensions(req.Instruments[i].Extensions) {
+			return true
+		}
+	}
+	if req.Payment != nil {
+		for i := range req.Payment.Instruments {
+			if hasAP2InExtensions(req.Payment.Instruments[i].Extensions) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func rawHasAP2(raw []byte) bool {
@@ -2195,7 +2365,234 @@ func rawHasAP2(raw []byte) bool {
 			return true
 		}
 	}
+	if rawInsts, ok := top["instruments"]; ok && rawArrayHasAP2(rawInsts) {
+		return true
+	}
+	if rawPay, ok := top["payment"]; ok && isObjectJSON(rawPay) {
+		if payTop, err := schema.ParseTopLevelEnvelope(rawPay); err == nil {
+			if rawInsts, has := payTop["instruments"]; has && rawArrayHasAP2(rawInsts) {
+				return true
+			}
+		}
+	}
 	return false
+}
+
+func rawArrayHasAP2(raw json.RawMessage) bool {
+	if !isNonNullJSON(raw) {
+		return false
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return false
+	}
+	for _, elem := range arr {
+		if isObjectJSON(elem) {
+			if objTop, err := schema.ParseTopLevelEnvelope(elem); err == nil && hasNonNullKey(objTop, AP2BlockKey) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func rawStatusRequiresAction(raw []byte) bool {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return false
+	}
+	top, err := schema.ParseTopLevelEnvelope(raw)
+	if err != nil {
+		return false
+	}
+	st := decodeJSONString(top["status"])
+	return st == "requires_escalation" || st == "incomplete"
+}
+
+func expectedMoneyFromSessionRecord(rec transport.CheckoutSessionRecord, found bool) (expectedTotal, expectedCommitment *mandate.Money) {
+	if !found || rec.Currency == "" {
+		return nil, nil
+	}
+	authAmt := rec.AuthorizedAmount
+	if authAmt == 0 {
+		authAmt = rec.TotalAmount
+	}
+	expectedTotal = &mandate.Money{
+		AmountMinor: authAmt,
+		Currency:    rec.Currency,
+	}
+	if rec.TotalAmount > 0 {
+		expectedCommitment = &mandate.Money{
+			AmountMinor: rec.TotalAmount,
+			Currency:    rec.Currency,
+		}
+	}
+	return expectedTotal, expectedCommitment
+}
+
+func extractCheckoutAmountsFromRaw(rawTotals, rawPayment json.RawMessage, currency string) (totalAmount int64, authorizedAmount int64, terms *schema.PaymentTerms, err error) {
+	var totals []schema.Total
+	if isNonNullJSON(rawTotals) {
+		if uErr := json.Unmarshal(rawTotals, &totals); uErr != nil {
+			return 0, 0, nil, nil
+		}
+	}
+	if isNonNullJSON(rawPayment) {
+		var pb schema.PaymentBlock
+		if uErr := json.Unmarshal(rawPayment, &pb); uErr == nil && pb.Terms != nil {
+			terms = pb.Terms
+		}
+	}
+	res, err := payment.ResolvePaymentTerms(totals, terms, currency)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	return res.FullTotal, res.AuthorizedAmount, terms, nil
+}
+
+func resolveCompletionFinancials(in CompletionInput) (expectedTotal *mandate.Money, commitmentTotal *mandate.Money, effectiveTerms *schema.PaymentTerms, err error) {
+	var totals []schema.Total
+	var currency string
+	var chkTerms *schema.PaymentTerms
+
+	if in.Checkout != nil {
+		totals = in.Checkout.Totals
+		currency = in.Checkout.Currency
+		chkTerms = paymentTermsFromBlock(in.Checkout.Payment)
+	} else if len(bytes.TrimSpace(in.CheckoutPayload)) > 0 {
+		if top, pErr := schema.ParseTopLevelEnvelope(in.CheckoutPayload); pErr == nil {
+			currency = decodeJSONString(top["currency"])
+			if rawTotals, ok := top["totals"]; ok && isNonNullJSON(rawTotals) {
+				_ = json.Unmarshal(rawTotals, &totals)
+			}
+			if rawPay, ok := top["payment"]; ok && isNonNullJSON(rawPay) {
+				var pb schema.PaymentBlock
+				if uErr := json.Unmarshal(rawPay, &pb); uErr == nil {
+					chkTerms = pb.Terms
+				}
+			}
+		}
+	}
+
+	if chkTerms != nil && in.PaymentTerms != nil && !paymentTermsEqual(chkTerms, in.PaymentTerms) {
+		return nil, nil, nil, fmt.Errorf("%w: checkout payment.terms does not match session payment terms", verify.ErrCheckoutDigestMismatch)
+	}
+	effectiveTerms = chkTerms
+	if effectiveTerms == nil {
+		effectiveTerms = in.PaymentTerms
+	}
+
+	fullTotal, hasTotal := findTotalEntry(totals)
+	if hasTotal && currency != "" {
+		derivedCommitment := &mandate.Money{AmountMinor: fullTotal, Currency: currency}
+		if in.ExpectedCommitmentTotal != nil && *in.ExpectedCommitmentTotal != *derivedCommitment {
+			return nil, nil, nil, fmt.Errorf(
+				"%w: checkout total commitment %d %s != expected %d %s",
+				verify.ErrCheckoutDigestMismatch,
+				derivedCommitment.AmountMinor, derivedCommitment.Currency,
+				in.ExpectedCommitmentTotal.AmountMinor, in.ExpectedCommitmentTotal.Currency,
+			)
+		}
+		if effectiveTerms != nil {
+			res, rErr := payment.ResolvePaymentTerms(totals, effectiveTerms, currency)
+			if rErr != nil {
+				return nil, nil, nil, fmt.Errorf("%w: %w", verify.ErrPaymentBindingMismatch, rErr)
+			}
+			derivedAuthorized := &mandate.Money{AmountMinor: res.AuthorizedAmount, Currency: currency}
+			if in.ExpectedTotal != nil && *in.ExpectedTotal != *derivedAuthorized {
+				return nil, nil, nil, fmt.Errorf(
+					"%w: expected authorized amount %d %s != payment terms due_now %d %s",
+					verify.ErrPaymentBindingMismatch,
+					in.ExpectedTotal.AmountMinor, in.ExpectedTotal.Currency,
+					derivedAuthorized.AmountMinor, derivedAuthorized.Currency,
+				)
+			}
+			return derivedAuthorized, derivedCommitment, effectiveTerms, nil
+		}
+		return in.ExpectedTotal, derivedCommitment, nil, nil
+	}
+
+	// Fast-path verification (no checkout payload/totals): validate PaymentTerms
+	// against ExpectedCommitmentTotal and ExpectedTotal when provided.
+	if effectiveTerms != nil && in.ExpectedCommitmentTotal != nil {
+		synthTotals := []schema.Total{{Type: "total", Amount: in.ExpectedCommitmentTotal.AmountMinor}}
+		res, rErr := payment.ResolvePaymentTerms(synthTotals, effectiveTerms, in.ExpectedCommitmentTotal.Currency)
+		if rErr != nil {
+			return nil, nil, nil, fmt.Errorf("%w: %w", verify.ErrPaymentBindingMismatch, rErr)
+		}
+		derivedAuthorized := &mandate.Money{AmountMinor: res.AuthorizedAmount, Currency: in.ExpectedCommitmentTotal.Currency}
+		if in.ExpectedTotal != nil && *in.ExpectedTotal != *derivedAuthorized {
+			return nil, nil, nil, fmt.Errorf(
+				"%w: expected authorized amount %d %s != payment terms due_now %d %s",
+				verify.ErrPaymentBindingMismatch,
+				in.ExpectedTotal.AmountMinor, in.ExpectedTotal.Currency,
+				derivedAuthorized.AmountMinor, derivedAuthorized.Currency,
+			)
+		}
+		return derivedAuthorized, in.ExpectedCommitmentTotal, effectiveTerms, nil
+	}
+
+	commitmentTotal = in.ExpectedCommitmentTotal
+	if commitmentTotal == nil {
+		commitmentTotal = in.ExpectedTotal
+	}
+	return in.ExpectedTotal, commitmentTotal, effectiveTerms, nil
+}
+
+func paymentTermsEqual(a, b *schema.PaymentTerms) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Mode != b.Mode || a.DeferredUntil != b.DeferredUntil || a.ScheduleID != b.ScheduleID {
+		return false
+	}
+	if !moneyPtrEqual(a.Deposit, b.Deposit) || !moneyPtrEqual(a.DueNow, b.DueNow) {
+		return false
+	}
+	if len(a.Installments) != len(b.Installments) {
+		return false
+	}
+	for i := range a.Installments {
+		if a.Installments[i] != b.Installments[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func moneyPtrEqual(a, b *schema.Money) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func verifyCompletionInstruments(in CompletionInput, summary *verify.VerifiedSummary, terms *schema.PaymentTerms) error {
+	var instruments []schema.PaymentInstrument
+	if in.CompleteRequest != nil {
+		instruments = payment.ExtractCompletionInstruments(in.CompleteRequest)
+	}
+	if len(instruments) == 0 && len(bytes.TrimSpace(in.CompleteRequestPayload)) > 0 {
+		var req schema.CompleteCheckoutRequest
+		if err := json.Unmarshal(in.CompleteRequestPayload, &req); err == nil {
+			instruments = payment.ExtractCompletionInstruments(&req)
+		}
+	}
+	if len(instruments) == 0 {
+		return nil
+	}
+	if err := payment.ValidateSplitInstruments(instruments, summary.Amount.AmountMinor, summary.Amount.Currency, terms); err != nil {
+		if errors.Is(err, payment.ErrRawPANDetected) {
+			return err
+		}
+		return fmt.Errorf("%w: %w", verify.ErrPaymentBindingMismatch, err)
+	}
+	return nil
 }
 
 func isObjectJSON(raw json.RawMessage) bool {
@@ -2222,20 +2619,6 @@ func decodeJSONString(raw json.RawMessage) string {
 		return ""
 	}
 	return s
-}
-
-func extractTotalAmountFromRaw(rawTotals json.RawMessage) int64 {
-	if !isNonNullJSON(rawTotals) {
-		return 0
-	}
-	var totals []schema.Total
-	if err := json.Unmarshal(rawTotals, &totals); err != nil {
-		return 0
-	}
-	if total, ok := findTotalEntry(totals); ok {
-		return total
-	}
-	return 0
 }
 
 func extractLineItemSKUsFromSchema(items []schema.LineItem) []string {

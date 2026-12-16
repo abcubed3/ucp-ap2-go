@@ -1,0 +1,290 @@
+package payment
+
+import (
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+)
+
+// TermsResolution summarizes the validated full commitment total and immediate
+// authorized charge amount derived from a checkout's totals and PaymentTerms.
+type TermsResolution struct {
+	Mode             string
+	Currency         string
+	FullTotal        int64
+	AuthorizedAmount int64
+	HasTotal         bool
+}
+
+// ResolvePaymentTerms validates terms against totals and currency and returns
+// both the full order commitment (FullTotal) and the authorized charge amount
+// due at completion (AuthorizedAmount).
+//
+// Policy by PaymentTerms.Mode:
+//   - "" / "immediate": AuthorizedAmount == FullTotal.
+//   - "deferred": AuthorizedAmount == DueNow (if explicitly set and > 0) or FullTotal
+//     (binding the full deferred capture commitment).
+//   - "deposit": Deposit (or DueNow / totals[type="deposit"|"due_now"]) must be
+//     > 0 and <= FullTotal; AuthorizedAmount == Deposit, FullTotal == total commitment.
+//   - "installments": Milestones must all be > 0 in matching currency and sum
+//     exactly to FullTotal; AuthorizedAmount == DueNow (if set) or Deposit (if set)
+//     or the first installment milestone amount.
+func ResolvePaymentTerms(totals []schema.Total, terms *schema.PaymentTerms, currency string) (TermsResolution, error) {
+	res := TermsResolution{
+		Currency: currency,
+	}
+	var dueNowRow int64
+	var hasDueNowRow bool
+	var depositRow int64
+	var hasDepositRow bool
+
+	for _, t := range totals {
+		switch t.Type {
+		case "total":
+			res.FullTotal = t.Amount
+			res.HasTotal = true
+		case "due_now":
+			dueNowRow = t.Amount
+			hasDueNowRow = true
+		case "deposit":
+			depositRow = t.Amount
+			hasDepositRow = true
+		}
+	}
+
+	if terms == nil {
+		res.Mode = "immediate"
+		if hasDueNowRow && dueNowRow > 0 && (!res.HasTotal || dueNowRow <= res.FullTotal) {
+			res.AuthorizedAmount = dueNowRow
+		} else {
+			res.AuthorizedAmount = res.FullTotal
+		}
+		return res, nil
+	}
+
+	if err := terms.Validate(); err != nil {
+		return TermsResolution{}, fmt.Errorf("%w: %w", ErrInvalidSplitAllocation, err)
+	}
+	res.Mode = terms.Mode
+	if res.HasTotal && res.FullTotal < 0 {
+		return TermsResolution{}, fmt.Errorf("%w: negative checkout total %d", ErrInvalidSplitAllocation, res.FullTotal)
+	}
+
+	checkMoney := func(field string, m *schema.Money) error {
+		if m == nil {
+			return nil
+		}
+		if err := m.Validate(); err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrInvalidSplitAllocation, field, err)
+		}
+		if currency != "" && m.Currency != currency {
+			return fmt.Errorf("%w: %s currency %q != checkout currency %q", ErrInvalidSplitAllocation, field, m.Currency, currency)
+		}
+		if res.HasTotal && m.Amount > res.FullTotal {
+			return fmt.Errorf("%w: %s amount %d exceeds checkout total %d", ErrInvalidSplitAllocation, field, m.Amount, res.FullTotal)
+		}
+		return nil
+	}
+
+	if err := checkMoney("deposit", terms.Deposit); err != nil {
+		return TermsResolution{}, err
+	}
+	if err := checkMoney("due_now", terms.DueNow); err != nil {
+		return TermsResolution{}, err
+	}
+
+	switch terms.Mode {
+	case "immediate":
+		if terms.DueNow != nil && res.HasTotal && terms.DueNow.Amount != res.FullTotal {
+			return TermsResolution{}, fmt.Errorf("%w: immediate mode due_now %d != total %d", ErrInvalidSplitAllocation, terms.DueNow.Amount, res.FullTotal)
+		}
+		res.AuthorizedAmount = res.FullTotal
+		return res, nil
+
+	case "deferred":
+		if terms.DueNow != nil && terms.DueNow.Amount > 0 {
+			res.AuthorizedAmount = terms.DueNow.Amount
+		} else {
+			res.AuthorizedAmount = res.FullTotal
+		}
+		return res, nil
+
+	case "deposit":
+		var dep int64
+		switch {
+		case terms.Deposit != nil:
+			dep = terms.Deposit.Amount
+		case terms.DueNow != nil:
+			dep = terms.DueNow.Amount
+		case hasDepositRow:
+			dep = depositRow
+		case hasDueNowRow:
+			dep = dueNowRow
+		default:
+			return TermsResolution{}, fmt.Errorf("%w: deposit mode requires deposit or due_now amount", ErrInvalidSplitAllocation)
+		}
+		if dep <= 0 {
+			return TermsResolution{}, fmt.Errorf("%w: deposit amount must be positive, got %d", ErrInvalidSplitAllocation, dep)
+		}
+		if res.HasTotal && dep > res.FullTotal {
+			return TermsResolution{}, fmt.Errorf("%w: deposit amount %d exceeds checkout total %d", ErrInvalidSplitAllocation, dep, res.FullTotal)
+		}
+		if terms.Deposit != nil && terms.DueNow != nil && terms.Deposit.Amount != terms.DueNow.Amount {
+			return TermsResolution{}, fmt.Errorf("%w: deposit %d does not match due_now %d", ErrInvalidSplitAllocation, terms.Deposit.Amount, terms.DueNow.Amount)
+		}
+		res.AuthorizedAmount = dep
+		return res, nil
+
+	case "installments":
+		if len(terms.Installments) == 0 {
+			return TermsResolution{}, fmt.Errorf("%w: installments mode requires at least one installment milestone", ErrInvalidSplitAllocation)
+		}
+		var sum int64
+		for i, ms := range terms.Installments {
+			if err := ms.Validate(); err != nil {
+				return TermsResolution{}, fmt.Errorf("%w: installments[%d]: %w", ErrInvalidSplitAllocation, i, err)
+			}
+			if currency != "" && ms.Amount.Currency != currency {
+				return TermsResolution{}, fmt.Errorf("%w: installments[%d] currency %q != checkout currency %q", ErrInvalidSplitAllocation, i, ms.Amount.Currency, currency)
+			}
+			if ms.Amount.Amount <= 0 {
+				return TermsResolution{}, fmt.Errorf("%w: installments[%d] amount must be positive", ErrInvalidSplitAllocation, i)
+			}
+			if sum > math.MaxInt64-ms.Amount.Amount {
+				return TermsResolution{}, fmt.Errorf("%w: installment schedule total overflow", ErrInvalidSplitAllocation)
+			}
+			sum += ms.Amount.Amount
+		}
+		if res.HasTotal && sum != res.FullTotal {
+			return TermsResolution{}, fmt.Errorf("%w: installment milestones sum %d != checkout total %d", ErrInvalidSplitAllocation, sum, res.FullTotal)
+		}
+		if !res.HasTotal {
+			res.FullTotal = sum
+			res.HasTotal = true
+		}
+		switch {
+		case terms.DueNow != nil && terms.DueNow.Amount > 0:
+			res.AuthorizedAmount = terms.DueNow.Amount
+		case terms.Deposit != nil && terms.Deposit.Amount > 0:
+			res.AuthorizedAmount = terms.Deposit.Amount
+		default:
+			res.AuthorizedAmount = terms.Installments[0].Amount.Amount
+		}
+		return res, nil
+
+	default:
+		return TermsResolution{}, fmt.Errorf("%w: unsupported payment terms mode %q", ErrInvalidSplitAllocation, terms.Mode)
+	}
+}
+
+// ExtractCompletionInstruments collects all payment instruments submitted on a
+// [schema.CompleteCheckoutRequest] across req.Instruments, req.Payment.Instruments,
+// and req.PaymentData (preserving submission order without duplicating an
+// identical single instrument).
+func ExtractCompletionInstruments(req *schema.CompleteCheckoutRequest) []schema.PaymentInstrument {
+	if req == nil {
+		return nil
+	}
+	if len(req.Instruments) > 0 {
+		out := make([]schema.PaymentInstrument, len(req.Instruments))
+		copy(out, req.Instruments)
+		return out
+	}
+	if req.Payment != nil && len(req.Payment.Instruments) > 0 {
+		out := make([]schema.PaymentInstrument, len(req.Payment.Instruments))
+		copy(out, req.Payment.Instruments)
+		return out
+	}
+	if req.PaymentData != nil {
+		return []schema.PaymentInstrument{*req.PaymentData}
+	}
+	return nil
+}
+
+// ValidateSplitInstruments validates PCI safety and monetary allocations across
+// one or more payment instruments against expectedAuthorizedAmount and currency.
+//
+// Rules:
+//   - Every instrument must pass [ValidateInstrument] (schema + raw PAN check).
+//   - When len(instruments) > 1 (split payment), every instrument MUST declare a
+//     positive Amount in currency and the exact sum MUST equal expectedAuthorizedAmount.
+//   - When len(instruments) == 1 and Amount is specified, it MUST be positive,
+//     match currency, and equal expectedAuthorizedAmount.
+//   - When terms is non-nil and an instrument sets ScheduleID, it must match
+//     terms.ScheduleID or one of terms.Installments[i].ID (if any IDs are declared).
+func ValidateSplitInstruments(
+	instruments []schema.PaymentInstrument,
+	expectedAuthorizedAmount int64,
+	currency string,
+	terms *schema.PaymentTerms,
+) error {
+	if len(instruments) == 0 {
+		return nil
+	}
+	isSplit := len(instruments) > 1
+	var sum int64
+	hasExplicitAmounts := false
+
+	for i := range instruments {
+		inst := &instruments[i]
+		if err := ValidateInstrument(inst); err != nil {
+			return fmt.Errorf("instruments[%d]: %w", i, err)
+		}
+		if err := validateInstrumentScheduleID(inst.ScheduleID, terms); err != nil {
+			return fmt.Errorf("instruments[%d]: %w", i, err)
+		}
+		if inst.Amount == nil {
+			if isSplit {
+				return fmt.Errorf("%w: instruments[%d] requires explicit amount for split payment", ErrInvalidSplitAllocation, i)
+			}
+			continue
+		}
+		hasExplicitAmounts = true
+		if inst.Amount.Amount <= 0 {
+			return fmt.Errorf("%w: instruments[%d] amount must be positive, got %d", ErrInvalidSplitAllocation, i, inst.Amount.Amount)
+		}
+		if currency != "" && inst.Amount.Currency != currency {
+			return fmt.Errorf("%w: instruments[%d] currency %q != expected %q", ErrInvalidSplitAllocation, i, inst.Amount.Currency, currency)
+		}
+		if sum > math.MaxInt64-inst.Amount.Amount {
+			return fmt.Errorf("%w: split payment allocation overflow", ErrInvalidSplitAllocation)
+		}
+		sum += inst.Amount.Amount
+	}
+
+	if (isSplit || hasExplicitAmounts) && expectedAuthorizedAmount >= 0 && sum != expectedAuthorizedAmount {
+		return fmt.Errorf(
+			"%w: payment instrument allocations sum %d != expected authorized amount %d",
+			ErrInvalidSplitAllocation, sum, expectedAuthorizedAmount,
+		)
+	}
+	return nil
+}
+
+func validateInstrumentScheduleID(scheduleID string, terms *schema.PaymentTerms) error {
+	trimmed := strings.TrimSpace(scheduleID)
+	if trimmed == "" || terms == nil {
+		return nil
+	}
+	declared := false
+	if terms.ScheduleID != "" {
+		declared = true
+		if terms.ScheduleID == trimmed {
+			return nil
+		}
+	}
+	for _, ms := range terms.Installments {
+		if ms.ID != "" {
+			declared = true
+			if ms.ID == trimmed {
+				return nil
+			}
+		}
+	}
+	if declared {
+		return fmt.Errorf("%w: schedule_id %q does not match checkout payment terms", ErrInvalidSplitAllocation, trimmed)
+	}
+	return nil
+}

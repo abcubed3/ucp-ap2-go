@@ -42,14 +42,22 @@ type SessionKey struct {
 
 // CheckoutSessionRecord stores bounded session state for AP2 downgrade
 // protection and pre-completion digest verification.
+//
+// TotalAmount records the full checkout order commitment (totals[type="total"]).
+// When PaymentTerms specifies a deposit or installment schedule,
+// AuthorizedAmount records the immediate due-now charge authorized at completion
+// (0 means AuthorizedAmount equals TotalAmount).
 type CheckoutSessionRecord struct {
-	Session      *negotiate.NegotiatedSession
-	AP2Locked    bool
-	CheckoutHash string
-	TotalAmount  int64
-	Currency     string
-	LineItemSKUs []string
-	ExpiresAt    time.Time
+	Session          *negotiate.NegotiatedSession
+	AP2Locked        bool
+	CheckoutHash     string
+	TotalAmount      int64
+	AuthorizedAmount int64
+	PaymentMode      string
+	PaymentTerms     *schema.PaymentTerms
+	Currency         string
+	LineItemSKUs     []string
+	ExpiresAt        time.Time
 }
 
 // CheckoutSessionStore persists active checkout session records across
@@ -151,14 +159,14 @@ func (h *sessionExpiryHeap) Pop() any {
 }
 
 type memoryCheckoutSessionStore struct {
-	mu           sync.Mutex
-	maxEntries   int
-	defaultTTL   time.Duration
-	clock        func() time.Time
-	entries      map[SessionKey]*sessionEntry
-	unlockedLRU  *list.List
-	lockedLRU    *list.List
-	expiryHeap   sessionExpiryHeap
+	mu          sync.Mutex
+	maxEntries  int
+	defaultTTL  time.Duration
+	clock       func() time.Time
+	entries     map[SessionKey]*sessionEntry
+	unlockedLRU *list.List
+	lockedLRU   *list.List
+	expiryHeap  sessionExpiryHeap
 }
 
 // NewMemoryCheckoutSessionStore constructs a bounded, concurrency-safe in-memory
@@ -337,6 +345,20 @@ func isExpired(expiresAt, now time.Time) bool {
 func cloneSessionRecord(rec CheckoutSessionRecord) CheckoutSessionRecord {
 	cp := rec
 	cp.LineItemSKUs = slices.Clone(rec.LineItemSKUs)
+	if rec.PaymentTerms != nil {
+		pt := *rec.PaymentTerms
+		if rec.PaymentTerms.Deposit != nil {
+			d := *rec.PaymentTerms.Deposit
+			pt.Deposit = &d
+		}
+		if rec.PaymentTerms.DueNow != nil {
+			dn := *rec.PaymentTerms.DueNow
+			pt.DueNow = &dn
+		}
+		pt.Installments = slices.Clone(rec.PaymentTerms.Installments)
+		pt.Extensions = schema.CloneExtensions(rec.PaymentTerms.Extensions)
+		cp.PaymentTerms = &pt
+	}
 	if rec.Session != nil {
 		s := *rec.Session
 		s.Capabilities = negotiate.CloneCapabilityMap(rec.Session.Capabilities)

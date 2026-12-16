@@ -167,6 +167,8 @@
             "discount",
             "tax",
             "fulfillment",
+            "deposit",
+            "due_now",
             "total"
           ]
         },
@@ -175,6 +177,26 @@
         },
         "amount": {
           "type": "integer"
+        }
+      }
+    },
+    "FulfillmentTimeWindow": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "end": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "timezone": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
         }
       }
     },
@@ -198,10 +220,72 @@
         "description": {
           "type": "string"
         },
+        "method": {
+          "type": "string",
+          "enum": [
+            "shipping",
+            "pickup",
+            "digital"
+          ]
+        },
         "cost": {
           "$ref": "#/$defs/Money"
         },
         "estimated_delivery": {
+          "type": "string"
+        },
+        "time_window": {
+          "$ref": "#/$defs/FulfillmentTimeWindow"
+        }
+      }
+    },
+    "FulfillmentGroup": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "line_item_ids"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "shipping",
+            "pickup",
+            "digital"
+          ]
+        },
+        "line_item_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "selected_option_id": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FulfillmentOption"
+          }
+        },
+        "destination": {
+          "$ref": "#/$defs/PostalAddress"
+        },
+        "location_id": {
+          "type": "string"
+        },
+        "time_window": {
+          "$ref": "#/$defs/FulfillmentTimeWindow"
+        },
+        "instructions": {
           "type": "string"
         }
       }
@@ -320,6 +404,15 @@
         "instructions": {
           "type": "string"
         },
+        "time_window": {
+          "$ref": "#/$defs/FulfillmentTimeWindow"
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FulfillmentGroup"
+          }
+        },
         "expectations": {
           "type": "array",
           "items": {
@@ -380,6 +473,213 @@
         },
         "description": {
           "type": "string"
+        }
+      }
+    },
+    "PaymentHandlerRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string"
+        },
+        "config": {}
+      }
+    },
+    "PaymentInstrument": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "handler_id",
+        "type"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "handler_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "token": {
+          "type": "string"
+        },
+        "credential": {},
+        "amount": {
+          "$ref": "#/$defs/Money"
+        },
+        "schedule_id": {
+          "type": "string"
+        }
+      }
+    },
+    "InstallmentMilestone": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "amount"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "amount": {
+          "$ref": "#/$defs/Money"
+        },
+        "due_date": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "scheduled",
+            "due",
+            "paid",
+            "failed",
+            "canceled"
+          ]
+        },
+        "description": {
+          "type": "string"
+        }
+      }
+    },
+    "PaymentTerms": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "immediate",
+            "deferred",
+            "deposit",
+            "installments"
+          ]
+        },
+        "deposit": {
+          "$ref": "#/$defs/Money"
+        },
+        "deferred_until": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "due_now": {
+          "$ref": "#/$defs/Money"
+        },
+        "installments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InstallmentMilestone"
+          }
+        },
+        "schedule_id": {
+          "type": "string"
+        }
+      }
+    },
+    "PaymentAuthenticationResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "action_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "authenticated",
+            "attempted",
+            "challenged",
+            "failed",
+            "unavailable",
+            "rejected",
+            "method_completed"
+          ]
+        },
+        "server_trans_id": {
+          "type": "string"
+        },
+        "ds_trans_id": {
+          "type": "string"
+        },
+        "acs_trans_id": {
+          "type": "string"
+        },
+        "three_ds_version": {
+          "type": "string"
+        },
+        "eci": {
+          "type": "string"
+        },
+        "cavv": {
+          "type": "string"
+        },
+        "cres": {
+          "type": "string"
+        },
+        "three_ds_method_completed": {
+          "type": "boolean"
+        }
+      }
+    },
+    "PaymentBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "handlers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PaymentHandlerRef"
+          }
+        },
+        "selected_instrument_id": {
+          "type": "string"
+        },
+        "instruments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PaymentInstrument"
+          }
+        },
+        "terms": {
+          "$ref": "#/$defs/PaymentTerms"
+        },
+        "schedules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InstallmentMilestone"
+          }
+        },
+        "authentication_result": {
+          "$ref": "#/$defs/PaymentAuthenticationResult"
         }
       }
     },
@@ -522,12 +822,52 @@
         }
       }
     },
+    "LoyaltyProgramEntry": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "member_id": {
+          "type": "string"
+        },
+        "tier": {
+          "type": "string"
+        },
+        "points_balance": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "points_to_earn": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "points_earned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency_value": {
+          "$ref": "#/$defs/Money"
+        },
+        "member_price": {
+          "$ref": "#/$defs/Money"
+        },
+        "enrollment_url": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
     "LoyaltyExtension": {
       "type": "object",
       "additionalProperties": true,
       "properties": {
         "account": {
           "$ref": "#/$defs/LoyaltyAccount"
+        },
+        "programs": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/LoyaltyProgramEntry"
+          }
         },
         "redemptions": {
           "type": "array",
@@ -602,6 +942,9 @@
           "items": {
             "$ref": "#/$defs/OrderAdjustment"
           }
+        },
+        "payment": {
+          "$ref": "#/$defs/PaymentBlock"
         },
         "discounts": {
           "$ref": "#/$defs/DiscountsExtension"

@@ -15,31 +15,6 @@ import (
 var patternCheckoutCurrency = regexp.MustCompile("^[A-Z]{3}$")
 var patternCreateCheckoutRequestCurrency = regexp.MustCompile("^[A-Z]{3}$")
 
-// Buyer represents the UCP Buyer schema type.
-type Buyer struct {
-	FirstName   string `json:"first_name,omitzero"`
-	LastName    string `json:"last_name,omitzero"`
-	Email       string `json:"email,omitzero"`
-	PhoneNumber string `json:"phone_number,omitzero"`
-}
-
-// Validate checks schema constraints on Buyer.
-func (v *Buyer) Validate() error {
-	if v == nil {
-		return errors.New("Buyer: nil value")
-	}
-	var errs []error
-	if v.Email != "" {
-		if err := validateStringFormat("email", "email", v.Email); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
-}
-
 // Checkout represents the UCP Checkout schema type.
 type Checkout struct {
 	UCP         *UCPMeta                   `json:"ucp,omitzero"`
@@ -323,14 +298,20 @@ func (v *CheckoutMessage) Validate() error {
 
 // CompleteCheckoutRequest represents the UCP CompleteCheckoutRequest schema type.
 type CompleteCheckoutRequest struct {
-	PaymentData *PaymentInstrument         `json:"payment_data,omitzero"`
-	Signals     map[string]json.RawMessage `json:"signals,omitzero"`
-	Extensions  map[string]json.RawMessage `json:"-"`
+	PaymentData          *PaymentInstrument           `json:"payment_data,omitzero"`
+	Instruments          []PaymentInstrument          `json:"instruments,omitzero"`
+	Payment              *PaymentBlock                `json:"payment,omitzero"`
+	AuthenticationResult *PaymentAuthenticationResult `json:"authentication_result,omitzero"`
+	Signals              map[string]json.RawMessage   `json:"signals,omitzero"`
+	Extensions           map[string]json.RawMessage   `json:"-"`
 }
 
 var completeCheckoutRequestKnownKeys = map[string]struct{}{
-	"payment_data": {},
-	"signals":      {},
+	"payment_data":          {},
+	"instruments":           {},
+	"payment":               {},
+	"authentication_result": {},
+	"signals":               {},
 }
 
 type completeCheckoutRequestAlias CompleteCheckoutRequest
@@ -379,6 +360,21 @@ func (v *CompleteCheckoutRequest) Validate() error {
 	if v.PaymentData != nil {
 		if err := v.PaymentData.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("payment_data: %w", err))
+		}
+	}
+	for i := range v.Instruments {
+		if err := v.Instruments[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("instruments[%d]: %w", i, err))
+		}
+	}
+	if v.Payment != nil {
+		if err := v.Payment.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("payment: %w", err))
+		}
+	}
+	if v.AuthenticationResult != nil {
+		if err := v.AuthenticationResult.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("authentication_result: %w", err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
@@ -502,137 +498,6 @@ func (v *CreateCheckoutRequest) Validate() error {
 		if err := v.Loyalty.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("loyalty: %w", err))
 		}
-	}
-	if err := validateKnownExtensions(v.Extensions); err != nil {
-		errs = append(errs, err)
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
-}
-
-// PaymentBlock represents the UCP PaymentBlock schema type.
-type PaymentBlock struct {
-	Handlers             []PaymentHandlerRef `json:"handlers,omitzero"`
-	SelectedInstrumentID string              `json:"selected_instrument_id,omitzero"`
-	Instruments          []PaymentInstrument `json:"instruments,omitzero"`
-}
-
-// Validate checks schema constraints on PaymentBlock.
-func (v *PaymentBlock) Validate() error {
-	if v == nil {
-		return errors.New("PaymentBlock: nil value")
-	}
-	var errs []error
-	for i := range v.Handlers {
-		if err := v.Handlers[i].Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("handlers[%d]: %w", i, err))
-		}
-	}
-	for i := range v.Instruments {
-		if err := v.Instruments[i].Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("instruments[%d]: %w", i, err))
-		}
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
-}
-
-// PaymentHandlerRef represents the UCP PaymentHandlerRef schema type.
-type PaymentHandlerRef struct {
-	ID      string          `json:"id"`
-	Name    string          `json:"name"`
-	Version string          `json:"version,omitzero"`
-	Config  json.RawMessage `json:"config,omitzero"`
-}
-
-// Validate checks schema constraints on PaymentHandlerRef.
-func (v *PaymentHandlerRef) Validate() error {
-	if v == nil {
-		return errors.New("PaymentHandlerRef: nil value")
-	}
-	var errs []error
-	if v.ID == "" {
-		errs = append(errs, errors.New("id: required"))
-	}
-	if v.Name == "" {
-		errs = append(errs, errors.New("name: required"))
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
-}
-
-// PaymentInstrument represents the UCP PaymentInstrument schema type.
-type PaymentInstrument struct {
-	ID         string                     `json:"id,omitzero"`
-	HandlerID  string                     `json:"handler_id"`
-	Type       string                     `json:"type"`
-	Token      string                     `json:"token,omitzero"`
-	Credential json.RawMessage            `json:"credential,omitzero"`
-	Extensions map[string]json.RawMessage `json:"-"`
-}
-
-var paymentInstrumentKnownKeys = map[string]struct{}{
-	"id":         {},
-	"handler_id": {},
-	"type":       {},
-	"token":      {},
-	"credential": {},
-}
-
-type paymentInstrumentAlias PaymentInstrument
-
-type paymentInstrumentUnmarshal struct {
-	paymentInstrumentAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
-}
-
-// MarshalJSON implements json.Marshaler while preserving Extensions.
-func (v PaymentInstrument) MarshalJSON() ([]byte, error) {
-	type alias PaymentInstrument
-	return marshalWithExtensions(alias(v), v.Extensions, paymentInstrumentKnownKeys)
-}
-
-// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
-func (v *PaymentInstrument) UnmarshalJSON(data []byte) error {
-	var a paymentInstrumentUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
-	}
-	*v = PaymentInstrument(a.paymentInstrumentAlias)
-	v.Extensions = a.Extensions
-	return nil
-}
-
-// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
-func (v *PaymentInstrument) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a paymentInstrumentUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
-	}
-	*v = PaymentInstrument(a.paymentInstrumentAlias)
-	v.Extensions = a.Extensions
-	return nil
-}
-
-// Validate checks schema constraints on PaymentInstrument.
-func (v *PaymentInstrument) Validate() error {
-	if v == nil {
-		return errors.New("PaymentInstrument: nil value")
-	}
-	var errs []error
-	if v.HandlerID == "" {
-		errs = append(errs, errors.New("handler_id: required"))
-	}
-	if v.Type == "" {
-		errs = append(errs, errors.New("type: required"))
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)

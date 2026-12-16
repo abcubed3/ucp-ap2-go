@@ -23,6 +23,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
+	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
 	"github.com/abcubed3/ucp-ap2-go/ucp/permalink"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
@@ -39,6 +40,8 @@ const (
 
 	// DefaultLoyaltyProgramID is the seeded loyalty program identifier.
 	DefaultLoyaltyProgramID = "prog_gold"
+	// DefaultLoyaltyReverseDomainID is the seeded reverse-domain loyalty program identifier.
+	DefaultLoyaltyReverseDomainID = "com.merchant.rewards"
 	// DefaultLoyaltyMemberID is the seeded loyalty member identifier.
 	DefaultLoyaltyMemberID = "mem_42"
 
@@ -46,7 +49,9 @@ const (
 	TokenDeclineRecoverable = "tok_decline_recoverable" // #nosec G101 -- conformance test payment token trigger
 	// TokenDeclineWithPII triggers a recoverable decline containing PII that ServiceWrapper must scrub.
 	TokenDeclineWithPII = "tok_decline_pii" // #nosec G101 -- conformance test payment token trigger
-	// Token3DSChallenge triggers a recoverable challenge_required response with continue_url.
+	// Token3DSDeviceData triggers a vendor-agnostic 3DS2 device_data_collection action followed by three_ds_challenge.
+	Token3DSDeviceData = "tok_3ds_ddc" // #nosec G101 -- conformance test payment token trigger
+	// Token3DSChallenge triggers a vendor-agnostic 3DS2 three_ds_challenge actions[] escalation flow.
 	Token3DSChallenge = "tok_3ds_challenge" // #nosec G101 -- conformance test payment token trigger
 	// TokenRequiresEscalation triggers a checkout requires_escalation state with continue_url.
 	TokenRequiresEscalation = "tok_requires_escalation" // #nosec G101 -- conformance test payment token trigger
@@ -745,11 +750,38 @@ func buildMerchantProfileForVersion(
 			},
 		},
 		{
+			name: schema.FulfillmentExtensionID,
+			entry: discovery.CapabilityEntry{
+				Version: ver,
+				Spec:    "https://ucp.dev/" + ver + "/specification/fulfillment",
+				Schema:  "https://ucp.dev/" + ver + "/schemas/fulfillment.schema.json",
+				Extends: []string{schema.CapabilityCheckoutID},
+			},
+		},
+		{
+			name: schema.BuyerConsentExtensionID,
+			entry: discovery.CapabilityEntry{
+				Version: ver,
+				Spec:    "https://ucp.dev/" + ver + "/specification/buyer-consent",
+				Schema:  "https://ucp.dev/" + ver + "/schemas/buyer_consent.schema.json",
+				Extends: []string{schema.CapabilityCheckoutID},
+			},
+		},
+		{
 			name: schema.LoyaltyExtensionID,
 			entry: discovery.CapabilityEntry{
 				Version: ver,
 				Spec:    "https://ucp.dev/" + ver + "/specification/loyalty",
 				Schema:  "https://ucp.dev/" + ver + "/schemas/loyalty.schema.json",
+				Extends: []string{schema.CapabilityCheckoutID},
+			},
+		},
+		{
+			name: schema.PaymentAuthenticationExtensionID,
+			entry: discovery.CapabilityEntry{
+				Version: ver,
+				Spec:    "https://ucp.dev/" + ver + "/specification/payment-authentication",
+				Schema:  "https://ucp.dev/" + ver + "/schemas/payment_authentication.schema.json",
 				Extends: []string{schema.CapabilityCheckoutID},
 			},
 		},
@@ -831,12 +863,19 @@ func buildMerchantProfileForVersion(
 	}
 
 	paymentHandlers := make(map[string][]discovery.PaymentHandlerEntry)
+	var mapOrder map[string][]string
 	if handlers.Checkout != nil {
+		paymentHandlers[payment.HandlerGooglePay] = []discovery.PaymentHandlerEntry{
+			{ID: "google_pay", Version: "2.0", Spec: "https://pay.google.com/ucp/handler"},
+		}
 		paymentHandlers["com.example.card"] = []discovery.PaymentHandlerEntry{
 			{ID: "card", Version: "1.0", Spec: "https://example.com/ucp/card"},
 		}
 		paymentHandlers[schema.AP2MandateExtensionID] = []discovery.PaymentHandlerEntry{
 			{ID: "ap2_mandate", Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/ap2-mandate"},
+		}
+		mapOrder = map[string][]string{
+			"payment_handlers": {payment.HandlerGooglePay, "com.example.card", schema.AP2MandateExtensionID},
 		}
 	}
 
@@ -899,6 +938,7 @@ func buildMerchantProfileForVersion(
 			Services:        services,
 			Capabilities:    caps,
 			PaymentHandlers: paymentHandlers,
+			MapOrder:        mapOrder,
 		},
 		Keys: []discovery.SigningKey{jwk},
 	}
@@ -1152,6 +1192,15 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 					},
 				},
 				LocationIDs: []string{"loc_nyc", "loc_sf"},
+				Loyalty: &schema.LoyaltyExtension{
+					Programs: map[string]schema.LoyaltyProgramEntry{
+						DefaultLoyaltyReverseDomainID: {
+							Tier:         "gold",
+							PointsToEarn: 18,
+							MemberPrice:  &schema.Money{Amount: 1650, Currency: "USD"},
+						},
+					},
+				},
 			},
 			{
 				ID:                "sku_matcha",
@@ -1411,7 +1460,8 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 			"COFFEE20": {code: "COFFEE20", title: "20% Coffee Club", percentOff: 20},
 		},
 		loyalty: map[string]int64{
-			loyaltyKey(DefaultLoyaltyProgramID, DefaultLoyaltyMemberID): 5000,
+			loyaltyKey(DefaultLoyaltyProgramID, DefaultLoyaltyMemberID):       5000,
+			loyaltyKey(DefaultLoyaltyReverseDomainID, DefaultLoyaltyMemberID): 5000,
 		},
 		carts:       make(map[string]schema.Cart),
 		checkouts:   make(map[string]schema.Checkout),
@@ -1501,6 +1551,7 @@ func (m *Merchant) LookupCatalog(ctx context.Context, req *schema.CatalogLookupR
 		entry := schema.CatalogLookupEntry{
 			Product: &itemCopy,
 			Inputs:  []string{rawID},
+			Loyalty: cloneLoyaltyExtension(itemCopy.Loyalty),
 		}
 		if variant != nil {
 			vCopy := applyBuyerContextToVariant(cloneProductVariant(*variant), req.Context)
@@ -1598,8 +1649,44 @@ func cloneCatalogItem(it schema.CatalogItem) schema.CatalogItem {
 	}
 	cp.LocationIDs = slices.Clone(it.LocationIDs)
 	cp.Actions = slices.Clone(it.Actions)
+	cp.Loyalty = cloneLoyaltyExtension(it.Loyalty)
 	cp.Extensions = schema.CloneExtensions(it.Extensions)
 	return cp
+}
+
+func cloneLoyaltyExtension(l *schema.LoyaltyExtension) *schema.LoyaltyExtension {
+	if l == nil {
+		return nil
+	}
+	cp := *l
+	if l.Account != nil {
+		acc := *l.Account
+		if l.Account.CurrencyValue != nil {
+			cv := *l.Account.CurrencyValue
+			acc.CurrencyValue = &cv
+		}
+		acc.Extensions = schema.CloneExtensions(l.Account.Extensions)
+		cp.Account = &acc
+	}
+	if len(l.Programs) > 0 {
+		cp.Programs = make(map[string]schema.LoyaltyProgramEntry, len(l.Programs))
+		for k, v := range l.Programs {
+			vCopy := v
+			if v.CurrencyValue != nil {
+				cv := *v.CurrencyValue
+				vCopy.CurrencyValue = &cv
+			}
+			if v.MemberPrice != nil {
+				mp := *v.MemberPrice
+				vCopy.MemberPrice = &mp
+			}
+			vCopy.Extensions = schema.CloneExtensions(v.Extensions)
+			cp.Programs[k] = vCopy
+		}
+	}
+	cp.Redemptions = slices.Clone(l.Redemptions)
+	cp.Extensions = schema.CloneExtensions(l.Extensions)
+	return &cp
 }
 
 func cloneProductVariant(v schema.ProductVariant) schema.ProductVariant {
@@ -2056,6 +2143,10 @@ func (m *Merchant) CreateCart(_ context.Context, req *schema.CreateCartRequest) 
 	if err != nil {
 		return nil, err
 	}
+	buyer, err := normalizeBuyerConsent(req.Buyer, req.Extensions)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	}
 	discIn := req.Discounts
 	if len(req.DiscountCodes) > 0 {
 		if discIn == nil {
@@ -2064,7 +2155,11 @@ func (m *Merchant) CreateCart(_ context.Context, req *schema.CreateCartRequest) 
 		discIn.Codes = append(slices.Clone(discIn.Codes), req.DiscountCodes...)
 	}
 	discounts, discountAmt := m.applyDiscounts(discIn, subtotal, lineItems)
-	loyalty, loyaltyDiscount := m.applyLoyalty(req.Loyalty, req.Currency, subtotal-discountAmt)
+	loyIn, _, err := req.LoyaltyExtension()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	}
+	loyalty, loyaltyDiscount := m.applyLoyalty(loyIn, req.Currency, subtotal-discountAmt)
 	totals := computeTotals(subtotal, discountAmt+loyaltyDiscount, 0)
 
 	cart := schema.Cart{
@@ -2073,6 +2168,7 @@ func (m *Merchant) CreateCart(_ context.Context, req *schema.CreateCartRequest) 
 		Currency:   req.Currency,
 		LineItems:  lineItems,
 		Totals:     totals,
+		Buyer:      buyer,
 		LocationID: req.LocationID,
 		Discounts:  discounts,
 		Loyalty:    loyalty,
@@ -2114,6 +2210,13 @@ func (m *Merchant) UpdateCart(_ context.Context, id string, req *schema.UpdateCa
 	if req.LocationID != "" {
 		c.LocationID = req.LocationID
 	}
+	if req.Buyer != nil || req.Extensions[schema.BuyerConsentExtensionID] != nil {
+		buyer, err := normalizeBuyerConsent(req.Buyer, req.Extensions)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+		}
+		c.Buyer = buyer
+	}
 	subtotal := sumLineItems(c.LineItems)
 	discIn := c.Discounts
 	if req.Discounts != nil {
@@ -2127,8 +2230,10 @@ func (m *Merchant) UpdateCart(_ context.Context, id string, req *schema.UpdateCa
 	}
 	discounts, discountAmt := m.applyDiscounts(discIn, subtotal, c.LineItems)
 	loyIn := c.Loyalty
-	if req.Loyalty != nil {
-		loyIn = req.Loyalty
+	if reqLoy, ok, err := req.LoyaltyExtension(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	} else if ok {
+		loyIn = reqLoy
 	}
 	loyalty, loyaltyDiscount := m.applyLoyalty(loyIn, c.Currency, subtotal-discountAmt)
 	c.Discounts = discounts
@@ -2161,6 +2266,7 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 	var lineItems []schema.LineItem
 	var discIn *schema.DiscountsExtension
 	var loyIn *schema.LoyaltyExtension
+	var cartBuyer *schema.Buyer
 
 	if req.CartID != "" {
 		cart, ok := m.carts[req.CartID]
@@ -2174,6 +2280,7 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 		lineItems = slices.Clone(cart.LineItems)
 		discIn = cart.Discounts
 		loyIn = cart.Loyalty
+		cartBuyer = cart.Buyer
 		cart.Status = "converted"
 		m.carts[req.CartID] = cart
 	}
@@ -2198,13 +2305,32 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 	} else if ok {
 		loyIn = reqLoy
 	}
+	buyerIn := req.Buyer
+	if buyerIn == nil {
+		buyerIn = cartBuyer
+	}
+	buyer, err := normalizeBuyerConsent(buyerIn, req.Extensions)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	}
+	fulIn, _, err := req.FulfillmentExtension()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	}
 
-	fulfillment := m.normalizeFulfillment(req.Fulfillment, currency)
+	fulfillment := m.normalizeFulfillment(fulIn, currency)
 	fulfillmentCost := selectedFulfillmentCost(fulfillment)
 	subtotal := sumLineItems(lineItems)
 	discounts, discountAmt := m.applyDiscounts(discIn, subtotal, lineItems)
 	loyalty, loyaltyDiscount := m.applyLoyalty(loyIn, currency, subtotal-discountAmt)
 	totals := computeTotals(subtotal, discountAmt+loyaltyDiscount, fulfillmentCost)
+
+	payBlock := m.normalizePayment(req.Payment)
+	if payBlock != nil && payBlock.Terms != nil {
+		if _, err := payment.ResolvePaymentTerms(totals, payBlock.Terms, currency); err != nil {
+			return nil, fmt.Errorf("%w: %w", transport.ErrUnprocessable, err)
+		}
+	}
 
 	chkID := m.nextID("chk")
 	var ucpMeta *schema.UCPMeta
@@ -2219,9 +2345,9 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 		Currency:    currency,
 		LineItems:   lineItems,
 		Totals:      totals,
-		Buyer:       req.Buyer,
+		Buyer:       buyer,
 		Fulfillment: fulfillment,
-		Payment:     m.normalizePayment(req.Payment),
+		Payment:     payBlock,
 		Discounts:   discounts,
 		Loyalty:     loyalty,
 		ExpiresAt:   m.clock().UTC().Add(30 * time.Minute).Format(time.RFC3339),
@@ -2267,22 +2393,36 @@ func (m *Merchant) UpdateCheckout(ctx context.Context, id string, req *schema.Up
 		}
 		chk.LineItems = items
 	}
-	if req.Buyer != nil {
-		chk.Buyer = req.Buyer
+	if req.Buyer != nil || req.Extensions[schema.BuyerConsentExtensionID] != nil {
+		buyerIn := req.Buyer
+		if buyerIn == nil {
+			buyerIn = chk.Buyer
+		}
+		buyer, err := normalizeBuyerConsent(buyerIn, req.Extensions)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+		}
+		chk.Buyer = buyer
 	}
-	if req.Fulfillment != nil {
-		chk.Fulfillment = m.normalizeFulfillment(req.Fulfillment, chk.Currency)
+	if reqFul, ok, err := req.FulfillmentExtension(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	} else if ok {
+		chk.Fulfillment = m.normalizeFulfillment(reqFul, chk.Currency)
 	}
 	if req.Payment != nil {
 		chk.Payment = m.normalizePayment(req.Payment)
 	}
 	discIn := chk.Discounts
-	if req.Discounts != nil {
-		discIn = req.Discounts
+	if reqDisc, ok, err := req.DiscountsExtension(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	} else if ok {
+		discIn = reqDisc
 	}
 	loyIn := chk.Loyalty
-	if req.Loyalty != nil {
-		loyIn = req.Loyalty
+	if reqLoy, ok, err := req.LoyaltyExtension(); err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	} else if ok {
+		loyIn = reqLoy
 	}
 
 	fulfillmentCost := selectedFulfillmentCost(chk.Fulfillment)
@@ -2292,6 +2432,11 @@ func (m *Merchant) UpdateCheckout(ctx context.Context, id string, req *schema.Up
 	chk.Discounts = discounts
 	chk.Loyalty = loyalty
 	chk.Totals = computeTotals(subtotal, discountAmt+loyaltyDiscount, fulfillmentCost)
+	if chk.Payment != nil && chk.Payment.Terms != nil {
+		if _, err := payment.ResolvePaymentTerms(chk.Totals, chk.Payment.Terms, chk.Currency); err != nil {
+			return nil, fmt.Errorf("%w: %w", transport.ErrUnprocessable, err)
+		}
+	}
 
 	if chk.Payment != nil && chk.Payment.SelectedInstrumentID == InstrumentEmbedded {
 		m.markRequiresEscalation(&chk)
@@ -2320,62 +2465,164 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 		return nil, fmt.Errorf("%w: checkout %q is canceled", transport.ErrConflict, id)
 	}
 
-	if req != nil && req.PaymentData != nil {
-		switch req.PaymentData.Token {
-		case TokenDeclineRecoverable:
-			return nil, &schema.RecoverableError{
-				Code:      "payment_declined",
-				Severity:  "recoverable",
-				Message:   "Card authorization declined by issuer; retry with another instrument.",
-				Path:      "$.payment_data",
-				Retryable: true,
-			}
-		case TokenDeclineWithPII:
-			return nil, &schema.RecoverableError{
-				Code:      "payment_declined",
-				Severity:  "recoverable",
-				Message:   "Declined card 4111-1111-1111-1111 for alice@example.com phone 555-867-5309",
-				Path:      "$.payment_data",
-				Retryable: true,
-			}
-		case Token3DSChallenge:
-			continueURL := m.baseURL + "/embedded/checkout?session=" + chk.ID
-			rec := &schema.RecoverableError{
-				Code:        "challenge_required",
-				Severity:    "requires_buyer_review",
-				Message:     "3DS verification required before completing checkout.",
-				Path:        "$.payment",
-				Retryable:   true,
-				ContinueURL: continueURL,
-			}
-			_ = schema.EncodeExtension(&rec.Extensions, "actions", []schema.Action{{
-				ID:          "act_3ds_" + chk.ID,
-				Type:        "dev.ucp.common.payment.three_ds_challenge",
-				Target:      "$.payment",
-				ContinueURL: continueURL,
-			}})
-			return nil, rec
-		case TokenRequiresEscalation:
-			m.markRequiresEscalation(&chk)
-			m.checkouts[id] = chk
-			return &chk, nil
+	instruments := payment.ExtractCompletionInstruments(req)
+	authRes, hasAuthRes, err := payment.ExtractAuthenticationResult(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	}
+	if hasAuthRes {
+		if err := authRes.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 		}
 	}
 
-	if chk.Loyalty != nil && chk.Loyalty.Account != nil {
-		key := loyaltyKey(chk.Loyalty.Account.ProgramID, chk.Loyalty.Account.MemberID)
-		bal := m.loyalty[key]
-		for _, r := range chk.Loyalty.Redemptions {
-			if r.Status == "applied" && bal >= r.PointsToRedeem {
-				bal -= r.PointsToRedeem
+	var terms *schema.PaymentTerms
+	if chk.Payment != nil {
+		terms = chk.Payment.Terms
+	}
+	termsRes, err := payment.ResolvePaymentTerms(chk.Totals, terms, chk.Currency)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", transport.ErrUnprocessable, err)
+	}
+
+	for i := range instruments {
+		if payment.ContainsRawPAN(instruments[i].Token) {
+			return nil, fmt.Errorf("%w: instruments[%d].token", payment.ErrRawPANDetected, i)
+		}
+		if len(instruments[i].Credential) > 0 {
+			if err := payment.ValidateRawJSONNoPAN(instruments[i].Credential); err != nil {
+				return nil, err
 			}
 		}
+	}
+	if len(instruments) > 1 || (len(instruments) == 1 && instruments[0].Amount != nil) {
+		if err := payment.ValidateSplitInstruments(instruments, termsRes.AuthorizedAmount, chk.Currency, terms); err != nil {
+			return nil, err
+		}
+	}
+
+	var primaryToken string
+	if len(instruments) > 0 {
+		primaryToken = instruments[0].Token
+	}
+	switch primaryToken {
+	case TokenDeclineRecoverable:
+		return nil, &schema.RecoverableError{
+			Code:      "payment_declined",
+			Severity:  "recoverable",
+			Message:   "Card authorization declined by issuer; retry with another instrument.",
+			Path:      "$.payment_data",
+			Retryable: true,
+		}
+	case TokenDeclineWithPII:
+		return nil, &schema.RecoverableError{
+			Code:      "payment_declined",
+			Severity:  "recoverable",
+			Message:   "Declined card 4111-1111-1111-1111 for alice@example.com phone 555-867-5309",
+			Path:      "$.payment_data",
+			Retryable: true,
+		}
+	case Token3DSDeviceData:
+		if hasAuthRes && (authRes.Status == "failed" || authRes.Status == "rejected") {
+			return nil, &schema.RecoverableError{
+				Code:      "authentication_failed",
+				Severity:  "recoverable",
+				Message:   "3DS2 authentication failed or rejected by issuer.",
+				Path:      "$.payment",
+				Retryable: true,
+			}
+		}
+		if !hasAuthRes {
+			if err := m.markRequires3DSDeviceData(&chk); err != nil {
+				return nil, err
+			}
+			m.checkouts[id] = chk
+			return &chk, nil
+		}
+		if authRes.Status == "method_completed" {
+			if err := m.markRequires3DSChallenge(&chk); err != nil {
+				return nil, err
+			}
+			m.checkouts[id] = chk
+			return &chk, nil
+		}
+		if authRes.Status != "authenticated" && authRes.Status != "attempted" {
+			if err := m.markRequires3DSChallenge(&chk); err != nil {
+				return nil, err
+			}
+			m.checkouts[id] = chk
+			return &chk, nil
+		}
+	case Token3DSChallenge:
+		if hasAuthRes && (authRes.Status == "failed" || authRes.Status == "rejected") {
+			return nil, &schema.RecoverableError{
+				Code:      "authentication_failed",
+				Severity:  "recoverable",
+				Message:   "3DS2 authentication failed or rejected by issuer.",
+				Path:      "$.payment",
+				Retryable: true,
+			}
+		}
+		if !hasAuthRes || (authRes.Status != "authenticated" && authRes.Status != "attempted") {
+			if err := m.markRequires3DSChallenge(&chk); err != nil {
+				return nil, err
+			}
+			m.checkouts[id] = chk
+			return &chk, nil
+		}
+	case TokenRequiresEscalation:
+		m.markRequiresEscalation(&chk)
+		m.checkouts[id] = chk
+		return &chk, nil
+	}
+
+	if len(instruments) > 0 || hasAuthRes {
+		if chk.Payment == nil {
+			chk.Payment = m.normalizePayment(nil)
+		}
+		if len(instruments) > 0 {
+			chk.Payment.Instruments = slices.Clone(instruments)
+		}
+		if hasAuthRes {
+			arCopy := *authRes
+			arCopy.Extensions = schema.CloneExtensions(authRes.Extensions)
+			chk.Payment.AuthenticationResult = &arCopy
+		}
+	}
+
+	if chk.Loyalty != nil {
 		finalTotal := findTotalAmount(chk.Totals, "total")
 		earned := max(int64(0), finalTotal/100)
 		chk.Loyalty.PointsEarned = earned
-		chk.Loyalty.Account.PointsBalance = bal + earned
-		chk.Loyalty.Account.CurrencyValue = &schema.Money{Amount: bal + earned, Currency: chk.Currency}
-		m.loyalty[key] = bal + earned
+		if chk.Loyalty.Account != nil {
+			key := loyaltyKey(chk.Loyalty.Account.ProgramID, chk.Loyalty.Account.MemberID)
+			bal := m.loyalty[key]
+			for _, r := range chk.Loyalty.Redemptions {
+				if r.Status == "applied" && r.ProgramID == chk.Loyalty.Account.ProgramID && bal >= r.PointsToRedeem {
+					bal -= r.PointsToRedeem
+				}
+			}
+			chk.Loyalty.Account.PointsBalance = bal + earned
+			chk.Loyalty.Account.CurrencyValue = &schema.Money{Amount: bal + earned, Currency: chk.Currency}
+			m.loyalty[key] = bal + earned
+		}
+		for progID, entry := range chk.Loyalty.Programs {
+			memberID := cmp.Or(entry.MemberID, DefaultLoyaltyMemberID)
+			key := loyaltyKey(progID, memberID)
+			bal := m.loyalty[key]
+			for _, r := range chk.Loyalty.Redemptions {
+				if r.Status == "applied" && r.ProgramID == progID && bal >= r.PointsToRedeem {
+					bal -= r.PointsToRedeem
+				}
+			}
+			entry.MemberID = memberID
+			entry.PointsEarned = earned
+			entry.PointsToEarn = 0
+			entry.PointsBalance = bal + earned
+			entry.CurrencyValue = &schema.Money{Amount: bal + earned, Currency: chk.Currency}
+			chk.Loyalty.Programs[progID] = entry
+			m.loyalty[key] = bal + earned
+		}
 	}
 
 	nowStr := m.clock().UTC().Format(time.RFC3339)
@@ -2400,6 +2647,7 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 		LineItems:    orderItems,
 		Totals:       slices.Clone(chk.Totals),
 		Fulfillment:  orderFul,
+		Payment:      chk.Payment,
 		Discounts:    chk.Discounts,
 		Loyalty:      chk.Loyalty,
 		CreatedAt:    nowStr,
@@ -2798,6 +3046,103 @@ func (m *Merchant) markRequiresEscalation(chk *schema.Checkout) {
 	}}
 }
 
+func (m *Merchant) allowLoopbackURLs() bool {
+	return strings.HasPrefix(strings.ToLower(m.baseURL), "http://")
+}
+
+func (m *Merchant) markRequires3DSDeviceData(chk *schema.Checkout) error {
+	continueURL := m.baseURL + "/3ds/ddc?session=" + chk.ID
+	act, err := payment.NewDeviceDataCollectionAction(
+		"act_3ds_ddc_"+chk.ID,
+		"$.payment",
+		payment.DeviceDataCollectionConfig{
+			MethodURL:         m.baseURL + "/3ds/method",
+			NotificationURL:   m.baseURL + "/3ds/notify",
+			ServerTransID:     "srv_trans_" + chk.ID,
+			ThreeDSMethodData: "eyJ0aHJlZURTU2VydmVyVHJhbnNJRCI6InNydl90cmFuc18xIn0",
+		},
+		payment.WithAllowInsecureLoopback(m.allowLoopbackURLs()),
+	)
+	if err != nil {
+		return err
+	}
+	act.ContinueURL = continueURL
+	chk.Status = "requires_escalation"
+	chk.ContinueURL = continueURL
+	chk.Messages = []schema.CheckoutMessage{{
+		Type:         "info",
+		Code:         "device_data_collection_required",
+		Severity:     "requires_buyer_input",
+		Presentation: schema.MessagePresentationInline,
+		Message:      "3DS2 device data collection required before completing payment.",
+		Path:         "$.payment",
+		ContinueURL:  continueURL,
+	}}
+	chk.Actions = []schema.Action{act}
+	return nil
+}
+
+func (m *Merchant) markRequires3DSChallenge(chk *schema.Checkout) error {
+	continueURL := m.baseURL + "/3ds/challenge?session=" + chk.ID
+	act, err := payment.NewThreeDSChallengeAction(
+		"act_3ds_"+chk.ID,
+		"$.payment",
+		continueURL,
+		payment.ThreeDSChallengeConfig{
+			ACSURL:              m.baseURL + "/3ds/acs",
+			CReq:                "eyJtZXNzYWdlVHlwZSI6IkNSZXEiLCJ0aHJlZURTU2VydmVyVHJhbnNJRCI6InNydl90cmFuc18xIn0",
+			ThreeDSSessionData:  "sess_" + chk.ID,
+			ServerTransID:       "srv_trans_" + chk.ID,
+			ACSTransID:          "acs_trans_" + chk.ID,
+			ChallengeWindowSize: "03",
+		},
+		payment.WithAllowInsecureLoopback(m.allowLoopbackURLs()),
+	)
+	if err != nil {
+		return err
+	}
+	chk.Status = "requires_escalation"
+	chk.ContinueURL = continueURL
+	chk.Messages = []schema.CheckoutMessage{{
+		Type:         "info",
+		Code:         "challenge_required",
+		Severity:     "requires_buyer_review",
+		Presentation: schema.MessagePresentationInline,
+		Message:      "3DS2 challenge authentication required before completing checkout.",
+		Path:         "$.payment",
+		ContinueURL:  continueURL,
+	}}
+	chk.Actions = []schema.Action{act}
+	return nil
+}
+
+func normalizeBuyerConsent(buyer *schema.Buyer, ext map[string]json.RawMessage) (*schema.Buyer, error) {
+	var extConsent *schema.BuyerConsentExtension
+	if raw, ok := ext[schema.BuyerConsentExtensionID]; ok && len(raw) > 0 {
+		var bc schema.BuyerConsentExtension
+		if err := json.Unmarshal(raw, &bc); err != nil {
+			return nil, fmt.Errorf("decoding %s: %w", schema.BuyerConsentExtensionID, err)
+		}
+		extConsent = &bc
+	}
+	if buyer == nil && extConsent == nil {
+		return nil, nil
+	}
+	var cp schema.Buyer
+	if buyer != nil {
+		cp = *buyer
+	}
+	if cp.Consent == nil && extConsent != nil {
+		cp.Consent = extConsent
+	}
+	if cp.Consent != nil {
+		if err := cp.Consent.Validate(); err != nil {
+			return nil, fmt.Errorf("buyer.consent: %w", err)
+		}
+	}
+	return &cp, nil
+}
+
 func (m *Merchant) buildLineItems(_ string, inputs []schema.LineItemInput) ([]schema.LineItem, int64, error) {
 	out := make([]schema.LineItem, 0, len(inputs))
 	var subtotal int64
@@ -2899,34 +3244,60 @@ func (m *Merchant) applyLoyalty(in *schema.LoyaltyExtension, currency string, re
 		return nil, 0
 	}
 	out := &schema.LoyaltyExtension{}
-	progID := DefaultLoyaltyProgramID
-	memberID := DefaultLoyaltyMemberID
-	if in.Account != nil {
-		progID = in.Account.ProgramID
-		memberID = in.Account.MemberID
-	}
-	key := loyaltyKey(progID, memberID)
-	bal, ok := m.loyalty[key]
-	if !ok && in.Account != nil {
-		bal = in.Account.PointsBalance
-		m.loyalty[key] = bal
-	}
-	out.Account = &schema.LoyaltyAccount{
-		ProgramID:     progID,
-		MemberID:      memberID,
-		Tier:          "gold",
-		PointsBalance: bal,
-		CurrencyValue: &schema.Money{Amount: bal, Currency: currency},
+	rem := max(int64(0), remaining)
+	var totalLoyaltyDiscount int64
+
+	availByProgram := make(map[string]int64)
+	if in.Account != nil || len(in.Programs) == 0 {
+		progID := DefaultLoyaltyProgramID
+		memberID := DefaultLoyaltyMemberID
+		if in.Account != nil {
+			progID = in.Account.ProgramID
+			memberID = in.Account.MemberID
+		}
+		key := loyaltyKey(progID, memberID)
+		bal, ok := m.loyalty[key]
+		if !ok && in.Account != nil {
+			bal = in.Account.PointsBalance
+			m.loyalty[key] = bal
+		}
+		availByProgram[progID] = bal
+		out.Account = &schema.LoyaltyAccount{
+			ProgramID:     progID,
+			MemberID:      memberID,
+			Tier:          "gold",
+			PointsBalance: bal,
+			CurrencyValue: &schema.Money{Amount: bal, Currency: currency},
+		}
 	}
 
-	var totalLoyaltyDiscount int64
-	avail := bal
-	rem := max(int64(0), remaining)
+	if len(in.Programs) > 0 {
+		out.Programs = make(map[string]schema.LoyaltyProgramEntry, len(in.Programs))
+		for progID, entry := range in.Programs {
+			memberID := cmp.Or(entry.MemberID, DefaultLoyaltyMemberID)
+			key := loyaltyKey(progID, memberID)
+			bal, ok := m.loyalty[key]
+			if !ok {
+				bal = entry.PointsBalance
+				m.loyalty[key] = bal
+			}
+			availByProgram[progID] = bal
+			cp := entry
+			cp.MemberID = memberID
+			cp.Tier = cmp.Or(entry.Tier, "gold")
+			cp.PointsBalance = bal
+			cp.PointsToEarn = max(int64(0), rem/100)
+			cp.CurrencyValue = &schema.Money{Amount: bal, Currency: currency}
+			out.Programs[progID] = cp
+		}
+	}
+
 	for _, red := range in.Redemptions {
 		rCopy := red
-		if red.ProgramID == progID && red.PointsToRedeem > 0 && avail >= red.PointsToRedeem && rem > 0 {
+		avail, known := availByProgram[red.ProgramID]
+		if known && red.PointsToRedeem > 0 && avail >= red.PointsToRedeem && rem > 0 {
 			amt := min(red.PointsToRedeem, rem)
-			avail -= red.PointsToRedeem
+			availByProgram[red.ProgramID] = avail - red.PointsToRedeem
 			rem -= amt
 			totalLoyaltyDiscount += amt
 			rCopy.Status = "applied"
@@ -2945,17 +3316,57 @@ func (m *Merchant) normalizeFulfillment(in *schema.Fulfillment, currency string)
 		return nil
 	}
 	cp := *in
+	if len(cp.Groups) > 0 {
+		cp.Groups = slices.Clone(in.Groups)
+		for i := range cp.Groups {
+			g := &cp.Groups[i]
+			if len(g.Options) == 0 {
+				switch g.Method {
+				case "pickup":
+					g.Options = []schema.FulfillmentOption{{
+						ID:                "pickup_store",
+						Title:             "Store Pickup",
+						Method:            "pickup",
+						Cost:              schema.Money{Amount: 0, Currency: currency},
+						EstimatedDelivery: "Ready in 2 hours",
+					}}
+				case "digital":
+					g.Options = []schema.FulfillmentOption{{
+						ID:                "digital_instant",
+						Title:             "Digital Delivery",
+						Method:            "digital",
+						Cost:              schema.Money{Amount: 0, Currency: currency},
+						EstimatedDelivery: "Instant",
+					}}
+				default:
+					g.Options = []schema.FulfillmentOption{{
+						ID:                "ship_std",
+						Title:             "Standard Ground",
+						Method:            "shipping",
+						Cost:              schema.Money{Amount: 500, Currency: currency},
+						EstimatedDelivery: "3-5 business days",
+					}}
+				}
+			}
+			if g.SelectedOptionID == "" && len(g.Options) > 0 {
+				g.SelectedOptionID = g.Options[0].ID
+			}
+		}
+		return &cp
+	}
 	if len(cp.Options) == 0 {
 		cp.Options = []schema.FulfillmentOption{
 			{
 				ID:                "ship_std",
 				Title:             "Standard Ground",
+				Method:            "shipping",
 				Cost:              schema.Money{Amount: 500, Currency: currency},
 				EstimatedDelivery: "3-5 business days",
 			},
 			{
 				ID:                "pickup_store",
 				Title:             "Store Pickup",
+				Method:            "pickup",
 				Cost:              schema.Money{Amount: 0, Currency: currency},
 				EstimatedDelivery: "Ready in 2 hours",
 			},
@@ -2972,6 +3383,7 @@ func (m *Merchant) normalizePayment(in *schema.PaymentBlock) *schema.PaymentBloc
 		cp := *in
 		if len(cp.Handlers) == 0 {
 			cp.Handlers = []schema.PaymentHandlerRef{
+				{ID: "google_pay", Name: payment.HandlerGooglePay, Version: "2.0"},
 				{ID: "card", Name: "com.example.card", Version: "1.0"},
 				{ID: "ap2_mandate", Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion},
 			}
@@ -2980,6 +3392,7 @@ func (m *Merchant) normalizePayment(in *schema.PaymentBlock) *schema.PaymentBloc
 	}
 	return &schema.PaymentBlock{
 		Handlers: []schema.PaymentHandlerRef{
+			{ID: "google_pay", Name: payment.HandlerGooglePay, Version: "2.0"},
 			{ID: "card", Name: "com.example.card", Version: "1.0"},
 			{ID: "ap2_mandate", Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion},
 		},
@@ -2987,7 +3400,25 @@ func (m *Merchant) normalizePayment(in *schema.PaymentBlock) *schema.PaymentBloc
 }
 
 func selectedFulfillmentCost(f *schema.Fulfillment) int64 {
-	if f == nil || f.SelectedOptionID == "" {
+	if f == nil {
+		return 0
+	}
+	if len(f.Groups) > 0 {
+		var sum int64
+		for _, g := range f.Groups {
+			if g.SelectedOptionID == "" {
+				continue
+			}
+			for _, opt := range g.Options {
+				if opt.ID == g.SelectedOptionID {
+					sum += opt.Cost.Amount
+					break
+				}
+			}
+		}
+		return sum
+	}
+	if f.SelectedOptionID == "" {
 		return 0
 	}
 	for _, opt := range f.Options {

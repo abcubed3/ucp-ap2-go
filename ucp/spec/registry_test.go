@@ -47,8 +47,8 @@ func TestDefaultRegistryEmbeddedIntegrityAndVersions(t *testing.T) {
 	if parsed.Spec != "UCP" || parsed.Version != "2026-08-25" {
 		t.Fatalf("unexpected lock metadata: %+v", parsed)
 	}
-	if len(parsed.Files) != 13 {
-		t.Fatalf("expected 13 locked entries (11 schemas + 2 OpenRPC service manifests) in lock.json, got %d", len(parsed.Files))
+	if len(parsed.Files) != 15 {
+		t.Fatalf("expected 15 locked entries (13 schemas + 2 OpenRPC service manifests) in lock.json, got %d", len(parsed.Files))
 	}
 
 	schemas := make(map[string][]byte, len(parsed.Files))
