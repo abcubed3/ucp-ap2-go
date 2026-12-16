@@ -101,9 +101,24 @@ func CompileBundle(docs map[string][]byte) (*Bundle, error) {
 			if _, exists := bundle.byID[base]; !exists {
 				bundle.byID[base] = s
 			}
-			if !strings.HasSuffix(cleanName, ".schema.json") && !strings.HasSuffix(cleanName, ".json") {
+			switch {
+			case strings.HasSuffix(cleanName, ".schema.json"):
+				stem := strings.TrimSuffix(cleanName, ".schema.json")
+				if _, exists := bundle.byID[stem]; !exists {
+					bundle.byID[stem] = s
+				}
+				bundle.byID["schemas/"+cleanName] = s
+			case strings.HasSuffix(cleanName, ".json"):
+				stem := strings.TrimSuffix(cleanName, ".json")
+				if _, exists := bundle.byID[stem]; !exists {
+					bundle.byID[stem] = s
+				}
+				bundle.byID["schemas/"+cleanName] = s
+			default:
 				bundle.byID[cleanName+".schema.json"] = s
+				bundle.byID[cleanName+".json"] = s
 				bundle.byID["schemas/"+cleanName+".schema.json"] = s
+				bundle.byID["schemas/"+cleanName+".json"] = s
 			}
 		}
 

@@ -6,6 +6,8 @@ on:
       - "ap2/**"
       - "ucp/spec/**"
       - "ucp/schema/**"
+      - "ucp/internal/schematest/**"
+      - "ucp/internal/cmd/ucpgen/**"
       - "ucp/discovery/**"
       - "ucp/signing/**"
       - "ucp/negotiate/**"
@@ -16,6 +18,7 @@ on:
       - "ucp/testdata/**"
       - "conformance/**"
       - "scripts/run-upstream-conformance.sh"
+      - "scripts/check-ucp-schema.sh"
       - ".github/workflows/conformance.yml"
   push:
     tags:
@@ -47,3 +50,30 @@ jobs:
 
       - name: Run containerized upstream conformance suite
         run: ./scripts/run-upstream-conformance.sh
+
+  ucp-schema:
+    name: UCP Schema Lint & Golden Vector Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.work
+
+      - name: Cache Cargo registry and ucp-schema binary
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/ucp-schema
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: ${{ runner.os }}-ucp-schema-2.1.0
+
+      - name: Lint UCP schemas and validate golden vectors with ucp-schema
+        env:
+          INSTALL_UCP_SCHEMA: "1"
+          UCP_SCHEMA_VERSION: "2.1.0"
+        run: ./scripts/check-ucp-schema.sh

@@ -177,7 +177,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 	}
 	ev.SpecVersion = env.SpecVersion
 
-	if err := e.validateRequest(env.SpecVersion, op, env.RawRequest); err != nil {
+	if err := e.validateRequest(env.SpecVersion, op, env.Session, env.RawRequest); err != nil {
 		ev.StatusCode = HTTPStatusForError(err)
 		ev.Err = err
 		return nil, err
@@ -259,7 +259,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 				ev.Err = recErr
 				return nil, recErr
 			}
-			if vErr := e.validateResponse(env.SpecVersion, op, recRes.RawBody); vErr != nil {
+			if vErr := e.validateResponse(env.SpecVersion, op, env.Session, recRes.RawBody); vErr != nil {
 				ev.StatusCode = HTTPStatusForError(vErr)
 				ev.Err = vErr
 				return nil, vErr
@@ -308,7 +308,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 			}
 			res.RawBody = raw
 		}
-		if vErr := e.validateResponse(env.SpecVersion, op, res.RawBody); vErr != nil {
+		if vErr := e.validateResponse(env.SpecVersion, op, env.Session, res.RawBody); vErr != nil {
 			ev.StatusCode = HTTPStatusForError(vErr)
 			ev.Err = vErr
 			return nil, vErr
@@ -333,7 +333,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		}
 	}
 
-	if vErr := e.validateResponse(env.SpecVersion, op, res.RawBody); vErr != nil {
+	if vErr := e.validateResponse(env.SpecVersion, op, env.Session, res.RawBody); vErr != nil {
 		ev.StatusCode = HTTPStatusForError(vErr)
 		ev.Err = vErr
 		return nil, vErr
@@ -358,11 +358,17 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 	return res, nil
 }
 
-func (e *EnvelopeEngine) validateRequest(specVersion, op string, raw []byte) error {
+func (e *EnvelopeEngine) validateRequest(specVersion, op string, session *negotiate.NegotiatedSession, raw []byte) error {
 	if e.cfg.specRegistry == nil || e.cfg.wireValidationMode == WireValidationDisabled {
 		return nil
 	}
-	if err := e.cfg.specRegistry.ValidateOperationRequest(specVersion, op, raw); err != nil {
+	var err error
+	if session != nil {
+		err = e.cfg.specRegistry.ValidateSessionOperationRequest(specVersion, op, session.ActiveExtensions, raw)
+	} else {
+		err = e.cfg.specRegistry.ValidateOperationRequest(specVersion, op, raw)
+	}
+	if err != nil {
 		if e.cfg.wireValidationMode == WireValidationWarnOnly {
 			return nil
 		}
@@ -371,13 +377,19 @@ func (e *EnvelopeEngine) validateRequest(specVersion, op string, raw []byte) err
 	return nil
 }
 
-func (e *EnvelopeEngine) validateResponse(specVersion, op string, raw []byte) error {
+func (e *EnvelopeEngine) validateResponse(specVersion, op string, session *negotiate.NegotiatedSession, raw []byte) error {
 	if e.cfg.specRegistry == nil ||
 		e.cfg.wireValidationMode == WireValidationDisabled ||
 		e.cfg.wireValidationMode == WireValidationRequestOnly {
 		return nil
 	}
-	if err := e.cfg.specRegistry.ValidateOperationResponse(specVersion, op, raw); err != nil {
+	var err error
+	if session != nil {
+		err = e.cfg.specRegistry.ValidateSessionOperationResponse(specVersion, op, session.ActiveExtensions, raw)
+	} else {
+		err = e.cfg.specRegistry.ValidateOperationResponse(specVersion, op, raw)
+	}
+	if err != nil {
 		if e.cfg.wireValidationMode == WireValidationWarnOnly {
 			return nil
 		}

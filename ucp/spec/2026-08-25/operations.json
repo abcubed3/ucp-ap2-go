@@ -146,5 +146,66 @@
         "error_schema": "error"
       }
     }
+  },
+  "extensions": {
+    "dev.ucp.shopping.discount": {
+      "schema": "discount",
+      "properties": [
+        "discounts",
+        "dev.ucp.shopping.discount"
+      ],
+      "operations": [
+        "create_cart",
+        "get_cart",
+        "update_cart",
+        "cancel_cart",
+        "create_checkout",
+        "get_checkout",
+        "update_checkout",
+        "complete_checkout",
+        "cancel_checkout",
+        "get_order",
+        "cancel_order",
+        "update_order"
+      ]
+    },
+    "dev.ucp.shopping.fulfillment": {
+      "schema": "fulfillment",
+      "properties": [
+        "fulfillment",
+        "dev.ucp.shopping.fulfillment"
+      ],
+      "operations": [
+        "create_checkout",
+        "get_checkout",
+        "update_checkout",
+        "complete_checkout",
+        "cancel_checkout",
+        "get_order",
+        "cancel_order",
+        "update_order"
+      ]
+    },
+    "dev.ucp.common.loyalty": {
+      "schema": "loyalty",
+      "properties": [
+        "loyalty",
+        "dev.ucp.common.loyalty"
+      ],
+      "operations": [
+        "create_cart",
+        "get_cart",
+        "update_cart",
+        "cancel_cart",
+        "create_checkout",
+        "get_checkout",
+        "update_checkout",
+        "complete_checkout",
+        "cancel_checkout",
+        "get_order",
+        "cancel_order",
+        "update_order"
+      ]
+    }
   }
 }

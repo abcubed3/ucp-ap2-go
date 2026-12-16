@@ -74,15 +74,25 @@ type operationBinding struct {
 	Response operationPayloadBinding `json:"response"`
 }
 
+type extensionBinding struct {
+	Schema     string   `json:"schema"`
+	Property   string   `json:"property,omitempty"`
+	Properties []string `json:"properties,omitempty"`
+	Operations []string `json:"operations,omitempty"`
+}
+
 type operationsManifest struct {
-	Version    string                      `json:"version"`
-	Operations map[string]operationBinding `json:"operations"`
+	Version      string                      `json:"version"`
+	Operations   map[string]operationBinding `json:"operations"`
+	Extensions   map[string]extensionBinding `json:"extensions,omitempty"`
+	Capabilities map[string]extensionBinding `json:"capabilities,omitempty"`
 }
 
 type compiledBundle struct {
 	version    string
 	bundle     *schematest.Bundle
 	operations map[string]operationBinding
+	extensions map[string]extensionBinding
 }
 
 // Registry stores compiled UCP specification bundles keyed by version and
@@ -90,6 +100,7 @@ type compiledBundle struct {
 type Registry struct {
 	mu      sync.RWMutex
 	bundles map[string]*compiledBundle
+	cache   *compositionCache
 }
 
 var (
@@ -124,7 +135,23 @@ func DefaultRegistry() *Registry {
 func NewRegistry() *Registry {
 	return &Registry{
 		bundles: make(map[string]*compiledBundle),
+		cache:   newCompositionCache(defaultCompositionCacheCapacity),
 	}
+}
+
+func (r *Registry) compositionCache() *compositionCache {
+	r.mu.RLock()
+	c := r.cache
+	r.mu.RUnlock()
+	if c != nil {
+		return c
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cache == nil {
+		r.cache = newCompositionCache(defaultCompositionCacheCapacity)
+	}
+	return r.cache
 }
 
 // SupportedVersions returns a sorted copy of the UCP versions registered in
@@ -174,7 +201,7 @@ func loadEmbeddedBundle(fsys fs.FS, version string) (Bundle, error) {
 		if walkErr != nil {
 			return walkErr
 		}
-		if d.IsDir() || !strings.HasSuffix(d.Name(), ".schema.json") {
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
 			return nil
 		}
 		raw, err := fs.ReadFile(fsys, p)
@@ -182,7 +209,7 @@ func loadEmbeddedBundle(fsys fs.FS, version string) (Bundle, error) {
 			return err
 		}
 		rel := strings.TrimPrefix(p, schemasDir+"/")
-		stem := strings.TrimSuffix(rel, ".schema.json")
+		stem := schemaStemFromRel(rel)
 		schemas[stem] = raw
 		return nil
 	})
@@ -234,44 +261,89 @@ func (r *Registry) Register(bundle Bundle) error {
 	}
 
 	var ops map[string]operationBinding
+	var exts map[string]extensionBinding
 	if len(bytes.TrimSpace(bundle.OperationsJSON)) > 0 {
-		parsedOps, err := parseOperationsManifest(version, bundle.OperationsJSON)
+		parsedOps, parsedExts, err := parseOperationsManifest(version, bundle.OperationsJSON)
 		if err != nil {
 			return err
 		}
+		for _, extID := range slices.Sorted(maps.Keys(parsedExts)) {
+			ext := parsedExts[extID]
+			if ext.Schema == "" {
+				continue
+			}
+			docRef, _, _ := strings.Cut(ext.Schema, "#")
+			if _, ok := compiled.LookupSchema(docRef); !ok {
+				return fmt.Errorf("spec: %s operations.json extension %q references unknown schema %q", version, extID, ext.Schema)
+			}
+		}
 		ops = parsedOps
+		exts = parsedExts
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.bundles == nil {
 		r.bundles = make(map[string]*compiledBundle)
+	}
+	if r.cache == nil {
+		r.cache = newCompositionCache(defaultCompositionCacheCapacity)
 	}
 	r.bundles[version] = &compiledBundle{
 		version:    version,
 		bundle:     compiled,
 		operations: ops,
+		extensions: exts,
 	}
+	cache := r.cache
+	r.mu.Unlock()
+	cache.purgeVersion(version)
 	return nil
 }
 
-func parseOperationsManifest(version string, raw []byte) (map[string]operationBinding, error) {
+func parseOperationsManifest(version string, raw []byte) (map[string]operationBinding, map[string]extensionBinding, error) {
 	var manifest operationsManifest
 	if err := json.Unmarshal(raw, &manifest); err != nil {
-		return nil, fmt.Errorf("spec: parsing %s operations.json: %w", version, err)
+		return nil, nil, fmt.Errorf("spec: parsing %s operations.json: %w", version, err)
 	}
 	if manifest.Version != "" && manifest.Version != version {
-		return nil, fmt.Errorf("spec: operations.json version %q does not match bundle version %q", manifest.Version, version)
+		return nil, nil, fmt.Errorf("spec: operations.json version %q does not match bundle version %q", manifest.Version, version)
 	}
 	out := make(map[string]operationBinding, len(manifest.Operations))
 	for _, opName := range slices.Sorted(maps.Keys(manifest.Operations)) {
 		cleanOp := strings.TrimSpace(opName)
 		if cleanOp == "" {
-			return nil, fmt.Errorf("spec: %s operations.json contains empty operation name", version)
+			return nil, nil, fmt.Errorf("spec: %s operations.json contains empty operation name", version)
 		}
 		out[cleanOp] = manifest.Operations[opName]
 	}
-	return out, nil
+	exts := make(map[string]extensionBinding, len(manifest.Capabilities)+len(manifest.Extensions))
+	for _, id := range slices.Sorted(maps.Keys(manifest.Capabilities)) {
+		cleanID := strings.TrimSpace(id)
+		if cleanID == "" {
+			return nil, nil, fmt.Errorf("spec: %s operations.json contains empty capability id", version)
+		}
+		exts[cleanID] = manifest.Capabilities[id]
+	}
+	for _, id := range slices.Sorted(maps.Keys(manifest.Extensions)) {
+		cleanID := strings.TrimSpace(id)
+		if cleanID == "" {
+			return nil, nil, fmt.Errorf("spec: %s operations.json contains empty extension id", version)
+		}
+		exts[cleanID] = manifest.Extensions[id]
+	}
+	return out, exts, nil
+}
+
+func isSchemaLockPath(relPath string) bool {
+	return strings.HasPrefix(relPath, "schemas/") && strings.HasSuffix(relPath, ".json")
+}
+
+func schemaStemFromRel(rel string) string {
+	clean := path.Clean(strings.TrimPrefix(rel, "./"))
+	if strings.HasSuffix(clean, ".schema.json") {
+		return strings.TrimSuffix(clean, ".schema.json")
+	}
+	return strings.TrimSuffix(clean, ".json")
 }
 
 func verifyLockJSON(version string, lockBytes []byte, schemas map[string][]byte) error {
@@ -287,12 +359,19 @@ func verifyLockJSON(version string, lockBytes []byte, schemas map[string][]byte)
 	}
 	schemaEntries := 0
 	for _, relPath := range slices.Sorted(maps.Keys(lock.Files)) {
-		if !strings.HasPrefix(relPath, "schemas/") || !strings.HasSuffix(relPath, ".schema.json") {
+		if !isSchemaLockPath(relPath) {
 			continue
 		}
 		schemaEntries++
-		stem := strings.TrimSuffix(strings.TrimPrefix(relPath, "schemas/"), ".schema.json")
+		rel := strings.TrimPrefix(relPath, "schemas/")
+		stem := schemaStemFromRel(rel)
 		raw, ok := schemas[stem]
+		if !ok {
+			raw, ok = schemas[rel]
+		}
+		if !ok {
+			raw, ok = schemas[relPath]
+		}
 		if !ok {
 			return fmt.Errorf("spec: lock.json references missing schema %q", relPath)
 		}
@@ -306,7 +385,7 @@ func verifyLockJSON(version string, lockBytes []byte, schemas map[string][]byte)
 		}
 	}
 	if schemaEntries == 0 {
-		return fmt.Errorf("spec: %s lock.json contains no schemas/*.schema.json entries", version)
+		return fmt.Errorf("spec: %s lock.json contains no schemas/*.json entries", version)
 	}
 	return nil
 }
@@ -350,7 +429,7 @@ func validateBundlePayload(b *compiledBundle, schemaRef string, raw []byte) erro
 		if defName == "" {
 			return fmt.Errorf("spec: empty $defs reference in %q", schemaRef)
 		}
-		s, ok := b.bundle.Schema(stem)
+		s, ok := b.bundle.LookupSchema(stem)
 		if !ok {
 			return fmt.Errorf("spec: unknown schema %q for version %q", stem, b.version)
 		}
@@ -360,13 +439,13 @@ func validateBundlePayload(b *compiledBundle, schemaRef string, raw []byte) erro
 		if !strings.HasPrefix(frag, "/") {
 			return fmt.Errorf("spec: unsupported schema pointer %q", schemaRef)
 		}
-		s, ok := b.bundle.Schema(stem)
+		s, ok := b.bundle.LookupSchema(stem)
 		if !ok {
 			return fmt.Errorf("spec: unknown schema %q for version %q", stem, b.version)
 		}
 		return s.ValidatePointerJSON("#"+frag, raw)
 	}
-	s, ok := b.bundle.Schema(schemaRef)
+	s, ok := b.bundle.LookupSchema(schemaRef)
 	if !ok {
 		return fmt.Errorf("spec: unknown schema %q for version %q", schemaRef, b.version)
 	}
@@ -376,56 +455,13 @@ func validateBundlePayload(b *compiledBundle, schemaRef string, raw []byte) erro
 // ValidateOperationRequest validates a raw request payload for the named UCP
 // operation against the declarative operation bindings registered for version.
 func (r *Registry) ValidateOperationRequest(version, op string, raw []byte) error {
-	b, err := r.lookupBundle(version)
-	if err != nil {
-		return err
-	}
-	binding, ok := b.operations[op]
-	if !ok {
-		return fmt.Errorf("spec: unknown operation %q", op)
-	}
-	return validateBoundPayload(b, binding.Request, raw)
+	return r.ValidateSessionOperationRequest(version, op, nil, raw)
 }
 
 // ValidateOperationResponse validates a raw response payload for the named UCP
 // operation against the declarative operation bindings registered for version.
 func (r *Registry) ValidateOperationResponse(version, op string, raw []byte) error {
-	b, err := r.lookupBundle(version)
-	if err != nil {
-		return err
-	}
-	binding, ok := b.operations[op]
-	if !ok {
-		return fmt.Errorf("spec: unknown operation %q", op)
-	}
-	return validateBoundPayload(b, binding.Response, raw)
-}
-
-func validateBoundPayload(b *compiledBundle, binding operationPayloadBinding, raw []byte) error {
-	trimmedEmpty := len(bytes.TrimSpace(raw)) == 0
-	if trimmedEmpty && binding.AllowEmpty {
-		return nil
-	}
-	if binding.IDOnly {
-		return idOnlySchema.ValidateJSON(raw)
-	}
-	if binding.Schema == "" {
-		return errors.New("spec: operation binding missing schema reference")
-	}
-	primaryErr := validateBundlePayload(b, binding.Schema, raw)
-	if primaryErr == nil {
-		return nil
-	}
-	if binding.ErrorSchema != "" {
-		errSchemaErr := validateBundlePayload(b, binding.ErrorSchema, raw)
-		if errSchemaErr == nil {
-			return nil
-		}
-		if looksLikeRecoverableError(raw) {
-			return errSchemaErr
-		}
-	}
-	return primaryErr
+	return r.ValidateSessionOperationResponse(version, op, nil, raw)
 }
 
 func looksLikeRecoverableError(raw []byte) bool {

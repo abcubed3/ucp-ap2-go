@@ -578,3 +578,310 @@ func TestGenerateMapOfSliceProperties(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateNestedTreeRelativeRefsAndDirectionalRequests(t *testing.T) {
+	tmpRoot := t.TempDir()
+	specDir := filepath.Join(tmpRoot, "2026-10-01")
+	for _, sub := range []string{
+		filepath.Join("schemas", "common"),
+		filepath.Join("schemas", "shopping", "types"),
+	} {
+		if err := os.MkdirAll(filepath.Join(specDir, sub), 0o750); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", sub, err)
+		}
+	}
+
+	files := map[string][]byte{
+		"schemas/common/currency.json": []byte(`{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"type": "string",
+			"minLength": 3,
+			"maxLength": 3,
+			"pattern": "^[A-Z]{3}$"
+		}`),
+		"schemas/common/money.json": []byte(`{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"title": "Money",
+			"type": "object",
+			"required": ["amount", "currency"],
+			"properties": {
+				"amount": { "type": "integer", "minimum": 0 },
+				"currency": { "$ref": "./currency.json" }
+			}
+		}`),
+		"schemas/shopping/types/buyer.json": []byte(`{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"title": "Buyer",
+			"type": "object",
+			"properties": {
+				"email": { "type": "string", "format": "email" },
+				"first_name": { "type": "string" }
+			}
+		}`),
+		"schemas/shopping/types/line_item.json": []byte(`{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"title": "LineItem",
+			"type": "object",
+			"required": ["id", "item_id", "quantity", "total_price"],
+			"properties": {
+				"id": { "type": "string", "minLength": 1, "ucp_request": "omit", "ucp_response": "required" },
+				"item_id": { "type": "string", "minLength": 1, "ucp_request": "required", "ucp_response": "required" },
+				"quantity": { "type": "integer", "minimum": 1, "ucp_request": "required", "ucp_response": "required" },
+				"total_price": { "$ref": "../../common/money.json", "ucp_request": "omit", "ucp_response": "required" }
+			}
+		}`),
+		"schemas/shopping/checkout.json": []byte(`{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"title": "Checkout",
+			"type": "object",
+			"required": ["id", "status", "currency", "line_items"],
+			"properties": {
+				"id": { "type": "string", "minLength": 1, "ucp_request": "omit", "ucp_response": "required" },
+				"status": { "type": "string", "enum": ["incomplete", "ready_for_complete", "completed"], "ucp_request": "omit", "ucp_response": "required" },
+				"currency": {
+					"$ref": "../common/currency.json",
+					"ucp_request": {
+						"create_checkout": "required",
+						"update_checkout": "optional",
+						"complete_checkout": "omit"
+					},
+					"ucp_response": "required"
+				},
+				"buyer": { "$ref": "./types/buyer.json" },
+				"line_items": {
+					"type": "array",
+					"ucp_request": {
+						"create_checkout": "required",
+						"update_checkout": "optional",
+						"complete_checkout": "omit"
+					},
+					"items": { "$ref": "./types/line_item.json" }
+				},
+				"payment_token": {
+					"type": "string",
+					"ucp_request": {
+						"complete_checkout": "required",
+						"*": "omit"
+					},
+					"ucp_response": "omit"
+				}
+			}
+		}`),
+	}
+
+	lockEntries := make(map[string]LockFileEntry, len(files))
+	for rel, raw := range files {
+		dst := filepath.Join(specDir, filepath.FromSlash(rel))
+		if err := os.WriteFile(dst, raw, 0o600); err != nil {
+			t.Fatalf("WriteFile(%s): %v", rel, err)
+		}
+		sum := sha256.Sum256(raw)
+		lockEntries[rel] = LockFileEntry{SHA256: hex.EncodeToString(sum[:])}
+	}
+	lockBytes, err := json.Marshal(LockFile{
+		Spec:    "UCP",
+		Version: "2026-10-01",
+		Files:   lockEntries,
+	})
+	if err != nil {
+		t.Fatalf("Marshal lock.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(specDir, "lock.json"), lockBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile lock.json: %v", err)
+	}
+
+	overlayPath := filepath.Join(tmpRoot, "nested.overlay.json")
+	overlayJSON := `{
+		"types": {
+			"Checkout": { "extensible": true, "raw_json": true },
+			"CreateCheckoutRequest": { "extensible": true },
+			"UpdateCheckoutRequest": { "extensible": true },
+			"CompleteCheckoutRequest": { "extensible": true }
+		}
+	}`
+	if err := os.WriteFile(overlayPath, []byte(overlayJSON), 0o600); err != nil {
+		t.Fatalf("WriteFile overlay: %v", err)
+	}
+
+	out1 := t.TempDir()
+	out2 := t.TempDir()
+	if err := GenerateWithOverlay(specDir, tmpRoot, overlayPath, out1); err != nil {
+		t.Fatalf("first GenerateWithOverlay failed: %v", err)
+	}
+	if err := GenerateWithOverlay(specDir, tmpRoot, overlayPath, out2); err != nil {
+		t.Fatalf("second GenerateWithOverlay failed: %v", err)
+	}
+
+	entries, err := os.ReadDir(out1)
+	if err != nil {
+		t.Fatalf("ReadDir(out1): %v", err)
+	}
+	var allGen strings.Builder
+	for _, e := range entries {
+		b1, err := os.ReadFile(filepath.Join(out1, e.Name()))
+		if err != nil {
+			t.Fatalf("ReadFile(out1/%s): %v", e.Name(), err)
+		}
+		b2, err := os.ReadFile(filepath.Join(out2, e.Name()))
+		if err != nil {
+			t.Fatalf("ReadFile(out2/%s): %v", e.Name(), err)
+		}
+		if !bytes.Equal(b1, b2) {
+			t.Fatalf("non-deterministic output for %s", e.Name())
+		}
+		allGen.Write(b1)
+		allGen.WriteByte('\n')
+	}
+
+	checkoutGenBytes, err := os.ReadFile(filepath.Join(out1, "shopping_checkout_gen.go"))
+	if err != nil {
+		t.Fatalf("ReadFile(shopping_checkout_gen.go): %v", err)
+	}
+	normalized := strings.Join(strings.Fields(string(checkoutGenBytes)), " ")
+
+	for _, want := range []string{
+		"type Checkout struct {",
+		"ID string `json:\"id\"`",
+		"Status string `json:\"status\"`",
+		"LineItems []LineItem `json:\"line_items\"`",
+		"type CreateCheckoutRequest struct {",
+		"Currency string `json:\"currency\"`",
+		"LineItems []LineItemRequest `json:\"line_items\"`",
+		"Buyer *Buyer `json:\"buyer,omitzero\"`",
+		"type UpdateCheckoutRequest struct {",
+		"Currency string `json:\"currency,omitzero\"`",
+		"LineItems []LineItemRequest `json:\"line_items,omitzero\"`",
+		"type CompleteCheckoutRequest struct {",
+		"PaymentToken string `json:\"payment_token\"`",
+		"type LineItemRequest struct {",
+		"ItemID string `json:\"item_id\"`",
+		"Quantity int64 `json:\"quantity\"`",
+	} {
+		if !strings.Contains(normalized, want) {
+			t.Errorf("shopping_checkout_gen.go missing %q:\n%s", want, checkoutGenBytes)
+		}
+	}
+
+	// Ensure payment_token (ucp_response: omit) is NOT on Checkout struct.
+	chkIdx := strings.Index(string(checkoutGenBytes), "type Checkout struct {")
+	chkEnd := strings.Index(string(checkoutGenBytes)[chkIdx:], "\n}\n")
+	chkStruct := string(checkoutGenBytes)[chkIdx : chkIdx+chkEnd]
+	if strings.Contains(chkStruct, "PaymentToken") {
+		t.Fatalf("Checkout response struct should omit ucp_response:omit PaymentToken:\n%s", chkStruct)
+	}
+
+	// Ensure ID and Status (ucp_request: omit) are NOT on CreateCheckoutRequest.
+	createIdx := strings.Index(string(checkoutGenBytes), "type CreateCheckoutRequest struct {")
+	createEnd := strings.Index(string(checkoutGenBytes)[createIdx:], "\n}\n")
+	createStruct := string(checkoutGenBytes)[createIdx : createIdx+createEnd]
+	for _, forbidden := range []string{"ID string", "Status string", "PaymentToken"} {
+		if strings.Contains(createStruct, forbidden) {
+			t.Fatalf("CreateCheckoutRequest should omit %q:\n%s", forbidden, createStruct)
+		}
+	}
+
+	// Ensure LineItemRequest omits ID and TotalPrice.
+	liReqIdx := strings.Index(string(checkoutGenBytes), "type LineItemRequest struct {")
+	liReqEnd := strings.Index(string(checkoutGenBytes)[liReqIdx:], "\n}\n")
+	liReqStruct := string(checkoutGenBytes)[liReqIdx : liReqIdx+liReqEnd]
+	for _, forbidden := range []string{"ID string", "TotalPrice"} {
+		if strings.Contains(liReqStruct, forbidden) {
+			t.Fatalf("LineItemRequest should omit %q:\n%s", forbidden, liReqStruct)
+		}
+	}
+
+	// Ensure canonical Money and Buyer were emitted and reused (no MoneyRequest / BuyerRequest duplicates).
+	combined := allGen.String()
+	for _, want := range []string{"type Money struct {", "type Buyer struct {", "type LineItem struct {"} {
+		if !strings.Contains(combined, want) {
+			t.Errorf("generated output missing canonical %q", want)
+		}
+	}
+	for _, unwanted := range []string{"type MoneyRequest struct {", "type BuyerRequest struct {"} {
+		if strings.Contains(combined, unwanted) {
+			t.Errorf("generated output should reuse canonical struct instead of emitting %q", unwanted)
+		}
+	}
+}
+
+func TestGenerateExplicitOverlayDirectionalTypes(t *testing.T) {
+	tmpRoot := t.TempDir()
+	specDir := filepath.Join(tmpRoot, "2026-10-01")
+	schemasDir := filepath.Join(specDir, "schemas", "shopping")
+	if err := os.MkdirAll(schemasDir, 0o750); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	cartSchema := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"title": "Cart",
+		"type": "object",
+		"required": ["id", "currency"],
+		"properties": {
+			"id": { "type": "string", "ucp_request": "omit", "ucp_response": "required" },
+			"currency": {
+				"type": "string",
+				"pattern": "^[A-Z]{3}$",
+				"ucp_request": { "create": "required", "update": "optional" },
+				"ucp_response": "required"
+			}
+		}
+	}`)
+	if err := os.WriteFile(filepath.Join(schemasDir, "cart.json"), cartSchema, 0o600); err != nil {
+		t.Fatalf("WriteFile cart.json: %v", err)
+	}
+	sum := sha256.Sum256(cartSchema)
+	lockJSON := fmt.Sprintf(`{
+		"spec": "UCP",
+		"version": "2026-10-01",
+		"files": {
+			"schemas/shopping/cart.json": { "sha256": %q }
+		}
+	}`, hex.EncodeToString(sum[:]))
+	if err := os.WriteFile(filepath.Join(specDir, "lock.json"), []byte(lockJSON), 0o600); err != nil {
+		t.Fatalf("WriteFile lock.json: %v", err)
+	}
+
+	overlayPath := filepath.Join(tmpRoot, "cart.overlay.json")
+	overlayJSON := `{
+		"types": {
+			"CreateCartRequest": { "extensible": true },
+			"UpdateCartRequest": { "extensible": true }
+		},
+		"directional_types": {
+			"CreateCartRequest": {
+				"source": "shopping/cart",
+				"direction": "request",
+				"operation": "create_cart",
+				"owner": "cart"
+			},
+			"UpdateCartRequest": {
+				"source": "shopping/cart",
+				"direction": "request",
+				"operation": "update_cart",
+				"owner": "cart"
+			}
+		}
+	}`
+	if err := os.WriteFile(overlayPath, []byte(overlayJSON), 0o600); err != nil {
+		t.Fatalf("WriteFile overlay: %v", err)
+	}
+
+	outDir := t.TempDir()
+	if err := GenerateWithOverlay(specDir, tmpRoot, overlayPath, outDir); err != nil {
+		t.Fatalf("GenerateWithOverlay: %v", err)
+	}
+	cartGen, err := os.ReadFile(filepath.Join(outDir, "cart_gen.go"))
+	if err != nil {
+		t.Fatalf("ReadFile(cart_gen.go): %v", err)
+	}
+	normalized := strings.Join(strings.Fields(string(cartGen)), " ")
+	for _, want := range []string{
+		"type CreateCartRequest struct { Currency string `json:\"currency\"` Extensions map[string]json.RawMessage `json:\"-\"` }",
+		"type UpdateCartRequest struct { Currency string `json:\"currency,omitzero\"` Extensions map[string]json.RawMessage `json:\"-\"` }",
+	} {
+		if !strings.Contains(normalized, want) {
+			t.Errorf("cart_gen.go missing %q:\n%s", want, cartGen)
+		}
+	}
+}

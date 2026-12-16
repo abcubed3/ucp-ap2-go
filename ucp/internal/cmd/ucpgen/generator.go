@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
@@ -40,7 +41,17 @@ type LockFile struct {
 // OverlayConfig externalizes Go-specific code generation hints so wire JSON
 // Schemas remain free of proprietary vendor extensions.
 type OverlayConfig struct {
-	Types map[string]TypeOverlay `json:"types"`
+	Types            map[string]TypeOverlay            `json:"types"`
+	DirectionalTypes map[string]DirectionalTypeOverlay `json:"directional_types,omitempty"`
+}
+
+// DirectionalTypeOverlay declares a Go struct to derive from a UCP schema using
+// ucp_request or ucp_response directional annotations.
+type DirectionalTypeOverlay struct {
+	Source    string `json:"source"`
+	Direction string `json:"direction,omitempty"` // "request" (default) or "response"
+	Operation string `json:"operation,omitempty"`
+	Owner     string `json:"owner,omitempty"`
 }
 
 // TypeOverlay declares Go generation hints for a single schema type.
@@ -186,6 +197,8 @@ type schemaNode struct {
 	OneOf                []*schemaNode          `json:"oneOf,omitempty"`
 	AnyOf                []*schemaNode          `json:"anyOf,omitempty"`
 	Defs                 map[string]*schemaNode `json:"$defs,omitempty"`
+	UCPRequest           json.RawMessage        `json:"ucp_request,omitempty"`
+	UCPResponse          json.RawMessage        `json:"ucp_response,omitempty"`
 	GoType               string                 `json:"x-go-type,omitempty"`
 	GoPointer            bool                   `json:"x-go-pointer,omitempty"`
 	Extensible           bool                   `json:"x-ucp-extensible,omitempty"`
@@ -211,6 +224,9 @@ func (b *bundleIndex) addDoc(doc *schemaDoc) {
 	}
 	cleanRel := path.Clean(strings.TrimPrefix(filepath.ToSlash(doc.relPath), "./"))
 	b.byID[cleanRel] = doc
+	if stripped, ok := strings.CutPrefix(cleanRel, "schemas/"); ok {
+		b.byID[stripped] = doc
+	}
 	base := path.Base(cleanRel)
 	if _, exists := b.byID[base]; !exists {
 		b.byID[base] = doc
@@ -218,6 +234,7 @@ func (b *bundleIndex) addDoc(doc *schemaDoc) {
 	if doc.stem != "" {
 		b.byID[doc.stem] = doc
 		b.byID[doc.stem+".schema.json"] = doc
+		b.byID[doc.stem+".json"] = doc
 	}
 }
 
@@ -271,24 +288,49 @@ func (b *bundleIndex) resolveRefTarget(from *schemaDoc, ref string) (string, *sc
 		return name, targetDoc.root, targetDoc, nil
 	}
 	if defName, ok := strings.CutPrefix(frag, "/$defs/"); ok && defName != "" {
-		defNode, exists := targetDoc.root.Defs[defName]
+		unescaped := unescapePointerSegment(defName)
+		defNode, exists := targetDoc.root.Defs[unescaped]
 		if !exists {
-			return "", nil, nil, fmt.Errorf("missing $defs/%s in %s for $ref %q", defName, targetDoc.relPath, ref)
+			return "", nil, nil, fmt.Errorf("missing $defs/%s in %s for $ref %q", unescaped, targetDoc.relPath, ref)
 		}
-		return defName, defNode, targetDoc, nil
+		return unescaped, defNode, targetDoc, nil
 	}
 	return "", nil, nil, fmt.Errorf("unsupported $ref pointer %q", ref)
 }
 
+func unescapePointerSegment(seg string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(seg, "~1", "/"), "~0", "~")
+}
+
+func isObjectSchemaNode(n *schemaNode) bool {
+	if n == nil {
+		return false
+	}
+	return n.Type.primary() == "object" || len(n.Properties.order) > 0 || len(n.AllOf) > 0
+}
+
+func schemaStemFromRelPath(relPath string) string {
+	rel := strings.TrimPrefix(filepath.ToSlash(relPath), "schemas/")
+	if strings.HasSuffix(rel, ".schema.json") {
+		return strings.TrimSuffix(rel, ".schema.json")
+	}
+	return strings.TrimSuffix(rel, ".json")
+}
+
 func rootTypeName(doc *schemaDoc) string {
 	if doc.root != nil && strings.TrimSpace(doc.root.Title) != "" {
-		title := strings.TrimSpace(doc.root.Title)
-		if !strings.ContainsAny(title, " \t/-.") {
-			return title
-		}
-		return goIdentifier(strings.NewReplacer(" ", "_", "-", "_", ".", "_").Replace(title))
+		return goTypeNameFromTitle(doc.root.Title)
 	}
-	return goIdentifier(strings.NewReplacer("-", "_", "/", "_").Replace(doc.stem))
+	base := path.Base(doc.stem)
+	return goIdentifier(strings.NewReplacer("-", "_", "/", "_").Replace(base))
+}
+
+func goTypeNameFromTitle(rawTitle string) string {
+	title := strings.TrimSpace(rawTitle)
+	if !strings.ContainsAny(title, " \t/-.") {
+		return title
+	}
+	return goIdentifier(strings.NewReplacer(" ", "_", "-", "_", ".", "_", "/", "_").Replace(title))
 }
 
 func normalizeRefURI(raw string) string {
@@ -367,17 +409,18 @@ func GenerateWithOverlay(specDir, specRoot, overlayPath, outDir string) error {
 
 	schemaPaths := make([]string, 0, len(lock.Files))
 	for _, relPath := range slices.Sorted(maps.Keys(lock.Files)) {
-		if strings.HasPrefix(relPath, "schemas/") && strings.HasSuffix(relPath, ".schema.json") {
+		if strings.HasPrefix(relPath, "schemas/") && strings.HasSuffix(relPath, ".json") {
 			schemaPaths = append(schemaPaths, relPath)
 		}
 	}
 	if len(schemaPaths) == 0 {
-		return errors.New("lock.json contains no schemas/*.schema.json entries")
+		return errors.New("lock.json contains no schemas/*.json entries")
 	}
 
 	bundle := &bundleIndex{
-		byID: make(map[string]*schemaDoc, len(schemaPaths)*3),
+		byID: make(map[string]*schemaDoc, len(schemaPaths)*4),
 	}
+	rawSchemas := make(map[string][]byte, len(schemaPaths))
 	schemaStems := make([]string, 0, len(schemaPaths))
 
 	for _, relPath := range schemaPaths {
@@ -399,7 +442,8 @@ func GenerateWithOverlay(specDir, specRoot, overlayPath, outDir string) error {
 			return fmt.Errorf("parsing %s: %w", relPath, err)
 		}
 
-		stem := strings.TrimSuffix(filepath.Base(relPath), ".schema.json")
+		stem := schemaStemFromRelPath(relPath)
+		rawSchemas[stem] = raw
 		schemaStems = append(schemaStems, stem)
 		doc := &schemaDoc{
 			relPath: relPath,
@@ -476,6 +520,10 @@ func GenerateWithOverlay(specDir, specRoot, overlayPath, outDir string) error {
 		resolvedDefs[defName] = &cp
 	}
 
+	if err := generateDirectionalTypes(bundle, rawSchemas, overlay, resolvedDefs); err != nil {
+		return err
+	}
+
 	if err := os.MkdirAll(outDir, 0o750); err != nil {
 		return fmt.Errorf("creating out dir: %w", err)
 	}
@@ -483,7 +531,7 @@ func GenerateWithOverlay(specDir, specRoot, overlayPath, outDir string) error {
 	filesMap := make(map[string][]*defRecord)
 	for _, defName := range slices.Sorted(maps.Keys(resolvedDefs)) {
 		rec := resolvedDefs[defName]
-		owner := chooseOwnerFile(rec, schemaStems)
+		owner := sanitizeFileBase(chooseOwnerFile(rec, schemaStems))
 		filesMap[owner] = append(filesMap[owner], rec)
 	}
 
@@ -723,9 +771,20 @@ func normalizeExternalRefs(bundle *bundleIndex, doc *schemaDoc, n *schemaNode) e
 		return nil
 	}
 	if n.Ref != "" {
-		name, _, _, err := bundle.resolveRefTarget(doc, n.Ref)
+		name, targetNode, targetDoc, err := bundle.resolveRefTarget(doc, n.Ref)
 		if err != nil {
 			return err
+		}
+		if targetNode != nil && !isObjectSchemaNode(targetNode) && targetNode.Ref == "" {
+			inlined := cloneNode(targetNode)
+			if err := normalizeExternalRefs(bundle, targetDoc, inlined); err != nil {
+				return err
+			}
+			inlined.GoType = cmp.Or(n.GoType, inlined.GoType)
+			inlined.GoPointer = n.GoPointer || inlined.GoPointer
+			inlined.Description = cmp.Or(n.Description, inlined.Description)
+			*n = *inlined
+			return nil
 		}
 		n.Ref = "#/$defs/" + name
 	}
@@ -765,6 +824,14 @@ func normalizeExternalRefs(bundle *bundleIndex, doc *schemaDoc, n *schemaNode) e
 		}
 	}
 	return nil
+}
+
+func sanitizeFileBase(owner string) string {
+	clean := strings.NewReplacer("/", "_", "-", "_").Replace(strings.TrimSpace(owner))
+	if clean == "" {
+		return "common"
+	}
+	return clean
 }
 
 func chooseOwnerFile(rec *defRecord, stems []string) string {
