@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +24,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 	"github.com/abcubed3/ucp-ap2-go/examples/agent"
 	"github.com/abcubed3/ucp-ap2-go/examples/merchant"
 	"github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
@@ -953,4 +956,361 @@ func sumInt64(dps []metricdata.DataPoint[int64]) int64 {
 		total += dp.Value
 	}
 	return total
+}
+
+func TestEndToEndTLSPEMHandoff(t *testing.T) {
+	t.Parallel()
+
+	userPriv, userJWK, err := merchant.DemoUserKey()
+	if err != nil {
+		t.Fatalf("DemoUserKey: %v", err)
+	}
+
+	ln, merchantBase, leafCert, err := merchant.ListenLoopback(t.Context(), "127.0.0.1:0", true)
+	if err != nil {
+		t.Fatalf("ListenLoopback(tls=true): %v", err)
+	}
+	if leafCert == nil {
+		t.Fatal("expected non-nil leaf certificate when TLS is enabled")
+	}
+
+	certPath, err := merchant.WriteCertPEM(filepath.Join(t.TempDir(), "merchant.pem"), leafCert)
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("WriteCertPEM: %v", err)
+	}
+
+	mSrv, err := merchant.NewServer(
+		merchant.WithBaseURL(merchantBase),
+		merchant.WithUserPublicKey(userJWK),
+		merchant.WithAllowInsecureLoopback(true),
+		merchant.WithRequireSignatures(true),
+	)
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("merchant.NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = mSrv.Close() })
+
+	httpSrv := &http.Server{Handler: mSrv, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = httpSrv.Serve(ln) }()
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+	})
+
+	// Without trusting the PEM cert, HTTPS discovery must fail certificate verification.
+	untrustedFetcher := discovery.NewFetcher(discovery.WithAllowInsecureLoopback(true))
+	if _, err := untrustedFetcher.FetchProfile(t.Context(), merchantBase); err == nil {
+		t.Fatalf("expected untrusted HTTPS discovery against %s to fail", merchantBase)
+	}
+
+	// Loading the exported PEM via NewTLSHTTPClientFromPEM enables full TLS 1.2+ verification
+	// while keeping loopback dial controls active.
+	tlsClient, err := merchant.NewTLSHTTPClientFromPEM(certPath)
+	if err != nil {
+		t.Fatalf("NewTLSHTTPClientFromPEM: %v", err)
+	}
+
+	lc := net.ListenConfig{}
+	agentLn, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen agent: %v", err)
+	}
+	agentURL := "http://" + agentLn.Addr().String()
+
+	runner, err := agent.NewRunner(
+		agent.WithBaseURL(agentURL),
+		agent.WithAllowInsecureLoopback(true),
+		agent.WithHTTPClient(tlsClient),
+	)
+	if err != nil {
+		_ = agentLn.Close()
+		t.Fatalf("agent.NewRunner: %v", err)
+	}
+	agentHTTP := &http.Server{Handler: runner, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = agentHTTP.Serve(agentLn) }()
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = agentHTTP.Shutdown(shutdownCtx)
+	})
+
+	now := time.Now().UTC()
+	delegated, err := agent.DelegateOpenMandates(userPriv, runner.AP2PublicJWK(), agent.DelegationRequest{
+		Issuer:             "did:web:buyer.example",
+		Subject:            "agent:tls-pem-e2e",
+		PayerID:            "usr_alice_01",
+		MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+		AllowedMerchants:   []string{merchantBase},
+		AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
+		AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
+		IssuedAt:           now.Unix(),
+		NotBefore:          now.Unix(),
+		ExpiresAt:          now.Add(1 * time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("DelegateOpenMandates: %v", err)
+	}
+
+	for _, kind := range []transport.TransportKind{transport.TransportREST, transport.TransportMCP} {
+		res, err := runner.RunAutonomousCheckout(t.Context(), agent.CheckoutConfig{
+			MerchantURL:     merchantBase,
+			MerchantID:      merchantBase,
+			Transport:       kind,
+			OpenCheckoutVDC: delegated.OpenCheckoutVDC,
+			OpenPaymentVDC:  delegated.OpenPaymentVDC,
+			ItemID:          "sku_espresso",
+			Quantity:        2,
+			DiscountCodes:   []string{"SAVE10"},
+		})
+		if err != nil {
+			t.Fatalf("RunAutonomousCheckout(%s) over TLS PEM: %v", kind, err)
+		}
+		if res.CompletedCheckout.Status != "completed" || res.VerifiedReceipts.Checkout == nil || res.VerifiedReceipts.Payment == nil {
+			t.Fatalf("unexpected TLS checkout result(%s): %+v", kind, res.CompletedCheckout)
+		}
+	}
+	if err := mSrv.FlushWebhooks(t.Context()); err != nil {
+		t.Fatalf("FlushWebhooks: %v", err)
+	}
+	if got := len(runner.ReceivedWebhooks()); got != 2 {
+		t.Fatalf("expected 2 webhooks over TLS PEM handoff, got %d", got)
+	}
+}
+
+func TestEndToEndReverseProxyLoopback(t *testing.T) {
+	t.Parallel()
+
+	userPriv, userJWK, err := merchant.DemoUserKey()
+	if err != nil {
+		t.Fatalf("DemoUserKey: %v", err)
+	}
+
+	// Bind both listeners first so upstream merchant can advertise the proxy's public base URL.
+	upstreamLn, upstreamBase, _, err := merchant.ListenLoopback(t.Context(), "127.0.0.1:0", false)
+	if err != nil {
+		t.Fatalf("ListenLoopback(upstream): %v", err)
+	}
+	proxyLn, proxyBase, _, err := merchant.ListenLoopback(t.Context(), "127.0.0.1:0", false)
+	if err != nil {
+		_ = upstreamLn.Close()
+		t.Fatalf("ListenLoopback(proxy): %v", err)
+	}
+
+	mSrv, err := merchant.NewServer(
+		merchant.WithBaseURL(proxyBase),
+		merchant.WithUserPublicKey(userJWK),
+		merchant.WithAllowInsecureLoopback(true),
+		merchant.WithRequireSignatures(false),
+	)
+	if err != nil {
+		_ = upstreamLn.Close()
+		_ = proxyLn.Close()
+		t.Fatalf("merchant.NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = mSrv.Close() })
+
+	upstreamHTTP := &http.Server{Handler: mSrv, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = upstreamHTTP.Serve(upstreamLn) }()
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = upstreamHTTP.Shutdown(shutdownCtx)
+	})
+
+	proxyPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(proxy): %v", err)
+	}
+	proxySigner, err := vdc.NewCachedPublicKeySigner(proxyPriv)
+	if err != nil {
+		t.Fatalf("NewCachedPublicKeySigner: %v", err)
+	}
+	proxyJWK, err := signing.ECDSAPublicKeyToJWK("proxy-k1", &proxyPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK: %v", err)
+	}
+	procPub, procPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(proc): %v", err)
+	}
+	procVDCJWK, err := vdc.JWKFromPublicKey(procPub)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey(proc): %v", err)
+	}
+	procVDCJWK.Kid = "proxy-proc-k1"
+	procVDCJWK.Use = "sig"
+	procSigningKey, err := ap2bridge.JWKToSigningKey(procVDCJWK)
+	if err != nil {
+		t.Fatalf("JWKToSigningKey: %v", err)
+	}
+
+	pFetcher := discovery.NewFetcher(discovery.WithAllowInsecureLoopback(true))
+	proxyProf := discovery.CloneProfile(mSrv.Profile())
+	proxyProf.SigningKeys = append(proxyProf.SigningKeys, proxyJWK, procSigningKey)
+
+	sessionStore := transport.NewMemoryCheckoutSessionStore(0, 0, nil)
+	idemStore := transport.NewMemoryIdempotencyStore(0, nil)
+	redemptionGuard := ap2bridge.NewRedemptionGuard()
+	mcpSessionStore := mcp.NewMemorySessionStore(0, nil)
+
+	wrapperOpts := []transport.WrapperOption{
+		transport.WithServerProfiles(proxyProf),
+		transport.WithMerchantURL(proxyBase),
+		transport.WithProfileFetcher(pFetcher),
+		transport.WithCheckoutSessionStore(sessionStore),
+		transport.WithIdempotencyStore(idemStore),
+		transport.WithAllowInsecureLoopback(true),
+	}
+	ap2Cfg := ap2bridge.CheckoutMiddlewareConfig{
+		MerchantSigner:       proxySigner,
+		MerchantKeyID:        "proxy-k1",
+		ExpectedMerchantID:   proxyBase,
+		ExpectedAudience:     proxyBase,
+		TenantID:             proxyBase,
+		CheckoutSessionStore: sessionStore,
+		RedemptionStore:      redemptionGuard,
+		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+			return userJWK, nil, nil
+		},
+		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *verify.VerifiedSummary) (string, string, error) {
+			var completed schema.Checkout
+			if err := json.Unmarshal(rawCompleted, &completed); err != nil {
+				return "", "", err
+			}
+			if completed.Order == nil {
+				return "", "", nil
+			}
+			nowUnix := time.Now().UTC().Unix()
+			chkRcpt, err := receipt.SignCheckoutReceipt(proxySigner, receipt.CheckoutReceipt{
+				ReceiptID:           "rcpt_chk_" + completed.Order.ID,
+				OrderID:             completed.Order.ID,
+				MerchantID:          proxyBase,
+				CheckoutMandateHash: summary.CheckoutMandateHash,
+				Total:               summary.Total,
+				IssuedAt:            nowUnix,
+			}, receipt.WithKeyID("proxy-k1"))
+			if err != nil {
+				return "", "", err
+			}
+			payRcpt, err := receipt.SignPaymentReceipt(procPriv, receipt.PaymentReceipt{
+				ReceiptID:           "rcpt_pay_" + completed.Order.ID,
+				TransactionID:       "txn_" + completed.Order.ID,
+				ProcessorID:         "proc.reverse-proxy.example",
+				PaymentMandateHash:  summary.PaymentMandateHash,
+				CheckoutReceiptHash: receipt.DigestReceipt(chkRcpt),
+				Amount:              summary.Amount,
+				Status:              receipt.StatusCaptured,
+				IssuedAt:            nowUnix,
+			}, receipt.WithKeyID("proxy-proc-k1"))
+			return chkRcpt, payRcpt, err
+		},
+	}
+
+	restProxy, err := proxy.NewRESTProxyHandler(
+		upstreamBase+"/ucp",
+		proxy.WithBasePath("/ucp"),
+		proxy.WithAllowInsecureLoopback(true),
+		proxy.WithRequireSignatures(true),
+		proxy.WithWrapperOptions(wrapperOpts...),
+		proxy.WithAP2Config(ap2Cfg),
+	)
+	if err != nil {
+		t.Fatalf("NewRESTProxyHandler: %v", err)
+	}
+	mcpProxy, err := proxy.NewMCPProxyHandler(
+		upstreamBase+"/mcp",
+		proxy.WithAllowInsecureLoopback(true),
+		proxy.WithRequireSignatures(true),
+		proxy.WithMCPSessionStore(mcpSessionStore),
+		proxy.WithWrapperOptions(wrapperOpts...),
+		proxy.WithAP2Config(ap2Cfg),
+	)
+	if err != nil {
+		t.Fatalf("NewMCPProxyHandler: %v", err)
+	}
+
+	pMux := http.NewServeMux()
+	pMux.HandleFunc("GET /.well-known/ucp", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "max-age=60")
+		_ = json.NewEncoder(w).Encode(proxyProf)
+	})
+	pMux.Handle("/ucp/", restProxy)
+	pMux.Handle("/mcp", mcpProxy)
+
+	proxyHTTP := &http.Server{Handler: pMux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = proxyHTTP.Serve(proxyLn) }()
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = proxyHTTP.Shutdown(shutdownCtx)
+	})
+
+	lc := net.ListenConfig{}
+	agentLn, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen agent: %v", err)
+	}
+	agentURL := "http://" + agentLn.Addr().String()
+
+	runner, err := agent.NewRunner(
+		agent.WithBaseURL(agentURL),
+		agent.WithAllowInsecureLoopback(true),
+	)
+	if err != nil {
+		_ = agentLn.Close()
+		t.Fatalf("agent.NewRunner: %v", err)
+	}
+	agentHTTP := &http.Server{Handler: runner, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = agentHTTP.Serve(agentLn) }()
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = agentHTTP.Shutdown(shutdownCtx)
+	})
+
+	now := time.Now().UTC()
+	delegated, err := agent.DelegateOpenMandates(userPriv, runner.AP2PublicJWK(), agent.DelegationRequest{
+		Issuer:             "did:web:buyer.example",
+		Subject:            "agent:reverse-proxy-loopback-e2e",
+		PayerID:            "usr_alice_01",
+		MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+		AllowedMerchants:   []string{proxyBase},
+		AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
+		AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
+		IssuedAt:           now.Unix(),
+		NotBefore:          now.Unix(),
+		ExpiresAt:          now.Add(1 * time.Hour).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("DelegateOpenMandates: %v", err)
+	}
+
+	for _, kind := range []transport.TransportKind{transport.TransportREST, transport.TransportMCP} {
+		res, err := runner.RunAutonomousCheckout(t.Context(), agent.CheckoutConfig{
+			MerchantURL:     proxyBase,
+			MerchantID:      proxyBase,
+			Transport:       kind,
+			OpenCheckoutVDC: delegated.OpenCheckoutVDC,
+			OpenPaymentVDC:  delegated.OpenPaymentVDC,
+			ItemID:          "sku_espresso",
+			Quantity:        2,
+			DiscountCodes:   []string{"SAVE10"},
+		})
+		if err != nil {
+			t.Fatalf("RunAutonomousCheckout(%s) via loopback reverse proxy: %v", kind, err)
+		}
+		if res.CompletedCheckout.Status != "completed" || res.VerifiedReceipts.Checkout == nil || res.VerifiedReceipts.Payment == nil {
+			t.Fatalf("unexpected reverse-proxy checkout result(%s): %+v", kind, res.CompletedCheckout)
+		}
+	}
+	if err := mSrv.FlushWebhooks(t.Context()); err != nil {
+		t.Fatalf("FlushWebhooks: %v", err)
+	}
+	if got := len(runner.ReceivedWebhooks()); got != 2 {
+		t.Fatalf("expected 2 webhooks via loopback reverse proxy, got %d", got)
+	}
 }

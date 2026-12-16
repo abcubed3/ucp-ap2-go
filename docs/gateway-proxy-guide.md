@@ -13,6 +13,25 @@ Use `ucp/transport/proxy` when your merchant backend is written in **Python, Nod
 
 ---
 
+## Try the runnable gateway example
+
+To test a full UCP + AP2 reverse-proxy gateway locally with zero boilerplate, run `examples/ucp-reverse-proxy` in front of `examples/ucp-merchant-server -require-sigs=false`:
+
+```sh
+# Terminal 1 — upstream REST + MCP backend (signatures handled by the proxy)
+(cd examples && go run ./ucp-merchant-server -addr 127.0.0.1:8080 -base-url http://127.0.0.1:8081 -require-sigs=false)
+
+# Terminal 2 — UCP + AP2 reverse-proxy gateway (serves /.well-known/ucp, /ucp/*, /mcp)
+(cd examples && go run ./ucp-reverse-proxy -addr 127.0.0.1:8081 -upstream http://127.0.0.1:8080)
+
+# Terminal 3 — autonomous AP2 shopping agent targeting the gateway
+(cd examples && go run ./ucp-agent-checkout -merchant http://127.0.0.1:8081)
+```
+
+To terminate ephemeral localhost TLS on the gateway, pass `-tls -tls-cert-out /tmp/ucp-proxy.pem` to `ucp-reverse-proxy` (and `-base-url https://127.0.0.1:8081` to the upstream merchant), then target it with `ucp-agent-checkout -merchant https://127.0.0.1:8081 -ca-cert /tmp/ucp-proxy.pem`.
+
+---
+
 ## Step 1: Proxy a REST backend
 
 Point `proxy.NewRESTProxyHandler` at your upstream backend URL:

@@ -246,21 +246,26 @@ func AssertOutcomesEqual(t *testing.T, a, b ConformanceOutcome) {
 }
 
 // RunLiveSmoke performs a live /.well-known/ucp discovery and transport binding
-// verification smoke check against baseURL.
+// verification smoke check against baseURL. By default, plain HTTP URLs are
+// rejected with [discovery.ErrInsecureScheme] unless the caller explicitly
+// passes [discovery.WithAllowInsecureLoopback](true) for local loopback targets.
 func RunLiveSmoke(ctx context.Context, baseURL string, opts ...discovery.Option) error {
-	if _, err := discovery.ValidateHTTPSURL(baseURL); err != nil {
-		return fmt.Errorf("live smoke: invalid URL: %w", err)
-	}
 	fetcher := discovery.NewFetcher(opts...)
 	prof, err := fetcher.FetchProfile(ctx, baseURL)
 	if err != nil {
 		return fmt.Errorf("live smoke: discovery failed: %w", err)
 	}
-	if err := discovery.VerifyProfileAuthorities(prof); err != nil {
-		return fmt.Errorf("live smoke: authority verification failed: %w", err)
+	// FetchProfile already enforced caller discovery.Option URL and authority
+	// rules (including WithAllowInsecureLoopback), so a plain HTTP baseURL can
+	// only reach this point when loopback HTTP was explicitly enabled.
+	urlOpts := discovery.URLValidationOptions{
+		AllowInsecureLoopback: strings.HasPrefix(strings.ToLower(strings.TrimSpace(baseURL)), "http://"),
 	}
-	transports := transport.SupportedTransports(prof, transport.DefaultShoppingService)
-	if len(transports) == 0 {
+	bindings, err := transport.DiscoverServiceBindingsWithOptions(prof, transport.DefaultShoppingService, urlOpts)
+	if err != nil {
+		return fmt.Errorf("live smoke: transport binding verification failed: %w", err)
+	}
+	if len(bindings) == 0 {
 		return fmt.Errorf("live smoke: no supported UCP shopping transports declared")
 	}
 	return nil

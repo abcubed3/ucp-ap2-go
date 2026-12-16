@@ -44,6 +44,7 @@ func run(ctx context.Context) error {
 	var (
 		merchantFlag   = flag.String("merchant", "http://"+merchant.DefaultLoopbackAddr, "Target merchant base URL")
 		merchantIDFlag = flag.String("merchant-id", "", "Expected AP2 merchant ID (defaults to -merchant)")
+		caCertFlag     = flag.String("ca-cert", "", "Path to PEM CA/server certificate to trust for HTTPS merchant endpoints")
 		listenFlag     = flag.String("listen", "127.0.0.1:0", "Local loopback listen address for agent profile & webhook receiver")
 		transportFlag  = flag.String("transport", "both", "Transport to execute: rest, mcp, or both")
 		webhookWait    = flag.Duration("webhook-wait", 5*time.Second, "Bounded wait duration for inbound order.created webhooks")
@@ -110,12 +111,22 @@ func run(ctx context.Context) error {
 		return discNow
 	}
 
-	runner, err := agent.NewRunner(
+	runnerOpts := []agent.Option{
 		agent.WithBaseURL(agentURL),
 		agent.WithAllowInsecureLoopback(true),
 		agent.WithUCPHook(ucpHook),
 		agent.WithDiscoveryClock(discClock),
-	)
+	}
+	if caCertPath := strings.TrimSpace(*caCertFlag); caCertPath != "" {
+		tlsClient, tlsErr := merchant.NewTLSHTTPClientFromPEM(caCertPath)
+		if tlsErr != nil {
+			_ = ln.Close()
+			return fmt.Errorf("loading -ca-cert: %w", tlsErr)
+		}
+		runnerOpts = append(runnerOpts, agent.WithHTTPClient(tlsClient))
+	}
+
+	runner, err := agent.NewRunner(runnerOpts...)
 	if err != nil {
 		_ = ln.Close()
 		return err

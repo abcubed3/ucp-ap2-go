@@ -10,10 +10,15 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"math/big"
 	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
@@ -132,4 +137,106 @@ func NewCertPoolClient(certs ...*x509.Certificate) (*x509.CertPool, error) {
 		return nil, errors.New("merchant: at least one certificate is required")
 	}
 	return pool, nil
+}
+
+// WriteCertPEM writes cert as a PEM-encoded CERTIFICATE file to path. When path
+// is empty, a temporary file is created in the OS temp directory and its path
+// is returned.
+func WriteCertPEM(path string, cert *x509.Certificate) (string, error) {
+	if cert == nil {
+		return "", errors.New("merchant: certificate is required")
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: cert.Raw,
+	})
+	if len(pemBytes) == 0 {
+		return "", errors.New("merchant: failed to PEM-encode certificate")
+	}
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		f, err := os.CreateTemp("", "ucp-tls-cert-*.pem")
+		if err != nil {
+			return "", fmt.Errorf("merchant: creating temp TLS cert file: %w", err)
+		}
+		tmpPath := f.Name()
+		if _, err := f.Write(pemBytes); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmpPath) // #nosec G703 -- removing temp file created by os.CreateTemp
+			return "", fmt.Errorf("merchant: writing temp TLS cert file: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(tmpPath) // #nosec G703 -- removing temp file created by os.CreateTemp
+			return "", fmt.Errorf("merchant: closing temp TLS cert file: %w", err)
+		}
+		return tmpPath, nil
+	}
+	cleanPath := filepath.Clean(trimmed)
+	if err := os.WriteFile(cleanPath, pemBytes, 0o600); err != nil { // #nosec G304,G703 -- example CLI writes user-configured TLS cert path
+		return "", fmt.Errorf("merchant: writing TLS cert to %q: %w", cleanPath, err)
+	}
+	return cleanPath, nil
+}
+
+// LoadCertPEM reads and parses one or more PEM-encoded X.509 certificates from path.
+func LoadCertPEM(path string) ([]*x509.Certificate, error) {
+	cleanPath := filepath.Clean(strings.TrimSpace(path))
+	if cleanPath == "" || cleanPath == "." {
+		return nil, errors.New("merchant: PEM certificate path is required")
+	}
+	raw, err := os.ReadFile(cleanPath) // #nosec G304,G703 -- example CLI reads user-configured CA cert path
+	if err != nil {
+		return nil, fmt.Errorf("merchant: reading TLS cert %q: %w", cleanPath, err)
+	}
+	var certs []*x509.Certificate
+	rest := raw
+	for {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			break
+		}
+		if blk.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("merchant: parsing certificate in %q: %w", cleanPath, err)
+		}
+		certs = append(certs, cert)
+	}
+	if len(certs) == 0 {
+		return nil, fmt.Errorf("merchant: no PEM CERTIFICATE blocks found in %q", cleanPath)
+	}
+	return certs, nil
+}
+
+// NewTLSHTTPClient returns an *http.Client trusting certs (plus system roots)
+// with TLS 1.2+ enforced. Its Transport leaves DialContext nil so UCP clients
+// (discovery.Fetcher, rest.Client, mcp.Client) keep SSRF and loopback dial
+// controls active when cloning the transport.
+func NewTLSHTTPClient(certs ...*x509.Certificate) (*http.Client, error) {
+	pool, err := NewCertPoolClient(certs...)
+	if err != nil {
+		return nil, err
+	}
+	return &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    pool,
+				MinVersion: tls.VersionTLS12,
+			},
+			ForceAttemptHTTP2: true,
+		},
+	}, nil
+}
+
+// NewTLSHTTPClientFromPEM loads PEM certificates from path and constructs an
+// *http.Client via [NewTLSHTTPClient].
+func NewTLSHTTPClientFromPEM(path string) (*http.Client, error) {
+	certs, err := LoadCertPEM(path)
+	if err != nil {
+		return nil, err
+	}
+	return NewTLSHTTPClient(certs...)
 }
