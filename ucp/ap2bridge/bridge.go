@@ -2028,19 +2028,9 @@ func (w *wrappedCheckoutService) signAndSaveCheckout(ctx context.Context, chk *s
 	if chk.UCP == nil && session != nil {
 		chk.UCP = session.ToUCPMeta(chk.ID)
 	}
-	terms := paymentTermsFromBlock(chk.Payment)
-	resolvedTerms, err := payment.ResolvePaymentTerms(chk.Totals, terms, chk.Currency)
+	meta, err := checkoutSaveMeta(chk)
 	if err != nil {
-		return MapVerificationError(fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err))
-	}
-	meta := sessionSaveMeta{
-		totalAmount:      resolvedTerms.FullTotal,
-		authorizedAmount: resolvedTerms.AuthorizedAmount,
-		paymentTerms:     terms,
-		hasTotalAmount:   true,
-		hasPaymentTerms:  true,
-		lineItemSKUs:     extractLineItemSKUsFromSchema(chk.LineItems),
-		hasLineItemSKUs:  true,
+		return err
 	}
 	if w.state.cachedSigner != nil {
 		_, digest, err := signCheckoutWithDigest(w.state.cachedSigner, chk, WithKeyID(w.state.cfg.MerchantKeyID))
@@ -2059,6 +2049,78 @@ func (w *wrappedCheckoutService) signAndSaveCheckout(ctx context.Context, chk *s
 		chk.SetWireJSON(raw)
 	}
 	return w.state.saveSession(ctx, chk.ID, raw, chk.Status, chk.Currency, chk.ExpiresAt, session, meta)
+}
+
+// checkoutSaveMeta derives the session-record financial and SKU metadata from
+// the canonical typed checkout.
+func checkoutSaveMeta(chk *schema.Checkout) (sessionSaveMeta, error) {
+	terms := paymentTermsFromBlock(chk.Payment)
+	resolvedTerms, err := payment.ResolvePaymentTerms(chk.Totals, terms, chk.Currency)
+	if err != nil {
+		return sessionSaveMeta{}, MapVerificationError(fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err))
+	}
+	return sessionSaveMeta{
+		totalAmount:      resolvedTerms.FullTotal,
+		authorizedAmount: resolvedTerms.AuthorizedAmount,
+		paymentTerms:     terms,
+		hasTotalAmount:   true,
+		hasPaymentTerms:  true,
+		lineItemSKUs:     extractLineItemSKUsFromSchema(chk.LineItems),
+		hasLineItemSKUs:  true,
+	}, nil
+}
+
+var _ transport.CheckoutWireFinalizer = (*wrappedCheckoutService)(nil)
+
+// FinalizeCheckoutWire implements [transport.CheckoutWireFinalizer]. When the
+// typed transport adapter down-converts an AP2 checkout to a non-canonical wire
+// version (e.g. via transport.WithLegacyCodecs), the detached
+// ap2.merchant_authorization signed inside the service call covers the
+// canonical encoding rather than the bytes actually served. This hook re-signs
+// JCS(raw without "ap2") over the exact versioned wire JSON and replaces the
+// stored session CheckoutHash with that digest so completion verification
+// binds to what the agent saw.
+func (w *wrappedCheckoutService) FinalizeCheckoutWire(ctx context.Context, op, specVersion string, chk *schema.Checkout, raw []byte, session *negotiate.NegotiatedSession) ([]byte, error) {
+	if specVersion == "" || specVersion == schema.SpecVersion || chk == nil || len(raw) == 0 {
+		return raw, nil
+	}
+	switch op {
+	case transport.OpCreateCheckout, transport.OpGetCheckout, transport.OpUpdateCheckout:
+	default:
+		// Complete/cancel responses are not re-signed by signAndSaveCheckout.
+		return raw, nil
+	}
+	if session == nil {
+		session = sessionFromCtx(ctx)
+	}
+	if !isAP2Session(session) {
+		return raw, nil
+	}
+	meta, err := checkoutSaveMeta(chk)
+	if err != nil {
+		return nil, err
+	}
+	out := raw
+	if w.state.cachedSigner != nil {
+		signed, sig, digest, err := signCheckoutRawWithDigest(w.state.cachedSigner, raw, nil, false, WithKeyID(w.state.cfg.MerchantKeyID))
+		if err != nil {
+			return nil, MapVerificationError(err)
+		}
+		var block AP2CheckoutBlock
+		if existing, ok, err := ExtractAP2Block(chk); err == nil && ok {
+			block = *existing
+		}
+		block.MerchantAuthorization = sig
+		if err := schema.EncodeExtension(&chk.Extensions, AP2BlockKey, block); err != nil {
+			return nil, err
+		}
+		out = signed
+		meta.digest = digest
+	}
+	if err := w.state.saveSession(ctx, chk.ID, out, chk.Status, chk.Currency, chk.ExpiresAt, session, meta); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // WrapEnvelopeHandler wraps a raw [transport.EnvelopeHandler] (such as a proxy

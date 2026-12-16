@@ -206,6 +206,21 @@ type CheckoutService interface {
 	CancelCheckout(ctx context.Context, id string) (*schema.Checkout, error)
 }
 
+// CheckoutWireFinalizer is an optional interface a [CheckoutService] may
+// implement to post-process the exact versioned wire JSON of a checkout after
+// the typed adapter has encoded it with a non-canonical [schema.VersionCodec]
+// (for example a legacy "2026-01-11" down-conversion registered via
+// [WithLegacyCodecs]).
+//
+// The typed adapter invokes FinalizeCheckoutWire only when specVersion differs
+// from [schema.SpecVersion]; raw holds the down-converted bytes that will be
+// served to the caller and the returned bytes replace them. ap2bridge uses this
+// hook to re-sign ap2.merchant_authorization over (and record the session
+// digest of) the exact legacy wire JSON rather than the canonical encoding.
+type CheckoutWireFinalizer interface {
+	FinalizeCheckoutWire(ctx context.Context, op, specVersion string, chk *schema.Checkout, raw []byte, session *negotiate.NegotiatedSession) ([]byte, error)
+}
+
 // OrderService defines the server-side UCP order management capability handlers.
 type OrderService interface {
 	GetOrder(ctx context.Context, id string) (*schema.Order, error)

@@ -1149,15 +1149,70 @@ func (mp *mcpProxy) HandleEnvelope(ctx context.Context, env *transport.Operation
 	}
 
 	targetURL := joinMCPUpstreamURL(mp.p.upstream, mp.targetPath, inbound.URL.RawQuery)
-	outBody := injectRPCParamsMetaTrace(ctx, mp.p.hook, sseState.rawRPCBody)
-	outReq, err := buildUpstreamRequest(ctx, targetURL, inbound, outBody, env, mp.p.hook, mp.p.cfg)
+
+	// Legacy wire versions (proxy.WithLegacyCodecs): translate tool arguments
+	// to the canonical upstream version and down-convert results below, before
+	// any AP2 wrapper hashes the response.
+	rawCodec := mp.p.rawCodecFor(env.SpecVersion)
+	rpcBody := sseState.rawRPCBody
+	outEnv := env
+	if rawCodec != nil {
+		translated, tErr := translateMCPToolCallToCanonical(rawCodec, env.Operation, rpcBody)
+		if tErr != nil {
+			return nil, fmt.Errorf("%w: translating %s request: %w", transport.ErrInvalidRequest, env.SpecVersion, tErr)
+		}
+		rpcBody = translated
+		cpEnv := *env
+		cpEnv.SpecVersion = schema.SpecVersion
+		outEnv = &cpEnv
+	}
+	outBody := injectRPCParamsMetaTrace(ctx, mp.p.hook, rpcBody)
+	outReq, err := buildUpstreamRequest(ctx, targetURL, inbound, outBody, outEnv, mp.p.hook, mp.p.cfg)
 	if err != nil {
 		return nil, transport.NewStatusError(http.StatusBadGateway, "upstream_request_error", err.Error(), err)
 	}
 	if !bytes.Equal(outBody, sseState.rawRPCBody) {
 		outReq.Header.Del("Content-Digest")
 	}
+	if rawCodec != nil {
+		if agentHdr := outReq.Header.Get("UCP-Agent"); agentHdr != "" {
+			if parsed, pErr := signing.ParseUCPAgentWithOptions(agentHdr, mp.p.allowLoopback); pErr == nil && parsed.Version != "" && parsed.Version != schema.SpecVersion {
+				if rewritten, fErr := signing.FormatUCPAgentWithOptions(parsed.Profile, schema.SpecVersion, mp.p.allowLoopback); fErr == nil {
+					outReq.Header.Set("UCP-Agent", rewritten)
+				}
+			}
+		}
+	}
 
+	res, err := mp.forwardToolCall(ctx, env, outReq, sseState)
+	if err != nil || rawCodec == nil || res == nil || res.Recoverable != nil || len(bytes.TrimSpace(res.RawBody)) == 0 {
+		return res, err
+	}
+	body := res.RawBody
+	if env.Session != nil {
+		if top, pErr := schema.ParseTopLevelEnvelope(body); pErr == nil {
+			if _, hasUCP := top["ucp"]; !hasUCP {
+				resID := cmp.Or(decodeJSONString(top["id"]), env.ResourceID)
+				if ucpBytes, mErr := json.Marshal(env.Session.ToUCPMeta(resID)); mErr == nil {
+					if spliced, sErr := schema.SpliceTopLevelFields(body, map[string]json.RawMessage{"ucp": ucpBytes}); sErr == nil {
+						body = spliced
+					}
+				}
+			}
+		}
+	}
+	downBody, downErr := rawCodec.DownconvertResponseJSON(env.Operation, body)
+	if downErr != nil {
+		return nil, fmt.Errorf("proxy: down-converting %s response: %w", env.SpecVersion, downErr)
+	}
+	res.RawBody = downBody
+	if res.Headers != nil {
+		clearInvalidatedHeaders(res.Headers)
+	}
+	return res, nil
+}
+
+func (mp *mcpProxy) forwardToolCall(ctx context.Context, env *transport.OperationEnvelope, outReq *http.Request, sseState *mcpSSEState) (*transport.RawCallResult, error) {
 	resp, err := mp.p.httpClient.Do(outReq) // #nosec G107,G704 -- URL validated by discovery and dialer guarded by SSRFDialControl
 	if err != nil {
 		return nil, transport.NewStatusError(http.StatusBadGateway, "upstream_error", err.Error(), err)
@@ -2238,6 +2293,98 @@ func injectRPCParamsMetaTrace(ctx context.Context, hook telemetry.Hook, rawBody 
 		return rawBody
 	}
 	return updatedBody
+}
+
+// translateMCPToolCallToCanonical rewrites a legacy-version MCP tools/call
+// JSON-RPC body so params.arguments carry the canonical upstream
+// ([schema.SpecVersion]) payload shape and arguments.meta["ucp-agent"].version
+// advertises the canonical version. Untouched JSON-RPC/params bytes are
+// preserved via top-level splicing.
+func translateMCPToolCallToCanonical(rc schema.RawVersionCodec, op string, rpcBody []byte) ([]byte, error) {
+	top, err := schema.ParseTopLevelEnvelope(rpcBody)
+	if err != nil {
+		return nil, err
+	}
+	rawParams, ok := top["params"]
+	if !ok {
+		return rpcBody, nil
+	}
+	paramsTop, err := schema.ParseTopLevelEnvelope(rawParams)
+	if err != nil {
+		return nil, err
+	}
+	rawArgs, ok := paramsTop["arguments"]
+	if !ok {
+		return rpcBody, nil
+	}
+	stripped, meta, err := mcp.ExtractArgumentsMeta(rawArgs)
+	if err != nil {
+		return nil, err
+	}
+	normalized, err := normalizeMCPToolArguments(rc, op, stripped)
+	if err != nil {
+		return nil, err
+	}
+	if meta != nil && meta.UCPAgent != nil && meta.UCPAgent.Version != "" {
+		meta.UCPAgent.Version = schema.SpecVersion
+	}
+	newArgs, err := mcp.InjectArgumentsMeta(normalized, meta)
+	if err != nil {
+		return nil, err
+	}
+	newParams, err := schema.SpliceTopLevelFields(rawParams, map[string]json.RawMessage{"arguments": newArgs})
+	if err != nil {
+		return nil, err
+	}
+	return schema.SpliceTopLevelFields(rpcBody, map[string]json.RawMessage{"params": newParams})
+}
+
+// normalizeMCPToolArguments normalizes the operation request body embedded in
+// MCP tool arguments (meta already stripped) from a legacy wire version to the
+// canonical version. ID-only tools are returned unchanged; tools that wrap the
+// body under a nested key ({"id","checkout"}, {"id","order"}, ...) have only
+// the nested body normalized.
+func normalizeMCPToolArguments(rc schema.RawVersionCodec, op string, args json.RawMessage) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(args)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return args, nil
+	}
+	var nestedKeys []string
+	switch op {
+	case transport.OpLookupCatalogItem,
+		transport.OpLookupLocation,
+		transport.OpGetCart,
+		transport.OpCancelCart,
+		transport.OpGetCheckout,
+		transport.OpCancelCheckout,
+		transport.OpGetOrder,
+		transport.OpCancelOrder:
+		return args, nil
+	case transport.OpUpdateCart, transport.OpUpdateCheckout, transport.OpCompleteCheckout:
+		nestedKeys = []string{"cart", "checkout", "request"}
+	case transport.OpUpdateOrder:
+		nestedKeys = []string{"order", "request"}
+	}
+	if len(nestedKeys) > 0 {
+		argTop, err := schema.ParseTopLevelEnvelope(trimmed)
+		if err != nil {
+			return nil, err
+		}
+		if _, hasID := argTop["id"]; hasID && len(argTop) == 2 {
+			for _, k := range nestedKeys {
+				nested, exists := argTop[k]
+				if !exists {
+					continue
+				}
+				norm, err := rc.NormalizeRequestJSON(op, nested)
+				if err != nil {
+					return nil, err
+				}
+				return schema.SpliceTopLevelFields(trimmed, map[string]json.RawMessage{k: norm})
+			}
+		}
+	}
+	return rc.NormalizeRequestJSON(op, trimmed)
 }
 
 func splitMCPIDAndBody(raw json.RawMessage) (string, []byte, error) {

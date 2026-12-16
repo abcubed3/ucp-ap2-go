@@ -1263,7 +1263,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err != nil {
 			return nil, err
 		}
-		return a.finalizeCheckout(codec, op, chk, session, carrier)
+		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier)
 
 	case OpGetCheckout:
 		if a.handlers.Checkout == nil {
@@ -1276,7 +1276,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err != nil {
 			return nil, err
 		}
-		return a.finalizeCheckout(codec, op, chk, session, carrier)
+		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier)
 
 	case OpUpdateCheckout:
 		if a.handlers.Checkout == nil {
@@ -1296,7 +1296,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err != nil {
 			return nil, err
 		}
-		return a.finalizeCheckout(codec, op, chk, session, carrier)
+		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier)
 
 	case OpCompleteCheckout:
 		if a.handlers.Checkout == nil {
@@ -1316,7 +1316,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err != nil {
 			return nil, err
 		}
-		return a.finalizeCheckout(codec, op, chk, session, carrier)
+		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier)
 
 	case OpCancelCheckout:
 		if a.handlers.Checkout == nil {
@@ -1329,7 +1329,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err != nil {
 			return nil, err
 		}
-		return a.finalizeCheckout(codec, op, chk, session, carrier)
+		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier)
 
 	case OpGetOrder:
 		if a.handlers.Order == nil {
@@ -1408,6 +1408,7 @@ func marshalTypedResult(codec schema.VersionCodec, op string, val any, carrier *
 }
 
 func (a *typedEnvelopeAdapter) finalizeCheckout(
+	ctx context.Context,
 	codec schema.VersionCodec,
 	op string,
 	chk *schema.Checkout,
@@ -1427,6 +1428,21 @@ func (a *typedEnvelopeAdapter) finalizeCheckout(
 	raw, err := encodeTypedResponse(codec, op, chk)
 	if err != nil {
 		return nil, fmt.Errorf("transport: marshaling checkout response: %w", err)
+	}
+	// Non-canonical codecs (e.g. legacy down-conversion) change the wire bytes
+	// after the CheckoutService returned. Give the service (such as an
+	// ap2bridge-wrapped service) a chance to re-bind signatures and session
+	// digests to the exact bytes that will be served.
+	if codec != nil && codec.Version() != schema.SpecVersion {
+		if fin, ok := a.handlers.Checkout.(CheckoutWireFinalizer); ok {
+			final, fErr := fin.FinalizeCheckoutWire(ctx, op, codec.Version(), chk, raw, session)
+			if fErr != nil {
+				return nil, fErr
+			}
+			if len(final) > 0 {
+				raw = final
+			}
+		}
 	}
 	chk.SetWireJSON(raw)
 	if carrier != nil {
