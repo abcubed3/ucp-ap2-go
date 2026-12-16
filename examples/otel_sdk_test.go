@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,11 +26,14 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	ucptelemetry "github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
+	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
 	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -835,5 +839,133 @@ func assertUnbrokenTraceChain(t *testing.T, kind transport.TransportKind, spans 
 	}
 	if whInSpan.SpanContext.TraceID() != traceID {
 		t.Fatalf("WebhookInbound TraceID = %s, want %s", whInSpan.SpanContext.TraceID(), traceID)
+	}
+}
+
+func TestIdentityLinkingOTelSDKAttributesAndNoSecretLeakage(t *testing.T) {
+	t.Parallel()
+
+	spanExporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExporter))
+	t.Cleanup(func() { _ = tp.Shutdown(t.Context()) })
+
+	metricReader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
+	t.Cleanup(func() { _ = mp.Shutdown(t.Context()) })
+
+	ucpHook := ucpotel.NewHook(
+		ucpotel.WithTracerProvider(tp),
+		ucpotel.WithMeterProvider(mp),
+	)
+
+	const (
+		secretBearerToken = "tok_otel_secret_value_XYZ"
+		badBearerToken    = "tok_otel_bad_secret_ABC"
+		buyerSubPII       = "usr_sensitive_subject_999"
+	)
+
+	srv, err := ucpcheck.NewServer(
+		ucpcheck.WithBaseURL("https://merchant.example"),
+		ucpcheck.WithRequireUCPAgent(false),
+		ucpcheck.WithTelemetryHook(ucpHook),
+		ucpcheck.WithIdentityLinking(ucpcheck.IdentityLinkingOptions{
+			RequireIdentityOps: []string{transport.OpCreateCheckout},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("ucpcheck.NewServer: %v", err)
+	}
+	srv.RegisterAccessToken(secretBearerToken, &identity.LinkedIdentity{
+		Subject: buyerSubPII,
+		Issuer:  "https://merchant.example",
+		Scopes:  []string{identity.ScopeCheckoutManage},
+		Claims:  map[string]any{"email": "buyer-pii@example.com"},
+	})
+	ts := httptest.NewTestServer(t, srv)
+
+	req := &schema.CreateCheckoutRequest{
+		Currency: "USD",
+		LineItems: []schema.LineItemInput{
+			{ItemID: "sku_espresso", Quantity: 1},
+		},
+	}
+
+	// Authenticated call.
+	authClient, err := rest.NewClient(
+		srv.RESTEndpoint(),
+		rest.WithHTTPClient(ts.Client()),
+		rest.WithBearerToken(secretBearerToken),
+		rest.WithTelemetryHook(ucpHook),
+	)
+	if err != nil {
+		t.Fatalf("rest.NewClient(auth): %v", err)
+	}
+	if _, err := authClient.CreateCheckout(t.Context(), req); err != nil {
+		t.Fatalf("CreateCheckout(auth): %v", err)
+	}
+
+	// Rejected invalid token call.
+	badClient, err := rest.NewClient(
+		srv.RESTEndpoint(),
+		rest.WithHTTPClient(ts.Client()),
+		rest.WithBearerToken(badBearerToken),
+		rest.WithTelemetryHook(ucpHook),
+	)
+	if err != nil {
+		t.Fatalf("rest.NewClient(bad): %v", err)
+	}
+	if _, err := badClient.CreateCheckout(t.Context(), req); !errors.Is(err, identity.ErrInvalidToken) {
+		t.Fatalf("CreateCheckout(bad) err = %v, want identity.ErrInvalidToken", err)
+	}
+
+	spans := spanExporter.GetSpans()
+	var sawAuthSpan, sawInvalidSpan bool
+	for _, sp := range spans {
+		if spanHasAttr(sp.Attributes, attribute.String("ucp.role", "server")) &&
+			spanHasAttr(sp.Attributes, attribute.Bool("ucp.identity_linked", true)) &&
+			spanHasAttr(sp.Attributes, attribute.String("ucp.auth_outcome", ucptelemetry.AuthOutcomeAuthenticated)) {
+			sawAuthSpan = true
+		}
+		if spanHasAttr(sp.Attributes, attribute.String("ucp.role", "server")) &&
+			spanHasAttr(sp.Attributes, attribute.Bool("ucp.identity_linked", false)) &&
+			spanHasAttr(sp.Attributes, attribute.String("ucp.auth_outcome", ucptelemetry.AuthOutcomeInvalidToken)) {
+			sawInvalidSpan = true
+		}
+		for _, kv := range sp.Attributes {
+			val := kv.Value.String()
+			for _, forbidden := range []string{secretBearerToken, badBearerToken, buyerSubPII, "buyer-pii@example.com"} {
+				if strings.Contains(val, forbidden) {
+					t.Fatalf("span %q leaked %q in attribute %s=%q", sp.Name, forbidden, kv.Key, val)
+				}
+			}
+		}
+		for _, forbidden := range []string{secretBearerToken, badBearerToken, buyerSubPII, "buyer-pii@example.com"} {
+			if strings.Contains(sp.Status.Description, forbidden) {
+				t.Fatalf("span %q leaked %q in status description %q", sp.Name, forbidden, sp.Status.Description)
+			}
+		}
+	}
+	if !sawAuthSpan || !sawInvalidSpan {
+		t.Fatalf("missing expected OTel SDK identity spans: auth=%v invalid=%v", sawAuthSpan, sawInvalidSpan)
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := metricReader.Collect(t.Context(), &rm); err != nil {
+		t.Fatalf("Collect(): %v", err)
+	}
+	srvDur, ok := findMetric(rm, ucpotel.MetricServerDuration)
+	if !ok {
+		t.Fatal("missing ucp.server.duration metric")
+	}
+	hist := srvDur.Data.(metricdata.Histogram[float64])
+	for _, dp := range hist.DataPoints {
+		for _, kv := range dp.Attributes.ToSlice() {
+			val := kv.Value.String()
+			for _, forbidden := range []string{secretBearerToken, badBearerToken, buyerSubPII, "buyer-pii@example.com"} {
+				if strings.Contains(val, forbidden) {
+					t.Fatalf("metric leaked %q in %s=%q", forbidden, kv.Key, val)
+				}
+			}
+		}
 	}
 }

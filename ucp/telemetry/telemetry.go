@@ -19,6 +19,17 @@ const (
 	CacheOutcomeError       = "error"
 )
 
+// Bounded authentication outcome values recorded on TransportEvent.AuthOutcome.
+// Never populate AuthOutcome with raw tokens, client secrets, or user PII.
+const (
+	AuthOutcomeNone              = "none"
+	AuthOutcomeAuthenticated     = "authenticated"
+	AuthOutcomeMissingToken      = "missing_token" // #nosec G101 -- bounded telemetry enum label
+	AuthOutcomeInvalidToken      = "invalid_token" // #nosec G101 -- bounded telemetry enum label
+	AuthOutcomeExpiredToken      = "expired_token" // #nosec G101 -- bounded telemetry enum label
+	AuthOutcomeInsufficientScope = "insufficient_scope"
+)
+
 // DiscoveryEvent records a /.well-known/ucp profile discovery attempt.
 type DiscoveryEvent struct {
 	BaseURL      string
@@ -54,6 +65,8 @@ type TransportEvent struct {
 	StatusCode         int
 	RecoverableDecline bool
 	DeclineCode        string
+	IdentityLinked     bool
+	AuthOutcome        string
 	Duration           time.Duration
 	Err                error
 }

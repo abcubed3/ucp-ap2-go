@@ -34,6 +34,7 @@ import (
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
@@ -50,6 +51,10 @@ const (
 
 	headerNegotiatedVersion = "UCP-Negotiated-Version"
 	headerSessionID         = "UCP-Session-Id"
+	headerIdentitySubject   = "UCP-Identity-Subject"
+	headerIdentityIssuer    = "UCP-Identity-Issuer"
+	headerIdentityScopes    = "UCP-Identity-Scopes"
+	headerIdentityClientID  = "UCP-Identity-Client-Id"
 	defaultMCPEndpointPath  = "/mcp"
 )
 
@@ -72,6 +77,9 @@ type Config struct {
 	MaxSessions           int
 	MaxBodyBytes          int64
 	MaxResponseBytes      int64
+	ForwardIdentityHeader bool
+	StripAuthorization    bool
+	UpstreamTokenSource   identity.TokenSource
 }
 
 // Option configures a [Config] passed to [NewRESTProxyHandler] or
@@ -205,6 +213,43 @@ func WithMaxResponseBytes(n int64) Option {
 			c.MaxResponseBytes = n
 		}
 	}
+}
+
+// WithTokenVerifier configures an [identity.TokenVerifier] on the proxy's
+// underlying [transport.EnvelopeEngine] to verify inbound Bearer tokens.
+func WithTokenVerifier(v identity.TokenVerifier) Option {
+	return func(c *Config) {
+		c.WrapperOptions = append(c.WrapperOptions, transport.WithTokenVerifier(v))
+	}
+}
+
+// WithRequireLinkedIdentity enforces OAuth 2.0 Bearer authentication on inbound
+// proxied operations (all operations when ops is empty, or the listed ops).
+func WithRequireLinkedIdentity(ops ...string) Option {
+	return func(c *Config) {
+		c.WrapperOptions = append(c.WrapperOptions, transport.WithRequireLinkedIdentity(ops...))
+	}
+}
+
+// WithForwardIdentityHeaders injects verified UCP-Identity-Subject,
+// UCP-Identity-Issuer, UCP-Identity-Scopes, and UCP-Identity-Client-Id headers
+// onto upstream requests when a linked identity was verified by the proxy.
+// Any untrusted inbound UCP-Identity-* headers are always stripped.
+func WithForwardIdentityHeaders(enabled bool) Option {
+	return func(c *Config) { c.ForwardIdentityHeader = enabled }
+}
+
+// WithStripAuthorization removes the inbound Authorization header before
+// forwarding requests upstream (useful when the proxy verifies Bearer tokens
+// and forwards verified identity headers or exchanges for an upstream token).
+func WithStripAuthorization(strip bool) Option {
+	return func(c *Config) { c.StripAuthorization = strip }
+}
+
+// WithUpstreamTokenSource replaces the upstream Authorization header with a
+// Bearer token supplied by ts (for example, an exchanged backend service token).
+func WithUpstreamTokenSource(ts identity.TokenSource) Option {
+	return func(c *Config) { c.UpstreamTokenSource = ts }
 }
 
 type verifiedBodyKey struct{}
@@ -462,7 +507,7 @@ func (rp *restProxy) HandleEnvelope(ctx context.Context, env *transport.Operatio
 	}
 
 	targetURL := joinUpstreamPath(rp.p.upstream, inbound.URL.EscapedPath(), inbound.URL.RawQuery)
-	outReq, err := buildUpstreamRequest(ctx, targetURL, inbound, env.RawRequest, env, rp.p.hook)
+	outReq, err := buildUpstreamRequest(ctx, targetURL, inbound, env.RawRequest, env, rp.p.hook, rp.p.cfg)
 	if err != nil {
 		return nil, transport.NewStatusError(http.StatusBadGateway, "upstream_request_error", err.Error(), err)
 	}
@@ -861,6 +906,9 @@ func (mp *mcpProxy) handleUCPToolCall(
 			writeMCPSSEErrorFrame(w, flusher, rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
 			return
 		}
+		if errors.Is(err, identity.ErrInvalidToken) || errors.Is(err, identity.ErrInsufficientScope) {
+			w.Header().Set("WWW-Authenticate", identity.FormatWWWAuthenticate(err))
+		}
 		writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
 		return
 	}
@@ -899,7 +947,7 @@ func (mp *mcpProxy) HandleEnvelope(ctx context.Context, env *transport.Operation
 	}
 
 	targetURL := joinMCPUpstreamURL(mp.p.upstream, mp.targetPath, inbound.URL.RawQuery)
-	outReq, err := buildUpstreamRequest(ctx, targetURL, inbound, sseState.rawRPCBody, env, mp.p.hook)
+	outReq, err := buildUpstreamRequest(ctx, targetURL, inbound, sseState.rawRPCBody, env, mp.p.hook, mp.p.cfg)
 	if err != nil {
 		return nil, transport.NewStatusError(http.StatusBadGateway, "upstream_request_error", err.Error(), err)
 	}
@@ -1099,7 +1147,7 @@ func (mp *mcpProxy) parseMCPToolRPCResult(op string, statusCode int, hdr http.He
 
 func (mp *mcpProxy) forwardPassthrough(w http.ResponseWriter, r *http.Request, body []byte, mintOnInit bool, owner string) {
 	targetURL := joinMCPUpstreamURL(mp.p.upstream, mp.targetPath, r.URL.RawQuery)
-	outReq, err := buildUpstreamRequest(r.Context(), targetURL, r, body, nil, mp.p.hook)
+	outReq, err := buildUpstreamRequest(r.Context(), targetURL, r, body, nil, mp.p.hook, mp.p.cfg)
 	if err != nil {
 		transport.WriteJSONError(w, transport.NewStatusError(http.StatusBadGateway, "upstream_request_error", err.Error(), err))
 		return
@@ -1321,6 +1369,7 @@ func buildUpstreamRequest(
 	body []byte,
 	env *transport.OperationEnvelope,
 	hook telemetry.Hook,
+	cfg Config,
 ) (*http.Request, error) {
 	var bodyReader io.Reader
 	if len(body) > 0 {
@@ -1347,10 +1396,49 @@ func buildUpstreamRequest(
 		if strings.EqualFold(k, headerNegotiatedVersion) || strings.EqualFold(k, headerSessionID) {
 			continue
 		}
+		if isProxyManagedIdentityHeader(k) {
+			continue
+		}
+		if (cfg.StripAuthorization || cfg.UpstreamTokenSource != nil) && strings.EqualFold(k, "Authorization") {
+			continue
+		}
 		if sigVerified && (strings.EqualFold(k, "Signature") || strings.EqualFold(k, "Signature-Input")) {
 			continue
 		}
 		req.Header[k] = slices.Clone(vals)
+	}
+
+	if cfg.UpstreamTokenSource != nil {
+		tok, tokErr := cfg.UpstreamTokenSource.AccessToken(ctx)
+		if tokErr != nil {
+			return nil, fmt.Errorf("obtaining upstream access token: %s", transport.SanitizeMessage(tokErr.Error()))
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
+
+	if cfg.ForwardIdentityHeader {
+		var linked *identity.LinkedIdentity
+		if call, ok := transport.CallFromContext(ctx); ok && call.Identity != nil {
+			linked = call.Identity
+		} else if id, ok := identity.FromContext(ctx); ok {
+			linked = id
+		}
+		if linked != nil {
+			if linked.Subject != "" {
+				req.Header.Set(headerIdentitySubject, linked.Subject)
+			}
+			if linked.Issuer != "" {
+				req.Header.Set(headerIdentityIssuer, linked.Issuer)
+			}
+			if len(linked.Scopes) > 0 {
+				req.Header.Set(headerIdentityScopes, strings.Join(linked.Scopes, " "))
+			}
+			if linked.ClientID != "" {
+				req.Header.Set(headerIdentityClientID, linked.ClientID)
+			}
+		}
 	}
 
 	telemetry.InjectHTTP(ctx, hook, req.Header)
@@ -1364,6 +1452,13 @@ func buildUpstreamRequest(
 		}
 	}
 	return req, nil
+}
+
+func isProxyManagedIdentityHeader(k string) bool {
+	return strings.EqualFold(k, headerIdentitySubject) ||
+		strings.EqualFold(k, headerIdentityIssuer) ||
+		strings.EqualFold(k, headerIdentityScopes) ||
+		strings.EqualFold(k, headerIdentityClientID)
 }
 
 func sessionVersion(s *negotiate.NegotiatedSession) string {
@@ -1915,8 +2010,10 @@ func mapTransportErrorToRPCCode(err error) int {
 		return mcp.CodeAppCapacityExceeded
 	case http.StatusConflict:
 		return mcp.CodeAppConflict
-	case http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusUnauthorized:
 		return mcp.CodeAppUnauthorized
+	case http.StatusForbidden:
+		return mcp.CodeAppForbidden
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
 		return mcp.CodeInvalidParams
 	default:

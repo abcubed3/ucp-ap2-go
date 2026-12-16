@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
@@ -101,6 +102,18 @@ func WithRequestTimeout(d time.Duration) ClientOption {
 			c.cfg.RequestTimeout = d
 		}
 	}
+}
+
+// WithBearerToken attaches a static OAuth 2.0 Bearer access token sent in the
+// Authorization header on outbound REST requests (never logged or emitted in telemetry).
+func WithBearerToken(token string) ClientOption {
+	return func(c *Client) { c.cfg.TokenSource = identity.StaticTokenSource(token) }
+}
+
+// WithTokenSource configures a dynamic [identity.TokenSource] supplying OAuth 2.0
+// Bearer access tokens for outbound REST requests.
+func WithTokenSource(ts identity.TokenSource) ClientOption {
+	return func(c *Client) { c.cfg.TokenSource = ts }
 }
 
 // Client implements [transport.CommerceClient] over the UCP 2026-08-25 REST binding.

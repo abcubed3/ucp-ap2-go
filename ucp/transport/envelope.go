@@ -14,6 +14,7 @@ import (
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
@@ -177,6 +178,19 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 	}
 	ev.SpecVersion = env.SpecVersion
 
+	linkedID, authOutcome, err := e.verifyLinkedIdentity(spanCtx, op, env.Meta)
+	if authOutcome != "" {
+		ev.AuthOutcome = authOutcome
+	}
+	if linkedID != nil {
+		ev.IdentityLinked = true
+	}
+	if err != nil {
+		ev.StatusCode = HTTPStatusForError(err)
+		ev.Err = err
+		return nil, err
+	}
+
 	if err := e.validateRequest(env.SpecVersion, op, env.Session, env.RawRequest); err != nil {
 		ev.StatusCode = HTTPStatusForError(err)
 		ev.Err = err
@@ -208,7 +222,11 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		UCPMeta:         ucpMeta,
 		IdempotencyKey:  env.Meta.IdempotencyKey,
 		CheckoutSession: checkoutRec,
+		Identity:        linkedID,
 	})
+	if linkedID != nil {
+		callCtx = identity.ContextWithIdentity(callCtx, linkedID)
+	}
 
 	var idemLease *IdempotencyLease
 	idemCommitted := false
@@ -356,6 +374,80 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		}
 	}
 	return res, nil
+}
+
+func (e *EnvelopeEngine) isIdentityRequired(op string) bool {
+	if e.cfg.requireIdentityAll {
+		return true
+	}
+	return e.cfg.requireIdentityOps[op]
+}
+
+func (e *EnvelopeEngine) verifyLinkedIdentity(ctx context.Context, op string, meta RequestMeta) (*identity.LinkedIdentity, string, error) {
+	required := e.isIdentityRequired(op)
+	if e.cfg.tokenVerifier == nil && !required {
+		return nil, "", nil
+	}
+
+	token := strings.TrimSpace(meta.BearerToken)
+	present := token != ""
+	if !present && len(meta.Headers) > 0 {
+		var extractErr error
+		token, present, extractErr = identity.ExtractBearerToken(meta.Headers)
+		if extractErr != nil {
+			return nil, telemetry.AuthOutcomeInvalidToken, extractErr
+		}
+	}
+	if !present {
+		if ctxTok := identity.BearerTokenFromContext(ctx); ctxTok != "" {
+			token = ctxTok
+			present = true
+		}
+	}
+
+	if !present {
+		if required {
+			return nil, telemetry.AuthOutcomeMissingToken, fmt.Errorf("%w: missing bearer access token", identity.ErrInvalidToken)
+		}
+		return nil, telemetry.AuthOutcomeNone, nil
+	}
+
+	if e.cfg.tokenVerifier == nil {
+		return nil, telemetry.AuthOutcomeInvalidToken, fmt.Errorf("%w: no token verifier configured", identity.ErrInvalidToken)
+	}
+
+	linked, err := e.cfg.tokenVerifier.VerifyAccessToken(ctx, token)
+	if err != nil {
+		// Ensure raw token values can never leak through verifier error strings.
+		scrubbed := identity.ScrubSecrets(err.Error(), token)
+		if errors.Is(err, identity.ErrInsufficientScope) {
+			var scopeErr *identity.ScopeError
+			if errors.As(err, &scopeErr) {
+				return nil, telemetry.AuthOutcomeInsufficientScope, scopeErr
+			}
+			return nil, telemetry.AuthOutcomeInsufficientScope, fmt.Errorf("%w: %s", identity.ErrInsufficientScope, scrubbed)
+		}
+		if strings.Contains(strings.ToLower(scrubbed), "expired") {
+			return nil, telemetry.AuthOutcomeExpiredToken, fmt.Errorf("%w: %s", identity.ErrInvalidToken, scrubbed)
+		}
+		return nil, telemetry.AuthOutcomeInvalidToken, fmt.Errorf("%w: %s", identity.ErrInvalidToken, scrubbed)
+	}
+	if linked == nil {
+		return nil, telemetry.AuthOutcomeInvalidToken, fmt.Errorf("%w: token verifier returned nil identity", identity.ErrInvalidToken)
+	}
+	if linked.IsExpired(e.cfg.clock()) {
+		return nil, telemetry.AuthOutcomeExpiredToken, fmt.Errorf("%w: access token expired", identity.ErrInvalidToken)
+	}
+
+	var customScopes []string
+	if len(e.cfg.operationScopes) > 0 {
+		customScopes = e.cfg.operationScopes[op]
+	}
+	if err := identity.CheckOperationScopes(linked, op, customScopes...); err != nil {
+		return nil, telemetry.AuthOutcomeInsufficientScope, err
+	}
+
+	return linked.Clone(), telemetry.AuthOutcomeAuthenticated, nil
 }
 
 func (e *EnvelopeEngine) validateRequest(specVersion, op string, session *negotiate.NegotiatedSession, raw []byte) error {

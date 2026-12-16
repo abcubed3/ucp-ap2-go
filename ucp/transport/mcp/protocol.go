@@ -61,6 +61,7 @@ const (
 	CodeAppConflict         = -31003
 	CodeAppSessionLock      = -31004
 	CodeAppCapacityExceeded = -31005
+	CodeAppForbidden        = -31006
 )
 
 // All 13 UCP MCP tool names mapping to [transport.MerchantService] operations.

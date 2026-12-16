@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
@@ -47,6 +48,7 @@ type HTTPClientConfig struct {
 	SigningKeyID          string
 	SigningKey            *ecdsa.PrivateKey
 	SigningSigner         crypto.Signer
+	TokenSource           identity.TokenSource
 	Clock                 func() time.Time
 	TelemetryHook         telemetry.Hook
 	RetryBackoffs         []time.Duration
@@ -239,6 +241,28 @@ func DoHTTPWithRetry(
 				return 0, nil, nil, err
 			}
 			req.Header.Set("UCP-Agent", hdr)
+		}
+		if req.Header.Get("Authorization") == "" {
+			tok := identity.BearerTokenFromContext(spanCtx)
+			if tok == "" && cfg.TokenSource != nil {
+				var tokErr error
+				tok, tokErr = cfg.TokenSource.AccessToken(reqCtx)
+				if tokErr != nil {
+					if cancel != nil {
+						cancel()
+					}
+					safeErr := fmt.Errorf("%w: obtaining access token: %s", ErrUnauthorized, SanitizeMessage(tokErr.Error()))
+					ev.AuthOutcome = telemetry.AuthOutcomeInvalidToken
+					ev.Err = safeErr
+					return 0, nil, nil, safeErr
+				}
+			}
+			if tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+				ev.IdentityLinked = true
+			}
+		} else if _, hasBearer, _ := identity.ExtractBearerToken(req.Header); hasBearer {
+			ev.IdentityLinked = true
 		}
 		telemetry.InjectHTTP(reqCtx, cfg.TelemetryHook, req.Header)
 		if cfg.SigningSigner != nil || cfg.SigningKey != nil {
@@ -438,6 +462,10 @@ func DecodeHTTPError(statusCode int, body []byte) error {
 		cause = ErrIdempotencyMismatch
 	case "unsupported_capability":
 		cause = ErrUnsupportedCapability
+	case "insufficient_scope":
+		cause = identity.ErrInsufficientScope
+	case "invalid_token":
+		cause = identity.ErrInvalidToken
 	}
 	return NewStatusError(statusCode, code, msg, cause)
 }
@@ -512,6 +540,14 @@ func WriteJSONError(w http.ResponseWriter, err error) {
 		code = "idempotency_mismatch"
 	case errors.Is(err, ErrConflict):
 		code = "conflict"
+	case errors.Is(err, identity.ErrInsufficientScope):
+		code = "insufficient_scope"
+		w.Header().Set("WWW-Authenticate", identity.FormatWWWAuthenticate(err))
+	case errors.Is(err, ErrForbidden):
+		code = "forbidden"
+	case errors.Is(err, identity.ErrInvalidToken):
+		code = "invalid_token"
+		w.Header().Set("WWW-Authenticate", identity.FormatWWWAuthenticate(err))
 	case errors.Is(err, ErrUnauthorized):
 		code = "unauthorized"
 	case errors.Is(err, ErrUnprocessable):

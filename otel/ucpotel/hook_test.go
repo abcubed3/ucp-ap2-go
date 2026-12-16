@@ -439,7 +439,7 @@ func TestHookPropagationHTTPAndMCPMeta(t *testing.T) {
 	if got := ucptelemetry.ExtractMeta(t.Context(), h, map[string]any{}); got == nil {
 		t.Fatal("ExtractMeta returned nil context")
 	}
-	ucptelemetry.InjectHTTP(nil, h, http.Header{}) //nolint:staticcheck // testing nil context fallback
+	ucptelemetry.InjectHTTP(nil, h, http.Header{})    //nolint:staticcheck // testing nil context fallback
 	ucptelemetry.InjectMeta(nil, h, map[string]any{}) //nolint:staticcheck // testing nil context fallback
 
 	// 4. WithPropagator override.
@@ -640,6 +640,80 @@ func TestHookDiscoveryMetricsURLScrubbingAndRejectionCounters(t *testing.T) {
 	}
 	if v, _ := cliHist.points[0].Attrs.Value("ucp.version"); v.AsString() != "2026-08-25" {
 		t.Fatalf("client duration version = %q, want 2026-08-25", v.AsString())
+	}
+}
+
+func TestHookIdentityLinkingBoundedAttributes(t *testing.T) {
+	t.Parallel()
+
+	tp := &spyTracerProvider{}
+	mp := newSpyMeterProvider()
+	h := ucpotel.NewHook(
+		ucpotel.WithTracerProvider(tp),
+		ucpotel.WithMeterProvider(mp),
+	)
+
+	h.OnTransportCall(t.Context(), ucptelemetry.TransportEvent{
+		Role:           "server",
+		Transport:      "rest",
+		Operation:      "create_checkout",
+		SpecVersion:    "2026-08-25",
+		StatusCode:     201,
+		IdentityLinked: true,
+		AuthOutcome:    ucptelemetry.AuthOutcomeAuthenticated,
+		Duration:       12 * time.Millisecond,
+	})
+	h.OnTransportCall(t.Context(), ucptelemetry.TransportEvent{
+		Role:           "server",
+		Transport:      "rest",
+		Operation:      "create_checkout",
+		SpecVersion:    "2026-08-25",
+		StatusCode:     403,
+		IdentityLinked: false,
+		AuthOutcome:    ucptelemetry.AuthOutcomeInsufficientScope,
+		Duration:       5 * time.Millisecond,
+	})
+	h.OnTransportCall(t.Context(), ucptelemetry.TransportEvent{
+		Role:           "server",
+		Transport:      "mcp",
+		Operation:      "create_checkout",
+		SpecVersion:    "2026-08-25",
+		StatusCode:     401,
+		IdentityLinked: false,
+		AuthOutcome:    "Bearer raw_secret_tok_999_alice@example.com",
+		Duration:       4 * time.Millisecond,
+	})
+
+	spans := tp.recorded()
+	if len(spans) != 3 {
+		t.Fatalf("recorded spans = %d, want 3", len(spans))
+	}
+	if v, ok := spans[0].Attributes["ucp.identity_linked"]; !ok || !v.AsBool() {
+		t.Fatalf("span[0] ucp.identity_linked = %v (ok=%v), want true", v, ok)
+	}
+	if v, ok := spans[0].Attributes["ucp.auth_outcome"]; !ok || v.AsString() != ucptelemetry.AuthOutcomeAuthenticated {
+		t.Fatalf("span[0] ucp.auth_outcome = %q, want authenticated", v.AsString())
+	}
+	if v, ok := spans[1].Attributes["ucp.auth_outcome"]; !ok || v.AsString() != ucptelemetry.AuthOutcomeInsufficientScope {
+		t.Fatalf("span[1] ucp.auth_outcome = %q, want insufficient_scope", v.AsString())
+	}
+	if v, ok := spans[2].Attributes["ucp.auth_outcome"]; !ok || v.AsString() != "other" {
+		t.Fatalf("span[2] untrusted ucp.auth_outcome = %q, want bounded \"other\"", v.AsString())
+	}
+
+	srvHist := mp.histograms[ucpotel.MetricServerDuration]
+	if srvHist == nil || len(srvHist.points) != 3 {
+		t.Fatalf("unexpected server duration histogram: %+v", srvHist)
+	}
+	for i, pt := range srvHist.points {
+		for _, kv := range pt.Attrs.ToSlice() {
+			if strings.Contains(kv.Value.String(), "raw_secret_tok") || strings.Contains(kv.Value.String(), "alice@example.com") {
+				t.Fatalf("metric point[%d] leaked secret/PII in %s=%s", i, kv.Key, kv.Value.String())
+			}
+		}
+	}
+	if v, _ := srvHist.points[2].Attrs.Value("ucp.auth_outcome"); v.AsString() != "other" {
+		t.Fatalf("metric point[2] ucp.auth_outcome = %q, want other", v.AsString())
 	}
 }
 

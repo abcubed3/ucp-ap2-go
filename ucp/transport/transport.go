@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 )
@@ -377,6 +378,7 @@ type CallContext struct {
 	UCPMeta         *schema.UCPMeta
 	IdempotencyKey  string
 	CheckoutSession *CheckoutSessionRecord
+	Identity        *identity.LinkedIdentity
 }
 
 // ContextWithCall attaches call metadata to ctx.

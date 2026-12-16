@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
@@ -44,6 +45,7 @@ type RequestMeta struct {
 	AgentProfileHeader string
 	AgentProfileURL    string
 	IdempotencyKey     string
+	BearerToken        string
 	RawRequest         json.RawMessage
 	Headers            http.Header
 }
@@ -95,6 +97,10 @@ type wrapperConfig struct {
 	codecRegistry           *schema.CodecRegistry
 	allowCodecFallback      bool
 	allowInsecureLoopback   bool
+	tokenVerifier           identity.TokenVerifier
+	requireIdentityAll      bool
+	requireIdentityOps      map[string]bool
+	operationScopes         map[string][]string
 }
 
 func defaultWrapperConfig() wrapperConfig {
@@ -300,6 +306,48 @@ func WithAllowCodecFallback(allow bool) WrapperOption {
 // continue_url values on localhost, 127.0.0.1, and [::1] for local development.
 func WithAllowInsecureLoopback(allow bool) WrapperOption {
 	return func(c *wrapperConfig) { c.allowInsecureLoopback = allow }
+}
+
+// WithTokenVerifier configures an [identity.TokenVerifier] used by
+// [EnvelopeEngine] to authenticate inbound OAuth 2.0 Bearer access tokens and
+// populate [CallContext.Identity].
+func WithTokenVerifier(v identity.TokenVerifier) WrapperOption {
+	return func(c *wrapperConfig) { c.tokenVerifier = v }
+}
+
+// WithRequireLinkedIdentity enforces OAuth 2.0 Bearer authentication on inbound
+// operations. Passing no ops requires linked identity for all operations;
+// passing one or more operation names (for example, [OpCreateCheckout],
+// [OpCompleteCheckout]) requires linked identity only for those operations.
+func WithRequireLinkedIdentity(ops ...string) WrapperOption {
+	return func(c *wrapperConfig) {
+		if len(ops) == 0 {
+			c.requireIdentityAll = true
+			return
+		}
+		if c.requireIdentityOps == nil {
+			c.requireIdentityOps = make(map[string]bool, len(ops))
+		}
+		for _, op := range ops {
+			if op != "" {
+				c.requireIdentityOps[op] = true
+			}
+		}
+	}
+}
+
+// WithOperationScopes overrides the OAuth 2.0 scopes required for op when an
+// inbound request presents a verified linked identity.
+func WithOperationScopes(op string, scopes ...string) WrapperOption {
+	return func(c *wrapperConfig) {
+		if op == "" {
+			return
+		}
+		if c.operationScopes == nil {
+			c.operationScopes = make(map[string][]string)
+		}
+		c.operationScopes[op] = slices.Clone(scopes)
+	}
 }
 
 // ServiceWrapper adapts typed [Handlers] / [MerchantService] implementations or

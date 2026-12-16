@@ -20,6 +20,7 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
@@ -116,6 +117,18 @@ func WithRequestTimeout(d time.Duration) ClientOption {
 // (disabled by default for request-response ergonomics and deterministic tests).
 func WithEnableStandaloneSSE(enabled bool) ClientOption {
 	return func(c *Client) { c.enableStandaloneSSE = enabled }
+}
+
+// WithBearerToken attaches a static OAuth 2.0 Bearer access token sent in the
+// Authorization header on outbound MCP HTTP requests (never logged or emitted in telemetry).
+func WithBearerToken(token string) ClientOption {
+	return func(c *Client) { c.cfg.TokenSource = identity.StaticTokenSource(token) }
+}
+
+// WithTokenSource configures a dynamic [identity.TokenSource] supplying OAuth 2.0
+// Bearer access tokens for outbound MCP HTTP requests.
+func WithTokenSource(ts identity.TokenSource) ClientOption {
+	return func(c *Client) { c.cfg.TokenSource = ts }
 }
 
 type initCall struct {
@@ -553,10 +566,12 @@ type transportSpanState struct {
 	statusCode         int
 	recoverableDecline bool
 	declineCode        string
+	identityLinked     bool
+	authOutcome        string
 	err                error
 }
 
-func (s *transportSpanState) record(status int, decl bool, declCode string, err error) {
+func (s *transportSpanState) record(status int, decl bool, declCode string, identityLinked bool, authOutcome string, err error) {
 	s.mu.Lock()
 	if status != 0 {
 		s.statusCode = status
@@ -564,6 +579,12 @@ func (s *transportSpanState) record(status int, decl bool, declCode string, err 
 	if decl {
 		s.recoverableDecline = true
 		s.declineCode = declCode
+	}
+	if identityLinked {
+		s.identityLinked = true
+	}
+	if authOutcome != "" {
+		s.authOutcome = authOutcome
 	}
 	if err != nil {
 		s.err = err
@@ -606,6 +627,8 @@ func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mut
 			StatusCode:         spanState.statusCode,
 			RecoverableDecline: spanState.recoverableDecline,
 			DeclineCode:        spanState.declineCode,
+			IdentityLinked:     spanState.identityLinked,
+			AuthOutcome:        spanState.authOutcome,
 			Duration:           c.cfg.Clock().Sub(start),
 			Err:                spanState.err,
 		}
@@ -638,7 +661,7 @@ func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mut
 	})
 	if err != nil {
 		normErr := c.normalizeSDKError(sess, err)
-		spanState.record(0, false, "", normErr)
+		spanState.record(0, false, "", false, "", normErr)
 		return nil, normErr
 	}
 
@@ -646,14 +669,14 @@ func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mut
 	if callRes.IsError {
 		if rec, ok, recErr := transport.TryDecodeRecoverableErrorWithOptions(payload, c.urlOpts()); ok {
 			if recErr != nil {
-				spanState.record(0, false, "", recErr)
+				spanState.record(0, false, "", false, "", recErr)
 				return nil, recErr
 			}
-			spanState.record(http.StatusOK, true, rec.Code, nil)
+			spanState.record(http.StatusOK, true, rec.Code, false, "", nil)
 			return nil, rec
 		}
 		stErr := transport.NewStatusError(http.StatusBadRequest, "mcp_tool_error", string(payload), transport.ErrInvalidRequest)
-		spanState.record(http.StatusBadRequest, false, "", stErr)
+		spanState.record(http.StatusBadRequest, false, "", false, "", stErr)
 		return nil, stErr
 	}
 	return payload, nil
@@ -714,6 +737,9 @@ func mapRPCErrorToTransportError(rpcErr *RPCError) error {
 	case CodeAppUnauthorized:
 		cause = transport.ErrUnauthorized
 		status = http.StatusUnauthorized
+	case CodeAppForbidden:
+		cause = transport.ErrForbidden
+		status = http.StatusForbidden
 	case CodeAppSessionLock:
 		cause = transport.ErrSessionLocked
 		status = http.StatusConflict
@@ -785,7 +811,7 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 	}
 	defer func() {
 		if hasOuterSpan {
-			spanState.record(ev.StatusCode, ev.RecoverableDecline, ev.DeclineCode, ev.Err)
+			spanState.record(ev.StatusCode, ev.RecoverableDecline, ev.DeclineCode, ev.IdentityLinked, ev.AuthOutcome, ev.Err)
 		} else {
 			ev.Duration = rt.cfg.Clock().Sub(start)
 			endSpan(ev)
@@ -834,6 +860,28 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 				return nil, err
 			}
 			attemptReq.Header.Set("UCP-Agent", hdr)
+		}
+		if attemptReq.Header.Get("Authorization") == "" {
+			tok := identity.BearerTokenFromContext(spanCtx)
+			if tok == "" && rt.cfg.TokenSource != nil {
+				var tokErr error
+				tok, tokErr = rt.cfg.TokenSource.AccessToken(reqCtx)
+				if tokErr != nil {
+					if cancel != nil {
+						cancel()
+					}
+					safeErr := fmt.Errorf("%w: obtaining access token: %s", transport.ErrUnauthorized, transport.SanitizeMessage(tokErr.Error()))
+					ev.AuthOutcome = telemetry.AuthOutcomeInvalidToken
+					ev.Err = safeErr
+					return nil, safeErr
+				}
+			}
+			if tok != "" {
+				attemptReq.Header.Set("Authorization", "Bearer "+tok)
+				ev.IdentityLinked = true
+			}
+		} else if _, hasBearer, _ := identity.ExtractBearerToken(attemptReq.Header); hasBearer {
+			ev.IdentityLinked = true
 		}
 		telemetry.InjectHTTP(reqCtx, rt.cfg.TelemetryHook, attemptReq.Header)
 		if rt.cfg.SigningSigner != nil || rt.cfg.SigningKey != nil {

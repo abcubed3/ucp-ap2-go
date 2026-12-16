@@ -14,15 +14,49 @@ import (
 
 // Standard UCP 2026-08-25 capability and extension identifiers.
 const (
-	CapabilityCheckoutID  = "dev.ucp.shopping.checkout"
-	CapabilityCartID      = "dev.ucp.shopping.cart"
-	CapabilityCatalogID   = "dev.ucp.shopping.catalog"
-	CapabilityLocationID  = "dev.ucp.common.location"
-	CapabilityOrderID     = "dev.ucp.shopping.order"
-	DiscountExtensionID   = "dev.ucp.shopping.discount"
-	LoyaltyExtensionID    = "dev.ucp.common.loyalty"
-	AP2MandateExtensionID = "dev.ucp.common.payment.ap2_mandate"
+	CapabilityCheckoutID        = "dev.ucp.shopping.checkout"
+	CapabilityCartID            = "dev.ucp.shopping.cart"
+	CapabilityCatalogID         = "dev.ucp.shopping.catalog"
+	CapabilityLocationID        = "dev.ucp.common.location"
+	CapabilityOrderID           = "dev.ucp.shopping.order"
+	CapabilityIdentityLinkingID = "dev.ucp.common.identity_linking"
+	DiscountExtensionID         = "dev.ucp.shopping.discount"
+	LoyaltyExtensionID          = "dev.ucp.common.loyalty"
+	AP2MandateExtensionID       = "dev.ucp.common.payment.ap2_mandate"
 )
+
+// TrustedIdentityProvider describes a trusted identity provider declared under
+// dev.ucp.common.identity_linking capability config.providers for Accelerated
+// IdP OAuth Identity Chaining.
+type TrustedIdentityProvider struct {
+	Issuer          string   `json:"issuer"`
+	JWKSURI         string   `json:"jwks_uri,omitzero"`
+	TokenEndpoint   string   `json:"token_endpoint,omitzero"`
+	GrantTypes      []string `json:"grant_types,omitzero"`
+	ScopesSupported []string `json:"scopes_supported,omitzero"`
+}
+
+// IdentityLinkingConfig models the capability config object for
+// dev.ucp.common.identity_linking in a /.well-known/ucp profile.
+type IdentityLinkingConfig struct {
+	AuthorizationServer string                    `json:"authorization_server,omitzero"`
+	Providers           []TrustedIdentityProvider `json:"providers,omitzero"`
+	ScopesSupported     []string                  `json:"scopes_supported,omitzero"`
+}
+
+// ParseIdentityLinkingConfig decodes the config payload of a
+// dev.ucp.common.identity_linking [CapabilityEntry].
+func ParseIdentityLinkingConfig(entry CapabilityEntry) (*IdentityLinkingConfig, error) {
+	trimmed := bytes.TrimSpace(entry.Config)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return &IdentityLinkingConfig{}, nil
+	}
+	var cfg IdentityLinkingConfig
+	if err := json.Unmarshal(trimmed, &cfg); err != nil {
+		return nil, fmt.Errorf("schema: decoding %s config: %w", CapabilityIdentityLinkingID, err)
+	}
+	return &cfg, nil
+}
 
 // Error implements the error interface for RecoverableError without exposing buyer PII
 // (only structured code and severity are included; callers should format sanitized messages explicitly).

@@ -11,6 +11,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
@@ -39,6 +40,8 @@ var (
 	ErrConflict = errors.New("transport: conflict")
 	// ErrUnauthorized indicates missing or invalid request authentication or signature.
 	ErrUnauthorized = errors.New("transport: unauthorized")
+	// ErrForbidden indicates authenticated credentials lack required permissions or OAuth scopes.
+	ErrForbidden = errors.New("transport: forbidden")
 	// ErrSessionLocked indicates an attempt to downgrade or drop dev.ucp.common.payment.ap2_mandate.
 	ErrSessionLocked = negotiate.ErrAP2SessionLockViolation
 	// ErrAP2SessionStateUnknown indicates prior AP2 session lock state could not be verified.
@@ -52,6 +55,7 @@ var (
 )
 
 var (
+	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*`)
 	emailPattern      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	panPattern        = regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`)
 	phonePattern      = regexp.MustCompile(`(?:\+\d{1,3}[\s.-]?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}|\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}|\b\d{10})\b`)
@@ -120,6 +124,7 @@ func SanitizeMessage(s string) string {
 	if s == "" {
 		return ""
 	}
+	s = authHeaderPattern.ReplaceAllString(s, "$1 [REDACTED]")
 	s = urlUserinfoRegexp.ReplaceAllString(s, "https://[REDACTED]@")
 	s = emailPattern.ReplaceAllString(s, "[REDACTED]")
 	s = panPattern.ReplaceAllStringFunc(s, func(m string) string {
@@ -249,7 +254,11 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, ErrConflict),
 		errors.Is(err, ErrIdempotencyMismatch):
 		return http.StatusConflict
+	case errors.Is(err, ErrForbidden),
+		errors.Is(err, identity.ErrInsufficientScope):
+		return http.StatusForbidden
 	case errors.Is(err, ErrUnauthorized),
+		errors.Is(err, identity.ErrInvalidToken),
 		errors.Is(err, signing.ErrMissingSignature),
 		errors.Is(err, signing.ErrInvalidSignature),
 		errors.Is(err, signing.ErrSignatureExpired),
@@ -305,8 +314,10 @@ func sentinelForHTTPStatus(statusCode int) error {
 	switch statusCode {
 	case http.StatusNotFound:
 		return ErrNotFound
-	case http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusUnauthorized:
 		return ErrUnauthorized
+	case http.StatusForbidden:
+		return ErrForbidden
 	case http.StatusConflict:
 		return ErrConflict
 	case http.StatusUnprocessableEntity:

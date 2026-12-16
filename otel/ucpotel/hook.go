@@ -464,12 +464,16 @@ func (h *hook) finishTransportCall(ctx context.Context, span trace.Span, ev ucpt
 		attribute.Int("ucp.status_code", ev.StatusCode),
 		attribute.Bool("ucp.recoverable_decline", ev.RecoverableDecline),
 		attribute.String("ucp.decline_code", ev.DeclineCode),
+		attribute.Bool("ucp.identity_linked", ev.IdentityLinked),
 	}
 	if ev.SpecVersion != "" {
 		attrs = append(attrs, attribute.String("ucp.version", ev.SpecVersion))
 	}
 	if ev.CacheOutcome != "" {
 		attrs = append(attrs, attribute.String("ucp.cache.outcome", boundedCacheOutcome(ev.CacheOutcome)))
+	}
+	if ev.AuthOutcome != "" {
+		attrs = append(attrs, attribute.String("ucp.auth_outcome", boundedAuthOutcome(ev.AuthOutcome)))
 	}
 	span.SetAttributes(attrs...)
 	finishSpan(span, ev.Err, end)
@@ -478,13 +482,18 @@ func (h *hook) finishTransportCall(ctx context.Context, span trace.Span, ev ucpt
 	if dur <= 0 {
 		dur = max(end.Sub(start), 0)
 	}
-	durOpt := metric.WithAttributes(
+	durAttrs := []attribute.KeyValue{
 		attribute.String("ucp.transport", ev.Transport),
 		attribute.String("ucp.operation", ev.Operation),
 		attribute.Bool("ucp.recoverable_decline", ev.RecoverableDecline),
 		attribute.Int("ucp.status_code", ev.StatusCode),
 		attribute.String("ucp.version", ev.SpecVersion),
-	)
+		attribute.Bool("ucp.identity_linked", ev.IdentityLinked),
+	}
+	if ev.AuthOutcome != "" {
+		durAttrs = append(durAttrs, attribute.String("ucp.auth_outcome", boundedAuthOutcome(ev.AuthOutcome)))
+	}
+	durOpt := metric.WithAttributes(durAttrs...)
 	durSec := max(dur.Seconds(), 0)
 	if ev.Role == "server" {
 		if h.serverDuration != nil {
@@ -729,6 +738,21 @@ func boundedCacheOutcome(outcome string) string {
 		ucptelemetry.CacheOutcomeMiss,
 		ucptelemetry.CacheOutcomeNegativeHit,
 		ucptelemetry.CacheOutcomeError:
+		return outcome
+	default:
+		return "other"
+	}
+}
+
+func boundedAuthOutcome(outcome string) string {
+	switch outcome {
+	case "",
+		ucptelemetry.AuthOutcomeNone,
+		ucptelemetry.AuthOutcomeAuthenticated,
+		ucptelemetry.AuthOutcomeMissingToken,
+		ucptelemetry.AuthOutcomeInvalidToken,
+		ucptelemetry.AuthOutcomeExpiredToken,
+		ucptelemetry.AuthOutcomeInsufficientScope:
 		return outcome
 	default:
 		return "other"

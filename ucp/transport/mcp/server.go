@@ -20,6 +20,7 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
@@ -146,6 +147,22 @@ func WithSessionStore(store SessionStore) ServerOption {
 		if store != nil && !c.requireSessionSet {
 			c.requireSession = true
 		}
+	}
+}
+
+// WithTokenVerifier configures an [identity.TokenVerifier] for inbound Bearer
+// access token authentication on the underlying [transport.ServiceWrapper].
+func WithTokenVerifier(v identity.TokenVerifier) ServerOption {
+	return func(c *serverConfig) {
+		c.wrapperOpts = append(c.wrapperOpts, transport.WithTokenVerifier(v))
+	}
+}
+
+// WithRequireLinkedIdentity enforces OAuth 2.0 Bearer authentication on inbound
+// MCP tool operations (all operations when ops is empty, or the listed ops).
+func WithRequireLinkedIdentity(ops ...string) ServerOption {
+	return func(c *serverConfig) {
+		c.wrapperOpts = append(c.wrapperOpts, transport.WithRequireLinkedIdentity(ops...))
 	}
 }
 
@@ -1005,8 +1022,10 @@ func mapTransportErrorToRPCCode(err error) int {
 		return CodeAppCapacityExceeded
 	case http.StatusConflict:
 		return CodeAppConflict
-	case http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusUnauthorized:
 		return CodeAppUnauthorized
+	case http.StatusForbidden:
+		return CodeAppForbidden
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
 		return CodeInvalidParams
 	default:

@@ -20,6 +20,7 @@ import (
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
@@ -48,7 +49,30 @@ const (
 	TokenRequiresEscalation = "tok_requires_escalation" // #nosec G101 -- conformance test payment token trigger
 	// InstrumentEmbedded selects the embedded checkout handoff flow on Create/UpdateCheckout.
 	InstrumentEmbedded = "inst_embedded" // #nosec G101 -- conformance test payment instrument trigger
+	// DefaultAccessToken is the pre-seeded Bearer access token accepted by the
+	// built-in ucpcheck identity-linking verifier when WithIdentityLinking is enabled.
+	DefaultAccessToken = "ucpcheck_tok_buyer_01" // #nosec G101 -- conformance test bearer token trigger
 )
+
+// IdentityLinkingOptions configures optional OAuth 2.0 Identity Linking
+// conformance mode on [Server].
+type IdentityLinkingOptions struct {
+	// Metadata overrides the RFC 8414 metadata served at
+	// GET /.well-known/oauth-authorization-server. Empty fields are defaulted
+	// against the server's BaseURL.
+	Metadata identity.AuthorizationServerMetadata
+	// TokenVerifier verifies inbound Bearer access tokens. When nil, Server
+	// installs a built-in in-memory mock verifier pre-seeded with
+	// [DefaultAccessToken] and manageable via [Server.RegisterAccessToken].
+	TokenVerifier identity.TokenVerifier
+	// RequireLinkedIdentity requires a valid Bearer access token on all
+	// operations when RequireIdentityOps is empty, or on RequireIdentityOps.
+	RequireLinkedIdentity bool
+	RequireIdentityOps    []string
+	// Providers advertises trusted identity providers in the profile's
+	// dev.ucp.common.identity_linking capability config.providers field.
+	Providers []schema.TrustedIdentityProvider
+}
 
 // Option configures a [Server].
 type Option func(*serverOptions)
@@ -72,6 +96,8 @@ type serverOptions struct {
 	requireUCPAgent       bool
 	allowInsecureLoopback bool
 	clock                 func() time.Time
+	identityEnabled       bool
+	identityOpts          IdentityLinkingOptions
 }
 
 // WithBaseURL overrides the merchant base URL advertised in /.well-known/ucp
@@ -187,6 +213,17 @@ func WithClock(clock func() time.Time) Option {
 	}
 }
 
+// WithIdentityLinking enables optional OAuth 2.0 Identity Linking conformance
+// mode on [Server], advertising dev.ucp.common.identity_linking in
+// /.well-known/ucp, serving GET /.well-known/oauth-authorization-server, and
+// verifying Bearer access tokens on REST and MCP endpoints.
+func WithIdentityLinking(opts IdentityLinkingOptions) Option {
+	return func(o *serverOptions) {
+		o.identityEnabled = true
+		o.identityOpts = opts
+	}
+}
+
 // Server hosts a seeded in-process UCP merchant exposing /.well-known/ucp,
 // REST (/ucp/...), and MCP Streamable HTTP (/mcp) handlers sharing a single
 // [transport.ServiceWrapper].
@@ -204,6 +241,8 @@ type Server struct {
 	wrapper      *transport.ServiceWrapper
 	restHandler  http.Handler
 	mcpHandler   http.Handler
+	oauthMeta    *identity.AuthorizationServerMetadata
+	mockVerifier *memoryTokenVerifier
 	mux          *http.ServeMux
 }
 
@@ -307,9 +346,36 @@ func NewServer(opts ...Option) (*Server, error) {
 		handlers.Checkout = wrappedCheckout
 	}
 
+	var (
+		oauthMeta     *identity.AuthorizationServerMetadata
+		mockVerifier  *memoryTokenVerifier
+		tokenVerifier identity.TokenVerifier
+		idCapConfig   json.RawMessage
+	)
+	if cfg.identityEnabled {
+		meta := defaultOAuthMetadata(cfg.baseURL, cfg.identityOpts.Metadata)
+		oauthMeta = &meta
+		if cfg.identityOpts.TokenVerifier != nil {
+			tokenVerifier = cfg.identityOpts.TokenVerifier
+		} else {
+			mockVerifier = newMemoryTokenVerifier(cfg.baseURL, cfg.clock)
+			tokenVerifier = mockVerifier
+		}
+		capCfg := schema.IdentityLinkingConfig{
+			AuthorizationServer: meta.Issuer,
+			Providers:           slices.Clone(cfg.identityOpts.Providers),
+			ScopesSupported:     slices.Clone(meta.ScopesSupported),
+		}
+		encodedCfg, mErr := json.Marshal(capCfg)
+		if mErr != nil {
+			return nil, fmt.Errorf("ucpcheck: encoding identity_linking capability config: %w", mErr)
+		}
+		idCapConfig = encodedCfg
+	}
+
 	profiles := make([]*discovery.Profile, 0, len(versions))
 	for _, ver := range versions {
-		profile := buildMerchantProfileForVersion(cfg.baseURL, ver, jwk, handlers, cfg.capabilitiesSet, cfg.capabilities)
+		profile := buildMerchantProfileForVersion(cfg.baseURL, ver, jwk, handlers, cfg.capabilitiesSet, cfg.capabilities, cfg.identityEnabled, idCapConfig)
 		if err := discovery.VerifyProfileAuthoritiesWithOptions(profile, urlOpts); err != nil {
 			return nil, fmt.Errorf("ucpcheck: internal profile authority check failed: %w", err)
 		}
@@ -334,6 +400,12 @@ func NewServer(opts ...Option) (*Server, error) {
 	}
 	if cfg.agentResolver != nil {
 		wrapperOpts = append(wrapperOpts, transport.WithAgentProfileResolver(cfg.agentResolver))
+	}
+	if cfg.identityEnabled {
+		wrapperOpts = append(wrapperOpts, transport.WithTokenVerifier(tokenVerifier))
+		if cfg.identityOpts.RequireLinkedIdentity || len(cfg.identityOpts.RequireIdentityOps) > 0 {
+			wrapperOpts = append(wrapperOpts, transport.WithRequireLinkedIdentity(cfg.identityOpts.RequireIdentityOps...))
+		}
 	}
 	supportedSpecVersions := spec.DefaultRegistry().SupportedVersions()
 	for _, ver := range versions {
@@ -372,9 +444,14 @@ func NewServer(opts ...Option) (*Server, error) {
 		wrapper:      wrapper,
 		restHandler:  restHandler,
 		mcpHandler:   mcpHandler,
+		oauthMeta:    oauthMeta,
+		mockVerifier: mockVerifier,
 		mux:          http.NewServeMux(),
 	}
 	s.mux.HandleFunc("GET /.well-known/ucp", s.handleWellKnown)
+	if oauthMeta != nil {
+		s.mux.Handle(identity.WellKnownOAuthPath, identity.NewMetadataHandler(*oauthMeta))
+	}
 	s.mux.Handle("/ucp/", restHandler)
 	s.mux.Handle("/mcp", mcpHandler)
 	return s, nil
@@ -431,6 +508,33 @@ func (s *Server) SigningPublicKey() *ecdsa.PublicKey { return s.pubKey }
 // Signer returns the validated P-256 [crypto.Signer] configured on s.
 func (s *Server) Signer() crypto.Signer { return s.signer }
 
+// OAuthMetadata returns a copy of the RFC 8414 metadata served by s when
+// [WithIdentityLinking] is enabled, or nil otherwise.
+func (s *Server) OAuthMetadata() *identity.AuthorizationServerMetadata {
+	if s == nil || s.oauthMeta == nil {
+		return nil
+	}
+	return s.oauthMeta.Clone()
+}
+
+// RegisterAccessToken registers a mock Bearer access token on s's built-in
+// identity verifier (no-op when a custom TokenVerifier was supplied).
+func (s *Server) RegisterAccessToken(token string, id *identity.LinkedIdentity) {
+	if s == nil || s.mockVerifier == nil {
+		return
+	}
+	s.mockVerifier.register(token, id)
+}
+
+// RevokeAccessToken removes a mock Bearer access token from s's built-in
+// identity verifier (no-op when a custom TokenVerifier was supplied).
+func (s *Server) RevokeAccessToken(token string) {
+	if s == nil || s.mockVerifier == nil {
+		return
+	}
+	s.mockVerifier.revoke(token)
+}
+
 func (s *Server) handleWellKnown(w http.ResponseWriter, r *http.Request) {
 	prof := s.profile
 	etag := s.etag
@@ -477,6 +581,8 @@ func buildMerchantProfileForVersion(
 	handlers transport.Handlers,
 	capabilitiesSet bool,
 	requestedCaps []string,
+	identityEnabled bool,
+	identityCapConfig json.RawMessage,
 ) *discovery.Profile {
 	ver := cmp.Or(strings.TrimSpace(version), schema.SpecVersion)
 	type namedCap struct {
@@ -582,6 +688,13 @@ func buildMerchantProfileForVersion(
 			caps[c.name] = []discovery.CapabilityEntry{c.entry}
 		}
 	}
+	if identityEnabled {
+		caps[schema.CapabilityIdentityLinkingID] = []discovery.CapabilityEntry{{
+			Version: ver,
+			Spec:    "https://ucp.dev/" + ver + "/specification/identity-linking",
+			Config:  identityCapConfig,
+		}}
+	}
 
 	paymentHandlers := make(map[string][]discovery.PaymentHandlerEntry)
 	if handlers.Checkout != nil {
@@ -649,15 +762,127 @@ type Merchant struct {
 	baseURL string
 	clock   func() time.Time
 
-	mu        sync.Mutex
-	seq       int64
-	catalog   []schema.CatalogItem
-	locations []schema.Location
-	promos    map[string]promoRule
-	loyalty   map[string]int64
-	carts     map[string]schema.Cart
-	checkouts map[string]schema.Checkout
-	orders    map[string]schema.Order
+	mu           sync.Mutex
+	seq          int64
+	catalog      []schema.CatalogItem
+	locations    []schema.Location
+	promos       map[string]promoRule
+	loyalty      map[string]int64
+	carts        map[string]schema.Cart
+	checkouts    map[string]schema.Checkout
+	orders       map[string]schema.Order
+	lastIdentity *identity.LinkedIdentity
+}
+
+// LastIdentity returns a copy of the most recent verified [*identity.LinkedIdentity]
+// received via [transport.CallContext.Identity], or nil if none was attached.
+func (m *Merchant) LastIdentity() *identity.LinkedIdentity {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastIdentity.Clone()
+}
+
+func (m *Merchant) recordCallIdentity(ctx context.Context) {
+	if call, ok := transport.CallFromContext(ctx); ok && call.Identity != nil {
+		m.lastIdentity = call.Identity.Clone()
+	}
+}
+
+func defaultOAuthMetadata(baseURL string, override identity.AuthorizationServerMetadata) identity.AuthorizationServerMetadata {
+	meta := override
+	meta.Issuer = cmp.Or(strings.TrimSpace(meta.Issuer), baseURL)
+	meta.AuthorizationEndpoint = cmp.Or(strings.TrimSpace(meta.AuthorizationEndpoint), baseURL+"/oauth/authorize")
+	meta.TokenEndpoint = cmp.Or(strings.TrimSpace(meta.TokenEndpoint), baseURL+"/oauth/token")
+	meta.RevocationEndpoint = cmp.Or(strings.TrimSpace(meta.RevocationEndpoint), baseURL+"/oauth/revoke")
+	meta.RegistrationEndpoint = cmp.Or(strings.TrimSpace(meta.RegistrationEndpoint), baseURL+"/oauth/register")
+	meta.JWKSURI = cmp.Or(strings.TrimSpace(meta.JWKSURI), baseURL+"/.well-known/jwks.json")
+	if len(meta.ScopesSupported) == 0 {
+		meta.ScopesSupported = []string{
+			identity.ScopeCheckoutManage,
+			identity.ScopeOrderRead,
+			identity.ScopeOrderManage,
+			identity.ScopeAskRead,
+		}
+	}
+	if len(meta.ResponseTypesSupported) == 0 {
+		meta.ResponseTypesSupported = []string{"code"}
+	}
+	if len(meta.GrantTypesSupported) == 0 {
+		meta.GrantTypesSupported = []string{
+			identity.GrantTypeAuthorizationCode,
+			identity.GrantTypeRefreshToken,
+			identity.GrantTypeJWTBearer,
+		}
+	}
+	if len(meta.TokenEndpointAuthMethodsSupported) == 0 {
+		meta.TokenEndpointAuthMethodsSupported = []string{
+			identity.AuthMethodClientSecretBasic,
+			identity.AuthMethodPrivateKeyJWT,
+		}
+	}
+	if len(meta.CodeChallengeMethodsSupported) == 0 {
+		meta.CodeChallengeMethodsSupported = []string{identity.CodeChallengeMethodS256}
+	}
+	return meta
+}
+
+type memoryTokenVerifier struct {
+	mu     sync.RWMutex
+	clock  func() time.Time
+	tokens map[string]*identity.LinkedIdentity
+}
+
+func newMemoryTokenVerifier(issuer string, clock func() time.Time) *memoryTokenVerifier {
+	if clock == nil {
+		clock = time.Now
+	}
+	v := &memoryTokenVerifier{
+		clock:  clock,
+		tokens: make(map[string]*identity.LinkedIdentity),
+	}
+	v.tokens[DefaultAccessToken] = &identity.LinkedIdentity{
+		Subject:  "usr_ucpcheck_01",
+		Issuer:   issuer,
+		ClientID: "agent_ucpcheck",
+		Scopes: []string{
+			identity.ScopeCheckoutManage,
+			identity.ScopeOrderRead,
+			identity.ScopeOrderManage,
+			identity.ScopeAskRead,
+		},
+	}
+	return v
+}
+
+func (v *memoryTokenVerifier) register(token string, id *identity.LinkedIdentity) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if token == "" || id == nil {
+		return
+	}
+	v.tokens[token] = id.Clone()
+}
+
+func (v *memoryTokenVerifier) revoke(token string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	delete(v.tokens, token)
+}
+
+func (v *memoryTokenVerifier) VerifyAccessToken(_ context.Context, token string) (*identity.LinkedIdentity, error) {
+	v.mu.RLock()
+	id, ok := v.tokens[token]
+	v.mu.RUnlock()
+	if !ok || id == nil {
+		return nil, fmt.Errorf("%w: unknown access token", identity.ErrInvalidToken)
+	}
+	if id.IsExpired(v.clock()) {
+		return nil, fmt.Errorf("%w: access token expired", identity.ErrInvalidToken)
+	}
+	return id.Clone(), nil
 }
 
 var _ transport.MerchantService = (*Merchant)(nil)
@@ -809,9 +1034,10 @@ func (m *Merchant) nextID(prefix string) string {
 }
 
 // SearchCatalog implements [transport.MerchantService].
-func (m *Merchant) SearchCatalog(_ context.Context, req *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error) {
+func (m *Merchant) SearchCatalog(ctx context.Context, req *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
 
 	var matched []schema.CatalogItem
 	q := strings.ToLower(strings.TrimSpace(req.Query))
@@ -998,6 +1224,7 @@ func (m *Merchant) CancelCart(_ context.Context, id string) (*schema.Cart, error
 func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
 
 	currency := req.Currency
 	var lineItems []schema.LineItem
@@ -1078,9 +1305,10 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 }
 
 // GetCheckout implements [transport.MerchantService].
-func (m *Merchant) GetCheckout(_ context.Context, id string) (*schema.Checkout, error) {
+func (m *Merchant) GetCheckout(ctx context.Context, id string) (*schema.Checkout, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
 	chk, ok := m.checkouts[id]
 	if !ok {
 		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
@@ -1089,9 +1317,10 @@ func (m *Merchant) GetCheckout(_ context.Context, id string) (*schema.Checkout, 
 }
 
 // UpdateCheckout implements [transport.MerchantService].
-func (m *Merchant) UpdateCheckout(_ context.Context, id string, req *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
+func (m *Merchant) UpdateCheckout(ctx context.Context, id string, req *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
 	chk, ok := m.checkouts[id]
 	if !ok {
 		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
@@ -1148,6 +1377,7 @@ func (m *Merchant) UpdateCheckout(_ context.Context, id string, req *schema.Upda
 func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.recordCallIdentity(ctx)
 
 	chk, ok := m.checkouts[id]
 	if !ok {
