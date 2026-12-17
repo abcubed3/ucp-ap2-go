@@ -3,6 +3,7 @@ docs/internal/
 
 # Local feature implementation plans
 implementation/
+implementations/
 
 # macOS metadata
 .DS_Store
