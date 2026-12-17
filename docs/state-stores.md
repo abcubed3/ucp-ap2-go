@@ -10,13 +10,15 @@ When running **multiple replicas** behind a load balancer—or when state must s
 
 | Store | Package | Key Scope | What it shares across replicas | Typical Serialized Size |
 | --- | --- | --- | --- | --- |
-| `CheckoutSessionStore` | `ucp/transport` | `(MerchantID, CheckoutID)` | `*negotiate.NegotiatedSession` (`Capabilities`, `CapabilityMap`, `ActiveCapabilities`, `ActiveExtensions`), `AP2Locked`, `CheckoutHash`, `TotalAmount`, `Currency`, `LineItemSKUs`, and `ExpiresAt`. | **~1–2 KB** per active checkout |
+| `CheckoutSessionStore` | `ucp/transport` | `(MerchantID, CheckoutID)` | `*negotiate.NegotiatedSession` (`Capabilities`, `CapabilityMap`, `ActiveCapabilities`, `ActiveExtensions`), `AP2Locked`, `CompleteInProgress`, `CheckoutHash`, `TotalAmount`, `Currency`, `LineItemSKUs`, and `ExpiresAt`. | **~1–2 KB** per active checkout |
 | `IdempotencyStore` | `ucp/transport` | `(MerchantID, AgentScope, Operation, ResourceID, Key)` | In-flight request leases (with fencing `Token`), JCS request hash, and cached responses. | ~0.5–4 KB (depends on cached response body) |
 | `RedemptionStore` | `ucp/ap2bridge` | `(tenantID, JTI \| digest \| openMandateKey)` | Two-phase closed-mandate replay protection and cumulative Autonomous Open Mandate spend ledgers. | ~128–256 bytes per entry |
 | `DeduplicationStore` | `ucp/webhooks` | `(event.MerchantID, eventID)` | Webhook event processing leases (with internal token fencing) and processed-event markers. | ~64–128 bytes per event |
 | `SessionStore` | `ucp/transport/mcp` | `sessionID` (bound to `Owner`) | `Mcp-Session-Id` ownership, protocol version, and sliding idle timeouts across pods. | ~128–256 bytes per session |
 
-> **Capacity planning note for `CheckoutSessionStore`:** Each `CheckoutSessionRecord` embeds `*negotiate.NegotiatedSession` (containing `Capabilities`, `CapabilityMap`, `ActiveCapabilities`, and `ActiveExtensions` alongside checkout digest, total, currency, and line-item SKUs). Budget **~1–2 KB** per active checkout record (plus backend key/index overhead) rather than a minimal hash-only entry.
+> **Capacity planning note for `CheckoutSessionStore`:** Each `CheckoutSessionRecord` embeds `*negotiate.NegotiatedSession` (containing `Capabilities`, `CapabilityMap`, `ActiveCapabilities`, and `ActiveExtensions` alongside checkout digest, total, currency, `CompleteInProgress`, and line-item SKUs). Budget **~1–2 KB** per active checkout record (plus backend key/index overhead) rather than a minimal hash-only entry.
+>
+> **Autonomous agent state (`ap2/agent.MandateStore`):** On the Shopping Agent side, `ap2/agent.NewMandateSigner` uses `agent.MandateStore` (defaulting to `agent.MemoryMandateStore` for single-process agents) to acquire exclusive anti-double-spend leases per Open Mandate handle before issuing closed chains and to unlock handles upon verified `unresolved_constraint` Rejection Receipts.
 
 ---
 

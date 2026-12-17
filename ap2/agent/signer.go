@@ -12,6 +12,7 @@ import (
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
+	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 )
@@ -75,6 +76,7 @@ type MandateSignerConfig struct {
 	MaxTTL                time.Duration
 	Location              *time.Location
 	OnAutonomousExecution func(AutonomousExecutionEvent)
+	Observer              telemetry.Observer
 }
 
 // MandateSigner encapsulates the Shopping Agent's private key (`agent_sk`) and
@@ -91,6 +93,7 @@ type MandateSigner struct {
 	maxTTL        time.Duration
 	location      *time.Location
 	onExecution   func(AutonomousExecutionEvent)
+	observer      telemetry.Observer
 }
 
 // NewMandateSigner creates a [MandateSigner] wrapping cfg.Signer with
@@ -127,6 +130,7 @@ func NewMandateSigner(cfg MandateSignerConfig) (*MandateSigner, error) {
 		maxTTL:       cfg.MaxTTL,
 		location:     loc,
 		onExecution:  cfg.OnAutonomousExecution,
+		observer:     telemetry.Safe(cfg.Observer),
 	}, nil
 }
 
@@ -222,7 +226,49 @@ func (s *MandateSigner) RegisterOpenPayment(ctx context.Context, rawToken string
 // SignClosedCheckout deterministically evaluates OpenCheckout constraints against
 // the checkout payload/JWT BEFORE acquiring a lease or invoking `agent_sk.Sign`,
 // returning `*EscalationRequiredError` on constraint failure without locking.
+func mapAgentRoleErrCode(err error) string {
+	switch {
+	case errors.Is(err, ErrDoubleSpendInFlight), errors.Is(err, ErrDoubleSpendBlocked), errors.Is(err, ErrHandleExhausted):
+		return "double_spend_blocked"
+	case errors.Is(err, verify.ErrPresetClaimMismatch):
+		return "preset_claim_mismatch"
+	case errors.Is(err, verify.ErrRecurrenceExceeded):
+		return "recurrence_exceeded"
+	case errors.Is(err, verify.ErrUnresolvedConstraint):
+		return "unresolved_constraint"
+	default:
+		return verify.ErrorCode(err)
+	}
+}
+
+// SignClosedCheckout acquires an exclusive anti-double-spend lease on id,
+// verifies Open Checkout Mandate constraints against in, prunes unused
+// selective disclosures before chaining, and returns a delegated dSD-JWT
+// Checkout Mandate presentation.
 func (s *MandateSigner) SignClosedCheckout(ctx context.Context, id MandateHandleID, in SignCheckoutInput) (*SignedPresentation, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := s.clock()
+	spanCtx, endRole := telemetry.StartRoleOp(ctx, s.observer, telemetry.RoleAgent, "sign_closed_checkout")
+	res, err := s.signClosedCheckout(spanCtx, id, in)
+	ev := telemetry.RoleEvent{
+		Role:      telemetry.RoleAgent,
+		Operation: "sign_closed_checkout",
+		VCT:       mandate.VCTCheckoutMandate,
+		Outcome:   telemetry.OutcomeSuccess,
+		Duration:  s.clock().Sub(start),
+	}
+	if err != nil {
+		ev.Outcome = telemetry.OutcomeFailure
+		ev.Err = err
+		ev.ErrCode = mapAgentRoleErrCode(err)
+	}
+	endRole(ev)
+	return res, err
+}
+
+func (s *MandateSigner) signClosedCheckout(ctx context.Context, id MandateHandleID, in SignCheckoutInput) (*SignedPresentation, error) {
 	stored, err := s.store.Get(ctx, id)
 	if err != nil {
 		return nil, err
@@ -289,7 +335,26 @@ func (s *MandateSigner) SignClosedCheckout(ctx context.Context, id MandateHandle
 		return nil, err
 	}
 
-	rawChain, err := vdc.DelegateMandate(stored.RawToken, s.signer, vdc.DelegateHopOptions{
+	var merchFilter mandate.Merchant
+	var skus []string
+	if chkCtx.Merchant != nil {
+		merchFilter = *chkCtx.Merchant
+	}
+	for _, li := range chkCtx.LineItems {
+		skus = append(skus, li.ID)
+	}
+	parentToken := stored.RawToken
+	lastParentHopIdx := strings.Count(parentToken, "~~")
+	if minAttempt, mErr := vdc.SelectMinimalMandateDisclosures(parentToken, lastParentHopIdx, vdc.MandateDisclosureFilter{
+		MerchantID:      merchFilter.ID,
+		MerchantName:    merchFilter.Name,
+		MerchantWebsite: merchFilter.Website,
+		SKUs:            skus,
+	}); mErr == nil {
+		parentToken = minAttempt
+	}
+
+	minimized, err := vdc.DelegateMandate(parentToken, s.signer, vdc.DelegateHopOptions{
 		KeyID:    s.keyID,
 		Audience: in.Audience,
 		Nonce:    in.Nonce,
@@ -299,27 +364,6 @@ func (s *MandateSigner) SignClosedCheckout(ctx context.Context, id MandateHandle
 	if err != nil {
 		_ = s.store.ReleaseLeaseOnSignError(ctx, id, leaseID)
 		return nil, err
-	}
-
-	var merchFilter mandate.Merchant
-	var skus []string
-	if chkCtx.Merchant != nil {
-		merchFilter = *chkCtx.Merchant
-	}
-	for _, li := range chkCtx.LineItems {
-		skus = append(skus, li.ID)
-	}
-	hopIdx := strings.Count(rawChain, "~~")
-	minimized := rawChain
-	if hopIdx > 0 {
-		if minAttempt, mErr := vdc.SelectMinimalMandateDisclosures(rawChain, hopIdx-1, vdc.MandateDisclosureFilter{
-			MerchantID:      merchFilter.ID,
-			MerchantName:    merchFilter.Name,
-			MerchantWebsite: merchFilter.Website,
-			SKUs:            skus,
-		}); mErr == nil {
-			minimized = minAttempt
-		}
 	}
 	ref, err := receipt.MandateReference(minimized)
 	if err != nil {
@@ -356,6 +400,29 @@ func (s *MandateSigner) SignClosedCheckout(ctx context.Context, id MandateHandle
 // claims, cumulative budget/recurrence usage, and optional InstrumentBinder rules
 // BEFORE acquiring a lease or invoking `agent_sk.Sign`.
 func (s *MandateSigner) SignClosedPayment(ctx context.Context, id MandateHandleID, in SignPaymentInput) (*SignedPresentation, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := s.clock()
+	spanCtx, endRole := telemetry.StartRoleOp(ctx, s.observer, telemetry.RoleAgent, "sign_closed_payment")
+	res, err := s.signClosedPayment(spanCtx, id, in)
+	ev := telemetry.RoleEvent{
+		Role:      telemetry.RoleAgent,
+		Operation: "sign_closed_payment",
+		VCT:       mandate.VCTPaymentMandate,
+		Outcome:   telemetry.OutcomeSuccess,
+		Duration:  s.clock().Sub(start),
+	}
+	if err != nil {
+		ev.Outcome = telemetry.OutcomeFailure
+		ev.Err = err
+		ev.ErrCode = mapAgentRoleErrCode(err)
+	}
+	endRole(ev)
+	return res, err
+}
+
+func (s *MandateSigner) signClosedPayment(ctx context.Context, id MandateHandleID, in SignPaymentInput) (*SignedPresentation, error) {
 	stored, err := s.store.Get(ctx, id)
 	if err != nil {
 		return nil, err
@@ -417,7 +484,18 @@ func (s *MandateSigner) SignClosedPayment(ctx context.Context, id MandateHandleI
 		return nil, err
 	}
 
-	rawChain, err := vdc.DelegateMandate(stored.RawToken, s.signer, vdc.DelegateHopOptions{
+	parentToken := stored.RawToken
+	lastParentHopIdx := strings.Count(parentToken, "~~")
+	if minAttempt, mErr := vdc.SelectMinimalMandateDisclosures(parentToken, lastParentHopIdx, vdc.MandateDisclosureFilter{
+		MerchantID:      in.Payee.ID,
+		MerchantName:    in.Payee.Name,
+		MerchantWebsite: in.Payee.Website,
+		InstrumentID:    in.PaymentInstrument.ID,
+	}); mErr == nil {
+		parentToken = minAttempt
+	}
+
+	minimized, err := vdc.DelegateMandate(parentToken, s.signer, vdc.DelegateHopOptions{
 		KeyID:    s.keyID,
 		Audience: in.Audience,
 		Nonce:    in.Nonce,
@@ -427,19 +505,6 @@ func (s *MandateSigner) SignClosedPayment(ctx context.Context, id MandateHandleI
 	if err != nil {
 		_ = s.store.ReleaseLeaseOnSignError(ctx, id, leaseID)
 		return nil, err
-	}
-
-	hopIdx := strings.Count(rawChain, "~~")
-	minimized := rawChain
-	if hopIdx > 0 {
-		if minAttempt, mErr := vdc.SelectMinimalMandateDisclosures(rawChain, hopIdx-1, vdc.MandateDisclosureFilter{
-			MerchantID:      in.Payee.ID,
-			MerchantName:    in.Payee.Name,
-			MerchantWebsite: in.Payee.Website,
-			InstrumentID:    in.PaymentInstrument.ID,
-		}); mErr == nil {
-			minimized = minAttempt
-		}
 	}
 	if s.instRegistry != nil {
 		if err := s.instRegistry.ValidateAndBind(in.PaymentInstrument, closedPay, minimized); err != nil {
@@ -479,6 +544,35 @@ func (s *MandateSigner) SignClosedPayment(ctx context.Context, id MandateHandleI
 // If a verified Rejection Receipt reports `unresolved_constraint`, an [EscalationAction]
 // is returned so the caller can trigger Human-Present checkout consent.
 func (s *MandateSigner) RecordCheckoutReceipt(ctx context.Context, id MandateHandleID, merchantPub crypto.PublicKey, receiptJWT string, allowedAlgs []string) (*receipt.CheckoutReceipt, *EscalationAction, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := s.clock()
+	spanCtx, endRole := telemetry.StartRoleOp(ctx, s.observer, telemetry.RoleAgent, "record_checkout_receipt")
+	rec, action, err := s.recordCheckoutReceipt(spanCtx, id, merchantPub, receiptJWT, allowedAlgs)
+	ev := telemetry.RoleEvent{
+		Role:      telemetry.RoleAgent,
+		Operation: "record_checkout_receipt",
+		VCT:       mandate.VCTCheckoutMandate,
+		Outcome:   telemetry.OutcomeSuccess,
+		Duration:  s.clock().Sub(start),
+	}
+	if rec != nil {
+		ev.ReceiptStatus = rec.Status
+		if rec.Error != "" {
+			ev.ErrCode = rec.Error
+		}
+	}
+	if err != nil {
+		ev.Outcome = telemetry.OutcomeFailure
+		ev.Err = err
+		ev.ErrCode = "invalid_credential"
+	}
+	endRole(ev)
+	return rec, action, err
+}
+
+func (s *MandateSigner) recordCheckoutReceipt(ctx context.Context, id MandateHandleID, merchantPub crypto.PublicKey, receiptJWT string, allowedAlgs []string) (*receipt.CheckoutReceipt, *EscalationAction, error) {
 	rec, err := receipt.VerifyCheckoutReceiptWithOptions(merchantPub, receiptJWT, receipt.VerifyOptions{
 		AllowedAlgs: allowedAlgs,
 	})
@@ -506,6 +600,35 @@ func (s *MandateSigner) RecordCheckoutReceipt(ctx context.Context, id MandateHan
 // RecordPaymentReceipt cryptographically verifies an MPP/CP PaymentReceipt and
 // unlocks/commits the in-flight handle lease on matching Reference.
 func (s *MandateSigner) RecordPaymentReceipt(ctx context.Context, id MandateHandleID, issuerPub crypto.PublicKey, receiptJWT string, allowedAlgs []string) (*receipt.PaymentReceipt, *EscalationAction, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := s.clock()
+	spanCtx, endRole := telemetry.StartRoleOp(ctx, s.observer, telemetry.RoleAgent, "record_payment_receipt")
+	rec, action, err := s.recordPaymentReceipt(spanCtx, id, issuerPub, receiptJWT, allowedAlgs)
+	ev := telemetry.RoleEvent{
+		Role:      telemetry.RoleAgent,
+		Operation: "record_payment_receipt",
+		VCT:       mandate.VCTPaymentMandate,
+		Outcome:   telemetry.OutcomeSuccess,
+		Duration:  s.clock().Sub(start),
+	}
+	if rec != nil {
+		ev.ReceiptStatus = rec.Status
+		if rec.Error != "" {
+			ev.ErrCode = rec.Error
+		}
+	}
+	if err != nil {
+		ev.Outcome = telemetry.OutcomeFailure
+		ev.Err = err
+		ev.ErrCode = "invalid_credential"
+	}
+	endRole(ev)
+	return rec, action, err
+}
+
+func (s *MandateSigner) recordPaymentReceipt(ctx context.Context, id MandateHandleID, issuerPub crypto.PublicKey, receiptJWT string, allowedAlgs []string) (*receipt.PaymentReceipt, *EscalationAction, error) {
 	rec, err := receipt.VerifyPaymentReceiptWithOptions(issuerPub, receiptJWT, receipt.VerifyOptions{
 		AllowedAlgs: allowedAlgs,
 	})

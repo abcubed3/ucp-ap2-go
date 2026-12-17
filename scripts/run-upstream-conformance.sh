@@ -149,12 +149,46 @@ print(
 )
 PY
 
+write_go_harness_ap2_helper() { :; }
+
 # 2. Check Docker availability early (or honor explicit SKIP_DOCKER_CONFORMANCE=1 locally).
 if [ "${SKIP_DOCKER_CONFORMANCE:-0}" = "1" ]; then
-  echo "NOTICE: SKIP_DOCKER_CONFORMANCE=1 set — running offline golden conformance vector and simulation checks only."
+  echo "NOTICE: SKIP_DOCKER_CONFORMANCE=1 set — running offline golden conformance vector and simulation checks."
   (cd "$ROOT_DIR/ap2" && go test -v -run '^TestConformance' .)
   (cd "$ROOT_DIR/ucp" && go test -v -run '^TestGolden' .)
   (cd "$ROOT_DIR/ucp" && go test -v -run '^TestConformanceSimulation' ./ucpcheck)
+  if [ -n "${AP2_LOCAL_PYTHON:-}" ] && [ -x "${AP2_LOCAL_PYTHON}" ]; then
+    echo "=== Running live Go <-> Python AP2 v0.2 conformance via AP2_LOCAL_PYTHON ==="
+    LOCAL_HARNESS_DIR="$WORK_DIR/local-harness"
+    LOCAL_AP2_FIXTURES="$WORK_DIR/local-ap2-fixtures"
+    mkdir -p "$LOCAL_HARNESS_DIR" "$LOCAL_AP2_FIXTURES"
+    cat > "$LOCAL_HARNESS_DIR/go.mod" <<EOF
+module example.com/conformance-harness
+
+go ${GO_VERSION}
+
+require (
+	github.com/abcubed3/ucp-ap2-go/ap2 v0.0.0
+	github.com/abcubed3/ucp-ap2-go/ucp v0.0.0
+)
+
+replace (
+	github.com/abcubed3/ucp-ap2-go/ap2 => ${ROOT_DIR}/ap2
+	github.com/abcubed3/ucp-ap2-go/ucp => ${ROOT_DIR}/ucp
+)
+EOF
+    awk '/^cat > "\$HARNESS_DIR\/main.go" <<'\''EOF'\''$/{flag=1;next}/^EOF$/{if(flag){flag=0}}flag' "$0" > "$LOCAL_HARNESS_DIR/main.go"
+    (
+      cd "$LOCAL_HARNESS_DIR"
+      GOWORK=off go mod tidy
+      GOWORK=off go run . \
+        -ap2-only \
+        -ap2-fixtures-dir="$LOCAL_AP2_FIXTURES" \
+        -ap2-local-python="$AP2_LOCAL_PYTHON" \
+        -ap2-local-script="$CONFORMANCE_DIR/ap2_verify.py" \
+        -ap2-local-schema-root="${AP2_LOCAL_SCHEMA_ROOT:-}"
+    )
+  fi
   exit 0
 fi
 
@@ -346,9 +380,9 @@ WORKDIR /workspace
 COPY . /workspace
 COPY .conformance /conformance
 RUN if [ -f pyproject.toml ] || [ -f setup.py ]; then \
-      pip install --no-cache-dir .; \
+      pip install --no-cache-dir . jsonschema referencing; \
     elif [ -f requirements.txt ]; then \
-      pip install --no-cache-dir -r requirements.txt; \
+      pip install --no-cache-dir -r requirements.txt jsonschema referencing; \
     fi
 EOF
 build_image "ap2" "$AP2_IMAGE" "$WORK_DIR/src/ap2/Dockerfile.conformance" "$WORK_DIR/src/ap2"
@@ -449,6 +483,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -476,7 +511,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
@@ -504,8 +538,41 @@ func main() {
 	confRunnerCmdJSON := flag.String("conformance-runner-cmd", "[]", "JSON array for ucp-conformance runner command")
 	ap2Image := flag.String("ap2-image", "", "Docker image for upstream AP2 verifier")
 	ap2VerifyCmdJSON := flag.String("ap2-verify-cmd", "[]", "JSON array for upstream AP2 verify command")
+	ap2Only := flag.Bool("ap2-only", false, "Run only AP2 bidirectional conformance against ap2-local-python")
+	ap2LocalPython := flag.String("ap2-local-python", "", "Optional local python executable for non-Docker AP2 verification")
+	ap2LocalScript := flag.String("ap2-local-script", "", "Optional path to conformance/ap2_verify.py")
+	ap2LocalSchemaRoot := flag.String("ap2-local-schema-root", "", "Optional path to upstream AP2 code/sdk/schemas")
 	simSecret := flag.String("simulation-secret", "ucp-go-conformance-sim-secret", "Simulation secret for order-update webhook tests")
 	flag.Parse()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	if *ap2Only {
+		if *ap2FixturesDir == "" || *ap2LocalPython == "" || *ap2LocalScript == "" {
+			log.Fatal("-ap2-only requires -ap2-fixtures-dir, -ap2-local-python, and -ap2-local-script")
+		}
+		if err := generateAndVerifyAP2Fixtures(ctx, *ap2FixturesDir); err != nil {
+			log.Fatalf("AP2 fixture generation/Go verification failed: %v", err)
+		}
+		cmd := exec.CommandContext(ctx, *ap2LocalPython, *ap2LocalScript)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		cmd.Env = append(os.Environ(),
+			"AP2_FIXTURES_DIR="+*ap2FixturesDir,
+			"AP2_FIXTURES_FILE="+filepath.Join(*ap2FixturesDir, "bundle.json"),
+			"AP2_PY_OUT_FILE="+filepath.Join(*ap2FixturesDir, "py_bundle.json"),
+			"AP2_SCHEMA_ROOT="+*ap2LocalSchemaRoot,
+		)
+		if err := cmd.Run(); err != nil {
+			log.Fatalf("AP2 local python verification failed: %v", err)
+		}
+		if err := verifyPythonAP2Fixtures(*ap2FixturesDir); err != nil {
+			log.Fatalf("Go verification of Python AP2 bundle failed: %v", err)
+		}
+		log.Println("Local bidirectional Go <-> Python AP2 v0.2 conformance passed.")
+		return
+	}
 
 	if *upstreamPort == 0 || *flowerPort == 0 || *certsDir == "" || *ap2FixturesDir == "" || *capturedDir == "" {
 		log.Fatal("missing required flags")
@@ -521,9 +588,6 @@ func main() {
 	if err := json.Unmarshal([]byte(*ap2VerifyCmdJSON), &ap2VerifyCmd); err != nil {
 		log.Fatalf("parse ap2-verify-cmd: %v", err)
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
 
 	// Target 3 Prep: Capture live JSON responses from ucpcheck.Server for ucp-schema validation.
 	log.Println("=== Target 3 (Prep): Capturing live ucpcheck.Server wire responses for ucp-schema ===")
@@ -1585,6 +1649,8 @@ func startGoSignedServerAndProxy(pyKeyID string, pyPub *ecdsa.PublicKey) (*httpt
 func generateAndVerifyAP2Fixtures(ctx context.Context, outDir string) error {
 	now := time.Now().UTC().Truncate(time.Second)
 	exp := now.Add(15 * time.Minute).Unix()
+	notBeforeStr := now.Add(-time.Minute).Format(time.RFC3339)
+	notAfterStr := now.Add(30 * time.Minute).Format(time.RFC3339)
 
 	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -1594,7 +1660,15 @@ func generateAndVerifyAP2Fixtures(ctx context.Context, outDir string) error {
 	if err != nil {
 		return err
 	}
+	subAgentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
 	merchantPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	procPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return err
 	}
@@ -1603,20 +1677,38 @@ func generateAndVerifyAP2Fixtures(ctx context.Context, outDir string) error {
 	if err != nil {
 		return err
 	}
+	userJWK.Kid = "user-k1"
 	agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
 	if err != nil {
 		return err
 	}
+	agentJWK.Kid = "agent-k1"
+	subAgentJWK, err := vdc.JWKFromPublicKey(&subAgentPriv.PublicKey)
+	if err != nil {
+		return err
+	}
+	subAgentJWK.Kid = "subagent-k1"
 	merchantJWK, err := vdc.JWKFromPublicKey(&merchantPriv.PublicKey)
 	if err != nil {
 		return err
 	}
 	merchantJWK.Kid = "merchant-k1"
-
-	checkoutPayload := []byte(`{"id":"chk_conf_1","currency":"USD","totals":[{"type":"total","amount":2500}]}`)
-	checkoutHash, err := jcs.DigestSHA256Base64URL(checkoutPayload)
+	procJWK, err := vdc.JWKFromPublicKey(&procPriv.PublicKey)
 	if err != nil {
 		return err
+	}
+	procJWK.Kid = "proc-k1"
+
+	merchantID := "merchant.example.com"
+	merchantInfo := mandate.Merchant{ID: merchantID, Name: "Conformance Shop"}
+	pispInfo := mandate.PISP{LegalName: "PISP One LLC", BrandName: "PISP One", DomainName: "pisp.example.com"}
+	instInfo := mandate.PaymentInstrument{ID: "card_visa_4242", Type: "credit"}
+	amountMoney := mandate.Amount{Amount: 5000, Currency: "USD"}
+
+	checkoutPayload := []byte(`{"id":"chk_conf_1","merchant":{"id":"merchant.example.com","name":"Conformance Shop"},"line_items":[{"id":"li_1","item":{"id":"sku_coffee","title":"Single Origin Beans","price":2500},"quantity":2,"totals":[{"type":"subtotal","amount":5000},{"type":"total","amount":5000}]}],"status":"ready_for_complete","currency":"USD","totals":[{"type":"subtotal","amount":5000},{"type":"total","amount":5000}],"links":[{"type":"privacy_policy","url":"https://merchant.example.com/privacy"},{"type":"terms_of_service","url":"https://merchant.example.com/tos"}]}`)
+	checkoutJWT, checkoutHash, err := vdc.SignCheckoutJWT(merchantPriv, json.RawMessage(checkoutPayload), vdc.CheckoutJWTConfig{KeyID: "merchant-k1"})
+	if err != nil {
+		return fmt.Errorf("SignCheckoutJWT: %w", err)
 	}
 
 	// UCP+AP2 combined vector: Go signs checkout JSON producing ap2.merchant_authorization detached JWS.
@@ -1632,157 +1724,269 @@ func generateAndVerifyAP2Fixtures(ctx context.Context, outDir string) error {
 		return fmt.Errorf("ap2bridge.VerifyMerchantAuthorizationRaw: %w", err)
 	}
 
-	oc, err := mandate.NewOpenCheckoutMandateBuilder().
-		MandateID("mnd_oc_conf_1").
-		Issuer("https://user.example").
-		Subject("agent:conf").
-		MaxAmount(mandate.Money{AmountMinor: 5000, Currency: "USD"}).
-		AllowedMerchants("merchant.example.com").
-		IssuedAt(now.Unix()).
-		ExpiresAt(exp).
-		Build()
-	if err != nil {
-		return err
-	}
-	openChkVDC, err := vdc.IssueOpenCheckoutMandate(userPriv, oc, vdc.MandateIssueOptions{
-		CNF:                 agentJWK,
-		SelectivelyDisclose: []string{"constraints"},
-		KeyBinding: &vdc.KeyBindingOptions{
-			Audience:     "merchant.example.com",
-			Nonce:        "conf-nonce-1",
-			IssuedAt:     now.Unix(),
-			HolderSigner: agentPriv,
-		},
-	})
-	if err != nil {
-		return err
-	}
-
-	op, err := mandate.NewOpenPaymentMandateBuilder().
-		MandateID("mnd_op_conf_1").
-		Issuer("https://user.example").
-		Subject("agent:conf").
-		MaxAmount(mandate.Money{AmountMinor: 5000, Currency: "USD"}).
-		AllowedMerchants("merchant.example.com").
-		AllowedInstruments("card_visa_4242").
-		IssuedAt(now.Unix()).
-		ExpiresAt(exp).
-		Build()
-	if err != nil {
-		return err
-	}
-	openPayVDC, err := vdc.IssueOpenPaymentMandate(userPriv, op, vdc.MandateIssueOptions{
-		CNF:                 agentJWK,
-		SelectivelyDisclose: []string{"constraints"},
-		KeyBinding: &vdc.KeyBindingOptions{
-			Audience:     "merchant.example.com",
-			Nonce:        "conf-nonce-1",
-			IssuedAt:     now.Unix(),
-			HolderSigner: agentPriv,
-		},
-	})
-	if err != nil {
-		return err
-	}
-
-	cc, err := mandate.NewClosedCheckoutMandateBuilder().
-		MandateID("mnd_cc_conf_1").
-		CheckoutID("chk_conf_1").
-		MerchantID("merchant.example.com").
+	// 1. Direct (1-hop) Checkout & Payment mandates
+	dirChkM, err := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(checkoutJWT).
 		CheckoutHash(checkoutHash).
-		OpenCheckoutMandateHash(vdc.DigestToken(openChkVDC)).
-		Total(mandate.Money{AmountMinor: 2500, Currency: "USD"}).
 		IssuedAt(now.Unix()).
 		ExpiresAt(exp).
 		Build()
 	if err != nil {
 		return err
 	}
-	closedChkVDC, err := vdc.IssueClosedCheckoutMandate(agentPriv, cc, vdc.MandateIssueOptions{})
-	if err != nil {
-		return err
-	}
-
-	cp, err := mandate.NewClosedPaymentMandateBuilder().
-		MandateID("mnd_cp_conf_1").
-		MerchantID("merchant.example.com").
-		CheckoutMandateHash(vdc.DigestToken(closedChkVDC)).
-		OpenPaymentMandateHash(vdc.DigestToken(openPayVDC)).
-		Amount(mandate.Money{AmountMinor: 2500, Currency: "USD"}).
-		Instrument(mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card"}).
-		IssuedAt(now.Unix()).
-		ExpiresAt(exp).
-		Build()
-	if err != nil {
-		return err
-	}
-	closedPayVDC, err := vdc.IssueClosedPaymentMandate(agentPriv, cp, vdc.MandateIssueOptions{})
-	if err != nil {
-		return err
-	}
-
-	res, err := verify.VerifyAutonomousContext(ctx, verify.AutonomousInput{
-		OpenCheckoutVDC:    openChkVDC,
-		OpenPaymentVDC:     openPayVDC,
-		ClosedCheckoutVDC:  closedChkVDC,
-		ClosedPaymentVDC:   closedPayVDC,
-		CheckoutPayload:    checkoutPayload,
-		UserPublicKey:      userJWK,
-		ExpectedMerchantID: "merchant.example.com",
-		ExpectedAudience:   "merchant.example.com",
-		ExpectedNonce:      "conf-nonce-1",
-	}, verify.VerifyOptions{
-		Clock: func() time.Time { return now.Add(time.Minute) },
+	dirChkVDC, err := vdc.IssueDirectCheckoutMandate(userPriv, dirChkM, vdc.MandateIssueOptions{
+		KeyID: "user-k1",
+		CNF:   userJWK,
+		KeyBinding: &vdc.KeyBindingOptions{
+			Audience:     merchantID,
+			Nonce:        "conf-nonce-1",
+			IssuedAt:     now.Unix(),
+			HolderSigner: userPriv,
+		},
 	})
 	if err != nil {
-		return fmt.Errorf("VerifyAutonomousContext: %w", err)
+		return err
 	}
-	if res == nil {
-		return errors.New("VerifyAutonomousContext returned nil result")
+	dirPayM, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(checkoutHash).
+		Payee(merchantInfo).
+		PISP(pispInfo).
+		PaymentAmount(amountMoney).
+		PaymentInstrument(instInfo).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		return err
+	}
+	dirPayVDC, err := vdc.IssueDirectPaymentMandate(userPriv, dirPayM, vdc.MandateIssueOptions{
+		KeyID: "user-k1",
+		CNF:   userJWK,
+		KeyBinding: &vdc.KeyBindingOptions{
+			Audience:     merchantID,
+			Nonce:        "conf-nonce-1",
+			IssuedAt:     now.Unix(),
+			HolderSigner: userPriv,
+		},
+	})
+	if err != nil {
+		return err
 	}
 
-	chkRcpt, err := receipt.SignCheckoutReceipt(merchantPriv, receipt.CheckoutReceipt{
-		ReceiptID:           "rcpt_chk_conf_1",
-		OrderID:             "ord_conf_1",
-		MerchantID:          "merchant.example.com",
-		CheckoutMandateHash: vdc.DigestToken(closedChkVDC),
-		Total:               mandate.Money{AmountMinor: 2500, Currency: "USD"},
+	// 2. Autonomous 2-hop dSD-JWT (sd_hash) Checkout & Payment chains
+	oc, err := mandate.NewOpenCheckoutMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.CheckoutAllowedMerchantsConstraint{Allowed: []mandate.Merchant{merchantInfo}}).
+		AddConstraint(mandate.CheckoutLineItemsConstraint{Items: []mandate.LineItemRequirements{{
+			ID:              "req_coffee",
+			AcceptableItems: []mandate.Item{{ID: "sku_coffee", Title: "Single Origin Beans"}, {ID: "sku_tea", Title: "Loose Leaf Tea"}},
+			Quantity:        2,
+		}}}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		return err
+	}
+	openChkVDC, err := vdc.IssueOpenCheckoutMandateV2(userPriv, oc, vdc.MandateIssueOptions{
+		KeyID:               "user-k1",
+		SelectivelyDisclose: []string{"constraints"},
+	})
+	if err != nil {
+		return err
+	}
+	openChkJWTHash := vdc.DigestToken(openChkVDC)
+
+	autoChkChain, err := vdc.DelegateMandate(openChkVDC, agentPriv, vdc.DelegateHopOptions{
+		KeyID:               "agent-k1",
+		Audience:            merchantID,
+		Nonce:               "conf-nonce-1",
 		IssuedAt:            now.Unix(),
+		HashMode:            vdc.HashModeSDHash,
+		DelegatePayloadSpec: vdc.CheckoutMandateDisclosureSpec(),
+	}, dirChkM)
+	if err != nil {
+		return err
+	}
+
+	minAmt := int64(100)
+	maxOcc := int64(3)
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		Payee(merchantInfo).
+		AddConstraint(mandate.PaymentAllowedPayeesConstraint{Allowed: []mandate.Merchant{merchantInfo}}).
+		AddConstraint(mandate.PaymentAllowedInstrumentsConstraint{Allowed: []mandate.PaymentInstrument{instInfo}}).
+		AddConstraint(mandate.PaymentAllowedPISPsConstraint{Allowed: []mandate.PISP{pispInfo}}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Min: &minAmt, Max: 10000}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: openChkJWTHash}).
+		AddConstraint(mandate.PaymentAgentRecurrenceConstraint{Frequency: "ON_DEMAND", MaxOccurrences: &maxOcc}).
+		AddConstraint(mandate.PaymentBudgetConstraint{Currency: "USD", Max: 15000}).
+		AddConstraint(mandate.PaymentExecutionDateConstraint{NotBefore: notBeforeStr, NotAfter: notAfterStr}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		return err
+	}
+	openPayVDC, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{
+		KeyID:               "user-k1",
+		SelectivelyDisclose: []string{"constraints"},
+	})
+	if err != nil {
+		return err
+	}
+	autoPayChain, err := vdc.DelegateMandate(openPayVDC, agentPriv, vdc.DelegateHopOptions{
+		KeyID:    "agent-k1",
+		Audience: merchantID,
+		Nonce:    "conf-nonce-1",
+		IssuedAt: now.Unix(),
+		HashMode: vdc.HashModeSDHash,
+	}, dirPayM)
+	if err != nil {
+		return err
+	}
+
+	// 3. Autonomous 3-hop dSD-JWT (issuer_jwt_hash mode) Payment chain
+	op3Root, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 10000}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: openChkJWTHash}).
+		RiskData(map[string]any{"score": 10}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		return err
+	}
+	op3RootTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op3Root, vdc.MandateIssueOptions{
+		KeyID:               "user-k1",
+		SelectivelyDisclose: []string{"constraints", "risk_data"},
+	})
+	if err != nil {
+		return err
+	}
+	op3Mid, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": subAgentJWK}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 8000}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: openChkJWTHash}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		return err
+	}
+	midChain, err := vdc.DelegateMandate(op3RootTok, agentPriv, vdc.DelegateHopOptions{
+		KeyID:    "agent-k1",
+		Audience: "subagent.example",
+		Nonce:    "mid-nonce-1",
+		IssuedAt: now.Unix(),
+		HashMode: vdc.HashModeIssuerJWTHash,
+	}, op3Mid)
+	if err != nil {
+		return err
+	}
+	threeHopPayChain, err := vdc.DelegateMandate(midChain, subAgentPriv, vdc.DelegateHopOptions{
+		KeyID:    "subagent-k1",
+		Audience: merchantID,
+		Nonce:    "conf-nonce-1",
+		IssuedAt: now.Unix(),
+		HashMode: vdc.HashModeIssuerJWTHash,
+	}, dirPayM)
+	if err != nil {
+		return err
+	}
+
+	verifyOpts := verify.ChainVerifyOptions{
+		RootKey:                  &userPriv.PublicKey,
+		MerchantPublicKey:        &merchantPriv.PublicKey,
+		CheckoutPayload:          checkoutPayload,
+		ExpectedCheckoutDigest:   checkoutHash,
+		ExpectedOpenCheckoutHash: openChkJWTHash,
+		ExpectedAudience:         merchantID,
+		ExpectedNonce:            "conf-nonce-1",
+		Clock:                    func() time.Time { return now.Add(time.Minute) },
+	}
+	if _, err := verify.VerifyDirectV2Context(ctx, verify.DirectV2Input{
+		CheckoutMandateToken: dirChkVDC,
+		PaymentMandateToken:  dirPayVDC,
+	}, verifyOpts); err != nil {
+		return fmt.Errorf("VerifyDirectV2Context: %w", err)
+	}
+	res, err := verify.VerifyAutonomousV2Context(ctx, verify.AutonomousV2Input{
+		CheckoutMandateChain: autoChkChain,
+		PaymentMandateChain:  autoPayChain,
+	}, verifyOpts)
+	if err != nil || res == nil {
+		return fmt.Errorf("VerifyAutonomousV2Context: %w", err)
+	}
+	if _, err := verify.VerifyPaymentMandateChain(ctx, threeHopPayChain, verifyOpts); err != nil {
+		return fmt.Errorf("VerifyPaymentMandateChain(3-hop): %w", err)
+	}
+
+	// 4. Signed Success & Rejection Receipts bound to leaf ClosedMandateJWT hashes
+	chkRef, err := receipt.MandateReference(autoChkChain)
+	if err != nil {
+		return err
+	}
+	payRef, err := receipt.MandateReference(autoPayChain)
+	if err != nil {
+		return err
+	}
+	chkRcpt, err := receipt.SignCheckoutReceipt(merchantPriv, receipt.CheckoutReceipt{
+		Status:    receipt.StatusSuccess,
+		ISS:       merchantID,
+		IAT:       now.Unix(),
+		Reference: chkRef,
+		OrderID:   "ord_conf_1",
 	}, receipt.WithKeyID("merchant-k1"))
 	if err != nil {
 		return err
 	}
-
 	payRcpt, err := receipt.SignPaymentReceipt(merchantPriv, receipt.PaymentReceipt{
-		ReceiptID:           "rcpt_pay_conf_1",
-		TransactionID:       "txn_conf_1",
-		ProcessorID:         "psp.example.com",
-		PaymentMandateHash:  vdc.DigestToken(closedPayVDC),
-		CheckoutReceiptHash: receipt.DigestReceipt(chkRcpt),
-		Amount:              mandate.Money{AmountMinor: 2500, Currency: "USD"},
-		Status:              receipt.StatusCaptured,
-		IssuedAt:            now.Unix(),
+		Status:                receipt.StatusSuccess,
+		ISS:                   "pisp.example.com",
+		IAT:                   now.Unix(),
+		Reference:             payRef,
+		PaymentID:             "pay_conf_1",
+		PSPConfirmationID:     "psp_conf_1",
+		NetworkConfirmationID: "net_conf_1",
+	}, receipt.WithKeyID("merchant-k1"))
+	if err != nil {
+		return err
+	}
+	rejChkRcpt, err := receipt.SignCheckoutReceipt(merchantPriv, receipt.CheckoutReceipt{
+		Status:           receipt.StatusError,
+		ISS:              merchantID,
+		IAT:              now.Unix(),
+		Reference:        chkRef,
+		Error:            receipt.ErrCodeUnresolvedConstraint,
+		ErrorDescription: "Checkout violated budget constraint.",
 	}, receipt.WithKeyID("merchant-k1"))
 	if err != nil {
 		return err
 	}
 
 	bundle := map[string]any{
-		"open_checkout_vdc":              openChkVDC,
-		"open_payment_vdc":               openPayVDC,
-		"closed_checkout_vdc":            closedChkVDC,
-		"closed_payment_vdc":             closedPayVDC,
+		"direct_checkout_vdc":            dirChkVDC,
+		"direct_payment_vdc":             dirPayVDC,
+		"autonomous_checkout_chain":      autoChkChain,
+		"autonomous_payment_chain":       autoPayChain,
+		"three_hop_payment_chain":        threeHopPayChain,
+		"checkout_jwt":                   checkoutJWT,
 		"checkout_payload":               string(checkoutPayload),
 		"expected_checkout_hash":         checkoutHash,
-		"expected_audience":              "merchant.example.com",
+		"expected_audience":              merchantID,
 		"expected_nonce":                 "conf-nonce-1",
 		"checkout_receipt":               chkRcpt,
 		"payment_receipt":                payRcpt,
+		"rejection_checkout_receipt":     rejChkRcpt,
 		"ucp_ap2_checkout":               string(signedCheckoutJSON),
 		"ucp_ap2_merchant_authorization": merchantAuthJWS,
 		"user_jwk":                       userJWK,
 		"agent_jwk":                      agentJWK,
+		"subagent_jwk":                   subAgentJWK,
 		"merchant_jwk":                   merchantJWK,
+		"processor_jwk":                  procJWK,
 	}
 	raw, err := json.MarshalIndent(bundle, "", "  ")
 	if err != nil {
@@ -1797,50 +2001,130 @@ func verifyPythonAP2Fixtures(inDir string) error {
 		return fmt.Errorf("read py_bundle.json: %w", err)
 	}
 	var pyBundle struct {
-		SDJWT            string   `json:"sd_jwt"`
-		JWSReceipt       string   `json:"jws_receipt"`
-		IssuerJWK        *vdc.JWK `json:"issuer_jwk"`
-		HolderJWK        *vdc.JWK `json:"holder_jwk"`
-		ExpectedAudience string   `json:"expected_audience"`
-		ExpectedNonce    string   `json:"expected_nonce"`
+		DirectCheckoutVDC             string   `json:"direct_checkout_vdc"`
+		DirectPaymentVDC              string   `json:"direct_payment_vdc"`
+		AutonomousCheckoutChain       string   `json:"autonomous_checkout_chain"`
+		AutonomousPaymentChain        string   `json:"autonomous_payment_chain"`
+		ThreeHopPaymentChain          string   `json:"three_hop_payment_chain"`
+		CheckoutJWT                   string   `json:"checkout_jwt"`
+		CheckoutPayload               string   `json:"checkout_payload"`
+		ExpectedCheckoutHash          string   `json:"expected_checkout_hash"`
+		CheckoutReceipt               string   `json:"checkout_receipt"`
+		PaymentReceipt                string   `json:"payment_receipt"`
+		RejectionCheckoutReceipt      string   `json:"rejection_checkout_receipt"`
+		NegTamperedCheckoutJWT        string   `json:"neg_tampered_checkout_jwt"`
+		NegUnresolvedPaymentChain     string   `json:"neg_unresolved_payment_chain"`
+		NegPresetMismatchPaymentChain string   `json:"neg_preset_mismatch_payment_chain"`
+		NegWrongRefReceipt            string   `json:"neg_wrong_ref_receipt"`
+		UserJWK                       *vdc.JWK `json:"user_jwk"`
+		AgentJWK                      *vdc.JWK `json:"agent_jwk"`
+		MerchantJWK                   *vdc.JWK `json:"merchant_jwk"`
+		ProcessorJWK                  *vdc.JWK `json:"processor_jwk"`
+		ExpectedMerchantID            string   `json:"expected_merchant_id"`
+		ExpectedAudience              string   `json:"expected_audience"`
+		ExpectedNonce                 string   `json:"expected_nonce"`
+		IssuedAt                      int64    `json:"issued_at"`
 	}
 	if err := json.Unmarshal(raw, &pyBundle); err != nil {
 		return fmt.Errorf("decode py_bundle.json: %w", err)
 	}
-	issuerPub, err := pyBundle.IssuerJWK.PublicKey()
+	userPub, err := pyBundle.UserJWK.PublicKey()
 	if err != nil {
-		return fmt.Errorf("issuer JWK: %w", err)
+		return fmt.Errorf("user JWK: %w", err)
+	}
+	merchantPub, err := pyBundle.MerchantJWK.PublicKey()
+	if err != nil {
+		return fmt.Errorf("merchant JWK: %w", err)
+	}
+	procPub, err := pyBundle.ProcessorJWK.PublicKey()
+	if err != nil {
+		return fmt.Errorf("processor JWK: %w", err)
 	}
 
-	parsed, err := vdc.ParseAndVerifySDJWT(pyBundle.SDJWT, vdc.VerifySDJWTOptions{
-		IssuerKey:         issuerPub,
-		Now:               time.Now(),
-		ClockSkew:         2 * time.Minute,
-		RequireKeyBinding: true,
-		ExpectedAudience:  pyBundle.ExpectedAudience,
-		ExpectedNonce:     pyBundle.ExpectedNonce,
-		RequiredClaims:    []string{"constraints"},
-	})
-	if err != nil {
-		return fmt.Errorf("ParseAndVerifySDJWT(py->go): %w", err)
-	}
-	if !parsed.HasKeyBinding {
-		return errors.New("expected HasKeyBinding=true on Python-issued SD-JWT")
-	}
-	if parsed.Claims["mandate_id"] != "mnd_py_oc_1" {
-		return fmt.Errorf("unexpected mandate_id %v", parsed.Claims["mandate_id"])
+	var opts clockNowFn
+	_ = opts
+	verifyTime := time.Unix(pyBundle.IssuedAt, 0).Add(5 * time.Second)
+	chainOpts := verify.ChainVerifyOptions{
+		RootKey:                      userPub,
+		MerchantPublicKey:            merchantPub,
+		CheckoutPayload:              []byte(pyBundle.CheckoutPayload),
+		ExpectedCheckoutDigest:       pyBundle.ExpectedCheckoutHash,
+		ExpectedAudience:             pyBundle.ExpectedAudience,
+		ExpectedNonce:                pyBundle.ExpectedNonce,
+		AllowMissingExpectedAudNonce: true,
+		Clock:                        func() time.Time { return verifyTime },
 	}
 
-	jwsParsed, err := vdc.VerifyJWS(issuerPub, pyBundle.JWSReceipt, vdc.JWSVerifyOptions{})
+	// 1. Direct (1-hop from MandateClient.create, no cnf/kb+jwt) Python -> Go
+	directOpts := chainOpts
+	directOpts.ExpectedAudience = ""
+	directOpts.ExpectedNonce = ""
+	if _, err := verify.VerifyDirectV2Context(context.Background(), verify.DirectV2Input{
+		CheckoutMandateToken: pyBundle.DirectCheckoutVDC,
+		PaymentMandateToken:  pyBundle.DirectPaymentVDC,
+	}, directOpts); err != nil {
+		return fmt.Errorf("VerifyDirectV2Context(py->go): %w", err)
+	}
+
+	// 2. Autonomous 2-hop (sd_hash) Python -> Go
+	if _, err := verify.VerifyAutonomousV2Context(context.Background(), verify.AutonomousV2Input{
+		CheckoutMandateChain: pyBundle.AutonomousCheckoutChain,
+		PaymentMandateChain:  pyBundle.AutonomousPaymentChain,
+	}, chainOpts); err != nil {
+		return fmt.Errorf("VerifyAutonomousV2Context(py->go): %w", err)
+	}
+
+	// 3. Autonomous 3-hop (issuer_jwt_hash with pruned disclosure) Python -> Go
+	pyAutoChk, err := verify.VerifyCheckoutMandateChain(context.Background(), pyBundle.AutonomousCheckoutChain, chainOpts)
 	if err != nil {
-		return fmt.Errorf("VerifyJWS(py->go receipt): %w", err)
+		return fmt.Errorf("VerifyCheckoutMandateChain(py->go): %w", err)
 	}
-	if !strings.Contains(string(jwsParsed.Payload), "rcpt_py_1") {
-		return fmt.Errorf("unexpected Python receipt payload: %s", jwsParsed.Payload)
+	chainOpts.ExpectedOpenCheckoutHash = pyAutoChk.OpenCheckoutSDHash
+	if _, err := verify.VerifyPaymentMandateChain(context.Background(), pyBundle.ThreeHopPaymentChain, chainOpts); err != nil {
+		return fmt.Errorf("VerifyPaymentMandateChain(py->go 3-hop): %w", err)
 	}
-	log.Println("PASS [AP2 Py->Go]: verified Python-issued SD-JWT + kb+jwt + JWS receipt")
+
+	// 4. Success & Rejection Receipts Python -> Go
+	chkRef, err := receipt.MandateReference(pyBundle.AutonomousCheckoutChain)
+	if err != nil {
+		return err
+	}
+	payRef, err := receipt.MandateReference(pyBundle.AutonomousPaymentChain)
+	if err != nil {
+		return err
+	}
+	if _, err := receipt.VerifyCheckoutReceipt(merchantPub, pyBundle.CheckoutReceipt, chkRef); err != nil {
+		return fmt.Errorf("VerifyCheckoutReceipt(py->go): %w", err)
+	}
+	if _, err := receipt.VerifyPaymentReceipt(procPub, pyBundle.PaymentReceipt, payRef); err != nil {
+		return fmt.Errorf("VerifyPaymentReceipt(py->go): %w", err)
+	}
+	rej, err := receipt.VerifyCheckoutReceipt(merchantPub, pyBundle.RejectionCheckoutReceipt, chkRef)
+	if err != nil || rej.Status != receipt.StatusError || rej.Error != receipt.ErrCodeUnresolvedConstraint {
+		return fmt.Errorf("VerifyCheckoutReceipt(py->go rejection) = (%+v, %v)", rej, err)
+	}
+
+	// 5. Negative Python -> Go counter-example checks
+	if _, err := vdc.VerifyCheckoutJWT(merchantPub, pyBundle.NegTamperedCheckoutJWT, pyBundle.ExpectedCheckoutHash, vdc.HashAlgSHA256, vdc.CheckoutJWTConfig{}); err == nil {
+		return errors.New("expected error on tampered checkout_jwt against expected hash, got nil")
+	}
+	if _, err := verify.VerifyPaymentMandateChain(context.Background(), pyBundle.NegUnresolvedPaymentChain, chainOpts); !errors.Is(err, verify.ErrUnresolvedConstraint) {
+		return fmt.Errorf("expected ErrUnresolvedConstraint on py negative vector, got: %v", err)
+	}
+	if _, err := verify.VerifyPaymentMandateChain(context.Background(), pyBundle.NegPresetMismatchPaymentChain, chainOpts); !errors.Is(err, verify.ErrPresetClaimMismatch) {
+		return fmt.Errorf("expected ErrPresetClaimMismatch on py negative vector, got: %v", err)
+	}
+	if _, err := receipt.VerifyCheckoutReceipt(merchantPub, pyBundle.NegWrongRefReceipt, chkRef); !errors.Is(err, receipt.ErrMandateHashMismatch) {
+		return fmt.Errorf("expected ErrMandateHashMismatch on py negative receipt, got: %v", err)
+	}
+
+	log.Println("PASS [AP2 Py->Go]: verified Python MandateClient/ReceiptClient Direct, 2-hop, 3-hop issuer_jwt_hash, receipts, and negative sentinels")
 	return nil
 }
+
+type clockNowFn func() time.Time
+
+func unusedCryptoRef(_ crypto.PublicKey) {}
 
 func runDockerCheck(image string, cmdArgs []string, dockerFlags []string) error {
 	args := []string{"run", "--rm", "--add-host=host.docker.internal:host-gateway"}

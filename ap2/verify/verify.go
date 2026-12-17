@@ -54,18 +54,21 @@ func effectiveContext(primary, fallback context.Context) context.Context {
 	return context.Background()
 }
 
-func finishVerifySpan(endSpan func(telemetry.VerifyEvent), mode string, clk func() time.Time, start time.Time, errPtr *error) {
-	ev := telemetry.VerifyEvent{
-		Mode:     mode,
-		Outcome:  telemetry.OutcomeSuccess,
-		Duration: clk().Sub(start),
+func finishVerifyEvent(endSpan func(telemetry.VerifyEvent), ev *telemetry.VerifyEvent, clk func() time.Time, start time.Time, errPtr *error) {
+	if ev == nil {
+		ev = &telemetry.VerifyEvent{}
 	}
+	out := *ev
+	out.Outcome = telemetry.OutcomeSuccess
+	out.Duration = clk().Sub(start)
 	if *errPtr != nil {
-		ev.Outcome = telemetry.OutcomeFailure
-		ev.ErrCode = ErrorCode(*errPtr)
-		ev.Err = *errPtr
+		out.Outcome = telemetry.OutcomeFailure
+		if out.ErrCode == "" {
+			out.ErrCode = ErrorCode(*errPtr)
+		}
+		out.Err = *errPtr
 	}
-	endSpan(ev)
+	endSpan(out)
 }
 
 func checkMandateExpiration(claims map[string]any, expiresAt int64, now time.Time, skew time.Duration, allowMissing bool) error {

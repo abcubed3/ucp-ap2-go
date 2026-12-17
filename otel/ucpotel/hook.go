@@ -31,6 +31,7 @@ const (
 	SpanTransportCall      = "ucp.transport.call"
 	SpanWebhookDeliver     = "ucp.webhook.deliver"
 	SpanAP2Bridge          = "ucp.ap2bridge.complete"
+	SpanPaymentAction      = "ucp.payment.action"
 
 	MetricDiscoveryCacheHits   = "ucp.discovery.cache_hits"
 	MetricDiscoveryRequests    = "ucp.discovery.requests"
@@ -40,6 +41,7 @@ const (
 	MetricSignatureRejections  = "ucp.signature.rejections"
 	MetricMCPSessions          = "ucp.mcp.sessions"
 	MetricAP2BridgeCompletions = "ucp.ap2bridge.completions"
+	MetricPaymentActions       = "ucp.payment.actions"
 )
 
 // Option configures a UCP OpenTelemetry hook created by [NewHook].
@@ -118,14 +120,16 @@ type hook struct {
 	signatureRejections  metric.Int64Counter
 	mcpSessions          metric.Int64Counter
 	ap2BridgeCompletions metric.Int64Counter
+	paymentActions       metric.Int64Counter
 	clock                func() time.Time
 }
 
 var (
-	_ ucptelemetry.Hook            = (*hook)(nil)
-	_ ucptelemetry.SpanHook        = (*hook)(nil)
-	_ ucptelemetry.PropagationHook = (*hook)(nil)
-	_ ucptelemetry.EventHook       = (*hook)(nil)
+	_ ucptelemetry.Hook              = (*hook)(nil)
+	_ ucptelemetry.SpanHook          = (*hook)(nil)
+	_ ucptelemetry.PropagationHook   = (*hook)(nil)
+	_ ucptelemetry.EventHook         = (*hook)(nil)
+	_ ucptelemetry.PaymentActionHook = (*hook)(nil)
 )
 
 // NewHook constructs a [ucptelemetry.Hook] (also implementing
@@ -195,6 +199,11 @@ func NewHook(opts ...Option) ucptelemetry.Hook {
 		metric.WithDescription("Total AP2 bridge completions"),
 		metric.WithUnit("{completion}"),
 	))
+	paymentActions := mustCounter(meter.Int64Counter(
+		MetricPaymentActions,
+		metric.WithDescription("Total UCP payment.authentication / Embedded Action events"),
+		metric.WithUnit("{event}"),
+	))
 
 	return &hook{
 		tracer:               tracer,
@@ -207,6 +216,7 @@ func NewHook(opts ...Option) ucptelemetry.Hook {
 		signatureRejections:  signatureRejections,
 		mcpSessions:          mcpSessions,
 		ap2BridgeCompletions: ap2BridgeCompletions,
+		paymentActions:       paymentActions,
 		clock:                cfg.clock,
 	}
 }
@@ -635,6 +645,105 @@ func (h *hook) OnAP2Bridge(ctx context.Context, ev ucptelemetry.AP2BridgeEvent) 
 	h.finishAP2Bridge(spanCtx, span, ev, end)
 }
 
+// StartPaymentAction starts an active "ucp.payment.action" span in ctx and
+// returns a callback finishing the span and incrementing "ucp.payment.actions".
+func (h *hook) StartPaymentAction(ctx context.Context, actionType, lifecycleEvent string) (context.Context, func(ucptelemetry.PaymentActionEvent)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := h.now()
+	bType := boundedPaymentActionType(actionType)
+	bEvent := boundedActionLifecycleEvent(lifecycleEvent)
+	spanCtx, span := h.tracer.Start(
+		ctx,
+		SpanPaymentAction,
+		trace.WithTimestamp(start),
+		trace.WithAttributes(
+			attribute.String("ucp.payment.action_type", bType),
+			attribute.String("ucp.payment.lifecycle_event", bEvent),
+		),
+	)
+	var once sync.Once
+	return spanCtx, func(ev ucptelemetry.PaymentActionEvent) {
+		once.Do(func() {
+			if ev.ActionType == "" {
+				ev.ActionType = actionType
+			}
+			if ev.LifecycleEvent == "" {
+				ev.LifecycleEvent = lifecycleEvent
+			}
+			h.finishPaymentAction(spanCtx, span, ev, h.now())
+		})
+	}
+}
+
+// OnPaymentAction records a "ucp.payment.action" span and increments
+// "ucp.payment.actions" with strictly bounded label values.
+func (h *hook) OnPaymentAction(ctx context.Context, ev ucptelemetry.PaymentActionEvent) {
+	ctx, start, end := h.spanBounds(ctx, ev.Duration)
+	spanCtx, span := h.tracer.Start(
+		ctx,
+		SpanPaymentAction,
+		trace.WithTimestamp(start),
+		trace.WithAttributes(
+			attribute.String("ucp.payment.action_type", boundedPaymentActionType(ev.ActionType)),
+			attribute.String("ucp.payment.lifecycle_event", boundedActionLifecycleEvent(ev.LifecycleEvent)),
+		),
+	)
+	h.finishPaymentAction(spanCtx, span, ev, end)
+}
+
+func (h *hook) finishPaymentAction(ctx context.Context, span trace.Span, ev ucptelemetry.PaymentActionEvent, end time.Time) {
+	bType := boundedPaymentActionType(ev.ActionType)
+	bEvent := boundedActionLifecycleEvent(ev.LifecycleEvent)
+	bDiag := boundedActionDiagnosticCode(ev.DiagnosticCode)
+	bOutcome := boundedActionOutcome(ev)
+
+	spanAttrs := []attribute.KeyValue{
+		attribute.String("ucp.payment.action_type", bType),
+		attribute.String("ucp.payment.lifecycle_event", bEvent),
+		attribute.String("ucp.payment.diagnostic_code", bDiag),
+		attribute.String("ucp.outcome", bOutcome),
+	}
+	if scrubbed := discovery.ScrubURLForTelemetry(ev.ActionURL); scrubbed != "" {
+		spanAttrs = append(spanAttrs, attribute.String("url.full", scrubbed))
+	}
+	span.SetAttributes(spanAttrs...)
+
+	if rawDiag := strings.TrimSpace(ev.DiagnosticCode); rawDiag != "" && bDiag == "other" {
+		if len(rawDiag) > 64 {
+			rawDiag = rawDiag[:64]
+		}
+		span.AddEvent("payment.action.diagnostic", trace.WithAttributes(
+			attribute.String("ucp.payment.raw_diagnostic", rawDiag),
+		))
+	}
+
+	var spanErr error
+	if ev.Err != nil {
+		spanErr = ev.Err
+	} else if bOutcome == "failure" {
+		span.SetStatus(codes.Error, cmpOrString(bDiag, bEvent))
+		span.End(trace.WithTimestamp(end))
+		goto recordMetric
+	}
+	finishSpan(span, spanErr, end)
+
+recordMetric:
+	if h.paymentActions != nil {
+		h.paymentActions.Add(
+			ctx,
+			1,
+			metric.WithAttributes(
+				attribute.String("ucp.payment.action_type", bType),
+				attribute.String("ucp.payment.lifecycle_event", bEvent),
+				attribute.String("ucp.payment.diagnostic_code", bDiag),
+				attribute.String("ucp.outcome", bOutcome),
+			),
+		)
+	}
+}
+
 func (h *hook) finishAP2Bridge(ctx context.Context, span trace.Span, ev ucptelemetry.AP2BridgeEvent, end time.Time) {
 	outcome := boundedAP2Outcome(ev)
 	reason := boundedAP2Reason(ev.ReasonCode, ev.Err)
@@ -866,6 +975,13 @@ func boundedAP2Reason(reason string, err error) string {
 	}
 	switch reason {
 	case "",
+		"mandate_required",
+		"agent_missing_key",
+		"mandate_invalid_signature",
+		"mandate_expired",
+		"mandate_scope_mismatch",
+		"merchant_authorization_invalid",
+		"merchant_authorization_missing",
 		"alg_disallowed",
 		"crit_unsupported",
 		"cnf_key_mismatch",
@@ -880,6 +996,9 @@ func boundedAP2Reason(reason string, err error) string {
 		"instrument_disallowed",
 		"disclosure_tampered",
 		"human_approval_required",
+		"unresolved_constraint",
+		"preset_claim_mismatch",
+		"recurrence_exceeded",
 		"verification_error",
 		"replay_detected",
 		"cumulative_budget_exceeded",
@@ -893,6 +1012,72 @@ func boundedAP2Reason(reason string, err error) string {
 	default:
 		return "other"
 	}
+}
+
+func boundedPaymentActionType(typ string) string {
+	switch strings.TrimSpace(typ) {
+	case ucptelemetry.PaymentActionDeviceDataCollection,
+		"dev.ucp.common.payment.device_data_collection":
+		return ucptelemetry.PaymentActionDeviceDataCollection
+	case ucptelemetry.PaymentActionThreeDSChallenge,
+		"dev.ucp.common.payment.three_ds_challenge":
+		return ucptelemetry.PaymentActionThreeDSChallenge
+	default:
+		return "other"
+	}
+}
+
+func boundedActionLifecycleEvent(event string) string {
+	switch strings.TrimSpace(event) {
+	case ucptelemetry.ActionEventEmitted,
+		ucptelemetry.ActionEventReady,
+		ucptelemetry.ActionEventDone,
+		ucptelemetry.ActionEventError,
+		ucptelemetry.ActionEventReconciled,
+		ucptelemetry.ActionEventFallbackContinueURL:
+		return strings.TrimSpace(event)
+	default:
+		return "other"
+	}
+}
+
+func boundedActionDiagnosticCode(code string) string {
+	switch strings.TrimSpace(code) {
+	case "",
+		"action_unavailable",
+		"action_expired",
+		"action_failed",
+		"origin_rejected",
+		"version_mismatch",
+		"timeout":
+		return strings.TrimSpace(code)
+	default:
+		return "other"
+	}
+}
+
+func boundedActionOutcome(ev ucptelemetry.PaymentActionEvent) string {
+	switch strings.TrimSpace(ev.Outcome) {
+	case "success", "failure", "fallback":
+		return strings.TrimSpace(ev.Outcome)
+	case "":
+		if ev.Err != nil || ev.LifecycleEvent == ucptelemetry.ActionEventError {
+			return "failure"
+		}
+		if ev.LifecycleEvent == ucptelemetry.ActionEventFallbackContinueURL {
+			return "fallback"
+		}
+		return "success"
+	default:
+		return "other"
+	}
+}
+
+func cmpOrString(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 func (h *hook) now() time.Time {

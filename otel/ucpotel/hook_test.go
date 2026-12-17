@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,6 +38,7 @@ type recordedSpan struct {
 	StatusCode   codes.Code
 	StatusDesc   string
 	Errors       []error
+	Events       []string
 }
 
 type spyTracerProvider struct {
@@ -138,6 +140,12 @@ func (s *spySpan) RecordError(err error, _ ...trace.EventOption) {
 	s.tp.mu.Lock()
 	defer s.tp.mu.Unlock()
 	s.rec.Errors = append(s.rec.Errors, err)
+}
+
+func (s *spySpan) AddEvent(name string, _ ...trace.EventOption) {
+	s.tp.mu.Lock()
+	defer s.tp.mu.Unlock()
+	s.rec.Events = append(s.rec.Events, name)
 }
 
 func (s *spySpan) End(opts ...trace.SpanEndOption) {
@@ -738,4 +746,120 @@ func ExampleNewHook() {
 	fmt.Println(outHdr.Get("traceparent"))
 	// Output:
 	// 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+}
+
+func TestHookAP2CodesAndEmbeddedActionBoundedTelemetry(t *testing.T) {
+	t.Parallel()
+
+	tp := &spyTracerProvider{}
+	mp := newSpyMeterProvider()
+	fixedNow := time.Unix(1750000200, 0).UTC()
+
+	h := ucpotel.NewHook(
+		ucpotel.WithTracerProvider(tp),
+		ucpotel.WithMeterProvider(mp),
+		ucpotel.WithClock(func() time.Time { return fixedNow }),
+	)
+
+	// 1. All 7 normative UCP AP2 error codes + open-set fallback to "other".
+	ap2Reasons := []string{
+		"mandate_required",
+		"agent_missing_key",
+		"mandate_invalid_signature",
+		"mandate_expired",
+		"mandate_scope_mismatch",
+		"merchant_authorization_invalid",
+		"merchant_authorization_missing",
+	}
+	for _, code := range ap2Reasons {
+		_, endBridge := ucptelemetry.StartAP2Bridge(t.Context(), h, "complete_checkout", "autonomous")
+		endBridge(ucptelemetry.AP2BridgeEvent{
+			Operation:  "complete_checkout",
+			Mode:       "autonomous",
+			Outcome:    "failure",
+			ReasonCode: code,
+		})
+	}
+	_, endCustomBridge := ucptelemetry.StartAP2Bridge(t.Context(), h, "complete_checkout", "autonomous")
+	endCustomBridge(ucptelemetry.AP2BridgeEvent{
+		Operation:  "complete_checkout",
+		Mode:       "autonomous",
+		Outcome:    "failure",
+		ReasonCode: "custom_unbounded_ap2_reason_xyz",
+	})
+
+	bridgeCounter := mp.counters[ucpotel.MetricAP2BridgeCompletions]
+	if bridgeCounter == nil || len(bridgeCounter.points) != len(ap2Reasons)+1 {
+		t.Fatalf("bridge counter points = %+v", bridgeCounter)
+	}
+	for i, code := range ap2Reasons {
+		if v, _ := bridgeCounter.points[i].Attrs.Value("ucp.reason"); v.AsString() != code {
+			t.Fatalf("point[%d] ucp.reason = %q, want %q", i, v.AsString(), code)
+		}
+	}
+	if v, _ := bridgeCounter.points[len(ap2Reasons)].Attrs.Value("ucp.reason"); v.AsString() != "other" {
+		t.Fatalf("unbounded AP2 reason mapped to %q, want other", v.AsString())
+	}
+
+	// 2. Payment Authentication / Embedded Action lifecycle + credential URL scrubbing + open-set diagnostic fallback.
+	parentCtx, parentSpan := tp.Tracer("host").Start(t.Context(), "embedded.action.flow")
+	actCtx, endReady := ucptelemetry.StartPaymentAction(parentCtx, h, "dev.ucp.common.payment.three_ds_challenge", ucptelemetry.ActionEventReady)
+	if trace.SpanContextFromContext(actCtx).TraceID() != parentSpan.SpanContext().TraceID() {
+		t.Fatal("StartPaymentAction broke active trace parenting")
+	}
+	endReady(ucptelemetry.PaymentActionEvent{
+		ActionType:     "dev.ucp.common.payment.three_ds_challenge",
+		LifecycleEvent: ucptelemetry.ActionEventReady,
+		ActionURL:      "https://user:secret@acs.example/challenge?token=abc",
+		Outcome:        "success",
+	})
+
+	ucptelemetry.RecordPaymentAction(parentCtx, h, ucptelemetry.PaymentActionEvent{
+		ActionType:     ucptelemetry.PaymentActionDeviceDataCollection,
+		LifecycleEvent: ucptelemetry.ActionEventError,
+		DiagnosticCode: "issuer_acs_custom_99",
+		ActionURL:      "https://user:secret@acs.example/ddc",
+		Outcome:        "failure",
+	})
+	parentSpan.End()
+
+	spans := tp.recorded()
+	if len(spans) < 11 {
+		t.Fatalf("recorded spans = %d, expected >= 11", len(spans))
+	}
+	readySpan := spans[9]
+	if readySpan.Name != ucpotel.SpanPaymentAction || readySpan.ParentSpanID != parentSpan.SpanContext().SpanID() {
+		t.Fatalf("readySpan unexpected: %+v", readySpan)
+	}
+	if readySpan.Attributes["ucp.payment.action_type"].AsString() != "three_ds_challenge" ||
+		readySpan.Attributes["ucp.payment.lifecycle_event"].AsString() != ucptelemetry.ActionEventReady {
+		t.Fatalf("readySpan attributes = %+v", readySpan.Attributes)
+	}
+	scrubbedURL := readySpan.Attributes["url.full"].AsString()
+	if strings.Contains(scrubbedURL, "user") || strings.Contains(scrubbedURL, "secret") || !strings.Contains(scrubbedURL, "acs.example/challenge") {
+		t.Fatalf("url.full not scrubbed properly: %q", scrubbedURL)
+	}
+
+	errSpan := spans[10]
+	if errSpan.Attributes["ucp.payment.diagnostic_code"].AsString() != "other" {
+		t.Fatalf("open-set diagnostic_code = %q, want other", errSpan.Attributes["ucp.payment.diagnostic_code"].AsString())
+	}
+	if !slices.Contains(errSpan.Events, "payment.action.diagnostic") {
+		t.Fatalf("expected payment.action.diagnostic span event for open-set diagnostic code, got %v", errSpan.Events)
+	}
+
+	actCounter := mp.counters[ucpotel.MetricPaymentActions]
+	if actCounter == nil || len(actCounter.points) != 2 {
+		t.Fatalf("payment actions counter points = %+v", actCounter)
+	}
+	for i, pt := range actCounter.points {
+		for _, kv := range pt.Attrs.ToSlice() {
+			if strings.Contains(kv.Value.String(), "secret") || strings.Contains(kv.Value.String(), "issuer_acs_custom_99") || kv.Key == "url.full" {
+				t.Fatalf("metric point[%d] leaked URL or unbounded diagnostic in %s=%s", i, kv.Key, kv.Value.String())
+			}
+		}
+	}
+	if v, _ := actCounter.points[1].Attrs.Value("ucp.payment.diagnostic_code"); v.AsString() != "other" {
+		t.Fatalf("metric point[1] diagnostic_code = %q, want other", v.AsString())
+	}
 }

@@ -459,6 +459,12 @@ func defaultGatewayProfile(baseURL string) *discovery.Profile {
 					Extends: []string{schema.CapabilityCheckoutID},
 					Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`),
 				}},
+				schema.PaymentAuthenticationExtensionID: {{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/payment/extensions/authentication/",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/payment_authentication.schema.json",
+					Extends: []string{schema.CapabilityCheckoutID},
+				}},
 			},
 			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},

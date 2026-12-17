@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -285,7 +286,7 @@ func TestEndToEndA2AAutonomousAP2WithOTel(t *testing.T) {
 		t.Fatalf("DelegateMandate(closedPay): %v", err)
 	}
 
-	completed, task, err := client.CompleteCheckoutWithMandates(
+	completed, err := client.CompleteCheckout(
 		ctx,
 		chk.ID,
 		&schema.CompleteCheckoutRequest{
@@ -294,28 +295,51 @@ func TestEndToEndA2AAutonomousAP2WithOTel(t *testing.T) {
 				HandlerID: "card",
 				Type:      "tokenized_card",
 				Token:     "tok_visa_4242",
+				Credential: json.RawMessage(mustJSON(t, map[string]any{
+					"type":  "token",
+					"token": closedPayToken,
+				})),
 			},
-		},
-		ap2a2a.MandateBundle{
-			Mode:                  "autonomous",
-			OpenCheckoutMandate:   openChkToken,
-			OpenPaymentMandate:    openPayToken,
-			ClosedCheckoutMandate: closedChkToken,
-			ClosedPaymentMandate:  closedPayToken,
+			Extensions: map[string]json.RawMessage{
+				"ap2": json.RawMessage(mustJSON(t, map[string]any{
+					"checkout_mandate": closedChkToken,
+				})),
+			},
 		},
 	)
 	if err != nil {
-		t.Fatalf("CompleteCheckoutWithMandates: %v", err)
+		t.Fatalf("CompleteCheckout: %v", err)
 	}
-	if task.Status.State != a2a.TaskStateCompleted || completed.Status != "completed" {
-		t.Fatalf("unexpected task=%q checkout=%q", task.Status.State, completed.Status)
+	if completed.Status != "completed" {
+		t.Fatalf("unexpected checkout=%q", completed.Status)
 	}
 
-	// 5. Verify embedded AP2 receipt DataPart & cryptographic receipt chain.
-	recBundle, ok, err := a2a.ExtractAP2ReceiptBundle(task.Artifacts[0].Parts)
-	if err != nil || !ok || recBundle.CheckoutReceipt == "" || recBundle.PaymentReceipt == "" {
-		t.Fatalf("ExtractAP2ReceiptBundle = (%+v, %v, %v)", recBundle, ok, err)
+	// 5. Verify embedded AP2 v1 DataPart interoperability & x402 DeriveMandateNonce32 binding.
+	v1MandateParts, err := a2a.EmbedAP2V1MandateParts(ap2a2a.V1Mandates{
+		CheckoutMandateSDJWT: closedChkToken,
+		PaymentMandateSDJWT:  closedPayToken,
+	})
+	if err != nil || len(v1MandateParts) != 2 {
+		t.Fatalf("EmbedAP2V1MandateParts = (%d parts, %v)", len(v1MandateParts), err)
 	}
+	extractedAP2V1Mandates, ok, err := a2a.ExtractAP2MandateBundle(v1MandateParts)
+	if err != nil || !ok || extractedAP2V1Mandates.ClosedCheckoutMandate != closedChkToken {
+		t.Fatalf("ExtractAP2MandateBundle(v1 DataParts) = (%+v, %v, %v)", extractedAP2V1Mandates, ok, err)
+	}
+
+	v1ReceiptsIn := ap2a2a.V1Receipts{
+		CheckoutReceipt: mustRawAP2String(t, completed, "checkout_receipt"),
+		PaymentReceipt:  mustRawAP2String(t, completed, "payment_receipt"),
+	}
+	v1ReceiptParts, err := ap2a2a.EncodeV1ReceiptDataParts(v1ReceiptsIn)
+	if err != nil || len(v1ReceiptParts) != 2 {
+		t.Fatalf("EncodeV1ReceiptDataParts = (%d parts, %v)", len(v1ReceiptParts), err)
+	}
+	roundTripV1Receipts, err := ap2a2a.ExtractReceiptsFromDataParts(v1ReceiptParts)
+	if err != nil || roundTripV1Receipts.CheckoutReceipt != v1ReceiptsIn.CheckoutReceipt || roundTripV1Receipts.PaymentReceipt != v1ReceiptsIn.PaymentReceipt {
+		t.Fatalf("ExtractReceiptsFromDataParts(v1) = (%+v, %v)", roundTripV1Receipts, err)
+	}
+
 	chkRef, err := receipt.MandateReference(closedChkToken)
 	if err != nil {
 		t.Fatalf("MandateReference(chk): %v", err)
@@ -336,6 +360,59 @@ func TestEndToEndA2AAutonomousAP2WithOTel(t *testing.T) {
 	}
 	if verified.Checkout.OrderID != completed.OrderID || verified.Payment.Status != receipt.StatusSuccess {
 		t.Fatalf("unexpected verified receipts: %+v", verified)
+	}
+
+	// Verify DeriveMandateNonce32 x402 instrument binding (matching succeeds, mismatched fails closed).
+	x402BasePM, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: ucpcheck.DefaultBaseURL, Name: ucpcheck.DefaultBaseURL}).
+		PaymentAmount(mandate.Amount{Amount: totalAmt, Currency: "USD"}).
+		PaymentInstrument(mandate.PaymentInstrument{
+			ID:   "x402_usdc_base",
+			Type: "x402",
+			Extensions: rawExtMap(t, map[string]string{
+				"network":       "eip155:8453",
+				"asset":         "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+				"payee_address": "0x2222222222222222222222222222222222222222",
+				"facilitator":   "https://facilitator.example",
+			}),
+		}).
+		IssuedAt(iat).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("NewPaymentMandateBuilder(x402): %v", err)
+	}
+	x402Chain, err := vdc.IssueDirectPaymentMandate(userPriv, x402BasePM, vdc.MandateIssueOptions{KeyID: "user-k1"})
+	if err != nil {
+		t.Fatalf("IssueDirectPaymentMandate(x402): %v", err)
+	}
+	_, expectedNonceHex := mandate.DeriveMandateNonce32(x402Chain)
+	boundX402Inst := mandate.PaymentInstrument{
+		ID:   "x402_usdc_base",
+		Type: "x402",
+		Extensions: rawExtMap(t, map[string]string{
+			"network":             "eip155:8453",
+			"asset":               "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+			"payee_address":       "0x2222222222222222222222222222222222222222",
+			"facilitator":         "https://facilitator.example",
+			"authorization_nonce": expectedNonceHex,
+		}),
+	}
+	binderReg := mandate.DefaultInstrumentBinderRegistry()
+	if err := binderReg.ValidateAndBind(boundX402Inst, x402BasePM, x402Chain); err != nil {
+		t.Fatalf("ValidateAndBind(x402 valid nonce): %v", err)
+	}
+	badNonceInst := boundX402Inst
+	badNonceInst.Extensions = rawExtMap(t, map[string]string{
+		"network":             "eip155:8453",
+		"asset":               "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+		"payee_address":       "0x2222222222222222222222222222222222222222",
+		"facilitator":         "https://facilitator.example",
+		"authorization_nonce": "0x0000000000000000000000000000000000000000000000000000000000000000",
+	})
+	if err := binderReg.ValidateAndBind(badNonceInst, x402BasePM, x402Chain); !errors.Is(err, mandate.ErrInstrumentBindingFailed) {
+		t.Fatalf("ValidateAndBind(x402 bad nonce) = %v, want ErrInstrumentBindingFailed", err)
 	}
 
 	// 6. Verify OpenTelemetry recorded A2A client & server spans and metrics.
@@ -374,5 +451,41 @@ func TestEndToEndA2AAutonomousAP2WithOTel(t *testing.T) {
 	}
 	if len(rm.ScopeMetrics) == 0 {
 		t.Fatal("expected recorded OpenTelemetry scope metrics for A2A + AP2 flow")
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	return string(b)
+}
+
+func rawExtMap(t *testing.T, kv map[string]string) map[string]json.RawMessage {
+	t.Helper()
+	out := make(map[string]json.RawMessage, len(kv))
+	for k, v := range kv {
+		b, _ := json.Marshal(v)
+		out[k] = json.RawMessage(b)
+	}
+	return out
+}
+
+func mustRawAP2String(t *testing.T, chk *schema.Checkout, key string) string {
+	t.Helper()
+	blk, ok, err := ap2bridge.ExtractAP2Block(chk)
+	if err != nil || !ok || blk == nil {
+		t.Fatalf("ExtractAP2Block failed: ok=%v err=%v", ok, err)
+	}
+	switch key {
+	case "checkout_receipt":
+		return blk.CheckoutReceipt
+	case "payment_receipt":
+		return blk.PaymentReceipt
+	default:
+		t.Fatalf("unknown ap2 key %q", key)
+		return ""
 	}
 }

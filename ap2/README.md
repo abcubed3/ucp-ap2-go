@@ -23,90 +23,98 @@ go get github.com/abcubed3/ucp-ap2-go/ap2@v0.1.3
 | --- | --- |
 | `github.com/abcubed3/ucp-ap2-go/ap2` | Module root exporting `SpecVersion = "v0.2"` |
 | `github.com/abcubed3/ucp-ap2-go/ap2/jcs` | RFC 8785 JSON Canonicalization Scheme (`Canonicalize`, `CanonicalizeExcluding`, `DigestSHA256Base64URL`, `DigestSHA256Base64URLExcluding`) with UTF-16 sorting, duplicate-key rejection, and copy-safe `sync.Pool` buffers |
-| `github.com/abcubed3/ucp-ap2-go/ap2/mandate` | `OpenCheckoutMandate`, `ClosedCheckoutMandate`, `OpenPaymentMandate`, `ClosedPaymentMandate`, integer minor-unit `Money` (`int64`), `Constraints`, and fluent `New*Builder()` constructors |
-| `github.com/abcubed3/ucp-ap2-go/ap2/vdc` | RFC 7517/7638 `JWK` (`ES256` P-256 and `EdDSA` Ed25519), JWS & detached JWS (`SignJWS`, `SignDetachedJWS`, `VerifyJWS`, `VerifyDetachedJWS`), `NewCachedPublicKeySigner`, RFC 9901 SD-JWT + `kb+jwt`, and one-call `Issue*Mandate` helpers |
-| `github.com/abcubed3/ucp-ap2-go/ap2/verify` | Stateless `VerifyDirect` / `VerifyDirectContext` and `VerifyAutonomous` / `VerifyAutonomousContext` verifiers with checkout payload hashing or `ExpectedCheckoutDigest` + `ExpectedTotal` fast-path verification |
-| `github.com/abcubed3/ucp-ap2-go/ap2/receipt` | Signed `CheckoutReceipt` (`ap2-checkout-receipt+jwt`) and `PaymentReceipt` (`ap2-payment-receipt+jwt`) JWS issuance and verification |
-| `github.com/abcubed3/ucp-ap2-go/ap2/a2a` | Agent2Agent (`A2A`) `DataPart` helpers (`EmbedMandateBundle`, `ExtractMandateBundle`, `EmbedReceiptBundle`, `ExtractReceiptBundle`) |
-| `github.com/abcubed3/ucp-ap2-go/ap2/telemetry` | Zero-dependency `Observer` and active `SpanObserver` (`StartVerify`, `Nop`, `Safe`) |
+| `github.com/abcubed3/ucp-ap2-go/ap2/mandate` | `OpenCheckoutMandateV2`, `OpenPaymentMandateV2`, `CheckoutMandate`, `PaymentMandate` (+ v0.1 compatibility types), integer minor-unit `Amount`/`Money` (`int64`), `Constraint` types, and fluent `New*Builder()` constructors |
+| `github.com/abcubed3/ucp-ap2-go/ap2/vdc` | RFC 7517/7638 `JWK` (`ES256`/`ES384`/`ES512` and `EdDSA`), JWS & detached JWS, `NewCachedPublicKeySigner`, RFC 9901 SD-JWT & delegated `dSD-JWT` chains (`DelegateMandate`, `SelectMinimalMandateDisclosures`) + `kb+jwt`, `SignCheckoutJWT`, and `Issue*Mandate` helpers |
+| `github.com/abcubed3/ucp-ap2-go/ap2/verify` | Stateless `VerifyDirectContext`, `VerifyAutonomousContext`, and 5-step `VerifyDispute` verifiers supporting `CheckoutPayload`, `checkout_jwt`, or `ExpectedCheckoutDigest` + `ExpectedTotal` fast-path verification |
+| `github.com/abcubed3/ucp-ap2-go/ap2/receipt` | Signed Success and Rejection (`Error`) `CheckoutReceipt` (`ap2-checkout-receipt+jwt`) and `PaymentReceipt` (`ap2-payment-receipt+jwt`) JWS issuance (`IssueCheckoutSuccessReceipt`, `IssueCheckoutErrorReceipt`, `IssuePaymentSuccessReceipt`, `IssuePaymentErrorReceipt`) and verification |
+| `github.com/abcubed3/ucp-ap2-go/ap2/delegation` | OpenID4VP `com.emvco.dpc` delegation verification (`VerifyDPCDelegationResponse`), RFC 8785 transaction-data digests, high-entropy nonces, and Agent ↔ Credential Provider delegation proofs |
+| `github.com/abcubed3/ucp-ap2-go/ap2/agent` | Shopping Agent `MandateSigner` with constraint-matching (`EscalationRequiredError`), atomic anti-double-spend `MandateStore` leases, and `unresolved_constraint` Rejection Receipt handle unlock |
+| `github.com/abcubed3/ucp-ap2-go/ap2/provider` | Credential Provider `CredentialProvider` (`IssuePaymentCredential`, `RecordPaymentReceipt`) binding `composite_jws` / `opaque` payment credentials to mandates |
+| `github.com/abcubed3/ucp-ap2-go/ap2/processor` | Merchant Payment Processor (`Processor`) mandate verification, settlement, and signed `PaymentReceipt` issuance |
+| `github.com/abcubed3/ucp-ap2-go/ap2/a2a` | Agent2Agent (`A2A` v1) `DataPart` helpers (`EncodeV1MandateDataParts`, `ExtractMandatesFromDataParts`, `EncodeV1ReceiptDataPart`, `ExtractReceiptFromDataPart`) |
+| `github.com/abcubed3/ucp-ap2-go/ap2/telemetry` | Zero-dependency `Observer`, active `SpanObserver`, and v0.2 `RoleObserver` (`StartVerify`, `StartRoleOp`, `Nop`, `Safe`) |
 
 ---
 
 ## One-Call Mandate Issuance (`ap2/vdc`)
 
-Use `mandate.New*Builder()` paired with the typed one-call `vdc.IssueOpenCheckoutMandate`, `vdc.IssueOpenPaymentMandate`, `vdc.IssueClosedCheckoutMandate`, and `vdc.IssueClosedPaymentMandate` helpers—no untyped `map[string]any` claim assembly required.
+Use `mandate.New*Builder()` paired with the typed `vdc.IssueOpenCheckoutMandateV2`, `vdc.IssueOpenPaymentMandateV2`, `vdc.IssueDirectCheckoutMandate`, `vdc.IssueDirectPaymentMandate`, and `vdc.DelegateMandate` helpers—no untyped `map[string]any` claim assembly required.
 
-These helpers validate the mandate struct, populate registered JWT claims (`jti`, `iat`, `nbf`, `exp`, `iss`, `sub`, `aud`), selectively disclose requested fields, derive `cnf` from `KeyBinding.HolderSigner` if omitted, and attach the `kb+jwt` binding:
+These helpers validate the mandate struct, populate registered JWT/SD-JWT claims (`vct`, `jti`, `iat`, `exp`, `cnf`, `_sd_alg`), selectively disclose requested claims, and append delegated `dSD-JWT` hops + `kb+jwt` key binding:
 
 ```go
-userJWK, _ := vdc.JWKFromPublicKey(userSigner.Public())
 agentJWK, _ := vdc.JWKFromPublicKey(agentSigner.Public())
+checkoutJWT, checkoutHash, _ := vdc.SignCheckoutJWT(merchantSigner, checkoutJSON, vdc.CheckoutJWTConfig{KeyID: "merch-k1"})
 
-// 1. Human buyer issues an Open Payment Mandate delegated to the agent's key.
-op, err := mandate.NewOpenPaymentMandateBuilder().
-	MandateID("mnd_op_1").
-	Issuer("did:web:buyer.example").
-	Subject("agent:shopper").
-	MaxAmount(mandate.Money{AmountMinor: 25000, Currency: "USD"}).
-	AllowedMerchants("merchant.example.com").
-	AllowedInstruments("card_visa_4242").
+// 1. Human buyer issues Open Checkout & Payment Mandates delegated to the agent's key.
+oc, err := mandate.NewOpenCheckoutMandateV2Builder().
+	CNF(map[string]any{"jwk": agentJWK}).
+	AddConstraint(mandate.CheckoutAllowedMerchantsConstraint{
+		Allowed: []mandate.Merchant{{ID: "merchant.example.com", Name: "Example Store"}},
+	}).
 	IssuedAt(now.Unix()).
 	ExpiresAt(exp).
 	Build()
-if err != nil {
-	return err
-}
+openChkVDC, err := vdc.IssueOpenCheckoutMandateV2(userSigner, oc, vdc.MandateIssueOptions{})
+openChkSDHash, _ := vdc.DigestTokenWithAlg(vdc.HashAlgSHA256, openChkVDC)
 
-openPayVDC, err := vdc.IssueOpenPaymentMandate(userSigner, op, vdc.MandateIssueOptions{
-	CNF:                 agentJWK,
-	SelectivelyDisclose: []string{"constraints"},
-	KeyBinding: &vdc.KeyBindingOptions{
-		Audience:     "merchant.example.com",
-		Nonce:        "nonce-123",
-		IssuedAt:     now.Unix(),
-		HolderSigner: agentSigner,
-	},
-})
+op, err := mandate.NewOpenPaymentMandateV2Builder().
+	CNF(map[string]any{"jwk": agentJWK}).
+	AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: openChkSDHash}).
+	AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 25000}).
+	IssuedAt(now.Unix()).
+	ExpiresAt(exp).
+	Build()
+openPayVDC, err := vdc.IssueOpenPaymentMandateV2(userSigner, op, vdc.MandateIssueOptions{})
 
-// 2. Agent issues a Closed Checkout Mandate bound to the canonical checkout digest.
-checkoutHash, _ := jcs.DigestSHA256Base64URLExcluding(checkoutJSON, "ap2")
-cc, err := mandate.NewClosedCheckoutMandateBuilder().
-	MandateID("mnd_cc_1").
-	CheckoutID("chk_1").
-	MerchantID("merchant.example.com").
+// 2. Agent delegates Open -> Closed Checkout & Payment chains bound to the checkout digest.
+cc, _ := mandate.NewCheckoutMandateBuilder().
+	CheckoutJWT(checkoutJWT).
 	CheckoutHash(checkoutHash).
-	OpenCheckoutMandateHash(vdc.DigestToken(openChkVDC)).
-	Total(mandate.Money{AmountMinor: 19900, Currency: "USD"}).
 	IssuedAt(now.Unix()).
 	ExpiresAt(exp).
 	Build()
+chkChain, err := vdc.DelegateMandate(openChkVDC, agentSigner, vdc.DelegateHopOptions{
+	Audience: "merchant.example.com",
+	Nonce:    "nonce-123",
+	IssuedAt: now.Unix(),
+}, cc)
 
-closedChkVDC, err := vdc.IssueClosedCheckoutMandate(agentSigner, cc, vdc.MandateIssueOptions{
-	KeyID: "agent-k1",
-})
+cp, _ := mandate.NewPaymentMandateBuilder().
+	TransactionID(checkoutHash).
+	Payee(mandate.Merchant{ID: "merchant.example.com", Name: "Example Store"}).
+	PaymentAmount(mandate.Amount{Amount: 19900, Currency: "USD"}).
+	PaymentInstrument(mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card"}).
+	IssuedAt(now.Unix()).
+	ExpiresAt(exp).
+	Build()
+payChain, err := vdc.DelegateMandate(openPayVDC, agentSigner, vdc.DelegateHopOptions{
+	Audience: "merchant.example.com",
+	Nonce:    "nonce-123",
+	IssuedAt: now.Unix(),
+}, cp)
 ```
 
-For Cloud KMS / HSM `crypto.Signer` implementations, wrap your signer once at startup with `vdc.NewCachedPublicKeySigner(kmsSigner)` so `Public()` is validated once (`ES256` P-256 or `EdDSA` Ed25519) and cached across signatures.
+For Cloud KMS / HSM `crypto.Signer` implementations, wrap your signer once at startup with `vdc.NewCachedPublicKeySigner(kmsSigner)` so `Public()` is validated once (`ES256`/`ES384`/`ES512` or `EdDSA`) and cached across signatures.
 
 ---
 
-## Stateless Chain Verification (`ap2/verify`)
+## Stateless Chain Verification & Dispute Auditing (`ap2/verify`)
 
-Use `verify.VerifyDirectContext` for human-present Direct flows or `verify.VerifyAutonomousContext` for delegated Open-to-Closed Autonomous flows:
+Use `verify.VerifyDirectContext` for human-present Direct flows, `verify.VerifyAutonomousContext` for delegated `dSD-JWT` Open-to-Closed Autonomous flows, and `verify.VerifyDispute` for 5-step third-party arbitration:
 
 ```go
-summary, err := verify.VerifyAutonomousContext(ctx, verify.AutonomousInput{
-	OpenCheckoutVDC:    openChkVDC,
-	OpenPaymentVDC:     openPayVDC,
-	ClosedCheckoutVDC:  closedChkVDC,
-	ClosedPaymentVDC:   closedPayVDC,
-	CheckoutPayload:    checkoutJSON, // or omit and pass ExpectedCheckoutDigest + ExpectedTotal
-	UserPublicKey:      userJWK,
-	ExpectedMerchantID: "merchant.example.com",
-	ExpectedAudience:   "merchant.example.com",
-	ExpectedNonce:      "nonce-123",
-}, verify.VerifyOptions{
-	Observer: ap2Observer, // optional ap2/telemetry.Observer or SpanObserver
+summary, err := verify.VerifyAutonomousContext(ctx, verify.AutonomousV2Input{
+	CheckoutMandateChain: chkChain,
+	PaymentMandateChain:  payChain,
+}, verify.ChainVerifyOptions{
+	RootKey:           userSigner.Public(),
+	MerchantPublicKey: merchantSigner.Public(),
+	CheckoutPayload:   checkoutJSON, // or omit and pass ExpectedCheckoutDigest + ExpectedTotal
+	ExpectedTotal:     &mandate.Amount{Amount: 19900, Currency: "USD"},
+	ExpectedAudience:  "merchant.example.com",
+	ExpectedNonce:     "nonce-123",
+	Observer:          ap2Observer, // optional ap2/telemetry.Observer, SpanObserver, or RoleObserver
 })
 ```
 
@@ -115,17 +123,18 @@ summary, err := verify.VerifyAutonomousContext(ctx, verify.AutonomousInput{
 When a reverse proxy has already persisted `{CheckoutHash, TotalAmount, Currency}` from `CreateCheckout` and forwards `CompleteCheckout` without re-fetching raw checkout JSON, set `ExpectedCheckoutDigest` and `ExpectedTotal` instead of `CheckoutPayload`:
 
 ```go
-summary, err := verify.VerifyDirectContext(ctx, verify.DirectInput{
-	ClosedCheckoutVDC:      closedChkVDC,
-	ClosedPaymentVDC:       closedPayVDC,
+summary, err := verify.VerifyDirectContext(ctx, verify.DirectV2Input{
+	CheckoutMandate: directChkVDC,
+	PaymentMandate:  directPayVDC,
+}, verify.ChainVerifyOptions{
+	RootKey:                userSigner.Public(),
+	MerchantPublicKey:      merchantSigner.Public(),
 	ExpectedCheckoutDigest: savedHash,
-	ExpectedTotal:          &mandate.Money{AmountMinor: 19900, Currency: "USD"},
-	UserPublicKey:          userJWK,
-	ExpectedMerchantID:     "merchant.example.com",
-}, verify.VerifyOptions{})
+	ExpectedTotal:          &mandate.Amount{Amount: 19900, Currency: "USD"},
+})
 ```
 
-If neither `CheckoutPayload` nor both `ExpectedCheckoutDigest` and `ExpectedTotal` are supplied, `verify` fails closed with `verify.ErrMissingCheckoutBinding` unless `VerifyOptions.AllowMissingCheckoutPayload` is explicitly set (for decoupled payment processors).
+If neither `CheckoutPayload` nor both `ExpectedCheckoutDigest` and `ExpectedTotal` are supplied, `verify` fails closed with `verify.ErrMissingCheckoutBinding` unless `ChainVerifyOptions.AllowMissingCheckoutPayload` is explicitly set (for decoupled payment processors).
 
 > [!IMPORTANT]
 > `ap2/verify` is intentionally **pure and stateless**. Production merchants and processors must pair it with a durable anti-replay and cumulative-budget store (keyed by closed-mandate digests/`jti` for replay protection and the immutable issuer-signed `OpenPaymentIssuerHash`—not the presentation-dependent `OpenPaymentMandateHash`—for cumulative open-payment budget tracking)—see [../docs/state-stores.md](../docs/state-stores.md) and [../SECURITY.md](../SECURITY.md).
@@ -134,55 +143,42 @@ If neither `CheckoutPayload` nor both `ExpectedCheckoutDigest` and `ExpectedTota
 
 ## Signed Checkout & Payment Receipts (`ap2/receipt`)
 
-Bind merchant order confirmation (`CheckoutReceipt`) and processor settlement (`PaymentReceipt`) cryptographically to verified mandate hashes:
+Bind merchant order confirmation (`CheckoutReceipt`) and processor settlement (`PaymentReceipt`) cryptographically to leaf mandate digests (`hash_by_sd_alg(ClosedMandateJWT)`), with both `Success` and Rejection (`Error`) variants:
 
 ```go
-chkReceiptJWS, err := receipt.SignCheckoutReceipt(merchantSigner, receipt.CheckoutReceipt{
-	ReceiptID:           "rcpt_chk_1",
-	OrderID:             "ord_1",
-	MerchantID:          "merchant.example.com",
-	CheckoutMandateHash: summary.CheckoutMandateHash,
-	Total:               summary.Total,
-	IssuedAt:            now.Unix(),
-}, receipt.WithKeyID("merchant-k1"))
+chkReceiptJWS, err := receipt.IssueCheckoutSuccessReceipt(
+	merchantSigner,
+	"merchant.example.com",
+	"ord_1",
+	chkChain,
+	receipt.WithKeyID("merchant-k1"),
+)
+payReceiptJWS, err := receipt.IssuePaymentSuccessReceipt(
+	processorSigner,
+	"psp.example.com",
+	"pay_1",
+	"psp_conf_1",
+	"net_conf_1",
+	payChain,
+	receipt.WithKeyID("psp-k1"),
+)
 
-payReceiptJWS, err := receipt.SignPaymentReceipt(processorSigner, receipt.PaymentReceipt{
-	ReceiptID:           "rcpt_pay_1",
-	TransactionID:       "txn_1",
-	ProcessorID:         "psp.example.com",
-	PaymentMandateHash:  summary.PaymentMandateHash,
-	CheckoutReceiptHash: receipt.DigestReceipt(chkReceiptJWS),
-	Amount:              summary.Amount,
-	Status:              receipt.StatusCaptured, // authorized | captured | settled | failed
-	IssuedAt:            now.Unix(),
-}, receipt.WithKeyID("psp-k1"))
-
-verifiedChk, err := receipt.VerifyCheckoutReceipt(merchantPub, chkReceiptJWS, summary.CheckoutMandateHash)
-verifiedPay, err := receipt.VerifyPaymentReceipt(processorPub, payReceiptJWS, summary.PaymentMandateHash, receipt.DigestReceipt(chkReceiptJWS))
+verifiedChk, err := receipt.VerifyCheckoutReceipt(merchantSigner.Public(), chkReceiptJWS, expectedChkRef)
+verifiedPay, err := receipt.VerifyPaymentReceipt(processorSigner.Public(), payReceiptJWS, expectedPayRef)
 ```
 
 ---
 
 ## A2A `DataPart` Envelopes (`ap2/a2a`)
 
-Serialize and extract AP2 mandate and receipt bundles inside Agent2Agent (`A2A`) `DataPart` structures (`extension_uri: "https://ap2-protocol.org/a2a/v0.2"`) with zero A2A SDK dependency:
+Serialize and extract AP2 v0.2 mandate and receipt payloads inside Agent2Agent (`A2A` v1) `DataPart` structures (`ExtensionURI = "https://github.com/google-agentic-commerce/ap2/tree/v0.2"`) with zero A2A SDK dependency:
 
 ```go
-mandatePart, err := a2a.EmbedMandateBundle(a2a.MandateBundle{
-	Mode:                  "autonomous",
-	OpenCheckoutMandate:   openChkVDC,
-	OpenPaymentMandate:    openPayVDC,
-	ClosedCheckoutMandate: closedChkVDC,
-	ClosedPaymentMandate:  closedPayVDC,
-	CheckoutPayload:       checkoutJSON,
-})
-extractedMandates, err := a2a.ExtractMandateBundle(mandatePart)
+mandateParts, err := a2a.EncodeV1MandateDataParts(chkChain, payChain, a2a.MediaTypeSDJWT)
+extractedMandates, err := a2a.ExtractMandatesFromDataParts(mandateParts)
 
-receiptPart, err := a2a.EmbedReceiptBundle(a2a.ReceiptBundle{
-	CheckoutReceipt: chkReceiptJWS,
-	PaymentReceipt:  payReceiptJWS,
-})
-extractedReceipts, err := a2a.ExtractReceiptBundle(receiptPart)
+receiptPart, err := a2a.EncodeV1ReceiptDataPart(payReceiptJWS, a2a.DataKeyPaymentReceipt, a2a.MediaTypePaymentReceiptJWT)
+extractedReceipt, err := a2a.ExtractReceiptFromDataPart(receiptPart, a2a.DataKeyPaymentReceipt)
 ```
 
 For a complete runnable CLI demonstration, see [../examples/ap2-autonomous-flow/main.go](../examples/ap2-autonomous-flow/main.go) and [ap2/example_test.go](example_test.go).

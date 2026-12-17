@@ -113,6 +113,40 @@ type AP2BridgeEvent struct {
 	Err        error
 }
 
+// Payment Action types and Embedded Action lifecycle event names recorded on
+// [PaymentActionEvent].
+const (
+	PaymentActionDeviceDataCollection = "device_data_collection"
+	PaymentActionThreeDSChallenge     = "three_ds_challenge"
+
+	ActionEventEmitted             = "action.emitted"
+	ActionEventReady               = "action.ready"
+	ActionEventDone                = "action.done"
+	ActionEventError               = "action.error"
+	ActionEventReconciled          = "action.reconciled"
+	ActionEventFallbackContinueURL = "action.fallback_continue_url"
+)
+
+// PaymentActionEvent records a dev.ucp.common.payment.authentication / Embedded
+// Action Protocol lifecycle event.
+type PaymentActionEvent struct {
+	ActionType     string
+	LifecycleEvent string
+	DiagnosticCode string
+	ActionURL      string
+	Outcome        string
+	Duration       time.Duration
+	Err            error
+}
+
+// PaymentActionHook is an optional extension of [Hook] for recording
+// payment.authentication and Embedded Action Protocol lifecycle telemetry.
+type PaymentActionHook interface {
+	Hook
+	StartPaymentAction(ctx context.Context, actionType, lifecycleEvent string) (context.Context, func(PaymentActionEvent))
+	OnPaymentAction(ctx context.Context, ev PaymentActionEvent)
+}
+
 // Hook receives read-only telemetry notifications from UCP subsystems.
 type Hook interface {
 	OnDiscovery(ctx context.Context, ev DiscoveryEvent)
@@ -357,5 +391,38 @@ func RecordAP2Bridge(ctx context.Context, h Hook, ev AP2BridgeEvent) {
 		OnAP2Bridge(context.Context, AP2BridgeEvent)
 	}); ok {
 		eh.OnAP2Bridge(ctx, ev)
+	}
+}
+
+// StartPaymentAction starts an active payment-action lifecycle span when h
+// implements [PaymentActionHook], or falls back to RecordPaymentAction when the
+// returned callback runs.
+func StartPaymentAction(ctx context.Context, h Hook, actionType, lifecycleEvent string) (context.Context, func(PaymentActionEvent)) {
+	safe := Safe(h)
+	if ph, ok := safe.(PaymentActionHook); ok {
+		spanCtx, end := ph.StartPaymentAction(ctx, actionType, lifecycleEvent)
+		if end == nil {
+			return spanCtx, func(PaymentActionEvent) {}
+		}
+		return spanCtx, end
+	}
+	return ctx, func(ev PaymentActionEvent) {
+		if ev.ActionType == "" {
+			ev.ActionType = actionType
+		}
+		if ev.LifecycleEvent == "" {
+			ev.LifecycleEvent = lifecycleEvent
+		}
+		RecordPaymentAction(ctx, safe, ev)
+	}
+}
+
+// RecordPaymentAction delivers ev when h implements OnPaymentAction, or acts as
+// a no-op otherwise.
+func RecordPaymentAction(ctx context.Context, h Hook, ev PaymentActionEvent) {
+	if ph, ok := Safe(h).(interface {
+		OnPaymentAction(context.Context, PaymentActionEvent)
+	}); ok {
+		ph.OnPaymentAction(ctx, ev)
 	}
 }

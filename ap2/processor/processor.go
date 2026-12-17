@@ -12,6 +12,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/provider"
 	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
+	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 )
@@ -60,6 +61,7 @@ type Config struct {
 	InstrumentRegistry *mandate.InstrumentBinderRegistry
 	Clock              func() time.Time
 	OnReceiptIssued    func(ctx context.Context, res *SettleResult)
+	Observer           telemetry.Observer
 }
 
 // Processor implements the AP2 v0.2 Merchant Payment Processor role.
@@ -73,6 +75,7 @@ type Processor struct {
 	instRegistry   *mandate.InstrumentBinderRegistry
 	clock          func() time.Time
 	onReceiptIssue func(ctx context.Context, res *SettleResult)
+	observer       telemetry.Observer
 }
 
 // New constructs an MPP [Processor].
@@ -101,6 +104,7 @@ func New(cfg Config) (*Processor, error) {
 		instRegistry:   cfg.InstrumentRegistry,
 		clock:          clk,
 		onReceiptIssue: cfg.OnReceiptIssued,
+		observer:       telemetry.Safe(cfg.Observer),
 	}, nil
 }
 
@@ -146,6 +150,46 @@ func (p *Processor) VerifyAndSettlePayment(ctx context.Context, req SettleReques
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	start := p.clock()
+	spanCtx, endRole := telemetry.StartRoleOp(ctx, p.observer, telemetry.RoleProcessor, "verify_and_settle_payment")
+	res, err := p.verifyAndSettlePayment(spanCtx, req)
+	ev := telemetry.RoleEvent{
+		Role:      telemetry.RoleProcessor,
+		Operation: "verify_and_settle_payment",
+		VCT:       mandate.VCTPaymentMandate,
+		Outcome:   telemetry.OutcomeSuccess,
+		Duration:  p.clock().Sub(start),
+	}
+	if res != nil {
+		if res.Approved {
+			ev.ReceiptStatus = receipt.StatusSuccess
+		} else {
+			ev.ReceiptStatus = receipt.StatusError
+			if res.ErrorCode != "" {
+				ev.ErrCode = res.ErrorCode
+			}
+		}
+		if res.VerifiedPayment != nil {
+			ev.ChainDepth = res.VerifiedPayment.ChainDepth
+			ev.HashMode = res.VerifiedPayment.HashMode
+			ev.SDAlg = res.VerifiedPayment.SDAlg
+			if len(res.VerifiedPayment.OpenMandates) > 0 {
+				ev.VCT = mandate.VCTOpenPaymentMandate
+			}
+		}
+	}
+	if err != nil {
+		ev.Outcome = telemetry.OutcomeFailure
+		ev.Err = err
+		if ev.ErrCode == "" {
+			ev.ErrCode = verify.ErrorCode(err)
+		}
+	}
+	endRole(ev)
+	return res, err
+}
+
+func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleRequest) (*SettleResult, error) {
 	if req.Authorizer == nil {
 		return nil, fmt.Errorf("%w: Authorizer callback is required", ErrInvalidProcessorConfig)
 	}

@@ -639,7 +639,7 @@ func decodeConstraintJSON(raw json.RawMessage) (Constraint, error) {
 		if !ok {
 			return nil, fmt.Errorf("%w: %s.max is required", ErrInvalidMandate, typ)
 		}
-		maxInt, err := parseStrictInt64(maxVal)
+		maxInt, err := parseWholeNumberInt64(maxVal)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s.max: %w", ErrInvalidMandate, typ, err)
 		}

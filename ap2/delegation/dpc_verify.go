@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 )
 
@@ -33,6 +34,7 @@ type DPCVerifyOptions struct {
 	AllowedAlgs             []string
 	Now                     time.Time
 	ClockSkew               time.Duration
+	Observer                telemetry.Observer
 }
 
 // VerifiedDPCDelegation holds the verified `com.emvco.dpc` claims, extracted
@@ -59,6 +61,38 @@ func VerifyDPCDelegationResponse(ctx context.Context, vpToken string, opts DPCVe
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	start := time.Now()
+	spanCtx, endRole := telemetry.StartRoleOp(ctx, opts.Observer, telemetry.RoleDelegation, "verify_dpc_delegation")
+	res, err := verifyDPCDelegationResponse(spanCtx, vpToken, opts)
+	ev := telemetry.RoleEvent{
+		Role:      telemetry.RoleDelegation,
+		Operation: "verify_dpc_delegation",
+		VCT:       VCTEMVCoDPC,
+		Outcome:   telemetry.OutcomeSuccess,
+		Duration:  time.Since(start),
+	}
+	if res != nil && res.ParsedChain != nil {
+		ev.ChainDepth = len(res.ParsedChain.Hops)
+		ev.HashMode = res.ParsedChain.HashMode
+		ev.SDAlg = res.ParsedChain.TerminalHop.SDAlg
+	}
+	if err != nil {
+		ev.Outcome = telemetry.OutcomeFailure
+		ev.Err = err
+		switch {
+		case errors.Is(err, ErrTransactionDataMismatch):
+			ev.ErrCode = "transaction_data_mismatch"
+		case errors.Is(err, ErrAgentKeyBindingMismatch), errors.Is(err, ErrDPCRootInvalid):
+			ev.ErrCode = "invalid_credential"
+		default:
+			ev.ErrCode = "other"
+		}
+	}
+	endRole(ev)
+	return res, err
+}
+
+func verifyDPCDelegationResponse(ctx context.Context, vpToken string, opts DPCVerifyOptions) (*VerifiedDPCDelegation, error) {
 	if opts.ExpectedNonce == "" || opts.ExpectedAudience == "" {
 		return nil, fmt.Errorf("%w: ExpectedNonce and ExpectedAudience are required", ErrInvalidRequest)
 	}

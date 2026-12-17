@@ -317,3 +317,38 @@ func parseStrictInt64(v any) (int64, error) {
 		return 0, fmt.Errorf("expected integer JSON number, got %T", v)
 	}
 }
+
+// parseWholeNumberInt64 parses JSON integers as well as whole-number JSON decimals
+// with all-zero fractional digits (e.g., "15000.0" emitted for AP2 payment.budget.max
+// JSON Schema type "number"). Fractional values such as "15000.5" are rejected.
+func parseWholeNumberInt64(v any) (int64, error) {
+	if n, err := parseStrictInt64(v); err == nil {
+		return n, nil
+	}
+	num, ok := v.(json.Number)
+	if !ok {
+		return parseStrictInt64(v)
+	}
+	s := num.String()
+	dot := -1
+	for i := range len(s) {
+		switch s[i] {
+		case 'e', 'E':
+			return 0, fmt.Errorf("non-integer JSON number %q", s)
+		case '.':
+			if dot >= 0 {
+				return 0, fmt.Errorf("non-integer JSON number %q", s)
+			}
+			dot = i
+		}
+	}
+	if dot <= 0 || dot == len(s)-1 {
+		return 0, fmt.Errorf("non-integer JSON number %q", s)
+	}
+	for i := dot + 1; i < len(s); i++ {
+		if s[i] != '0' {
+			return 0, fmt.Errorf("non-integer JSON number %q", s)
+		}
+	}
+	return strconv.ParseInt(s[:dot], 10, 64)
+}

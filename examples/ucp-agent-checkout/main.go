@@ -47,6 +47,7 @@ func run(ctx context.Context) error {
 		caCertFlag     = flag.String("ca-cert", "", "Path to PEM CA/server certificate to trust for HTTPS merchant endpoints")
 		listenFlag     = flag.String("listen", "127.0.0.1:0", "Local loopback listen address for agent profile & webhook receiver")
 		transportFlag  = flag.String("transport", "both", "Transport to execute: rest, mcp, or both")
+		threeDSFlag    = flag.Bool("three-ds", false, "Trigger 3DS Challenge complete_in_progress + Embedded Action reconciliation")
 		webhookWait    = flag.Duration("webhook-wait", 5*time.Second, "Bounded wait duration for inbound order.created webhooks")
 	)
 	flag.Parse()
@@ -174,6 +175,7 @@ func run(ctx context.Context) error {
 			ItemID:          "sku_espresso",
 			Quantity:        4,
 			DiscountCodes:   []string{"SAVE10"},
+			RequireThreeDS:  *threeDSFlag,
 			BeforeRevalidate: func() {
 				if i == 0 {
 					discMu.Lock()
@@ -187,13 +189,14 @@ func run(ctx context.Context) error {
 		}
 
 		fmt.Printf(
-			"Completed [%s] checkout=%s order=%s order_id_rcpt=%s loyalty_earned=%d receipt_pay_id=%s\n",
+			"Completed [%s] checkout=%s order=%s order_id_rcpt=%s loyalty_earned=%d receipt_pay_id=%s three_ds=%v\n",
 			kind,
 			res.CompletedCheckout.ID,
 			res.CompletedCheckout.Order.ID,
 			res.VerifiedReceipts.Checkout.OrderID,
 			res.CompletedCheckout.Loyalty.PointsEarned,
 			res.VerifiedReceipts.Payment.PaymentID,
+			res.ThreeDSReconciled,
 		)
 	}
 

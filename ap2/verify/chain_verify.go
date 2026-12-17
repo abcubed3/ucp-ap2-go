@@ -120,16 +120,27 @@ func VerifyCheckoutMandateChain(ctx context.Context, chainToken string, opts Cha
 		clk = time.Now
 	}
 	now := clk()
-	_, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
-	defer finishVerifySpan(endSpan, telemetry.ModeAutonomous, clk, now, &err)
+	ev := telemetry.VerifyEvent{
+		Mode: telemetry.ModeAutonomous,
+		VCT:  mandate.VCTCheckoutMandate,
+	}
+	spanCtx, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
+	defer finishVerifyEvent(endSpan, &ev, clk, now, &err)
 
-	parsed, err := vdc.VerifyChain(ctx, chainToken, buildVDCVerifyOpts(opts, now))
+	parsed, err := vdc.VerifyChain(spanCtx, chainToken, buildVDCVerifyOpts(opts, now))
 	if err != nil {
 		return nil, mapVDCError(err)
 	}
 	if len(parsed.Hops) == 0 {
 		return nil, fmt.Errorf("%w: empty chain", ErrInvalidMandate)
 	}
+	ev.ChainDepth = len(parsed.Hops)
+	if parsed.HashMode != "" {
+		ev.HashMode = parsed.HashMode
+	} else {
+		ev.HashMode = telemetry.HashModeNone
+	}
+	ev.SDAlg = parsed.TerminalHop.SDAlg
 
 	startIdx := 0
 	if opts.AllowDPCRoot && len(parsed.Hops) > 1 {
@@ -179,7 +190,7 @@ func VerifyCheckoutMandateChain(ctx context.Context, chainToken string, opts Cha
 	}
 
 	// Verify checkout_hash == hash_by_sd_alg(checkout_jwt) and merchant signature/payload binding.
-	resolvedPayload, checkoutCtx, err := verifyCheckoutJWTAndBinding(ctx, &closed, termHop.SDAlg, opts, now)
+	resolvedPayload, checkoutCtx, err := verifyCheckoutJWTAndBinding(spanCtx, &closed, termHop.SDAlg, opts, now)
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +214,11 @@ func VerifyCheckoutMandateChain(ctx context.Context, chainToken string, opts Cha
 	mode := telemetry.ModeDirect
 	if len(openMandates) > 0 {
 		mode = telemetry.ModeAutonomous
+		ev.VCT = mandate.VCTOpenCheckoutMandate
+	} else {
+		ev.VCT = mandate.VCTCheckoutMandate
 	}
+	ev.Mode = mode
 
 	return &VerifiedCheckoutChain{
 		Mode:                    mode,
@@ -235,16 +250,27 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 		clk = time.Now
 	}
 	now := clk()
-	_, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
-	defer finishVerifySpan(endSpan, telemetry.ModeAutonomous, clk, now, &err)
+	ev := telemetry.VerifyEvent{
+		Mode: telemetry.ModeAutonomous,
+		VCT:  mandate.VCTPaymentMandate,
+	}
+	spanCtx, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
+	defer finishVerifyEvent(endSpan, &ev, clk, now, &err)
 
-	parsed, err := vdc.VerifyChain(ctx, chainToken, buildVDCVerifyOpts(opts, now))
+	parsed, err := vdc.VerifyChain(spanCtx, chainToken, buildVDCVerifyOpts(opts, now))
 	if err != nil {
 		return nil, mapVDCError(err)
 	}
 	if len(parsed.Hops) == 0 {
 		return nil, fmt.Errorf("%w: empty chain", ErrInvalidMandate)
 	}
+	ev.ChainDepth = len(parsed.Hops)
+	if parsed.HashMode != "" {
+		ev.HashMode = parsed.HashMode
+	} else {
+		ev.HashMode = telemetry.HashModeNone
+	}
+	ev.SDAlg = parsed.TerminalHop.SDAlg
 
 	startIdx := 0
 	if opts.AllowDPCRoot && len(parsed.Hops) > 1 {
@@ -337,7 +363,11 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 	mode := telemetry.ModeDirect
 	if len(openMandates) > 0 {
 		mode = telemetry.ModeAutonomous
+		ev.VCT = mandate.VCTOpenPaymentMandate
+	} else {
+		ev.VCT = mandate.VCTPaymentMandate
 	}
+	ev.Mode = mode
 
 	return &VerifiedPaymentChain{
 		Mode:                   mode,
@@ -366,15 +396,22 @@ func VerifyDirectV2Context(ctx context.Context, input DirectV2Input, opts ChainV
 		clk = time.Now
 	}
 	now := clk()
-	_, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeDirect)
-	defer finishVerifySpan(endSpan, telemetry.ModeDirect, clk, now, &err)
+	ev := telemetry.VerifyEvent{
+		Mode: telemetry.ModeDirect,
+		VCT:  mandate.VCTPaymentMandate,
+	}
+	spanCtx, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeDirect)
+	defer finishVerifyEvent(endSpan, &ev, clk, now, &err)
 
 	chkOpts := opts
 	chkOpts.Observer = nil
-	chkRes, err := VerifyCheckoutMandateChain(ctx, input.CheckoutMandateToken, chkOpts)
+	chkRes, err := VerifyCheckoutMandateChain(spanCtx, input.CheckoutMandateToken, chkOpts)
 	if err != nil {
 		return nil, err
 	}
+	ev.ChainDepth = chkRes.ChainDepth
+	ev.HashMode = chkRes.HashMode
+	ev.SDAlg = chkRes.SDAlg
 	if len(chkRes.OpenMandates) != 0 {
 		return nil, fmt.Errorf("%w: Direct flow checkout mandate must not contain open delegation hops", ErrInvalidMandate)
 	}
@@ -382,9 +419,18 @@ func VerifyDirectV2Context(ctx context.Context, input DirectV2Input, opts ChainV
 	payOpts := opts
 	payOpts.Observer = nil
 	payOpts.ExpectedTransactionID = chkRes.ClosedMandate.CheckoutHash
-	payRes, err := VerifyPaymentMandateChain(ctx, input.PaymentMandateToken, payOpts)
+	payRes, err := VerifyPaymentMandateChain(spanCtx, input.PaymentMandateToken, payOpts)
 	if err != nil {
 		return nil, err
+	}
+	if payRes.ChainDepth > ev.ChainDepth {
+		ev.ChainDepth = payRes.ChainDepth
+	}
+	if payRes.HashMode != "" {
+		ev.HashMode = payRes.HashMode
+	}
+	if payRes.SDAlg != "" {
+		ev.SDAlg = payRes.SDAlg
 	}
 	if len(payRes.OpenMandates) != 0 {
 		return nil, fmt.Errorf("%w: Direct flow payment mandate must not contain open delegation hops", ErrInvalidMandate)
@@ -420,15 +466,22 @@ func VerifyAutonomousV2Context(ctx context.Context, input AutonomousV2Input, opt
 		clk = time.Now
 	}
 	now := clk()
-	_, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
-	defer finishVerifySpan(endSpan, telemetry.ModeAutonomous, clk, now, &err)
+	ev := telemetry.VerifyEvent{
+		Mode: telemetry.ModeAutonomous,
+		VCT:  mandate.VCTOpenPaymentMandate,
+	}
+	spanCtx, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
+	defer finishVerifyEvent(endSpan, &ev, clk, now, &err)
 
 	chkOpts := opts
 	chkOpts.Observer = nil
-	chkRes, err := VerifyCheckoutMandateChain(ctx, input.CheckoutMandateChain, chkOpts)
+	chkRes, err := VerifyCheckoutMandateChain(spanCtx, input.CheckoutMandateChain, chkOpts)
 	if err != nil {
 		return nil, err
 	}
+	ev.ChainDepth = chkRes.ChainDepth
+	ev.HashMode = chkRes.HashMode
+	ev.SDAlg = chkRes.SDAlg
 	if len(chkRes.OpenMandates) == 0 {
 		return nil, fmt.Errorf("%w: Autonomous checkout chain requires at least one OpenCheckoutMandate hop", ErrInvalidMandate)
 	}
@@ -437,9 +490,18 @@ func VerifyAutonomousV2Context(ctx context.Context, input AutonomousV2Input, opt
 	payOpts.Observer = nil
 	payOpts.ExpectedTransactionID = chkRes.ClosedMandate.CheckoutHash
 	payOpts.ExpectedOpenCheckoutHash = chkRes.OpenCheckoutSDHash
-	payRes, err := VerifyPaymentMandateChain(ctx, input.PaymentMandateChain, payOpts)
+	payRes, err := VerifyPaymentMandateChain(spanCtx, input.PaymentMandateChain, payOpts)
 	if err != nil {
 		return nil, err
+	}
+	if payRes.ChainDepth > ev.ChainDepth {
+		ev.ChainDepth = payRes.ChainDepth
+	}
+	if payRes.HashMode != "" {
+		ev.HashMode = payRes.HashMode
+	}
+	if payRes.SDAlg != "" {
+		ev.SDAlg = payRes.SDAlg
 	}
 	if len(payRes.OpenMandates) == 0 {
 		return nil, fmt.Errorf("%w: Autonomous payment chain requires at least one OpenPaymentMandate hop", ErrInvalidMandate)

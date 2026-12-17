@@ -2369,6 +2369,18 @@ func (w *wrappedCheckoutService) signAndSaveCheckout(ctx context.Context, chk *s
 		return fmt.Errorf("%w: nil checkout returned by service", transport.ErrInvalidRequest)
 	}
 	stripUnnegotiatedActions(chk, session)
+	for actionType, list := range chk.Actions {
+		actionURL := ""
+		if len(list) > 0 {
+			actionURL = list[0].Config.URL
+		}
+		ucptelemetry.RecordPaymentAction(ctx, w.state.cfg.Telemetry, ucptelemetry.PaymentActionEvent{
+			ActionType:     actionType,
+			LifecycleEvent: ucptelemetry.ActionEventEmitted,
+			ActionURL:      actionURL,
+			Outcome:        "success",
+		})
+	}
 	if chk.UCP == nil && session != nil {
 		chk.UCP = session.ToUCPMeta(chk.ID)
 	}

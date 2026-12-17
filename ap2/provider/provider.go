@@ -11,6 +11,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
+	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 )
@@ -51,6 +52,7 @@ type CredentialProviderConfig struct {
 	TokenTTL           time.Duration
 	Clock              func() time.Time
 	ChainVerifyBase    verify.ChainVerifyOptions
+	Observer           telemetry.Observer
 }
 
 // CredentialProvider implements the AP2 v0.2 Credential Provider role.
@@ -63,6 +65,7 @@ type CredentialProvider struct {
 	tokenTTL  time.Duration
 	clock     func() time.Time
 	baseOpts  verify.ChainVerifyOptions
+	observer  telemetry.Observer
 }
 
 // NewCredentialProvider constructs a [CredentialProvider].
@@ -102,6 +105,7 @@ func NewCredentialProvider(cfg CredentialProviderConfig) (*CredentialProvider, e
 		tokenTTL: ttl,
 		clock:    clk,
 		baseOpts: cfg.ChainVerifyBase,
+		observer: telemetry.Safe(cfg.Observer),
 	}, nil
 }
 
@@ -143,6 +147,32 @@ type IssuedCredential struct {
 // If verification or budget reservation fails, a signed CP Rejection [receipt.PaymentReceipt]
 // is returned whenever a valid Closed leaf mandate JWT exists to derive `reference`.
 func (p *CredentialProvider) IssuePaymentCredential(ctx context.Context, req IssueCredentialRequest) (cred *IssuedCredential, rejectionReceipt string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := p.clock()
+	spanCtx, endRole := telemetry.StartRoleOp(ctx, p.observer, telemetry.RoleProvider, "issue_payment_credential")
+	cred, rejectionReceipt, err = p.issuePaymentCredential(spanCtx, req)
+	ev := telemetry.RoleEvent{
+		Role:      telemetry.RoleProvider,
+		Operation: "issue_payment_credential",
+		VCT:       mandate.VCTOpenPaymentMandate,
+		Outcome:   telemetry.OutcomeSuccess,
+		Duration:  p.clock().Sub(start),
+	}
+	if err != nil {
+		ev.Outcome = telemetry.OutcomeFailure
+		ev.Err = err
+		ev.ErrCode = verify.ErrorCode(err)
+		if rejectionReceipt != "" {
+			ev.ReceiptStatus = receipt.StatusError
+		}
+	}
+	endRole(ev)
+	return cred, rejectionReceipt, err
+}
+
+func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req IssueCredentialRequest) (cred *IssuedCredential, rejectionReceipt string, err error) {
 	now := p.clock()
 	opts := p.baseOpts
 	opts.Clock = func() time.Time { return now }
@@ -287,6 +317,35 @@ func (p *CredentialProvider) IssuePaymentCredential(ctx context.Context, req Iss
 // `HasReferenceInStore`), commits reserved budget on `"Success"`, or releases
 // budget and revokes the token on `"Error"`.
 func (p *CredentialProvider) RecordPaymentReceipt(ctx context.Context, mppPub crypto.PublicKey, receiptJWT string, allowedAlgs []string) (*receipt.PaymentReceipt, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := p.clock()
+	spanCtx, endRole := telemetry.StartRoleOp(ctx, p.observer, telemetry.RoleProvider, "record_payment_receipt")
+	rec, err := p.recordPaymentReceipt(spanCtx, mppPub, receiptJWT, allowedAlgs)
+	ev := telemetry.RoleEvent{
+		Role:      telemetry.RoleProvider,
+		Operation: "record_payment_receipt",
+		VCT:       mandate.VCTPaymentMandate,
+		Outcome:   telemetry.OutcomeSuccess,
+		Duration:  p.clock().Sub(start),
+	}
+	if rec != nil {
+		ev.ReceiptStatus = rec.Status
+		if rec.Error != "" {
+			ev.ErrCode = rec.Error
+		}
+	}
+	if err != nil {
+		ev.Outcome = telemetry.OutcomeFailure
+		ev.Err = err
+		ev.ErrCode = "invalid_credential"
+	}
+	endRole(ev)
+	return rec, err
+}
+
+func (p *CredentialProvider) recordPaymentReceipt(ctx context.Context, mppPub crypto.PublicKey, receiptJWT string, allowedAlgs []string) (*receipt.PaymentReceipt, error) {
 	rec, err := receipt.VerifyPaymentReceiptWithOptions(mppPub, receiptJWT, receipt.VerifyOptions{
 		AllowedAlgs:         allowedAlgs,
 		HasReferenceInStore: p.store.HasReference,

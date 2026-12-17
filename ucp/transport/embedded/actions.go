@@ -2,6 +2,7 @@ package embedded
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 )
 
@@ -134,17 +136,24 @@ type ActionHostConfig struct {
 	DecodeOptions DecodeOptions
 	// AllowInsecureLoopback permits http://localhost, http://127.0.0.1, or http://[::1] in local tests.
 	AllowInsecureLoopback bool
+	// ActionType identifies the action category for telemetry (e.g. "three_ds_challenge").
+	ActionType string
+	// Telemetry optionally receives bounded payment-action lifecycle spans and metrics.
+	Telemetry telemetry.Hook
 }
 
 // ActionHostSession enforces the UCP 2026-08-25 Embedded Action Protocol host
 // security state machine across postMessage / native WebView JSON-RPC frames.
 type ActionHostSession struct {
 	actionID        string
+	actionURL       string
+	actionType      string
 	expectedVersion string
 	frameID         string
 	allowedOrigins  map[string]struct{}
 	urlOpts         discovery.URLValidationOptions
 	decodeOpts      DecodeOptions
+	telemetryHook   telemetry.Hook
 
 	mu           sync.Mutex
 	state        ActionSessionState
@@ -188,11 +197,14 @@ func NewActionHostSession(cfg ActionHostConfig) (*ActionHostSession, error) {
 
 	return &ActionHostSession{
 		actionID:        actionID,
+		actionURL:       strings.TrimSpace(cfg.ActionURL),
+		actionType:      strings.TrimSpace(cfg.ActionType),
 		expectedVersion: expectedVer,
 		frameID:         frameID,
 		allowedOrigins:  origins,
 		urlOpts:         urlOpts,
 		decodeOpts:      cfg.DecodeOptions,
+		telemetryHook:   telemetry.Safe(cfg.Telemetry),
 		state:           ActionStateMounting,
 	}, nil
 }
@@ -228,6 +240,15 @@ func (s *ActionHostSession) LastError() (ActionErrorParams, bool) {
 // Untrusted frames whose sourceFrameID or origin does not match are silently
 // dropped (`nil, false, nil`) per postMessage host hardening rules.
 func (s *ActionHostSession) HandleFrame(sourceFrameID, sourceOrigin string, rawPayload []byte) (outboundJSONRPC []byte, accepted bool, err error) {
+	return s.HandleFrameContext(context.Background(), sourceFrameID, sourceOrigin, rawPayload)
+}
+
+// HandleFrameContext behaves identically to [ActionHostSession.HandleFrame]
+// while propagating ctx for active payment-action telemetry spans.
+func (s *ActionHostSession) HandleFrameContext(ctx context.Context, sourceFrameID, sourceOrigin string, rawPayload []byte) (outboundJSONRPC []byte, accepted bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if s == nil {
 		return nil, false, ErrInvalidActionConfig
 	}
@@ -236,9 +257,24 @@ func (s *ActionHostSession) HandleFrame(sourceFrameID, sourceOrigin string, rawP
 	}
 	normOrigin, oErr := normalizeActionOrigin(sourceOrigin, s.urlOpts)
 	if oErr != nil {
+		telemetry.RecordPaymentAction(ctx, s.telemetryHook, telemetry.PaymentActionEvent{
+			ActionType:     s.actionType,
+			LifecycleEvent: telemetry.ActionEventError,
+			DiagnosticCode: "origin_rejected",
+			ActionURL:      s.actionURL,
+			Outcome:        "failure",
+			Err:            oErr,
+		})
 		return nil, false, nil
 	}
 	if _, ok := s.allowedOrigins[normOrigin]; !ok {
+		telemetry.RecordPaymentAction(ctx, s.telemetryHook, telemetry.PaymentActionEvent{
+			ActionType:     s.actionType,
+			LifecycleEvent: telemetry.ActionEventError,
+			DiagnosticCode: "origin_rejected",
+			ActionURL:      s.actionURL,
+			Outcome:        "failure",
+		})
 		return nil, false, nil
 	}
 
@@ -273,6 +309,18 @@ func (s *ActionHostSession) HandleFrame(sourceFrameID, sourceOrigin string, rawP
 		if p.ID != s.actionID || p.Version != s.expectedVersion {
 			s.state = ActionStateTerminated
 			s.unmountCause = fmt.Errorf("%w: got id=%q version=%q, want id=%q version=%q", ErrActionHandshakeMismatch, p.ID, p.Version, s.actionID, s.expectedVersion)
+			diag := "version_mismatch"
+			if p.ID != s.actionID {
+				diag = "action_unavailable"
+			}
+			telemetry.RecordPaymentAction(ctx, s.telemetryHook, telemetry.PaymentActionEvent{
+				ActionType:     s.actionType,
+				LifecycleEvent: telemetry.ActionEventError,
+				DiagnosticCode: diag,
+				ActionURL:      s.actionURL,
+				Outcome:        "failure",
+				Err:            s.unmountCause,
+			})
 			return nil, true, s.unmountCause
 		}
 		if req.IsNotification() {
@@ -285,6 +333,12 @@ func (s *ActionHostSession) HandleFrame(sourceFrameID, sourceOrigin string, rawP
 			return nil, true, encErr
 		}
 		s.state = ActionStateActive
+		telemetry.RecordPaymentAction(ctx, s.telemetryHook, telemetry.PaymentActionEvent{
+			ActionType:     s.actionType,
+			LifecycleEvent: telemetry.ActionEventReady,
+			ActionURL:      s.actionURL,
+			Outcome:        "success",
+		})
 		return respBytes, true, nil
 
 	case MethodActionDone:
@@ -307,6 +361,12 @@ func (s *ActionHostSession) HandleFrame(sourceFrameID, sourceOrigin string, rawP
 		}
 		s.lastDone = &p
 		s.state = ActionStateReconcilingDone
+		telemetry.RecordPaymentAction(ctx, s.telemetryHook, telemetry.PaymentActionEvent{
+			ActionType:     s.actionType,
+			LifecycleEvent: telemetry.ActionEventDone,
+			ActionURL:      s.actionURL,
+			Outcome:        "success",
+		})
 		return respBytes, true, nil
 
 	case MethodActionError:
@@ -333,6 +393,13 @@ func (s *ActionHostSession) HandleFrame(sourceFrameID, sourceOrigin string, rawP
 		}
 		s.lastError = &p
 		s.state = ActionStateReconcilingError
+		telemetry.RecordPaymentAction(ctx, s.telemetryHook, telemetry.PaymentActionEvent{
+			ActionType:     s.actionType,
+			LifecycleEvent: telemetry.ActionEventError,
+			DiagnosticCode: p.Code,
+			ActionURL:      s.actionURL,
+			Outcome:        "failure",
+		})
 		return respBytes, true, nil
 
 	default:

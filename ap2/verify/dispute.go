@@ -100,10 +100,33 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 	}
 	now := clk()
 
-	_, endSpan := telemetry.StartVerify(ctx, opts.ChainOptions.Observer, telemetry.ModeAutonomous)
-	resolvedMode := telemetry.ModeAutonomous
+	spanCtx, endSpan := telemetry.StartVerify(ctx, opts.ChainOptions.Observer, telemetry.ModeAutonomous)
+	roleCtx, endRole := telemetry.StartRoleOp(spanCtx, opts.ChainOptions.Observer, telemetry.RoleDispute, "verify_dispute")
+	ev := telemetry.VerifyEvent{Mode: telemetry.ModeAutonomous}
+	roleEv := telemetry.RoleEvent{Role: telemetry.RoleDispute, Operation: "verify_dispute"}
 	defer func() {
-		finishVerifySpan(endSpan, resolvedMode, clk, now, &err)
+		if err != nil {
+			roleEv.Outcome = telemetry.OutcomeFailure
+			roleEv.Err = err
+			code := ErrorCode(err)
+			if code == "" || code == "verification_error" {
+				code = "dispute_step_failed"
+			}
+			roleEv.ErrCode = code
+			if ev.ErrCode == "" {
+				ev.ErrCode = code
+			}
+		} else {
+			roleEv.Outcome = telemetry.OutcomeSuccess
+		}
+		roleEv.VCT = ev.VCT
+		roleEv.ChainDepth = ev.ChainDepth
+		roleEv.HashMode = ev.HashMode
+		roleEv.SDAlg = ev.SDAlg
+		roleEv.ReceiptStatus = ev.ReceiptStatus
+		roleEv.Duration = clk().Sub(now)
+		endRole(roleEv)
+		finishVerifyEvent(endSpan, &ev, clk, now, &err)
 	}()
 
 	// Step 1: Verify CheckoutMandateToken chain & constraints (isolating merchant
@@ -116,14 +139,22 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 	step1Opts.CheckoutPayload = nil
 	step1Opts.AllowMissingCheckoutPayload = true
 
-	chkRes, err := VerifyCheckoutMandateChain(ctx, bundle.CheckoutMandateToken, step1Opts)
+	chkRes, err := VerifyCheckoutMandateChain(roleCtx, bundle.CheckoutMandateToken, step1Opts)
 	if err != nil {
 		if errors.Is(err, ErrCheckoutDigestMismatch) {
 			return nil, &DisputeError{Step: DisputeStepCheckoutJWT, StepName: "checkout_jwt", Err: err}
 		}
 		return nil, &DisputeError{Step: DisputeStepCheckoutMandate, StepName: "checkout_mandate", Err: err}
 	}
-	resolvedMode = chkRes.Mode
+	ev.Mode = chkRes.Mode
+	ev.ChainDepth = chkRes.ChainDepth
+	ev.HashMode = chkRes.HashMode
+	ev.SDAlg = chkRes.SDAlg
+	if len(chkRes.OpenMandates) > 0 {
+		ev.VCT = "mandate.checkout.open.1"
+	} else {
+		ev.VCT = "mandate.checkout.1"
+	}
 
 	// Step 2: Independently verify checkout_jwt digest parity & Merchant signature.
 	actualHash, err := vdc.DigestTokenWithAlg(chkRes.SDAlg, chkRes.ClosedMandate.CheckoutJWT)
@@ -141,7 +172,7 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 			Err:      fmt.Errorf("%w: checkout_hash %q != hash(%s)(checkout_jwt) %q", ErrCheckoutDigestMismatch, chkRes.ClosedMandate.CheckoutHash, chkRes.SDAlg, actualHash),
 		}
 	}
-	merchPub, err := resolveVerificationKey(ctx, opts.ChainOptions.MerchantPublicKey, opts.ChainOptions.MerchantKeyProvider, chkRes.ClosedMandate.CheckoutJWT, now)
+	merchPub, err := resolveVerificationKey(roleCtx, opts.ChainOptions.MerchantPublicKey, opts.ChainOptions.MerchantKeyProvider, chkRes.ClosedMandate.CheckoutJWT, now)
 	if err != nil {
 		return nil, &DisputeError{Step: DisputeStepCheckoutJWT, StepName: "checkout_jwt", Err: err}
 	}
@@ -181,7 +212,7 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 	if merchRecKey == nil && merchRecProvider == nil {
 		merchRecKey = merchPub
 	}
-	merchRecPub, err := resolveVerificationKey(ctx, merchRecKey, merchRecProvider, bundle.CheckoutReceiptJWT, now)
+	merchRecPub, err := resolveVerificationKey(roleCtx, merchRecKey, merchRecProvider, bundle.CheckoutReceiptJWT, now)
 	if err != nil {
 		return nil, &DisputeError{Step: DisputeStepCheckoutReceipt, StepName: "checkout_receipt", Err: err}
 	}
@@ -210,12 +241,14 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 		return nil, &DisputeError{Step: DisputeStepCheckoutReceipt, StepName: "checkout_receipt", Err: err}
 	}
 	if chkRec.Status != receipt.StatusSuccess {
+		ev.ReceiptStatus = chkRec.Status
 		return nil, &DisputeError{
 			Step:     DisputeStepCheckoutReceipt,
 			StepName: "checkout_receipt",
 			Err:      fmt.Errorf("%w: checkout receipt status %q, want %q", ErrInvalidMandate, chkRec.Status, receipt.StatusSuccess),
 		}
 	}
+	ev.ReceiptStatus = chkRec.Status
 
 	// Step 4: Verify PaymentMandateToken chain bound to checkout_hash and (if autonomous) open_checkout_sd_hash.
 	payOpts := opts.ChainOptions
@@ -225,9 +258,17 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 	if len(chkRes.OpenMandates) > 0 {
 		payOpts.ExpectedOpenCheckoutHash = chkRes.OpenCheckoutSDHash
 	}
-	payRes, err := VerifyPaymentMandateChain(ctx, bundle.PaymentMandateToken, payOpts)
+	payRes, err := VerifyPaymentMandateChain(roleCtx, bundle.PaymentMandateToken, payOpts)
 	if err != nil {
 		return nil, &DisputeError{Step: DisputeStepPaymentMandate, StepName: "payment_mandate", Err: err}
+	}
+	if payRes.ChainDepth > ev.ChainDepth {
+		ev.ChainDepth = payRes.ChainDepth
+	}
+	if len(payRes.OpenMandates) > 0 {
+		ev.VCT = "mandate.payment.open.1"
+	} else {
+		ev.VCT = "mandate.payment.1"
 	}
 	if (len(chkRes.OpenMandates) > 0) != (len(payRes.OpenMandates) > 0) {
 		return nil, &DisputeError{
@@ -241,7 +282,7 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 	}
 
 	// Step 5: Verify PaymentReceiptJWT processor signature, Status == "Success", and Reference binding.
-	procPub, err := resolveVerificationKey(ctx, opts.ProcessorKey, opts.ProcessorKeyProvider, bundle.PaymentReceiptJWT, now)
+	procPub, err := resolveVerificationKey(roleCtx, opts.ProcessorKey, opts.ProcessorKeyProvider, bundle.PaymentReceiptJWT, now)
 	if err != nil {
 		return nil, &DisputeError{Step: DisputeStepPaymentReceipt, StepName: "payment_receipt", Err: err}
 	}
@@ -266,15 +307,17 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 		return nil, &DisputeError{Step: DisputeStepPaymentReceipt, StepName: "payment_receipt", Err: err}
 	}
 	if payRec.Status != receipt.StatusSuccess {
+		ev.ReceiptStatus = payRec.Status
 		return nil, &DisputeError{
 			Step:     DisputeStepPaymentReceipt,
 			StepName: "payment_receipt",
 			Err:      fmt.Errorf("%w: payment receipt status %q, want %q", ErrInvalidMandate, payRec.Status, receipt.StatusSuccess),
 		}
 	}
+	ev.ReceiptStatus = payRec.Status
 
 	return &DisputeEvidence{
-		Mode:            resolvedMode,
+		Mode:            ev.Mode,
 		Checkout:        chkRes,
 		CheckoutReceipt: chkRec,
 		Payment:         payRes,

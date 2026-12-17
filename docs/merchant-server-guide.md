@@ -86,18 +86,17 @@ wrappedCheckout, err := ap2bridge.WrapCheckoutService(myCheckoutSvc, ap2bridge.C
 	ResolveTrustAnchors: func(ctx context.Context, meta transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 		return lookupBuyerRootJWK(ctx, meta)
 	},
-	IssueReceipts: func(ctx context.Context, rawCompleted []byte, summary *verify.VerifiedSummary) (string, string, error) {
+	IssueReceipts: func(ctx context.Context, rawCompleted []byte, summary *ap2bridge.VerifiedSummary) (string, string, error) {
 		var chk schema.Checkout
 		if err := json.Unmarshal(rawCompleted, &chk); err != nil {
 			return "", "", err
 		}
 		chkRcpt, err := receipt.SignCheckoutReceipt(kmsSigner, receipt.CheckoutReceipt{
-			ReceiptID:           "rcpt_chk_" + chk.ID,
-			OrderID:             chk.OrderID,
-			MerchantID:          summary.MerchantID,
-			CheckoutMandateHash: summary.CheckoutMandateHash,
-			Total:               summary.Total,
-			IssuedAt:            time.Now().Unix(),
+			Status:    receipt.StatusSuccess,
+			ISS:       "https://merchant.example",
+			IAT:       time.Now().Unix(),
+			Reference: summary.CheckoutMandateHash,
+			OrderID:   chk.ID,
 		}, receipt.WithKeyID("merch-k1"))
 		if err != nil {
 			return "", "", err
@@ -158,7 +157,8 @@ mux.Handle("/mcp", mcpHandler)
 
 ## Helpful tips
 
-* **Buyer-recoverable errors:** Return `transport.NewRecoverableError(&schema.RecoverableError{...})` for issues a buyer can fix (such as an invalid discount code or `continue_url` step). Error messages are scrubbed automatically to avoid leaking PII.
+* **Buyer-recoverable errors & 3DS Embedded Actions:** Return `transport.NewRecoverableError(&schema.RecoverableError{...})` for issues a buyer can fix (such as an invalid discount code, `continue_url` step, or `dev.ucp.common.payment.authentication` 3DS Embedded Action challenge). Error messages are scrubbed automatically to avoid leaking PII, and checkouts in `complete_in_progress` freeze mutating `UpdateCheckout`/`CompleteCheckout` turns (`409`) until reconciled via `ucp/transport/embedded`.
+* **AP2 error codes & receipts:** `ap2bridge` emits the 7 normative UCP AP2 error codes (`mandate_required`, `agent_missing_key`, `mandate_invalid_signature`, `mandate_expired`, `mandate_scope_mismatch`, `merchant_authorization_invalid`, `merchant_authorization_missing`) and accepts both nested `ap2.checkout_mandate` + `payment_data.credential.token` and top-level AP2 mandate fields.
 * **Order webhooks:** Send `order.created` / `order.updated` webhooks via `ucp/webhooks` asynchronously *after* `CompleteCheckout` succeeds so a slow webhook receiver never fails a completed checkout. Webhook signing requires an ECDSA P-256 key.
 * **Leaner MCP responses:** `mcp.WithOmitDuplicateTextContent(true)` returns structured JSON without repeating the full JSON string in text content, cutting LLM token overhead.
 * **Multi-replica deployments:** Plug in shared stores for sessions, idempotency, redemptions, and MCP sessions—see [Scaling & State Stores](state-stores.md).

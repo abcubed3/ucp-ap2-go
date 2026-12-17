@@ -9,6 +9,7 @@ import (
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 )
 
 const (
@@ -49,6 +50,8 @@ type ReconcileConfig struct {
 	MaxInterval  time.Duration
 	MaxWait      time.Duration
 	Clock        func() time.Time
+	ActionType   string
+	Telemetry    telemetry.Hook
 }
 
 func (c ReconcileConfig) normalized() ReconcileConfig {
@@ -116,6 +119,52 @@ func ReconcileActionOutcome(
 		return nil, fmt.Errorf("%w: checkout getter and checkout_id are required", ErrInvalidReconcileInput)
 	}
 	cfg = cfg.normalized()
+	start := cfg.Clock()
+	spanCtx, endAction := telemetry.StartPaymentAction(ctx, cfg.Telemetry, cfg.ActionType, telemetry.ActionEventReconciled)
+	out, err := reconcileActionOutcomeLoop(spanCtx, getCheckout, checkoutID, currentActionID, trigger, cfg)
+	ev := telemetry.PaymentActionEvent{
+		ActionType:     cfg.ActionType,
+		LifecycleEvent: telemetry.ActionEventReconciled,
+		Outcome:        "success",
+		Duration:       cfg.Clock().Sub(start),
+		Err:            err,
+	}
+	if err != nil {
+		ev.Outcome = "failure"
+		if errors.Is(err, context.DeadlineExceeded) {
+			ev.DiagnosticCode = "timeout"
+		}
+	} else if out != nil {
+		if len(out.NextActions) > 0 && ev.ActionType == "" {
+			for k, list := range out.NextActions {
+				ev.ActionType = k
+				if len(list) > 0 {
+					ev.ActionURL = list[0].Config.URL
+				}
+				break
+			}
+		}
+		if out.ContinueURLFallback != "" {
+			ev.LifecycleEvent = telemetry.ActionEventFallbackContinueURL
+			ev.ActionURL = out.ContinueURLFallback
+			ev.Outcome = "fallback"
+		}
+		if trigger == ActionTriggerTimeout {
+			ev.DiagnosticCode = "timeout"
+		}
+	}
+	endAction(ev)
+	return out, err
+}
+
+func reconcileActionOutcomeLoop(
+	ctx context.Context,
+	getCheckout CheckoutGetter,
+	checkoutID string,
+	currentActionID string,
+	trigger ActionTrigger,
+	cfg ReconcileConfig,
+) (*ReconcileOutcome, error) {
 
 	switch trigger {
 	case ActionTriggerError, ActionTriggerTimeout, ActionTriggerDismissed:

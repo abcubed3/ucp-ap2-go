@@ -8,14 +8,14 @@ Use `ucp/transport/proxy` when your merchant backend is written in **Python, Nod
 
 * **Request verification & discovery:** Verifies inbound RFC 9421 signatures and `Content-Digest` headers, fetches and caches caller `UCP-Agent` profiles, and enforces request size limits.
 * **Protocol rules:** Negotiates UCP versions and capabilities, enforces idempotency keys, and prevents AP2 downgrade attacks across turns.
-* **AP2 signing & mandate checks:** Signs `ap2.merchant_authorization` on checkout responses, verifies Direct or Autonomous mandates before forwarding `CompleteCheckout`, and attaches signed receipts.
+* **AP2 signing & mandate checks:** Signs `ap2.merchant_authorization` on checkout responses, verifies Direct or Autonomous `dSD-JWT` mandates (including nested `ap2.checkout_mandate` + `payment_data.credential.token` and `vp_formats_supported`) before forwarding `CompleteCheckout`, enforces all 7 normative UCP AP2 error codes, tracks `complete_in_progress` 409 freezes during `payment.authentication` 3DS Embedded Action challenges, and attaches signed `CheckoutReceipt` & `PaymentReceipt` tokens.
 * **Custom JSON & live SSE:** Preserves your backend's custom checkout JSON fields byte-for-byte and streams MCP `text/event-stream` responses live without buffering the full stream in memory.
 
 ---
 
 ## Try the runnable gateway example
 
-To test a full UCP + AP2 reverse-proxy gateway locally with zero boilerplate, run `examples/ucp-reverse-proxy` in front of `examples/ucp-merchant-server -require-sigs=false`:
+To test a full UCP + AP2 reverse-proxy gateway locally with zero boilerplate, run `examples/ucp-reverse-proxy` in front of `examples/ucp-merchant-server -require-sigs=false` (add `-three-ds` to `ucp-agent-checkout` to exercise a `payment.authentication` 3DS Embedded Action challenge through the proxy):
 
 ```sh
 # Terminal 1 — upstream REST + MCP backend (signatures handled by the proxy)

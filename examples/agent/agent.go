@@ -6,6 +6,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -34,8 +35,10 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	ucptelemetry "github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/embedded"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
+	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
 	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
 )
 
@@ -432,6 +435,8 @@ type CheckoutConfig struct {
 	Instrument         mandate.PaymentInstrument
 	Buyer              *schema.Buyer
 	BeforeRevalidate   func()
+	RequireThreeDS     bool
+	OnThreeDSAction    func(ctx context.Context, checkoutID string, action schema.PaymentAction) error
 }
 
 // CheckoutResult holds all artifacts verified during [Runner.RunAutonomousCheckout].
@@ -444,7 +449,9 @@ type CheckoutResult struct {
 	SignedCheckout            *schema.Checkout
 	MerchantAuth              *vdc.ParsedJWS
 	CompleteRequest           *schema.CompleteCheckoutRequest
+	InitialCompleteCheckout   *schema.Checkout
 	CompletedCheckout         *schema.Checkout
+	ThreeDSReconciled         bool
 	VerifiedReceipts          *ap2bridge.VerifiedReceipts
 	ClosedCheckoutMandateHash string
 	ClosedPaymentMandateHash  string
@@ -533,6 +540,21 @@ func (r *Runner) RunAutonomousCheckout(ctx context.Context, cfg CheckoutConfig) 
 	if err != nil {
 		return nil, fmt.Errorf("agent: CompleteCheckout: %w", err)
 	}
+	initialCompleted := completed
+	threeDSReconciled := false
+	if completed.Status == "complete_in_progress" {
+		if _, err := ap2bridge.VerifyMerchantAuthorization(merchantPubKey, completed); err != nil {
+			return nil, fmt.Errorf("agent: VerifyMerchantAuthorization(complete_in_progress): %w", err)
+		}
+		completed, err = r.reconcileThreeDSChallenge(ctx, client, cfg, completed)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := ap2bridge.VerifyMerchantAuthorization(merchantPubKey, completed); err != nil {
+			return nil, fmt.Errorf("agent: VerifyMerchantAuthorization(reconciled): %w", err)
+		}
+		threeDSReconciled = true
+	}
 
 	procPub := cfg.ProcessorPublicKey
 	if procPub == nil {
@@ -562,7 +584,9 @@ func (r *Runner) RunAutonomousCheckout(ctx context.Context, cfg CheckoutConfig) 
 		SignedCheckout:            chk,
 		MerchantAuth:              merchantAuth,
 		CompleteRequest:           completeReq,
+		InitialCompleteCheckout:   initialCompleted,
 		CompletedCheckout:         completed,
+		ThreeDSReconciled:         threeDSReconciled,
 		VerifiedReceipts:          verifiedReceipts,
 		ClosedCheckoutMandateHash: closedChkHash,
 		ClosedPaymentMandateHash:  closedPayHash,
@@ -754,17 +778,21 @@ func (r *Runner) buildCompletionRequest(
 		return nil, "", "", fmt.Errorf("agent: marshaling payment credential: %w", err)
 	}
 
+	instToken := ""
+	if cfg.RequireThreeDS {
+		instToken = ucpcheck.Token3DSChallenge
+	}
 	req := &schema.CompleteCheckoutRequest{
 		PaymentData: &schema.PaymentInstrument{
 			ID:         cfg.Instrument.ID,
 			HandlerID:  "ap2_mandate",
 			Type:       cfg.Instrument.Type,
+			Token:      instToken,
 			Credential: credJSON,
 		},
 	}
 	if err := schema.EncodeExtension(&req.Extensions, ap2bridge.AP2BlockKey, ap2bridge.AP2CheckoutBlock{
 		CheckoutMandate: chkChain,
-		PaymentMandate:  payChain,
 	}); err != nil {
 		return nil, "", "", fmt.Errorf("agent: encoding AP2 completion block: %w", err)
 	}
@@ -949,6 +977,12 @@ func buildAgentProfile(jwk discovery.SigningKey, webhookURL string) *discovery.P
 					Extends: []string{schema.CapabilityCheckoutID},
 					Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`),
 				}},
+				schema.PaymentAuthenticationExtensionID: {{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/payment/extensions/authentication/",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/payment_authentication.schema.json",
+					Extends: []string{schema.CapabilityCheckoutID},
+				}},
 			},
 		},
 		Keys: []discovery.SigningKey{jwk},
@@ -972,4 +1006,108 @@ func randomHex(nBytes int) string {
 	b := make([]byte, nBytes)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func (r *Runner) reconcileThreeDSChallenge(
+	ctx context.Context,
+	client transport.CommerceClient,
+	cfg CheckoutConfig,
+	chk *schema.Checkout,
+) (*schema.Checkout, error) {
+	challenges := chk.Actions["dev.ucp.common.payment.three_ds_challenge"]
+	if len(challenges) == 0 {
+		return nil, fmt.Errorf("agent: complete_in_progress checkout %q missing three_ds_challenge action", chk.ID)
+	}
+	act := challenges[0]
+	hostSess, err := embedded.NewActionHostSession(embedded.ActionHostConfig{
+		ActionID:              act.ID,
+		ActionURL:             act.Config.URL,
+		FrameID:               "frame-" + act.ID,
+		AllowInsecureLoopback: r.allowLoopback,
+		ActionType:            ucptelemetry.PaymentActionThreeDSChallenge,
+		Telemetry:             r.ucpHook,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("agent: NewActionHostSession: %w", err)
+	}
+
+	origin := act.Config.URL
+	if idx := strings.Index(origin, "://"); idx > 0 {
+		restPath := origin[idx+3:]
+		if slash := strings.Index(restPath, "/"); slash > 0 {
+			origin = origin[:idx+3+slash]
+		}
+	}
+	readyFrame, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      "1",
+		"method":  embedded.MethodActionReady,
+		"params": map[string]any{
+			"id":      act.ID,
+			"version": schema.SpecVersion,
+		},
+	})
+	if _, ok, err := hostSess.HandleFrameContext(ctx, "frame-"+act.ID, origin, readyFrame); err != nil || !ok {
+		return nil, fmt.Errorf("agent: action.ready failed: ok=%v err=%w", ok, err)
+	}
+
+	if cfg.OnThreeDSAction != nil {
+		if err := cfg.OnThreeDSAction(ctx, chk.ID, act); err != nil {
+			return nil, fmt.Errorf("agent: OnThreeDSAction: %w", err)
+		}
+	} else {
+		simPayload, _ := json.Marshal(map[string]string{
+			"checkout_id": chk.ID,
+			"outcome":     "authenticated",
+		})
+		simReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(cfg.MerchantURL, "/")+"/3ds/simulate", bytes.NewReader(simPayload))
+		if err != nil {
+			return nil, err
+		}
+		simReq.Header.Set("Content-Type", "application/json")
+		hc := r.httpClient
+		if hc == nil {
+			hc = http.DefaultClient
+		}
+		simResp, err := hc.Do(simReq)
+		if err != nil {
+			return nil, fmt.Errorf("agent: POST /3ds/simulate: %w", err)
+		}
+		_ = simResp.Body.Close()
+		if simResp.StatusCode >= 300 {
+			return nil, fmt.Errorf("agent: /3ds/simulate returned HTTP %d", simResp.StatusCode)
+		}
+	}
+
+	doneFrame, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      "2",
+		"method":  embedded.MethodActionDone,
+		"params":  map[string]any{"transaction_status": "Y"},
+	})
+	if _, ok, err := hostSess.HandleFrameContext(ctx, "frame-"+act.ID, origin, doneFrame); err != nil || !ok {
+		return nil, fmt.Errorf("agent: action.done failed: ok=%v err=%w", ok, err)
+	}
+
+	outcome, err := embedded.ReconcileActionOutcome(
+		ctx,
+		client.GetCheckout,
+		chk.ID,
+		act.ID,
+		embedded.ActionTriggerDone,
+		embedded.ReconcileConfig{
+			PollInterval: 20 * time.Millisecond,
+			MaxInterval:  100 * time.Millisecond,
+			MaxWait:      5 * time.Second,
+			ActionType:   ucptelemetry.PaymentActionThreeDSChallenge,
+			Telemetry:    r.ucpHook,
+		},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("agent: ReconcileActionOutcome: %w", err)
+	}
+	if !outcome.Completed || outcome.Checkout == nil || outcome.Checkout.Status != "completed" {
+		return nil, fmt.Errorf("agent: checkout %q did not complete after 3DS reconciliation (status=%v)", chk.ID, outcome.Checkout)
+	}
+	return outcome.Checkout, nil
 }
