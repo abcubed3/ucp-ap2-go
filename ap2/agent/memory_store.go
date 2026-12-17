@@ -1,0 +1,380 @@
+package agent
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+	"maps"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+)
+
+type storeRecord struct {
+	data        StoredMandate
+	usedPeriods map[string]struct{}
+}
+
+// MemoryMandateStore is a concurrency-safe, mutex-synchronized in-memory
+// implementation of [MandateStore] enforcing atomic leases, TTL expiry, and
+// recurrence-window deduplication.
+type MemoryMandateStore struct {
+	mu      sync.Mutex
+	records map[MandateHandleID]*storeRecord
+	order   []MandateHandleID
+}
+
+// NewMemoryMandateStore creates an empty [MemoryMandateStore].
+func NewMemoryMandateStore() *MemoryMandateStore {
+	return &MemoryMandateStore{
+		records: make(map[MandateHandleID]*storeRecord),
+	}
+}
+
+// Register stores an entry under an existing or newly generated CSPRNG [MandateHandleID].
+func (s *MemoryMandateStore) Register(ctx context.Context, entry StoredMandate) (MandateHandleID, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	if entry.RawToken == "" {
+		return "", fmt.Errorf("%w: RawToken is required", ErrInvalidHandle)
+	}
+	if entry.Kind != KindOpenCheckout && entry.Kind != KindOpenPayment {
+		return "", fmt.Errorf("%w: unsupported mandate kind %q", ErrInvalidHandle, entry.Kind)
+	}
+	if entry.ExpiresAt.IsZero() {
+		return "", fmt.Errorf("%w: ExpiresAt is required", ErrInvalidHandle)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	id := entry.ID
+	if id == "" {
+		gen, err := randomHexID("mnd_")
+		if err != nil {
+			return "", err
+		}
+		id = MandateHandleID(gen)
+	}
+	if _, exists := s.records[id]; exists {
+		return "", fmt.Errorf("%w: duplicate handle id %q", ErrInvalidHandle, id)
+	}
+
+	cp := cloneStoredMandate(entry)
+	cp.ID = id
+	if cp.Status == "" {
+		cp.Status = StatusActive
+	}
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+
+	s.records[id] = &storeRecord{
+		data:        cp,
+		usedPeriods: make(map[string]struct{}),
+	}
+	s.order = append(s.order, id)
+	return id, nil
+}
+
+// Get returns a defensive copy of the stored handle.
+func (s *MemoryMandateStore) Get(ctx context.Context, id MandateHandleID) (*StoredMandate, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.records[id]
+	if !ok {
+		return nil, ErrHandleNotFound
+	}
+	cp := cloneStoredMandate(rec.data)
+	return &cp, nil
+}
+
+// ListActive returns non-sensitive [HandleSummary] metadata for active, non-expired handles.
+func (s *MemoryMandateStore) ListActive(ctx context.Context, now time.Time) ([]HandleSummary, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	out := make([]HandleSummary, 0, len(s.order))
+	for _, id := range s.order {
+		rec := s.records[id]
+		expireRecordIfDue(rec, now)
+		if rec.data.Status == StatusActive || rec.data.Status == StatusInFlight {
+			out = append(out, HandleSummary{
+				ID:        rec.data.ID,
+				Kind:      rec.data.Kind,
+				Status:    rec.data.Status,
+				OneShot:   rec.data.OneShot,
+				ExpiresAt: rec.data.ExpiresAt,
+				Usage:     cloneUsageStats(rec.data.Usage),
+				InFlight:  rec.data.ActiveLease != nil,
+			})
+		}
+	}
+	return out, nil
+}
+
+// Revoke transitions a handle to [StatusRevoked] so future signing attempts fail closed.
+func (s *MemoryMandateStore) Revoke(ctx context.Context, id MandateHandleID) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.records[id]
+	if !ok {
+		return ErrHandleNotFound
+	}
+	rec.data.Status = StatusRevoked
+	return nil
+}
+
+// AcquireSignLease atomically reserves an exclusive signing lease on id, failing
+// with [ErrDoubleSpendInFlight] whenever another un-rejected presentation is active.
+func (s *MemoryMandateStore) AcquireSignLease(ctx context.Context, id MandateHandleID, now time.Time, amount mandate.Amount, periodKey string) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.records[id]
+	if !ok {
+		return "", ErrHandleNotFound
+	}
+	expireRecordIfDue(rec, now)
+	switch rec.data.Status {
+	case StatusRevoked:
+		return "", ErrHandleRevoked
+	case StatusExpired:
+		return "", ErrHandleExpired
+	case StatusExhausted:
+		return "", ErrHandleExhausted
+	case StatusInFlight:
+		return "", ErrDoubleSpendInFlight
+	case StatusActive:
+	default:
+		return "", fmt.Errorf("%w: unexpected status %q", ErrInvalidHandle, rec.data.Status)
+	}
+	if rec.data.ActiveLease != nil {
+		return "", ErrDoubleSpendInFlight
+	}
+	if periodKey != "" {
+		if _, used := rec.usedPeriods[periodKey]; used {
+			return "", fmt.Errorf("%w: period %q already executed", ErrDoubleSpendBlocked, periodKey)
+		}
+	}
+
+	leaseID, err := randomHexID("lease_")
+	if err != nil {
+		return "", err
+	}
+	rec.data.Status = StatusInFlight
+	rec.data.ActiveLease = &SignLease{
+		LeaseID:    leaseID,
+		Amount:     amount,
+		PeriodKey:  periodKey,
+		AcquiredAt: now,
+	}
+	return leaseID, nil
+}
+
+// AttachLeaseReference binds the canonical `ClosedMandateJWT` digest to leaseID.
+func (s *MemoryMandateStore) AttachLeaseReference(ctx context.Context, id MandateHandleID, leaseID, closedReference string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if closedReference == "" {
+		return fmt.Errorf("%w: closedReference is required", ErrInvalidHandle)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.records[id]
+	if !ok {
+		return ErrHandleNotFound
+	}
+	if rec.data.ActiveLease == nil || rec.data.ActiveLease.LeaseID != leaseID {
+		return ErrLeaseMismatch
+	}
+	rec.data.ActiveLease.ClosedReference = closedReference
+	return nil
+}
+
+// ReleaseLeaseOnSignError rolls back an unattached lease if local delegation/signing
+// failed before returning a Closed presentation to the caller.
+func (s *MemoryMandateStore) ReleaseLeaseOnSignError(ctx context.Context, id MandateHandleID, leaseID string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.records[id]
+	if !ok {
+		return ErrHandleNotFound
+	}
+	if rec.data.ActiveLease == nil || rec.data.ActiveLease.LeaseID != leaseID {
+		return ErrLeaseMismatch
+	}
+	rec.data.ActiveLease = nil
+	if rec.data.Status == StatusInFlight {
+		rec.data.Status = StatusActive
+	}
+	return nil
+}
+
+// RecordReceipt verifies that closedReference matches the handle's active in-flight
+// lease and transitions state: unlocked to [StatusActive] on Rejection (`!isSuccess`),
+// or updated usage / [StatusExhausted] on `"Success"`.
+func (s *MemoryMandateStore) RecordReceipt(ctx context.Context, id MandateHandleID, isSuccess bool, closedReference string, now time.Time) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.records[id]
+	if !ok {
+		return ErrHandleNotFound
+	}
+	lease := rec.data.ActiveLease
+	if lease == nil || lease.ClosedReference == "" {
+		return ErrLeaseMismatch
+	}
+	if subtle.ConstantTimeCompare([]byte(lease.ClosedReference), []byte(closedReference)) != 1 {
+		return fmt.Errorf("%w: got %q, want %q", ErrLeaseMismatch, closedReference, lease.ClosedReference)
+	}
+
+	rec.data.ActiveLease = nil
+	if !isSuccess {
+		if rec.data.Status == StatusInFlight {
+			rec.data.Status = StatusActive
+			expireRecordIfDue(rec, now)
+		}
+		return nil
+	}
+
+	rec.data.Usage.TotalUses++
+	if lease.Amount.Amount > 0 {
+		rec.data.Usage.PastSpend += lease.Amount.Amount
+		if rec.data.Usage.Currency == "" {
+			rec.data.Usage.Currency = lease.Amount.Currency
+		}
+	}
+	ts := now
+	rec.data.Usage.LastUsedAt = &ts
+	if lease.PeriodKey != "" {
+		rec.usedPeriods[lease.PeriodKey] = struct{}{}
+	}
+	if rec.data.OneShot {
+		rec.data.Status = StatusExhausted
+	} else {
+		rec.data.Status = StatusActive
+		expireRecordIfDue(rec, now)
+	}
+	return nil
+}
+
+// ConfirmNotExecuted explicitly unlocks an orphaned in-flight handle after an
+// out-of-band check proves no settlement occurred (or on Human-Present override).
+func (s *MemoryMandateStore) ConfirmNotExecuted(ctx context.Context, id MandateHandleID, reason string) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if reason == "" {
+		return fmt.Errorf("%w: non-execution confirmation reason is required", ErrInvalidHandle)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.records[id]
+	if !ok {
+		return ErrHandleNotFound
+	}
+	if rec.data.ActiveLease == nil && rec.data.Status != StatusInFlight {
+		return nil
+	}
+	rec.data.ActiveLease = nil
+	if rec.data.Status == StatusInFlight {
+		rec.data.Status = StatusActive
+	}
+	return nil
+}
+
+func expireRecordIfDue(rec *storeRecord, now time.Time) {
+	if rec.data.Status == StatusActive && !rec.data.ExpiresAt.IsZero() && !rec.data.ExpiresAt.After(now) {
+		rec.data.Status = StatusExpired
+	}
+}
+
+func cloneStoredMandate(m StoredMandate) StoredMandate {
+	cp := m
+	cp.Usage = cloneUsageStats(m.Usage)
+	if m.ActiveLease != nil {
+		l := *m.ActiveLease
+		cp.ActiveLease = &l
+	}
+	return cp
+}
+
+func cloneUsageStats(u UsageStats) UsageStats {
+	cp := u
+	if u.LastUsedAt != nil {
+		t := *u.LastUsedAt
+		cp.LastUsedAt = &t
+	}
+	return cp
+}
+
+func randomHexID(prefix string) (string, error) {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(b[:]), nil
+}
+
+var (
+	_ = maps.Clone[map[string]struct{}, string, struct{}]
+	_ = slices.Clone[[]MandateHandleID, MandateHandleID]
+)

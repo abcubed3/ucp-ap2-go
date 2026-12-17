@@ -214,6 +214,7 @@ func finalizeMandateSDJWT(signer crypto.Signer, claims map[string]any, spec *Dis
 	sdJWT, err := IssueSDJWT(signer, claims, IssueOptions{
 		Type:                opts.Type,
 		KeyID:               opts.KeyID,
+		X5C:                 opts.X5C,
 		IncludeJWK:          opts.IncludeJWK,
 		SDAlg:               opts.SDAlg,
 		DecoyCount:          opts.DecoyCount,

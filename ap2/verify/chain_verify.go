@@ -45,8 +45,9 @@ type ChainVerifyOptions struct {
 	ExpectedTotal                *mandate.Amount
 	ExpectedTransactionID        string
 	ExpectedOpenCheckoutHash     string
-	Usage                        *MandateUsageContext
-	Observer                     telemetry.Observer
+	Usage              *MandateUsageContext
+	InstrumentRegistry *mandate.InstrumentBinderRegistry
+	Observer           telemetry.Observer
 }
 
 // VerifiedCheckoutChain holds the verified artifacts from a Checkout Mandate
@@ -140,7 +141,7 @@ func VerifyCheckoutMandateChain(ctx context.Context, chainToken string, opts Cha
 	openMandates := make([]*mandate.OpenCheckoutMandate, 0, max(0, len(parsed.Hops)-startIdx-1))
 	openSDHash := ""
 	for i := startIdx; i < len(parsed.Hops)-1; i++ {
-		payloadMap, err := selectSingleHopPayload(parsed.Hops[i])
+		payloadMap, err := selectIntermediateMandatePayload(parsed.Hops[i], mandate.VCTOpenCheckoutMandate)
 		if err != nil {
 			return nil, fmt.Errorf("hop %d: %w", i, err)
 		}
@@ -255,7 +256,7 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 	openMandates := make([]*mandate.OpenPaymentMandate, 0, max(0, len(parsed.Hops)-startIdx-1))
 	openSDHash := ""
 	for i := startIdx; i < len(parsed.Hops)-1; i++ {
-		payloadMap, err := selectSingleHopPayload(parsed.Hops[i])
+		payloadMap, err := selectIntermediateMandatePayload(parsed.Hops[i], mandate.VCTOpenPaymentMandate)
 		if err != nil {
 			return nil, fmt.Errorf("hop %d: %w", i, err)
 		}
@@ -320,6 +321,11 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 	for i, opm := range openMandates {
 		if err := reg.EvaluatePayment(opm, &closed, opts.ExpectedOpenCheckoutHash, usage); err != nil {
 			return nil, fmt.Errorf("open payment hop %d: %w", i, err)
+		}
+	}
+	if opts.InstrumentRegistry != nil {
+		if err := opts.InstrumentRegistry.ValidateAndBind(closed.PaymentInstrument, &closed, chainToken); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInstrumentDisallowed, err)
 		}
 	}
 
@@ -577,12 +583,24 @@ func decodeUnverifiedJWTPayload(compactJWT string) ([]byte, error) {
 	return raw, nil
 }
 
-func selectSingleHopPayload(hop vdc.ChainHop) (map[string]any, error) {
+func selectIntermediateMandatePayload(hop vdc.ChainHop, wantVCT string) (map[string]any, error) {
 	if len(hop.DelegateItems) == 1 {
 		return hop.DelegateItems[0], nil
 	}
 	if len(hop.DelegateItems) > 1 {
-		return nil, fmt.Errorf("%w: intermediate hop %d has %d delegate_payload entries, expected 1", ErrInvalidMandate, hop.Index, len(hop.DelegateItems))
+		var matched map[string]any
+		for _, item := range hop.DelegateItems {
+			if vct, _ := item["vct"].(string); vct == wantVCT {
+				if matched != nil {
+					return nil, fmt.Errorf("%w: intermediate hop %d has multiple delegate_payload entries for %q", ErrInvalidMandate, hop.Index, wantVCT)
+				}
+				matched = item
+			}
+		}
+		if matched == nil {
+			return nil, fmt.Errorf("%w: intermediate hop %d delegate_payload missing %q", ErrInvalidMandate, hop.Index, wantVCT)
+		}
+		return matched, nil
 	}
 	return hop.Claims, nil
 }

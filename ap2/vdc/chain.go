@@ -90,8 +90,9 @@ type VerifyChainOptions struct {
 	AllowMissingExpectedAudNonce bool
 	RequireExpiration            bool
 	MaxKeyBindingAge             time.Duration
-	MaxHops                      int
-	StrictSaltEntropy            bool
+	MaxHops                int
+	StrictSaltEntropy      bool
+	AllowPendingDelegation bool
 }
 
 // ClosedMandateJWT extracts the compact JWT (`header.payload.signature`, excluding
@@ -184,20 +185,29 @@ func DelegateHop(prevChainToken string, holderSigner crypto.Signer, delegatePayl
 	}
 
 	hasCNF := false
+	firstCNFThumb := ""
 	for _, dp := range delegatePayloads {
 		if dp == nil {
 			return "", fmt.Errorf("%w: nil delegate_payload entry", ErrInvalidChain)
 		}
-		if _, ok := dp["cnf"]; ok {
+		if cnf, err := extractCNF(dp); err != nil {
+			return "", err
+		} else if cnf != nil {
 			hasCNF = true
+			thumb, err := cnf.Thumbprint()
+			if err != nil {
+				return "", fmt.Errorf("%w: invalid delegate_payload cnf: %w", ErrCNFKeyMismatch, err)
+			}
+			if firstCNFThumb == "" {
+				firstCNFThumb = thumb
+			} else if firstCNFThumb != thumb {
+				return "", fmt.Errorf("%w: delegate_payload entries carry conflicting cnf.jwk keys", ErrCNFKeyMismatch)
+			}
 		}
 	}
 
 	typ := TypKBSDJWT
 	if hasCNF {
-		if len(delegatePayloads) != 1 {
-			return "", fmt.Errorf("%w: intermediate kb+sd-jwt+kb hop must have exactly 1 delegate_payload item, got %d", ErrInvalidChain, len(delegatePayloads))
-		}
 		typ = TypKBSDJWTKB
 	}
 
@@ -420,7 +430,7 @@ func VerifyChain(ctx context.Context, chainToken string, opts VerifyChainOptions
 			return nil, fmt.Errorf("hop %d: %w", i, err)
 		}
 
-		if err := validateKBSDJWTTyp(hopParsed.Header.Typ, isLast, i); err != nil {
+		if err := validateKBSDJWTTyp(hopParsed.Header.Typ, isLast, opts.AllowPendingDelegation, i); err != nil {
 			return nil, err
 		}
 
@@ -434,7 +444,7 @@ func VerifyChain(ctx context.Context, chainToken string, opts VerifyChainOptions
 		}
 		lastHashMode = hopHashMode
 
-		delegateItems, err := extractDelegateItems(hopParsed.Claims, !isLast, i)
+		delegateItems, err := extractDelegateItems(hopParsed.Claims, false, i)
 		if err != nil {
 			return nil, err
 		}
@@ -450,7 +460,7 @@ func VerifyChain(ctx context.Context, chainToken string, opts VerifyChainOptions
 			return nil, fmt.Errorf("hop %d: %w", i, err)
 		}
 		if isLast {
-			if hopCNF != nil {
+			if hopCNF != nil && !opts.AllowPendingDelegation {
 				return nil, fmt.Errorf("%w: terminal hop %d must not carry cnf", ErrCNFKeyMismatch, i)
 			}
 			if err := verifyTerminalAudAndNonce(hopParsed.Claims, opts, i); err != nil {
@@ -564,14 +574,17 @@ func splitSDJWTSegments(token string) (rawSDJWTSegments, error) {
 	}, nil
 }
 
-func validateKBSDJWTTyp(typ string, isLast bool, hopIdx int) error {
+func validateKBSDJWTTyp(typ string, isLast, allowPending bool, hopIdx int) error {
 	if isLast {
 		switch typ {
 		case TypKBSDJWT, "kb-sd-jwt":
 			return nil
-		default:
-			return fmt.Errorf("%w: terminal hop %d unexpected typ %q (want %q)", ErrInvalidChain, hopIdx, typ, TypKBSDJWT)
+		case TypKBSDJWTKB, "kb-sd-jwt+kb":
+			if allowPending {
+				return nil
+			}
 		}
+		return fmt.Errorf("%w: terminal hop %d unexpected typ %q (want %q)", ErrInvalidChain, hopIdx, typ, TypKBSDJWT)
 	}
 	switch typ {
 	case TypKBSDJWTKB, "kb-sd-jwt+kb":
@@ -682,12 +695,29 @@ func claimsHaveExpiration(outer map[string]any, delegateItems []map[string]any) 
 }
 
 func resolveHopCNF(claims map[string]any, delegateItems []map[string]any) (*JWK, error) {
+	var first *JWK
+	firstThumb := ""
 	for _, item := range delegateItems {
-		if cnf, err := extractCNF(item); err != nil {
+		cnf, err := extractCNF(item)
+		if err != nil {
 			return nil, err
-		} else if cnf != nil {
-			return cnf, nil
 		}
+		if cnf == nil {
+			continue
+		}
+		thumb, err := cnf.Thumbprint()
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid delegate_payload cnf.jwk: %w", ErrCNFKeyMismatch, err)
+		}
+		if first == nil {
+			first = cnf
+			firstThumb = thumb
+		} else if thumb != firstThumb {
+			return nil, fmt.Errorf("%w: conflicting cnf.jwk thumbprints in delegate_payload", ErrCNFKeyMismatch)
+		}
+	}
+	if first != nil {
+		return first, nil
 	}
 	return extractCNF(claims)
 }

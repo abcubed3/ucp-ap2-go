@@ -33,6 +33,7 @@ const (
 type IssueOptions struct {
 	Type                string
 	KeyID               string
+	X5C                 []string
 	IncludeJWK          bool
 	SDAlg               string
 	DecoyCount          int
@@ -99,6 +100,7 @@ type KeyBindingOptions struct {
 type MandateIssueOptions struct {
 	Type                string
 	KeyID               string
+	X5C                 []string
 	IncludeJWK          bool
 	SDAlg               string
 	DecoyCount          int
@@ -272,6 +274,7 @@ func IssueSDJWT(signer crypto.Signer, claims map[string]any, opts IssueOptions) 
 	hdr := JWSHeader{
 		Typ: typ,
 		Kid: opts.KeyID,
+		X5C: slices.Clone(opts.X5C),
 	}
 	if opts.IncludeJWK {
 		pubJWK, err := JWKFromPublicKey(signer.Public())
@@ -530,6 +533,66 @@ func issueMandateSDJWT(signer crypto.Signer, m any, meta mandateClaimMeta, opts 
 		return AttachKeyBinding(sdJWT, opts.KeyBinding.HolderSigner, *opts.KeyBinding)
 	}
 	return sdJWT, nil
+}
+
+// ParseUnverifiedSDJWT parses the JWT payload and resolves disclosures of a single
+// SD-JWT segment WITHOUT verifying JWS signatures or timestamps. Callers must only
+// use the result for key discovery or after prior trusted verification.
+func ParseUnverifiedSDJWT(token string) (*ParsedSDJWT, error) {
+	if token == "" || strings.ContainsAny(token, " \t\r\n") {
+		return nil, fmt.Errorf("%w: invalid empty or whitespace SD-JWT", ErrSignatureInvalid)
+	}
+	parts := strings.Split(token, "~")
+	if len(parts) < 2 || parts[0] == "" {
+		return nil, fmt.Errorf("%w: SD-JWT missing '~' framing", ErrSignatureInvalid)
+	}
+	for _, d := range parts[1 : len(parts)-1] {
+		if d == "" {
+			return nil, fmt.Errorf("%w: empty intermediate disclosure segment", ErrDisclosureTampered)
+		}
+	}
+	jwtParts := strings.Split(parts[0], ".")
+	if len(jwtParts) != 3 || jwtParts[1] == "" {
+		return nil, fmt.Errorf("%w: malformed SD-JWT issuer JWT", ErrSignatureInvalid)
+	}
+	hdr, err := ParseUnverifiedJWSHeader(parts[0])
+	if err != nil {
+		return nil, err
+	}
+	rawPayload, err := base64.RawURLEncoding.Strict().DecodeString(jwtParts[1])
+	if err != nil {
+		return nil, fmt.Errorf("%w: decoding SD-JWT payload: %w", ErrSignatureInvalid, err)
+	}
+	if _, err := jcs.Canonicalize(rawPayload); err != nil {
+		return nil, fmt.Errorf("%w: malformed SD-JWT payload JSON: %w", ErrSignatureInvalid, err)
+	}
+	claims, err := decodeJSONMap(rawPayload)
+	if err != nil {
+		return nil, fmt.Errorf("%w: decoding SD-JWT claims: %w", ErrSignatureInvalid, err)
+	}
+	sdAlg := HashAlgSHA256
+	if rawAlg, hasAlg := claims["_sd_alg"]; hasAlg {
+		if s, ok := rawAlg.(string); ok && SupportedSDAlg(s) {
+			sdAlg = s
+		}
+	}
+	disclosed, unresolvedCount, err := resolveDisclosuresTree(claims, parts[1:len(parts)-1], resolveConfig{
+		maxDepth: MaxSDNestingDepth,
+	})
+	if err != nil {
+		return nil, err
+	}
+	cnfJWK, _ := extractCNF(claims)
+	return &ParsedSDJWT{
+		Header:            hdr,
+		SDAlg:             sdAlg,
+		Claims:            claims,
+		DisclosedClaims:   disclosed,
+		UnresolvedDigests: unresolvedCount,
+		CNF:               cnfJWK,
+		RawWithoutKB:      strings.Join(parts[:len(parts)-1], "~") + "~",
+		RawToken:          token,
+	}, nil
 }
 
 // ParseAndVerifySDJWT verifies an RFC 9901 SD-JWT, validates all headers, signatures,
