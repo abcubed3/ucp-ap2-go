@@ -48,8 +48,8 @@ func TestDefaultRegistryEmbeddedIntegrityAndVersions(t *testing.T) {
 	if parsed.Spec != "UCP" || parsed.Version != "2026-08-25" {
 		t.Fatalf("unexpected lock metadata: %+v", parsed)
 	}
-	if len(parsed.Files) != 15 {
-		t.Fatalf("expected 15 locked entries (13 schemas + 2 OpenRPC service manifests) in lock.json, got %d", len(parsed.Files))
+	if len(parsed.Files) != 16 {
+		t.Fatalf("expected 16 locked entries (14 schemas + 2 OpenRPC service manifests) in lock.json, got %d", len(parsed.Files))
 	}
 
 	schemas := make(map[string][]byte, len(parsed.Files))
@@ -590,13 +590,15 @@ func TestSignalsArbitraryReverseDNSKeysAndActionsValidation(t *testing.T) {
 			"message": "Includes local delivery fee.",
 			"path": "$.line_items[0]"
 		}],
-		"actions": [{
-			"id": "act_1",
-			"type": "dev.ucp.common.payment.three_ds_challenge",
-			"target": "$.payment",
-			"config": {"version": "2.2.0"},
-			"continue_url": "https://merchant.example/3ds/act_1"
-		}]
+		"actions": {
+			"dev.ucp.common.payment.three_ds_challenge": [{
+				"id": "act_1",
+				"config": {
+					"payment_instrument_id": "pm_1",
+					"url": "https://merchant.example/3ds/act_1"
+				}
+			}]
+		}
 	}`)
 	if err := reg.ValidateOperationResponse(ver, "create_checkout", checkoutResp); err != nil {
 		t.Fatalf("create_checkout response with nested item, messages, actions failed: %v", err)
@@ -618,5 +620,103 @@ func TestSignalsArbitraryReverseDNSKeysAndActionsValidation(t *testing.T) {
 	// Legacy flat item_id without nested item must be rejected on 2026-08-25 requests.
 	if err := reg.ValidateOperationRequest(ver, "create_cart", []byte(`{"currency":"USD","line_items":[{"item_id":"sku_espresso","quantity":1}]}`)); err == nil {
 		t.Fatal("expected flat line_items[].item_id request to fail 2026-08-25 schema validation")
+	}
+}
+
+func TestPaymentAuthenticationAndAP2DirectionalSchemas(t *testing.T) {
+	reg := spec.DefaultRegistry()
+	const ver = spec.BuiltinVersion20260825
+
+	badActionsReq := []byte(`{
+		"currency": "USD",
+		"actions": {
+			"dev.ucp.common.payment.three_ds_challenge": [{
+				"id": "act_1",
+				"config": {"payment_instrument_id": "pm_1", "url": "https://merchant.example/3ds"}
+			}]
+		}
+	}`)
+	for _, op := range []string{"create_checkout", "update_checkout", "complete_checkout"} {
+		if err := reg.ValidateOperationRequest(ver, op, badActionsReq); err == nil {
+			t.Fatalf("expected %s request with client-supplied actions to fail validation", op)
+		}
+		if err := reg.ValidateSessionOperationRequest(ver, op, []string{"dev.ucp.common.payment.authentication"}, badActionsReq); err == nil {
+			t.Fatalf("expected session %s (payment.authentication) with client-supplied actions to fail validation", op)
+		}
+		if err := reg.ValidateSessionOperationRequest(ver, op, []string{"dev.ucp.common.payment.authentication", "dev.ucp.lodging.booking"}, badActionsReq); err == nil {
+			t.Fatalf("expected lodging session %s with client-supplied actions to fail validation", op)
+		}
+		if err := reg.ValidateSessionOperationRequest(spec.BuiltinVersionDraft, op, []string{"dev.ucp.food.checkout", "dev.ucp.common.payment.authentication"}, badActionsReq); err == nil {
+			t.Fatalf("expected food draft session %s with client-supplied actions to fail validation", op)
+		}
+	}
+
+	// Response with payment_authentication actions map (both DDC and 3DS challenge) validates cleanly.
+	ddcResp := []byte(`{
+		"id": "chk_ddc",
+		"status": "incomplete",
+		"currency": "USD",
+		"line_items": [{"id": "li_1", "item": {"id": "sku_1", "title": "Item", "price": 1000}, "quantity": 1, "totals": [{"type": "total", "amount": 1000}]}],
+		"totals": [{"type": "total", "amount": 1000}],
+		"actions": {
+			"dev.ucp.common.payment.device_data_collection": [{
+				"id": "act_ddc_1",
+				"config": {"payment_instrument_id": "pm_1", "url": "https://merchant.example/ddc"}
+			}]
+		}
+	}`)
+	if err := reg.ValidateSessionOperationResponse(ver, "create_checkout", []string{"dev.ucp.common.payment.authentication"}, ddcResp); err != nil {
+		t.Fatalf("create_checkout DDC response failed: %v", err)
+	}
+
+	// AP2 create/update reject client ap2 envelope; complete requires ap2.checkout_mandate and rejects ap2.merchant_authorization.
+	ap2Exts := []string{"dev.ucp.common.payment.ap2_mandate"}
+	for _, op := range []string{"create_checkout", "update_checkout"} {
+		badAP2 := []byte(`{"currency":"USD","ap2":{"checkout_mandate":"eyJhbGciOiJFUzI1NiJ9.e30.c2ln~disp~hdr.pay.sig"}}`)
+		if err := reg.ValidateSessionOperationRequest(ver, op, ap2Exts, badAP2); err == nil {
+			t.Fatalf("expected %s with ap2 envelope to fail validation", op)
+		}
+	}
+	ap2Req := []byte(`{
+		"payment_data": {"handler_id": "card", "type": "card", "token": "tok_1"},
+		"ap2": {"checkout_mandate": "eyJhbGciOiJFUzI1NiJ9.e30.c2ln~disp~hdr.pay.sig"}
+	}`)
+	if err := reg.ValidateSessionOperationRequest(ver, "complete_checkout", ap2Exts, ap2Req); err != nil {
+		t.Fatalf("complete_checkout AP2 request failed: %v", err)
+	}
+	missingMandateReq := []byte(`{"payment_data": {"handler_id": "card", "type": "card", "token": "tok_1"}}`)
+	if err := reg.ValidateSessionOperationRequest(ver, "complete_checkout", ap2Exts, missingMandateReq); err == nil {
+		t.Fatal("expected complete_checkout AP2 request without ap2.checkout_mandate to fail validation")
+	}
+	badAP2Req := []byte(`{
+		"payment_data": {"handler_id": "card", "type": "card", "token": "tok_1"},
+		"ap2": {"merchant_authorization": "eyJhbGciOiJFUzI1NiJ9..c2ln"}
+	}`)
+	if err := reg.ValidateSessionOperationRequest(ver, "complete_checkout", ap2Exts, badAP2Req); err == nil {
+		t.Fatal("expected complete_checkout request with merchant_authorization to fail validation")
+	}
+
+	// AP2 checkout response accepts merchant_authorization and rejects checkout_mandate.
+	ap2Resp := []byte(`{
+		"id": "chk_ap2",
+		"status": "completed",
+		"currency": "USD",
+		"line_items": [{"id": "li_1", "item": {"id": "sku_1", "title": "Item", "price": 1000}, "quantity": 1, "totals": [{"type": "total", "amount": 1000}]}],
+		"totals": [{"type": "total", "amount": 1000}],
+		"ap2": {"merchant_authorization": "eyJhbGciOiJFUzI1NiJ9..c2ln"}
+	}`)
+	if err := reg.ValidateSessionOperationResponse(ver, "complete_checkout", ap2Exts, ap2Resp); err != nil {
+		t.Fatalf("complete_checkout AP2 response failed: %v", err)
+	}
+	badAP2Resp := []byte(`{
+		"id": "chk_ap2",
+		"status": "completed",
+		"currency": "USD",
+		"line_items": [{"id": "li_1", "item": {"id": "sku_1", "title": "Item", "price": 1000}, "quantity": 1, "totals": [{"type": "total", "amount": 1000}]}],
+		"totals": [{"type": "total", "amount": 1000}],
+		"ap2": {"checkout_mandate": "eyJhbGciOiJFUzI1NiJ9.e30.c2ln~disp~hdr.pay.sig"}
+	}`)
+	if err := reg.ValidateSessionOperationResponse(ver, "complete_checkout", ap2Exts, badAP2Resp); err == nil {
+		t.Fatal("expected complete_checkout response with checkout_mandate to fail validation")
 	}
 }

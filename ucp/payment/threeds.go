@@ -2,47 +2,56 @@ package payment
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 )
 
-// Standard UCP 2026-08-25 vendor-agnostic 3DS2 payment authentication constants.
+// Canonical UCP 2026-08-25 dev.ucp.common.payment.authentication constants.
 const (
 	ExtensionPaymentAuthentication = schema.PaymentAuthenticationExtensionID
+	CapabilitySplitPayments        = "dev.ucp.common.payment.split_payments"
+
 	ActionDeviceDataCollection     = "dev.ucp.common.payment.device_data_collection"
 	ActionThreeDSChallenge         = "dev.ucp.common.payment.three_ds_challenge"
+	ActionTypeDeviceDataCollection = ActionDeviceDataCollection
+	ActionTypeThreeDSChallenge     = ActionThreeDSChallenge
 )
 
-// DeviceDataCollectionConfig models the UCP 2026-08-25 3DS2 device data
-// collection action configuration payload.
-type DeviceDataCollectionConfig = schema.DeviceDataCollectionConfig
+type urlValidationConfig struct {
+	urlOpts        discovery.URLValidationOptions
+	allowedOrigins []string
+}
 
-// ThreeDSChallengeConfig models the UCP 2026-08-25 3DS2 ACS challenge action
-// configuration payload.
-type ThreeDSChallengeConfig = schema.ThreeDSChallengeConfig
-
-// AuthenticationResult models the UCP 2026-08-25 3DS2 authentication outcome
-// submitted on CompleteCheckoutRequest.Payment.AuthenticationResult.
-type AuthenticationResult = schema.PaymentAuthenticationResult
-
-// URLOption configures URL validation for 3DS2 action builders and parsers.
-type URLOption func(*discovery.URLValidationOptions)
+// URLOption configures URL and origin validation for payment authentication actions.
+type URLOption func(*urlValidationConfig)
 
 // WithAllowInsecureLoopback permits plain HTTP loopback URLs (localhost,
 // 127.0.0.1, [::1]) in local development and in-process test harnesses.
 func WithAllowInsecureLoopback(allow bool) URLOption {
-	return func(o *discovery.URLValidationOptions) {
-		o.AllowInsecureLoopback = allow
+	return func(c *urlValidationConfig) {
+		c.urlOpts.AllowInsecureLoopback = allow
 	}
 }
 
-func resolveURLOptions(opts []URLOption) discovery.URLValidationOptions {
-	var cfg discovery.URLValidationOptions
+// WithAllowedOrigins restricts action config.url to match one of the declared
+// handler allowed_origins (scheme, ASCII host, and normalized port).
+func WithAllowedOrigins(origins ...string) URLOption {
+	return func(c *urlValidationConfig) {
+		c.allowedOrigins = append(c.allowedOrigins, origins...)
+	}
+}
+
+func resolveURLConfig(opts []URLOption) urlValidationConfig {
+	var cfg urlValidationConfig
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -51,188 +60,508 @@ func resolveURLOptions(opts []URLOption) discovery.URLValidationOptions {
 	return cfg
 }
 
-// NewDeviceDataCollectionAction builds a validated UCP 2026-08-25
-// dev.ucp.common.payment.device_data_collection [schema.Action] with cfg
-// encoded into Action.Config and strict HTTPS/no-userinfo URL checks applied
-// to MethodURL and NotificationURL.
-func NewDeviceDataCollectionAction(id, target string, cfg DeviceDataCollectionConfig, opts ...URLOption) (schema.Action, error) {
-	if strings.TrimSpace(id) == "" {
-		return schema.Action{}, fmt.Errorf("%w: action id is required", ErrInvalidAuthAction)
+// AuthActionKey uniquely identifies a single-use Action occurrence within a
+// checkout's lifetime by its action type and occurrence ID.
+type AuthActionKey struct {
+	ActionType string
+	ID         string
+}
+
+// AuthActionTracker enforces single-use (action_type, id) occurrence IDs and
+// at most one active authentication Action per payment_instrument_id across a
+// checkout's lifecycle.
+type AuthActionTracker struct {
+	mu     sync.Mutex
+	seen   map[AuthActionKey]struct{}
+	active map[string]AuthActionKey // payment_instrument_id -> active occurrence
+}
+
+// NewAuthActionTracker returns a new concurrency-safe AuthActionTracker.
+func NewAuthActionTracker() *AuthActionTracker {
+	return &AuthActionTracker{
+		seen:   make(map[AuthActionKey]struct{}),
+		active: make(map[string]AuthActionKey),
 	}
-	if err := cfg.Validate(); err != nil {
-		return schema.Action{}, fmt.Errorf("%w: %w", ErrInvalidAuthAction, err)
+}
+
+// NewPaymentAction constructs and validates a UCP 2026-08-25 [schema.PaymentAction]
+// from id and cfg, enforcing HTTPS (unless loopback dev mode is enabled),
+// non-empty payment_instrument_id, zero userinfo, handler allowed_origins (if
+// provided), and PCI raw-PAN absence.
+func NewPaymentAction(id string, cfg schema.PaymentActionConfig, opts ...URLOption) (schema.PaymentAction, error) {
+	act := schema.PaymentAction{
+		ID:     strings.TrimSpace(id),
+		Config: cfg,
 	}
-	urlOpts := resolveURLOptions(opts)
-	if _, err := discovery.ValidateURLWithOptions(cfg.MethodURL, urlOpts); err != nil {
-		return schema.Action{}, fmt.Errorf("%w: method_url: %w", ErrInvalidAuthAction, err)
+	act.Config.PaymentInstrumentID = strings.TrimSpace(cfg.PaymentInstrumentID)
+	act.Config.URL = strings.TrimSpace(cfg.URL)
+	if err := validatePaymentActionConfig(&act, opts...); err != nil {
+		return schema.PaymentAction{}, err
 	}
-	if cfg.NotificationURL != "" {
-		if _, err := discovery.ValidateURLWithOptions(cfg.NotificationURL, urlOpts); err != nil {
-			return schema.Action{}, fmt.Errorf("%w: notification_url: %w", ErrInvalidAuthAction, err)
-		}
+	return act, nil
+}
+
+// NewDeviceDataCollectionAction constructs a validated [schema.PaymentAction]
+// for dev.ucp.common.payment.device_data_collection.
+func NewDeviceDataCollectionAction(id, paymentInstrumentID, actionURL string, opts ...URLOption) (schema.PaymentAction, error) {
+	return NewPaymentAction(id, schema.PaymentActionConfig{
+		PaymentInstrumentID: paymentInstrumentID,
+		URL:                 actionURL,
+	}, opts...)
+}
+
+// NewThreeDSChallengeAction constructs a validated [schema.PaymentAction]
+// for dev.ucp.common.payment.three_ds_challenge.
+func NewThreeDSChallengeAction(id, paymentInstrumentID, actionURL string, opts ...URLOption) (schema.PaymentAction, error) {
+	return NewPaymentAction(id, schema.PaymentActionConfig{
+		PaymentInstrumentID: paymentInstrumentID,
+		URL:                 actionURL,
+	}, opts...)
+}
+
+// ValidatePaymentAction validates an Action occurrence for actionType.
+func ValidatePaymentAction(actionType string, act schema.PaymentAction, opts ...URLOption) error {
+	trimmedType := strings.TrimSpace(actionType)
+	if trimmedType == "" {
+		return fmt.Errorf("%w: action type is required", ErrInvalidAuthAction)
 	}
-	rawCfg, err := json.Marshal(cfg)
+	return validatePaymentActionConfig(&act, opts...)
+}
+
+func validatePaymentActionConfig(act *schema.PaymentAction, opts ...URLOption) error {
+	if act == nil {
+		return fmt.Errorf("%w: nil PaymentAction", ErrInvalidAuthAction)
+	}
+	if strings.TrimSpace(act.ID) == "" {
+		return fmt.Errorf("%w: action id is required", ErrInvalidAuthAction)
+	}
+	if strings.TrimSpace(act.Config.PaymentInstrumentID) == "" {
+		return fmt.Errorf("%w: config.payment_instrument_id is required", ErrInvalidAuthAction)
+	}
+	rawURL := strings.TrimSpace(act.Config.URL)
+	if rawURL == "" {
+		return fmt.Errorf("%w: config.url is required", ErrInvalidAuthAction)
+	}
+	vCfg := resolveURLConfig(opts)
+	u, err := discovery.ValidateURLWithOptions(rawURL, vCfg.urlOpts)
 	if err != nil {
-		return schema.Action{}, fmt.Errorf("%w: marshaling device data collection config: %w", ErrInvalidAuthAction, err)
+		return fmt.Errorf("%w: config.url: %w", ErrInvalidAuthAction, err)
 	}
-	if err := ValidateRawJSONNoPAN(rawCfg); err != nil {
-		return schema.Action{}, err
-	}
-	return schema.Action{
-		ID:     id,
-		Type:   ActionDeviceDataCollection,
-		Target: cmp.Or(strings.TrimSpace(target), "$.payment"),
-		Config: json.RawMessage(rawCfg),
-	}, nil
-}
-
-// ParseDeviceDataCollectionAction decodes and validates the typed
-// [DeviceDataCollectionConfig] carried in action.Config.
-func ParseDeviceDataCollectionAction(action schema.Action, opts ...URLOption) (*DeviceDataCollectionConfig, error) {
-	if action.Type != ActionDeviceDataCollection {
-		return nil, fmt.Errorf("%w: action type %q != %q", ErrInvalidAuthAction, action.Type, ActionDeviceDataCollection)
-	}
-	trimmed := bytes.TrimSpace(action.Config)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, fmt.Errorf("%w: missing device_data_collection config", ErrInvalidAuthAction)
-	}
-	if err := ValidateRawJSONNoPAN(trimmed); err != nil {
-		return nil, err
-	}
-	var cfg DeviceDataCollectionConfig
-	if err := json.Unmarshal(trimmed, &cfg); err != nil {
-		return nil, fmt.Errorf("%w: decoding device_data_collection config: %w", ErrInvalidAuthAction, err)
-	}
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidAuthAction, err)
-	}
-	urlOpts := resolveURLOptions(opts)
-	if _, err := discovery.ValidateURLWithOptions(cfg.MethodURL, urlOpts); err != nil {
-		return nil, fmt.Errorf("%w: method_url: %w", ErrInvalidAuthAction, err)
-	}
-	if cfg.NotificationURL != "" {
-		if _, err := discovery.ValidateURLWithOptions(cfg.NotificationURL, urlOpts); err != nil {
-			return nil, fmt.Errorf("%w: notification_url: %w", ErrInvalidAuthAction, err)
+	if len(vCfg.allowedOrigins) > 0 {
+		if err := matchActionURLOrigins(u, vCfg.allowedOrigins, vCfg.urlOpts.AllowInsecureLoopback); err != nil {
+			return fmt.Errorf("%w: config.url: %w", ErrInvalidAuthAction, err)
 		}
 	}
-	return &cfg, nil
-}
-
-// NewThreeDSChallengeAction builds a validated UCP 2026-08-25
-// dev.ucp.common.payment.three_ds_challenge [schema.Action] with cfg encoded
-// into Action.Config and strict HTTPS/no-userinfo URL checks applied to ACSURL
-// and optional continueURL.
-func NewThreeDSChallengeAction(id, target, continueURL string, cfg ThreeDSChallengeConfig, opts ...URLOption) (schema.Action, error) {
-	if strings.TrimSpace(id) == "" {
-		return schema.Action{}, fmt.Errorf("%w: action id is required", ErrInvalidAuthAction)
-	}
-	if err := cfg.Validate(); err != nil {
-		return schema.Action{}, fmt.Errorf("%w: %w", ErrInvalidAuthAction, err)
-	}
-	urlOpts := resolveURLOptions(opts)
-	if _, err := discovery.ValidateURLWithOptions(cfg.ACSURL, urlOpts); err != nil {
-		return schema.Action{}, fmt.Errorf("%w: acs_url: %w", ErrInvalidAuthAction, err)
-	}
-	if continueURL != "" {
-		if _, err := discovery.ValidateContinueURLWithOptions(continueURL, urlOpts); err != nil {
-			return schema.Action{}, fmt.Errorf("%w: continue_url: %w", ErrInvalidAuthAction, err)
-		}
-	}
-	rawCfg, err := json.Marshal(cfg)
+	raw, err := json.Marshal(act)
 	if err != nil {
-		return schema.Action{}, fmt.Errorf("%w: marshaling three_ds_challenge config: %w", ErrInvalidAuthAction, err)
+		return fmt.Errorf("%w: marshaling PaymentAction: %w", ErrInvalidAuthAction, err)
 	}
-	if err := ValidateRawJSONNoPAN(rawCfg); err != nil {
-		return schema.Action{}, err
+	if err := ValidateRawJSONNoPAN(raw); err != nil {
+		return err
 	}
-	return schema.Action{
-		ID:          id,
-		Type:        ActionThreeDSChallenge,
-		Target:      cmp.Or(strings.TrimSpace(target), "$.payment"),
-		Config:      json.RawMessage(rawCfg),
-		ContinueURL: continueURL,
-	}, nil
+	return nil
 }
 
-// ParseThreeDSChallengeAction decodes and validates the typed
-// [ThreeDSChallengeConfig] carried in action.Config.
-func ParseThreeDSChallengeAction(action schema.Action, opts ...URLOption) (*ThreeDSChallengeConfig, error) {
-	if action.Type != ActionThreeDSChallenge {
-		return nil, fmt.Errorf("%w: action type %q != %q", ErrInvalidAuthAction, action.Type, ActionThreeDSChallenge)
+// ValidateCheckoutAuthActions validates all payment authentication Action
+// occurrences on chk against active capability negotiation, declared payment
+// instruments, split-payment concurrency rules, handler allowed_origins, and
+// duplicate occurrence IDs.
+func ValidateCheckoutAuthActions(
+	chk *schema.Checkout,
+	activeCapabilities []string,
+	handlerAllowedOrigins map[string][]string,
+	opts ...URLOption,
+) error {
+	if chk == nil {
+		return fmt.Errorf("%w: nil Checkout", ErrInvalidAuthAction)
 	}
-	trimmed := bytes.TrimSpace(action.Config)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, fmt.Errorf("%w: missing three_ds_challenge config", ErrInvalidAuthAction)
+	if len(chk.Actions) == 0 {
+		return nil
 	}
-	if err := ValidateRawJSONNoPAN(trimmed); err != nil {
-		return nil, err
+	if !hasActiveCapability(chk, activeCapabilities, ExtensionPaymentAuthentication) {
+		return fmt.Errorf("%w: %s capability is not active", ErrInvalidAuthAction, ExtensionPaymentAuthentication)
 	}
-	var cfg ThreeDSChallengeConfig
-	if err := json.Unmarshal(trimmed, &cfg); err != nil {
-		return nil, fmt.Errorf("%w: decoding three_ds_challenge config: %w", ErrInvalidAuthAction, err)
+
+	instHandlers := indexCheckoutInstruments(chk.Payment)
+	if len(instHandlers) == 0 {
+		return fmt.Errorf("%w: checkout.payment.instruments has no registered instruments", ErrInvalidAuthAction)
 	}
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidAuthAction, err)
-	}
-	urlOpts := resolveURLOptions(opts)
-	if _, err := discovery.ValidateURLWithOptions(cfg.ACSURL, urlOpts); err != nil {
-		return nil, fmt.Errorf("%w: acs_url: %w", ErrInvalidAuthAction, err)
-	}
-	if action.ContinueURL != "" {
-		if _, err := discovery.ValidateContinueURLWithOptions(action.ContinueURL, urlOpts); err != nil {
-			return nil, fmt.Errorf("%w: continue_url: %w", ErrInvalidAuthAction, err)
+
+	seenKeys := make(map[AuthActionKey]struct{})
+	outstandingByInst := make(map[string]int)
+
+	for _, actionType := range slices.Sorted(maps.Keys(chk.Actions)) {
+		list := chk.Actions[actionType]
+		if len(list) == 0 {
+			return fmt.Errorf("%w: actions[%q] must not be empty", ErrInvalidAuthAction, actionType)
+		}
+		for i, act := range list {
+			actOpts := append([]URLOption(nil), opts...)
+			if origins := lookupInstrumentAllowedOrigins(handlerAllowedOrigins, instHandlers, act.Config.PaymentInstrumentID); len(origins) > 0 {
+				actOpts = append(actOpts, WithAllowedOrigins(origins...))
+			}
+			if err := ValidatePaymentAction(actionType, act, actOpts...); err != nil {
+				return fmt.Errorf("actions[%q][%d]: %w", actionType, i, err)
+			}
+			if _, ok := instHandlers[act.Config.PaymentInstrumentID]; !ok {
+				return fmt.Errorf("%w: unknown payment_instrument_id %q", ErrInvalidAuthAction, act.Config.PaymentInstrumentID)
+			}
+			k := AuthActionKey{ActionType: actionType, ID: act.ID}
+			if _, dup := seenKeys[k]; dup {
+				return fmt.Errorf("%w: duplicate occurrence (%s, %s)", ErrInvalidAuthAction, actionType, act.ID)
+			}
+			seenKeys[k] = struct{}{}
+			outstandingByInst[act.Config.PaymentInstrumentID]++
+			if outstandingByInst[act.Config.PaymentInstrumentID] > 1 {
+				return fmt.Errorf("%w: multiple concurrent authentication actions for payment_instrument_id %q", ErrInvalidAuthAction, act.Config.PaymentInstrumentID)
+			}
 		}
 	}
-	return &cfg, nil
+
+	if len(outstandingByInst) > 1 && !hasActiveCapability(chk, activeCapabilities, CapabilitySplitPayments) {
+		return fmt.Errorf("%w: concurrent authentication across %d instruments requires %s", ErrInvalidAuthAction, len(outstandingByInst), CapabilitySplitPayments)
+	}
+	return nil
 }
 
-// FindAuthenticationActions returns all 3DS2 payment authentication actions
-// (device_data_collection and three_ds_challenge) from actions in order.
-func FindAuthenticationActions(actions []schema.Action) []schema.Action {
-	var out []schema.Action
-	for _, act := range actions {
-		if act.Type == ActionDeviceDataCollection || act.Type == ActionThreeDSChallenge {
-			out = append(out, act)
+// AttachCheckoutAuthAction validates and appends act under chk.Actions[actionType],
+// enforcing capability gating, instrument existence, handler allowed_origins,
+// split_payments concurrency, and single-use (action_type, id) via tracker.
+func AttachCheckoutAuthAction(
+	chk *schema.Checkout,
+	actionType string,
+	act schema.PaymentAction,
+	activeCapabilities []string,
+	handlerAllowedOrigins map[string][]string,
+	tracker *AuthActionTracker,
+	opts ...URLOption,
+) error {
+	if chk == nil {
+		return fmt.Errorf("%w: nil Checkout", ErrInvalidAuthAction)
+	}
+	if !hasActiveCapability(chk, activeCapabilities, ExtensionPaymentAuthentication) {
+		return fmt.Errorf("%w: %s capability is not active", ErrInvalidAuthAction, ExtensionPaymentAuthentication)
+	}
+
+	instHandlers := indexCheckoutInstruments(chk.Payment)
+	if _, ok := instHandlers[act.Config.PaymentInstrumentID]; !ok {
+		return fmt.Errorf("%w: unknown payment_instrument_id %q", ErrInvalidAuthAction, act.Config.PaymentInstrumentID)
+	}
+
+	actOpts := append([]URLOption(nil), opts...)
+	if origins := lookupInstrumentAllowedOrigins(handlerAllowedOrigins, instHandlers, act.Config.PaymentInstrumentID); len(origins) > 0 {
+		actOpts = append(actOpts, WithAllowedOrigins(origins...))
+	}
+	if err := ValidatePaymentAction(actionType, act, actOpts...); err != nil {
+		return err
+	}
+
+	// Stage candidate addition on a cloned actions map before validating whole-checkout invariants.
+	candidate := cloneActionsMap(chk.Actions)
+	if candidate == nil {
+		candidate = make(map[string][]schema.PaymentAction)
+	}
+	candidate[actionType] = append(candidate[actionType], clonePaymentAction(act))
+
+	probe := *chk
+	probe.Actions = candidate
+	if err := ValidateCheckoutAuthActions(&probe, activeCapabilities, handlerAllowedOrigins, opts...); err != nil {
+		return err
+	}
+
+	if tracker != nil {
+		if err := tracker.Reserve(actionType, act); err != nil {
+			return err
+		}
+	}
+	chk.Actions = candidate
+	return nil
+}
+
+// AdvanceInstrumentAuthAction retires a completed occurrence (prevActionType, prevID)
+// from chk.Actions, releases its active per-instrument slot while retaining the
+// retired occurrence ID in tracker, and attaches nextAct (e.g., DDC -> 3DS Challenge).
+func AdvanceInstrumentAuthAction(
+	chk *schema.Checkout,
+	prevActionType, prevID, nextActionType string,
+	nextAct schema.PaymentAction,
+	activeCapabilities []string,
+	handlerAllowedOrigins map[string][]string,
+	tracker *AuthActionTracker,
+	opts ...URLOption,
+) error {
+	if chk == nil {
+		return fmt.Errorf("%w: nil Checkout", ErrInvalidAuthAction)
+	}
+	instID := nextAct.Config.PaymentInstrumentID
+	if !removeCheckoutAction(chk, prevActionType, prevID) {
+		return fmt.Errorf("%w: active occurrence (%s, %s) not found", ErrInvalidAuthAction, prevActionType, prevID)
+	}
+	if tracker != nil {
+		tracker.RetireActive(instID)
+	}
+	if err := AttachCheckoutAuthAction(chk, nextActionType, nextAct, activeCapabilities, handlerAllowedOrigins, tracker, opts...); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Reserve records (actionType, act.ID) as permanently used and binds act as the
+// sole active occurrence for act.Config.PaymentInstrumentID.
+func (t *AuthActionTracker) Reserve(actionType string, act schema.PaymentAction) error {
+	if t == nil {
+		return nil
+	}
+	k := AuthActionKey{ActionType: actionType, ID: act.ID}
+	instID := act.Config.PaymentInstrumentID
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, used := t.seen[k]; used {
+		return fmt.Errorf("%w: occurrence id (%s, %s) already used in checkout", ErrInvalidAuthAction, actionType, act.ID)
+	}
+	if cur, busy := t.active[instID]; busy {
+		return fmt.Errorf("%w: instrument %q already has active occurrence (%s, %s)", ErrInvalidAuthAction, instID, cur.ActionType, cur.ID)
+	}
+	t.seen[k] = struct{}{}
+	t.active[instID] = k
+	return nil
+}
+
+// RetireActive clears the active occurrence slot for instrumentID while keeping
+// all previously used (action_type, id) pairs permanently blocked from reuse.
+func (t *AuthActionTracker) RetireActive(instrumentID string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.active, instrumentID)
+}
+
+// SupersedeStaleActions prunes any outstanding Action on an incomplete checkout
+// whose payment_instrument_id is no longer present or selected in chk.Payment,
+// clearing its active tracker slot while keeping its (action_type, id) retired.
+func SupersedeStaleActions(chk *schema.Checkout, tracker *AuthActionTracker) int {
+	if chk == nil || len(chk.Actions) == 0 {
+		return 0
+	}
+	if chk.Status != "" && chk.Status != "incomplete" {
+		return 0
+	}
+
+	activeInsts := indexCheckoutInstruments(chk.Payment)
+	splitActive := hasCapabilityEntry(chk.UCP, CapabilitySplitPayments)
+	selectedID := ""
+	if chk.Payment != nil {
+		selectedID = strings.TrimSpace(chk.Payment.SelectedInstrumentID)
+	}
+
+	removed := 0
+	for actionType, list := range chk.Actions {
+		kept := list[:0]
+		for _, act := range list {
+			instID := act.Config.PaymentInstrumentID
+			_, present := activeInsts[instID]
+			deselected := selectedID != "" && !splitActive && instID != selectedID
+			if !present || deselected {
+				removed++
+				if tracker != nil {
+					tracker.RetireActive(instID)
+				}
+				continue
+			}
+			kept = append(kept, act)
+		}
+		if len(kept) == 0 {
+			delete(chk.Actions, actionType)
+		} else {
+			chk.Actions[actionType] = slices.Clip(kept)
+		}
+	}
+	if len(chk.Actions) == 0 {
+		chk.Actions = nil
+	}
+	return removed
+}
+
+// FindAuthenticationActions returns a cloned map containing any recognized
+// payment authentication action slices (dev.ucp.common.payment.device_data_collection
+// and dev.ucp.common.payment.three_ds_challenge) from actions.
+func FindAuthenticationActions(actions map[string][]schema.PaymentAction) map[string][]schema.PaymentAction {
+	if len(actions) == 0 {
+		return nil
+	}
+	var out map[string][]schema.PaymentAction
+	for _, actionType := range []string{ActionDeviceDataCollection, ActionThreeDSChallenge} {
+		list := actions[actionType]
+		if len(list) == 0 {
+			continue
+		}
+		if out == nil {
+			out = make(map[string][]schema.PaymentAction, 2)
+		}
+		cloned := make([]schema.PaymentAction, len(list))
+		for i, act := range list {
+			cloned[i] = clonePaymentAction(act)
+		}
+		out[actionType] = cloned
+	}
+	return out
+}
+
+func hasActiveCapability(chk *schema.Checkout, activeCapabilities []string, capID string) bool {
+	if activeCapabilities != nil {
+		return slices.Contains(activeCapabilities, capID)
+	}
+	return hasCapabilityEntry(chk.UCP, capID)
+}
+
+func hasCapabilityEntry(meta *schema.UCPMeta, capID string) bool {
+	if meta == nil {
+		return false
+	}
+	return len(meta.Capabilities[capID]) > 0
+}
+
+func indexCheckoutInstruments(pay *schema.PaymentBlock) map[string]string {
+	if pay == nil || len(pay.Instruments) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(pay.Instruments))
+	for _, inst := range pay.Instruments {
+		if id := strings.TrimSpace(inst.ID); id != "" {
+			out[id] = strings.TrimSpace(inst.HandlerID)
 		}
 	}
 	return out
 }
 
-// AttachAuthenticationResult validates res and attaches it to
-// req.Payment.AuthenticationResult on a [schema.CompleteCheckoutRequest].
-func AttachAuthenticationResult(req *schema.CompleteCheckoutRequest, res AuthenticationResult) error {
-	if req == nil {
-		return fmt.Errorf("%w: nil CompleteCheckoutRequest", ErrInvalidAuthAction)
+func lookupInstrumentAllowedOrigins(handlerAllowedOrigins map[string][]string, instHandlers map[string]string, instID string) []string {
+	if len(handlerAllowedOrigins) == 0 {
+		return nil
 	}
-	if err := res.Validate(); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidAuthAction, err)
+	handlerID := instHandlers[instID]
+	if handlerID != "" {
+		if origins := handlerAllowedOrigins[handlerID]; len(origins) > 0 {
+			return origins
+		}
 	}
-	cp := res
-	cp.Extensions = schema.CloneExtensions(res.Extensions)
-	if req.Payment == nil {
-		req.Payment = &schema.PaymentBlock{}
-	}
-	req.Payment.AuthenticationResult = &cp
 	return nil
 }
 
-// ExtractAuthenticationResult returns any 3DS2 [AuthenticationResult] attached
-// to req.Payment.AuthenticationResult, req.AuthenticationResult, or
-// req.Extensions[ExtensionPaymentAuthentication].
-func ExtractAuthenticationResult(req *schema.CompleteCheckoutRequest) (*AuthenticationResult, bool, error) {
-	if req == nil {
-		return nil, false, nil
+func matchActionURLOrigins(u *url.URL, allowed []string, allowLoopbackHTTP bool) error {
+	canonURL, err := canonicalActionOriginURL(u, allowLoopbackHTTP)
+	if err != nil {
+		return err
 	}
-	if req.Payment != nil && req.Payment.AuthenticationResult != nil {
-		return req.Payment.AuthenticationResult, true, nil
+	for i, candidate := range allowed {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed == "" || trimmed == "*" || strings.EqualFold(trimmed, "null") {
+			return fmt.Errorf("invalid allowed_origins[%d] %q", i, candidate)
+		}
+		cu, err := discovery.ValidateURLWithOptions(trimmed, discovery.URLValidationOptions{
+			AllowInsecureLoopback: allowLoopbackHTTP,
+		})
+		if err != nil {
+			return fmt.Errorf("invalid allowed_origins[%d]: %w", i, err)
+		}
+		canonAllowed, err := canonicalActionOriginURL(cu, allowLoopbackHTTP)
+		if err != nil {
+			return fmt.Errorf("invalid allowed_origins[%d]: %w", i, err)
+		}
+		if canonURL == canonAllowed {
+			return nil
+		}
 	}
-	if req.AuthenticationResult != nil {
-		return req.AuthenticationResult, true, nil
+	return fmt.Errorf("origin %q is not in handler allowed_origins", canonURL)
+}
+
+func canonicalActionOriginURL(u *url.URL, allowLoopbackHTTP bool) (string, error) {
+	if u == nil {
+		return "", fmt.Errorf("nil URL")
 	}
-	var res AuthenticationResult
-	ok, err := schema.DecodeExtension(req.Extensions, ExtensionPaymentAuthentication, &res)
-	if !ok || err != nil {
-		return nil, ok, err
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && (!allowLoopbackHTTP || scheme != "http") {
+		return "", fmt.Errorf("unsupported origin scheme %q", u.Scheme)
 	}
-	return &res, true, nil
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", fmt.Errorf("missing origin host")
+	}
+	port := u.Port()
+	if port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return "", fmt.Errorf("invalid port %q", port)
+		}
+		if (scheme == "https" && p == 443) || (scheme == "http" && p == 80) {
+			port = ""
+		} else {
+			port = strconv.Itoa(p)
+		}
+	}
+	hostPart := host
+	if strings.Contains(host, ":") {
+		hostPart = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + hostPart + ":" + port, nil
+	}
+	return scheme + "://" + hostPart, nil
+}
+
+func removeCheckoutAction(chk *schema.Checkout, actionType, id string) bool {
+	if chk == nil || len(chk.Actions) == 0 {
+		return false
+	}
+	list := chk.Actions[actionType]
+	for i := range list {
+		if list[i].ID == id {
+			remaining := slices.Delete(list, i, i+1)
+			if len(remaining) == 0 {
+				delete(chk.Actions, actionType)
+			} else {
+				chk.Actions[actionType] = remaining
+			}
+			if len(chk.Actions) == 0 {
+				chk.Actions = nil
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func clonePaymentAction(act schema.PaymentAction) schema.PaymentAction {
+	cp := act
+	cp.Config.Extensions = cloneRawMap(act.Config.Extensions)
+	cp.Extensions = cloneRawMap(act.Extensions)
+	return cp
+}
+
+func cloneActionsMap(actions map[string][]schema.PaymentAction) map[string][]schema.PaymentAction {
+	if len(actions) == 0 {
+		return nil
+	}
+	out := make(map[string][]schema.PaymentAction, len(actions))
+	for k, list := range actions {
+		cp := make([]schema.PaymentAction, len(list))
+		for i, act := range list {
+			cp[i] = clonePaymentAction(act)
+		}
+		out[k] = cp
+	}
+	return out
+}
+
+func cloneRawMap(in map[string]json.RawMessage) map[string]json.RawMessage {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]json.RawMessage, len(in))
+	for k, v := range in {
+		out[k] = bytes.Clone(v)
+	}
+	return out
 }

@@ -118,6 +118,11 @@
     "FoodCreateCheckoutRequest": {
       "type": "object",
       "additionalProperties": true,
+      "not": {
+        "required": [
+          "actions"
+        ]
+      },
       "required": [
         "currency"
       ],
@@ -136,6 +141,11 @@
     "FoodUpdateCheckoutRequest": {
       "type": "object",
       "additionalProperties": true,
+      "not": {
+        "required": [
+          "actions"
+        ]
+      },
       "properties": {
         "id": {
           "type": "string",
@@ -149,6 +159,11 @@
     "FoodCompleteCheckoutRequest": {
       "type": "object",
       "additionalProperties": true,
+      "not": {
+        "required": [
+          "actions"
+        ]
+      },
       "properties": {
         "id": {
           "type": "string",

@@ -32,24 +32,31 @@ sequenceDiagram
     participant Edge as Go Merchant / Reverse Proxy
     participant Store as Atomic Stores (Optional External)
 
-    Buyer->>Agent: Sign OpenCheckout + OpenPayment Mandates (cnf = Agent key)
+    Buyer->>Agent: Delegate Open Checkout & Payment Mandates (OpenID4VP com.emvco.dpc + dSD-JWT)
     Agent->>Edge: GET /.well-known/ucp
-    Edge-->>Agent: Profile (capabilities, endpoints, keys)
+    Edge-->>Agent: Profile (capabilities, endpoints, vp_formats_supported, keys)
 
     Agent->>Edge: CreateCheckout (UCP-Agent + RFC 9421 Signature + traceparent)
-    Edge->>Edge: Verify RFC 9421, negotiate version & AP2 capability
+    Edge->>Edge: Verify RFC 9421, negotiate version, AP2, & payment.authentication
     Edge->>Edge: Sign ap2.merchant_authorization (detached JWS over JCS(checkout without "ap2"))
     Edge->>Store: CheckoutSessionStore.UpsertAndLock(AP2Locked=true, CheckoutHash, Total)
     Edge-->>Agent: Checkout JSON + ap2.merchant_authorization
 
-    Agent->>Agent: VerifyMerchantAuthorization + Issue ClosedCheckout & ClosedPayment Mandates
-    Agent->>Edge: CompleteCheckout (Idempotency-Key + Closed Mandates + Open Mandates)
+    opt Optional 3DS Embedded Action Challenge (payment.authentication)
+        Agent->>Edge: CompleteCheckout (triggers requires_escalation + 3DS actions)
+        Edge->>Store: Set CompleteInProgress=true (409 freeze on mutating turns)
+        Edge-->>Agent: complete_in_progress + actions (continue_url + Embedded postMessage)
+        Agent->>Agent: ActionHostSession JSON-RPC 2.0 (action.ready / action.done)
+    end
+
+    Agent->>Agent: VerifyMerchantAuthorization + Delegate dSD-JWT Checkout & Payment Chains
+    Agent->>Edge: CompleteCheckout (Idempotency-Key + Nested ap2.checkout_mandate + Payment Token)
     Edge->>Store: IdempotencyStore.Acquire + CheckoutSessionStore.Get
     Edge->>Edge: ap2bridge.VerifyCompletion (ExpectedCheckoutDigest + ExpectedTotal fast-path)
     Edge->>Store: RedemptionStore.Reserve (anti-replay + cumulative budget)
     Edge->>Store: RedemptionLease.Commit + CheckoutSessionStore.Delete
     Edge-->>Agent: Completed Checkout + Order + Signed CheckoutReceipt & PaymentReceipt
-    Agent->>Agent: ap2bridge.VerifyReceipts (merchant & processor receipt JWS)
+    Agent->>Agent: ap2bridge.VerifyReceipts (merchant & processor receipt JWS + 5-step VerifyDispute)
     Edge--)Agent: Async RFC 9421 signed order.created webhook
 ```
 
@@ -95,7 +102,11 @@ To run the quickstart over local HTTPS with full TLS 1.2+ certificate verificati
 (cd examples && go run ./ucp-agent-checkout -merchant https://127.0.0.1:8080 -ca-cert /tmp/ucp-cert.pem)
 ```
 
-`ucp-agent-checkout` discovers the merchant, executes both REST and MCP checkouts (`-transport both`, or `rest` / `mcp`), verifies `ap2.merchant_authorization`, delegates Open-to-Closed AP2 mandates, completes the checkout, verifies both signed AP2 receipts, receives the signed `order.created` webhook (`-webhook-wait 5s`), and prints OpenTelemetry stdout spans and metric scopes.
+`ucp-agent-checkout` discovers the merchant (including `vp_formats_supported`), executes both REST and MCP checkouts (`-transport both`, or `rest` / `mcp`), optionally exercises a `payment.authentication` 3DS Embedded Action challenge + `complete_in_progress` freeze (`-three-ds`), verifies `ap2.merchant_authorization`, delegates `dSD-JWT` Open-to-Closed AP2 mandates, completes the checkout, verifies both signed AP2 receipts, receives the signed `order.created` webhook (`-webhook-wait 5s`), and prints OpenTelemetry stdout spans and metric scopes.
+
+Useful flags:
+
+- `-three-ds`: Run an interactive `dev.ucp.common.payment.authentication` 3DS Embedded Action challenge + JSON-RPC 2.0 `action.ready`/`action.done` reconciliation before completion.
 
 ### Local Reverse-Proxy Gateway Quickstart
 
@@ -114,7 +125,7 @@ To evaluate `ucp/transport/proxy` in front of an upstream REST and MCP backend:
 
 ### Standalone AP2 Flow (No UCP Required)
 
-To run a self-contained AP2 `v0.2` Open-to-Closed mandate delegation, A2A `DataPart` exchange, and receipt verification with zero UCP imports:
+To run a self-contained AP2 `v0.2` offline multi-role demo — OpenID4VP `com.emvco.dpc` delegation verification, Shopping Agent `MandateSigner` escalation & `unresolved_constraint` Rejection Receipt handle unlock, redacted `dSD-JWT` chains, Credential Provider token issuance, Merchant Checkout & Merchant Payment Processor receipts, 5-step `VerifyDispute`, and A2A v1 `DataPart` exchange — with zero UCP imports:
 
 ```sh
 (cd examples && go run ./ap2-autonomous-flow)
@@ -139,9 +150,10 @@ To run a self-contained AP2 `v0.2` Open-to-Closed mandate delegation, A2A `DataP
 | Term | Meaning in `ucp-ap2-go` |
 | --- | --- |
 | **UCP (`2026-08-25`)** | **Universal Commerce Protocol**: open HTTP/REST and MCP JSON-RPC protocol for merchant discovery (`/.well-known/ucp`), capability/extension negotiation, catalog, locations, carts, checkouts, and order webhooks. |
-| **AP2 (`v0.2`)** | **Agent Payments Protocol**: cryptographic delegation standard using RFC 9901 SD-JWT + Key Binding JWT (`kb+jwt`) mandates and signed JWS receipts so buyers can delegate spending limits without sharing raw card numbers. |
-| **Open Mandate** | A user-signed spending & constraint budget (`OpenCheckoutMandate`, `OpenPaymentMandate`) delegating authority to an agent's `cnf` public key (`max_amount`, `allowed_merchants`, `allowed_skus`, `allowed_instruments`). |
-| **Closed Mandate** | A checkout-specific authorization (`ClosedCheckoutMandate`, `ClosedPaymentMandate`) bound via RFC 8785 JCS SHA-256 `checkout_hash` to exact line items, totals, and merchant. |
+| **AP2 (`v0.2`)** | **Agent Payments Protocol**: cryptographic delegation standard using delegated RFC 9901 SD-JWTs (`dSD-JWT` chains + `kb+jwt`), OpenID4VP `com.emvco.dpc` delegation proofs, and signed Checkout & Payment Receipts so buyers can delegate spending limits without sharing raw card numbers. |
+| **Open Mandate** | A user-signed spending & constraint budget (`OpenCheckoutMandateV2`, `OpenPaymentMandateV2`) delegating authority to an agent's `cnf` public key (`allowed_merchants`, `line_items`, `payment_amount_range`, `payment_methods`). |
+| **Closed Mandate** | A checkout-specific authorization (`CheckoutMandate`, `PaymentMandate`) bound via RFC 8785 JCS SHA-256 `checkout_hash` (plus `checkout_jwt`) to exact line items, totals, and merchant. |
+| **`payment.authentication` (`3DS`)** | UCP `dev.ucp.common.payment.authentication` extension allowing merchants/PSPs to emit `complete_in_progress` + `actions` (`continue_url` or Embedded `postMessage` JSON-RPC 2.0 `action.ready`/`action.done` via `ucp/transport/embedded`). |
 | **Direct vs. Autonomous Mode** | **Direct** mode has the human buyer sign Closed Mandates for a single checkout; **Autonomous** mode delegates Open Mandates up front so an agent signs Closed Mandates within budget without interrupting the buyer. |
 | **`ap2.merchant_authorization`** | A detached JWS signature computed by the merchant or gateway over RFC 8785 JCS of the checkout JSON excluding the top-level `"ap2"` key, proving price and line-item integrity before payment. |
 | **MCP Streamable HTTP** | Model Context Protocol (`2025-06-18`) over `POST`/`GET`/`DELETE /mcp` (JSON-RPC 2.0 + optional SSE streams) used by AI assistants and tool clients. |

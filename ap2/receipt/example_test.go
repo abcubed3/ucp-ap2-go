@@ -4,7 +4,6 @@ import (
 	"crypto/ed25519"
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
 )
 
@@ -15,27 +14,26 @@ func ExampleSignCheckoutReceipt() {
 	}
 	merchantPriv := ed25519.NewKeyFromSeed(seed[:])
 
-	const mandateHash = "example_checkout_mandate_digest"
+	const mandateRef = "example_checkout_mandate_digest"
 	token, err := receipt.SignCheckoutReceipt(merchantPriv, receipt.CheckoutReceipt{
-		ReceiptID:           "rcpt_chk_example",
-		OrderID:             "ord_example_1",
-		MerchantID:          "merchant.example.com",
-		CheckoutMandateHash: mandateHash,
-		Total:               mandate.Money{AmountMinor: 4999, Currency: "USD"},
-		IssuedAt:            1750000000,
+		Status:    receipt.StatusSuccess,
+		ISS:       "merchant.example.com",
+		IAT:       1750000000,
+		Reference: mandateRef,
+		OrderID:   "ord_example_1",
 	}, receipt.WithKeyID("merchant-k1"))
 	if err != nil {
 		fmt.Println("sign error:", err)
 		return
 	}
 
-	verified, err := receipt.VerifyCheckoutReceipt(merchantPriv.Public(), token, mandateHash)
+	verified, err := receipt.VerifyCheckoutReceipt(merchantPriv.Public(), token, mandateRef)
 	if err != nil {
 		fmt.Println("verify error:", err)
 		return
 	}
 
-	fmt.Printf("order=%s total=%d %s\n", verified.OrderID, verified.Total.AmountMinor, verified.Total.Currency)
+	fmt.Printf("status=%s order=%s\n", verified.Status, verified.OrderID)
 	// Output:
-	// order=ord_example_1 total=4999 USD
+	// status=Success order=ord_example_1
 }

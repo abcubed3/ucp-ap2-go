@@ -868,10 +868,7 @@ func TestHostRouterHTTPHandlerAndBatch(t *testing.T) {
 func TestHostRouter3DS2InstrumentsCheckoutUpdateFatalErrorAndConcurrency(t *testing.T) {
 	ctx := t.Context()
 
-	ddcAction, err := payment.NewDeviceDataCollectionAction("act_ddc_1", "$.payment", payment.DeviceDataCollectionConfig{
-		MethodURL:         "https://acs.bank.example/3ds/method",
-		ThreeDSMethodData: "eyJ0aHJlZURTU2VydmVyVHJhbnNJRCI6InR4XzEifQ",
-	})
+	ddcAction, err := payment.NewDeviceDataCollectionAction("act_ddc_1", "pi_3ds", "https://acs.bank.example/3ds/method")
 	if err != nil {
 		t.Fatalf("NewDeviceDataCollectionAction: %v", err)
 	}
@@ -915,14 +912,6 @@ func TestHostRouter3DS2InstrumentsCheckoutUpdateFatalErrorAndConcurrency(t *test
 						HandlerID:  payment.HandlerGooglePay,
 						Type:       "tokenized_card",
 						Credential: tok,
-					},
-					AuthenticationResult: &schema.PaymentAuthenticationResult{
-						ActionID:               "act_ddc_1",
-						Status:                 "authenticated",
-						ThreeDSVersion:         "2.2.0",
-						ECI:                    "05",
-						CAVV:                   "cavv_ok",
-						ThreeDSMethodCompleted: true,
 					},
 				}, nil
 			},

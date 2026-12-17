@@ -48,16 +48,18 @@ type SessionKey struct {
 // AuthorizedAmount records the immediate due-now charge authorized at completion
 // (0 means AuthorizedAmount equals TotalAmount).
 type CheckoutSessionRecord struct {
-	Session          *negotiate.NegotiatedSession
-	AP2Locked        bool
-	CheckoutHash     string
-	TotalAmount      int64
-	AuthorizedAmount int64
-	PaymentMode      string
-	PaymentTerms     *schema.PaymentTerms
-	Currency         string
-	LineItemSKUs     []string
-	ExpiresAt        time.Time
+	Session            *negotiate.NegotiatedSession
+	AP2Locked          bool
+	Status             string
+	CompleteInProgress bool
+	CheckoutHash       string
+	TotalAmount        int64
+	AuthorizedAmount   int64
+	PaymentMode        string
+	PaymentTerms       *schema.PaymentTerms
+	Currency           string
+	LineItemSKUs       []string
+	ExpiresAt          time.Time
 }
 
 // CheckoutSessionStore persists active checkout session records across

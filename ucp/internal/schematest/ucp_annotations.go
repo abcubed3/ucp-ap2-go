@@ -558,6 +558,28 @@ func (r *directionalResolver) transformPropertiesAndRequired(doc *Schema, node, 
 		}
 	}
 
+	if len(omitted) > 0 {
+		if ap, isBool := out["additionalProperties"].(bool); !isBool || ap {
+			keys := slices.Sorted(maps.Keys(omitted))
+			var forbid map[string]any
+			if len(keys) == 1 {
+				forbid = map[string]any{"required": []any{keys[0]}}
+			} else {
+				anyBranches := make([]any, len(keys))
+				for i, k := range keys {
+					anyBranches[i] = map[string]any{"required": []any{k}}
+				}
+				forbid = map[string]any{"anyOf": anyBranches}
+			}
+			if out["not"] == nil {
+				out["not"] = forbid
+			} else {
+				existingAllOf, _ := out["allOf"].([]any)
+				out["allOf"] = append(existingAllOf, map[string]any{"not": forbid})
+			}
+		}
+	}
+
 	return nil
 }
 

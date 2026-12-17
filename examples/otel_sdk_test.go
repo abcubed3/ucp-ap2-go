@@ -16,7 +16,10 @@ import (
 	"testing"
 	"time"
 
+	ap2agent "github.com/abcubed3/ucp-ap2-go/ap2/agent"
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"github.com/abcubed3/ucp-ap2-go/ap2/processor"
+	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
 	ap2telemetry "github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
@@ -31,6 +34,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	ucptelemetry "github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/embedded"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
 	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
@@ -71,42 +75,66 @@ func TestAP2ObserverSpansAndMetrics(t *testing.T) {
 	}
 
 	now := time.Unix(1750000000, 0)
-	payload := []byte(`{"currency":"USD","id":"chk_otel_1","total":{"amount_minor":2500,"currency":"USD"}}`)
-	sum := sha256.Sum256(payload)
+	iat := now.Unix()
+	exp := now.Add(15 * time.Minute).Unix()
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+	payload := []byte(`{"currency":"USD","id":"chk_otel_1","totals":[{"amount":2500,"type":"total"}]}`)
+	chkJWT, _, err := vdc.SignCheckoutJWT(merchPriv, payload, vdc.CheckoutJWTConfig{KeyID: "m1"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT: %v", err)
+	}
+	sum := sha256.Sum256([]byte(chkJWT))
 	checkoutHash := base64.RawURLEncoding.EncodeToString(sum[:])
 
-	cc, err := mandate.NewClosedCheckoutMandateBuilder().
-		MandateID("mnd_cc_otel").
-		CheckoutID("chk_otel_1").
-		MerchantID("merchant.example.com").
+	cm, err := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(chkJWT).
 		CheckoutHash(checkoutHash).
-		Total(mandate.Money{AmountMinor: 2500, Currency: "USD"}).
-		IssuedAt(now.Unix()).
-		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		IssuedAt(iat).
+		ExpiresAt(exp).
 		Build()
 	if err != nil {
-		t.Fatalf("Build(cc): %v", err)
+		t.Fatalf("Build(cm): %v", err)
 	}
-	ccToken, err := vdc.IssueClosedCheckoutMandate(userPriv, cc, vdc.MandateIssueOptions{})
+	ccToken, err := vdc.IssueDirectCheckoutMandate(userPriv, cm, vdc.MandateIssueOptions{
+		JTI: "mnd_cc_otel",
+		CNF: userJWK,
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "merchant.example.com",
+			Nonce:        "chk_otel_1",
+			IssuedAt:     iat,
+		},
+	})
 	if err != nil {
-		t.Fatalf("IssueClosedCheckoutMandate(cc): %v", err)
+		t.Fatalf("IssueDirectCheckoutMandate: %v", err)
 	}
 
-	cp, err := mandate.NewClosedPaymentMandateBuilder().
-		MandateID("mnd_cp_otel").
-		MerchantID("merchant.example.com").
-		CheckoutMandateHash(vdc.DigestToken(ccToken)).
-		Amount(mandate.Money{AmountMinor: 2500, Currency: "USD"}).
-		Instrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
-		IssuedAt(now.Unix()).
-		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(checkoutHash).
+		Payee(mandate.Merchant{ID: "merchant.example.com", Name: "merchant.example.com"}).
+		PaymentAmount(mandate.Amount{Amount: 2500, Currency: "USD"}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+		IssuedAt(iat).
+		ExpiresAt(exp).
 		Build()
 	if err != nil {
-		t.Fatalf("Build(cp): %v", err)
+		t.Fatalf("Build(pm): %v", err)
 	}
-	cpToken, err := vdc.IssueClosedPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{})
+	cpToken, err := vdc.IssueDirectPaymentMandate(userPriv, pm, vdc.MandateIssueOptions{
+		JTI: "mnd_cp_otel",
+		CNF: userJWK,
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "merchant.example.com",
+			Nonce:        "chk_otel_1",
+			IssuedAt:     iat,
+		},
+	})
 	if err != nil {
-		t.Fatalf("IssueClosedPaymentMandate(cp): %v", err)
+		t.Fatalf("IssueDirectPaymentMandate: %v", err)
 	}
 
 	tick := 0
@@ -115,29 +143,33 @@ func TestAP2ObserverSpansAndMetrics(t *testing.T) {
 		return now.Add(time.Duration(tick) * 25 * time.Millisecond)
 	}
 
-	if _, err := verify.VerifyDirectContext(t.Context(), verify.DirectInput{
-		ClosedCheckoutVDC:  ccToken,
-		ClosedPaymentVDC:   cpToken,
-		CheckoutPayload:    payload,
-		UserPublicKey:      userJWK,
-		ExpectedMerchantID: "merchant.example.com",
-	}, verify.VerifyOptions{
-		Clock:    clock,
-		Observer: obs,
+	if _, err := verify.VerifyDirectContext(t.Context(), verify.DirectV2Input{
+		CheckoutMandateToken: ccToken,
+		PaymentMandateToken:  cpToken,
+	}, verify.ChainVerifyOptions{
+		RootKey:           &userPriv.PublicKey,
+		MerchantPublicKey: &merchPriv.PublicKey,
+		CheckoutPayload:   payload,
+		ExpectedAudience:  "merchant.example.com",
+		ExpectedNonce:     "chk_otel_1",
+		Clock:             clock,
+		Observer:          obs,
 	}); err != nil {
 		t.Fatalf("VerifyDirectContext(valid) failed: %v", err)
 	}
 
 	// Trigger a deterministic failure (tampered checkout payload).
-	if _, err := verify.VerifyDirectContext(t.Context(), verify.DirectInput{
-		ClosedCheckoutVDC:  ccToken,
-		ClosedPaymentVDC:   cpToken,
-		CheckoutPayload:    []byte(`{"currency":"USD","id":"chk_otel_1","total":{"amount_minor":9999,"currency":"USD"}}`),
-		UserPublicKey:      userJWK,
-		ExpectedMerchantID: "merchant.example.com",
-	}, verify.VerifyOptions{
-		Clock:    clock,
-		Observer: obs,
+	if _, err := verify.VerifyDirectContext(t.Context(), verify.DirectV2Input{
+		CheckoutMandateToken: ccToken,
+		PaymentMandateToken:  cpToken,
+	}, verify.ChainVerifyOptions{
+		RootKey:           &userPriv.PublicKey,
+		MerchantPublicKey: &merchPriv.PublicKey,
+		CheckoutPayload:   []byte(`{"currency":"USD","id":"chk_otel_1","totals":[{"amount":9999,"type":"total"}]}`),
+		ExpectedAudience:  "merchant.example.com",
+		ExpectedNonce:     "chk_otel_1",
+		Clock:             clock,
+		Observer:          obs,
 	}); !errors.Is(err, verify.ErrCheckoutDigestMismatch) {
 		t.Fatalf("VerifyDirectContext(tampered) = %v, want ErrCheckoutDigestMismatch", err)
 	}
@@ -277,6 +309,11 @@ func TestUCPHookSpansAndMetrics(t *testing.T) {
 				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
 			},
 		},
+		Keys: []discovery.SigningKey{{
+			Kty: "EC", Crv: "P-256", Kid: "agent-otel-k1", Use: "sig",
+			X: "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+			Y: "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+		}},
 	}
 	if _, err := negotiate.IntersectContext(
 		t.Context(),
@@ -571,7 +608,7 @@ func TestTraceHierarchyAgentProxyMerchantAP2VerifyWebhook(t *testing.T) {
 				ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 					return userJWK, runner.AP2PublicJWK(), nil
 				},
-				VerifyOptions: verify.VerifyOptions{
+				VerifyOptions: verify.ChainVerifyOptions{
 					Observer: ap2Obs,
 				},
 				Telemetry: ucpHook,
@@ -636,7 +673,7 @@ func TestTraceHierarchyAgentProxyMerchantAP2VerifyWebhook(t *testing.T) {
 				Issuer:             "did:web:buyer.example",
 				Subject:            "agent:otel-hierarchy",
 				PayerID:            "usr_alice_01",
-				MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+				MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
 				AllowedMerchants:   []string{mSrv.MerchantID()},
 				AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 				AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
@@ -968,4 +1005,331 @@ func TestIdentityLinkingOTelSDKAttributesAndNoSecretLeakage(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestOTelSDKV02MultiRoleAndEmbeddedActions(t *testing.T) {
+	t.Parallel()
+
+	spanExporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExporter))
+	t.Cleanup(func() { _ = tp.Shutdown(t.Context()) })
+
+	metricReader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
+	t.Cleanup(func() { _ = mp.Shutdown(t.Context()) })
+
+	now := time.Now().UTC().Truncate(time.Second)
+	fixedClock := func() time.Time { return now }
+
+	ap2Obs := ap2otel.NewObserver(
+		ap2otel.WithTracerProvider(tp),
+		ap2otel.WithMeterProvider(mp),
+		ap2otel.WithClock(fixedClock),
+	)
+	ucpHook := ucpotel.NewHook(
+		ucpotel.WithTracerProvider(tp),
+		ucpotel.WithMeterProvider(mp),
+		ucpotel.WithClock(fixedClock),
+	)
+
+	userPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	merchPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	procPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentJWK, _ := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+
+	// Start single parent trace covering Shopping Agent -> REST/MCP propagation -> ap2bridge -> Embedded Action -> MPP -> VerifyDispute.
+	rootCtx, rootSpan := tp.Tracer("examples-test").Start(t.Context(), "shopping-agent.v02.e2e")
+	traceID := rootSpan.SpanContext().TraceID()
+
+	// Propagate trace context over HTTP header and MCP _meta.
+	httpHdr := http.Header{}
+	ucptelemetry.InjectHTTP(rootCtx, ucpHook, httpHdr)
+	httpServerCtx := ucptelemetry.ExtractHTTP(context.Background(), ucpHook, httpHdr)
+
+	mcpMeta := map[string]any{}
+	ucptelemetry.InjectMeta(rootCtx, ucpHook, mcpMeta)
+	mcpServerCtx := ucptelemetry.ExtractMeta(context.Background(), ucpHook, mcpMeta)
+
+	// Build Open Checkout & Open Payment mandates and register on Shopping Agent MandateSigner.
+	oc, err := mandate.NewOpenCheckoutMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.CheckoutAllowedMerchantsConstraint{
+			Allowed: []mandate.Merchant{{ID: "merch_otel", Name: "OTel Merchant", Website: "https://merchant.example"}},
+		}).
+		AddConstraint(mandate.CheckoutLineItemsConstraint{
+			Items: []mandate.LineItemRequirements{{
+				ID:              "req_1",
+				AcceptableItems: []mandate.Item{{ID: "sku_espresso", Title: "Espresso", Price: 2500}},
+				Quantity:        1,
+			}},
+		}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	openChkToken, err := vdc.IssueOpenCheckoutMandateV2(userPriv, oc, vdc.MandateIssueOptions{KeyID: "user-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedOpenChk, err := vdc.VerifyChain(t.Context(), openChkToken, vdc.VerifyChainOptions{
+		RootKey:                &userPriv.PublicKey,
+		Now:                    now,
+		AllowPendingDelegation: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	openChkSDHash, _ := vdc.DigestTokenWithAlg(vdc.HashAlgSHA256, parsedOpenChk.Hops[0].SDJWTNoKB)
+
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		Payee(mandate.Merchant{ID: "merch_otel", Name: "OTel Merchant", Website: "https://merchant.example"}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: openChkSDHash}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 5000}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	openPayToken, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{KeyID: "user-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	signer, err := ap2agent.NewMandateSigner(ap2agent.MandateSignerConfig{
+		Signer:   agentPriv,
+		KeyID:    "agent-1",
+		Clock:    fixedClock,
+		Observer: ap2Obs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chkHandle, err := signer.RegisterOpenCheckout(rootCtx, openChkToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payHandle, err := signer.RegisterOpenPayment(rootCtx, openPayToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chkPayload := []byte(`{"id":"chk_otel_v02","currency":"USD","merchant":{"id":"merch_otel","name":"OTel Merchant","website":"https://merchant.example"},"line_items":[{"id":"li_1","item":{"id":"sku_espresso","title":"Espresso","price":2500},"quantity":1,"totals":[{"type":"total","amount":2500}]}],"totals":[{"type":"total","amount":2500}]}`)
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, json.RawMessage(chkPayload), vdc.CheckoutJWTConfig{KeyID: "merch-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Sign Closed Checkout & Payment under rootCtx.
+	signedChk, err := signer.SignClosedCheckout(rootCtx, chkHandle, ap2agent.SignCheckoutInput{
+		CheckoutJWT:     chkJWT,
+		CheckoutHash:    chkHash,
+		CheckoutPayload: chkPayload,
+		Audience:        "https://merchant.example",
+		Nonce:           "n-otel-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedPay, err := signer.SignClosedPayment(rootCtx, payHandle, ap2agent.SignPaymentInput{
+		TransactionID:      chkHash,
+		OpenCheckoutSDHash: openChkSDHash,
+		Payee:              mandate.Merchant{ID: "merch_otel", Name: "OTel Merchant", Website: "https://merchant.example"},
+		PaymentAmount:      mandate.Amount{Currency: "USD", Amount: 2500},
+		PaymentInstrument:  mandate.PaymentInstrument{ID: "card_1", Type: "card"},
+		Audience:           "https://processor.example",
+		Nonce:              "n-otel-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Record a Rejection Receipt on Shopping Agent to capture unresolved_constraint telemetry.
+	rejJWT, err := receipt.IssueCheckoutRejectionReceipt(merchPriv, "https://merchant.example", receipt.ErrCodeUnresolvedConstraint, "budget check failed", signedChk.ChainToken, receipt.WithKeyID("merch-1"), receipt.WithIssuedAt(now.Unix()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := signer.RecordCheckoutReceipt(mcpServerCtx, chkHandle, &merchPriv.PublicKey, rejJWT, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Emit UCP mandate_scope_mismatch AP2Bridge telemetry via extracted HTTP server context.
+	_, endBridgeErr := ucptelemetry.StartAP2Bridge(httpServerCtx, ucpHook, "complete_checkout", "autonomous")
+	endBridgeErr(ucptelemetry.AP2BridgeEvent{
+		Operation:  "complete_checkout",
+		Mode:       "autonomous",
+		Outcome:    "failure",
+		ReasonCode: ap2bridge.CodeMandateScopeMismatch,
+	})
+
+	// Run Embedded Action Host action.ready -> action.done + ReconcileActionOutcome -> action.reconciled.
+	actSession, err := embedded.NewActionHostSession(embedded.ActionHostConfig{
+		ActionID:   "act_3ds_otel_1",
+		ActionURL:  "https://acs.merchant.example/3ds/challenge",
+		FrameID:    "frame-otel-1",
+		ActionType: ucptelemetry.PaymentActionThreeDSChallenge,
+		Telemetry:  ucpHook,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := actSession.HandleFrameContext(httpServerCtx, "frame-otel-1", "https://acs.merchant.example", []byte(`{"jsonrpc":"2.0","id":"1","method":"action.ready","params":{"id":"act_3ds_otel_1","version":"2026-08-25"}}`)); err != nil || !ok {
+		t.Fatalf("HandleFrameContext(action.ready): ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := actSession.HandleFrameContext(httpServerCtx, "frame-otel-1", "https://acs.merchant.example", []byte(`{"jsonrpc":"2.0","id":"2","method":"action.done","params":{"transaction_status":"Y"}}`)); err != nil || !ok {
+		t.Fatalf("HandleFrameContext(action.done): ok=%v err=%v", ok, err)
+	}
+	// Verify ucpotel scrubs credentials on span url.full when an upstream URL contains userinfo.
+	ucptelemetry.RecordPaymentAction(httpServerCtx, ucpHook, ucptelemetry.PaymentActionEvent{
+		ActionType:     ucptelemetry.PaymentActionThreeDSChallenge,
+		LifecycleEvent: ucptelemetry.ActionEventEmitted,
+		ActionURL:      "https://user:secret@acs.merchant.example/fallback",
+		Outcome:        "success",
+	})
+	if _, err := embedded.ReconcileActionOutcome(mcpServerCtx, func(context.Context, string) (*schema.Checkout, error) {
+		return &schema.Checkout{ID: "chk_otel_v02", Status: "completed"}, nil
+	}, "chk_otel_v02", "act_3ds_otel_1", embedded.ActionTriggerDone, embedded.ReconcileConfig{
+		ActionType: ucptelemetry.PaymentActionThreeDSChallenge,
+		Telemetry:  ucpHook,
+		Clock:      fixedClock,
+	}); err != nil {
+		t.Fatalf("ReconcileActionOutcome: %v", err)
+	}
+
+	// Settle via MPP and run 5-step VerifyDispute under parent trace.
+	mpp, err := processor.New(processor.Config{
+		Issuer:   "https://processor.example",
+		Signer:   procPriv,
+		KeyID:    "proc-1",
+		Clock:    fixedClock,
+		Observer: ap2Obs,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			MerchantPublicKey:            &merchPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+			Clock:                        fixedClock,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled, err := mpp.VerifyAndSettlePayment(httpServerCtx, processor.SettleRequest{
+		PaymentMandateChain: signedPay.ChainToken,
+		CheckoutJWT:         chkJWT,
+		CheckoutPayload:     chkPayload,
+		OpenCheckoutSDHash:  openChkSDHash,
+		Authorizer: func(context.Context, processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			return processor.AuthorizeDecision{Approved: true, PaymentID: "pay_otel_1", PSPConfirmationID: "psp_1", NetworkConfirmationID: "net_1"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	successChkRcpt, err := receipt.IssueCheckoutSuccessReceipt(merchPriv, "https://merchant.example", "ord_otel_1", signedChk.ChainToken, receipt.WithKeyID("merch-1"), receipt.WithIssuedAt(now.Unix()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verify.VerifyDispute(httpServerCtx, verify.DisputeBundle{
+		CheckoutMandateToken: signedChk.ChainToken,
+		CheckoutReceiptJWT:   successChkRcpt,
+		PaymentMandateToken:  signedPay.ChainToken,
+		PaymentReceiptJWT:    settled.PaymentReceipt,
+	}, verify.DisputeVerifyOptions{
+		ChainOptions: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			MerchantPublicKey:            &merchPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+			Clock:                        fixedClock,
+			Observer:                     ap2Obs,
+		},
+		MerchantReceiptKey: &merchPriv.PublicKey,
+		ProcessorKey:       &procPriv.PublicKey,
+	}); err != nil {
+		t.Fatalf("VerifyDispute: %v", err)
+	}
+
+	rootSpan.End()
+
+	spans := spanExporter.GetSpans()
+	var sawChainDepth2, sawReconciled, sawDisputeRole bool
+	for _, sp := range spans {
+		if sp.SpanContext.TraceID() != traceID {
+			t.Fatalf("span %q has orphaned TraceID %s != root %s", sp.Name, sp.SpanContext.TraceID(), traceID)
+		}
+		if sp.Name == ap2otel.SpanVerifyChain &&
+			spanHasAttr(sp.Attributes, attribute.Int("ap2.chain_depth", 2)) &&
+			spanHasAttr(sp.Attributes, attribute.String("ap2.hash_mode", ap2telemetry.HashModeSDHash)) {
+			sawChainDepth2 = true
+		}
+		if sp.Name == ucpotel.SpanPaymentAction &&
+			spanHasAttr(sp.Attributes, attribute.String("ucp.payment.lifecycle_event", ucptelemetry.ActionEventReconciled)) {
+			sawReconciled = true
+		}
+		if sp.Name == ap2otel.SpanRoleOperation &&
+			spanHasAttr(sp.Attributes, attribute.String("ap2.role", ap2telemetry.RoleDispute)) &&
+			spanHasAttr(sp.Attributes, attribute.String("ap2.receipt.status", "Success")) {
+			sawDisputeRole = true
+		}
+		if val, ok := findAttrString(sp.Attributes, "url.full"); ok && strings.Contains(val, "secret") {
+			t.Fatalf("span %q leaked URL secret in url.full=%q", sp.Name, val)
+		}
+	}
+	if !sawChainDepth2 || !sawReconciled || !sawDisputeRole {
+		t.Fatalf("missing expected SDK spans: depth2=%v reconciled=%v dispute=%v", sawChainDepth2, sawReconciled, sawDisputeRole)
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := metricReader.Collect(t.Context(), &rm); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if _, ok := findMetric(rm, ap2otel.MetricVerifyTotal); !ok {
+		t.Fatalf("missing %s metric", ap2otel.MetricVerifyTotal)
+	}
+	roleMetric, ok := findMetric(rm, ap2otel.MetricRoleOperations)
+	if !ok {
+		t.Fatalf("missing %s metric", ap2otel.MetricRoleOperations)
+	}
+	if !metricHasAttr(roleMetric, attribute.String("ap2.error_code", "unresolved_constraint")) {
+		t.Fatalf("expected unresolved_constraint data point in %s", ap2otel.MetricRoleOperations)
+	}
+	bridgeMetric, ok := findMetric(rm, ucpotel.MetricAP2BridgeCompletions)
+	if !ok || !metricHasAttr(bridgeMetric, attribute.String("ucp.reason", ap2bridge.CodeMandateScopeMismatch)) {
+		t.Fatalf("expected %s data point with ucp.reason=%s", ucpotel.MetricAP2BridgeCompletions, ap2bridge.CodeMandateScopeMismatch)
+	}
+	actionMetric, ok := findMetric(rm, ucpotel.MetricPaymentActions)
+	if !ok ||
+		!metricHasAttr(actionMetric, attribute.String("ucp.payment.lifecycle_event", ucptelemetry.ActionEventReady)) ||
+		!metricHasAttr(actionMetric, attribute.String("ucp.payment.lifecycle_event", ucptelemetry.ActionEventDone)) ||
+		!metricHasAttr(actionMetric, attribute.String("ucp.payment.lifecycle_event", ucptelemetry.ActionEventReconciled)) {
+		t.Fatalf("expected action.ready, action.done, action.reconciled points in %s", ucpotel.MetricPaymentActions)
+	}
+}
+
+func findAttrString(attrs []attribute.KeyValue, key string) (string, bool) {
+	for _, kv := range attrs {
+		if string(kv.Key) == key {
+			return kv.Value.AsString(), true
+		}
+	}
+	return "", false
+}
+
+func metricHasAttr(m metricdata.Metrics, want attribute.KeyValue) bool {
+	sum, ok := m.Data.(metricdata.Sum[int64])
+	if !ok {
+		return false
+	}
+	for _, dp := range sum.DataPoints {
+		if dp.Attributes.HasValue(want.Key) {
+			v, _ := dp.Attributes.Value(want.Key)
+			if v == want.Value {
+				return true
+			}
+		}
+	}
+	return false
 }

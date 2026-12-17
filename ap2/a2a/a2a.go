@@ -153,10 +153,13 @@ func hasAP2ExtensionMetadata(meta map[string]any) bool {
 	if meta == nil {
 		return false
 	}
-	if uri, ok := meta[MetadataExtensionKey].(string); ok && uri == ExtensionURI {
+	if uri, ok := meta[MetadataExtensionKey].(string); ok && (uri == ExtensionURI || uri == ExtensionURIV1) {
 		return true
 	}
 	if _, ok := meta[ExtensionURI]; ok {
+		return true
+	}
+	if _, ok := meta[ExtensionURIV1]; ok {
 		return true
 	}
 	return false

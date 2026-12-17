@@ -30,6 +30,8 @@ const (
 	DefaultExtensionURI = "https://ucp.dev/" + schema.SpecVersion + "/specification/reference"
 	// AP2ExtensionURI is the canonical AP2 v0.2 A2A extension URI.
 	AP2ExtensionURI = ap2a2a.ExtensionURI
+	// AP2ExtensionURIV1 is the upstream AP2 v1 A2A extension URI.
+	AP2ExtensionURIV1 = ap2a2a.ExtensionURIV1
 
 	// HeaderA2AExtensions carries active A2A extension URIs on HTTP requests and responses.
 	HeaderA2AExtensions = "X-A2A-Extensions"

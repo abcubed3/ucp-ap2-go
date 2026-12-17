@@ -7,82 +7,73 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"maps"
+	"regexp"
+	"slices"
 )
 
-// DeviceDataCollectionConfig represents the UCP DeviceDataCollectionConfig schema type.
-type DeviceDataCollectionConfig struct {
-	MethodURL         string                     `json:"method_url"`
-	NotificationURL   string                     `json:"notification_url,omitzero"`
-	ServerTransID     string                     `json:"server_trans_id,omitzero"`
-	ThreeDSMethodData string                     `json:"three_ds_method_data"`
-	Extensions        map[string]json.RawMessage `json:"-"`
+var patternPaymentActionConfigURL = regexp.MustCompile("^https://")
+
+// PaymentAction represents the UCP PaymentAction schema type.
+type PaymentAction struct {
+	ID         string                     `json:"id"`
+	Config     PaymentActionConfig        `json:"config"`
+	Extensions map[string]json.RawMessage `json:"-"`
 }
 
-var deviceDataCollectionConfigKnownKeys = map[string]struct{}{
-	"method_url":           {},
-	"notification_url":     {},
-	"server_trans_id":      {},
-	"three_ds_method_data": {},
+var paymentActionKnownKeys = map[string]struct{}{
+	"id":     {},
+	"config": {},
 }
 
-type deviceDataCollectionConfigAlias DeviceDataCollectionConfig
+type paymentActionAlias PaymentAction
 
-type deviceDataCollectionConfigUnmarshal struct {
-	deviceDataCollectionConfigAlias
+type paymentActionUnmarshal struct {
+	paymentActionAlias
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
-func (v DeviceDataCollectionConfig) MarshalJSON() ([]byte, error) {
-	type alias DeviceDataCollectionConfig
-	return marshalWithExtensions(alias(v), v.Extensions, deviceDataCollectionConfigKnownKeys)
+func (v PaymentAction) MarshalJSON() ([]byte, error) {
+	type alias PaymentAction
+	return marshalWithExtensions(alias(v), v.Extensions, paymentActionKnownKeys)
 }
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
-func (v *DeviceDataCollectionConfig) UnmarshalJSON(data []byte) error {
-	var a deviceDataCollectionConfigUnmarshal
+func (v *PaymentAction) UnmarshalJSON(data []byte) error {
+	var a paymentActionUnmarshal
 	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = DeviceDataCollectionConfig(a.deviceDataCollectionConfigAlias)
+	*v = PaymentAction(a.paymentActionAlias)
 	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
-func (v *DeviceDataCollectionConfig) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a deviceDataCollectionConfigUnmarshal
+func (v *PaymentAction) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a paymentActionUnmarshal
 	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = DeviceDataCollectionConfig(a.deviceDataCollectionConfigAlias)
+	*v = PaymentAction(a.paymentActionAlias)
 	v.Extensions = a.Extensions
 	return nil
 }
 
-// Validate checks schema constraints on DeviceDataCollectionConfig.
-func (v *DeviceDataCollectionConfig) Validate() error {
+// Validate checks schema constraints on PaymentAction.
+func (v *PaymentAction) Validate() error {
 	if v == nil {
-		return errors.New("DeviceDataCollectionConfig: nil value")
+		return errors.New("PaymentAction: nil value")
 	}
 	var errs []error
-	if v.MethodURL == "" {
-		errs = append(errs, errors.New("method_url: required"))
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
 	}
-	if v.MethodURL != "" {
-		if err := validateStringFormat("method_url", "uri", v.MethodURL); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if v.NotificationURL != "" {
-		if err := validateStringFormat("notification_url", "uri", v.NotificationURL); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if v.ThreeDSMethodData == "" {
-		errs = append(errs, errors.New("three_ds_method_data: required"))
+	if err := v.Config.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("config: %w", err))
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
@@ -93,173 +84,122 @@ func (v *DeviceDataCollectionConfig) Validate() error {
 	return nil
 }
 
-// PaymentAuthenticationResult represents the UCP PaymentAuthenticationResult schema type.
-type PaymentAuthenticationResult struct {
-	ActionID               string                     `json:"action_id,omitzero"`
-	Status                 string                     `json:"status"`
-	ServerTransID          string                     `json:"server_trans_id,omitzero"`
-	DSTransID              string                     `json:"ds_trans_id,omitzero"`
-	ACSTransID             string                     `json:"acs_trans_id,omitzero"`
-	ThreeDSVersion         string                     `json:"three_ds_version,omitzero"`
-	ECI                    string                     `json:"eci,omitzero"`
-	CAVV                   string                     `json:"cavv,omitzero"`
-	CRes                   string                     `json:"cres,omitzero"`
-	ThreeDSMethodCompleted bool                       `json:"three_ds_method_completed,omitzero"`
-	Extensions             map[string]json.RawMessage `json:"-"`
-}
-
-var paymentAuthenticationResultKnownKeys = map[string]struct{}{
-	"action_id":                 {},
-	"status":                    {},
-	"server_trans_id":           {},
-	"ds_trans_id":               {},
-	"acs_trans_id":              {},
-	"three_ds_version":          {},
-	"eci":                       {},
-	"cavv":                      {},
-	"cres":                      {},
-	"three_ds_method_completed": {},
-}
-
-type paymentAuthenticationResultAlias PaymentAuthenticationResult
-
-type paymentAuthenticationResultUnmarshal struct {
-	paymentAuthenticationResultAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
-}
-
-// MarshalJSON implements json.Marshaler while preserving Extensions.
-func (v PaymentAuthenticationResult) MarshalJSON() ([]byte, error) {
-	type alias PaymentAuthenticationResult
-	return marshalWithExtensions(alias(v), v.Extensions, paymentAuthenticationResultKnownKeys)
-}
-
-// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
-func (v *PaymentAuthenticationResult) UnmarshalJSON(data []byte) error {
-	var a paymentAuthenticationResultUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
-	}
-	*v = PaymentAuthenticationResult(a.paymentAuthenticationResultAlias)
-	v.Extensions = a.Extensions
-	return nil
-}
-
-// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
-func (v *PaymentAuthenticationResult) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a paymentAuthenticationResultUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
-	}
-	*v = PaymentAuthenticationResult(a.paymentAuthenticationResultAlias)
-	v.Extensions = a.Extensions
-	return nil
-}
-
-// Validate checks schema constraints on PaymentAuthenticationResult.
-func (v *PaymentAuthenticationResult) Validate() error {
-	if v == nil {
-		return errors.New("PaymentAuthenticationResult: nil value")
-	}
-	var errs []error
-	if v.Status == "" {
-		errs = append(errs, errors.New("status: required"))
-	}
-	if v.Status != "" {
-		switch v.Status {
-		case "authenticated", "attempted", "challenged", "failed", "unavailable", "rejected", "method_completed":
-		default:
-			errs = append(errs, fmt.Errorf("status: invalid enum value %q", v.Status))
-		}
-	}
-	if err := validateKnownExtensions(v.Extensions); err != nil {
-		errs = append(errs, err)
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
-}
-
-// ThreeDSChallengeConfig represents the UCP ThreeDSChallengeConfig schema type.
-type ThreeDSChallengeConfig struct {
-	ACSURL              string                     `json:"acs_url"`
-	CReq                string                     `json:"creq"`
-	ThreeDSSessionData  string                     `json:"three_ds_session_data,omitzero"`
-	ServerTransID       string                     `json:"server_trans_id,omitzero"`
-	ACSTransID          string                     `json:"acs_trans_id,omitzero"`
-	ChallengeWindowSize string                     `json:"challenge_window_size,omitzero"`
+// PaymentActionConfig represents the UCP PaymentActionConfig schema type.
+type PaymentActionConfig struct {
+	PaymentInstrumentID string                     `json:"payment_instrument_id"`
+	URL                 string                     `json:"url"`
 	Extensions          map[string]json.RawMessage `json:"-"`
 }
 
-var threeDSChallengeConfigKnownKeys = map[string]struct{}{
-	"acs_url":               {},
-	"creq":                  {},
-	"three_ds_session_data": {},
-	"server_trans_id":       {},
-	"acs_trans_id":          {},
-	"challenge_window_size": {},
+var paymentActionConfigKnownKeys = map[string]struct{}{
+	"payment_instrument_id": {},
+	"url":                   {},
 }
 
-type threeDSChallengeConfigAlias ThreeDSChallengeConfig
+type paymentActionConfigAlias PaymentActionConfig
 
-type threeDSChallengeConfigUnmarshal struct {
-	threeDSChallengeConfigAlias
+type paymentActionConfigUnmarshal struct {
+	paymentActionConfigAlias
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
-func (v ThreeDSChallengeConfig) MarshalJSON() ([]byte, error) {
-	type alias ThreeDSChallengeConfig
-	return marshalWithExtensions(alias(v), v.Extensions, threeDSChallengeConfigKnownKeys)
+func (v PaymentActionConfig) MarshalJSON() ([]byte, error) {
+	type alias PaymentActionConfig
+	return marshalWithExtensions(alias(v), v.Extensions, paymentActionConfigKnownKeys)
 }
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
-func (v *ThreeDSChallengeConfig) UnmarshalJSON(data []byte) error {
-	var a threeDSChallengeConfigUnmarshal
+func (v *PaymentActionConfig) UnmarshalJSON(data []byte) error {
+	var a paymentActionConfigUnmarshal
 	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = ThreeDSChallengeConfig(a.threeDSChallengeConfigAlias)
+	*v = PaymentActionConfig(a.paymentActionConfigAlias)
 	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
-func (v *ThreeDSChallengeConfig) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a threeDSChallengeConfigUnmarshal
+func (v *PaymentActionConfig) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a paymentActionConfigUnmarshal
 	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = ThreeDSChallengeConfig(a.threeDSChallengeConfigAlias)
+	*v = PaymentActionConfig(a.paymentActionConfigAlias)
 	v.Extensions = a.Extensions
 	return nil
 }
 
-// Validate checks schema constraints on ThreeDSChallengeConfig.
-func (v *ThreeDSChallengeConfig) Validate() error {
+// Validate checks schema constraints on PaymentActionConfig.
+func (v *PaymentActionConfig) Validate() error {
 	if v == nil {
-		return errors.New("ThreeDSChallengeConfig: nil value")
+		return errors.New("PaymentActionConfig: nil value")
 	}
 	var errs []error
-	if v.ACSURL == "" {
-		errs = append(errs, errors.New("acs_url: required"))
+	if v.PaymentInstrumentID == "" {
+		errs = append(errs, errors.New("payment_instrument_id: required"))
 	}
-	if v.ACSURL != "" {
-		if err := validateStringFormat("acs_url", "uri", v.ACSURL); err != nil {
+	if v.URL == "" {
+		errs = append(errs, errors.New("url: required"))
+	}
+	if v.URL != "" {
+		if !patternPaymentActionConfigURL.MatchString(v.URL) {
+			errs = append(errs, fmt.Errorf("url: value %q does not match pattern", v.URL))
+		}
+		if err := validateStringFormat("url", "uri", v.URL); err != nil {
 			errs = append(errs, err)
 		}
-	}
-	if v.CReq == "" {
-		errs = append(errs, errors.New("creq: required"))
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
 	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// PaymentAuthenticationExtension represents the UCP PaymentAuthenticationExtension schema type.
+type PaymentAuthenticationExtension struct {
+	Actions map[string][]PaymentAction `json:"actions,omitzero"`
+}
+
+// Validate checks schema constraints on PaymentAuthenticationExtension.
+func (v *PaymentAuthenticationExtension) Validate() error {
+	if v == nil {
+		return errors.New("PaymentAuthenticationExtension: nil value")
+	}
+	var errs []error
+	for _, k := range slices.Sorted(maps.Keys(v.Actions)) {
+		list := v.Actions[k]
+		if len(list) < 1 {
+			errs = append(errs, fmt.Errorf("actions[%q]: requires at least %d item(s)", k, 1))
+		}
+		for i := range list {
+			if err := list[i].Validate(); err != nil {
+				errs = append(errs, fmt.Errorf("actions[%q][%d]: %w", k, i, err))
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// PaymentAuthenticationExtensionRequest represents the UCP PaymentAuthenticationExtensionRequest schema type.
+type PaymentAuthenticationExtensionRequest struct {
+}
+
+// Validate checks schema constraints on PaymentAuthenticationExtensionRequest.
+func (v *PaymentAuthenticationExtensionRequest) Validate() error {
+	if v == nil {
+		return errors.New("PaymentAuthenticationExtensionRequest: nil value")
+	}
+	var errs []error
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}

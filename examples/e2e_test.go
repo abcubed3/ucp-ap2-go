@@ -32,6 +32,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
@@ -61,9 +62,12 @@ func TestEndToEndAutonomousCheckoutRESTAndMCP(t *testing.T) {
 	if restRes == nil || mcpRes == nil {
 		t.Fatal("missing REST or MCP result for parity check")
 	}
-	if restRes.VerifiedReceipts.Checkout.Total != mcpRes.VerifiedReceipts.Checkout.Total {
+	if restRes.CompletedCheckout.ID == "" || mcpRes.CompletedCheckout.ID == "" {
+		t.Fatal("missing completed checkout id")
+	}
+	if totalByType(restRes.CompletedCheckout.Totals, "total") != totalByType(mcpRes.CompletedCheckout.Totals, "total") {
 		t.Fatalf("REST/MCP checkout total mismatch: %+v vs %+v",
-			restRes.VerifiedReceipts.Checkout.Total, mcpRes.VerifiedReceipts.Checkout.Total)
+			restRes.CompletedCheckout.Totals, mcpRes.CompletedCheckout.Totals)
 	}
 	if restRes.CompletedCheckout.Loyalty.PointsEarned != mcpRes.CompletedCheckout.Loyalty.PointsEarned {
 		t.Fatalf("REST/MCP loyalty points earned mismatch: %d vs %d",
@@ -163,7 +167,7 @@ func runE2EForTransport(t *testing.T, kind transport.TransportKind) *agent.Check
 		Issuer:             "did:web:buyer.example",
 		Subject:            "agent:e2e-shopper",
 		PayerID:            "usr_alice_01",
-		MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+		MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
 		AllowedMerchants:   []string{mSrv.MerchantID()},
 		AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 		AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
@@ -235,9 +239,9 @@ func runE2EForTransport(t *testing.T, kind transport.TransportKind) *agent.Check
 		t.Fatalf("unexpected loyalty points after completion: %+v", res.CompletedCheckout.Loyalty)
 	}
 	if res.VerifiedReceipts.Checkout.OrderID != res.CompletedCheckout.Order.ID ||
-		res.VerifiedReceipts.Checkout.Total.AmountMinor != 6160 ||
-		res.VerifiedReceipts.Payment.Status != receipt.StatusCaptured ||
-		res.VerifiedReceipts.Payment.Amount.AmountMinor != 6160 {
+		totalByType(res.CompletedCheckout.Totals, "total") != 6160 ||
+		res.VerifiedReceipts.Checkout.Status != receipt.StatusSuccess ||
+		res.VerifiedReceipts.Payment.Status != receipt.StatusSuccess {
 		t.Fatalf("unexpected VerifiedReceipts: %+v", res.VerifiedReceipts)
 	}
 
@@ -404,7 +408,7 @@ func TestEndToEndProxyFrontingMerchantRESTMCPAndSSE(t *testing.T) {
 				Issuer:             "did:web:buyer.example",
 				Subject:            "agent:proxy-e2e",
 				PayerID:            "usr_alice_01",
-				MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+				MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
 				AllowedMerchants:   []string{mSrv.MerchantID()},
 				AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 				AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
@@ -430,7 +434,7 @@ func TestEndToEndProxyFrontingMerchantRESTMCPAndSSE(t *testing.T) {
 			if err := mSrv.FlushWebhooks(t.Context()); err != nil {
 				t.Fatalf("mSrv.FlushWebhooks: %v", err)
 			}
-			if res.CompletedCheckout.Status != "completed" || res.VerifiedReceipts.Checkout.Total.AmountMinor != 6160 {
+			if res.CompletedCheckout.Status != "completed" || totalByType(res.CompletedCheckout.Totals, "total") != 6160 || res.VerifiedReceipts.Checkout.Status != receipt.StatusSuccess {
 				t.Fatalf("unexpected proxy checkout result: %+v", res.CompletedCheckout)
 			}
 			if len(mSrv.WebhookAcks()) != 1 || len(runner.ReceivedWebhooks()) != 1 {
@@ -645,7 +649,7 @@ func TestEndToEndLocalhostLoopbackRESTAndMCP(t *testing.T) {
 		Issuer:             "did:web:buyer.example",
 		Subject:            "agent:loopback-e2e",
 		PayerID:            "usr_alice_01",
-		MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+		MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
 		AllowedMerchants:   []string{mSrv.MerchantID()},
 		AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 		AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
@@ -668,7 +672,7 @@ func TestEndToEndLocalhostLoopbackRESTAndMCP(t *testing.T) {
 		if err != nil {
 			t.Fatalf("loopback RunAutonomousCheckout(%s): %v", kind, err)
 		}
-		if res.CompletedCheckout.Status != "completed" || res.VerifiedReceipts.Checkout.Total.AmountMinor != 6160 {
+		if res.CompletedCheckout.Status != "completed" || totalByType(res.CompletedCheckout.Totals, "total") != 6160 || res.VerifiedReceipts.Checkout.Status != receipt.StatusSuccess {
 			t.Fatalf("unexpected loopback result (%s): %+v", kind, res.CompletedCheckout)
 		}
 	}
@@ -826,7 +830,7 @@ func assertTelemetryRecorded(
 		t.Fatalf("missing metric %s", ap2otel.MetricVerifyTotal)
 	}
 	ap2Sum, ok := ap2Total.Data.(metricdata.Sum[int64])
-	if !ok || sumInt64(ap2Sum.DataPoints) != 1 {
+	if !ok || sumInt64(ap2Sum.DataPoints) != 2 {
 		t.Fatalf("unexpected %s data: %+v", ap2otel.MetricVerifyTotal, ap2Total.Data)
 	}
 
@@ -1043,7 +1047,7 @@ func TestEndToEndTLSPEMHandoff(t *testing.T) {
 		Issuer:             "did:web:buyer.example",
 		Subject:            "agent:tls-pem-e2e",
 		PayerID:            "usr_alice_01",
-		MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+		MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
 		AllowedMerchants:   []string{merchantBase},
 		AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 		AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
@@ -1100,8 +1104,22 @@ func TestEndToEndReverseProxyLoopback(t *testing.T) {
 		t.Fatalf("ListenLoopback(proxy): %v", err)
 	}
 
+	proxyPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(proxy): %v", err)
+	}
+	proxySigner, err := vdc.NewCachedPublicKeySigner(proxyPriv)
+	if err != nil {
+		t.Fatalf("NewCachedPublicKeySigner: %v", err)
+	}
+	proxyJWK, err := signing.ECDSAPublicKeyToJWK("proxy-k1", &proxyPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK: %v", err)
+	}
+
 	mSrv, err := merchant.NewServer(
 		merchant.WithBaseURL(proxyBase),
+		merchant.WithSigningKey("proxy-k1", proxyPriv),
 		merchant.WithUserPublicKey(userJWK),
 		merchant.WithAllowInsecureLoopback(true),
 		merchant.WithRequireSignatures(false),
@@ -1121,18 +1139,6 @@ func TestEndToEndReverseProxyLoopback(t *testing.T) {
 		_ = upstreamHTTP.Shutdown(shutdownCtx)
 	})
 
-	proxyPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey(proxy): %v", err)
-	}
-	proxySigner, err := vdc.NewCachedPublicKeySigner(proxyPriv)
-	if err != nil {
-		t.Fatalf("NewCachedPublicKeySigner: %v", err)
-	}
-	proxyJWK, err := signing.ECDSAPublicKeyToJWK("proxy-k1", &proxyPriv.PublicKey)
-	if err != nil {
-		t.Fatalf("ECDSAPublicKeyToJWK: %v", err)
-	}
 	procPub, procPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("GenerateKey(proc): %v", err)
@@ -1166,17 +1172,18 @@ func TestEndToEndReverseProxyLoopback(t *testing.T) {
 		transport.WithAllowInsecureLoopback(true),
 	}
 	ap2Cfg := ap2bridge.CheckoutMiddlewareConfig{
-		MerchantSigner:       proxySigner,
-		MerchantKeyID:        "proxy-k1",
-		ExpectedMerchantID:   proxyBase,
-		ExpectedAudience:     proxyBase,
-		TenantID:             proxyBase,
-		CheckoutSessionStore: sessionStore,
+		MerchantSigner:                proxySigner,
+		MerchantKeyID:                 "proxy-k1",
+		ExpectedMerchantID:            proxyBase,
+		ExpectedAudience:              proxyBase,
+		TenantID:                      proxyBase,
+		VerifyPaymentMandateInProcess: true,
+		CheckoutSessionStore:          sessionStore,
 		RedemptionStore:      redemptionGuard,
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return userJWK, nil, nil
 		},
-		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *verify.VerifiedSummary) (string, string, error) {
+		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *ap2bridge.VerifiedSummary) (string, string, error) {
 			var completed schema.Checkout
 			if err := json.Unmarshal(rawCompleted, &completed); err != nil {
 				return "", "", err
@@ -1186,25 +1193,23 @@ func TestEndToEndReverseProxyLoopback(t *testing.T) {
 			}
 			nowUnix := time.Now().UTC().Unix()
 			chkRcpt, err := receipt.SignCheckoutReceipt(proxySigner, receipt.CheckoutReceipt{
-				ReceiptID:           "rcpt_chk_" + completed.Order.ID,
-				OrderID:             completed.Order.ID,
-				MerchantID:          proxyBase,
-				CheckoutMandateHash: summary.CheckoutMandateHash,
-				Total:               summary.Total,
-				IssuedAt:            nowUnix,
+				Status:    receipt.StatusSuccess,
+				ISS:       proxyBase,
+				IAT:       nowUnix,
+				Reference: summary.ClosedCheckoutReference,
+				OrderID:   completed.Order.ID,
 			}, receipt.WithKeyID("proxy-k1"))
 			if err != nil {
 				return "", "", err
 			}
 			payRcpt, err := receipt.SignPaymentReceipt(procPriv, receipt.PaymentReceipt{
-				ReceiptID:           "rcpt_pay_" + completed.Order.ID,
-				TransactionID:       "txn_" + completed.Order.ID,
-				ProcessorID:         "proc.reverse-proxy.example",
-				PaymentMandateHash:  summary.PaymentMandateHash,
-				CheckoutReceiptHash: receipt.DigestReceipt(chkRcpt),
-				Amount:              summary.Amount,
-				Status:              receipt.StatusCaptured,
-				IssuedAt:            nowUnix,
+				Status:                receipt.StatusSuccess,
+				ISS:                   "proc.reverse-proxy.example",
+				IAT:                   nowUnix,
+				Reference:             summary.ClosedPaymentReference,
+				PaymentID:             "txn_" + completed.Order.ID,
+				PSPConfirmationID:     "psp_" + completed.Order.ID,
+				NetworkConfirmationID: "net_" + completed.Order.ID,
 			}, receipt.WithKeyID("proxy-proc-k1"))
 			return chkRcpt, payRcpt, err
 		},
@@ -1278,7 +1283,7 @@ func TestEndToEndReverseProxyLoopback(t *testing.T) {
 		Issuer:             "did:web:buyer.example",
 		Subject:            "agent:reverse-proxy-loopback-e2e",
 		PayerID:            "usr_alice_01",
-		MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+		MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
 		AllowedMerchants:   []string{proxyBase},
 		AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 		AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
@@ -1313,5 +1318,243 @@ func TestEndToEndReverseProxyLoopback(t *testing.T) {
 	}
 	if got := len(runner.ReceivedWebhooks()); got != 2 {
 		t.Fatalf("expected 2 webhooks via loopback reverse proxy, got %d", got)
+	}
+}
+
+func TestEndToEndAP2ThreeDSEmbeddedActionsAndSevenErrorCodes(t *testing.T) {
+	t.Parallel()
+
+	const (
+		merchantURL = "https://merchant.example"
+		proxyURL    = "https://proxy.example"
+		agentURL    = "https://agent.example"
+	)
+
+	// 1. Direct merchant REST & MCP + Reverse Proxy REST & MCP with 3DS Challenge Embedded Actions and 409 freeze check.
+	for _, viaProxy := range []bool{false, true} {
+		for _, kind := range []transport.TransportKind{transport.TransportREST, transport.TransportMCP} {
+			name := string(kind)
+			if viaProxy {
+				name = "proxy_" + name
+			}
+			t.Run(name, func(t *testing.T) {
+				var merchantHandler http.Handler
+				var proxyHandler http.Handler
+				var agentHandler http.Handler
+				testSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.Host {
+					case "merchant.example":
+						merchantHandler.ServeHTTP(w, r)
+					case "proxy.example":
+						proxyHandler.ServeHTTP(w, r)
+					case "agent.example":
+						agentHandler.ServeHTTP(w, r)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				httpClient := testSrv.Client()
+
+				userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+				if err != nil {
+					t.Fatalf("GenerateKey(user): %v", err)
+				}
+				userJWK, err := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+				if err != nil {
+					t.Fatalf("JWKFromPublicKey(user): %v", err)
+				}
+
+				runner, err := agent.NewRunner(
+					agent.WithBaseURL(agentURL),
+					agent.WithHTTPClient(httpClient),
+				)
+				if err != nil {
+					t.Fatalf("agent.NewRunner: %v", err)
+				}
+				agentHandler = runner
+
+				mFetcher := discovery.NewFetcher(discovery.WithHTTPClient(httpClient))
+				mSrv, err := merchant.NewServer(
+					merchant.WithBaseURL(merchantURL),
+					merchant.WithUserPublicKey(userJWK),
+					merchant.WithAgentPublicKey(runner.AP2PublicJWK()),
+					merchant.WithProfileFetcher(mFetcher),
+					merchant.WithHTTPClient(httpClient),
+					merchant.WithRequireSignatures(false),
+				)
+				if err != nil {
+					t.Fatalf("merchant.NewServer: %v", err)
+				}
+				t.Cleanup(func() { _ = mSrv.Close() })
+				merchantHandler = mSrv
+
+				targetURL := merchantURL
+				if viaProxy {
+					pFetcher := discovery.NewFetcher(discovery.WithHTTPClient(httpClient))
+					proxySessStore := transport.NewMemoryCheckoutSessionStore(0, 0, time.Now)
+					proxyRedeem := ap2bridge.NewRedemptionGuard()
+					ap2ProxyCfg := ap2bridge.CheckoutMiddlewareConfig{
+						ExpectedMerchantID:   mSrv.MerchantID(),
+						ExpectedAudience:     mSrv.MerchantID(),
+						TenantID:             mSrv.MerchantID(),
+						CheckoutSessionStore: proxySessStore,
+						RedemptionStore:      proxyRedeem,
+						ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+							return userJWK, runner.AP2PublicJWK(), nil
+						},
+					}
+					restProxy, err := proxy.NewRESTProxyHandler(
+						mSrv.RESTEndpoint(),
+						proxy.WithBasePath("/ucp"),
+						proxy.WithHTTPClient(httpClient),
+						proxy.WithRequireSignatures(false),
+						proxy.WithAP2Config(ap2ProxyCfg),
+						proxy.WithWrapperOptions(
+							transport.WithMerchantProfile(mSrv.Profile()),
+							transport.WithMerchantURL(proxyURL),
+							transport.WithProfileFetcher(pFetcher),
+							transport.WithCheckoutSessionStore(proxySessStore),
+						),
+					)
+					if err != nil {
+						t.Fatalf("NewRESTProxyHandler: %v", err)
+					}
+					mcpProxy, err := proxy.NewMCPProxyHandler(
+						mSrv.MCPEndpoint(),
+						proxy.WithHTTPClient(httpClient),
+						proxy.WithRequireSignatures(false),
+						proxy.WithRequireMCPSession(true),
+						proxy.WithAP2Config(ap2ProxyCfg),
+						proxy.WithWrapperOptions(
+							transport.WithMerchantProfile(mSrv.Profile()),
+							transport.WithMerchantURL(proxyURL),
+							transport.WithProfileFetcher(pFetcher),
+							transport.WithCheckoutSessionStore(proxySessStore),
+						),
+					)
+					if err != nil {
+						t.Fatalf("NewMCPProxyHandler: %v", err)
+					}
+					pMux := http.NewServeMux()
+					pMux.HandleFunc("GET /.well-known/ucp", func(w http.ResponseWriter, _ *http.Request) {
+						p := discovery.CloneProfile(mSrv.Profile())
+						p.UCP.Services[transport.DefaultShoppingService] = []discovery.ServiceBinding{
+							{
+								Version:   schema.SpecVersion,
+								Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+								Schema:    "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
+								Transport: "rest",
+								Endpoint:  proxyURL + "/ucp",
+							},
+							{
+								Version:   schema.SpecVersion,
+								Spec:      "https://ucp.dev/2026-08-25/specification/overview",
+								Schema:    "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
+								Transport: "mcp",
+								Endpoint:  proxyURL + "/mcp",
+							},
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(p)
+					})
+					pMux.HandleFunc("POST /3ds/simulate", func(w http.ResponseWriter, r *http.Request) {
+						var b struct {
+							CheckoutID string `json:"checkout_id"`
+							Outcome    string `json:"outcome"`
+						}
+						_ = json.NewDecoder(r.Body).Decode(&b)
+						chk, sErr := mSrv.SimulateThreeDSAction(r.Context(), b.CheckoutID, b.Outcome)
+						if sErr != nil {
+							http.Error(w, sErr.Error(), transport.HTTPStatusForError(sErr))
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(chk)
+					})
+					pMux.Handle("/ucp/", restProxy)
+					pMux.Handle("/mcp", mcpProxy)
+					proxyHandler = pMux
+					targetURL = proxyURL
+				}
+
+				now := time.Now().UTC()
+				delegated, err := agent.DelegateOpenMandates(userPriv, runner.AP2PublicJWK(), agent.DelegationRequest{
+					Issuer:             "did:web:buyer.example",
+					Subject:            "agent:threeds-e2e",
+					PayerID:            "usr_alice_01",
+					MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
+					AllowedMerchants:   []string{mSrv.MerchantID()},
+					AllowedSKUs:        []string{"sku_espresso"},
+					AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
+					IssuedAt:           now.Unix(),
+					NotBefore:          now.Unix(),
+					ExpiresAt:          now.Add(time.Hour).Unix(),
+				})
+				if err != nil {
+					t.Fatalf("DelegateOpenMandates: %v", err)
+				}
+
+				var checked409 bool
+				res, err := runner.RunAutonomousCheckout(t.Context(), agent.CheckoutConfig{
+					MerchantURL:     targetURL,
+					MerchantID:      mSrv.MerchantID(),
+					Transport:       kind,
+					OpenCheckoutVDC: delegated.OpenCheckoutVDC,
+					OpenPaymentVDC:  delegated.OpenPaymentVDC,
+					ItemID:          "sku_espresso",
+					Quantity:        2,
+					RequireThreeDS:  true,
+					OnThreeDSAction: func(ctx context.Context, checkoutID string, _ schema.PaymentAction) error {
+						// Confirm 409 Conflict mutation freeze during complete_in_progress.
+						if _, uErr := mSrv.CheckoutService().UpdateCheckout(ctx, checkoutID, &schema.UpdateCheckoutRequest{}); transport.HTTPStatusForError(uErr) != http.StatusConflict {
+							return errors.New("expected 409 Conflict updating complete_in_progress checkout")
+						}
+						checked409 = true
+						_, sErr := mSrv.SimulateThreeDSAction(ctx, checkoutID, "authenticated")
+						return sErr
+					},
+				})
+				if err != nil {
+					t.Fatalf("RunAutonomousCheckout(3DS): %v", err)
+				}
+				if !res.ThreeDSReconciled || !checked409 {
+					t.Fatalf("expected 3DS reconciliation and 409 freeze verified: reconciled=%v freeze=%v", res.ThreeDSReconciled, checked409)
+				}
+				if res.InitialCompleteCheckout.Status != "complete_in_progress" || res.CompletedCheckout.Status != "completed" {
+					t.Fatalf("unexpected statuses: initial=%q final=%q", res.InitialCompleteCheckout.Status, res.CompletedCheckout.Status)
+				}
+				if res.VerifiedReceipts == nil || res.VerifiedReceipts.Checkout.OrderID == "" || res.VerifiedReceipts.Payment.Status != receipt.StatusSuccess {
+					t.Fatalf("unexpected verified receipts: %+v", res.VerifiedReceipts)
+				}
+				if !res.NegotiatedSession.HasCapability(schema.PaymentAuthenticationExtensionID) {
+					t.Fatalf("expected negotiated %s capability", schema.PaymentAuthenticationExtensionID)
+				}
+			})
+		}
+	}
+
+	// 2. Verify all 7 normative UCP AP2 error codes + HTTP status mapping.
+	errCases := []struct {
+		code       string
+		err        error
+		wantStatus int
+	}{
+		{ap2bridge.CodeMandateRequired, ap2bridge.ErrMandateRequired, http.StatusBadRequest},
+		{ap2bridge.CodeAgentMissingKey, negotiate.ErrAgentMissingKey, http.StatusUnauthorized},
+		{ap2bridge.CodeMandateInvalidSignature, verify.ErrSignatureInvalid, http.StatusUnauthorized},
+		{ap2bridge.CodeMandateExpired, verify.ErrExpired, http.StatusUnauthorized},
+		{ap2bridge.CodeMandateScopeMismatch, ap2bridge.ErrMandateScopeMismatch, http.StatusUnprocessableEntity},
+		{ap2bridge.CodeMerchantAuthorizationInvalid, ap2bridge.ErrMerchantAuthorizationInvalid, http.StatusUnauthorized},
+		{ap2bridge.CodeMerchantAuthorizationMissing, ap2bridge.ErrMerchantAuthorizationMissing, http.StatusBadRequest},
+	}
+	for _, tc := range errCases {
+		mapped := ap2bridge.MapVerificationError(tc.err)
+		if got := transport.HTTPStatusForError(mapped); got != tc.wantStatus {
+			t.Fatalf("%s HTTP status = %d, want %d", tc.code, got, tc.wantStatus)
+		}
+		var se *transport.StatusError
+		if !errors.As(mapped, &se) || se.Code != tc.code {
+			t.Fatalf("%s StatusError = %+v, want %q", tc.code, se, tc.code)
+		}
 	}
 }

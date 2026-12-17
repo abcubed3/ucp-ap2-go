@@ -185,63 +185,8 @@ func newAP2ProxyFixture(t *testing.T) *ap2ProxyFixture {
 	jwkA, _ := signing.ECDSAPublicKeyToJWK("agent-a-k1", &agentAHTTPPriv.PublicKey)
 	jwkB, _ := signing.ECDSAPublicKeyToJWK("agent-b-k1", &agentBHTTPPriv.PublicKey)
 
-	nbf := now.Unix()
-	exp := now.Add(time.Hour).Unix()
-
-	oc, err := mandate.NewOpenCheckoutMandateBuilder().
-		MandateID("mnd_oc_proxy").
-		Issuer("did:web:buyer.example").
-		Subject("agent:proxy-assistant").
-		MaxAmount(mandate.Money{AmountMinor: 50000, Currency: "USD"}).
-		AllowedMerchants(merchantID).
-		AllowedSKUs("SKU-1").
-		IssuedAt(nbf).NotBefore(nbf).ExpiresAt(exp).
-		Build()
-	if err != nil {
-		t.Fatalf("OpenCheckoutMandate Build: %v", err)
-	}
-	openChk, err := vdc.IssueOpenCheckoutMandate(userPriv, oc, vdc.MandateIssueOptions{
-		JTI:                 "jti_oc_proxy",
-		CNF:                 agentAP2JWK,
-		SelectivelyDisclose: []string{"constraints"},
-		KeyBinding: &vdc.KeyBindingOptions{
-			HolderSigner: agentAP2Priv,
-			Audience:     merchantID,
-			Nonce:        "nonce-proxy",
-			IssuedAt:     nbf,
-		},
-	})
-	if err != nil {
-		t.Fatalf("IssueOpenCheckoutMandate: %v", err)
-	}
-
-	op, err := mandate.NewOpenPaymentMandateBuilder().
-		MandateID("mnd_op_proxy").
-		Issuer("did:web:buyer.example").
-		Subject("agent:proxy-assistant").
-		PayerID("usr_proxy").
-		MaxAmount(mandate.Money{AmountMinor: 50000, Currency: "USD"}).
-		AllowedMerchants(merchantID).
-		AllowedInstruments("tokenized_card", "card_4242").
-		IssuedAt(nbf).NotBefore(nbf).ExpiresAt(exp).
-		Build()
-	if err != nil {
-		t.Fatalf("OpenPaymentMandate Build: %v", err)
-	}
-	openPay, err := vdc.IssueOpenPaymentMandate(userPriv, op, vdc.MandateIssueOptions{
-		JTI:                 "jti_op_proxy",
-		CNF:                 agentAP2JWK,
-		SelectivelyDisclose: []string{"constraints"},
-		KeyBinding: &vdc.KeyBindingOptions{
-			HolderSigner: agentAP2Priv,
-			Audience:     merchantID,
-			Nonce:        "nonce-proxy",
-			IssuedAt:     nbf,
-		},
-	})
-	if err != nil {
-		t.Fatalf("IssueOpenPaymentMandate: %v", err)
-	}
+	openChk := ""
+	openPay := ""
 
 	capsFor := func(ver string, withAP2 bool) map[string][]discovery.CapabilityEntry {
 		caps := map[string][]discovery.CapabilityEntry{
@@ -255,6 +200,7 @@ func newAP2ProxyFixture(t *testing.T) *ap2ProxyFixture {
 				Version: ver,
 				Spec:    "https://ucp.dev/" + ver + "/specification/ap2",
 				Extends: []string{schema.CapabilityCheckoutID},
+				Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`),
 			}}
 		}
 		return caps
@@ -298,60 +244,51 @@ func newAP2ProxyFixture(t *testing.T) *ap2ProxyFixture {
 	}
 }
 
-func (f *ap2ProxyFixture) buildCompleteReq(t *testing.T, checkoutID, checkoutHash, ccJTI, cpJTI string, amountMinor int64) *schema.CompleteCheckoutRequest {
+func (f *ap2ProxyFixture) buildCompleteReq(t *testing.T, checkoutID string, rawCheckout []byte, _, cpJTI string, amountMinor int64) *schema.CompleteCheckoutRequest {
 	t.Helper()
-	nbf := f.now.Unix()
+	iat := f.now.Add(time.Minute).Unix()
 	exp := f.now.Add(time.Hour).Unix()
 
-	cc, err := mandate.NewClosedCheckoutMandateBuilder().
-		MandateID("mnd_cc_" + checkoutID).
-		CheckoutID(checkoutID).
-		MerchantID(f.merchantID).
-		CheckoutHash(checkoutHash).
-		OpenCheckoutMandateHash(vdc.DigestToken(f.openChk)).
-		Total(mandate.Money{AmountMinor: amountMinor, Currency: "USD"}).
-		AddLineItem(mandate.LineItem{
-			SKU:       "SKU-1",
-			Quantity:  1,
-			UnitPrice: mandate.Money{AmountMinor: amountMinor, Currency: "USD"},
-		}).
-		IssuedAt(nbf).NotBefore(nbf).ExpiresAt(exp).
-		Build()
-	if err != nil {
-		t.Fatalf("ClosedCheckoutMandate Build: %v", err)
-	}
-	closedChk, err := vdc.IssueClosedCheckoutMandate(f.agentAP2Priv, cc, vdc.MandateIssueOptions{
-		JTI:        ccJTI,
-		Issuer:     "agent:proxy-assistant",
-		Subject:    "agent:proxy-assistant",
-		Audience:   f.merchantID,
-		IncludeJWK: true,
+	closedChk, err := ap2bridge.MintUCPCheckoutMandate(t.Context(), ap2bridge.MintCheckoutMandateInput{
+		RawCheckout:       rawCheckout,
+		MerchantPublicKey: &f.merchPriv.PublicKey,
+		IssuerSigner:      f.userPriv,
+		HolderSigner:      f.userPriv,
+		Audience:          f.merchantID,
+		Nonce:             checkoutID,
+		IssuedAt:          iat,
+		ExpiresAt:         exp,
 	})
 	if err != nil {
-		t.Fatalf("IssueClosedCheckoutMandate: %v", err)
+		t.Fatalf("MintUCPCheckoutMandate: %v", err)
+	}
+	_, chkHash, err := ap2bridge.ReconstructCheckoutJWTFromMerchantAuth(rawCheckout, vdc.HashAlgSHA256)
+	if err != nil {
+		t.Fatalf("ReconstructCheckoutJWTFromMerchantAuth: %v", err)
 	}
 
-	cp, err := mandate.NewClosedPaymentMandateBuilder().
-		MandateID("mnd_cp_" + checkoutID).
-		MerchantID(f.merchantID).
-		CheckoutMandateHash(vdc.DigestToken(closedChk)).
-		OpenPaymentMandateHash(vdc.DigestToken(f.openPay)).
-		Amount(mandate.Money{AmountMinor: amountMinor, Currency: "USD"}).
-		Instrument(mandate.PaymentInstrument{ID: "card_4242", Type: "tokenized_card", Last4: "4242"}).
-		IssuedAt(nbf).NotBefore(nbf).ExpiresAt(exp).
+	cp, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: f.merchantID, Name: f.merchantID}).
+		PaymentAmount(mandate.Amount{Amount: amountMinor, Currency: "USD"}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_4242", Type: "tokenized_card"}).
+		IssuedAt(iat).
+		ExpiresAt(exp).
 		Build()
 	if err != nil {
-		t.Fatalf("ClosedPaymentMandate Build: %v", err)
+		t.Fatalf("PaymentMandate Build: %v", err)
 	}
-	closedPay, err := vdc.IssueClosedPaymentMandate(f.agentAP2Priv, cp, vdc.MandateIssueOptions{
-		JTI:        cpJTI,
-		Issuer:     "agent:proxy-assistant",
-		Subject:    "agent:proxy-assistant",
-		Audience:   f.merchantID,
-		IncludeJWK: true,
+	closedPay, err := vdc.IssueDirectPaymentMandate(f.userPriv, cp, vdc.MandateIssueOptions{
+		JTI: cpJTI,
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: f.userPriv,
+			Audience:     f.merchantID,
+			Nonce:        checkoutID,
+			IssuedAt:     iat,
+		},
 	})
 	if err != nil {
-		t.Fatalf("IssueClosedPaymentMandate: %v", err)
+		t.Fatalf("IssueDirectPaymentMandate: %v", err)
 	}
 
 	req := &schema.CompleteCheckoutRequest{
@@ -363,55 +300,61 @@ func (f *ap2ProxyFixture) buildCompleteReq(t *testing.T, checkoutID, checkoutHas
 		},
 	}
 	_ = schema.EncodeExtension(&req.Extensions, ap2bridge.AP2BlockKey, ap2bridge.AP2CheckoutBlock{
-		OpenCheckoutMandate: f.openChk,
-		OpenPaymentMandate:  f.openPay,
-		CheckoutMandate:     closedChk,
-		PaymentMandate:      closedPay,
+		CheckoutMandate: closedChk,
+		PaymentMandate:  closedPay,
 	})
 	return req
 }
 
 func (f *ap2ProxyFixture) ap2Config(sessions transport.CheckoutSessionStore, redemptions ap2bridge.RedemptionStore, hook telemetry.Hook) ap2bridge.CheckoutMiddlewareConfig {
 	return ap2bridge.CheckoutMiddlewareConfig{
-		MerchantSigner:     f.merchPriv,
-		MerchantKeyID:      "merch-proxy-k1",
-		ExpectedMerchantID: f.merchantID,
-		ExpectedAudience:   f.merchantID,
-		TenantID:           f.merchantID,
+		MerchantSigner:                f.merchPriv,
+		MerchantKeyID:                 "merch-proxy-k1",
+		ExpectedMerchantID:            f.merchantID,
+		ExpectedAudience:              f.merchantID,
+		TenantID:                      f.merchantID,
+		VerifyPaymentMandateInProcess: true,
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return f.userJWK, f.agentAP2JWK, nil
 		},
-		IssueReceipts: func(_ context.Context, _ []byte, summary *verify.VerifiedSummary) (string, string, error) {
+		IssueReceipts: func(_ context.Context, _ []byte, summary *ap2bridge.VerifiedSummary) (string, string, error) {
 			chkRcpt, err := receipt.SignCheckoutReceipt(f.merchPriv, receipt.CheckoutReceipt{
-				ReceiptID:           "rcpt_proxy_chk",
-				OrderID:             "ord_py_1",
-				MerchantID:          f.merchantID,
-				CheckoutMandateHash: summary.CheckoutMandateHash,
-				Total:               summary.Total,
-				IssuedAt:            f.now.Add(2 * time.Minute).Unix(),
+				Status:    receipt.StatusSuccess,
+				ISS:       f.merchantID,
+				IAT:       f.now.Add(2 * time.Minute).Unix(),
+				Reference: summary.ClosedCheckoutReference,
+				OrderID:   "ord_py_1",
 			}, receipt.WithKeyID("merch-proxy-k1"))
 			if err != nil {
 				return "", "", err
 			}
 			payRcpt, err := receipt.SignPaymentReceipt(f.procPriv, receipt.PaymentReceipt{
-				ReceiptID:           "rcpt_proxy_pay",
-				TransactionID:       "txn_proxy_1",
-				ProcessorID:         "proc.example",
-				PaymentMandateHash:  summary.PaymentMandateHash,
-				CheckoutReceiptHash: receipt.DigestReceipt(chkRcpt),
-				Amount:              summary.Amount,
-				Status:              receipt.StatusCaptured,
-				IssuedAt:            f.now.Add(2 * time.Minute).Unix(),
+				Status:                receipt.StatusSuccess,
+				ISS:                   "proc.example",
+				IAT:                   f.now.Add(2 * time.Minute).Unix(),
+				Reference:             summary.ClosedPaymentReference,
+				PaymentID:             "pay_ord_py_1",
+				PSPConfirmationID:     "psp_ord_py_1",
+				NetworkConfirmationID: "net_ord_py_1",
 			}, receipt.WithKeyID("proc-proxy-k1"))
 			return chkRcpt, payRcpt, err
 		},
 		RedemptionStore:      redemptions,
 		CheckoutSessionStore: sessions,
-		VerifyOptions: verify.VerifyOptions{
+		VerifyOptions: verify.ChainVerifyOptions{
 			Clock: func() time.Time { return f.now.Add(time.Minute) },
 		},
 		Telemetry: hook,
 	}
+}
+
+func mustRef(t *testing.T, mandateTokenOrChain string) string {
+	t.Helper()
+	ref, err := receipt.MandateReference(mandateTokenOrChain)
+	if err != nil {
+		t.Fatalf("receipt.MandateReference: %v", err)
+	}
+	return ref
 }
 
 func TestProxyConstructorValidation(t *testing.T) {
@@ -439,19 +382,19 @@ func TestProxyConstructorValidation(t *testing.T) {
 		t.Fatalf("NewRESTProxyHandler(http loopback without option) = %v, want ErrInsecureScheme", err)
 	}
 
-	// Unsupported P-384 signer in AP2Config fails eagerly at proxy construction.
-	p384Priv, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	// Unsupported P-224 signer in AP2Config fails eagerly at proxy construction.
+	p224Priv, _ := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
 	if _, err := proxy.NewRESTProxyHandler("http://127.0.0.1:8080",
 		proxy.WithAllowInsecureLoopback(true),
-		proxy.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{MerchantSigner: p384Priv}),
+		proxy.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{MerchantSigner: p224Priv}),
 	); !errors.Is(err, vdc.ErrAlgDisallowed) {
-		t.Fatalf("NewRESTProxyHandler(P-384) = %v, want ErrAlgDisallowed", err)
+		t.Fatalf("NewRESTProxyHandler(P-224) = %v, want ErrAlgDisallowed", err)
 	}
 	if _, err := proxy.NewMCPProxyHandler("http://127.0.0.1:8080",
 		proxy.WithAllowInsecureLoopback(true),
-		proxy.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{MerchantSigner: p384Priv}),
+		proxy.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{MerchantSigner: p224Priv}),
 	); !errors.Is(err, vdc.ErrAlgDisallowed) {
-		t.Fatalf("NewMCPProxyHandler(P-384) = %v, want ErrAlgDisallowed", err)
+		t.Fatalf("NewMCPProxyHandler(P-224) = %v, want ErrAlgDisallowed", err)
 	}
 }
 
@@ -699,11 +642,7 @@ func TestRESTProxyTwoPodsNonGoBackendCrossVersionAP2AndRollback(t *testing.T) {
 		t.Fatalf("AP2 downgrade on Pod B status = %d, want 409", downgradeResp.StatusCode)
 	}
 
-	digest, err := ap2bridge.CheckoutDigest(updBody)
-	if err != nil {
-		t.Fatalf("CheckoutDigest: %v", err)
-	}
-	compReq := fx.buildCompleteReq(t, "chk_py_1", digest, "jti_rest_cc_1", "jti_rest_cp_1", 3500)
+	compReq := fx.buildCompleteReq(t, "chk_py_1", updBody, "jti_rest_cc_1", "jti_rest_cp_1", 3500)
 	compBytes, _ := json.Marshal(compReq)
 
 	// 5. Recoverable decline with PII on Pod B -> 200 OK, PII scrubbed, ucp spliced, RedemptionStore rolled back!
@@ -745,8 +684,8 @@ func TestRESTProxyTwoPodsNonGoBackendCrossVersionAP2AndRollback(t *testing.T) {
 	if _, err := ap2bridge.VerifyReceiptsRaw(t.Context(), okBody, ap2bridge.VerifyReceiptsInput{
 		MerchantPublicKey:           &fx.merchPriv.PublicKey,
 		ProcessorPublicKey:          fx.procPub,
-		ExpectedCheckoutMandateHash: vdc.DigestToken(compBlock.CheckoutMandate),
-		ExpectedPaymentMandateHash:  vdc.DigestToken(compBlock.PaymentMandate),
+		ExpectedCheckoutMandateHash: mustRef(t, compBlock.CheckoutMandate),
+		ExpectedPaymentMandateHash:  mustRef(t, compBlock.PaymentMandate),
 	}); err != nil {
 		t.Fatalf("VerifyReceiptsRaw failed: %v\nbody=%s", err, okBody)
 	}
@@ -1024,11 +963,7 @@ func TestMCPProxyTwoPodsJSONAndSessionStoreAndRollback(t *testing.T) {
 		t.Fatalf("MCP GetCheckout on Pod B = (%d, %s)", getResp.StatusCode, getRaw)
 	}
 
-	digest, err := ap2bridge.CheckoutDigest(createRes.StructuredContent)
-	if err != nil {
-		t.Fatalf("CheckoutDigest: %v", err)
-	}
-	compReq := fx.buildCompleteReq(t, "chk_mcp_py_1", digest, "jti_mcp_cc_1", "jti_mcp_cp_1", 4200)
+	compReq := fx.buildCompleteReq(t, "chk_mcp_py_1", createRes.StructuredContent, "jti_mcp_cc_1", "jti_mcp_cp_1", 4200)
 	var compBlock ap2bridge.AP2CheckoutBlock
 	_, _ = schema.DecodeExtension(compReq.Extensions, ap2bridge.AP2BlockKey, &compBlock)
 	compArgs, _ := json.Marshal(map[string]any{
@@ -1080,8 +1015,8 @@ func TestMCPProxyTwoPodsJSONAndSessionStoreAndRollback(t *testing.T) {
 	if _, err := ap2bridge.VerifyReceiptsRaw(t.Context(), okToolRes.StructuredContent, ap2bridge.VerifyReceiptsInput{
 		MerchantPublicKey:           &fx.merchPriv.PublicKey,
 		ProcessorPublicKey:          fx.procPub,
-		ExpectedCheckoutMandateHash: vdc.DigestToken(compBlock.CheckoutMandate),
-		ExpectedPaymentMandateHash:  vdc.DigestToken(compBlock.PaymentMandate),
+		ExpectedCheckoutMandateHash: mustRef(t, compBlock.CheckoutMandate),
+		ExpectedPaymentMandateHash:  mustRef(t, compBlock.PaymentMandate),
 	}); err != nil {
 		t.Fatalf("MCP VerifyReceiptsRaw failed: %v", err)
 	}
@@ -1350,11 +1285,7 @@ func TestMCPProxySSECheckoutFrameTransformAndUnbufferedGetStreaming(t *testing.T
 	}
 
 	// 4. CompleteCheckout over SSE with 502 RedemptionStore rollback and retry!
-	digest, err := ap2bridge.CheckoutDigest(createSSETool.StructuredContent)
-	if err != nil {
-		t.Fatalf("CheckoutDigest: %v", err)
-	}
-	compReq := fx.buildCompleteReq(t, "chk_sse_1", digest, "jti_sse_cc_1", "jti_sse_cp_1", 2900)
+	compReq := fx.buildCompleteReq(t, "chk_sse_1", createSSETool.StructuredContent, "jti_sse_cc_1", "jti_sse_cp_1", 2900)
 	var compBlock ap2bridge.AP2CheckoutBlock
 	_, _ = schema.DecodeExtension(compReq.Extensions, ap2bridge.AP2BlockKey, &compBlock)
 	compArgs, _ := json.Marshal(map[string]any{"id": "chk_sse_1", "ap2": compBlock})
@@ -1412,8 +1343,8 @@ func TestMCPProxySSECheckoutFrameTransformAndUnbufferedGetStreaming(t *testing.T
 	if _, err := ap2bridge.VerifyReceiptsRaw(t.Context(), compSSETool.StructuredContent, ap2bridge.VerifyReceiptsInput{
 		MerchantPublicKey:           &fx.merchPriv.PublicKey,
 		ProcessorPublicKey:          fx.procPub,
-		ExpectedCheckoutMandateHash: vdc.DigestToken(compBlock.CheckoutMandate),
-		ExpectedPaymentMandateHash:  vdc.DigestToken(compBlock.PaymentMandate),
+		ExpectedCheckoutMandateHash: mustRef(t, compBlock.CheckoutMandate),
+		ExpectedPaymentMandateHash:  mustRef(t, compBlock.PaymentMandate),
 	}); err != nil {
 		t.Fatalf("SSE VerifyReceiptsRaw failed: %v", err)
 	}
@@ -2675,11 +2606,7 @@ func TestProxyCheckoutSessionStoreResolution(t *testing.T) {
 		}
 
 		// 2. Complete checkout on Pod B using the signed checkout digest from Pod A.
-		digest, err := ap2bridge.CheckoutDigest(createRec.Body.Bytes())
-		if err != nil {
-			t.Fatalf("CheckoutDigest: %v", err)
-		}
-		completeReqObj := fx.buildCompleteReq(t, "chk_shared_1", digest, "jti_shared_cc_1", "jti_shared_cp_1", 3500)
+		completeReqObj := fx.buildCompleteReq(t, "chk_shared_1", createRec.Body.Bytes(), "jti_shared_cc_1", "jti_shared_cp_1", 3500)
 		completeBody, err := json.Marshal(completeReqObj)
 		if err != nil {
 			t.Fatalf("json.Marshal(completeReq): %v", err)

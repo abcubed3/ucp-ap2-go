@@ -2,7 +2,6 @@ package ap2bridge_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -24,58 +23,50 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 	nbf := now.Unix()
 	exp := now.Add(30 * time.Minute).Unix()
 
-	issueDirectPair := func(t *testing.T, chk *schema.Checkout, authAmount int64, jtiSuffix string) (string, string) {
+	issueDirectPair := func(t *testing.T, chk *schema.Checkout, authAmount int64, _ string) (string, string) {
 		t.Helper()
-		raw, err := json.Marshal(chk)
-		if err != nil {
-			t.Fatalf("Marshal checkout: %v", err)
+		if _, err := ap2bridge.SignCheckout(f.merchantPriv, chk, ap2bridge.WithKeyID("merch-1")); err != nil {
+			t.Fatalf("SignCheckout: %v", err)
 		}
-		digest, err := ap2bridge.CheckoutDigest(raw)
+		ccTok, err := ap2bridge.MintUCPCheckoutMandate(t.Context(), ap2bridge.MintCheckoutMandateInput{
+			RawCheckout:       chk.WireJSON(),
+			MerchantPublicKey: &f.merchantPriv.PublicKey,
+			HolderSigner:      f.userPriv,
+			Audience:          f.merchantID,
+			Nonce:             chk.ID,
+			IssuedAt:          nbf,
+			ExpiresAt:         exp,
+		})
 		if err != nil {
-			t.Fatalf("CheckoutDigest: %v", err)
+			t.Fatalf("MintUCPCheckoutMandate: %v", err)
 		}
-		cc, err := mandate.NewClosedCheckoutMandateBuilder().
-			MandateID("cc_" + jtiSuffix).
-			CheckoutID(chk.ID).
-			MerchantID(f.merchantID).
-			CheckoutHash(digest).
-			Total(mandate.Money{AmountMinor: authAmount, Currency: chk.Currency}).
-			IssuedAt(nbf).NotBefore(nbf).ExpiresAt(exp).
+		_, chkHash, err := ap2bridge.ReconstructCheckoutJWTFromMerchantAuth(chk.WireJSON(), vdc.HashAlgSHA256)
+		if err != nil {
+			t.Fatalf("ReconstructCheckoutJWTFromMerchantAuth: %v", err)
+		}
+		cp, err := mandate.NewPaymentMandateBuilder().
+			TransactionID(chkHash).
+			Payee(mandate.Merchant{ID: f.merchantID, Name: f.merchantID}).
+			PaymentAmount(mandate.Amount{Amount: authAmount, Currency: chk.Currency}).
+			PaymentInstrument(mandate.PaymentInstrument{ID: "inst_split", Type: "tokenized_card"}).
+			IssuedAt(nbf).
+			ExpiresAt(exp).
 			Build()
 		if err != nil {
-			t.Fatalf("ClosedCheckoutMandate Build: %v", err)
+			t.Fatalf("PaymentMandate Build: %v", err)
 		}
-		ccClaims, _ := vdc.ClaimsMap(cc)
-		ccClaims["jti"] = "jti_cc_" + jtiSuffix
-		ccClaims["iat"] = nbf
-		ccClaims["nbf"] = nbf
-		ccClaims["exp"] = exp
-		ccVDC, err := vdc.IssueSDJWT(f.userPriv, ccClaims, vdc.IssueOptions{KeyID: "user-k1"})
+		cpTok, err := vdc.IssueDirectPaymentMandate(f.userPriv, cp, vdc.MandateIssueOptions{
+			KeyBinding: &vdc.KeyBindingOptions{
+				HolderSigner: f.userPriv,
+				Audience:     f.merchantID,
+				Nonce:        chk.ID,
+				IssuedAt:     nbf,
+			},
+		})
 		if err != nil {
-			t.Fatalf("IssueSDJWT(cc): %v", err)
+			t.Fatalf("IssueDirectPaymentMandate: %v", err)
 		}
-
-		cp, err := mandate.NewClosedPaymentMandateBuilder().
-			MandateID("cp_" + jtiSuffix).
-			MerchantID(f.merchantID).
-			CheckoutMandateHash(vdc.DigestToken(ccVDC)).
-			Amount(mandate.Money{AmountMinor: authAmount, Currency: chk.Currency}).
-			Instrument(mandate.PaymentInstrument{ID: "inst_split", Type: "tokenized_card", Token: "tok_split"}).
-			IssuedAt(nbf).NotBefore(nbf).ExpiresAt(exp).
-			Build()
-		if err != nil {
-			t.Fatalf("ClosedPaymentMandate Build: %v", err)
-		}
-		cpClaims, _ := vdc.ClaimsMap(cp)
-		cpClaims["jti"] = "jti_cp_" + jtiSuffix
-		cpClaims["iat"] = nbf
-		cpClaims["nbf"] = nbf
-		cpClaims["exp"] = exp
-		cpVDC, err := vdc.IssueSDJWT(f.userPriv, cpClaims, vdc.IssueOptions{KeyID: "user-k1"})
-		if err != nil {
-			t.Fatalf("IssueSDJWT(cp): %v", err)
-		}
-		return ccVDC, cpVDC
+		return ccTok, cpTok
 	}
 
 	t.Run("split payment instruments sum matches authorized total", func(t *testing.T) {
@@ -107,29 +98,37 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 		}
 
 		sum, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
-			CurrentSession:     f.session,
-			Checkout:           chk,
-			CompleteRequest:    req,
-			UserPublicKey:      f.userJWK,
-			ExpectedMerchantID: f.merchantID,
-			VerifyOptions:      verify.VerifyOptions{Clock: func() time.Time { return now }},
+			CurrentSession:                f.session,
+			Checkout:                      chk,
+			CompleteRequest:               req,
+			UserPublicKey:                 f.userJWK,
+			MerchantPublicKey:             &f.merchantPriv.PublicKey,
+			ExpectedMerchantID:            f.merchantID,
+			ExpectedAudience:              f.merchantID,
+			ExpectedNonce:                 chk.ID,
+			VerifyPaymentMandateInProcess: true,
+			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		})
 		if err != nil {
 			t.Fatalf("VerifyCompletion(split ok): %v", err)
 		}
-		if sum.Amount.AmountMinor != 10000 {
+		if sum.Amount.Amount != 10000 {
 			t.Fatalf("sum.Amount = %+v, want 10000 USD", sum.Amount)
 		}
 
 		// Sum mismatch must fail closed with ErrPaymentBindingMismatch.
 		req.Instruments[1].Amount.Amount = 3500
 		if _, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
-			CurrentSession:     f.session,
-			Checkout:           chk,
-			CompleteRequest:    req,
-			UserPublicKey:      f.userJWK,
-			ExpectedMerchantID: f.merchantID,
-			VerifyOptions:      verify.VerifyOptions{Clock: func() time.Time { return now }},
+			CurrentSession:                f.session,
+			Checkout:                      chk,
+			CompleteRequest:               req,
+			UserPublicKey:                 f.userJWK,
+			MerchantPublicKey:             &f.merchantPriv.PublicKey,
+			ExpectedMerchantID:            f.merchantID,
+			ExpectedAudience:              f.merchantID,
+			ExpectedNonce:                 chk.ID,
+			VerifyPaymentMandateInProcess: true,
+			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		}); !errors.Is(err, verify.ErrPaymentBindingMismatch) {
 			t.Fatalf("VerifyCompletion(split mismatch) err = %v, want ErrPaymentBindingMismatch", err)
 		}
@@ -138,12 +137,16 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 		req.Instruments[1].Amount.Amount = 4000
 		req.Instruments[1].Token = "4111-1111-1111-1111"
 		if _, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
-			CurrentSession:     f.session,
-			Checkout:           chk,
-			CompleteRequest:    req,
-			UserPublicKey:      f.userJWK,
-			ExpectedMerchantID: f.merchantID,
-			VerifyOptions:      verify.VerifyOptions{Clock: func() time.Time { return now }},
+			CurrentSession:                f.session,
+			Checkout:                      chk,
+			CompleteRequest:               req,
+			UserPublicKey:                 f.userJWK,
+			MerchantPublicKey:             &f.merchantPriv.PublicKey,
+			ExpectedMerchantID:            f.merchantID,
+			ExpectedAudience:              f.merchantID,
+			ExpectedNonce:                 chk.ID,
+			VerifyPaymentMandateInProcess: true,
+			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		}); !errors.Is(err, payment.ErrRawPANDetected) {
 			t.Fatalf("VerifyCompletion(split raw PAN) err = %v, want ErrRawPANDetected", err)
 		}
@@ -186,21 +189,25 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 
 		// Succeeds when deposit (2000) and commitment (10000) both match.
 		sum, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
-			CurrentSession:          f.session,
-			Checkout:                chk,
-			CompleteRequest:         req,
-			ExpectedTotal:           &mandate.Money{AmountMinor: 2000, Currency: "USD"},
-			ExpectedCommitmentTotal: &mandate.Money{AmountMinor: 10000, Currency: "USD"},
-			PaymentTerms:            depTerms,
-			UserPublicKey:           f.userJWK,
-			ExpectedMerchantID:      f.merchantID,
-			VerifyOptions:           verify.VerifyOptions{Clock: func() time.Time { return now }},
+			CurrentSession:                f.session,
+			Checkout:                      chk,
+			CompleteRequest:               req,
+			ExpectedTotal:                 &mandate.Amount{Amount: 2000, Currency: "USD"},
+			ExpectedCommitmentTotal:       &mandate.Amount{Amount: 10000, Currency: "USD"},
+			PaymentTerms:                  depTerms,
+			UserPublicKey:                 f.userJWK,
+			MerchantPublicKey:             &f.merchantPriv.PublicKey,
+			ExpectedMerchantID:            f.merchantID,
+			ExpectedAudience:              f.merchantID,
+			ExpectedNonce:                 chk.ID,
+			VerifyPaymentMandateInProcess: true,
+			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		})
 		if err != nil {
 			t.Fatalf("VerifyCompletion(deposit ok): %v", err)
 		}
-		if sum.Amount.AmountMinor != 2000 {
-			t.Fatalf("sum.Amount = %d, want 2000", sum.Amount.AmountMinor)
+		if sum.Amount.Amount != 2000 {
+			t.Fatalf("sum.Amount = %d, want 2000", sum.Amount.Amount)
 		}
 
 		// Attack: mutated full order total ($1,000 instead of $100) while keeping $20 deposit
@@ -214,15 +221,19 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 			PaymentMandate:  mutCP,
 		})
 		if _, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
-			CurrentSession:          f.session,
-			Checkout:                &mutatedChk,
-			CompleteRequest:         mutReq,
-			ExpectedTotal:           &mandate.Money{AmountMinor: 2000, Currency: "USD"},
-			ExpectedCommitmentTotal: &mandate.Money{AmountMinor: 10000, Currency: "USD"},
-			PaymentTerms:            depTerms,
-			UserPublicKey:           f.userJWK,
-			ExpectedMerchantID:      f.merchantID,
-			VerifyOptions:           verify.VerifyOptions{Clock: func() time.Time { return now }},
+			CurrentSession:                f.session,
+			Checkout:                      &mutatedChk,
+			CompleteRequest:               mutReq,
+			ExpectedTotal:                 &mandate.Amount{Amount: 2000, Currency: "USD"},
+			ExpectedCommitmentTotal:       &mandate.Amount{Amount: 10000, Currency: "USD"},
+			PaymentTerms:                  depTerms,
+			UserPublicKey:                 f.userJWK,
+			MerchantPublicKey:             &f.merchantPriv.PublicKey,
+			ExpectedMerchantID:            f.merchantID,
+			ExpectedAudience:              f.merchantID,
+			ExpectedNonce:                 chk.ID,
+			VerifyPaymentMandateInProcess: true,
+			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		}); !errors.Is(err, verify.ErrCheckoutDigestMismatch) {
 			t.Fatalf("VerifyCompletion(mutated commitment) err = %v, want ErrCheckoutDigestMismatch", err)
 		}
@@ -248,19 +259,24 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 			Totals:  []schema.Total{{Type: "total", Amount: 10000}},
 			Payment: &schema.PaymentBlock{Terms: depTerms},
 		}
-		raw, _ := json.Marshal(chk)
-		digest, _ := ap2bridge.CheckoutDigest(raw)
-		req := f.buildClosedCompletionForDigest(t, chk.ID, digest, "jti_cc_ad", "jti_cp_ad", 1000, nbf, exp)
+		if _, err := ap2bridge.SignCheckout(f.merchantPriv, chk, ap2bridge.WithKeyID("merch-1")); err != nil {
+			t.Fatalf("SignCheckout: %v", err)
+		}
+		req := f.buildClosedCompletionForCheckout(t, chk, "jti_cc_ad", "jti_cp_ad", 1000, nbf, exp)
 		req.PaymentData.Amount = &schema.Money{Amount: 1000, Currency: "USD"}
 
 		_, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
-			CurrentSession:     f.session,
-			Checkout:           chk,
-			CompleteRequest:    req,
-			UserPublicKey:      f.userJWK,
-			AgentPublicKey:     f.agentJWK,
-			ExpectedMerchantID: f.merchantID,
-			VerifyOptions:      verify.VerifyOptions{Clock: func() time.Time { return now }},
+			CurrentSession:                f.session,
+			Checkout:                      chk,
+			CompleteRequest:               req,
+			UserPublicKey:                 f.userJWK,
+			AgentPublicKey:                f.agentJWK,
+			MerchantPublicKey:             &f.merchantPriv.PublicKey,
+			ExpectedMerchantID:            f.merchantID,
+			ExpectedAudience:              f.merchantID,
+			ExpectedNonce:                 chk.ID,
+			VerifyPaymentMandateInProcess: true,
+			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		})
 		if !errors.Is(err, verify.ErrBudgetExceeded) {
 			t.Fatalf("VerifyCompletion(autonomous deposit budget drift) err = %v, want ErrBudgetExceeded", err)
@@ -304,25 +320,30 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 		})
 
 		sum, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
-			CurrentSession:     f.session,
-			Checkout:           chk,
-			CompleteRequest:    req,
-			UserPublicKey:      f.userJWK,
-			ExpectedMerchantID: f.merchantID,
-			VerifyOptions:      verify.VerifyOptions{Clock: func() time.Time { return now }},
+			CurrentSession:                f.session,
+			Checkout:                      chk,
+			CompleteRequest:               req,
+			UserPublicKey:                 f.userJWK,
+			MerchantPublicKey:             &f.merchantPriv.PublicKey,
+			ExpectedMerchantID:            f.merchantID,
+			ExpectedAudience:              f.merchantID,
+			ExpectedNonce:                 chk.ID,
+			VerifyPaymentMandateInProcess: true,
+			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		})
 		if err != nil {
 			t.Fatalf("VerifyCompletion(installments ok): %v", err)
 		}
-		if sum.Amount.AmountMinor != 2500 {
-			t.Fatalf("sum.Amount = %d, want 2500", sum.Amount.AmountMinor)
+		if sum.Amount.Amount != 2500 {
+			t.Fatalf("sum.Amount = %d, want 2500", sum.Amount.Amount)
 		}
 	})
 }
 
 type stubDepositCheckoutService struct {
-	chk       *schema.Checkout
-	completeN int
+	chk           *schema.Checkout
+	completeN     int
+	requireAction bool
 }
 
 func (s *stubDepositCheckoutService) CreateCheckout(_ context.Context, _ *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
@@ -340,12 +361,11 @@ func (s *stubDepositCheckoutService) UpdateCheckout(_ context.Context, _ string,
 	return &cp, nil
 }
 
-func (s *stubDepositCheckoutService) CompleteCheckout(_ context.Context, _ string, req *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+func (s *stubDepositCheckoutService) CompleteCheckout(_ context.Context, _ string, _ *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
 	s.completeN++
 	cp := *s.chk
-	authRes, ok, _ := payment.ExtractAuthenticationResult(req)
-	if !ok || authRes.Status != "authenticated" {
-		cp.Status = "requires_escalation"
+	if s.requireAction && s.completeN == 1 {
+		cp.Status = "incomplete"
 		return &cp, nil
 	}
 	cp.Status = "completed"
@@ -366,7 +386,7 @@ func (s *stubDepositCheckoutService) CancelCheckout(_ context.Context, _ string)
 	return &cp, nil
 }
 
-func TestWrapCheckoutServiceDepositAnd3DSLeaseRelease(t *testing.T) {
+func TestWrapCheckoutServiceDepositAndNonCompletedLeaseRelease(t *testing.T) {
 	t.Parallel()
 
 	f := newAutonomousBridgeFixture(t, 10000)
@@ -380,6 +400,7 @@ func TestWrapCheckoutServiceDepositAnd3DSLeaseRelease(t *testing.T) {
 		ScheduleID: "sched_dep_mw",
 	}
 	svc := &stubDepositCheckoutService{
+		requireAction: true,
 		chk: &schema.Checkout{
 			ID:       "chk_mw_dep",
 			Status:   "ready_for_complete",
@@ -397,14 +418,16 @@ func TestWrapCheckoutServiceDepositAnd3DSLeaseRelease(t *testing.T) {
 
 	store := transport.NewMemoryCheckoutSessionStore(16, 10*time.Minute, func() time.Time { return now })
 	wrapped, err := ap2bridge.WrapCheckoutService(svc, ap2bridge.CheckoutMiddlewareConfig{
-		MerchantSigner:       f.merchantPriv,
-		MerchantKeyID:        "merch-1",
-		ExpectedMerchantID:   f.merchantID,
-		CheckoutSessionStore: store,
+		MerchantSigner:                f.merchantPriv,
+		MerchantKeyID:                 "merch-1",
+		ExpectedMerchantID:            f.merchantID,
+		ExpectedAudience:              f.merchantID,
+		CheckoutSessionStore:          store,
+		VerifyPaymentMandateInProcess: true,
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return f.userJWK, f.agentJWK, nil
 		},
-		VerifyOptions: verify.VerifyOptions{Clock: func() time.Time { return now }},
+		VerifyOptions: verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 	})
 	if err != nil {
 		t.Fatalf("WrapCheckoutService: %v", err)
@@ -418,7 +441,6 @@ func TestWrapCheckoutServiceDepositAnd3DSLeaseRelease(t *testing.T) {
 		t.Fatalf("CreateCheckout: %v", err)
 	}
 
-	// Verify session store recorded BOTH full commitment (8000) and deposit authorized amount (2000).
 	rec, found, err := store.Get(ctx, transport.SessionKey{MerchantID: f.merchantID, CheckoutID: created.ID})
 	if err != nil || !found {
 		t.Fatalf("store.Get = (%+v, %v, %v)", rec, found, err)
@@ -427,31 +449,21 @@ func TestWrapCheckoutServiceDepositAnd3DSLeaseRelease(t *testing.T) {
 		t.Fatalf("unexpected session record amounts: total=%d auth=%d mode=%q", rec.TotalAmount, rec.AuthorizedAmount, rec.PaymentMode)
 	}
 
-	digest, err := ap2bridge.CheckoutDigest(created.WireJSON())
-	if err != nil {
-		t.Fatalf("CheckoutDigest: %v", err)
-	}
-	req := f.buildClosedCompletionForDigest(t, created.ID, digest, "jti_cc_mw_dep", "jti_cp_mw_dep", 2000, nbf, exp)
+	req := f.buildClosedCompletionForCheckout(t, created, "jti_cc_mw_dep", "jti_cp_mw_dep", 2000, nbf, exp)
 	req.Instruments = []schema.PaymentInstrument{
 		{ID: "i1", HandlerID: "card", Type: "card", Token: "tok_a", Amount: &schema.Money{Amount: 1200, Currency: "USD"}, ScheduleID: "sched_dep_mw"},
 		{ID: "i2", HandlerID: "gpay", Type: payment.HandlerGooglePay, Token: "tok_b", Amount: &schema.Money{Amount: 800, Currency: "USD"}, ScheduleID: "sched_dep_mw"},
 	}
 
-	// Turn 1: service returns requires_escalation (3DS2 challenge); lease must be released and session preserved!
-	esc, err := wrapped.CompleteCheckout(ctx, created.ID, req)
-	if err != nil || esc.Status != "requires_escalation" {
-		t.Fatalf("CompleteCheckout(3DS challenge) = (%+v, %v)", esc, err)
+	// Turn 1: service returns incomplete; lease must be released and session preserved!
+	inc, err := wrapped.CompleteCheckout(ctx, created.ID, req)
+	if err != nil || inc.Status != "incomplete" {
+		t.Fatalf("CompleteCheckout(incomplete) = (%+v, %v)", inc, err)
 	}
 
-	// Turn 2: retry with authentication_result using the SAME mandate JTI succeeds (not burned on 3DS challenge!).
-	if err := payment.AttachAuthenticationResult(req, payment.AuthenticationResult{
-		Status: "authenticated",
-		ECI:    "05",
-	}); err != nil {
-		t.Fatalf("AttachAuthenticationResult: %v", err)
-	}
+	// Turn 2: retry using the SAME mandate JTI succeeds (not burned on incomplete attempt!).
 	done, err := wrapped.CompleteCheckout(ctx, created.ID, req)
 	if err != nil || done.Status != "completed" {
-		t.Fatalf("CompleteCheckout(authenticated retry) = (%+v, %v)", done, err)
+		t.Fatalf("CompleteCheckout(retry) = (%+v, %v)", done, err)
 	}
 }

@@ -203,14 +203,14 @@ func run(ctx context.Context) error {
 		TenantID:             merchantID,
 		CheckoutSessionStore: sessionStore,
 		RedemptionStore:      redemptionGuard,
-		VerifyOptions: verify.VerifyOptions{
+		VerifyOptions: verify.ChainVerifyOptions{
 			Observer: ap2Obs,
 		},
 		Telemetry: ucpHook,
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return userJWK, nil, nil
 		},
-		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *verify.VerifiedSummary) (string, string, error) {
+		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *ap2bridge.VerifiedSummary) (string, string, error) {
 			return issueProxyReceipts(proxySigner, procPriv, merchantID, rawCompleted, summary)
 		},
 	}
@@ -457,6 +457,13 @@ func defaultGatewayProfile(baseURL string) *discovery.Profile {
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
 					Extends: []string{schema.CapabilityCheckoutID},
+					Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`),
+				}},
+				schema.PaymentAuthenticationExtensionID: {{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/payment/extensions/authentication/",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/payment_authentication.schema.json",
+					Extends: []string{schema.CapabilityCheckoutID},
 				}},
 			},
 			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
@@ -469,7 +476,7 @@ func issueProxyReceipts(
 	procKey ed25519.PrivateKey,
 	merchantID string,
 	rawCompleted []byte,
-	summary *verify.VerifiedSummary,
+	summary *ap2bridge.VerifiedSummary,
 ) (string, string, error) {
 	var completed schema.Checkout
 	if err := json.Unmarshal(rawCompleted, &completed); err != nil {
@@ -482,26 +489,27 @@ func issueProxyReceipts(
 	issuedAt := time.Now().UTC().Unix()
 
 	signedChkRcpt, err := receipt.SignCheckoutReceipt(merchantSigner, receipt.CheckoutReceipt{
-		ReceiptID:           "rcpt_chk_" + orderID,
-		OrderID:             orderID,
-		MerchantID:          merchantID,
-		CheckoutMandateHash: summary.CheckoutMandateHash,
-		Total:               summary.Total,
-		IssuedAt:            issuedAt,
+		Status:    receipt.StatusSuccess,
+		ISS:       merchantID,
+		IAT:       issuedAt,
+		Reference: summary.ClosedCheckoutReference,
+		OrderID:   orderID,
 	}, receipt.WithKeyID(proxySigningKeyID))
 	if err != nil {
 		return "", "", fmt.Errorf("signing CheckoutReceipt: %w", err)
 	}
 
+	if summary.ClosedPaymentReference == "" {
+		return signedChkRcpt, "", nil
+	}
 	signedPayRcpt, err := receipt.SignPaymentReceipt(procKey, receipt.PaymentReceipt{
-		ReceiptID:           "rcpt_pay_" + orderID,
-		TransactionID:       "txn_" + orderID,
-		ProcessorID:         proxyProcessorID,
-		PaymentMandateHash:  summary.PaymentMandateHash,
-		CheckoutReceiptHash: receipt.DigestReceipt(signedChkRcpt),
-		Amount:              summary.Amount,
-		Status:              receipt.StatusCaptured,
-		IssuedAt:            issuedAt,
+		Status:                receipt.StatusSuccess,
+		ISS:                   proxyProcessorID,
+		IAT:                   issuedAt,
+		Reference:             summary.ClosedPaymentReference,
+		PaymentID:             "pay_" + orderID,
+		PSPConfirmationID:     "psp_" + orderID,
+		NetworkConfirmationID: "net_" + orderID,
 	}, receipt.WithKeyID(proxyProcessorKeyID))
 	if err != nil {
 		return "", "", fmt.Errorf("signing PaymentReceipt: %w", err)

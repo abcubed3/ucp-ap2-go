@@ -244,6 +244,7 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, identity.ErrInsufficientScope):
 		return http.StatusForbidden
 	case errors.Is(err, ErrUnauthorized),
+		errors.Is(err, negotiate.ErrAgentMissingKey),
 		errors.Is(err, identity.ErrInvalidToken),
 		errors.Is(err, signing.ErrMissingSignature),
 		errors.Is(err, signing.ErrInvalidSignature),

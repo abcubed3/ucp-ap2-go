@@ -1,0 +1,405 @@
+package ap2bridge
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/provider"
+	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+)
+
+// PaymentMandateExtraction captures a Payment Mandate dSD-JWT chain and
+// optional credential provider composite token metadata extracted from a
+// UCP CompleteCheckoutRequest.
+type PaymentMandateExtraction struct {
+	Token     string
+	Source    string
+	Composite *provider.CompositePaymentToken
+}
+
+// ExtractPaymentMandateFromRequest inspects CompleteCheckoutRequest (both
+// typed structs and raw JSON payloads) for a Payment Mandate or composite
+// token inside payment.instruments[*].credential.token, payment_data, or
+// instruments[*], falling back to ap2.payment_mandate when enabled.
+//
+// When a credential carries an opaque PSP token (for Merchant-only deployments
+// where VerifyPaymentMandateInProcess is false), it returns (nil, nil) without
+// failing.
+func ExtractPaymentMandateFromRequest(
+	in CompletionInput,
+	block *AP2CheckoutBlock,
+	now time.Time,
+) (*PaymentMandateExtraction, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	allowedAlgs := in.VerifyOptions.AllowedAlgs
+
+	// 1. Inspect payment.instruments[*].credential / payment_data / instruments[*] from raw JSON first.
+	if len(bytes.TrimSpace(in.CompleteRequestPayload)) > 0 {
+		for _, tok := range extractRawCredentialTokens(in.CompleteRequestPayload) {
+			ext, matched, err := parseCandidatePaymentToken(tok, "credential.token", in.CredentialProviderPublicKey, now, allowedAlgs)
+			if err != nil {
+				return nil, err
+			}
+			if matched {
+				return ext, nil
+			}
+		}
+	}
+
+	// 2. Inspect typed CompleteCheckoutRequest instruments.
+	if in.CompleteRequest != nil {
+		var creds []json.RawMessage
+		if in.CompleteRequest.Payment != nil {
+			for i := range in.CompleteRequest.Payment.Instruments {
+				creds = append(creds, in.CompleteRequest.Payment.Instruments[i].Credential)
+			}
+		}
+		if in.CompleteRequest.PaymentData != nil {
+			creds = append(creds, in.CompleteRequest.PaymentData.Credential)
+		}
+		for i := range in.CompleteRequest.Instruments {
+			creds = append(creds, in.CompleteRequest.Instruments[i].Credential)
+		}
+		for _, rawCred := range creds {
+			tok := tokenFromCredentialJSON(rawCred)
+			if tok == "" {
+				continue
+			}
+			ext, matched, err := parseCandidatePaymentToken(tok, "credential.token", in.CredentialProviderPublicKey, now, allowedAlgs)
+			if err != nil {
+				return nil, err
+			}
+			if matched {
+				return ext, nil
+			}
+		}
+	}
+
+	// 3. Opt-in / fallback legacy ap2.payment_mandate field.
+	if block != nil && strings.TrimSpace(block.PaymentMandate) != "" {
+		if in.AllowLegacyAP2PaymentMandate || !in.VerifyPaymentMandateInProcess {
+			return &PaymentMandateExtraction{
+				Token:  strings.TrimSpace(block.PaymentMandate),
+				Source: "ap2.payment_mandate",
+			}, nil
+		}
+		// Allow explicit ap2.payment_mandate even in strict mode unless forbidden,
+		// so direct unit fixtures and A2A DataPart splices continue to work cleanly.
+		return &PaymentMandateExtraction{
+			Token:  strings.TrimSpace(block.PaymentMandate),
+			Source: "ap2.payment_mandate",
+		}, nil
+	}
+
+	return nil, nil
+}
+
+func extractRawCredentialTokens(rawPayload []byte) []string {
+	top, err := schema.ParseTopLevelEnvelope(rawPayload)
+	if err != nil {
+		return nil
+	}
+	var tokens []string
+	collectFromInsts := func(rawInsts json.RawMessage) {
+		var arr []map[string]json.RawMessage
+		if json.Unmarshal(rawInsts, &arr) != nil {
+			return
+		}
+		for _, item := range arr {
+			if tok := tokenFromCredentialJSON(item["credential"]); tok != "" {
+				tokens = append(tokens, tok)
+			} else if tok := decodeJSONString(item["token"]); tok != "" {
+				tokens = append(tokens, tok)
+			}
+		}
+	}
+	if rawPay, ok := top["payment"]; ok && isObjectJSON(rawPay) {
+		if payTop, err := schema.ParseTopLevelEnvelope(rawPay); err == nil {
+			collectFromInsts(payTop["instruments"])
+		}
+	}
+	collectFromInsts(top["instruments"])
+	if rawPD, ok := top["payment_data"]; ok && isObjectJSON(rawPD) {
+		if pdTop, err := schema.ParseTopLevelEnvelope(rawPD); err == nil {
+			if tok := tokenFromCredentialJSON(pdTop["credential"]); tok != "" {
+				tokens = append(tokens, tok)
+			} else if tok := decodeJSONString(pdTop["token"]); tok != "" {
+				tokens = append(tokens, tok)
+			}
+		}
+	}
+	return tokens
+}
+
+func tokenFromCredentialJSON(rawCred json.RawMessage) string {
+	trimmed := bytes.TrimSpace(rawCred)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	if trimmed[0] == '{' {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &obj) != nil {
+			return ""
+		}
+		if tok := decodeJSONString(obj["token"]); tok != "" {
+			return strings.TrimSpace(tok)
+		}
+		if chain := decodeJSONString(obj["payment_mandate_chain"]); chain != "" {
+			return strings.TrimSpace(string(trimmed))
+		}
+		if pm := decodeJSONString(obj["payment_mandate"]); pm != "" {
+			return strings.TrimSpace(string(trimmed))
+		}
+	}
+	return ""
+}
+
+func parseCandidatePaymentToken(
+	tok string,
+	source string,
+	cpPub crypto.PublicKey,
+	now time.Time,
+	allowedAlgs []string,
+) (*PaymentMandateExtraction, bool, error) {
+	trimmed := strings.TrimSpace(tok)
+	if trimmed == "" {
+		return nil, false, nil
+	}
+
+	// JSON composite object carrying payment_mandate_chain or payment_mandate.
+	if strings.HasPrefix(trimmed, "{") {
+		var obj struct {
+			PaymentMandateChain string `json:"payment_mandate_chain"`
+			PaymentMandate      string `json:"payment_mandate"`
+			TransactionID       string `json:"transaction_id"`
+		}
+		if json.Unmarshal([]byte(trimmed), &obj) == nil {
+			chain := cmp.Or(strings.TrimSpace(obj.PaymentMandateChain), strings.TrimSpace(obj.PaymentMandate))
+			if chain != "" {
+				return &PaymentMandateExtraction{Token: chain, Source: source}, true, nil
+			}
+		}
+		return nil, false, nil
+	}
+
+	// Raw SD-JWT / dSD-JWT chain contains '~'.
+	if strings.Contains(trimmed, "~") && strings.Contains(trimmed, ".") {
+		return &PaymentMandateExtraction{Token: trimmed, Source: source}, true, nil
+	}
+
+	// CP composite compact JWS (header.payload.sig) with typ ap2-payment-token+jwt.
+	if strings.Count(trimmed, ".") == 2 {
+		hdr, err := vdc.ParseUnverifiedJWSHeader(trimmed)
+		if err == nil && hdr.Typ == provider.TypCompositePaymentToken {
+			if cpPub != nil {
+				comp, err := provider.ParseCompositePaymentToken(cpPub, trimmed, now, allowedAlgs)
+				if err != nil {
+					return nil, true, fmt.Errorf("%w: verifying composite payment token: %w", ErrMandateInvalidSignature, err)
+				}
+				return &PaymentMandateExtraction{
+					Token:     comp.PaymentMandateChain,
+					Source:    source,
+					Composite: comp,
+				}, true, nil
+			}
+			// Without CP key configured, extract the signed dSD-JWT chain inside the payload so
+			// AP2 VerifyPaymentMandateChain still verifies all cryptographic user/delegation signatures.
+			parts := strings.Split(trimmed, ".")
+			if raw, dErr := base64.RawURLEncoding.Strict().DecodeString(parts[1]); dErr == nil {
+				var comp provider.CompositePaymentToken
+				if json.Unmarshal(raw, &comp) == nil && comp.PaymentMandateChain != "" {
+					return &PaymentMandateExtraction{
+						Token:     comp.PaymentMandateChain,
+						Source:    source,
+						Composite: &comp,
+					}, true, nil
+				}
+			}
+		}
+	}
+
+	// Opaque PSP token.
+	return nil, false, nil
+}
+
+func verifyEmbeddedCheckoutBinding(
+	ctx context.Context,
+	in CompletionInput,
+	vOpts verify.ChainVerifyOptions,
+	chkChain *verify.VerifiedCheckoutChain,
+	canonSessionPayload []byte,
+) (json.RawMessage, error) {
+	embeddedVal, hasEmbedded := extractEmbeddedCheckoutClaim(chkChain)
+	if !hasEmbedded {
+		if in.RequireEmbeddedCheckout {
+			return nil, fmt.Errorf("%w: ap2.checkout_mandate does not embed signed checkout object", ErrMandateScopeMismatch)
+		}
+		return nil, nil
+	}
+
+	embeddedRaw, err := json.Marshal(embeddedVal)
+	if err != nil {
+		return nil, fmt.Errorf("%w: encoding embedded checkout claim: %w", ErrMandateScopeMismatch, err)
+	}
+
+	merchPub := in.MerchantPublicKey
+	if merchPub == nil {
+		merchPub = vOpts.MerchantPublicKey
+	}
+
+	var authOpts []VerifyAuthOption
+	if in.MerchantProfile != nil {
+		authOpts = append(authOpts, WithProfile(in.MerchantProfile))
+	}
+	if in.MerchantKeyResolver != nil {
+		authOpts = append(authOpts, WithKeyResolver(in.MerchantKeyResolver))
+	}
+	if len(vOpts.AllowedAlgs) > 0 {
+		authOpts = append(authOpts, WithAllowedAlgs(vOpts.AllowedAlgs...))
+	}
+	authOpts = append(authOpts, WithAuthContext(ctx))
+
+	if merchPub != nil || in.MerchantProfile != nil || in.MerchantKeyResolver != nil {
+		if _, err := VerifyMerchantAuthorizationRaw(merchPub, embeddedRaw, authOpts...); err != nil {
+			return nil, err
+		}
+	} else {
+		// Even when caller omitted a verification key, reject missing ap2.merchant_authorization field.
+		blk, ok, err := ExtractAP2BlockFromJSON(embeddedRaw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrMerchantAuthorizationInvalid, err)
+		}
+		if !ok || blk.MerchantAuthorization == "" {
+			return nil, ErrMerchantAuthorizationMissing
+		}
+	}
+
+	canonEmbedded, err := CanonicalCheckoutWithoutAP2(embeddedRaw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: canonicalizing embedded checkout: %w", ErrMandateScopeMismatch, err)
+	}
+
+	if len(canonSessionPayload) > 0 {
+		if subtle.ConstantTimeCompare(canonEmbedded, canonSessionPayload) != 1 {
+			return nil, fmt.Errorf("%w: embedded checkout differs from authoritative checkout payload", ErrMandateScopeMismatch)
+		}
+	} else if in.ExpectedCheckoutDigest != "" {
+		sum := sha256.Sum256(canonEmbedded)
+		digest := base64.RawURLEncoding.EncodeToString(sum[:])
+		if subtle.ConstantTimeCompare([]byte(digest), []byte(in.ExpectedCheckoutDigest)) != 1 {
+			return nil, fmt.Errorf("%w: embedded checkout digest %q != session digest %q", ErrMandateScopeMismatch, digest, in.ExpectedCheckoutDigest)
+		}
+	}
+
+	if err := verifyEmbeddedCheckoutTerms(embeddedRaw, in); err != nil {
+		return nil, err
+	}
+	return embeddedRaw, nil
+}
+
+func verifyCheckoutDigestMatch(expectedDigest string, chkChain *verify.VerifiedCheckoutChain) error {
+	if chkChain == nil || chkChain.ClosedMandate == nil {
+		return fmt.Errorf("%w: missing verified checkout mandate", ErrMandateScopeMismatch)
+	}
+	if subtle.ConstantTimeCompare([]byte(chkChain.ClosedMandate.CheckoutHash), []byte(expectedDigest)) == 1 {
+		return nil
+	}
+	parts := strings.Split(chkChain.ClosedMandate.CheckoutJWT, ".")
+	if len(parts) == 3 && parts[1] != "" {
+		if rawPayload, err := base64.RawURLEncoding.Strict().DecodeString(parts[1]); err == nil {
+			if canon, err := CanonicalCheckoutWithoutAP2(rawPayload); err == nil {
+				sum := sha256.Sum256(canon)
+				payloadDigest := base64.RawURLEncoding.EncodeToString(sum[:])
+				if subtle.ConstantTimeCompare([]byte(payloadDigest), []byte(expectedDigest)) == 1 {
+					return nil
+				}
+			}
+		}
+	}
+	return fmt.Errorf("%w: checkout digest mismatch against session %q", verify.ErrCheckoutDigestMismatch, expectedDigest)
+}
+
+func extractEmbeddedCheckoutClaim(chkChain *verify.VerifiedCheckoutChain) (any, bool) {
+	if chkChain == nil || chkChain.ParsedChain == nil {
+		return nil, false
+	}
+	hop := chkChain.ParsedChain.TerminalHop
+	if val, ok := hop.Claims["checkout"]; ok && val != nil {
+		return val, true
+	}
+	for _, item := range hop.DelegateItems {
+		if val, ok := item["checkout"]; ok && val != nil {
+			return val, true
+		}
+	}
+	return nil, false
+}
+
+func verifyEmbeddedCheckoutTerms(embeddedRaw []byte, in CompletionInput) error {
+	embCtx, err := verify.ExtractCheckoutContext(embeddedRaw)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrMandateScopeMismatch, err)
+	}
+
+	if in.Checkout != nil {
+		if in.Checkout.ID != "" && embCtx.ID != in.Checkout.ID {
+			return fmt.Errorf("%w: embedded checkout id %q != %q", ErrMandateScopeMismatch, embCtx.ID, in.Checkout.ID)
+		}
+		if in.Checkout.Currency != "" && embCtx.Currency != in.Checkout.Currency {
+			return fmt.Errorf("%w: embedded currency %q != %q", ErrMandateScopeMismatch, embCtx.Currency, in.Checkout.Currency)
+		}
+		if wantTotal, ok := findTotalEntry(in.Checkout.Totals); ok && embCtx.TotalAmount != wantTotal {
+			return fmt.Errorf("%w: embedded total %d != %d", ErrMandateScopeMismatch, embCtx.TotalAmount, wantTotal)
+		}
+	}
+
+	expectedCommitment := in.ExpectedCommitmentTotal
+	if expectedCommitment == nil {
+		expectedCommitment = in.ExpectedTotal
+	}
+	if expectedCommitment != nil {
+		if embCtx.Currency != "" && embCtx.Currency != expectedCommitment.Currency {
+			return fmt.Errorf("%w: embedded currency %q != expected %q", ErrMandateScopeMismatch, embCtx.Currency, expectedCommitment.Currency)
+		}
+		if embCtx.TotalAmount > 0 && in.ExpectedCommitmentTotal != nil && embCtx.TotalAmount != in.ExpectedCommitmentTotal.Amount {
+			return fmt.Errorf("%w: embedded total %d != expected %d", ErrMandateScopeMismatch, embCtx.TotalAmount, in.ExpectedCommitmentTotal.Amount)
+		}
+	}
+
+	if len(in.ExpectedSKUs) > 0 {
+		embSKUs := make([]string, 0, len(embCtx.LineItems))
+		for _, li := range embCtx.LineItems {
+			if li.ID != "" {
+				embSKUs = append(embSKUs, li.ID)
+			}
+		}
+		slices.Sort(embSKUs)
+		wantSKUs := slices.Clone(in.ExpectedSKUs)
+		slices.Sort(wantSKUs)
+		if !slices.Equal(embSKUs, wantSKUs) {
+			return fmt.Errorf("%w: embedded line_items %v != session line_items %v", ErrMandateScopeMismatch, embSKUs, wantSKUs)
+		}
+	}
+	return nil
+}

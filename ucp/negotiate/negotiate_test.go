@@ -2,6 +2,7 @@ package negotiate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"testing"
@@ -119,6 +120,14 @@ func TestAP2SessionSecurityLock(t *testing.T) {
 		schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion}},
 		schema.AP2MandateExtensionID: {{Version: schema.SpecVersion}},
 	})
+	agentWithAP2.Keys = []discovery.SigningKey{{
+		Kty: "EC",
+		Crv: "P-256",
+		Kid: "agent_k1",
+		Use: "sig",
+		X:   "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+		Y:   "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+	}}
 	agentWithoutAP2 := makeProfile(map[string][]discovery.CapabilityEntry{
 		schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
 	})
@@ -316,5 +325,90 @@ func TestEnforceSessionLockStrict(t *testing.T) {
 	// Known prior AP2-locked state allows continuing with AP2.
 	if err := EnforceSessionLockStrict(ap2Sess, true, ap2Sess); err != nil {
 		t.Fatalf("EnforceSessionLockStrict(ap2, true, ap2) err = %v", err)
+	}
+}
+
+func TestAP2VPFormatsAndAgentMissingKey(t *testing.T) {
+	key := discovery.SigningKey{
+		Kty: "EC",
+		Crv: "P-256",
+		Kid: "k1",
+		Use: "sig",
+		X:   "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+		Y:   "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+	}
+	merchant := makeProfile(map[string][]discovery.CapabilityEntry{
+		schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
+		schema.AP2MandateExtensionID: {{
+			Version: schema.SpecVersion,
+			Extends: []string{schema.CapabilityCheckoutID},
+			Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{},"ldp_vc":{}}}`),
+		}},
+	})
+
+	// 1. Overlapping vp_formats_supported intersects to shared dc+sd-jwt only.
+	agentOverlap := makeProfile(map[string][]discovery.CapabilityEntry{
+		schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
+		schema.AP2MandateExtensionID: {{
+			Version: schema.SpecVersion,
+			Extends: []string{schema.CapabilityCheckoutID},
+			Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{},"jwt_vc_json":{}}}`),
+		}},
+	})
+	agentOverlap.Keys = []discovery.SigningKey{key}
+
+	sess, err := Intersect(merchant, agentOverlap)
+	if err != nil {
+		t.Fatalf("Intersect(overlap): %v", err)
+	}
+	if !sess.AP2Locked || !sess.HasCapability(schema.AP2MandateExtensionID) {
+		t.Fatalf("expected AP2 capability active on overlap: %+v", sess)
+	}
+	parsedCfg, err := ParseAP2MandateCapabilityConfig(sess.CapabilityMap[schema.AP2MandateExtensionID].Config)
+	if err != nil {
+		t.Fatalf("ParseAP2MandateCapabilityConfig: %v", err)
+	}
+	if _, ok := parsedCfg.VPFormatsSupported[VPFormatDCSDJWT]; !ok || len(parsedCfg.VPFormatsSupported) != 1 {
+		t.Fatalf("intersected vp_formats_supported = %+v, want only %s", parsedCfg.VPFormatsSupported, VPFormatDCSDJWT)
+	}
+
+	// 2. Disjoint vp_formats_supported excludes ap2_mandate and triggers lock violation if session was locked.
+	agentDisjoint := makeProfile(map[string][]discovery.CapabilityEntry{
+		schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
+		schema.AP2MandateExtensionID: {{
+			Version: schema.SpecVersion,
+			Extends: []string{schema.CapabilityCheckoutID},
+			Config:  json.RawMessage(`{"vp_formats_supported":{"jwt_vc_json":{}}}`),
+		}},
+	})
+	agentDisjoint.Keys = []discovery.SigningKey{key}
+
+	disjointSess, err := Intersect(merchant, agentDisjoint)
+	if err != nil {
+		t.Fatalf("Intersect(disjoint) err = %v", err)
+	}
+	if disjointSess.HasCapability(schema.AP2MandateExtensionID) || disjointSess.AP2Locked {
+		t.Fatalf("expected AP2 to be excluded on disjoint vp_formats_supported, got %+v", disjointSess)
+	}
+	if err := EnforceSessionLock(sess, disjointSess); !errors.Is(err, ErrAP2SessionLockViolation) {
+		t.Fatalf("EnforceSessionLock(disjoint after lock) err = %v, want ErrAP2SessionLockViolation", err)
+	}
+
+	// 3. Missing or non-sig agent keys[] returns ErrAgentMissingKey unless DPC x5c mode is enabled.
+	agentNoKeys := makeProfile(agentOverlap.UCP.Capabilities)
+	if _, err := Intersect(merchant, agentNoKeys); !errors.Is(err, ErrAgentMissingKey) {
+		t.Fatalf("Intersect(no keys) err = %v, want ErrAgentMissingKey", err)
+	}
+	agentEncKey := makeProfile(agentOverlap.UCP.Capabilities)
+	encKey := key
+	encKey.Use = "enc"
+	agentEncKey.Keys = []discovery.SigningKey{encKey}
+	if _, err := Intersect(merchant, agentEncKey); !errors.Is(err, ErrAgentMissingKey) {
+		t.Fatalf("Intersect(enc-only key) err = %v, want ErrAgentMissingKey", err)
+	}
+
+	dpcSess, err := IntersectMultiContext(t.Context(), []*discovery.Profile{merchant}, agentNoKeys, WithAllowDPCX5C(true))
+	if err != nil || !dpcSess.HasCapability(schema.AP2MandateExtensionID) {
+		t.Fatalf("IntersectMultiContext(WithAllowDPCX5C) = (%+v, %v)", dpcSess, err)
 	}
 }

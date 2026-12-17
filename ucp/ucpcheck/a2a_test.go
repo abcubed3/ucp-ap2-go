@@ -14,7 +14,6 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
@@ -61,35 +60,34 @@ func TestUCPCheckA2AAndAP2Interop(t *testing.T) {
 	srv, err = ucpcheck.NewServer(
 		ucpcheck.WithRequireSignatures(true),
 		ucpcheck.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{
+			VerifyPaymentMandateInProcess: true,
 			ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 				return userJWK, nil, nil
 			},
-			IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *verify.VerifiedSummary) (string, string, error) {
+			IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *ap2bridge.VerifiedSummary) (string, string, error) {
 				var chk schema.Checkout
 				if err := json.Unmarshal(rawCompleted, &chk); err != nil {
 					return "", "", err
 				}
 				now := time.Now().UTC().Unix()
 				cr, err := receipt.SignCheckoutReceipt(srv.SigningKey(), receipt.CheckoutReceipt{
-					ReceiptID:           "cr_" + chk.OrderID,
-					OrderID:             chk.OrderID,
-					CheckoutMandateHash: summary.CheckoutMandateHash,
-					MerchantID:          ucpcheck.DefaultBaseURL,
-					Total:               summary.Amount,
-					IssuedAt:            now,
+					Status:    receipt.StatusSuccess,
+					ISS:       ucpcheck.DefaultBaseURL,
+					IAT:       now,
+					Reference: summary.ClosedCheckoutReference,
+					OrderID:   chk.OrderID,
 				}, receipt.WithKeyID(srv.SigningKeyID()))
 				if err != nil {
 					return "", "", err
 				}
 				pr, err := receipt.SignPaymentReceipt(procPriv, receipt.PaymentReceipt{
-					ReceiptID:           "pr_" + chk.OrderID,
-					ProcessorID:         "proc.example",
-					PaymentMandateHash:  summary.PaymentMandateHash,
-					CheckoutReceiptHash: receipt.DigestReceipt(cr),
-					Amount:              summary.Amount,
-					Status:              receipt.StatusCaptured,
-					TransactionID:       "txn_" + chk.OrderID,
-					IssuedAt:            now,
+					Status:                receipt.StatusSuccess,
+					ISS:                   "proc.example",
+					IAT:                   now,
+					Reference:             summary.ClosedPaymentReference,
+					PaymentID:             "pay_" + chk.OrderID,
+					PSPConfirmationID:     "psp_" + chk.OrderID,
+					NetworkConfirmationID: "net_" + chk.OrderID,
 				}, receipt.WithKeyID("proc-k1"))
 				if err != nil {
 					return "", "", err
@@ -151,9 +149,9 @@ func TestUCPCheckA2AAndAP2Interop(t *testing.T) {
 		t.Fatalf("VerifyMerchantAuthorization: %v", err)
 	}
 
-	chkDigest, err := ap2bridge.CheckoutDigest(chk.WireJSON())
+	_, chkHash, err := ap2bridge.ReconstructCheckoutJWTFromMerchantAuth(chk.WireJSON(), vdc.HashAlgSHA256)
 	if err != nil {
-		t.Fatalf("CheckoutDigest: %v", err)
+		t.Fatalf("ReconstructCheckoutJWTFromMerchantAuth: %v", err)
 	}
 	var totalAmt int64
 	for _, tot := range chk.Totals {
@@ -162,45 +160,42 @@ func TestUCPCheckA2AAndAP2Interop(t *testing.T) {
 		}
 	}
 	now := time.Now().UTC()
-	ccToken, err := vdc.IssueClosedCheckoutMandate(userPriv, &mandate.ClosedCheckoutMandate{
-		MandateType:  mandate.TypeClosedCheckout,
-		MandateID:    "cc_ucpcheck_a2a_1",
-		CheckoutID:   chk.ID,
-		MerchantID:   ucpcheck.DefaultBaseURL,
-		CheckoutHash: chkDigest,
-		Total:        mandate.Money{AmountMinor: totalAmt, Currency: "USD"},
-		IssuedAt:     now.Unix(),
-		NotBefore:    now.Unix(),
-		ExpiresAt:    now.Add(15 * time.Minute).Unix(),
-	}, vdc.MandateIssueOptions{
-		KeyID:    "user-k1",
-		JTI:      "cc_ucpcheck_a2a_1",
-		Issuer:   "did:web:buyer.example",
-		Subject:  "usr_buyer",
-		Audience: ucpcheck.DefaultBaseURL,
+	ccToken, err := ap2bridge.MintUCPCheckoutMandate(ctx, ap2bridge.MintCheckoutMandateInput{
+		RawCheckout:       chk.WireJSON(),
+		MerchantPublicKey: srv.SigningPublicKey(),
+		HolderSigner:      userPriv,
+		HolderKeyID:       "user-k1",
+		Audience:          ucpcheck.DefaultBaseURL,
+		Nonce:             chk.ID,
+		IssuedAt:          now.Unix(),
+		ExpiresAt:         now.Add(15 * time.Minute).Unix(),
 	})
 	if err != nil {
-		t.Fatalf("IssueClosedCheckoutMandate: %v", err)
+		t.Fatalf("MintUCPCheckoutMandate: %v", err)
 	}
-	cpToken, err := vdc.IssueClosedPaymentMandate(userPriv, &mandate.ClosedPaymentMandate{
-		MandateType:         mandate.TypeClosedPayment,
-		MandateID:           "cp_ucpcheck_a2a_1",
-		MerchantID:          ucpcheck.DefaultBaseURL,
-		CheckoutMandateHash: vdc.DigestToken(ccToken),
-		Amount:              mandate.Money{AmountMinor: totalAmt, Currency: "USD"},
-		Instrument:          mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card", Token: "tok_visa_4242"},
-		IssuedAt:            now.Unix(),
-		NotBefore:           now.Unix(),
-		ExpiresAt:           now.Add(15 * time.Minute).Unix(),
-	}, vdc.MandateIssueOptions{
-		KeyID:    "user-k1",
-		JTI:      "cp_ucpcheck_a2a_1",
-		Issuer:   "did:web:buyer.example",
-		Subject:  "usr_buyer",
-		Audience: ucpcheck.DefaultBaseURL,
+	cp, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: ucpcheck.DefaultBaseURL, Name: "UCP Check Merchant"}).
+		PaymentAmount(mandate.Amount{Amount: totalAmt, Currency: "USD"}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("Build(PaymentMandate): %v", err)
+	}
+	cpToken, err := vdc.IssueDirectPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{
+		KeyID: "user-k1",
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			KeyID:        "user-k1",
+			Audience:     ucpcheck.DefaultBaseURL,
+			Nonce:        chk.ID,
+			IssuedAt:     now.Unix(),
+		},
 	})
 	if err != nil {
-		t.Fatalf("IssueClosedPaymentMandate: %v", err)
+		t.Fatalf("IssueDirectPaymentMandate: %v", err)
 	}
 
 	doneChk, doneTask, err := client.CompleteCheckoutWithMandates(
@@ -230,12 +225,14 @@ func TestUCPCheckA2AAndAP2Interop(t *testing.T) {
 	if err != nil || !ok || recBundle.CheckoutReceipt == "" || recBundle.PaymentReceipt == "" {
 		t.Fatalf("ExtractAP2ReceiptBundle = (%+v, %v, %v)", recBundle, ok, err)
 	}
+	chkRef, _ := receipt.MandateReference(ccToken)
+	payRef, _ := receipt.MandateReference(cpToken)
 	if _, err := ap2bridge.VerifyReceipts(ap2bridge.VerifyReceiptsInput{
 		Checkout:                    doneChk,
 		MerchantPublicKey:           srv.SigningPublicKey(),
 		ProcessorPublicKey:          &procPriv.PublicKey,
-		ExpectedCheckoutMandateHash: vdc.DigestToken(ccToken),
-		ExpectedPaymentMandateHash:  vdc.DigestToken(cpToken),
+		ExpectedCheckoutMandateHash: chkRef,
+		ExpectedPaymentMandateHash:  payRef,
 	}); err != nil {
 		t.Fatalf("VerifyReceipts: %v", err)
 	}

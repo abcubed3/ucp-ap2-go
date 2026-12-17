@@ -528,7 +528,7 @@ func validateKnownExtensions(ext map[string]json.RawMessage) error {
 			if trimmed[0] != '{' {
 				errs = append(errs, fmt.Errorf("%s: expected JSON object", PaymentAuthenticationExtensionID))
 			} else {
-				var ar PaymentAuthenticationResult
+				var ar PaymentAuthenticationExtension
 				if err := json.Unmarshal(trimmed, &ar); err != nil {
 					errs = append(errs, fmt.Errorf("%s: %w", PaymentAuthenticationExtensionID, err))
 				} else if err := ar.Validate(); err != nil {

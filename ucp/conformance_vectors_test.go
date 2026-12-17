@@ -3,7 +3,11 @@ package ucp_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,16 +18,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
+	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/ucp"
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/embedded"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy"
+	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
 )
 
 func loadVectorFile(t *testing.T, name string, dst any) {
@@ -535,4 +545,318 @@ func assertEqualJSON(t *testing.T, label string, got, want json.RawMessage) {
 	if !bytes.Equal(gb, wb) {
 		t.Fatalf("%s mismatch:\ngot:  %s\nwant: %s", label, gb, wb)
 	}
+}
+
+type ap2PaymentAuthVectorsDoc struct {
+	SpecVersion        string          `json:"spec_version"`
+	UpstreamAP2Commit  string          `json:"upstream_ap2_commit"`
+	DiscoveryProfile   json.RawMessage `json:"discovery_profile"`
+	PaymentAuthResps   []struct {
+		Name       string          `json:"name"`
+		Version    string          `json:"version"`
+		Extensions []string        `json:"extensions"`
+		Payload    json.RawMessage `json:"payload"`
+	} `json:"payment_auth_responses"`
+	DirectionalRejections []struct {
+		Name       string          `json:"name"`
+		Version    string          `json:"version"`
+		Op         string          `json:"op"`
+		Extensions []string        `json:"extensions"`
+		Payload    json.RawMessage `json:"payload"`
+	} `json:"directional_rejections"`
+	EmbeddedActionFrames struct {
+		ActionReadyRequest       string `json:"action_ready_request"`
+		ActionReadyResponse      string `json:"action_ready_response"`
+		ActionDoneRequest        string `json:"action_done_request"`
+		ActionDoneResponse       string `json:"action_done_response"`
+		ActionErrorFailedRequest string `json:"action_error_failed_request"`
+		ActionErrorCustomRequest string `json:"action_error_custom_request"`
+	} `json:"embedded_action_frames"`
+}
+
+func TestConformanceVectors(t *testing.T) {
+	t.Parallel()
+
+	var doc ap2PaymentAuthVectorsDoc
+	loadVectorFile(t, "ap2_payment_auth_vectors.json", &doc)
+
+	if doc.SpecVersion != ucp.SpecVersion {
+		t.Fatalf("spec_version = %q, want %q", doc.SpecVersion, ucp.SpecVersion)
+	}
+	if doc.UpstreamAP2Commit == "" {
+		t.Fatal("upstream_ap2_commit must be documented")
+	}
+
+	reg := spec.NewRegistry(spec.WithIncludeDraft(true))
+
+	t.Run("discovery_profile_vp_formats_supported", func(t *testing.T) {
+		t.Parallel()
+		if err := reg.ValidateWirePayload(spec.BuiltinVersion20260825, "profile.schema.json", doc.DiscoveryProfile); err != nil {
+			t.Fatalf("ValidateWirePayload(profile): %v", err)
+		}
+		var prof discovery.Profile
+		if err := json.Unmarshal(doc.DiscoveryProfile, &prof); err != nil {
+			t.Fatalf("Unmarshal(profile): %v", err)
+		}
+		entries := prof.UCP.Capabilities[schema.AP2MandateExtensionID]
+		if len(entries) == 0 || !bytes.Contains(entries[0].Config, []byte(`"vp_formats_supported"`)) || !bytes.Contains(entries[0].Config, []byte(`"dc+sd-jwt"`)) {
+			t.Fatalf("expected dev.ucp.common.payment.ap2_mandate to advertise vp_formats_supported dc+sd-jwt: %+v", entries)
+		}
+	})
+
+	t.Run("payment_auth_responses_and_directional_rejections", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range doc.PaymentAuthResps {
+			if err := reg.ValidateSessionOperationResponse(tc.Version, "complete_checkout", tc.Extensions, tc.Payload); err != nil {
+				t.Fatalf("ValidateSessionOperationResponse(%s): %v", tc.Name, err)
+			}
+			var chk schema.Checkout
+			if err := json.Unmarshal(tc.Payload, &chk); err != nil {
+				t.Fatalf("Unmarshal(%s): %v", tc.Name, err)
+			}
+			if len(chk.Actions) == 0 {
+				t.Fatalf("%s expected populated Actions map", tc.Name)
+			}
+		}
+		for _, tc := range doc.DirectionalRejections {
+			if err := reg.ValidateSessionOperationRequest(tc.Version, tc.Op, tc.Extensions, tc.Payload); err == nil {
+				t.Fatalf("expected directional rejection for %s (%s %s), got nil", tc.Name, tc.Version, tc.Op)
+			}
+		}
+	})
+
+	t.Run("ap2_seven_normative_error_codes", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			code       string
+			err        error
+			wantStatus int
+		}{
+			{ap2bridge.CodeMandateRequired, ap2bridge.ErrMandateRequired, http.StatusBadRequest},
+			{ap2bridge.CodeAgentMissingKey, negotiate.ErrAgentMissingKey, http.StatusUnauthorized},
+			{ap2bridge.CodeMandateInvalidSignature, vdc.ErrSignatureInvalid, http.StatusUnauthorized},
+			{ap2bridge.CodeMandateExpired, vdc.ErrExpired, http.StatusUnauthorized},
+			{ap2bridge.CodeMandateScopeMismatch, ap2bridge.ErrMandateScopeMismatch, http.StatusUnprocessableEntity},
+			{ap2bridge.CodeMerchantAuthorizationInvalid, ap2bridge.ErrMerchantAuthorizationInvalid, http.StatusUnauthorized},
+			{ap2bridge.CodeMerchantAuthorizationMissing, ap2bridge.ErrMerchantAuthorizationMissing, http.StatusBadRequest},
+		}
+		for _, tc := range cases {
+			mapped := ap2bridge.MapVerificationError(tc.err)
+			if gotStatus := transport.HTTPStatusForError(mapped); gotStatus != tc.wantStatus {
+				t.Fatalf("%s HTTP status = %d, want %d", tc.code, gotStatus, tc.wantStatus)
+			}
+			var se *transport.StatusError
+			if !errors.As(mapped, &se) || se.Code != tc.code {
+				t.Fatalf("%s mapped StatusError = %+v, want code %q", tc.code, se, tc.code)
+			}
+		}
+	})
+
+	t.Run("ap2_nested_checkout_merchant_auth_and_rejection_receipt", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+		merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		procPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Sign merchant_authorization detached JWS over JCS excluding "ap2".
+		checkoutObj := &schema.Checkout{
+			ID:       "chk_ap2_conformance_1",
+			Status:   "ready_for_complete",
+			Currency: "USD",
+			LineItems: []schema.LineItem{{
+				ID:       "li_1",
+				Item:     schema.ItemRef{ID: "sku_1", Title: "Coffee Beans", Price: 2500},
+				Quantity: 1,
+				Totals:   []schema.Total{{Type: "total", Amount: 2500}},
+			}},
+			Totals: []schema.Total{{Type: "total", Amount: 2500}},
+		}
+		_, err = ap2bridge.SignCheckout(merchPriv, checkoutObj, ap2bridge.WithKeyID("merch-1"))
+		if err != nil {
+			t.Fatalf("SignCheckout: %v", err)
+		}
+		if _, err := ap2bridge.VerifyMerchantAuthorization(&merchPriv.PublicKey, checkoutObj); err != nil {
+			t.Fatalf("VerifyMerchantAuthorization: %v", err)
+		}
+
+		// Prepare signed Checkout response including merchant_authorization to embed in CheckoutJWT.
+		nestedMap := map[string]any{}
+		_ = json.Unmarshal(checkoutObj.WireJSON(), &nestedMap)
+		chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, nestedMap, vdc.CheckoutJWTConfig{KeyID: "merch-1"})
+		if err != nil {
+			t.Fatalf("SignCheckoutJWT: %v", err)
+		}
+		closedChk, err := mandate.NewCheckoutMandateBuilder().
+			CheckoutJWT(chkJWT).
+			CheckoutHash(chkHash).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(15 * time.Minute).Unix()).
+			Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		chkToken, err := vdc.IssueDirectCheckoutMandate(userPriv, closedChk, vdc.MandateIssueOptions{KeyID: "user-1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		closedPay, err := mandate.NewPaymentMandateBuilder().
+			TransactionID(chkHash).
+			Payee(mandate.Merchant{ID: "merch_1", Name: "Vector Store"}).
+			PaymentAmount(mandate.Amount{Currency: "USD", Amount: 2500}).
+			PaymentInstrument(mandate.PaymentInstrument{ID: "pm_card_4242", Type: "card"}).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(15 * time.Minute).Unix()).
+			Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		payToken, err := vdc.IssueDirectPaymentMandate(userPriv, closedPay, vdc.MandateIssueOptions{KeyID: "user-1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Validate complete_checkout request and response payloads against session schema.
+		reqJSON, err := json.Marshal(map[string]any{
+			"payment_data": map[string]any{
+				"handler_id": "card",
+				"type":       "card",
+				"token":      "tok_composite",
+				"credential": map[string]any{"type": "token", "token": payToken},
+			},
+			"ap2": map[string]any{"checkout_mandate": chkToken},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.ValidateSessionOperationRequest(spec.BuiltinVersion20260825, "complete_checkout", []string{schema.AP2MandateExtensionID}, reqJSON); err != nil {
+			t.Fatalf("ValidateSessionOperationRequest(complete_checkout ap2): %v", err)
+		}
+
+		completedCheckout := *checkoutObj
+		completedCheckout.Status = "completed"
+		completedCheckout.Order = &schema.Order{
+			ID:           "ord_vec_1",
+			CheckoutID:   checkoutObj.ID,
+			Status:       "confirmed",
+			Currency:     "USD",
+			PermalinkURL: "https://merchant.example/orders/ord_vec_1",
+			LineItems:    schema.OrderLineItemsFromCheckout(checkoutObj.LineItems),
+			Totals:       checkoutObj.Totals,
+		}
+		if _, err := ap2bridge.SignCheckout(merchPriv, &completedCheckout, ap2bridge.WithKeyID("merch-1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.ValidateSessionOperationResponse(spec.BuiltinVersion20260825, "complete_checkout", []string{schema.AP2MandateExtensionID}, completedCheckout.WireJSON()); err != nil {
+			t.Fatalf("ValidateSessionOperationResponse(complete_checkout ap2): %v", err)
+		}
+
+		// Rejection CheckoutReceipt signed & verified over the closed checkout mandate.
+		rejJWT, err := receipt.IssueCheckoutRejectionReceipt(merchPriv, "https://merchant.example", receipt.ErrCodeUnresolvedConstraint, "budget exceeded", chkToken, receipt.WithKeyID("merch-1"), receipt.WithIssuedAt(now.Unix()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		closedJWT, err := vdc.ClosedMandateJWT(chkToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chkRef := vdc.DigestToken(closedJWT)
+		rejParsed, err := receipt.VerifyCheckoutReceipt(&merchPriv.PublicKey, rejJWT, chkRef)
+		if err != nil || rejParsed.Status != receipt.StatusError || rejParsed.Error != receipt.ErrCodeUnresolvedConstraint {
+			t.Fatalf("VerifyCheckoutReceipt(rejection) = (%+v, %v)", rejParsed, err)
+		}
+		_ = procPriv
+	})
+
+	t.Run("complete_in_progress_409_freeze_and_embedded_action_frames", func(t *testing.T) {
+		t.Parallel()
+		srv, err := ucpcheck.NewServer(
+			ucpcheck.WithBaseURL("https://merchant.example"),
+			ucpcheck.WithRequireSignatures(false),
+			ucpcheck.WithRequireUCPAgent(false),
+		)
+		if err != nil {
+			t.Fatalf("ucpcheck.NewServer: %v", err)
+		}
+		merch := srv.Merchant()
+		created, err := merch.CreateCheckout(t.Context(), &schema.CreateCheckoutRequest{
+			Currency: "USD",
+			LineItems: []schema.LineItemInput{{
+				Item:     schema.ItemRefInput{ID: "sku_espresso"},
+				Quantity: 1,
+			}},
+		})
+		if err != nil {
+			t.Fatalf("CreateCheckout: %v", err)
+		}
+		progressed, err := merch.CompleteCheckout(t.Context(), created.ID, &schema.CompleteCheckoutRequest{
+			PaymentData: &schema.PaymentInstrument{
+				HandlerID: "card",
+				Type:      "card",
+				ID:        "pm_card_4242",
+				Token:     ucpcheck.Token3DSChallenge,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CompleteCheckout(3DS): %v", err)
+		}
+		if progressed.Status != "complete_in_progress" {
+			t.Fatalf("status = %q, want complete_in_progress", progressed.Status)
+		}
+		if _, err := merch.UpdateCheckout(t.Context(), created.ID, &schema.UpdateCheckoutRequest{}); transport.HTTPStatusForError(err) != http.StatusConflict {
+			t.Fatalf("UpdateCheckout while complete_in_progress status = %d, want 409 (err=%v)", transport.HTTPStatusForError(err), err)
+		}
+
+		// Embedded Action JSON-RPC 2.0 frame handshake + open-set error handling.
+		session, err := embedded.NewActionHostSession(embedded.ActionHostConfig{
+			ActionID:  "act_3ds_1",
+			ActionURL: "https://acs.merchant.example/3ds/challenge",
+			FrameID:   "frame-3ds-1",
+		})
+		if err != nil {
+			t.Fatalf("NewActionHostSession: %v", err)
+		}
+		readyResp, accepted, err := session.HandleFrame("frame-3ds-1", "https://acs.merchant.example", []byte(doc.EmbeddedActionFrames.ActionReadyRequest))
+		if err != nil || !accepted {
+			t.Fatalf("action.ready failed: accepted=%v err=%v", accepted, err)
+		}
+		assertEqualJSON(t, "action.ready.response", readyResp, json.RawMessage(doc.EmbeddedActionFrames.ActionReadyResponse))
+
+		doneResp, accepted, err := session.HandleFrame("frame-3ds-1", "https://acs.merchant.example", []byte(doc.EmbeddedActionFrames.ActionDoneRequest))
+		if err != nil || !accepted {
+			t.Fatalf("action.done failed: accepted=%v err=%v", accepted, err)
+		}
+		assertEqualJSON(t, "action.done.response", doneResp, json.RawMessage(doc.EmbeddedActionFrames.ActionDoneResponse))
+		if session.State() != embedded.ActionStateReconcilingDone {
+			t.Fatalf("state after action.done = %q, want %q", session.State(), embedded.ActionStateReconcilingDone)
+		}
+
+		// Verify open-set custom action.error frame transitions cleanly into reconciling_error.
+		errSession, err := embedded.NewActionHostSession(embedded.ActionHostConfig{
+			ActionID:  "act_3ds_1",
+			ActionURL: "https://acs.merchant.example/3ds/challenge",
+			FrameID:   "frame-3ds-2",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := errSession.HandleFrame("frame-3ds-2", "https://acs.merchant.example", []byte(doc.EmbeddedActionFrames.ActionReadyRequest)); err != nil {
+			t.Fatal(err)
+		}
+		if _, accepted, err := errSession.HandleFrame("frame-3ds-2", "https://acs.merchant.example", []byte(doc.EmbeddedActionFrames.ActionErrorCustomRequest)); err != nil || !accepted {
+			t.Fatalf("custom action.error failed: accepted=%v err=%v", accepted, err)
+		}
+		if lastErr, ok := errSession.LastError(); !ok || lastErr.Code != "issuer_acs_custom_99" {
+			t.Fatalf("LastError = (%+v, %v), want code issuer_acs_custom_99", lastErr, ok)
+		}
+	})
 }

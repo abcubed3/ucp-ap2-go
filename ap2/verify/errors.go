@@ -1,5 +1,5 @@
 // Package verify provides pure, stateless cryptographic verification for AP2 v0.2
-// Direct and Autonomous mandate chains.
+// Direct and Autonomous mandate chains, constraint evaluation, and 5-step dispute auditing.
 package verify
 
 import (
@@ -38,6 +38,14 @@ var (
 	ErrDisclosureTampered = errors.New("verify: disclosure tampered")
 	// ErrHumanApprovalRequired indicates an Open Mandate requires interactive human approval and cannot execute autonomously.
 	ErrHumanApprovalRequired = errors.New("verify: human approval required")
+	// ErrUnresolvedConstraint indicates an unknown or violated AP2 v0.2 mandate constraint.
+	ErrUnresolvedConstraint = errors.New("verify: unresolved constraint")
+	// ErrPresetClaimMismatch indicates a downstream delegate altered or omitted a pre-set OpenPaymentMandate claim.
+	ErrPresetClaimMismatch = fmt.Errorf("%w: pre-set claim mismatch", ErrUnresolvedConstraint)
+	// ErrRecurrenceExceeded indicates a payment.agent_recurrence occurrence count or period boundary was violated.
+	ErrRecurrenceExceeded = fmt.Errorf("%w: recurrence limit or period violated", ErrUnresolvedConstraint)
+	// ErrInvalidMandate indicates a structurally invalid mandate payload or vct version.
+	ErrInvalidMandate = errors.New("verify: invalid mandate")
 )
 
 func mapVDCError(err error) error {
@@ -54,6 +62,8 @@ func mapVDCError(err error) error {
 		return fmt.Errorf("%w: %w", ErrCNFKeyMismatch, err)
 	case errors.Is(err, vdc.ErrDisclosureTampered):
 		return fmt.Errorf("%w: %w", ErrDisclosureTampered, err)
+	case errors.Is(err, vdc.ErrCheckoutJWTMismatch):
+		return fmt.Errorf("%w: %w", ErrCheckoutDigestMismatch, err)
 	case errors.Is(err, vdc.ErrMissingKeyBinding), errors.Is(err, vdc.ErrSignatureInvalid):
 		return fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
 	default:
@@ -95,6 +105,14 @@ func ErrorCode(err error) string {
 		return "disclosure_tampered"
 	case errors.Is(err, ErrHumanApprovalRequired):
 		return "human_approval_required"
+	case errors.Is(err, ErrPresetClaimMismatch):
+		return "preset_claim_mismatch"
+	case errors.Is(err, ErrRecurrenceExceeded):
+		return "recurrence_exceeded"
+	case errors.Is(err, ErrUnresolvedConstraint):
+		return "unresolved_constraint"
+	case errors.Is(err, ErrInvalidMandate):
+		return "invalid_mandate"
 	default:
 		return "verification_error"
 	}

@@ -5,7 +5,7 @@
   "ref": "draft-verticals-2026-11",
   "files": {
     "schemas/food.checkout.schema.json": {
-      "sha256": "064d0c02f13a177b857e837ae55b51496d90e15ecafdd16f54025fb0c7fb3ddd"
+      "sha256": "0de1914f2dbcb71fa3ec709d41ca000ea3c8fc22d729a5f3a66a03605d3cb17f"
     },
     "schemas/food.fulfillment.schema.json": {
       "sha256": "f5ca9442d0eac0776dc0b78179bbf0461d67019ad7eb8d547a214f2c2938f0ac"

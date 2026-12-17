@@ -1,0 +1,433 @@
+package provider
+
+import (
+	"context"
+	"crypto"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
+	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
+	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+)
+
+// TokenFormat selects how [CredentialProvider] serializes issued payment tokens.
+type TokenFormat string
+
+const (
+	// TokenFormatCompositeJWS emits a signed compact JWS wrapping the scoped
+	// token ID, payment_mandate_chain, transaction_id, and reference (default).
+	TokenFormatCompositeJWS TokenFormat = "composite_jws"
+	// TokenFormatOpaque emits an opaque vault TokenID requiring PaymentTokenStore lookup.
+	TokenFormatOpaque TokenFormat = "opaque"
+
+	// TypCompositePaymentToken is the JOSE typ header on composite JWS CP tokens.
+	//nolint:gosec // JOSE media typ identifier, not a hardcoded secret.
+	TypCompositePaymentToken = "ap2-payment-token+jwt"
+)
+
+// CompositePaymentToken models the claims inside a CP-signed composite payment token JWS.
+type CompositePaymentToken struct {
+	TokenID                string `json:"token_id"`
+	ISS                    string `json:"iss,omitzero"`
+	PaymentMandateChain    string `json:"payment_mandate_chain"`
+	TransactionID          string `json:"transaction_id"`
+	ClosedPaymentReference string `json:"closed_payment_reference"`
+	IAT                    int64  `json:"iat"`
+	EXP                    int64  `json:"exp"`
+}
+
+// CredentialProviderConfig configures [NewCredentialProvider].
+type CredentialProviderConfig struct {
+	Issuer             string
+	Signer             crypto.Signer
+	KeyID              string
+	Store              PaymentTokenStore
+	DefaultTokenFormat TokenFormat
+	TokenTTL           time.Duration
+	Clock              func() time.Time
+	ChainVerifyBase    verify.ChainVerifyOptions
+	Observer           telemetry.Observer
+}
+
+// CredentialProvider implements the AP2 v0.2 Credential Provider role.
+type CredentialProvider struct {
+	issuer    string
+	signer    crypto.Signer
+	keyID     string
+	store     PaymentTokenStore
+	tokenFmt  TokenFormat
+	tokenTTL  time.Duration
+	clock     func() time.Time
+	baseOpts  verify.ChainVerifyOptions
+	observer  telemetry.Observer
+}
+
+// NewCredentialProvider constructs a [CredentialProvider].
+func NewCredentialProvider(cfg CredentialProviderConfig) (*CredentialProvider, error) {
+	if cfg.Signer == nil {
+		return nil, fmt.Errorf("%w: CredentialProvider Signer is required", ErrInvalidConfig)
+	}
+	if cfg.Issuer == "" {
+		return nil, fmt.Errorf("%w: CredentialProvider Issuer is required", ErrInvalidConfig)
+	}
+	cached, err := vdc.NewCachedPublicKeySigner(cfg.Signer)
+	if err != nil {
+		return nil, err
+	}
+	store := cfg.Store
+	if store == nil {
+		store = NewMemoryPaymentTokenStore()
+	}
+	tokenFmt := cfg.DefaultTokenFormat
+	if tokenFmt == "" {
+		tokenFmt = TokenFormatCompositeJWS
+	}
+	ttl := cfg.TokenTTL
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	clk := cfg.Clock
+	if clk == nil {
+		clk = func() time.Time { return time.Now().UTC() }
+	}
+	return &CredentialProvider{
+		issuer:   cfg.Issuer,
+		signer:   cached,
+		keyID:    cfg.KeyID,
+		store:    store,
+		tokenFmt: tokenFmt,
+		tokenTTL: ttl,
+		clock:    clk,
+		baseOpts: cfg.ChainVerifyBase,
+		observer: telemetry.Safe(cfg.Observer),
+	}, nil
+}
+
+// Store returns the underlying [PaymentTokenStore].
+func (p *CredentialProvider) Store() PaymentTokenStore {
+	return p.store
+}
+
+// PublicKey returns the Credential Provider's public signing key.
+func (p *CredentialProvider) PublicKey() crypto.PublicKey {
+	return p.signer.Public()
+}
+
+// IssueCredentialRequest configures a scoped CP payment credential request.
+type IssueCredentialRequest struct {
+	PaymentMandateChain      string
+	ExpectedAudience         string
+	ExpectedNonce            string
+	ExpectedTransactionID    string
+	ExpectedOpenCheckoutHash string
+	TokenFormat              TokenFormat
+}
+
+// IssuedCredential holds the minted composite JWS or opaque token alongside the
+// reserved transaction metadata and ClosedPaymentReference.
+type IssuedCredential struct {
+	Format                 TokenFormat
+	Token                  string
+	TokenID                string
+	ClosedPaymentReference string
+	TransactionID          string
+	Amount                 mandate.Amount
+	Payee                  mandate.Merchant
+	ExpiresAt              time.Time
+}
+
+// IssuePaymentCredential verifies `req.PaymentMandateChain`, reserves budget
+// atomically in [PaymentTokenStore], and returns a single-use scoped credential.
+// If verification or budget reservation fails, a signed CP Rejection [receipt.PaymentReceipt]
+// is returned whenever a valid Closed leaf mandate JWT exists to derive `reference`.
+func (p *CredentialProvider) IssuePaymentCredential(ctx context.Context, req IssueCredentialRequest) (cred *IssuedCredential, rejectionReceipt string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := p.clock()
+	spanCtx, endRole := telemetry.StartRoleOp(ctx, p.observer, telemetry.RoleProvider, "issue_payment_credential")
+	cred, rejectionReceipt, err = p.issuePaymentCredential(spanCtx, req)
+	ev := telemetry.RoleEvent{
+		Role:      telemetry.RoleProvider,
+		Operation: "issue_payment_credential",
+		VCT:       mandate.VCTOpenPaymentMandate,
+		Outcome:   telemetry.OutcomeSuccess,
+		Duration:  p.clock().Sub(start),
+	}
+	if err != nil {
+		ev.Outcome = telemetry.OutcomeFailure
+		ev.Err = err
+		ev.ErrCode = verify.ErrorCode(err)
+		if rejectionReceipt != "" {
+			ev.ReceiptStatus = receipt.StatusError
+		}
+	}
+	endRole(ev)
+	return cred, rejectionReceipt, err
+}
+
+func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req IssueCredentialRequest) (cred *IssuedCredential, rejectionReceipt string, err error) {
+	now := p.clock()
+	opts := p.baseOpts
+	opts.Clock = func() time.Time { return now }
+	if req.ExpectedAudience != "" {
+		opts.ExpectedAudience = req.ExpectedAudience
+	}
+	if req.ExpectedNonce != "" {
+		opts.ExpectedNonce = req.ExpectedNonce
+	}
+	if req.ExpectedTransactionID != "" {
+		opts.ExpectedTransactionID = req.ExpectedTransactionID
+	}
+	if req.ExpectedOpenCheckoutHash != "" {
+		opts.ExpectedOpenCheckoutHash = req.ExpectedOpenCheckoutHash
+	}
+
+	verified, vErr := verify.VerifyPaymentMandateChain(ctx, req.PaymentMandateChain, opts)
+	if vErr != nil {
+		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, mapVerificationErrorToReceiptCode(vErr), vErr.Error(), now)
+		return nil, rej, vErr
+	}
+
+	budgetKey := verified.OpenPaymentSDHash
+	if budgetKey == "" {
+		budgetKey = verified.ClosedPaymentReference
+	}
+	pastSpend, uses, lastUsed, err := p.store.CommittedAndReservedSpend(ctx, budgetKey)
+	if err != nil {
+		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, receipt.ErrCodeInvalidCredential, err.Error(), now)
+		return nil, rej, err
+	}
+
+	// Re-evaluate cumulative constraints against active reserved+committed ledger spend.
+	var budgetCur string
+	var budgetMax int64
+	reg := opts.Registry
+	if reg == nil {
+		reg = verify.DefaultConstraintRegistry()
+	}
+	usage := &verify.MandateUsageContext{
+		PastSpend:  pastSpend,
+		TotalUses:  uses,
+		LastUsedAt: lastUsed,
+		Now:        now,
+		Location:   opts.Location,
+	}
+	for _, opm := range verified.OpenMandates {
+		if evalErr := reg.EvaluatePayment(opm, verified.ClosedMandate, opts.ExpectedOpenCheckoutHash, usage); evalErr != nil {
+			rej := p.trySignRejectionReceipt(req.PaymentMandateChain, receipt.ErrCodeUnresolvedConstraint, evalErr.Error(), now)
+			return nil, rej, evalErr
+		}
+		for _, c := range opm.TypedConstraints {
+			if bc, ok := c.(mandate.PaymentBudgetConstraint); ok {
+				if budgetMax == 0 || bc.Max < budgetMax {
+					budgetMax = bc.Max
+					budgetCur = bc.Currency
+				}
+			}
+		}
+	}
+
+	exp := now.Add(p.tokenTTL)
+	if verified.ClosedMandate.EXP > 0 {
+		mandateExp := time.Unix(verified.ClosedMandate.EXP, 0).UTC()
+		if mandateExp.Before(exp) {
+			exp = mandateExp
+		}
+	}
+	if !exp.After(now) {
+		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, receipt.ErrCodeInvalidMandate, verify.ErrExpired.Error(), now)
+		return nil, rej, verify.ErrExpired
+	}
+
+	rec, rErr := p.store.Reserve(ctx, BudgetReserveRequest{
+		Record: TokenRecord{
+			ClosedPaymentReference: verified.ClosedPaymentReference,
+			TransactionID:          verified.ClosedMandate.TransactionID,
+			BudgetKey:              budgetKey,
+			Payee:                  verified.ClosedMandate.Payee,
+			Amount:                 verified.ClosedMandate.PaymentAmount,
+			PaymentMandateChain:    req.PaymentMandateChain,
+			IssuedAt:               now,
+			ExpiresAt:              exp,
+		},
+		BudgetCurrency: budgetCur,
+		BudgetMax:      budgetMax,
+	}, now)
+	if rErr != nil {
+		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, mapVerificationErrorToReceiptCode(rErr), rErr.Error(), now)
+		return nil, rej, rErr
+	}
+
+	fmtChoice := req.TokenFormat
+	if fmtChoice == "" {
+		fmtChoice = p.tokenFmt
+	}
+	tokenStr := rec.TokenID
+	if fmtChoice == TokenFormatCompositeJWS {
+		tokPayload := CompositePaymentToken{
+			TokenID:                rec.TokenID,
+			ISS:                    p.issuer,
+			PaymentMandateChain:    req.PaymentMandateChain,
+			TransactionID:          rec.TransactionID,
+			ClosedPaymentReference: rec.ClosedPaymentReference,
+			IAT:                    now.Unix(),
+			EXP:                    exp.Unix(),
+		}
+		raw, err := json.Marshal(tokPayload)
+		if err != nil {
+			_, _ = p.store.Release(ctx, rec.ClosedPaymentReference, "marshal error")
+			return nil, "", err
+		}
+		canon, err := jcs.Canonicalize(raw)
+		if err != nil {
+			_, _ = p.store.Release(ctx, rec.ClosedPaymentReference, "canonicalize error")
+			return nil, "", err
+		}
+		signed, err := vdc.SignJWS(p.signer, vdc.JWSHeader{
+			Typ: TypCompositePaymentToken,
+			Kid: p.keyID,
+		}, canon)
+		if err != nil {
+			_, _ = p.store.Release(ctx, rec.ClosedPaymentReference, "sign error")
+			return nil, "", err
+		}
+		tokenStr = signed
+	}
+
+	return &IssuedCredential{
+		Format:                 fmtChoice,
+		Token:                  tokenStr,
+		TokenID:                rec.TokenID,
+		ClosedPaymentReference: rec.ClosedPaymentReference,
+		TransactionID:          rec.TransactionID,
+		Amount:                 rec.Amount,
+		Payee:                  rec.Payee,
+		ExpiresAt:              exp,
+	}, "", nil
+}
+
+// RecordPaymentReceipt verifies the MPP-signed `PaymentReceipt` (asserting
+// `HasReferenceInStore`), commits reserved budget on `"Success"`, or releases
+// budget and revokes the token on `"Error"`.
+func (p *CredentialProvider) RecordPaymentReceipt(ctx context.Context, mppPub crypto.PublicKey, receiptJWT string, allowedAlgs []string) (*receipt.PaymentReceipt, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := p.clock()
+	spanCtx, endRole := telemetry.StartRoleOp(ctx, p.observer, telemetry.RoleProvider, "record_payment_receipt")
+	rec, err := p.recordPaymentReceipt(spanCtx, mppPub, receiptJWT, allowedAlgs)
+	ev := telemetry.RoleEvent{
+		Role:      telemetry.RoleProvider,
+		Operation: "record_payment_receipt",
+		VCT:       mandate.VCTPaymentMandate,
+		Outcome:   telemetry.OutcomeSuccess,
+		Duration:  p.clock().Sub(start),
+	}
+	if rec != nil {
+		ev.ReceiptStatus = rec.Status
+		if rec.Error != "" {
+			ev.ErrCode = rec.Error
+		}
+	}
+	if err != nil {
+		ev.Outcome = telemetry.OutcomeFailure
+		ev.Err = err
+		ev.ErrCode = "invalid_credential"
+	}
+	endRole(ev)
+	return rec, err
+}
+
+func (p *CredentialProvider) recordPaymentReceipt(ctx context.Context, mppPub crypto.PublicKey, receiptJWT string, allowedAlgs []string) (*receipt.PaymentReceipt, error) {
+	rec, err := receipt.VerifyPaymentReceiptWithOptions(mppPub, receiptJWT, receipt.VerifyOptions{
+		AllowedAlgs:         allowedAlgs,
+		HasReferenceInStore: p.store.HasReference,
+	})
+	if err != nil {
+		return nil, err
+	}
+	switch rec.Status {
+	case receipt.StatusSuccess:
+		if _, err := p.store.Commit(ctx, rec.Reference); err != nil {
+			return nil, err
+		}
+	case receipt.StatusError:
+		reason := rec.Error
+		if rec.ErrorDescription != "" {
+			reason += ": " + rec.ErrorDescription
+		}
+		if _, err := p.store.Release(ctx, rec.Reference, reason); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("%w: unexpected receipt status %q", receipt.ErrInvalidReceipt, rec.Status)
+	}
+	return rec, nil
+}
+
+// RevokePaymentCredential revokes an unredeemed credential and releases its reserved budget.
+func (p *CredentialProvider) RevokePaymentCredential(ctx context.Context, closedPaymentReference, reason string) error {
+	_, err := p.store.Release(ctx, closedPaymentReference, reason)
+	return err
+}
+
+// ParseCompositePaymentToken verifies and decodes a CP-signed composite JWS
+// [CompositePaymentToken], rejecting expired or malformed tokens.
+func ParseCompositePaymentToken(cpPub crypto.PublicKey, token string, now time.Time, allowedAlgs []string) (*CompositePaymentToken, error) {
+	parsed, err := vdc.VerifyJWS(cpPub, token, vdc.JWSVerifyOptions{
+		AllowedAlgs: allowedAlgs,
+		ExpectedTyp: TypCompositePaymentToken,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out CompositePaymentToken
+	if err := json.Unmarshal(parsed.Payload, &out); err != nil {
+		return nil, fmt.Errorf("%w: decoding composite payment token: %w", vdc.ErrSignatureInvalid, err)
+	}
+	if out.TokenID == "" || out.PaymentMandateChain == "" || out.TransactionID == "" || out.ClosedPaymentReference == "" {
+		return nil, fmt.Errorf("%w: incomplete composite payment token fields", vdc.ErrSignatureInvalid)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if out.EXP > 0 && now.Unix() > out.EXP {
+		return nil, verify.ErrExpired
+	}
+	return &out, nil
+}
+
+func (p *CredentialProvider) trySignRejectionReceipt(chainToken, code, desc string, now time.Time) string {
+	rej, err := receipt.IssuePaymentRejectionReceipt(
+		p.signer,
+		p.issuer,
+		"rej_"+fmt.Sprintf("%d", now.UnixNano()),
+		code,
+		desc,
+		chainToken,
+		receipt.WithKeyID(p.keyID),
+		receipt.WithIssuedAt(now.Unix()),
+	)
+	if err != nil {
+		return ""
+	}
+	return rej
+}
+
+func mapVerificationErrorToReceiptCode(err error) string {
+	switch {
+	case errors.Is(err, verify.ErrUnresolvedConstraint), errors.Is(err, verify.ErrBudgetExceeded):
+		return receipt.ErrCodeUnresolvedConstraint
+	case errors.Is(err, verify.ErrSignatureInvalid), errors.Is(err, verify.ErrCNFKeyMismatch), errors.Is(err, verify.ErrAlgDisallowed):
+		return receipt.ErrCodeInvalidCredential
+	default:
+		return receipt.ErrCodeInvalidMandate
+	}
+}

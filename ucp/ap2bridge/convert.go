@@ -10,30 +10,43 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 )
 
-// ToAP2Money converts a UCP [schema.Money] value into a validated AP2
-// [mandate.Money] value.
-func ToAP2Money(m schema.Money) (mandate.Money, error) {
-	out := mandate.Money{
-		AmountMinor: m.Amount,
-		Currency:    m.Currency,
+// ToAP2Amount converts a UCP [schema.Money] value into a validated AP2 v0.2
+// [mandate.Amount] value.
+func ToAP2Amount(m schema.Money) (mandate.Amount, error) {
+	out := mandate.Amount{
+		Amount:   m.Amount,
+		Currency: m.Currency,
 	}
 	if err := out.Validate(); err != nil {
-		return mandate.Money{}, err
+		return mandate.Amount{}, err
 	}
 	return out, nil
 }
 
-// FromAP2Money converts an AP2 [mandate.Money] value into a UCP [schema.Money]
-// value.
-func FromAP2Money(m mandate.Money) schema.Money {
+// FromAP2Amount converts an AP2 v0.2 [mandate.Amount] value into a UCP
+// [schema.Money] value.
+func FromAP2Amount(a mandate.Amount) schema.Money {
 	return schema.Money{
-		Amount:   m.AmountMinor,
-		Currency: m.Currency,
+		Amount:   a.Amount,
+		Currency: a.Currency,
 	}
 }
 
+// ToAP2Money converts a UCP [schema.Money] value into a validated AP2 v0.2
+// [mandate.Amount] value.
+func ToAP2Money(m schema.Money) (mandate.Amount, error) {
+	return ToAP2Amount(m)
+}
+
+// FromAP2Money converts an AP2 v0.2 [mandate.Amount] value into a UCP
+// [schema.Money] value.
+func FromAP2Money(a mandate.Amount) schema.Money {
+	return FromAP2Amount(a)
+}
+
 // SigningKeyToJWK converts a UCP [discovery.SigningKey] into a validated AP2
-// [*vdc.JWK] supporting EC P-256 (ES256) and OKP Ed25519 (EdDSA).
+// [*vdc.JWK] supporting EC P-256 (ES256), P-384 (ES384), P-521 (ES512), and
+// OKP Ed25519 (EdDSA).
 func SigningKeyToJWK(k discovery.SigningKey) (*vdc.JWK, error) {
 	jwk := &vdc.JWK{
 		Kty: k.Kty,
@@ -85,13 +98,13 @@ func JWKToSigningKey(j *vdc.JWK) (discovery.SigningKey, error) {
 }
 
 // ToAP2PaymentInstrument converts a UCP [schema.PaymentInstrument] into a
-// validated AP2 [mandate.PaymentInstrument], falling back to HandlerID when ID
-// is empty.
+// validated AP2 v0.2 [mandate.PaymentInstrument], falling back to HandlerID when
+// ID is empty.
 func ToAP2PaymentInstrument(pi schema.PaymentInstrument) (mandate.PaymentInstrument, error) {
 	out := mandate.PaymentInstrument{
-		ID:    cmp.Or(pi.ID, pi.HandlerID),
-		Type:  pi.Type,
-		Token: pi.Token,
+		ID:         cmp.Or(pi.ID, pi.HandlerID),
+		Type:       pi.Type,
+		Extensions: schema.CloneExtensions(pi.Extensions),
 	}
 	if err := out.Validate(); err != nil {
 		return mandate.PaymentInstrument{}, err
@@ -99,37 +112,40 @@ func ToAP2PaymentInstrument(pi schema.PaymentInstrument) (mandate.PaymentInstrum
 	return out, nil
 }
 
-// ToAP2LineItem converts a UCP [schema.LineItem] and ISO-4217 checkout currency
-// into a validated AP2 [mandate.LineItem].
-func ToAP2LineItem(li schema.LineItem, currency string) (mandate.LineItem, error) {
-	out := mandate.LineItem{
-		SKU:      li.Item.ID,
-		Name:     li.Item.Title,
-		Quantity: li.Quantity,
-		UnitPrice: mandate.Money{
-			AmountMinor: li.Item.Price,
-			Currency:    currency,
-		},
+// ToAP2Item converts a UCP [schema.LineItem] into a validated AP2 v0.2 [mandate.Item].
+func ToAP2Item(li schema.LineItem) (mandate.Item, error) {
+	out := mandate.Item{
+		ID:    li.Item.ID,
+		Title: cmp.Or(li.Item.Title, li.Item.ID),
+		Price: li.Item.Price,
 	}
 	if err := out.Validate(); err != nil {
-		return mandate.LineItem{}, err
+		return mandate.Item{}, err
 	}
 	return out, nil
 }
 
-// ToAP2LineItems converts UCP [schema.LineItem] entries and ISO-4217 checkout
-// currency into validated AP2 [mandate.LineItem] entries.
-func ToAP2LineItems(items []schema.LineItem, currency string) ([]mandate.LineItem, error) {
+// ToAP2LineItemRequirements converts UCP [schema.LineItem] entries into AP2 v0.2
+// [mandate.LineItemRequirements] slots.
+func ToAP2LineItemRequirements(items []schema.LineItem) ([]mandate.LineItemRequirements, error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
-	out := make([]mandate.LineItem, 0, len(items))
+	out := make([]mandate.LineItemRequirements, 0, len(items))
 	for i, li := range items {
-		converted, err := ToAP2LineItem(li, currency)
+		it, err := ToAP2Item(li)
 		if err != nil {
 			return nil, fmt.Errorf("line_items[%d]: %w", i, err)
 		}
-		out = append(out, converted)
+		req := mandate.LineItemRequirements{
+			ID:              cmp.Or(li.ID, fmt.Sprintf("li_%d", i)),
+			AcceptableItems: []mandate.Item{it},
+			Quantity:        li.Quantity,
+		}
+		if err := req.Validate(); err != nil {
+			return nil, fmt.Errorf("line_items[%d]: %w", i, err)
+		}
+		out = append(out, req)
 	}
 	return out, nil
 }

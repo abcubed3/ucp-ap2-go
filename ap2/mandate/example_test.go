@@ -1,19 +1,36 @@
 package mandate_test
 
 import (
+	"crypto/ed25519"
 	"fmt"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 )
 
-func ExampleNewOpenPaymentMandateBuilder() {
-	m, err := mandate.NewOpenPaymentMandateBuilder().
-		MandateID("mnd_op_example").
-		Issuer("did:web:buyer.example").
-		Subject("agent:shopper").
-		MaxAmount(mandate.Money{AmountMinor: 25000, Currency: "USD"}).
-		AllowedMerchants("merchant.example.com").
-		AllowedInstruments("card_visa_4242").
+func ExampleNewOpenPaymentMandateV2Builder() {
+	var seed [ed25519.SeedSize]byte
+	for i := range seed {
+		seed[i] = 0x11 + byte(i)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(ed25519.NewKeyFromSeed(seed[:]).Public())
+	if err != nil {
+		fmt.Println("jwk error:", err)
+		return
+	}
+
+	m, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{
+			ConditionalTransactionID: "open_checkout_sd_hash_example",
+		}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{
+			Currency: "USD",
+			Max:      25000,
+		}).
+		AddConstraint(mandate.PaymentAllowedPayeesConstraint{
+			Allowed: []mandate.Merchant{{ID: "merch_1", Name: "Merchant Example"}},
+		}).
 		IssuedAt(1750000000).
 		ExpiresAt(1750003600).
 		Build()
@@ -22,7 +39,7 @@ func ExampleNewOpenPaymentMandateBuilder() {
 		return
 	}
 
-	fmt.Printf("id=%s max=%d %s merchants=%v\n", m.MandateID, m.Constraints.MaxAmount.AmountMinor, m.Constraints.MaxAmount.Currency, m.Constraints.AllowedMerchants)
+	fmt.Printf("vct=%s constraints=%d\n", m.VCT, len(m.TypedConstraints))
 	// Output:
-	// id=mnd_op_example max=25000 USD merchants=[merchant.example.com]
+	// vct=mandate.payment.open.1 constraints=3
 }

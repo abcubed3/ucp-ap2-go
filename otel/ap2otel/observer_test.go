@@ -5,8 +5,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"sync"
@@ -373,51 +371,71 @@ func TestObserverBoundedErrorCodeAndVerifyDirectContext(t *testing.T) {
 		t.Fatalf("JWKFromPublicKey(): %v", err)
 	}
 	now := time.Unix(1750000000, 0)
-	payload := []byte(`{"currency":"USD","id":"chk_1","total":{"amount_minor":1500,"currency":"USD"}}`)
-	sum := sha256.Sum256(payload)
-	cc, err := mandate.NewClosedCheckoutMandateBuilder().
-		MandateID("mnd_cc").
-		CheckoutID("chk_1").
-		MerchantID("merchant.example.com").
-		CheckoutHash(base64.RawURLEncoding.EncodeToString(sum[:])).
-		Total(mandate.Money{AmountMinor: 1500, Currency: "USD"}).
+	payload := []byte(`{"currency":"USD","id":"chk_1","totals":[{"amount":1500,"type":"total"}]}`)
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, payload, vdc.CheckoutJWTConfig{KeyID: "merch-1"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT(): %v", err)
+	}
+	cc, err := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(chkJWT).
+		CheckoutHash(chkHash).
 		IssuedAt(now.Unix()).
 		ExpiresAt(now.Add(15 * time.Minute).Unix()).
 		Build()
 	if err != nil {
 		t.Fatalf("Build(cc): %v", err)
 	}
-	ccToken, err := vdc.IssueClosedCheckoutMandate(userPriv, cc, vdc.MandateIssueOptions{})
+	ccToken, err := vdc.IssueDirectCheckoutMandate(userPriv, cc, vdc.MandateIssueOptions{
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "merchant.example.com",
+			Nonce:        "n_otel_1",
+			IssuedAt:     now.Unix(),
+		},
+	})
 	if err != nil {
-		t.Fatalf("IssueClosedCheckoutMandate(): %v", err)
+		t.Fatalf("IssueDirectCheckoutMandate(): %v", err)
 	}
-	cp, err := mandate.NewClosedPaymentMandateBuilder().
-		MandateID("mnd_cp").
-		MerchantID("merchant.example.com").
-		CheckoutMandateHash(vdc.DigestToken(ccToken)).
-		Amount(mandate.Money{AmountMinor: 1500, Currency: "USD"}).
-		Instrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+	cp, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: "merchant.example.com", Name: "Merchant"}).
+		PaymentAmount(mandate.Amount{Amount: 1500, Currency: "USD"}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
 		IssuedAt(now.Unix()).
 		ExpiresAt(now.Add(15 * time.Minute).Unix()).
 		Build()
 	if err != nil {
 		t.Fatalf("Build(cp): %v", err)
 	}
-	cpToken, err := vdc.IssueClosedPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{})
+	cpToken, err := vdc.IssueDirectPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "merchant.example.com",
+			Nonce:        "n_otel_1",
+			IssuedAt:     now.Unix(),
+		},
+	})
 	if err != nil {
-		t.Fatalf("IssueClosedPaymentMandate(): %v", err)
+		t.Fatalf("IssueDirectPaymentMandate(): %v", err)
 	}
+	_ = userJWK
 
 	outerCtx, outerSpan := tp.Tracer("gateway").Start(t.Context(), "checkout.complete")
-	if _, err := verify.VerifyDirectContext(outerCtx, verify.DirectInput{
-		ClosedCheckoutVDC:  ccToken,
-		ClosedPaymentVDC:   cpToken,
-		CheckoutPayload:    payload,
-		UserPublicKey:      userJWK,
-		ExpectedMerchantID: "merchant.example.com",
-	}, verify.VerifyOptions{
-		Clock:    func() time.Time { return now.Add(time.Minute) },
-		Observer: obs,
+	if _, err := verify.VerifyDirectContext(outerCtx, verify.DirectV2Input{
+		CheckoutMandateToken: ccToken,
+		PaymentMandateToken:  cpToken,
+	}, verify.ChainVerifyOptions{
+		RootKey:           &userPriv.PublicKey,
+		MerchantPublicKey: &merchPriv.PublicKey,
+		CheckoutPayload:   payload,
+		ExpectedAudience:  "merchant.example.com",
+		ExpectedNonce:     "n_otel_1",
+		Clock:             func() time.Time { return now.Add(time.Minute) },
+		Observer:          obs,
 	}); err != nil {
 		t.Fatalf("VerifyDirectContext(): %v", err)
 	}
@@ -476,4 +494,120 @@ func ExampleNewObserver() {
 	fmt.Println(ctx != nil)
 	// Output:
 	// true
+}
+
+func TestAP2ObserverV02RoleSpansAndBoundedAttributes(t *testing.T) {
+	t.Parallel()
+
+	tp := &spyTracerProvider{}
+	mp := newSpyMeterProvider()
+	fixedNow := time.Unix(1750000100, 0).UTC()
+
+	obs := ap2otel.NewObserver(
+		ap2otel.WithTracerProvider(tp),
+		ap2otel.WithMeterProvider(mp),
+		ap2otel.WithClock(func() time.Time { return fixedNow }),
+	)
+
+	// 1. Adversarial open-set values collapse cleanly to bounded allowlist enums ("other").
+	parentCtx, parentSpan := tp.Tracer("test").Start(t.Context(), "parent.op")
+	roleCtx, endRole := ap2telemetry.StartRoleOp(parentCtx, obs, "unbounded_custom_role_abc", "custom_op_123")
+	if trace.SpanContextFromContext(roleCtx).TraceID() != parentSpan.SpanContext().TraceID() {
+		t.Fatal("StartRoleOp broke active trace propagation")
+	}
+	endRole(ap2telemetry.RoleEvent{
+		Role:          "unbounded_custom_role_abc",
+		Operation:     "custom_op_123",
+		VCT:           "custom.vct.99",
+		ChainDepth:    99,
+		HashMode:      "weird_hash_mode",
+		SDAlg:         "md5",
+		ReceiptStatus: "Pending",
+		Outcome:       "custom_outcome",
+		ErrCode:       "raw_merchant_err_12345",
+		Err:           errors.New("sensitive failure"),
+		Duration:      12 * time.Millisecond,
+	})
+
+	// 2. Normative AP2 v0.2 role operation + bounded error enum.
+	_, endDispute := ap2telemetry.StartRoleOp(parentCtx, obs, ap2telemetry.RoleDispute, "verify_dispute")
+	endDispute(ap2telemetry.RoleEvent{
+		Role:          ap2telemetry.RoleDispute,
+		Operation:     "verify_dispute",
+		VCT:           "mandate.payment.open.1",
+		ChainDepth:    2,
+		HashMode:      ap2telemetry.HashModeSDHash,
+		SDAlg:         vdc.HashAlgSHA256,
+		ReceiptStatus: "Success",
+		Outcome:       ap2telemetry.OutcomeSuccess,
+		ErrCode:       "",
+		Duration:      5 * time.Millisecond,
+	})
+
+	// 3. Direct StartVerify with v0.2 fields.
+	_, endVerify := ap2telemetry.StartVerify(parentCtx, obs, ap2telemetry.ModeAutonomous)
+	endVerify(ap2telemetry.VerifyEvent{
+		Mode:          ap2telemetry.ModeAutonomous,
+		VCT:           mandate.VCTOpenPaymentMandate,
+		ChainDepth:    3,
+		HashMode:      ap2telemetry.HashModeIssuerJWTHash,
+		SDAlg:         vdc.HashAlgSHA384,
+		ReceiptStatus: "Error",
+		Outcome:       ap2telemetry.OutcomeFailure,
+		ErrCode:       "unresolved_constraint",
+	})
+	parentSpan.End()
+
+	spans := tp.recorded()
+	if len(spans) != 4 {
+		t.Fatalf("recorded spans = %d, want 4", len(spans))
+	}
+
+	s0 := spans[1]
+	if s0.Name != ap2otel.SpanRoleOperation {
+		t.Fatalf("span[1].Name = %q, want %q", s0.Name, ap2otel.SpanRoleOperation)
+	}
+	if s0.Attributes["ap2.role"].AsString() != "other" ||
+		s0.Attributes["ap2.operation"].AsString() != "other" ||
+		s0.Attributes["ap2.vct"].AsString() != "other" ||
+		s0.Attributes["ap2.hash_mode"].AsString() != "other" ||
+		s0.Attributes["ap2.sd_alg"].AsString() != "other" ||
+		s0.Attributes["ap2.receipt.status"].AsString() != "other" ||
+		s0.Attributes["ap2.outcome"].AsString() != "other" ||
+		s0.Attributes["ap2.error_code"].AsString() != "other" ||
+		s0.Attributes["ap2.chain_depth"].AsInt64() != 10 {
+		t.Fatalf("adversarial open-set attributes not bounded cleanly: %+v", s0.Attributes)
+	}
+
+	s1 := spans[2]
+	if s1.Attributes["ap2.role"].AsString() != ap2telemetry.RoleDispute ||
+		s1.Attributes["ap2.operation"].AsString() != "verify_dispute" ||
+		s1.Attributes["ap2.vct"].AsString() != "mandate.payment.open.1" ||
+		s1.Attributes["ap2.hash_mode"].AsString() != ap2telemetry.HashModeSDHash ||
+		s1.Attributes["ap2.sd_alg"].AsString() != "sha-256" ||
+		s1.Attributes["ap2.receipt.status"].AsString() != "Success" ||
+		s1.Attributes["ap2.chain_depth"].AsInt64() != 2 {
+		t.Fatalf("dispute role span attributes unexpected: %+v", s1.Attributes)
+	}
+
+	s2 := spans[3]
+	if s2.Attributes["ap2.vct"].AsString() != mandate.VCTOpenPaymentMandate ||
+		s2.Attributes["ap2.chain_depth"].AsInt64() != 3 ||
+		s2.Attributes["ap2.hash_mode"].AsString() != ap2telemetry.HashModeIssuerJWTHash ||
+		s2.Attributes["ap2.sd_alg"].AsString() != "sha-384" ||
+		s2.Attributes["ap2.receipt.status"].AsString() != "Error" ||
+		s2.Attributes["ap2.error_code"].AsString() != "unresolved_constraint" {
+		t.Fatalf("verify span attributes unexpected: %+v", s2.Attributes)
+	}
+
+	roleCounter := mp.counters[ap2otel.MetricRoleOperations]
+	if roleCounter == nil || len(roleCounter.points) != 2 {
+		t.Fatalf("role counter points = %v, want 2", roleCounter)
+	}
+	if v, _ := roleCounter.points[0].Attrs.Value("ap2.role"); v.AsString() != "other" {
+		t.Fatalf("role metric point[0] ap2.role = %q, want other", v.AsString())
+	}
+	if v, _ := roleCounter.points[1].Attrs.Value("ap2.role"); v.AsString() != ap2telemetry.RoleDispute {
+		t.Fatalf("role metric point[1] ap2.role = %q, want %q", v.AsString(), ap2telemetry.RoleDispute)
+	}
 }

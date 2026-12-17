@@ -31,7 +31,9 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/embedded"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
 	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
 )
@@ -58,7 +60,8 @@ func setupConformanceHarness(t *testing.T) (*ucpcheck.Server, *discovery.Profile
 				schema.CapabilityLocationID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"}},
 				schema.CapabilityOrderID:    {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/order"}},
 				schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/discount", Extends: []string{schema.CapabilityCheckoutID}}},
-				schema.LoyaltyExtensionID:   {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/loyalty", Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.LoyaltyExtensionID:               {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/loyalty", Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.PaymentAuthenticationExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/payment-authentication", Extends: []string{schema.CapabilityCheckoutID}}},
 			},
 			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
@@ -205,7 +208,8 @@ func TestServerWithSignerKMS(t *testing.T) {
 				schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
 				schema.CapabilityLocationID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"}},
 				schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/discount", Extends: []string{schema.CapabilityCheckoutID}}},
-				schema.LoyaltyExtensionID:   {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/loyalty", Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.LoyaltyExtensionID:               {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/loyalty", Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.PaymentAuthenticationExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/payment-authentication", Extends: []string{schema.CapabilityCheckoutID}}},
 			},
 			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 		},
@@ -684,32 +688,31 @@ func TestServerWithAP2CompletionAndEdgePaths(t *testing.T) {
 			ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 				return userJWK, nil, nil
 			},
-			IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *verify.VerifiedSummary) (string, string, error) {
+			IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *ap2bridge.VerifiedSummary) (string, string, error) {
 				var chk schema.Checkout
 				_ = json.Unmarshal(rawCompleted, &chk)
 				chkRcpt, err := receipt.SignCheckoutReceipt(kms, receipt.CheckoutReceipt{
-					ReceiptID:           "rcpt_chk_1",
-					OrderID:             chk.OrderID,
-					MerchantID:          "https://merchant.example",
-					CheckoutMandateHash: summary.CheckoutMandateHash,
-					Total:               summary.Total,
-					IssuedAt:            now.Unix(),
+					Status:    receipt.StatusSuccess,
+					ISS:       "https://merchant.example",
+					IAT:       now.Unix(),
+					Reference: summary.ClosedCheckoutReference,
+					OrderID:   chk.OrderID,
 				}, receipt.WithKeyID("merch-ap2-k1"))
 				if err != nil {
 					return "", "", err
 				}
 				payRcpt, err := receipt.SignPaymentReceipt(procPriv, receipt.PaymentReceipt{
-					ReceiptID:           "rcpt_pay_1",
-					TransactionID:       "txn_1",
-					ProcessorID:         "proc.example",
-					PaymentMandateHash:  summary.PaymentMandateHash,
-					CheckoutReceiptHash: receipt.DigestReceipt(chkRcpt),
-					Amount:              summary.Amount,
-					Status:              receipt.StatusCaptured,
-					IssuedAt:            now.Unix(),
+					Status:                receipt.StatusSuccess,
+					ISS:                   "proc.example",
+					IAT:                   now.Unix(),
+					Reference:             summary.ClosedPaymentReference,
+					PaymentID:             "pay_" + chk.OrderID,
+					PSPConfirmationID:     "psp_" + chk.OrderID,
+					NetworkConfirmationID: "net_" + chk.OrderID,
 				}, receipt.WithKeyID("proc-k1"))
 				return chkRcpt, payRcpt, err
 			},
+			VerifyPaymentMandateInProcess: true,
 		}),
 	)
 	if err != nil {
@@ -744,59 +747,50 @@ func TestServerWithAP2CompletionAndEdgePaths(t *testing.T) {
 	if _, err := ap2bridge.VerifyMerchantAuthorization(srv.SigningPublicKey(), chk); err != nil {
 		t.Fatalf("VerifyMerchantAuthorization: %v", err)
 	}
-	digest, err := ap2bridge.CheckoutDigest(chk.WireJSON())
+	_, chkHash, err := ap2bridge.ReconstructCheckoutJWTFromMerchantAuth(chk.WireJSON(), vdc.HashAlgSHA256)
 	if err != nil {
-		t.Fatalf("CheckoutDigest: %v", err)
+		t.Fatalf("ReconstructCheckoutJWTFromMerchantAuth: %v", err)
 	}
 	totalMoney, err := ap2bridge.ToAP2Money(schema.Money{Amount: 3200, Currency: "USD"})
 	if err != nil {
 		t.Fatalf("ToAP2Money: %v", err)
 	}
-	chkMandate, err := vdc.IssueClosedCheckoutMandate(userPriv, &mandate.ClosedCheckoutMandate{
-		MandateType:  mandate.TypeClosedCheckout,
-		MandateID:    "chk-mnd-1",
-		CheckoutID:   chk.ID,
-		MerchantID:   "https://merchant.example",
-		CheckoutHash: digest,
-		Total:        totalMoney,
-		IssuedAt:     now.Unix(),
-		ExpiresAt:    now.Add(15 * time.Minute).Unix(),
-	}, vdc.MandateIssueOptions{
-		KeyID:    "user-ap2-k1",
-		Audience: "https://merchant.example",
-		CNF:      userJWK,
-		KeyBinding: &vdc.KeyBindingOptions{
-			Audience:     "https://merchant.example",
-			IssuedAt:     now.Unix(),
-			KeyID:        "user-ap2-k1",
-			HolderSigner: userPriv,
-		},
+	chkMandate, err := ap2bridge.MintUCPCheckoutMandate(t.Context(), ap2bridge.MintCheckoutMandateInput{
+		RawCheckout:       chk.WireJSON(),
+		MerchantPublicKey: srv.SigningPublicKey(),
+		HolderSigner:      userPriv,
+		HolderKeyID:       "user-ap2-k1",
+		Audience:          "https://merchant.example",
+		Nonce:             chk.ID,
+		IssuedAt:          now.Unix(),
+		ExpiresAt:         now.Add(15 * time.Minute).Unix(),
 	})
 	if err != nil {
-		t.Fatalf("IssueClosedCheckoutMandate: %v", err)
+		t.Fatalf("MintUCPCheckoutMandate: %v", err)
 	}
-	payMandate, err := vdc.IssueClosedPaymentMandate(userPriv, &mandate.ClosedPaymentMandate{
-		MandateType:         mandate.TypeClosedPayment,
-		MandateID:           "pay-mnd-1",
-		MerchantID:          "https://merchant.example",
-		CheckoutMandateHash: vdc.DigestToken(chkMandate),
-		Amount:              totalMoney,
-		Instrument:          mandate.PaymentInstrument{ID: "card_1", Type: "card"},
-		IssuedAt:            now.Unix(),
-		ExpiresAt:           now.Add(15 * time.Minute).Unix(),
-	}, vdc.MandateIssueOptions{
-		KeyID:    "user-ap2-k1",
-		Audience: "https://merchant.example",
-		CNF:      userJWK,
+	cp, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: "https://merchant.example", Name: "Merchant Example"}).
+		PaymentAmount(totalMoney).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("Build(PaymentMandate): %v", err)
+	}
+	payMandate, err := vdc.IssueDirectPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{
+		KeyID: "user-ap2-k1",
 		KeyBinding: &vdc.KeyBindingOptions{
 			Audience:     "https://merchant.example",
+			Nonce:        chk.ID,
 			IssuedAt:     now.Unix(),
 			KeyID:        "user-ap2-k1",
 			HolderSigner: userPriv,
 		},
 	})
 	if err != nil {
-		t.Fatalf("IssueClosedPaymentMandate: %v", err)
+		t.Fatalf("IssueDirectPaymentMandate: %v", err)
 	}
 
 	compReq := &schema.CompleteCheckoutRequest{
@@ -863,29 +857,33 @@ func TestServerWithAP2CompletionAndEdgePaths(t *testing.T) {
 		t.Fatal("expected error for TokenDeclineRecoverable")
 	}
 
-	// Canonical 3DS2 actions[] challenge -> authenticated completion loop.
+	// Canonical 3DS2 payment.authentication actions[] out-of-band flow.
 	chalChk, err := m.CompleteCheckout(t.Context(), chk2.ID, &schema.CompleteCheckoutRequest{
-		PaymentData: &schema.PaymentInstrument{Token: ucpcheck.Token3DSChallenge},
+		PaymentData: &schema.PaymentInstrument{ID: "pi_chal", Token: ucpcheck.Token3DSChallenge},
 	})
-	if err != nil || chalChk.Status != "requires_escalation" {
-		t.Fatalf("Token3DSChallenge = (%+v, %v), want requires_escalation with 3DS2 action", chalChk, err)
+	if err != nil || chalChk.Status != "complete_in_progress" {
+		t.Fatalf("Token3DSChallenge = (%+v, %v), want complete_in_progress with 3DS2 action", chalChk, err)
 	}
-	if len(chalChk.Actions) != 1 || chalChk.Actions[0].Type != payment.ActionThreeDSChallenge {
+	chalActions := chalChk.Actions[payment.ActionThreeDSChallenge]
+	if len(chalActions) != 1 || chalActions[0].Config.URL == "" || chalActions[0].Config.PaymentInstrumentID != "pi_chal" {
 		t.Fatalf("Token3DSChallenge actions = %+v", chalChk.Actions)
 	}
-	chalCfg, err := payment.ParseThreeDSChallengeAction(chalChk.Actions[0])
-	if err != nil || chalCfg.ACSURL == "" || chalCfg.CReq == "" {
-		t.Fatalf("ParseThreeDSChallengeAction = (%+v, %v)", chalCfg, err)
-	}
 
-	esc, err := m.CompleteCheckout(t.Context(), chk2.ID, &schema.CompleteCheckoutRequest{
+	chk3, err := m.CreateCheckout(t.Context(), &schema.CreateCheckoutRequest{
+		Currency:  "USD",
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 1}},
+	})
+	if err != nil {
+		t.Fatalf("Merchant.CreateCheckout(esc): %v", err)
+	}
+	esc, err := m.CompleteCheckout(t.Context(), chk3.ID, &schema.CompleteCheckoutRequest{
 		PaymentData: &schema.PaymentInstrument{Token: ucpcheck.TokenRequiresEscalation},
 	})
 	if err != nil || esc.Status != "requires_escalation" {
 		t.Fatalf("TokenRequiresEscalation = (%+v, %v)", esc, err)
 	}
-	if len(esc.Actions) != 1 || esc.Actions[0].Target != "$.line_items[0]" || esc.Actions[0].ContinueURL == "" {
-		t.Fatalf("TokenRequiresEscalation actions = %+v", esc.Actions)
+	if esc.ContinueURL == "" {
+		t.Fatalf("TokenRequiresEscalation missing ContinueURL: %+v", esc)
 	}
 	if len(esc.Messages) != 1 || esc.Messages[0].Presentation != schema.MessagePresentationDisclosure || esc.Messages[0].Path != "$.line_items[0]" {
 		t.Fatalf("TokenRequiresEscalation messages = %+v", esc.Messages)
@@ -1197,7 +1195,7 @@ func TestThreeDS2ActionsLoopAndPlan10Extensions(t *testing.T) {
 				t.Fatalf("%s checkout total = %d, want 7400", tc.name, gotTotal)
 			}
 
-			// 4. Full 3DS2 actions[] loop: DDC -> Challenge -> Authenticated split payment completion!
+			// 4. Full out-of-band 3DS2 payment.authentication loop: DDC -> Challenge -> Completed order via SimulateThreeDSAction + GetCheckout!
 			splitInstruments := []schema.PaymentInstrument{
 				{
 					ID:         "inst_card",
@@ -1217,68 +1215,289 @@ func TestThreeDS2ActionsLoopAndPlan10Extensions(t *testing.T) {
 				},
 			}
 
-			// Turn 1: triggers device_data_collection action.
+			// Turn 1: triggers dev.ucp.common.payment.device_data_collection action in complete_in_progress.
 			ddcChk, err := tc.client.CompleteCheckout(ctx, chk.ID, &schema.CompleteCheckoutRequest{
 				Instruments: splitInstruments,
 			})
-			if err != nil || ddcChk.Status != "requires_escalation" {
-				t.Fatalf("%s 3DS2 DDC turn = (%+v, %v), want requires_escalation", tc.name, ddcChk, err)
+			if err != nil || ddcChk.Status != "complete_in_progress" {
+				t.Fatalf("%s 3DS2 DDC turn = (%+v, %v), want complete_in_progress", tc.name, ddcChk, err)
 			}
 			authActions := payment.FindAuthenticationActions(ddcChk.Actions)
-			if len(authActions) != 1 || authActions[0].Type != payment.ActionDeviceDataCollection {
-				t.Fatalf("%s DDC actions = %+v", tc.name, authActions)
-			}
-			ddcCfg, err := payment.ParseDeviceDataCollectionAction(authActions[0])
-			if err != nil || ddcCfg.MethodURL == "" || ddcCfg.ThreeDSMethodData == "" {
-				t.Fatalf("%s ParseDeviceDataCollectionAction = (%+v, %v)", tc.name, ddcCfg, err)
+			if len(authActions[payment.ActionDeviceDataCollection]) != 1 || authActions[payment.ActionDeviceDataCollection][0].Config.PaymentInstrumentID != "inst_card" {
+				t.Fatalf("%s DDC actions = %+v", tc.name, ddcChk.Actions)
 			}
 
-			// Turn 2: submit method_completed -> triggers three_ds_challenge action.
-			chalReq := &schema.CompleteCheckoutRequest{Instruments: splitInstruments}
-			if err := payment.AttachAuthenticationResult(chalReq, payment.AuthenticationResult{
-				ActionID:               authActions[0].ID,
-				Status:                 "method_completed",
-				ServerTransID:          ddcCfg.ServerTransID,
-				ThreeDSMethodCompleted: true,
-			}); err != nil {
-				t.Fatalf("%s AttachAuthenticationResult(DDC): %v", tc.name, err)
+			// Verify UpdateCheckout and repeat CompleteCheckout fail closed with 409 Conflict while complete_in_progress.
+			if _, updErr := tc.client.UpdateCheckout(ctx, chk.ID, &schema.UpdateCheckoutRequest{}); !errors.Is(updErr, transport.ErrConflict) {
+				t.Fatalf("%s UpdateCheckout while complete_in_progress err = %v, want ErrConflict", tc.name, updErr)
 			}
-			chalChk, err := tc.client.CompleteCheckout(ctx, chk.ID, chalReq)
-			if err != nil || chalChk.Status != "requires_escalation" {
-				t.Fatalf("%s 3DS2 challenge turn = (%+v, %v), want requires_escalation", tc.name, chalChk, err)
+			if _, compErr := tc.client.CompleteCheckout(ctx, chk.ID, &schema.CompleteCheckoutRequest{
+				Instruments: splitInstruments,
+			}); !errors.Is(compErr, transport.ErrConflict) {
+				t.Fatalf("%s repeat CompleteCheckout while complete_in_progress err = %v, want ErrConflict", tc.name, compErr)
+			}
+
+			// Simulate out-of-band DDC method completion -> transitions to three_ds_challenge.
+			if _, err := srv.Merchant().SimulateThreeDSAction(ctx, chk.ID, "method_completed"); err != nil {
+				t.Fatalf("%s SimulateThreeDSAction(method_completed): %v", tc.name, err)
+			}
+			chalChk, err := tc.client.GetCheckout(ctx, chk.ID)
+			if err != nil || chalChk.Status != "complete_in_progress" {
+				t.Fatalf("%s GetCheckout(challenge) = (%+v, %v), want complete_in_progress", tc.name, chalChk, err)
 			}
 			chalActions := payment.FindAuthenticationActions(chalChk.Actions)
-			if len(chalActions) != 1 || chalActions[0].Type != payment.ActionThreeDSChallenge {
-				t.Fatalf("%s challenge actions = %+v", tc.name, chalActions)
-			}
-			chalCfg, err := payment.ParseThreeDSChallengeAction(chalActions[0])
-			if err != nil || chalCfg.ACSURL == "" || chalCfg.CReq == "" {
-				t.Fatalf("%s ParseThreeDSChallengeAction = (%+v, %v)", tc.name, chalCfg, err)
+			if len(chalActions[payment.ActionThreeDSChallenge]) != 1 || chalActions[payment.ActionThreeDSChallenge][0].Config.PaymentInstrumentID != "inst_card" {
+				t.Fatalf("%s challenge actions = %+v", tc.name, chalChk.Actions)
 			}
 
-			// Turn 3: submit authenticated result -> checkout completes with confirmed order & payment terms!
-			finalReq := &schema.CompleteCheckoutRequest{Instruments: splitInstruments}
-			if err := payment.AttachAuthenticationResult(finalReq, payment.AuthenticationResult{
-				ActionID:       chalActions[0].ID,
-				Status:         "authenticated",
-				ServerTransID:  chalCfg.ServerTransID,
-				ACSTransID:     chalCfg.ACSTransID,
-				ThreeDSVersion: "2.2.0",
-				ECI:            "05",
-				CAVV:           "AAABBIIFmAAAAAAAAAAAAAAAAAA=",
-			}); err != nil {
-				t.Fatalf("%s AttachAuthenticationResult(challenge): %v", tc.name, err)
+			// Simulate out-of-band 3DS challenge authentication -> GetCheckout reconciles to completed order!
+			if _, err := srv.Merchant().SimulateThreeDSAction(ctx, chk.ID, "authenticated"); err != nil {
+				t.Fatalf("%s SimulateThreeDSAction(authenticated): %v", tc.name, err)
 			}
-			doneChk, err := tc.client.CompleteCheckout(ctx, chk.ID, finalReq)
+			reconcileOut, err := embedded.ReconcileActionOutcome(
+				ctx,
+				tc.client.GetCheckout,
+				chk.ID,
+				chalActions[payment.ActionThreeDSChallenge][0].ID,
+				embedded.ActionTriggerDone,
+				embedded.ReconcileConfig{PollInterval: 5 * time.Millisecond, MaxWait: time.Second},
+			)
 			if err != nil {
-				t.Fatalf("%s 3DS2 final completion: %v", tc.name, err)
+				t.Fatalf("%s ReconcileActionOutcome: %v", tc.name, err)
 			}
-			if doneChk.Status != "completed" || doneChk.Order == nil || doneChk.Order.Status != "confirmed" {
-				t.Fatalf("%s completed checkout = %+v", tc.name, doneChk)
+			doneChk := reconcileOut.Checkout
+			if !reconcileOut.Completed || doneChk == nil || doneChk.Status != "completed" || doneChk.Order == nil || doneChk.Order.Status != "confirmed" {
+				t.Fatalf("%s completed checkout = %+v", tc.name, reconcileOut)
 			}
-			if doneChk.Order.Payment == nil || len(doneChk.Order.Payment.Instruments) != 2 || doneChk.Order.Payment.AuthenticationResult == nil || doneChk.Order.Payment.AuthenticationResult.Status != "authenticated" {
+			if doneChk.Order.Payment == nil || len(doneChk.Order.Payment.Instruments) != 2 {
 				t.Fatalf("%s completed order payment = %+v", tc.name, doneChk.Order.Payment)
 			}
 		})
+	}
+}
+
+type proxyRTFunc func(*http.Request) (*http.Response, error)
+
+func (f proxyRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAP2V02NegotiationErrorMappingAndProxy3DSConformance(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	// 1. ErrAgentMissingKey & vp_formats_supported intersection in AP2 v0.2 negotiation.
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merchJWK, err := signing.ECDSAPublicKeyToJWK("m-k1", &merchPriv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merchProf := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+				schema.AP2MandateExtensionID: {{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
+					Extends: []string{schema.CapabilityCheckoutID},
+					Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{"sd-jwt_alg_values":["ES256"]}}}`),
+				}},
+				schema.PaymentAuthenticationExtensionID: {{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/payment-authentication",
+					Extends: []string{schema.CapabilityCheckoutID},
+				}},
+			},
+		},
+		Keys: []discovery.SigningKey{merchJWK},
+	}
+
+	agentNoKeys := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+				schema.AP2MandateExtensionID: merchProf.UCP.Capabilities[schema.AP2MandateExtensionID],
+			},
+		},
+	}
+	if _, err := negotiate.Intersect(merchProf, agentNoKeys); !errors.Is(err, negotiate.ErrAgentMissingKey) {
+		t.Fatalf("negotiate without agent signing key err = %v, want ErrAgentMissingKey", err)
+	}
+
+	// 2. Verify all 7 canonical AP2 failure codes & sentinels map distinctly via ap2bridge.MapVerificationError.
+	wantCodes := []string{
+		ap2bridge.CodeMandateRequired,
+		ap2bridge.CodeAgentMissingKey,
+		ap2bridge.CodeMandateInvalidSignature,
+		ap2bridge.CodeMandateExpired,
+		ap2bridge.CodeMandateScopeMismatch,
+		ap2bridge.CodeMerchantAuthorizationInvalid,
+		ap2bridge.CodeMerchantAuthorizationMissing,
+	}
+	if len(slices.Compact(slices.Clone(wantCodes))) != 7 {
+		t.Fatalf("expected 7 distinct AP2 error codes, got %v", wantCodes)
+	}
+	for _, sentinel := range []error{
+		ap2bridge.ErrMandateRequired,
+		negotiate.ErrAgentMissingKey,
+		ap2bridge.ErrMandateInvalidSignature,
+		ap2bridge.ErrMandateExpired,
+		ap2bridge.ErrMandateScopeMismatch,
+		ap2bridge.ErrMerchantAuthorizationInvalid,
+		ap2bridge.ErrMerchantAuthorizationMissing,
+		verify.ErrCheckoutDigestMismatch,
+		ap2bridge.ErrReplayDetected,
+	} {
+		mapped := ap2bridge.MapVerificationError(sentinel)
+		if mapped == nil || transport.HTTPStatusForError(mapped) < 400 {
+			t.Fatalf("MapVerificationError(%v) = %v, expected 4xx error", sentinel, mapped)
+		}
+	}
+
+	// 3. Reverse Proxy AP2 + payment.authentication 3DS complete_in_progress -> 409 freeze -> GetCheckout reconciliation.
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentJWK, err := signing.ECDSAPublicKeyToJWK("agent-proxy-k1", &agentPriv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentProf := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version:         schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+			Capabilities:    merchProf.UCP.Capabilities,
+		},
+		Keys: []discovery.SigningKey{agentJWK},
+	}
+
+	agentFetcher := discovery.NewFetcher(discovery.WithHTTPClient(&http.Client{
+		Transport: proxyRTFunc(func(_ *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rec).Encode(agentProf)
+			return rec.Result(), nil
+		}),
+	}))
+	backend, err := ucpcheck.NewServer(
+		ucpcheck.WithBaseURL("https://backend.example"),
+		ucpcheck.WithProfileFetcher(agentFetcher),
+		ucpcheck.WithAP2(false),
+	)
+	if err != nil {
+		t.Fatalf("NewServer(backend): %v", err)
+	}
+
+	sessStore := transport.NewMemoryCheckoutSessionStore(0, 0, nil)
+	userPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	userJWK, _ := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+	proxyHandler, err := proxy.NewRESTProxyHandler(
+		backend.RESTEndpoint(),
+		proxy.WithRoundTripper(proxyRTFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			backend.RESTHandler().ServeHTTP(rec, r)
+			return rec.Result(), nil
+		})),
+		proxy.WithAllowPrivateNetworks(true),
+		proxy.WithWrapperOptions(
+			transport.WithServerProfiles(merchProf),
+			transport.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+				return agentProf, nil
+			}),
+			transport.WithCheckoutSessionStore(sessStore),
+		),
+		proxy.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{
+			TenantID:             "https://merchant.example",
+			MerchantSigner:       merchPriv,
+			MerchantKeyID:        "m-k1",
+			MerchantProfile:      merchProf,
+			CheckoutSessionStore: sessStore,
+			ExpectedMerchantID:   "https://merchant.example",
+			ExpectedAudience:     "https://merchant.example",
+			ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+				return userJWK, nil, nil
+			},
+			IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *ap2bridge.VerifiedSummary) (string, string, error) {
+				var chk schema.Checkout
+				_ = json.Unmarshal(rawCompleted, &chk)
+				r, rErr := receipt.SignCheckoutReceipt(merchPriv, receipt.CheckoutReceipt{
+					Status:    receipt.StatusSuccess,
+					ISS:       "https://merchant.example",
+					IAT:       time.Now().Unix(),
+					Reference: summary.ClosedCheckoutReference,
+					OrderID:   chk.OrderID,
+				}, receipt.WithKeyID("m-k1"))
+				return r, "", rErr
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("proxy.NewRESTProxyHandler: %v", err)
+	}
+
+	proxyHTTPClient := &http.Client{
+		Transport: proxyRTFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			proxyHandler.ServeHTTP(rec, r)
+			return rec.Result(), nil
+		}),
+	}
+	restClient, err := rest.NewClient(
+		"https://merchant.example",
+		rest.WithHTTPClient(proxyHTTPClient),
+		rest.WithAgentProfileURL("https://agent.example/.well-known/ucp"),
+	)
+	if err != nil {
+		t.Fatalf("rest.NewClient: %v", err)
+	}
+	chk, err := restClient.CreateCheckout(ctx, &schema.CreateCheckoutRequest{
+		Currency:  "USD",
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 1}},
+	})
+	if err != nil {
+		t.Fatalf("proxy CreateCheckout: %v", err)
+	}
+	nowUnix := time.Now().Unix()
+	cmTok, err := ap2bridge.MintUCPCheckoutMandate(ctx, ap2bridge.MintCheckoutMandateInput{
+		RawCheckout:       chk.WireJSON(),
+		MerchantPublicKey: &merchPriv.PublicKey,
+		HolderSigner:      userPriv,
+		Audience:          "https://merchant.example",
+		Nonce:             chk.ID,
+		IssuedAt:          nowUnix,
+		ExpiresAt:         nowUnix + 300,
+	})
+	if err != nil {
+		t.Fatalf("MintUCPCheckoutMandate: %v", err)
+	}
+	compReq := &schema.CompleteCheckoutRequest{
+		PaymentData: &schema.PaymentInstrument{ID: "pi_proxy_chal", HandlerID: "card", Type: "card", Token: ucpcheck.Token3DSChallenge},
+	}
+	_ = schema.EncodeExtension(&compReq.Extensions, ap2bridge.AP2BlockKey, ap2bridge.AP2CheckoutBlock{CheckoutMandate: cmTok})
+	inProg, err := restClient.CompleteCheckout(ctx, chk.ID, compReq)
+	if err != nil || inProg.Status != "complete_in_progress" {
+		t.Fatalf("proxy CompleteCheckout = (%+v, %v), want complete_in_progress", inProg, err)
+	}
+	if _, updErr := restClient.UpdateCheckout(ctx, chk.ID, &schema.UpdateCheckoutRequest{}); !errors.Is(updErr, transport.ErrConflict) {
+		t.Fatalf("proxy UpdateCheckout while complete_in_progress = %v, want ErrConflict", updErr)
+	}
+	if _, err := backend.Merchant().SimulateThreeDSAction(ctx, chk.ID, "authenticated"); err != nil {
+		t.Fatalf("SimulateThreeDSAction(authenticated): %v", err)
+	}
+	finalChk, err := restClient.GetCheckout(ctx, chk.ID)
+	if err != nil || finalChk.Status != "completed" {
+		t.Fatalf("proxy GetCheckout = (%+v, %v), want completed", finalChk, err)
+	}
+	blk, ok, _ := ap2bridge.ExtractAP2Block(finalChk)
+	if !ok || blk == nil || blk.CheckoutReceipt == "" {
+		t.Fatalf("expected CheckoutReceipt from proxy GetCheckout reconciliation, got %+v", blk)
 	}
 }

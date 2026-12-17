@@ -1147,7 +1147,7 @@ func TestAllSchemaTypesValidateNilAndConstraints(t *testing.T) {
 		{"CreateCheckoutRequest bad currency", &schema.CreateCheckoutRequest{Currency: "U"}},
 		{"CreateCheckoutRequest long currency", &schema.CreateCheckoutRequest{Currency: "USDD"}},
 		{"UpdateCheckoutRequest", &schema.UpdateCheckoutRequest{LineItems: []schema.LineItemInput{badLineItemIn}, Fulfillment: badFul, Payment: badPay, Discounts: badDisc, Loyalty: badLoy, Extensions: badExt}},
-		{"Checkout", &schema.Checkout{UCP: &badUCP, Currency: "USDD", LineItems: []schema.LineItem{badLineItem}, Totals: []schema.Total{badTotal}, Fulfillment: badFul, Payment: badPay, Discounts: badDisc, Loyalty: badLoy, Order: badOrder, Messages: []schema.CheckoutMessage{{}}, Actions: []schema.Action{badAction}, Extensions: badExt}},
+		{"Checkout", &schema.Checkout{UCP: &badUCP, Currency: "USDD", LineItems: []schema.LineItem{badLineItem}, Totals: []schema.Total{badTotal}, Fulfillment: badFul, Payment: badPay, Discounts: badDisc, Loyalty: badLoy, Order: badOrder, Messages: []schema.CheckoutMessage{{}}, Actions: map[string][]schema.PaymentAction{"dev.ucp.common.payment.three_ds_challenge": {{}}}, Extensions: badExt}},
 		{"Checkout short currency", &schema.Checkout{ID: "1", Status: "completed", Currency: "U"}},
 		{"Order", badOrder},
 		{"Order short currency", &schema.Order{ID: "1", Status: "confirmed", Currency: "U"}},

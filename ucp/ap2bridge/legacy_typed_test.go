@@ -17,6 +17,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
 )
@@ -83,12 +84,17 @@ func TestWrapCheckoutServiceLegacyCodecSignsServedWireJSON(t *testing.T) {
 		t.Fatal("wrapped checkout service must implement transport.CheckoutWireFinalizer")
 	}
 
+	ap2JWK, err := signing.ECDSAPublicKeyToJWK("ap2-merchant-k1", &ap2Priv.PublicKey)
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK: %v", err)
+	}
 	handlers := transport.Handlers{Checkout: wrapped}
 	profLegacy, err := transport.BuildMerchantProfile(
 		"https://merchant.example",
 		legacy.Version20260111,
 		handlers,
 		transport.WithProfileRESTEndpoint("https://merchant.example/ucp"),
+		transport.WithProfileSigningKeys(ap2JWK),
 		transport.WithProfileExtensions(map[string][]discovery.CapabilityEntry{
 			schema.AP2MandateExtensionID: {{
 				Version: legacy.Version20260111,

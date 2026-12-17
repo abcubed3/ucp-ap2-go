@@ -1,0 +1,275 @@
+{
+  "spec_version": "2026-08-25",
+  "upstream_ap2_commit": "b4587ac1d055888a73b4b21750973cffba961793",
+  "discovery_profile": {
+    "ucp": {
+      "version": "2026-08-25",
+      "services": {
+        "dev.ucp.shopping": [
+          {
+            "version": "2026-08-25",
+            "transport": "rest",
+            "endpoint": "https://merchant.example/ucp/v1"
+          }
+        ]
+      },
+      "payment_handlers": {
+        "com.example.card": [
+          {
+            "id": "card",
+            "version": "1.0"
+          }
+        ]
+      },
+      "capabilities": {
+        "dev.ucp.shopping.checkout": [
+          {
+            "version": "2026-08-25",
+            "spec": "https://ucp.dev/2026-08-25/specification/checkout/",
+            "schema": "https://ucp.dev/2026-08-25/schemas/checkout.schema.json"
+          }
+        ],
+        "dev.ucp.common.payment.ap2_mandate": [
+          {
+            "version": "2026-08-25",
+            "spec": "https://ucp.dev/2026-08-25/specification/payment/extensions/ap2-mandates/",
+            "schema": "https://ucp.dev/2026-08-25/schemas/payment_ap2_mandate.schema.json",
+            "extends": ["dev.ucp.shopping.checkout"],
+            "config": {
+              "vp_formats_supported": {
+                "dc+sd-jwt": {
+                  "sd-jwt_alg_values": ["ES256", "ES384", "EdDSA"],
+                  "kb-jwt_alg_values": ["ES256", "EdDSA"]
+                }
+              }
+            }
+          }
+        ],
+        "dev.ucp.common.payment.authentication": [
+          {
+            "version": "2026-08-25",
+            "spec": "https://ucp.dev/2026-08-25/specification/payment/extensions/authentication/",
+            "schema": "https://ucp.dev/2026-08-25/schemas/payment_authentication.schema.json",
+            "extends": ["dev.ucp.shopping.checkout"]
+          }
+        ]
+      }
+    }
+  },
+  "payment_auth_responses": [
+    {
+      "name": "shopping_ddc_incomplete",
+      "version": "2026-08-25",
+      "extensions": ["dev.ucp.common.payment.authentication"],
+      "payload": {
+        "id": "chk_ddc_vec_1",
+        "status": "incomplete",
+        "currency": "USD",
+        "line_items": [
+          {
+            "id": "li_1",
+            "item": {"id": "sku_beans", "title": "Single Origin Beans", "price": 2500},
+            "quantity": 1,
+            "totals": [{"type": "total", "amount": 2500}]
+          }
+        ],
+        "totals": [{"type": "total", "amount": 2500}],
+        "actions": {
+          "dev.ucp.common.payment.device_data_collection": [
+            {
+              "id": "act_ddc_1",
+              "config": {
+                "payment_instrument_id": "pm_card_4242",
+                "url": "https://acs.merchant.example/3ds/ddc"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "shopping_3ds_complete_in_progress",
+      "version": "2026-08-25",
+      "extensions": ["dev.ucp.common.payment.authentication"],
+      "payload": {
+        "id": "chk_3ds_vec_1",
+        "status": "complete_in_progress",
+        "currency": "USD",
+        "line_items": [
+          {
+            "id": "li_1",
+            "item": {"id": "sku_espresso", "title": "Espresso Grinder", "price": 45000},
+            "quantity": 1,
+            "totals": [{"type": "total", "amount": 45000}]
+          }
+        ],
+        "totals": [{"type": "total", "amount": 45000}],
+        "continue_url": "https://merchant.example/checkout/chk_3ds_vec_1/continue",
+        "actions": {
+          "dev.ucp.common.payment.three_ds_challenge": [
+            {
+              "id": "act_3ds_1",
+              "config": {
+                "payment_instrument_id": "pm_card_4242",
+                "url": "https://acs.merchant.example/3ds/challenge"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "lodging_3ds_complete_in_progress",
+      "version": "2026-08-25",
+      "extensions": ["dev.ucp.common.payment.authentication", "dev.ucp.lodging.booking"],
+      "payload": {
+        "id": "chk_lodging_3ds_1",
+        "status": "complete_in_progress",
+        "currency": "USD",
+        "line_items": [
+          {
+            "id": "li_stay_1",
+            "item": {"id": "room_king", "title": "King Suite (1 Night)", "price": 32000},
+            "quantity": 1,
+            "totals": [{"type": "total", "amount": 32000}]
+          }
+        ],
+        "totals": [{"type": "total", "amount": 32000}],
+        "continue_url": "https://hotel.example/bookings/chk_lodging_3ds_1/continue",
+        "actions": {
+          "dev.ucp.common.payment.three_ds_challenge": [
+            {
+              "id": "act_lodging_3ds_1",
+              "config": {
+                "payment_instrument_id": "pm_card_9999",
+                "url": "https://acs.hotel.example/3ds/challenge"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "food_3ds_complete_in_progress",
+      "version": "draft",
+      "extensions": ["dev.ucp.food.checkout", "dev.ucp.common.payment.authentication"],
+      "payload": {
+        "id": "chk_food_3ds_1",
+        "status": "complete_in_progress",
+        "currency": "USD",
+        "line_items": [
+          {
+            "id": "li_food_1",
+            "item": {"id": "dish_ramen", "title": "Tonkotsu Ramen", "price": 1800},
+            "quantity": 2,
+            "totals": [{"type": "total", "amount": 3600}]
+          }
+        ],
+        "totals": [{"type": "total", "amount": 3600}],
+        "continue_url": "https://kitchen.example/orders/chk_food_3ds_1/continue",
+        "actions": {
+          "dev.ucp.common.payment.three_ds_challenge": [
+            {
+              "id": "act_food_3ds_1",
+              "config": {
+                "payment_instrument_id": "pm_card_1111",
+                "url": "https://acs.kitchen.example/3ds/challenge"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "directional_rejections": [
+    {
+      "name": "actions_on_shopping_complete_request",
+      "version": "2026-08-25",
+      "op": "complete_checkout",
+      "extensions": ["dev.ucp.common.payment.authentication"],
+      "payload": {
+        "currency": "USD",
+        "actions": {
+          "dev.ucp.common.payment.three_ds_challenge": [
+            {
+              "id": "act_bad",
+              "config": {"payment_instrument_id": "pm_1", "url": "https://acs.example/3ds"}
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "actions_on_lodging_create_request",
+      "version": "2026-08-25",
+      "op": "create_checkout",
+      "extensions": ["dev.ucp.common.payment.authentication", "dev.ucp.lodging.booking"],
+      "payload": {
+        "currency": "USD",
+        "actions": {
+          "dev.ucp.common.payment.device_data_collection": [
+            {
+              "id": "act_bad_lodging",
+              "config": {"payment_instrument_id": "pm_1", "url": "https://acs.example/ddc"}
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "actions_on_food_draft_update_request",
+      "version": "draft",
+      "op": "update_checkout",
+      "extensions": ["dev.ucp.food.checkout", "dev.ucp.common.payment.authentication"],
+      "payload": {
+        "currency": "USD",
+        "actions": {
+          "dev.ucp.common.payment.three_ds_challenge": [
+            {
+              "id": "act_bad_food",
+              "config": {"payment_instrument_id": "pm_1", "url": "https://acs.example/3ds"}
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "ap2_merchant_authorization_on_request",
+      "version": "2026-08-25",
+      "op": "complete_checkout",
+      "extensions": ["dev.ucp.common.payment.ap2_mandate"],
+      "payload": {
+        "payment_data": {"handler_id": "card", "type": "card", "token": "tok_1"},
+        "ap2": {"merchant_authorization": "eyJhbGciOiJFUzI1NiJ9..c2ln"}
+      }
+    },
+    {
+      "name": "ap2_checkout_mandate_on_create_request",
+      "version": "2026-08-25",
+      "op": "create_checkout",
+      "extensions": ["dev.ucp.common.payment.ap2_mandate"],
+      "payload": {
+        "currency": "USD",
+        "ap2": {"checkout_mandate": "eyJhbGciOiJFUzI1NiJ9.e30.c2ln~disp~hdr.pay.sig"}
+      }
+    },
+    {
+      "name": "ap2_checkout_mandate_on_update_request",
+      "version": "2026-08-25",
+      "op": "update_checkout",
+      "extensions": ["dev.ucp.common.payment.ap2_mandate"],
+      "payload": {
+        "currency": "USD",
+        "ap2": {"checkout_mandate": "eyJhbGciOiJFUzI1NiJ9.e30.c2ln~disp~hdr.pay.sig"}
+      }
+    }
+  ],
+  "embedded_action_frames": {
+    "action_ready_request": "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"action.ready\",\"params\":{\"id\":\"act_3ds_1\",\"version\":\"2026-08-25\"}}",
+    "action_ready_response": "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{}}",
+    "action_done_request": "{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"method\":\"action.done\",\"params\":{\"transaction_status\":\"Y\"}}",
+    "action_done_response": "{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"result\":{}}",
+    "action_error_failed_request": "{\"jsonrpc\":\"2.0\",\"id\":\"3\",\"method\":\"action.error\",\"params\":{\"code\":\"action_failed\",\"message\":\"Challenge timed out\"}}",
+    "action_error_custom_request": "{\"jsonrpc\":\"2.0\",\"id\":\"4\",\"method\":\"action.error\",\"params\":{\"code\":\"issuer_acs_custom_99\",\"message\":\"Issuer declined at ACS\"}}"
+  }
+}

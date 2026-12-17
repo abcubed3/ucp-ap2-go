@@ -22,7 +22,6 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
@@ -444,6 +443,7 @@ func TestAgentCardBuildServeFetchAndSSRFProtection(t *testing.T) {
 				Version: schema.SpecVersion,
 				Spec:    "https://ucp.dev/" + schema.SpecVersion + "/specification/ap2-mandate",
 				Extends: []string{schema.CapabilityCheckoutID},
+				Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`),
 			}},
 		}),
 	)
@@ -622,39 +622,38 @@ func TestA2AFullLifecycleWithAP2MandatesReceiptsAndSignatures(t *testing.T) {
 	stub := newStubA2AMerchant()
 	sharedSessions := transport.NewMemoryCheckoutSessionStore(64, transport.DefaultSessionTTL, time.Now)
 	wrappedCheckout, err := ap2bridge.WrapCheckoutService(stub, ap2bridge.CheckoutMiddlewareConfig{
-		MerchantSigner:       merchantPriv,
-		MerchantKeyID:        "merchant-k1",
-		ExpectedMerchantID:   "https://merchant.example",
-		CheckoutSessionStore: sharedSessions,
+		MerchantSigner:                merchantPriv,
+		MerchantKeyID:                 "merchant-k1",
+		ExpectedMerchantID:            "https://merchant.example",
+		CheckoutSessionStore:          sharedSessions,
+		VerifyPaymentMandateInProcess: true,
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return userVDCJWK, nil, nil
 		},
-		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *verify.VerifiedSummary) (string, string, error) {
+		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *ap2bridge.VerifiedSummary) (string, string, error) {
 			var chk schema.Checkout
 			if err := json.Unmarshal(rawCompleted, &chk); err != nil {
 				return "", "", err
 			}
 			now := time.Now().UTC().Unix()
 			chkRec, err := receipt.SignCheckoutReceipt(merchantPriv, receipt.CheckoutReceipt{
-				ReceiptID:           "cr_" + chk.OrderID,
-				OrderID:             chk.OrderID,
-				CheckoutMandateHash: summary.CheckoutMandateHash,
-				MerchantID:          "https://merchant.example",
-				Total:               summary.Amount,
-				IssuedAt:            now,
+				Status:    receipt.StatusSuccess,
+				ISS:       "https://merchant.example",
+				IAT:       now,
+				Reference: summary.ClosedCheckoutReference,
+				OrderID:   chk.OrderID,
 			}, receipt.WithKeyID("merchant-k1"))
 			if err != nil {
 				return "", "", err
 			}
 			payRec, err := receipt.SignPaymentReceipt(processorPriv, receipt.PaymentReceipt{
-				ReceiptID:           "pr_" + chk.OrderID,
-				ProcessorID:         "proc.example",
-				PaymentMandateHash:  summary.PaymentMandateHash,
-				CheckoutReceiptHash: receipt.DigestReceipt(chkRec),
-				Amount:              summary.Amount,
-				Status:              receipt.StatusCaptured,
-				TransactionID:       "txn_" + chk.OrderID,
-				IssuedAt:            now,
+				Status:                receipt.StatusSuccess,
+				ISS:                   "proc.example",
+				IAT:                   now,
+				Reference:             summary.ClosedPaymentReference,
+				PaymentID:             "pay_" + chk.OrderID,
+				PSPConfirmationID:     "psp_" + chk.OrderID,
+				NetworkConfirmationID: "net_" + chk.OrderID,
 			}, receipt.WithKeyID("proc-k1"))
 			if err != nil {
 				return "", "", err
@@ -688,6 +687,7 @@ func TestA2AFullLifecycleWithAP2MandatesReceiptsAndSignatures(t *testing.T) {
 				Version: schema.SpecVersion,
 				Spec:    "https://ucp.dev/" + schema.SpecVersion + "/specification/ap2-mandate",
 				Extends: []string{schema.CapabilityCheckoutID},
+				Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`),
 			}},
 		}),
 	)
@@ -915,51 +915,48 @@ func TestA2AFullLifecycleWithAP2MandatesReceiptsAndSignatures(t *testing.T) {
 		t.Fatalf("downgrade GetCheckout err = %v, want ErrSessionLocked", err)
 	}
 
-	// 3. CompleteCheckout with AP2 MandateBundle DataPart (ClosedCheckoutMandate + ClosedPaymentMandate).
-	chkDigest, err := ap2bridge.CheckoutDigest(updatedChk.WireJSON())
+	// 3. CompleteCheckout with AP2 MandateBundle DataPart (CheckoutMandate + PaymentMandate).
+	_, chkHash, err := ap2bridge.ReconstructCheckoutJWTFromMerchantAuth(updatedChk.WireJSON(), vdc.HashAlgSHA256)
 	if err != nil {
-		t.Fatalf("CheckoutDigest: %v", err)
+		t.Fatalf("ReconstructCheckoutJWTFromMerchantAuth: %v", err)
 	}
 	now := time.Now().UTC()
-	closedCheckoutToken, err := vdc.IssueClosedCheckoutMandate(userPriv, &mandate.ClosedCheckoutMandate{
-		MandateType:  mandate.TypeClosedCheckout,
-		MandateID:    "cc_a2a_01",
-		CheckoutID:   createdChk.ID,
-		MerchantID:   "https://merchant.example",
-		CheckoutHash: chkDigest,
-		Total:        mandate.Money{AmountMinor: 3700, Currency: "USD"},
-		IssuedAt:     now.Unix(),
-		NotBefore:    now.Unix(),
-		ExpiresAt:    now.Add(15 * time.Minute).Unix(),
-	}, vdc.MandateIssueOptions{
-		KeyID:    "user-k1",
-		JTI:      "cc_a2a_01",
-		Issuer:   "did:web:buyer.example",
-		Subject:  "usr_alice",
-		Audience: "https://merchant.example",
+	closedCheckoutToken, err := ap2bridge.MintUCPCheckoutMandate(ctx, ap2bridge.MintCheckoutMandateInput{
+		RawCheckout:       updatedChk.WireJSON(),
+		MerchantPublicKey: &merchantPriv.PublicKey,
+		HolderSigner:      userPriv,
+		HolderKeyID:       "user-k1",
+		Audience:          "https://merchant.example",
+		Nonce:             updatedChk.ID,
+		IssuedAt:          now.Unix(),
+		ExpiresAt:         now.Add(15 * time.Minute).Unix(),
 	})
 	if err != nil {
-		t.Fatalf("IssueClosedCheckoutMandate: %v", err)
+		t.Fatalf("MintUCPCheckoutMandate: %v", err)
 	}
-	closedPaymentToken, err := vdc.IssueClosedPaymentMandate(userPriv, &mandate.ClosedPaymentMandate{
-		MandateType:         mandate.TypeClosedPayment,
-		MandateID:           "cp_a2a_01",
-		MerchantID:          "https://merchant.example",
-		CheckoutMandateHash: vdc.DigestToken(closedCheckoutToken),
-		Amount:              mandate.Money{AmountMinor: 3700, Currency: "USD"},
-		Instrument:          mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card", Token: "tok_visa_4242"},
-		IssuedAt:            now.Unix(),
-		NotBefore:           now.Unix(),
-		ExpiresAt:           now.Add(15 * time.Minute).Unix(),
-	}, vdc.MandateIssueOptions{
-		KeyID:    "user-k1",
-		JTI:      "cp_a2a_01",
-		Issuer:   "did:web:buyer.example",
-		Subject:  "usr_alice",
-		Audience: "https://merchant.example",
+	cp, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: "https://merchant.example", Name: "A2A Merchant"}).
+		PaymentAmount(mandate.Amount{Amount: 3700, Currency: "USD"}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("Build(PaymentMandate): %v", err)
+	}
+	closedPaymentToken, err := vdc.IssueDirectPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{
+		KeyID: "user-k1",
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			KeyID:        "user-k1",
+			Audience:     "https://merchant.example",
+			Nonce:        updatedChk.ID,
+			IssuedAt:     now.Unix(),
+		},
 	})
 	if err != nil {
-		t.Fatalf("IssueClosedPaymentMandate: %v", err)
+		t.Fatalf("IssueDirectPaymentMandate: %v", err)
 	}
 
 	completedChk, completedTask, err := client.CompleteCheckoutWithMandates(
@@ -997,17 +994,19 @@ func TestA2AFullLifecycleWithAP2MandatesReceiptsAndSignatures(t *testing.T) {
 	if receiptBundle.CheckoutReceipt == "" || receiptBundle.PaymentReceipt == "" {
 		t.Fatalf("expected both checkout and payment receipts in DataPart, got %+v", receiptBundle)
 	}
+	chkRef, _ := receipt.MandateReference(closedCheckoutToken)
+	payRef, _ := receipt.MandateReference(closedPaymentToken)
 	verifiedReceipts, err := ap2bridge.VerifyReceipts(ap2bridge.VerifyReceiptsInput{
 		Checkout:                    completedChk,
 		MerchantPublicKey:           &merchantPriv.PublicKey,
 		ProcessorPublicKey:          &processorPriv.PublicKey,
-		ExpectedCheckoutMandateHash: vdc.DigestToken(closedCheckoutToken),
-		ExpectedPaymentMandateHash:  vdc.DigestToken(closedPaymentToken),
+		ExpectedCheckoutMandateHash: chkRef,
+		ExpectedPaymentMandateHash:  payRef,
 	})
 	if err != nil {
 		t.Fatalf("VerifyReceipts: %v", err)
 	}
-	if verifiedReceipts.Checkout.Total.AmountMinor != 3700 || verifiedReceipts.Payment.Status != receipt.StatusCaptured {
+	if verifiedReceipts.Checkout.OrderID == "" || verifiedReceipts.Payment.Status != receipt.StatusSuccess {
 		t.Fatalf("unexpected verified receipts: %+v", verifiedReceipts)
 	}
 

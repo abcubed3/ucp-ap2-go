@@ -19,6 +19,14 @@ func ExampleIntersect() {
 				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}}},
 			},
 		},
+		Keys: []discovery.SigningKey{{
+			Kty: "EC",
+			Crv: "P-256",
+			Kid: "agent_k1",
+			Use: "sig",
+			X:   "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+			Y:   "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+		}},
 	}
 	agent := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
@@ -30,6 +38,14 @@ func ExampleIntersect() {
 				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}}},
 			},
 		},
+		Keys: []discovery.SigningKey{{
+			Kty: "EC",
+			Crv: "P-256",
+			Kid: "agent_k1",
+			Use: "sig",
+			X:   "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+			Y:   "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+		}},
 	}
 
 	session, err := negotiate.Intersect(merchant, agent)

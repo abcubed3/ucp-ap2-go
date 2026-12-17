@@ -17,13 +17,17 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// OpenTelemetry span, metric, and instrumentation defaults for AP2 verification.
+// OpenTelemetry span, metric, and instrumentation defaults for AP2 verification
+// and v0.2 role operations.
 const (
 	DefaultInstrumentationName = "github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
 
 	SpanVerifyChain      = "ap2.verify.chain"
+	SpanRoleOperation    = "ap2.role.operation"
 	MetricVerifyTotal    = "ap2.verify.total"
 	MetricVerifyDuration = "ap2.verify.duration"
+	MetricRoleOperations = "ap2.role.operations"
+	MetricRoleDuration   = "ap2.role.duration"
 )
 
 // Option configures an AP2 OpenTelemetry observer created by [NewObserver].
@@ -83,10 +87,15 @@ type observer struct {
 	tracer         trace.Tracer
 	verifyTotal    metric.Int64Counter
 	verifyDuration metric.Float64Histogram
+	roleTotal      metric.Int64Counter
+	roleDuration   metric.Float64Histogram
 	clock          func() time.Time
 }
 
-var _ ap2telemetry.SpanObserver = (*observer)(nil)
+var (
+	_ ap2telemetry.SpanObserver = (*observer)(nil)
+	_ ap2telemetry.RoleObserver = (*observer)(nil)
+)
 
 // NewObserver constructs an [ap2telemetry.Observer] (also implementing
 // [ap2telemetry.SpanObserver]) emitting span "ap2.verify.chain" and metrics
@@ -132,10 +141,30 @@ func NewObserver(opts ...Option) ap2telemetry.Observer {
 		otel.Handle(err)
 	}
 
+	roleTotal, err := meter.Int64Counter(
+		MetricRoleOperations,
+		metric.WithDescription("Total AP2 v0.2 role operations"),
+		metric.WithUnit("{operation}"),
+	)
+	if err != nil {
+		otel.Handle(err)
+	}
+
+	roleDuration, err := meter.Float64Histogram(
+		MetricRoleDuration,
+		metric.WithDescription("Duration of AP2 v0.2 role operations"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		otel.Handle(err)
+	}
+
 	return &observer{
 		tracer:         tracer,
 		verifyTotal:    verifyTotal,
 		verifyDuration: verifyDuration,
+		roleTotal:      roleTotal,
+		roleDuration:   roleDuration,
 		clock:          cfg.clock,
 	}
 }
@@ -184,6 +213,35 @@ func (o *observer) OnVerify(ctx context.Context, ev ap2telemetry.VerifyEvent) {
 	o.finishSpanAndRecord(spanCtx, span, ev, ev.Mode, start, end)
 }
 
+// StartRoleOp starts an active "ap2.role.operation" span in ctx before a role
+// operation runs and returns a callback that finishes the span and records
+// "ap2.role.operations" and "ap2.role.duration" with strictly bounded attributes.
+func (o *observer) StartRoleOp(ctx context.Context, role, op string) (context.Context, func(ap2telemetry.RoleEvent)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	start := o.now()
+	bRole := boundedRole(role)
+	bOp := boundedRoleOp(op)
+	spanCtx, span := o.tracer.Start(
+		ctx,
+		SpanRoleOperation,
+		trace.WithTimestamp(start),
+		trace.WithAttributes(
+			attribute.String("ap2.role", bRole),
+			attribute.String("ap2.operation", bOp),
+		),
+	)
+
+	var once sync.Once
+	return spanCtx, func(ev ap2telemetry.RoleEvent) {
+		once.Do(func() {
+			end := o.now()
+			o.finishRoleSpanAndRecord(spanCtx, span, ev, role, op, start, end)
+		})
+	}
+}
+
 func (o *observer) finishSpanAndRecord(
 	ctx context.Context,
 	span trace.Span,
@@ -192,7 +250,7 @@ func (o *observer) finishSpanAndRecord(
 	start time.Time,
 	end time.Time,
 ) {
-	mode := cmp.Or(ev.Mode, fallbackMode)
+	mode := boundedMode(cmp.Or(ev.Mode, fallbackMode))
 	dur := ev.Duration
 	if dur <= 0 {
 		dur = max(end.Sub(start), 0)
@@ -212,11 +270,17 @@ func (o *observer) finishSpanAndRecord(
 			outcome = ap2telemetry.OutcomeSuccess
 		}
 	}
+	outcome = boundedOutcome(outcome)
 
 	attrs := []attribute.KeyValue{
 		attribute.String("ap2.mode", mode),
 		attribute.String("ap2.outcome", outcome),
 		attribute.String("ap2.error_code", errCode),
+		attribute.String("ap2.vct", boundedVCT(ev.VCT)),
+		attribute.Int("ap2.chain_depth", boundedChainDepth(ev.ChainDepth)),
+		attribute.String("ap2.hash_mode", boundedHashMode(ev.HashMode)),
+		attribute.String("ap2.sd_alg", boundedSDAlg(ev.SDAlg)),
+		attribute.String("ap2.receipt.status", boundedReceiptStatus(ev.ReceiptStatus)),
 	}
 	span.SetAttributes(attrs...)
 
@@ -243,11 +307,173 @@ func (o *observer) finishSpanAndRecord(
 	}
 }
 
+func (o *observer) finishRoleSpanAndRecord(
+	ctx context.Context,
+	span trace.Span,
+	ev ap2telemetry.RoleEvent,
+	fallbackRole, fallbackOp string,
+	start, end time.Time,
+) {
+	role := boundedRole(cmp.Or(ev.Role, fallbackRole))
+	op := boundedRoleOp(cmp.Or(ev.Operation, fallbackOp))
+	dur := ev.Duration
+	if dur <= 0 {
+		dur = max(end.Sub(start), 0)
+	}
+
+	rawCode := ev.ErrCode
+	if rawCode == "" && ev.Err != nil {
+		rawCode = verify.ErrorCode(ev.Err)
+	}
+	errCode := boundedErrorCode(rawCode)
+
+	outcome := ev.Outcome
+	if outcome == "" {
+		if ev.Err != nil || errCode != "" {
+			outcome = ap2telemetry.OutcomeFailure
+		} else {
+			outcome = ap2telemetry.OutcomeSuccess
+		}
+	}
+	outcome = boundedOutcome(outcome)
+
+	attrs := []attribute.KeyValue{
+		attribute.String("ap2.role", role),
+		attribute.String("ap2.operation", op),
+		attribute.String("ap2.vct", boundedVCT(ev.VCT)),
+		attribute.Int("ap2.chain_depth", boundedChainDepth(ev.ChainDepth)),
+		attribute.String("ap2.hash_mode", boundedHashMode(ev.HashMode)),
+		attribute.String("ap2.sd_alg", boundedSDAlg(ev.SDAlg)),
+		attribute.String("ap2.receipt.status", boundedReceiptStatus(ev.ReceiptStatus)),
+		attribute.String("ap2.outcome", outcome),
+		attribute.String("ap2.error_code", errCode),
+	}
+	span.SetAttributes(attrs...)
+
+	if ev.Err != nil {
+		span.RecordError(ev.Err)
+	}
+	if outcome == ap2telemetry.OutcomeFailure || ev.Err != nil || errCode != "" {
+		span.SetStatus(codes.Error, cmp.Or(errCode, "role operation failed"))
+	} else {
+		span.SetStatus(codes.Ok, "")
+	}
+	span.End(trace.WithTimestamp(end))
+
+	attrOpt := metric.WithAttributes(attrs...)
+	if o.roleTotal != nil {
+		o.roleTotal.Add(ctx, 1, attrOpt)
+	}
+	if o.roleDuration != nil {
+		o.roleDuration.Record(ctx, dur.Seconds(), attrOpt)
+	}
+}
+
 func (o *observer) now() time.Time {
 	if o.clock != nil {
 		return o.clock()
 	}
 	return time.Now()
+}
+
+func boundedMode(mode string) string {
+	switch mode {
+	case "", ap2telemetry.ModeDirect, ap2telemetry.ModeAutonomous:
+		return mode
+	default:
+		return "other"
+	}
+}
+
+func boundedOutcome(outcome string) string {
+	switch outcome {
+	case ap2telemetry.OutcomeSuccess, ap2telemetry.OutcomeFailure:
+		return outcome
+	default:
+		return "other"
+	}
+}
+
+func boundedVCT(vct string) string {
+	switch vct {
+	case "",
+		"mandate.checkout.1",
+		"mandate.checkout.open.1",
+		"mandate.payment.1",
+		"mandate.payment.open.1",
+		"com.emvco.dpc":
+		return vct
+	default:
+		return "other"
+	}
+}
+
+func boundedChainDepth(depth int) int {
+	if depth < 0 {
+		return 0
+	}
+	if depth > 10 {
+		return 10
+	}
+	return depth
+}
+
+func boundedHashMode(mode string) string {
+	switch mode {
+	case "", ap2telemetry.HashModeNone:
+		return ap2telemetry.HashModeNone
+	case ap2telemetry.HashModeSDHash, ap2telemetry.HashModeIssuerJWTHash:
+		return mode
+	default:
+		return "other"
+	}
+}
+
+func boundedSDAlg(alg string) string {
+	switch alg {
+	case "", "sha-256", "sha-384", "sha-512":
+		return alg
+	default:
+		return "other"
+	}
+}
+
+func boundedReceiptStatus(status string) string {
+	switch status {
+	case "", "Success", "Error":
+		return status
+	default:
+		return "other"
+	}
+}
+
+func boundedRole(role string) string {
+	switch role {
+	case ap2telemetry.RoleAgent,
+		ap2telemetry.RoleProvider,
+		ap2telemetry.RoleProcessor,
+		ap2telemetry.RoleDelegation,
+		ap2telemetry.RoleDispute:
+		return role
+	default:
+		return "other"
+	}
+}
+
+func boundedRoleOp(op string) string {
+	switch op {
+	case "sign_closed_checkout",
+		"sign_closed_payment",
+		"record_checkout_receipt",
+		"record_payment_receipt",
+		"issue_payment_credential",
+		"verify_and_settle_payment",
+		"verify_dpc_delegation",
+		"verify_dispute":
+		return op
+	default:
+		return "other"
+	}
 }
 
 func boundedErrorCode(code string) string {
@@ -267,6 +493,15 @@ func boundedErrorCode(code string) string {
 		"instrument_disallowed",
 		"disclosure_tampered",
 		"human_approval_required",
+		"unresolved_constraint",
+		"invalid_credential",
+		"invalid_mandate",
+		"mandates_not_supported",
+		"preset_claim_mismatch",
+		"recurrence_exceeded",
+		"double_spend_blocked",
+		"transaction_data_mismatch",
+		"dispute_step_failed",
 		"verification_error":
 		return code
 	default:

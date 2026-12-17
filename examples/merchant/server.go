@@ -360,14 +360,15 @@ func NewServer(opts ...Option) (*Server, error) {
 	}
 
 	wrappedCheckout, err := ap2bridge.WrapCheckoutService(baseMerchant, ap2bridge.CheckoutMiddlewareConfig{
-		MerchantSigner:       merchantSigner,
-		MerchantKeyID:        cfg.signingKeyID,
-		ExpectedMerchantID:   cfg.merchantID,
-		ExpectedAudience:     cfg.merchantID,
-		TenantID:             cfg.baseURL,
-		RedemptionStore:      guard,
-		CheckoutSessionStore: sessionStore,
-		VerifyOptions: verify.VerifyOptions{
+		MerchantSigner:                merchantSigner,
+		MerchantKeyID:                 cfg.signingKeyID,
+		ExpectedMerchantID:            cfg.merchantID,
+		ExpectedAudience:              cfg.merchantID,
+		TenantID:                      cfg.baseURL,
+		RedemptionStore:               guard,
+		CheckoutSessionStore:          sessionStore,
+		VerifyPaymentMandateInProcess: true,
+		VerifyOptions: verify.ChainVerifyOptions{
 			Clock:    cfg.clock,
 			Observer: cfg.ap2Observer,
 		},
@@ -389,7 +390,7 @@ func NewServer(opts ...Option) (*Server, error) {
 			}
 			return userJWK, cfg.agentPublicKey, nil
 		},
-		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *verify.VerifiedSummary) (string, string, error) {
+		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *ap2bridge.VerifiedSummary) (string, string, error) {
 			var completed schema.Checkout
 			if err := json.Unmarshal(rawCompleted, &completed); err != nil {
 				return "", "", fmt.Errorf("merchant: decoding completed checkout for receipts: %w", err)
@@ -477,6 +478,7 @@ func NewServer(opts ...Option) (*Server, error) {
 	}
 	s.mux.HandleFunc("GET /.well-known/ucp", s.handleWellKnown)
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("POST /3ds/simulate", s.handleSimulateThreeDS)
 	s.mux.Handle("/ucp/", restHandler)
 	s.mux.Handle("/mcp", mcpHandler)
 
@@ -515,6 +517,45 @@ func (s *Server) WellKnownHits() int64 { return s.wellKnownHits.Load() }
 // WebhookAcks returns a copy of all order lifecycle webhook acknowledgments received.
 func (s *Server) WebhookAcks() []webhooks.Ack {
 	return s.service.webhookAckList()
+}
+
+// SimulateThreeDSAction advances or resolves an out-of-band 3DS2 authentication
+// challenge on checkoutID ("authenticated", "attempted", "failed", "rejected").
+func (s *Server) SimulateThreeDSAction(ctx context.Context, checkoutID, outcome string) (*schema.Checkout, error) {
+	if s == nil || s.service == nil || s.service.Merchant == nil {
+		return nil, errors.New("merchant: nil server")
+	}
+	return s.service.SimulateThreeDSAction(ctx, checkoutID, outcome)
+}
+
+// CheckoutService returns the server's wrapped AP2-enforcing checkout service.
+func (s *Server) CheckoutService() transport.CheckoutService {
+	if s == nil {
+		return nil
+	}
+	return s.service
+}
+
+func (s *Server) handleSimulateThreeDS(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		CheckoutID string `json:"checkout_id"`
+		Outcome    string `json:"outcome"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.CheckoutID) == "" {
+		http.Error(w, "invalid 3DS simulation payload", http.StatusBadRequest)
+		return
+	}
+	outcome := strings.TrimSpace(body.Outcome)
+	if outcome == "" {
+		outcome = "authenticated"
+	}
+	chk, err := s.SimulateThreeDSAction(r.Context(), body.CheckoutID, outcome)
+	if err != nil {
+		http.Error(w, err.Error(), transport.HTTPStatusForError(err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(chk)
 }
 
 // FlushWebhooks waits for all in-flight asynchronous order.created webhook
@@ -661,6 +702,13 @@ func buildProfile(baseURL string, signingKeys ...discovery.SigningKey) *discover
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
 					Extends: []string{schema.CapabilityCheckoutID},
+					Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`),
+				}},
+				schema.PaymentAuthenticationExtensionID: {{
+					Version: schema.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/payment/extensions/authentication/",
+					Schema:  "https://ucp.dev/2026-08-25/schemas/payment_authentication.schema.json",
+					Extends: []string{schema.CapabilityCheckoutID},
 				}},
 			},
 			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{
@@ -700,8 +748,9 @@ type ap2MerchantService struct {
 	whClosed bool
 	whWG     sync.WaitGroup
 
-	mu          sync.Mutex
-	webhookAcks []webhooks.Ack
+	mu               sync.Mutex
+	webhookAcks      []webhooks.Ack
+	dispatchedOrders map[string]bool
 }
 
 func (s *ap2MerchantService) CreateCheckout(ctx context.Context, req *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
@@ -709,7 +758,15 @@ func (s *ap2MerchantService) CreateCheckout(ctx context.Context, req *schema.Cre
 }
 
 func (s *ap2MerchantService) GetCheckout(ctx context.Context, id string) (*schema.Checkout, error) {
-	return s.checkoutSvc.GetCheckout(ctx, id)
+	chk, err := s.checkoutSvc.GetCheckout(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if chk != nil && chk.Order != nil && chk.Status == "completed" {
+		call, _ := transport.CallFromContext(ctx)
+		s.maybeDispatchOrderCreatedWebhook(ctx, call, nil, chk)
+	}
+	return chk, nil
 }
 
 func (s *ap2MerchantService) UpdateCheckout(ctx context.Context, id string, req *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
@@ -727,9 +784,31 @@ func (s *ap2MerchantService) CompleteCheckout(ctx context.Context, id string, re
 	}
 	if chk != nil && chk.Order != nil && chk.Status == "completed" {
 		call, _ := transport.CallFromContext(ctx)
-		s.dispatchOrderCreatedWebhookAsync(ctx, call, req, chk)
+		s.maybeDispatchOrderCreatedWebhook(ctx, call, req, chk)
 	}
 	return chk, nil
+}
+
+func (s *ap2MerchantService) maybeDispatchOrderCreatedWebhook(
+	ctx context.Context,
+	call *transport.CallContext,
+	req *schema.CompleteCheckoutRequest,
+	chk *schema.Checkout,
+) {
+	if chk == nil || chk.Order == nil || chk.Order.ID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.dispatchedOrders == nil {
+		s.dispatchedOrders = make(map[string]bool)
+	}
+	if s.dispatchedOrders[chk.Order.ID] {
+		s.mu.Unlock()
+		return
+	}
+	s.dispatchedOrders[chk.Order.ID] = true
+	s.mu.Unlock()
+	s.dispatchOrderCreatedWebhookAsync(ctx, call, req, chk)
 }
 
 func (s *ap2MerchantService) resolveUserKey(ctx context.Context, req *schema.CompleteCheckoutRequest) (*vdc.JWK, error) {
@@ -749,29 +828,30 @@ func (s *ap2MerchantService) resolveUserKey(ctx context.Context, req *schema.Com
 	return nil, errors.New("no trusted user public JWK configured")
 }
 
-func (s *ap2MerchantService) issueReceipts(orderID string, summary *verify.VerifiedSummary) (string, string, error) {
+func (s *ap2MerchantService) issueReceipts(orderID string, summary *ap2bridge.VerifiedSummary) (string, string, error) {
 	issuedAt := s.clock().UTC().Unix()
 	signedChkRcpt, err := receipt.SignCheckoutReceipt(s.merchantSigner, receipt.CheckoutReceipt{
-		ReceiptID:           "rcpt_chk_" + orderID,
-		OrderID:             orderID,
-		MerchantID:          s.merchantID,
-		CheckoutMandateHash: summary.CheckoutMandateHash,
-		Total:               summary.Total,
-		IssuedAt:            issuedAt,
+		Status:    receipt.StatusSuccess,
+		ISS:       s.merchantID,
+		IAT:       issuedAt,
+		Reference: summary.ClosedCheckoutReference,
+		OrderID:   orderID,
 	}, receipt.WithKeyID(s.merchantKeyID))
 	if err != nil {
 		return "", "", fmt.Errorf("merchant: signing CheckoutReceipt: %w", err)
 	}
 
+	if summary.ClosedPaymentReference == "" {
+		return signedChkRcpt, "", nil
+	}
 	signedPayRcpt, err := receipt.SignPaymentReceipt(s.processorKey, receipt.PaymentReceipt{
-		ReceiptID:           "rcpt_pay_" + orderID,
-		TransactionID:       "txn_" + orderID,
-		ProcessorID:         s.processorID,
-		PaymentMandateHash:  summary.PaymentMandateHash,
-		CheckoutReceiptHash: receipt.DigestReceipt(signedChkRcpt),
-		Amount:              summary.Amount,
-		Status:              receipt.StatusCaptured,
-		IssuedAt:            issuedAt,
+		Status:                receipt.StatusSuccess,
+		ISS:                   s.processorID,
+		IAT:                   issuedAt,
+		Reference:             summary.ClosedPaymentReference,
+		PaymentID:             "pay_" + orderID,
+		PSPConfirmationID:     "psp_" + orderID,
+		NetworkConfirmationID: "net_" + orderID,
 	}, receipt.WithKeyID(s.processorKeyID))
 	if err != nil {
 		return "", "", fmt.Errorf("merchant: signing PaymentReceipt: %w", err)

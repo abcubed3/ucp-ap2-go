@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -249,12 +250,6 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		return nil, err
 	}
 
-	if err := e.validateRequest(env.SpecVersion, op, env.Session, env.RawRequest); err != nil {
-		ev.StatusCode = HTTPStatusForError(err)
-		ev.Err = err
-		return nil, err
-	}
-
 	var checkoutRec *CheckoutSessionRecord
 	if isCheckoutLockCheckOp(op) && resID != "" {
 		checkoutRec, err = e.enforceCheckoutSessionLock(spanCtx, merchantID, resID, op, env.RawRequest, session)
@@ -263,6 +258,11 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 			ev.Err = err
 			return nil, err
 		}
+	}
+	if err := e.validateRequest(env.SpecVersion, op, env.Session, env.RawRequest); err != nil {
+		ev.StatusCode = HTTPStatusForError(err)
+		ev.Err = err
+		return nil, err
 	}
 	if op == OpCompleteCheckout && len(bytes.TrimSpace(env.RawRequest)) > 0 {
 		if err := validateCompleteRequestPaymentRaw(env.RawRequest, checkoutRec); err != nil {
@@ -332,6 +332,14 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 				_ = e.cfg.idempotencyStore.Abort(context.WithoutCancel(spanCtx), idemLease)
 			}
 		}()
+	}
+
+	if checkoutRec != nil && (checkoutRec.CompleteInProgress || checkoutRec.Status == "complete_in_progress") &&
+		(op == OpUpdateCheckout || op == OpCompleteCheckout) {
+		err = fmt.Errorf("%w: checkout %q is complete_in_progress; updates and repeat completions are blocked until authentication resolves", ErrConflict, resID)
+		ev.StatusCode = HTTPStatusForError(err)
+		ev.Err = err
+		return nil, err
 	}
 
 	urlOpts := discovery.URLValidationOptions{AllowInsecureLoopback: e.cfg.allowInsecureLoopback}
@@ -769,6 +777,7 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 	}
 
 	var spliceUpdates map[string]json.RawMessage
+	var spliceRemovals []string
 	if rawMsgs, hasMsgs := top["messages"]; hasMsgs && isNonNullJSON(rawMsgs) {
 		var msgs []schema.CheckoutMessage
 		if err := json.Unmarshal(rawMsgs, &msgs); err != nil {
@@ -799,14 +808,20 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		}
 	}
 
-	if rawActions, hasActions := top["actions"]; hasActions && isNonNullJSON(rawActions) {
-		if err := validateActionsContinueURLsRaw("actions", rawActions, urlOpts); err != nil {
-			return err
+	if rawActions, hasActions := top["actions"]; hasActions {
+		if isCheckoutActionsOp(op) && (session == nil || !session.HasCapability(schema.PaymentAuthenticationExtensionID)) {
+			spliceRemovals = append(spliceRemovals, "actions")
+		} else if isNonNullJSON(rawActions) {
+			if err := validateActionsContinueURLsRaw("actions", rawActions, urlOpts); err != nil {
+				return err
+			}
 		}
 	}
 
-	if err := schema.ValidateFoodCheckoutRaw(res.RawBody); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidResponse, err)
+	if len(spliceRemovals) == 0 {
+		if err := schema.ValidateFoodCheckoutRaw(res.RawBody); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidResponse, err)
+		}
 	}
 
 	var existingUCP *schema.UCPMeta
@@ -832,12 +847,17 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		existingUCP = ucpMeta
 	}
 
-	if len(spliceUpdates) > 0 {
-		spliced, sErr := schema.SpliceTopLevelFields(res.RawBody, spliceUpdates)
+	if len(spliceUpdates) > 0 || len(spliceRemovals) > 0 {
+		spliced, sErr := schema.SpliceTopLevelFields(res.RawBody, spliceUpdates, spliceRemovals...)
 		if sErr != nil {
 			return fmt.Errorf("transport: splicing checkout fields: %w", sErr)
 		}
 		res.RawBody = spliced
+		if len(spliceRemovals) > 0 {
+			if err := schema.ValidateFoodCheckoutRaw(res.RawBody); err != nil {
+				return fmt.Errorf("%w: %w", ErrInvalidResponse, err)
+			}
+		}
 	}
 
 	if checkoutID == "" {
@@ -879,9 +899,11 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 
 	ap2Locked := recSession.AP2Locked || recSession.HasCapability(schema.AP2MandateExtensionID)
 	return e.cfg.checkoutSessionStore.UpsertAndLock(ctx, key, CheckoutSessionRecord{
-		Session:          recSession,
-		AP2Locked:        ap2Locked,
-		CheckoutHash:     checkoutHash,
+		Session:            recSession,
+		AP2Locked:          ap2Locked,
+		Status:             status,
+		CompleteInProgress: status == "complete_in_progress",
+		CheckoutHash:       checkoutHash,
 		TotalAmount:      totalAmount,
 		AuthorizedAmount: authorizedAmount,
 		PaymentMode:      paymentMode,
@@ -1133,6 +1155,15 @@ func isCheckoutOperation(op string) bool {
 	}
 }
 
+func isCheckoutActionsOp(op string) bool {
+	switch op {
+	case OpCreateCheckout, OpGetCheckout, OpUpdateCheckout, OpCompleteCheckout:
+		return true
+	default:
+		return false
+	}
+}
+
 func isCheckoutLockCheckOp(op string) bool {
 	switch op {
 	case OpGetCheckout, OpUpdateCheckout, OpCompleteCheckout, OpCancelCheckout:
@@ -1376,27 +1407,35 @@ func validateResponseActionsContinueURLs(op string, rawBody []byte, urlOpts disc
 }
 
 func validateActionsContinueURLsRaw(prefix string, rawActions json.RawMessage, urlOpts discovery.URLValidationOptions) error {
+	trimmed := bytes.TrimSpace(rawActions)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '{' {
+		var actionMap map[string][]schema.PaymentAction
+		if err := json.Unmarshal(trimmed, &actionMap); err != nil {
+			return fmt.Errorf("%w: invalid %s: %w", ErrInvalidRequest, prefix, err)
+		}
+		for _, actionType := range slices.Sorted(maps.Keys(actionMap)) {
+			acts := actionMap[actionType]
+			for i := range acts {
+				if acts[i].Config.URL != "" {
+					if _, err := ValidateContinueURLWithOptions(acts[i].Config.URL, urlOpts); err != nil {
+						return fmt.Errorf("%s[%q][%d].config.url: %w", prefix, actionType, i, err)
+					}
+				}
+			}
+		}
+		return nil
+	}
 	var actions []schema.Action
-	if err := json.Unmarshal(rawActions, &actions); err != nil {
+	if err := json.Unmarshal(trimmed, &actions); err != nil {
 		return fmt.Errorf("%w: invalid %s: %w", ErrInvalidRequest, prefix, err)
 	}
 	for i := range actions {
 		if actions[i].ContinueURL != "" {
 			if _, err := ValidateContinueURLWithOptions(actions[i].ContinueURL, urlOpts); err != nil {
 				return fmt.Errorf("%s[%d].continue_url: %w", prefix, i, err)
-			}
-		}
-		if (actions[i].Type == payment.ActionDeviceDataCollection || actions[i].Type == payment.ActionThreeDSChallenge) && len(bytes.TrimSpace(actions[i].Config)) > 0 {
-			if cfgTop, err := schema.ParseTopLevelEnvelope(actions[i].Config); err == nil {
-				for _, urlField := range []string{"method_url", "notification_url", "acs_url"} {
-					if rawU, has := cfgTop[urlField]; has && isNonNullJSON(rawU) {
-						if uStr := decodeJSONString(rawU); uStr != "" {
-							if _, err := ValidateContinueURLWithOptions(uStr, urlOpts); err != nil {
-								return fmt.Errorf("%s[%d].config.%s: %w", prefix, i, urlField, err)
-							}
-						}
-					}
-				}
 			}
 		}
 	}

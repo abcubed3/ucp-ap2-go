@@ -21,7 +21,7 @@ go get github.com/abcubed3/ucp-ap2-go/otel@v0.1.3
 
 ## Active Span Parenting & W3C Propagation
 
-Both `ap2otel.NewObserver` (implementing `ap2/telemetry.SpanObserver` and `Observer`) and `ucpotel.NewHook` (implementing `ucp/telemetry.SpanHook`, `PropagationHook`, `EventHook`, and `Hook`) start real active spans in `context.Context` *before* operations run and close them in the returned callback:
+Both `ap2otel.NewObserver` (implementing `ap2/telemetry.SpanObserver`, `RoleObserver`, and `Observer`) and `ucpotel.NewHook` (implementing `ucp/telemetry.SpanHook`, `PropagationHook`, `EventHook`, `PaymentActionHook`, and `Hook`) start real active spans in `context.Context` *before* operations run and close them in the returned callback:
 
 * **Active Parenting:** Child operations—such as `UCP-Agent` discovery fetches, capability negotiation, `ap2.verify.chain`, KMS `crypto.Signer.Sign`, reverse-proxy upstream `http.RoundTripper` calls, and webhook deliveries—automatically nest under the active parent transport span.
 * **W3C Context Propagation:** `ucpotel.NewHook` implements `PropagationHook` (`ExtractHTTP`, `InjectHTTP`, `ExtractMeta`, `InjectMeta`), extracting and injecting W3C `traceparent` and `tracestate` across both HTTP headers (`rest`, `mcp`, `proxy`, `discovery`, `webhooks`) and MCP JSON-RPC `params._meta` maps. When `WithPropagator` is omitted, `NewHook` defaults deterministically to `propagation.TraceContext{}` rather than reading global propagator state.
@@ -67,7 +67,7 @@ func wireObservability(tp *sdktrace.TracerProvider, mp *sdkmetric.MeterProvider)
 	_ = transport.WithTelemetryHook(ucpHook)
 	_ = ap2bridge.CheckoutMiddlewareConfig{
 		Telemetry:     ucpHook,
-		VerifyOptions: verify.VerifyOptions{Observer: ap2Obs},
+		VerifyOptions: verify.ChainVerifyOptions{Observer: ap2Obs},
 	}
 }
 ```
@@ -90,20 +90,25 @@ Additionally, `ucpotel` provides:
 
 ### `otel/ap2otel`
 
-**Spans** (`ap2otel.SpanVerifyChain`):
+**Spans**:
 
-| Span Name | Lifecycle Method | Attributes |
+| Span Name (`Const`) | Lifecycle Method | Attributes |
 | --- | --- | --- |
-| `ap2.verify.chain` | `StartVerify` / `OnVerify` | `ap2.mode` (`direct` \| `autonomous`), `ap2.outcome` (`success` \| `failure`), `ap2.error_code` (bounded) |
+| `ap2.verify.chain` (`SpanVerifyChain`) | `StartVerify` / `OnVerify` | `ap2.mode` (`direct` \| `autonomous` \| `other`), `ap2.outcome` (`success` \| `failure` \| `other`), `ap2.error_code`, `ap2.vct`, `ap2.chain_depth` (`0..10`), `ap2.hash_mode` (`sd_hash` \| `issuer_jwt_hash` \| `none` \| `other`), `ap2.sd_alg` (`sha-256` \| `sha-384` \| `sha-512` \| `other`), `ap2.receipt.status` (`Success` \| `Error` \| `other`) |
+| `ap2.role.operation` (`SpanRoleOperation`) | `StartRoleOp` | `ap2.role` (`shopping_agent` \| `credential_provider` \| `merchant_payment_processor` \| `openid4vp_dpc` \| `dispute_auditor` \| `other`), `ap2.operation`, `ap2.vct`, `ap2.chain_depth`, `ap2.hash_mode`, `ap2.sd_alg`, `ap2.receipt.status`, `ap2.outcome`, `ap2.error_code` |
 
 **Metrics**:
 
 | Metric Name (`Const`) | Instrument | Unit | Attributes |
 | --- | --- | --- | --- |
-| `ap2.verify.total` (`MetricVerifyTotal`) | `Int64Counter` | `{verification}` | `ap2.mode`, `ap2.outcome`, `ap2.error_code` |
-| `ap2.verify.duration` (`MetricVerifyDuration`) | `Float64Histogram` | `s` | `ap2.mode`, `ap2.outcome`, `ap2.error_code` |
+| `ap2.verify.total` (`MetricVerifyTotal`) | `Int64Counter` | `{verification}` | `ap2.mode`, `ap2.outcome`, `ap2.error_code`, `ap2.vct`, `ap2.chain_depth`, `ap2.hash_mode`, `ap2.sd_alg`, `ap2.receipt.status` |
+| `ap2.verify.duration` (`MetricVerifyDuration`) | `Float64Histogram` | `s` | `ap2.mode`, `ap2.outcome`, `ap2.error_code`, `ap2.vct`, `ap2.chain_depth`, `ap2.hash_mode`, `ap2.sd_alg`, `ap2.receipt.status` |
+| `ap2.role.operations` (`MetricRoleOperations`) | `Int64Counter` | `{operation}` | `ap2.role`, `ap2.operation`, `ap2.vct`, `ap2.chain_depth`, `ap2.hash_mode`, `ap2.sd_alg`, `ap2.receipt.status`, `ap2.outcome`, `ap2.error_code` |
+| `ap2.role.duration` (`MetricRoleDuration`) | `Float64Histogram` | `s` | `ap2.role`, `ap2.operation`, `ap2.vct`, `ap2.chain_depth`, `ap2.hash_mode`, `ap2.sd_alg`, `ap2.receipt.status`, `ap2.outcome`, `ap2.error_code` |
 
-Bounded `ap2.error_code` values: `""`, `alg_disallowed`, `crit_unsupported`, `cnf_key_mismatch`, `signature_invalid`, `expired`, `not_yet_valid`, `missing_checkout_binding`, `checkout_digest_mismatch`, `payment_binding_mismatch`, `budget_exceeded`, `merchant_disallowed`, `instrument_disallowed`, `disclosure_tampered`, `human_approval_required`, `verification_error`, `other`.
+Bounded `ap2.error_code` values: `""`, `alg_disallowed`, `crit_unsupported`, `cnf_key_mismatch`, `signature_invalid`, `expired`, `not_yet_valid`, `missing_checkout_binding`, `checkout_digest_mismatch`, `payment_binding_mismatch`, `budget_exceeded`, `merchant_disallowed`, `instrument_disallowed`, `disclosure_tampered`, `human_approval_required`, `unresolved_constraint`, `invalid_credential`, `invalid_mandate`, `mandates_not_supported`, `preset_claim_mismatch`, `recurrence_exceeded`, `double_spend_blocked`, `transaction_data_mismatch`, `dispute_step_failed`, `verification_error`, `other`.
+Bounded `ap2.vct` values: `""`, `mandate.checkout.1`, `mandate.checkout.open.1`, `mandate.payment.1`, `mandate.payment.open.1`, `com.emvco.dpc`, `other`.
+Bounded `ap2.operation` values: `sign_closed_checkout`, `sign_closed_payment`, `record_checkout_receipt`, `record_payment_receipt`, `issue_payment_credential`, `verify_and_settle_payment`, `verify_dpc_delegation`, `verify_dispute`, `other`.
 
 ---
 
@@ -118,6 +123,7 @@ Bounded `ap2.error_code` values: `""`, `alg_disallowed`, `crit_unsupported`, `cn
 | `ucp.transport.call` (`SpanTransportCall`) | `StartTransportCall` / `OnTransportCall` | `ucp.role` (`client` \| `server`), `ucp.transport`, `ucp.operation`, `ucp.status_code`, `ucp.recoverable_decline`, `ucp.decline_code`, `ucp.version` (if non-empty), `ucp.cache.outcome` (if non-empty) |
 | `ucp.webhook.deliver` (`SpanWebhookDeliver`) | `StartWebhook` / `OnWebhook` | `ucp.webhook.direction`, `ucp.webhook.event_id`, `ucp.webhook.event_type`, `ucp.webhook.attempt`, `ucp.status_code` |
 | `ucp.ap2bridge.complete` (`SpanAP2Bridge`) | `StartAP2Bridge` / `OnAP2Bridge` | `ucp.operation`, `ucp.mode`, `ucp.outcome`, `ucp.reason` (bounded) |
+| `ucp.payment.action` (`SpanPaymentAction`) | `StartPaymentAction` / `OnPaymentAction` | `ucp.payment.action_type` (`device_data_collection` \| `three_ds_challenge` \| `other`), `ucp.payment.lifecycle_event` (`action.emitted` \| `action.ready` \| `action.done` \| `action.error` \| `action.reconciled` \| `action.fallback_continue_url` \| `other`), `ucp.payment.diagnostic_code` (`""` \| `action_unavailable` \| `action_expired` \| `action_failed` \| `origin_rejected` \| `version_mismatch` \| `timeout` \| `other`), `ucp.outcome` (`success` \| `failure` \| `fallback` \| `other`), `url.full` (span-only, scrubbed via `discovery.ScrubURLForTelemetry`) |
 
 **Metrics**:
 
@@ -130,6 +136,7 @@ Bounded `ap2.error_code` values: `""`, `alg_disallowed`, `crit_unsupported`, `cn
 | `ucp.webhook.deliveries` (`MetricWebhookDeliveries`) | `Int64Counter` | `{delivery}` | `ucp.webhook.direction`, `ucp.webhook.event_type` (`order.created`, `order.updated`, `order.fulfilled`, `order.canceled`, `order.refunded`, `other`), `ucp.outcome` (`success` \| `failure`), `ucp.status_code` |
 | `ucp.signature.rejections` (`MetricSignatureRejections`) | `Int64Counter` | `{rejection}` | `ucp.reject.reason` (bounded RFC 9421 / HTTP / MCP rejection code) |
 | `ucp.mcp.sessions` (`MetricMCPSessions`) | `Int64Counter` | `{event}` | `ucp.mcp.event` (`created`, `touched`, `validated`, `deleted`, `expired`, `rejected`, `not_found`, `unauthorized`, `hijacked`, `other`) |
-| `ucp.ap2bridge.completions` (`MetricAP2BridgeCompletions`) | `Int64Counter` | `{completion}` | `ucp.outcome` (`success`, `failure`, `error`, `other`), `ucp.reason` (bounded AP2 verify/bridge error code) |
+| `ucp.ap2bridge.completions` (`MetricAP2BridgeCompletions`) | `Int64Counter` | `{completion}` | `ucp.outcome` (`success`, `failure`, `error`, `other`), `ucp.reason` (bounded AP2 error code including `mandate_required`, `agent_missing_key`, `mandate_invalid_signature`, `mandate_expired`, `mandate_scope_mismatch`, `merchant_authorization_invalid`, `merchant_authorization_missing`) |
+| `ucp.payment.actions` (`MetricPaymentActions`) | `Int64Counter` | `{action}` | `ucp.payment.action_type`, `ucp.payment.lifecycle_event`, `ucp.payment.diagnostic_code`, `ucp.outcome` |
 
 For full end-to-end OpenTelemetry SDK verification tests (using `tracetest.InMemoryExporter` and `sdkmetric.ManualReader`), see [../examples/otel_sdk_test.go](../examples/otel_sdk_test.go).

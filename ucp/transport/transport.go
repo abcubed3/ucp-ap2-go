@@ -364,6 +364,37 @@ func WithProfileMapOrder(order map[string][]string) ProfileOption {
 	}
 }
 
+// WithProfileAP2Mandate advertises dev.ucp.common.payment.ap2_mandate extending
+// dev.ucp.shopping.checkout with vp_formats_supported (defaulting to
+// {"dc+sd-jwt": {}} plus any additional formats).
+func WithProfileAP2Mandate(vpFormats ...string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		formats := make(map[string]json.RawMessage, 1+len(vpFormats))
+		formats[negotiate.VPFormatDCSDJWT] = json.RawMessage(`{}`)
+		for _, f := range vpFormats {
+			trimmed := strings.TrimSpace(f)
+			if trimmed != "" {
+				formats[trimmed] = json.RawMessage(`{}`)
+			}
+		}
+		rawCfg, err := json.Marshal(negotiate.AP2MandateCapabilityConfig{
+			VPFormatsSupported: formats,
+		})
+		if err != nil {
+			return
+		}
+		if c.extensions == nil {
+			c.extensions = make(map[string][]discovery.CapabilityEntry, 1)
+		}
+		c.extensions[schema.AP2MandateExtensionID] = []discovery.CapabilityEntry{{
+			Spec:    "https://ucp.dev/" + schema.SpecVersion + "/specification/payment/extensions/ap2-mandates",
+			Schema:  "https://ucp.dev/" + schema.SpecVersion + "/schemas/payment_ap2_mandate.schema.json",
+			Extends: []string{schema.CapabilityCheckoutID},
+			Config:  rawCfg,
+		}}
+	}
+}
+
 // WithProfileRESTEndpoint declares the REST transport endpoint on the built profile.
 func WithProfileRESTEndpoint(endpoint string) ProfileOption {
 	return func(c *profileBuildConfig) {
@@ -717,6 +748,7 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 			caps[name] = append(caps[name], cp)
 		}
 	}
+	ensureAP2VPFormatsConfig(caps[schema.AP2MandateExtensionID])
 
 	foodVer := cmp.Or(cfg.foodVersion, detectFoodCapabilityVersion(caps), "draft")
 	for _, capID := range cfg.foodCapabilities {
@@ -956,6 +988,35 @@ func detectFoodCapabilityVersion(caps map[string][]discovery.CapabilityEntry) st
 		}
 	}
 	return ""
+}
+
+func ensureAP2VPFormatsConfig(entries []discovery.CapabilityEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	defaultVP, err := json.Marshal(map[string]json.RawMessage{
+		negotiate.VPFormatDCSDJWT: json.RawMessage(`{}`),
+	})
+	if err != nil {
+		return
+	}
+	for i := range entries {
+		trimmed := bytes.TrimSpace(entries[i].Config)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			entries[i].Config = append(json.RawMessage(nil), []byte(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`)...)
+			continue
+		}
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &top); err != nil {
+			continue
+		}
+		if rawVP, ok := top["vp_formats_supported"]; !ok || len(bytes.TrimSpace(rawVP)) == 0 || bytes.Equal(bytes.TrimSpace(rawVP), []byte("null")) {
+			top["vp_formats_supported"] = defaultVP
+			if updated, err := json.Marshal(top); err == nil {
+				entries[i].Config = updated
+			}
+		}
+	}
 }
 
 func buildFoodCapabilityEntry(capID, version string) discovery.CapabilityEntry {

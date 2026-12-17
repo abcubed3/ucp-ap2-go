@@ -328,6 +328,11 @@ func TestServiceWrapperSessionLockAndPIIScrubbing(t *testing.T) {
 				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/ap2"}},
 			},
 		},
+		Keys: []discovery.SigningKey{{
+			Kty: "EC", Crv: "P-256", Kid: "agent-ap2-k1", Use: "sig",
+			X: "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+			Y: "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+		}},
 	}
 	agentNoAP2 := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
@@ -629,6 +634,11 @@ func TestServiceWrapperBoundedSessionLRUEvictsUnlockedFirst(t *testing.T) {
 			Version:      schema.SpecVersion,
 			Capabilities: merchantProf.UCP.Capabilities,
 		},
+		Keys: []discovery.SigningKey{{
+			Kty: "EC", Crv: "P-256", Kid: "agent-ap2-k1", Use: "sig",
+			X: "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+			Y: "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+		}},
 	}
 	agentPlain := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
@@ -753,6 +763,11 @@ func TestServiceWrapperTenThousandSequentialAP2Checkouts(t *testing.T) {
 			Version:      schema.SpecVersion,
 			Capabilities: merchantProf.UCP.Capabilities,
 		},
+		Keys: []discovery.SigningKey{{
+			Kty: "EC", Crv: "P-256", Kid: "agent-ap2-k1", Use: "sig",
+			X: "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+			Y: "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+		}},
 	}
 
 	svc := &stubMerchantSvc{}
@@ -808,6 +823,11 @@ func TestEnvelopeEngineFailClosedOnAP2CacheMissAndResolver(t *testing.T) {
 			Version:      schema.SpecVersion,
 			Capabilities: merchantProf.UCP.Capabilities,
 		},
+		Keys: []discovery.SigningKey{{
+			Kty: "EC", Crv: "P-256", Kid: "agent-ap2-k1", Use: "sig",
+			X: "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+			Y: "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+		}},
 	}
 
 	svc := &stubMerchantSvc{
@@ -1510,6 +1530,15 @@ func TestEnvelopeWrapperAllOperationsAndOptions(t *testing.T) {
 	}
 
 	// Case B: missing "ucp" is spliced, PII in messages scrubbed, "com.vendor.extra" preserved.
+	agentNoAP2Prof := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/checkout"}},
+			},
+		},
+	}
+	_ = agentNoAP2Prof
 	returnBody = unsignRaw
 	resB, err := envWrap.HandleEnvelope(ctx, &OperationEnvelope{
 		Operation:  OpCreateCheckout,
@@ -1613,6 +1642,11 @@ func TestTypedEnvelopeAdapterAll13OpsAndEdgeCases(t *testing.T) {
 		Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
 		Extends: []string{schema.CapabilityCheckoutID},
 	}}
+	prof.Keys = []discovery.SigningKey{{
+		Kty: "EC", Crv: "P-256", Kid: "agent-ap2-k1", Use: "sig",
+		X: "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+		Y: "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+	}}
 
 	wrapper := NewServiceWrapper(
 		fullSvc,
@@ -1649,7 +1683,7 @@ func TestTypedEnvelopeAdapterAll13OpsAndEdgeCases(t *testing.T) {
 		{OpCreateCheckout, "", `{"currency":"USD"}`, "idem-chk1"},
 		{OpGetCheckout, "chk_typed_1", ``, ""},
 		{OpUpdateCheckout, "chk_typed_1", `{}`, "idem-chku1"},
-		{OpCompleteCheckout, "chk_typed_1", `{}`, "idem-chkc1"},
+		{OpCompleteCheckout, "chk_typed_1", `{"ap2":{"checkout_mandate":"eyJhbGciOiJFUzI1NiJ9.e30.c2ln~"}}`, "idem-chkc1"},
 		{OpCancelCheckout, "chk_typed_1", ``, "idem-chkx1"},
 	}
 	for _, tc := range ops {

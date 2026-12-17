@@ -849,6 +849,7 @@ func buildMerchantProfileForVersion(
 				Version: ver,
 				Spec:    "https://ucp.dev/" + ver + "/specification/ap2-mandate",
 				Extends: []string{schema.CapabilityCheckoutID},
+				Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`),
 			},
 		},
 	}
@@ -2440,7 +2441,7 @@ func (m *Merchant) UpdateCheckout(ctx context.Context, id string, req *schema.Up
 	if !ok {
 		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
 	}
-	if chk.Status == "completed" || chk.Status == "canceled" {
+	if chk.Status == "completed" || chk.Status == "canceled" || chk.Status == "complete_in_progress" {
 		return nil, fmt.Errorf("%w: checkout %q is %s", transport.ErrConflict, id, chk.Status)
 	}
 
@@ -2519,18 +2520,21 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 	if !ok {
 		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
 	}
-	if chk.Status == "canceled" {
-		return nil, fmt.Errorf("%w: checkout %q is canceled", transport.ErrConflict, id)
+	if chk.Status == "canceled" || chk.Status == "complete_in_progress" {
+		return nil, fmt.Errorf("%w: checkout %q is %s", transport.ErrConflict, id, chk.Status)
 	}
 
 	instruments := payment.ExtractCompletionInstruments(req)
-	authRes, hasAuthRes, err := payment.ExtractAuthenticationResult(req)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
-	}
-	if hasAuthRes {
-		if err := authRes.Validate(); err != nil {
-			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+	for i := range instruments {
+		if strings.TrimSpace(instruments[i].ID) == "" {
+			if chk.Payment != nil && strings.TrimSpace(chk.Payment.SelectedInstrumentID) != "" {
+				instruments[i].ID = chk.Payment.SelectedInstrumentID
+			} else {
+				instruments[i].ID = fmt.Sprintf("pi_%s_%d", chk.ID, i)
+			}
+		}
+		if strings.TrimSpace(instruments[i].HandlerID) == "" {
+			instruments[i].HandlerID = "mock_payment_handler"
 		}
 	}
 
@@ -2560,9 +2564,25 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 	}
 
 	var primaryToken string
+	var primaryInstrumentID string
 	if len(instruments) > 0 {
 		primaryToken = instruments[0].Token
+		primaryInstrumentID = instruments[0].ID
 	}
+	if primaryInstrumentID == "" {
+		primaryInstrumentID = "pi_3ds_" + chk.ID
+	}
+
+	if len(instruments) > 0 {
+		if chk.Payment == nil {
+			chk.Payment = m.normalizePayment(nil)
+		}
+		chk.Payment.Instruments = slices.Clone(instruments)
+		if chk.Payment.SelectedInstrumentID == "" {
+			chk.Payment.SelectedInstrumentID = primaryInstrumentID
+		}
+	}
+
 	switch primaryToken {
 	case TokenDeclineRecoverable:
 		return nil, &schema.RecoverableError{
@@ -2581,72 +2601,72 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 			Retryable: true,
 		}
 	case Token3DSDeviceData:
-		if hasAuthRes && (authRes.Status == "failed" || authRes.Status == "rejected") {
-			return nil, &schema.RecoverableError{
-				Code:      "authentication_failed",
-				Severity:  "recoverable",
-				Message:   "3DS2 authentication failed or rejected by issuer.",
-				Path:      "$.payment",
-				Retryable: true,
-			}
+		if err := m.markRequires3DSDeviceData(&chk, primaryInstrumentID); err != nil {
+			return nil, err
 		}
-		if !hasAuthRes {
-			if err := m.markRequires3DSDeviceData(&chk); err != nil {
-				return nil, err
-			}
-			m.checkouts[id] = chk
-			return &chk, nil
-		}
-		if authRes.Status == "method_completed" {
-			if err := m.markRequires3DSChallenge(&chk); err != nil {
-				return nil, err
-			}
-			m.checkouts[id] = chk
-			return &chk, nil
-		}
-		if authRes.Status != "authenticated" && authRes.Status != "attempted" {
-			if err := m.markRequires3DSChallenge(&chk); err != nil {
-				return nil, err
-			}
-			m.checkouts[id] = chk
-			return &chk, nil
-		}
+		m.checkouts[id] = chk
+		return &chk, nil
 	case Token3DSChallenge:
-		if hasAuthRes && (authRes.Status == "failed" || authRes.Status == "rejected") {
-			return nil, &schema.RecoverableError{
-				Code:      "authentication_failed",
-				Severity:  "recoverable",
-				Message:   "3DS2 authentication failed or rejected by issuer.",
-				Path:      "$.payment",
-				Retryable: true,
-			}
+		if err := m.markRequires3DSChallenge(&chk, primaryInstrumentID); err != nil {
+			return nil, err
 		}
-		if !hasAuthRes || (authRes.Status != "authenticated" && authRes.Status != "attempted") {
-			if err := m.markRequires3DSChallenge(&chk); err != nil {
-				return nil, err
-			}
-			m.checkouts[id] = chk
-			return &chk, nil
-		}
+		m.checkouts[id] = chk
+		return &chk, nil
 	case TokenRequiresEscalation:
 		m.markRequiresEscalation(&chk)
 		m.checkouts[id] = chk
 		return &chk, nil
 	}
 
-	if len(instruments) > 0 || hasAuthRes {
-		if chk.Payment == nil {
-			chk.Payment = m.normalizePayment(nil)
-		}
-		if len(instruments) > 0 {
-			chk.Payment.Instruments = slices.Clone(instruments)
-		}
-		if hasAuthRes {
-			arCopy := *authRes
-			arCopy.Extensions = schema.CloneExtensions(authRes.Extensions)
-			chk.Payment.AuthenticationResult = &arCopy
-		}
+	m.finalizeCheckoutLocked(ctx, &chk)
+	m.checkouts[id] = chk
+	return &chk, nil
+}
+
+// SimulateThreeDSAction resolves or advances an in-progress out-of-band 3DS2
+// authentication flow on checkout id ("method_completed" -> challenge,
+// "authenticated"/"attempted" -> completed order, "failed"/"rejected" -> incomplete).
+func (m *Merchant) SimulateThreeDSAction(ctx context.Context, id, outcome string) (*schema.Checkout, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	chk, ok := m.checkouts[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
 	}
+	if chk.Status != "complete_in_progress" {
+		return nil, fmt.Errorf("%w: checkout %q is %s, expected complete_in_progress", transport.ErrConflict, id, chk.Status)
+	}
+	instID := "pi_3ds_" + chk.ID
+	if chk.Payment != nil && len(chk.Payment.Instruments) > 0 && chk.Payment.Instruments[0].ID != "" {
+		instID = chk.Payment.Instruments[0].ID
+	}
+	switch strings.ToLower(strings.TrimSpace(outcome)) {
+	case "method_completed":
+		if err := m.markRequires3DSChallenge(&chk, instID); err != nil {
+			return nil, err
+		}
+	case "authenticated", "attempted", "completed":
+		m.finalizeCheckoutLocked(ctx, &chk)
+	case "failed", "rejected":
+		chk.Status = "incomplete"
+		chk.ContinueURL = ""
+		chk.Actions = nil
+		chk.Messages = []schema.CheckoutMessage{{
+			Type:         "error",
+			Code:         "authentication_failed",
+			Severity:     "recoverable",
+			Presentation: schema.MessagePresentationInline,
+			Message:      "3DS2 authentication failed or rejected by issuer.",
+			Path:         "$.payment",
+		}}
+	default:
+		return nil, fmt.Errorf("%w: unsupported 3DS action outcome %q", transport.ErrInvalidRequest, outcome)
+	}
+	m.checkouts[id] = chk
+	return &chk, nil
+}
+
+func (m *Merchant) finalizeCheckoutLocked(ctx context.Context, chk *schema.Checkout) {
 
 	if chk.Loyalty != nil {
 		finalTotal := findTotalAmount(chk.Totals, "total")
@@ -2721,8 +2741,6 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 	chk.OrderID = ordID
 	ordCopy := cloneOrderValue(ord)
 	chk.Order = &ordCopy
-	m.checkouts[id] = chk
-	return &chk, nil
 }
 
 // CancelCheckout implements [transport.MerchantService].
@@ -3096,36 +3114,25 @@ func (m *Merchant) markRequiresEscalation(chk *schema.Checkout) {
 		Path:         path,
 		ContinueURL:  chk.ContinueURL,
 	}}
-	chk.Actions = []schema.Action{{
-		ID:          "act_escalate_" + chk.ID,
-		Type:        "dev.ucp.shopping.checkout.buyer_confirmation",
-		Target:      path,
-		ContinueURL: chk.ContinueURL,
-	}}
+	chk.Actions = nil
 }
 
 func (m *Merchant) allowLoopbackURLs() bool {
 	return strings.HasPrefix(strings.ToLower(m.baseURL), "http://")
 }
 
-func (m *Merchant) markRequires3DSDeviceData(chk *schema.Checkout) error {
+func (m *Merchant) markRequires3DSDeviceData(chk *schema.Checkout, instID string) error {
 	continueURL := m.baseURL + "/3ds/ddc?session=" + chk.ID
 	act, err := payment.NewDeviceDataCollectionAction(
 		"act_3ds_ddc_"+chk.ID,
-		"$.payment",
-		payment.DeviceDataCollectionConfig{
-			MethodURL:         m.baseURL + "/3ds/method",
-			NotificationURL:   m.baseURL + "/3ds/notify",
-			ServerTransID:     "srv_trans_" + chk.ID,
-			ThreeDSMethodData: "eyJ0aHJlZURTU2VydmVyVHJhbnNJRCI6InNydl90cmFuc18xIn0",
-		},
+		instID,
+		continueURL,
 		payment.WithAllowInsecureLoopback(m.allowLoopbackURLs()),
 	)
 	if err != nil {
 		return err
 	}
-	act.ContinueURL = continueURL
-	chk.Status = "requires_escalation"
+	chk.Status = "complete_in_progress"
 	chk.ContinueURL = continueURL
 	chk.Messages = []schema.CheckoutMessage{{
 		Type:         "info",
@@ -3136,30 +3143,24 @@ func (m *Merchant) markRequires3DSDeviceData(chk *schema.Checkout) error {
 		Path:         "$.payment",
 		ContinueURL:  continueURL,
 	}}
-	chk.Actions = []schema.Action{act}
+	chk.Actions = map[string][]schema.PaymentAction{
+		payment.ActionDeviceDataCollection: {act},
+	}
 	return nil
 }
 
-func (m *Merchant) markRequires3DSChallenge(chk *schema.Checkout) error {
+func (m *Merchant) markRequires3DSChallenge(chk *schema.Checkout, instID string) error {
 	continueURL := m.baseURL + "/3ds/challenge?session=" + chk.ID
 	act, err := payment.NewThreeDSChallengeAction(
 		"act_3ds_"+chk.ID,
-		"$.payment",
+		instID,
 		continueURL,
-		payment.ThreeDSChallengeConfig{
-			ACSURL:              m.baseURL + "/3ds/acs",
-			CReq:                "eyJtZXNzYWdlVHlwZSI6IkNSZXEiLCJ0aHJlZURTU2VydmVyVHJhbnNJRCI6InNydl90cmFuc18xIn0",
-			ThreeDSSessionData:  "sess_" + chk.ID,
-			ServerTransID:       "srv_trans_" + chk.ID,
-			ACSTransID:          "acs_trans_" + chk.ID,
-			ChallengeWindowSize: "03",
-		},
 		payment.WithAllowInsecureLoopback(m.allowLoopbackURLs()),
 	)
 	if err != nil {
 		return err
 	}
-	chk.Status = "requires_escalation"
+	chk.Status = "complete_in_progress"
 	chk.ContinueURL = continueURL
 	chk.Messages = []schema.CheckoutMessage{{
 		Type:         "info",
@@ -3170,7 +3171,9 @@ func (m *Merchant) markRequires3DSChallenge(chk *schema.Checkout) error {
 		Path:         "$.payment",
 		ContinueURL:  continueURL,
 	}}
-	chk.Actions = []schema.Action{act}
+	chk.Actions = map[string][]schema.PaymentAction{
+		payment.ActionThreeDSChallenge: {act},
+	}
 	return nil
 }
 
