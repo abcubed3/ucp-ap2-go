@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ucp.dev/2026-08-25/schemas/payment_ap2_mandate.schema.json",
+  "title": "AP2MandateExtension",
+  "description": "UCP 2026-08-25 dev.ucp.common.payment.ap2_mandate extension schema.",
+  "type": "object",
+  "properties": {
+    "ap2": {
+      "$ref": "#/$defs/AP2Envelope",
+      "ucp_request": {
+        "create": "omit",
+        "update": "omit",
+        "complete": "required"
+      }
+    }
+  },
+  "$defs": {
+    "AP2ErrorCode": {
+      "type": "string",
+      "description": "Normative UCP AP2 mandate verification error codes.",
+      "enum": [
+        "mandate_required",
+        "agent_missing_key",
+        "mandate_invalid_signature",
+        "mandate_expired",
+        "mandate_scope_mismatch",
+        "merchant_authorization_invalid",
+        "merchant_authorization_missing"
+      ]
+    },
+    "AP2Envelope": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "merchant_authorization": {
+          "type": "string",
+          "description": "Detached JWS signature (header..sig) over JCS(checkout excluding ap2).",
+          "pattern": "^[A-Za-z0-9_-]+\\.\\.[A-Za-z0-9_-]+$",
+          "ucp_request": "omit"
+        },
+        "checkout_mandate": {
+          "type": "string",
+          "description": "AP2 Closed Checkout Mandate SD-JWT+kb or dSD-JWT chain.",
+          "pattern": "^(?:[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*\\.[A-Za-z0-9_-]+(?:~[A-Za-z0-9_-]+)*~~)*[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*\\.[A-Za-z0-9_-]+(?:~[A-Za-z0-9_-]+)*~(?:[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]*\\.[A-Za-z0-9_-]+)?$",
+          "ucp_response": "omit",
+          "ucp_request": {
+            "create": "omit",
+            "update": "omit",
+            "complete": "required"
+          }
+        }
+      }
+    }
+  }
+}

@@ -265,80 +265,43 @@ func TestTokenizerSPIsAndGuard(t *testing.T) {
 func TestThreeDS2ActionSerializationAndURLHygiene(t *testing.T) {
 	t.Parallel()
 
-	ddcAct, err := payment.NewDeviceDataCollectionAction("act_ddc_1", "", payment.DeviceDataCollectionConfig{
-		MethodURL:         "https://acs.issuer.example/3ds/method",
-		NotificationURL:   "https://merchant.example/3ds/notify",
-		ServerTransID:     "srv_tx_1",
-		ThreeDSMethodData: "eyJ0aHJlZURTU2VydmVyVHJhbnNJRCI6InNydl90eF8xIn0",
-	})
+	ddcAct, err := payment.NewDeviceDataCollectionAction("act_ddc_1", "pm_card_1", "https://acs.issuer.example/3ds/method")
 	if err != nil {
 		t.Fatalf("NewDeviceDataCollectionAction: %v", err)
 	}
-	if ddcAct.Type != payment.ActionDeviceDataCollection || ddcAct.Target != "$.payment" {
+	if err := payment.ValidatePaymentAction(payment.ActionDeviceDataCollection, ddcAct); err != nil {
+		t.Fatalf("ValidatePaymentAction(DDC): %v", err)
+	}
+	if ddcAct.Config.URL != "https://acs.issuer.example/3ds/method" || ddcAct.Config.PaymentInstrumentID != "pm_card_1" {
 		t.Fatalf("unexpected ddc action: %+v", ddcAct)
 	}
-	parsedDDC, err := payment.ParseDeviceDataCollectionAction(ddcAct)
-	if err != nil {
-		t.Fatalf("ParseDeviceDataCollectionAction: %v", err)
-	}
-	if parsedDDC.MethodURL != "https://acs.issuer.example/3ds/method" || parsedDDC.ServerTransID != "srv_tx_1" {
-		t.Fatalf("unexpected parsed DDC: %+v", parsedDDC)
-	}
 
-	chalAct, err := payment.NewThreeDSChallengeAction("act_chal_1", "$.payment", "https://merchant.example/3ds/challenge", payment.ThreeDSChallengeConfig{
-		ACSURL:             "https://acs.issuer.example/3ds/challenge",
-		CReq:               "eyJtZXNzYWdlVHlwZSI6IkNSZXEifQ",
-		ThreeDSSessionData: "sess_xyz",
-		ServerTransID:      "srv_tx_1",
-	})
+	chalAct, err := payment.NewThreeDSChallengeAction("act_chal_1", "pm_card_1", "https://acs.issuer.example/3ds/challenge")
 	if err != nil {
 		t.Fatalf("NewThreeDSChallengeAction: %v", err)
 	}
-	parsedChal, err := payment.ParseThreeDSChallengeAction(chalAct)
-	if err != nil {
-		t.Fatalf("ParseThreeDSChallengeAction: %v", err)
-	}
-	if parsedChal.ACSURL != "https://acs.issuer.example/3ds/challenge" || parsedChal.CReq == "" || parsedChal.ThreeDSSessionData != "sess_xyz" {
-		t.Fatalf("unexpected parsed challenge: %+v", parsedChal)
+	if err := payment.ValidatePaymentAction(payment.ActionThreeDSChallenge, chalAct); err != nil {
+		t.Fatalf("ValidatePaymentAction(3DS): %v", err)
 	}
 
-	// Reject insecure http:// and userinfo URLs.
-	if _, err := payment.NewThreeDSChallengeAction("act_bad", "", "", payment.ThreeDSChallengeConfig{
-		ACSURL: "http://acs.issuer.example/3ds",
-		CReq:   "abc",
-	}); !errors.Is(err, payment.ErrInvalidAuthAction) {
-		t.Fatalf("expected ErrInvalidAuthAction for http ACSURL, got %v", err)
+	// Reject insecure http://, relative paths, and userinfo URLs.
+	if _, err := payment.NewThreeDSChallengeAction("act_bad", "pm_1", "http://acs.issuer.example/3ds"); !errors.Is(err, payment.ErrInvalidAuthAction) {
+		t.Fatalf("expected ErrInvalidAuthAction for http url, got %v", err)
 	}
-	if _, err := payment.NewDeviceDataCollectionAction("act_bad2", "", payment.DeviceDataCollectionConfig{
-		MethodURL:         "https://user:pass@acs.issuer.example/3ds",
-		ThreeDSMethodData: "abc",
-	}); !errors.Is(err, payment.ErrInvalidAuthAction) {
-		t.Fatalf("expected ErrInvalidAuthAction for userinfo MethodURL, got %v", err)
+	if _, err := payment.NewThreeDSChallengeAction("act_rel", "pm_1", "/relative/3ds"); !errors.Is(err, payment.ErrInvalidAuthAction) {
+		t.Fatalf("expected ErrInvalidAuthAction for relative url, got %v", err)
+	}
+	if _, err := payment.NewDeviceDataCollectionAction("act_bad2", "pm_1", "https://user:pass@acs.issuer.example/3ds"); !errors.Is(err, payment.ErrInvalidAuthAction) {
+		t.Fatalf("expected ErrInvalidAuthAction for userinfo url, got %v", err)
 	}
 
-	found := payment.FindAuthenticationActions([]schema.Action{
-		{ID: "other", Type: "com.vendor.custom"},
-		ddcAct,
-		chalAct,
+	found := payment.FindAuthenticationActions(map[string][]schema.PaymentAction{
+		"com.vendor.custom":                {{ID: "other", Config: schema.PaymentActionConfig{PaymentInstrumentID: "pm_1", URL: "https://vendor.example/a"}}},
+		payment.ActionDeviceDataCollection: {ddcAct},
+		payment.ActionThreeDSChallenge:     {chalAct},
 	})
-	if len(found) != 2 || found[0].ID != "act_ddc_1" || found[1].ID != "act_chal_1" {
+	if len(found) != 2 || found[payment.ActionDeviceDataCollection][0].ID != "act_ddc_1" || found[payment.ActionThreeDSChallenge][0].ID != "act_chal_1" {
 		t.Fatalf("FindAuthenticationActions = %+v", found)
-	}
-
-	// Attach and extract authentication_result on CompleteCheckoutRequest.
-	req := &schema.CompleteCheckoutRequest{}
-	if err := payment.AttachAuthenticationResult(req, payment.AuthenticationResult{
-		ActionID:      "act_chal_1",
-		Status:        "authenticated",
-		ServerTransID: "srv_tx_1",
-		ECI:           "05",
-		CAVV:          "AAABBIIFmAAAAAAAAAAAAAAAAAA=",
-	}); err != nil {
-		t.Fatalf("AttachAuthenticationResult: %v", err)
-	}
-	extracted, ok, err := payment.ExtractAuthenticationResult(req)
-	if err != nil || !ok || extracted.Status != "authenticated" || extracted.ECI != "05" {
-		t.Fatalf("ExtractAuthenticationResult = (%+v, %v, %v)", extracted, ok, err)
 	}
 }
 

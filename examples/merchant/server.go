@@ -360,14 +360,15 @@ func NewServer(opts ...Option) (*Server, error) {
 	}
 
 	wrappedCheckout, err := ap2bridge.WrapCheckoutService(baseMerchant, ap2bridge.CheckoutMiddlewareConfig{
-		MerchantSigner:       merchantSigner,
-		MerchantKeyID:        cfg.signingKeyID,
-		ExpectedMerchantID:   cfg.merchantID,
-		ExpectedAudience:     cfg.merchantID,
-		TenantID:             cfg.baseURL,
-		RedemptionStore:      guard,
-		CheckoutSessionStore: sessionStore,
-		VerifyOptions: verify.VerifyOptions{
+		MerchantSigner:                merchantSigner,
+		MerchantKeyID:                 cfg.signingKeyID,
+		ExpectedMerchantID:            cfg.merchantID,
+		ExpectedAudience:              cfg.merchantID,
+		TenantID:                      cfg.baseURL,
+		RedemptionStore:               guard,
+		CheckoutSessionStore:          sessionStore,
+		VerifyPaymentMandateInProcess: true,
+		VerifyOptions: verify.ChainVerifyOptions{
 			Clock:    cfg.clock,
 			Observer: cfg.ap2Observer,
 		},
@@ -389,7 +390,7 @@ func NewServer(opts ...Option) (*Server, error) {
 			}
 			return userJWK, cfg.agentPublicKey, nil
 		},
-		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *verify.VerifiedSummary) (string, string, error) {
+		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *ap2bridge.VerifiedSummary) (string, string, error) {
 			var completed schema.Checkout
 			if err := json.Unmarshal(rawCompleted, &completed); err != nil {
 				return "", "", fmt.Errorf("merchant: decoding completed checkout for receipts: %w", err)
@@ -661,6 +662,7 @@ func buildProfile(baseURL string, signingKeys ...discovery.SigningKey) *discover
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
 					Extends: []string{schema.CapabilityCheckoutID},
+					Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`),
 				}},
 			},
 			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{
@@ -749,29 +751,30 @@ func (s *ap2MerchantService) resolveUserKey(ctx context.Context, req *schema.Com
 	return nil, errors.New("no trusted user public JWK configured")
 }
 
-func (s *ap2MerchantService) issueReceipts(orderID string, summary *verify.VerifiedSummary) (string, string, error) {
+func (s *ap2MerchantService) issueReceipts(orderID string, summary *ap2bridge.VerifiedSummary) (string, string, error) {
 	issuedAt := s.clock().UTC().Unix()
 	signedChkRcpt, err := receipt.SignCheckoutReceipt(s.merchantSigner, receipt.CheckoutReceipt{
-		ReceiptID:           "rcpt_chk_" + orderID,
-		OrderID:             orderID,
-		MerchantID:          s.merchantID,
-		CheckoutMandateHash: summary.CheckoutMandateHash,
-		Total:               summary.Total,
-		IssuedAt:            issuedAt,
+		Status:    receipt.StatusSuccess,
+		ISS:       s.merchantID,
+		IAT:       issuedAt,
+		Reference: summary.ClosedCheckoutReference,
+		OrderID:   orderID,
 	}, receipt.WithKeyID(s.merchantKeyID))
 	if err != nil {
 		return "", "", fmt.Errorf("merchant: signing CheckoutReceipt: %w", err)
 	}
 
+	if summary.ClosedPaymentReference == "" {
+		return signedChkRcpt, "", nil
+	}
 	signedPayRcpt, err := receipt.SignPaymentReceipt(s.processorKey, receipt.PaymentReceipt{
-		ReceiptID:           "rcpt_pay_" + orderID,
-		TransactionID:       "txn_" + orderID,
-		ProcessorID:         s.processorID,
-		PaymentMandateHash:  summary.PaymentMandateHash,
-		CheckoutReceiptHash: receipt.DigestReceipt(signedChkRcpt),
-		Amount:              summary.Amount,
-		Status:              receipt.StatusCaptured,
-		IssuedAt:            issuedAt,
+		Status:                receipt.StatusSuccess,
+		ISS:                   s.processorID,
+		IAT:                   issuedAt,
+		Reference:             summary.ClosedPaymentReference,
+		PaymentID:             "pay_" + orderID,
+		PSPConfirmationID:     "psp_" + orderID,
+		NetworkConfirmationID: "net_" + orderID,
 	}, receipt.WithKeyID(s.processorKeyID))
 	if err != nil {
 		return "", "", fmt.Errorf("merchant: signing PaymentReceipt: %w", err)

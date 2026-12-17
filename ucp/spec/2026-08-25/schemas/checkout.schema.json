@@ -464,54 +464,6 @@
         }
       }
     },
-    "PaymentAuthenticationResult": {
-      "type": "object",
-      "additionalProperties": true,
-      "required": [
-        "status"
-      ],
-      "properties": {
-        "action_id": {
-          "type": "string"
-        },
-        "status": {
-          "type": "string",
-          "enum": [
-            "authenticated",
-            "attempted",
-            "challenged",
-            "failed",
-            "unavailable",
-            "rejected",
-            "method_completed"
-          ]
-        },
-        "server_trans_id": {
-          "type": "string"
-        },
-        "ds_trans_id": {
-          "type": "string"
-        },
-        "acs_trans_id": {
-          "type": "string"
-        },
-        "three_ds_version": {
-          "type": "string"
-        },
-        "eci": {
-          "type": "string"
-        },
-        "cavv": {
-          "type": "string"
-        },
-        "cres": {
-          "type": "string"
-        },
-        "three_ds_method_completed": {
-          "type": "boolean"
-        }
-      }
-    },
     "PaymentBlock": {
       "type": "object",
       "additionalProperties": false,
@@ -539,9 +491,6 @@
           "items": {
             "$ref": "#/$defs/InstallmentMilestone"
           }
-        },
-        "authentication_result": {
-          "$ref": "#/$defs/PaymentAuthenticationResult"
         }
       }
     },
@@ -1316,6 +1265,11 @@
     "CreateCheckoutRequest": {
       "type": "object",
       "additionalProperties": true,
+      "not": {
+        "required": [
+          "actions"
+        ]
+      },
       "required": [
         "currency"
       ],
@@ -1359,6 +1313,11 @@
     "UpdateCheckoutRequest": {
       "type": "object",
       "additionalProperties": true,
+      "not": {
+        "required": [
+          "actions"
+        ]
+      },
       "properties": {
         "line_items": {
           "type": "array",
@@ -1390,6 +1349,11 @@
     "CompleteCheckoutRequest": {
       "type": "object",
       "additionalProperties": true,
+      "not": {
+        "required": [
+          "actions"
+        ]
+      },
       "properties": {
         "payment_data": {
           "$ref": "#/$defs/PaymentInstrument"
@@ -1402,9 +1366,6 @@
         },
         "payment": {
           "$ref": "#/$defs/PaymentBlock"
-        },
-        "authentication_result": {
-          "$ref": "#/$defs/PaymentAuthenticationResult"
         },
         "signals": {
           "type": "object",
@@ -1491,9 +1452,15 @@
           }
         },
         "actions": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Action"
+          "type": "object",
+          "ucp_request": "omit",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "payment_authentication.schema.json#/$defs/PaymentAction"
+            }
           }
         },
         "expires_at": {

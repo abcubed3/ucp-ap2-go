@@ -25,7 +25,6 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 	"github.com/abcubed3/ucp-ap2-go/examples/agent"
 	"github.com/abcubed3/ucp-ap2-go/examples/merchant"
 	"github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
@@ -61,9 +60,12 @@ func TestEndToEndAutonomousCheckoutRESTAndMCP(t *testing.T) {
 	if restRes == nil || mcpRes == nil {
 		t.Fatal("missing REST or MCP result for parity check")
 	}
-	if restRes.VerifiedReceipts.Checkout.Total != mcpRes.VerifiedReceipts.Checkout.Total {
+	if restRes.CompletedCheckout.ID == "" || mcpRes.CompletedCheckout.ID == "" {
+		t.Fatal("missing completed checkout id")
+	}
+	if totalByType(restRes.CompletedCheckout.Totals, "total") != totalByType(mcpRes.CompletedCheckout.Totals, "total") {
 		t.Fatalf("REST/MCP checkout total mismatch: %+v vs %+v",
-			restRes.VerifiedReceipts.Checkout.Total, mcpRes.VerifiedReceipts.Checkout.Total)
+			restRes.CompletedCheckout.Totals, mcpRes.CompletedCheckout.Totals)
 	}
 	if restRes.CompletedCheckout.Loyalty.PointsEarned != mcpRes.CompletedCheckout.Loyalty.PointsEarned {
 		t.Fatalf("REST/MCP loyalty points earned mismatch: %d vs %d",
@@ -163,7 +165,7 @@ func runE2EForTransport(t *testing.T, kind transport.TransportKind) *agent.Check
 		Issuer:             "did:web:buyer.example",
 		Subject:            "agent:e2e-shopper",
 		PayerID:            "usr_alice_01",
-		MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+		MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
 		AllowedMerchants:   []string{mSrv.MerchantID()},
 		AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 		AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
@@ -235,9 +237,9 @@ func runE2EForTransport(t *testing.T, kind transport.TransportKind) *agent.Check
 		t.Fatalf("unexpected loyalty points after completion: %+v", res.CompletedCheckout.Loyalty)
 	}
 	if res.VerifiedReceipts.Checkout.OrderID != res.CompletedCheckout.Order.ID ||
-		res.VerifiedReceipts.Checkout.Total.AmountMinor != 6160 ||
-		res.VerifiedReceipts.Payment.Status != receipt.StatusCaptured ||
-		res.VerifiedReceipts.Payment.Amount.AmountMinor != 6160 {
+		totalByType(res.CompletedCheckout.Totals, "total") != 6160 ||
+		res.VerifiedReceipts.Checkout.Status != receipt.StatusSuccess ||
+		res.VerifiedReceipts.Payment.Status != receipt.StatusSuccess {
 		t.Fatalf("unexpected VerifiedReceipts: %+v", res.VerifiedReceipts)
 	}
 
@@ -404,7 +406,7 @@ func TestEndToEndProxyFrontingMerchantRESTMCPAndSSE(t *testing.T) {
 				Issuer:             "did:web:buyer.example",
 				Subject:            "agent:proxy-e2e",
 				PayerID:            "usr_alice_01",
-				MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+				MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
 				AllowedMerchants:   []string{mSrv.MerchantID()},
 				AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 				AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
@@ -430,7 +432,7 @@ func TestEndToEndProxyFrontingMerchantRESTMCPAndSSE(t *testing.T) {
 			if err := mSrv.FlushWebhooks(t.Context()); err != nil {
 				t.Fatalf("mSrv.FlushWebhooks: %v", err)
 			}
-			if res.CompletedCheckout.Status != "completed" || res.VerifiedReceipts.Checkout.Total.AmountMinor != 6160 {
+			if res.CompletedCheckout.Status != "completed" || totalByType(res.CompletedCheckout.Totals, "total") != 6160 || res.VerifiedReceipts.Checkout.Status != receipt.StatusSuccess {
 				t.Fatalf("unexpected proxy checkout result: %+v", res.CompletedCheckout)
 			}
 			if len(mSrv.WebhookAcks()) != 1 || len(runner.ReceivedWebhooks()) != 1 {
@@ -645,7 +647,7 @@ func TestEndToEndLocalhostLoopbackRESTAndMCP(t *testing.T) {
 		Issuer:             "did:web:buyer.example",
 		Subject:            "agent:loopback-e2e",
 		PayerID:            "usr_alice_01",
-		MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+		MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
 		AllowedMerchants:   []string{mSrv.MerchantID()},
 		AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 		AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
@@ -668,7 +670,7 @@ func TestEndToEndLocalhostLoopbackRESTAndMCP(t *testing.T) {
 		if err != nil {
 			t.Fatalf("loopback RunAutonomousCheckout(%s): %v", kind, err)
 		}
-		if res.CompletedCheckout.Status != "completed" || res.VerifiedReceipts.Checkout.Total.AmountMinor != 6160 {
+		if res.CompletedCheckout.Status != "completed" || totalByType(res.CompletedCheckout.Totals, "total") != 6160 || res.VerifiedReceipts.Checkout.Status != receipt.StatusSuccess {
 			t.Fatalf("unexpected loopback result (%s): %+v", kind, res.CompletedCheckout)
 		}
 	}
@@ -826,7 +828,7 @@ func assertTelemetryRecorded(
 		t.Fatalf("missing metric %s", ap2otel.MetricVerifyTotal)
 	}
 	ap2Sum, ok := ap2Total.Data.(metricdata.Sum[int64])
-	if !ok || sumInt64(ap2Sum.DataPoints) != 1 {
+	if !ok || sumInt64(ap2Sum.DataPoints) != 2 {
 		t.Fatalf("unexpected %s data: %+v", ap2otel.MetricVerifyTotal, ap2Total.Data)
 	}
 
@@ -1043,7 +1045,7 @@ func TestEndToEndTLSPEMHandoff(t *testing.T) {
 		Issuer:             "did:web:buyer.example",
 		Subject:            "agent:tls-pem-e2e",
 		PayerID:            "usr_alice_01",
-		MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+		MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
 		AllowedMerchants:   []string{merchantBase},
 		AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 		AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
@@ -1100,8 +1102,22 @@ func TestEndToEndReverseProxyLoopback(t *testing.T) {
 		t.Fatalf("ListenLoopback(proxy): %v", err)
 	}
 
+	proxyPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(proxy): %v", err)
+	}
+	proxySigner, err := vdc.NewCachedPublicKeySigner(proxyPriv)
+	if err != nil {
+		t.Fatalf("NewCachedPublicKeySigner: %v", err)
+	}
+	proxyJWK, err := signing.ECDSAPublicKeyToJWK("proxy-k1", &proxyPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK: %v", err)
+	}
+
 	mSrv, err := merchant.NewServer(
 		merchant.WithBaseURL(proxyBase),
+		merchant.WithSigningKey("proxy-k1", proxyPriv),
 		merchant.WithUserPublicKey(userJWK),
 		merchant.WithAllowInsecureLoopback(true),
 		merchant.WithRequireSignatures(false),
@@ -1121,18 +1137,6 @@ func TestEndToEndReverseProxyLoopback(t *testing.T) {
 		_ = upstreamHTTP.Shutdown(shutdownCtx)
 	})
 
-	proxyPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey(proxy): %v", err)
-	}
-	proxySigner, err := vdc.NewCachedPublicKeySigner(proxyPriv)
-	if err != nil {
-		t.Fatalf("NewCachedPublicKeySigner: %v", err)
-	}
-	proxyJWK, err := signing.ECDSAPublicKeyToJWK("proxy-k1", &proxyPriv.PublicKey)
-	if err != nil {
-		t.Fatalf("ECDSAPublicKeyToJWK: %v", err)
-	}
 	procPub, procPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("GenerateKey(proc): %v", err)
@@ -1166,17 +1170,18 @@ func TestEndToEndReverseProxyLoopback(t *testing.T) {
 		transport.WithAllowInsecureLoopback(true),
 	}
 	ap2Cfg := ap2bridge.CheckoutMiddlewareConfig{
-		MerchantSigner:       proxySigner,
-		MerchantKeyID:        "proxy-k1",
-		ExpectedMerchantID:   proxyBase,
-		ExpectedAudience:     proxyBase,
-		TenantID:             proxyBase,
-		CheckoutSessionStore: sessionStore,
+		MerchantSigner:                proxySigner,
+		MerchantKeyID:                 "proxy-k1",
+		ExpectedMerchantID:            proxyBase,
+		ExpectedAudience:              proxyBase,
+		TenantID:                      proxyBase,
+		VerifyPaymentMandateInProcess: true,
+		CheckoutSessionStore:          sessionStore,
 		RedemptionStore:      redemptionGuard,
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return userJWK, nil, nil
 		},
-		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *verify.VerifiedSummary) (string, string, error) {
+		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *ap2bridge.VerifiedSummary) (string, string, error) {
 			var completed schema.Checkout
 			if err := json.Unmarshal(rawCompleted, &completed); err != nil {
 				return "", "", err
@@ -1186,25 +1191,23 @@ func TestEndToEndReverseProxyLoopback(t *testing.T) {
 			}
 			nowUnix := time.Now().UTC().Unix()
 			chkRcpt, err := receipt.SignCheckoutReceipt(proxySigner, receipt.CheckoutReceipt{
-				ReceiptID:           "rcpt_chk_" + completed.Order.ID,
-				OrderID:             completed.Order.ID,
-				MerchantID:          proxyBase,
-				CheckoutMandateHash: summary.CheckoutMandateHash,
-				Total:               summary.Total,
-				IssuedAt:            nowUnix,
+				Status:    receipt.StatusSuccess,
+				ISS:       proxyBase,
+				IAT:       nowUnix,
+				Reference: summary.ClosedCheckoutReference,
+				OrderID:   completed.Order.ID,
 			}, receipt.WithKeyID("proxy-k1"))
 			if err != nil {
 				return "", "", err
 			}
 			payRcpt, err := receipt.SignPaymentReceipt(procPriv, receipt.PaymentReceipt{
-				ReceiptID:           "rcpt_pay_" + completed.Order.ID,
-				TransactionID:       "txn_" + completed.Order.ID,
-				ProcessorID:         "proc.reverse-proxy.example",
-				PaymentMandateHash:  summary.PaymentMandateHash,
-				CheckoutReceiptHash: receipt.DigestReceipt(chkRcpt),
-				Amount:              summary.Amount,
-				Status:              receipt.StatusCaptured,
-				IssuedAt:            nowUnix,
+				Status:                receipt.StatusSuccess,
+				ISS:                   "proc.reverse-proxy.example",
+				IAT:                   nowUnix,
+				Reference:             summary.ClosedPaymentReference,
+				PaymentID:             "txn_" + completed.Order.ID,
+				PSPConfirmationID:     "psp_" + completed.Order.ID,
+				NetworkConfirmationID: "net_" + completed.Order.ID,
 			}, receipt.WithKeyID("proxy-proc-k1"))
 			return chkRcpt, payRcpt, err
 		},
@@ -1278,7 +1281,7 @@ func TestEndToEndReverseProxyLoopback(t *testing.T) {
 		Issuer:             "did:web:buyer.example",
 		Subject:            "agent:reverse-proxy-loopback-e2e",
 		PayerID:            "usr_alice_01",
-		MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+		MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
 		AllowedMerchants:   []string{proxyBase},
 		AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 		AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},

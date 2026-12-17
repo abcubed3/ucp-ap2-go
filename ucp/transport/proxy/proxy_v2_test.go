@@ -136,11 +136,16 @@ func TestProxyResponseSigningAfterAP2AndLegacyDownconvert(t *testing.T) {
 			Extends: []string{schema.CapabilityCheckoutID},
 		}},
 	}
+	ap2JWK, err := signing.ECDSAPublicKeyToJWK("ap2-merchant-k1", &ap2Priv.PublicKey)
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK: %v", err)
+	}
 	profLegacy, err := transport.BuildMerchantProfile(
 		"https://edge.example",
 		legacy.Version20260111,
 		transport.Handlers{Checkout: upstreamSvc},
 		transport.WithProfileRESTEndpoint("https://edge.example/ucp"),
+		transport.WithProfileSigningKeys(ap2JWK),
 		transport.WithProfileExtensions(ap2Ext),
 	)
 	if err != nil {

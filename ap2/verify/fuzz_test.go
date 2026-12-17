@@ -64,28 +64,12 @@ func FuzzVerifyChain(f *testing.F) {
 		}},
 	})
 
-	f.Add(fx.openChk, fx.openPay, fx.closedChk, fx.closedPay, fx.checkout, constraintJSON, chkRec)
-	f.Add(chkChain, fx.openPay, ccV2.CheckoutJWT, fx.closedPay, checkoutPayload, constraintJSON, chkRec)
-	f.Add("bad~", "bad~", "bad~", "bad~", []byte(`{}`), []byte(`{}`), "bad.jwt.sig")
-	f.Add("", "", "", "", []byte(nil), []byte(nil), "")
+	f.Add(fx.chkChain, fx.payChain, fx.checkout, constraintJSON, chkRec)
+	f.Add(chkChain, fx.payChain, checkoutPayload, constraintJSON, chkRec)
+	f.Add("bad~", "bad~", []byte(`{}`), []byte(`{}`), "bad.jwt.sig")
+	f.Add("", "", []byte(nil), []byte(nil), "")
 
-	f.Fuzz(func(t *testing.T, openChk, openPay, closedChk, closedPay string, checkout, cJSON []byte, rcptJWT string) {
-		opts := verify.VerifyOptions{Clock: func() time.Time { return now.Add(time.Minute) }}
-		_, _ = verify.VerifyDirect(verify.DirectInput{
-			ClosedCheckoutVDC: closedChk,
-			ClosedPaymentVDC:  closedPay,
-			CheckoutPayload:   checkout,
-			UserPublicKey:     pubJWK,
-		}, opts)
-		_, _ = verify.VerifyAutonomous(verify.AutonomousInput{
-			OpenCheckoutVDC:   openChk,
-			OpenPaymentVDC:    openPay,
-			ClosedCheckoutVDC: closedChk,
-			ClosedPaymentVDC:  closedPay,
-			CheckoutPayload:   checkout,
-			UserPublicKey:     fx.userJWK,
-		}, opts)
-
+	f.Fuzz(func(t *testing.T, chkTok, payTok string, checkout, cJSON []byte, rcptJWT string) {
 		v2Opts := verify.ChainVerifyOptions{
 			RootKey:                      &priv.PublicKey,
 			MerchantPublicKey:            &priv.PublicKey,
@@ -95,12 +79,20 @@ func FuzzVerifyChain(f *testing.F) {
 			CheckoutPayload:              checkout,
 			Clock:                        func() time.Time { return now.Add(time.Minute) },
 		}
-		_, _ = verify.VerifyCheckoutMandateChain(t.Context(), openChk, v2Opts)
-		_, _ = verify.VerifyPaymentMandateChain(t.Context(), openPay, v2Opts)
+		_, _ = verify.VerifyDirect(verify.DirectV2Input{
+			CheckoutMandateToken: chkTok,
+			PaymentMandateToken:  payTok,
+		}, v2Opts)
+		_, _ = verify.VerifyAutonomous(verify.AutonomousV2Input{
+			CheckoutMandateChain: chkTok,
+			PaymentMandateChain:  payTok,
+		}, v2Opts)
+		_, _ = verify.VerifyCheckoutMandateChain(t.Context(), chkTok, v2Opts)
+		_, _ = verify.VerifyPaymentMandateChain(t.Context(), payTok, v2Opts)
 		_, _ = verify.VerifyDispute(t.Context(), verify.DisputeBundle{
-			CheckoutMandateToken: openChk,
+			CheckoutMandateToken: chkTok,
 			CheckoutReceiptJWT:   rcptJWT,
-			PaymentMandateToken:  openPay,
+			PaymentMandateToken:  payTok,
 			PaymentReceiptJWT:    rcptJWT,
 		}, verify.DisputeVerifyOptions{
 			ChainOptions: v2Opts,

@@ -160,9 +160,10 @@ func TestEnvelopeEngineActionsContinueURLValidationAndPreservation(t *testing.T)
 	ctx := t.Context()
 
 	merchantProf := makeProfileWithCapabilities(map[string][]discovery.CapabilityEntry{
-		schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
-		schema.CapabilityCartID:     {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"}},
-		schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+		schema.CapabilityCheckoutID:             {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+		schema.PaymentAuthenticationExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/payment-authentication", Extends: []string{schema.CapabilityCheckoutID}}},
+		schema.CapabilityCartID:                 {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"}},
+		schema.CapabilityCatalogID:              {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
 	})
 
 	newEngine := func(respBody string) *EnvelopeEngine {
@@ -199,14 +200,14 @@ func TestEnvelopeEngineActionsContinueURLValidationAndPreservation(t *testing.T)
 			op:          OpCreateCheckout,
 			rawReq:      `{"currency":"USD"}`,
 			continueURL: "http://merchant.example/3ds",
-			bodyFmt:     `{"id":"chk_1","status":"requires_escalation","currency":"USD","line_items":[],"totals":[],"actions":[{"id":"act_1","type":"dev.ucp.common.payment.three_ds_challenge","continue_url":%q}]}`,
+			bodyFmt:     `{"id":"chk_1","status":"requires_escalation","currency":"USD","line_items":[],"totals":[],"actions":{"dev.ucp.common.payment.three_ds_challenge":[{"id":"act_1","config":{"payment_instrument_id":"pm_1","url":%q}}]}}`,
 		},
 		{
 			name:        "checkout_userinfo_action_url",
 			op:          OpCreateCheckout,
 			rawReq:      `{"currency":"USD"}`,
 			continueURL: "https://user:pass@merchant.example/3ds",
-			bodyFmt:     `{"id":"chk_1","status":"requires_escalation","currency":"USD","line_items":[],"totals":[],"actions":[{"id":"act_1","type":"dev.ucp.common.payment.three_ds_challenge","continue_url":%q}]}`,
+			bodyFmt:     `{"id":"chk_1","status":"requires_escalation","currency":"USD","line_items":[],"totals":[],"actions":{"dev.ucp.common.payment.three_ds_challenge":[{"id":"act_1","config":{"payment_instrument_id":"pm_1","url":%q}}]}}`,
 		},
 		{
 			name:        "cart_http_action_url",
@@ -238,9 +239,9 @@ func TestEnvelopeEngineActionsContinueURLValidationAndPreservation(t *testing.T)
 		})
 	}
 
-	// 2. Valid https:// actions[].continue_url passes, actions[] raw bytes are preserved untouched
+	// 2. Valid https:// actions URLs pass, type-keyed actions map raw bytes are preserved untouched
 	// during splicing (ucp injection + message PII scrubbing), and messages[].path is preserved.
-	const rawActionsLiteral = `[{"id":"act_3ds","type":"dev.ucp.common.payment.three_ds_challenge","target":"$.payment","config":{"exact":1.00},"continue_url":"https://merchant.example/3ds/act_3ds","com.vendor.extra":true}]`
+	const rawActionsLiteral = `{"dev.ucp.common.payment.three_ds_challenge":[{"id":"act_3ds","config":{"payment_instrument_id":"pm_1","url":"https://merchant.example/3ds/act_3ds"},"com.vendor.extra":true}]}`
 	respWithPIIAndActions := `{"id":"chk_1","status":"requires_escalation","currency":"USD","line_items":[],"totals":[],"messages":[{"type":"info","code":"challenge","presentation":"disclosure","message":"Verify buyer@example.com from 203.0.113.42","path":"$.line_items[0].item.price"}],"actions":` + rawActionsLiteral + `}`
 	engValid := newEngine(respWithPIIAndActions)
 	res, err := engValid.HandleEnvelope(ctx, &OperationEnvelope{

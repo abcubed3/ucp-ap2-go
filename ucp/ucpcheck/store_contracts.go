@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
@@ -505,11 +504,11 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 			t.Fatalf("Reserve(nil summary) err = %v, want ap2bridge.ErrReplayDetected", err)
 		}
 
-		sum := &verify.VerifiedSummary{
-			ClosedCheckoutJTI:   "cc_jti_1",
-			ClosedPaymentJTI:    "cp_jti_1",
-			CheckoutMandateHash: "chk_hash_1",
-			PaymentMandateHash:  "pay_hash_1",
+		sum := &ap2bridge.VerifiedSummary{
+			ClosedCheckoutJTI:       "cc_jti_1",
+			ClosedPaymentJTI:        "cp_jti_1",
+			ClosedCheckoutReference: "chk_hash_1",
+			ClosedPaymentReference:  "pay_hash_1",
 		}
 
 		// Reserve then Release rolls back cleanly.
@@ -545,11 +544,11 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 			t.Fatalf("Release(after Commit): %v", err)
 		}
 
-		replays := []*verify.VerifiedSummary{
+		replays := []*ap2bridge.VerifiedSummary{
 			{ClosedCheckoutJTI: "cc_jti_1"},
 			{ClosedPaymentJTI: "cp_jti_1"},
-			{CheckoutMandateHash: "chk_hash_1"},
-			{PaymentMandateHash: "pay_hash_1"},
+			{ClosedCheckoutReference: "chk_hash_1"},
+			{ClosedPaymentReference: "pay_hash_1"},
 		}
 		for i, r := range replays {
 			if _, err := store.Reserve(ctx, "tenant-a", r, 30*time.Second); !errors.Is(err, ap2bridge.ErrReplayDetected) {
@@ -572,7 +571,7 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 		clk := newControllableClock(time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, 1*time.Minute, clk.Now)
 
-		sum := &verify.VerifiedSummary{ClosedCheckoutJTI: "cc_exp_1"}
+		sum := &ap2bridge.VerifiedSummary{ClosedCheckoutJTI: "cc_exp_1"}
 		lease, err := store.Reserve(ctx, "t1", sum, 10*time.Second)
 		if err != nil {
 			t.Fatalf("Reserve: %v", err)
@@ -604,12 +603,12 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 		clk := newControllableClock(time.Unix(1_700_000_000, 0))
 		store := factory(t, 16, 10*time.Minute, clk.Now)
 
-		mkOpen := func(jti string, amount int64, currency string) *verify.VerifiedSummary {
-			return &verify.VerifiedSummary{
-				ClosedCheckoutJTI:     jti,
-				OpenPaymentIssuerHash: "open_hash_1",
-				OpenPaymentMaxAmount:  mandate.Money{AmountMinor: 10000, Currency: "USD"},
-				Amount:                mandate.Money{AmountMinor: amount, Currency: currency},
+		mkOpen := func(jti string, amount int64, currency string) *ap2bridge.VerifiedSummary {
+			return &ap2bridge.VerifiedSummary{
+				ClosedCheckoutJTI:    jti,
+				OpenPaymentSDHash:    "open_hash_1",
+				OpenPaymentMaxAmount: mandate.Amount{Amount: 10000, Currency: "USD"},
+				Amount:               mandate.Amount{Amount: amount, Currency: currency},
 			}
 		}
 
@@ -660,7 +659,7 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 		store := factory(t, 2, 1*time.Minute, clk.Now)
 
 		for _, jti := range []string{"cap_1", "cap_2"} {
-			l, err := store.Reserve(ctx, "t1", &verify.VerifiedSummary{ClosedCheckoutJTI: jti}, 30*time.Second)
+			l, err := store.Reserve(ctx, "t1", &ap2bridge.VerifiedSummary{ClosedCheckoutJTI: jti}, 30*time.Second)
 			if err != nil {
 				t.Fatalf("Reserve(%s): %v", jti, err)
 			}
@@ -668,13 +667,13 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 				t.Fatalf("Commit(%s): %v", jti, err)
 			}
 		}
-		if _, err := store.Reserve(ctx, "t1", &verify.VerifiedSummary{ClosedCheckoutJTI: "cap_3"}, 30*time.Second); !errors.Is(err, ap2bridge.ErrCapacityExceeded) {
+		if _, err := store.Reserve(ctx, "t1", &ap2bridge.VerifiedSummary{ClosedCheckoutJTI: "cap_3"}, 30*time.Second); !errors.Is(err, ap2bridge.ErrCapacityExceeded) {
 			t.Fatalf("Reserve(cap_3 full) err = %v, want ap2bridge.ErrCapacityExceeded", err)
 		}
 
 		// Advancing past defaultTTL allows new reservations.
 		clk.Advance(61 * time.Second)
-		l3, err := store.Reserve(ctx, "t1", &verify.VerifiedSummary{ClosedCheckoutJTI: "cap_3"}, 30*time.Second)
+		l3, err := store.Reserve(ctx, "t1", &ap2bridge.VerifiedSummary{ClosedCheckoutJTI: "cap_3"}, 30*time.Second)
 		if err != nil {
 			t.Fatalf("Reserve(cap_3 after expiry): %v", err)
 		}
@@ -687,7 +686,7 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
 
-		if _, err := store.Reserve(canceledCtx, "t1", &verify.VerifiedSummary{ClosedCheckoutJTI: "cc_cancel"}, time.Second); !errors.Is(err, context.Canceled) {
+		if _, err := store.Reserve(canceledCtx, "t1", &ap2bridge.VerifiedSummary{ClosedCheckoutJTI: "cc_cancel"}, time.Second); !errors.Is(err, context.Canceled) {
 			t.Fatalf("Reserve(canceled) err = %v, want context.Canceled", err)
 		}
 	})
@@ -707,7 +706,7 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 			go func() {
 				defer wg.Done()
 				<-start
-				l, err := store.Reserve(ctx, "t-race", &verify.VerifiedSummary{ClosedCheckoutJTI: "race_jti"}, 30*time.Second)
+				l, err := store.Reserve(ctx, "t-race", &ap2bridge.VerifiedSummary{ClosedCheckoutJTI: "race_jti"}, 30*time.Second)
 				if err == nil {
 					replayWins.Add(1)
 					if cErr := l.Commit(ctx); cErr != nil {
@@ -732,11 +731,11 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 			go func(id int) {
 				defer wg.Done()
 				<-start2
-				l, err := store.Reserve(ctx, "t-race", &verify.VerifiedSummary{
-					ClosedCheckoutJTI:     fmt.Sprintf("budget_jti_%d", id),
-					OpenPaymentIssuerHash: "open_race_1",
-					OpenPaymentMaxAmount:  mandate.Money{AmountMinor: 5000, Currency: "USD"},
-					Amount:                mandate.Money{AmountMinor: 1000, Currency: "USD"},
+				l, err := store.Reserve(ctx, "t-race", &ap2bridge.VerifiedSummary{
+					ClosedCheckoutJTI:    fmt.Sprintf("budget_jti_%d", id),
+					OpenPaymentSDHash:    "open_race_1",
+					OpenPaymentMaxAmount: mandate.Amount{Amount: 5000, Currency: "USD"},
+					Amount:               mandate.Amount{Amount: 1000, Currency: "USD"},
 				}, 30*time.Second)
 				if err == nil {
 					budgetWins.Add(1)

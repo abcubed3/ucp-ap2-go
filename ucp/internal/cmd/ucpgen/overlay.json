@@ -8,6 +8,9 @@
         }
       }
     },
+    "AP2Envelope": {
+      "extensible": true
+    },
     "AskRequest": {
       "extensible": true
     },
@@ -99,9 +102,6 @@
           "go_type": "map[string]json.RawMessage"
         }
       }
-    },
-    "DeviceDataCollectionConfig": {
-      "extensible": true
     },
     "DiscountsExtension": {
       "extensible": true
@@ -323,7 +323,10 @@
     "OrderLineItem": {
       "extensible": true
     },
-    "PaymentAuthenticationResult": {
+    "PaymentAction": {
+      "extensible": true
+    },
+    "PaymentActionConfig": {
       "extensible": true
     },
     "PaymentHandlerEntry": {
@@ -379,9 +382,6 @@
     },
     "StayPeriod": {
       "owner": "lodging"
-    },
-    "ThreeDSChallengeConfig": {
-      "extensible": true
     },
     "Total": {
       "properties": {

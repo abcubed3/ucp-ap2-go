@@ -187,16 +187,12 @@ func (r LineItemRequirements) Validate() error {
 
 // PaymentInstrument identifies the payment method (`types/payment_instrument.json`),
 // preserving arbitrary instrument-specific extension properties losslessly.
+// PaymentInstrument identifies the payment instrument (`types/payment_instrument.json`).
 type PaymentInstrument struct {
 	ID          string                     `json:"id"`
 	Type        string                     `json:"type"`
 	Description string                     `json:"description,omitzero"`
 	Extensions  map[string]json.RawMessage `json:"-"`
-
-	// Transitional legacy fields retained only for Phase 1-2 ./ucp compatibility (removed in Phase 3).
-	Network string `json:"network,omitzero"`
-	Last4   string `json:"last4,omitzero"`
-	Token   string `json:"token,omitzero"`
 }
 
 // IsZero reports whether PaymentInstrument is the zero value.
@@ -204,10 +200,7 @@ func (pi PaymentInstrument) IsZero() bool {
 	return pi.ID == "" &&
 		pi.Type == "" &&
 		pi.Description == "" &&
-		len(pi.Extensions) == 0 &&
-		pi.Network == "" &&
-		pi.Last4 == "" &&
-		pi.Token == ""
+		len(pi.Extensions) == 0
 }
 
 // Validate checks that ID and Type are non-empty.
@@ -229,31 +222,10 @@ func (pi PaymentInstrument) MarshalJSON() ([]byte, error) {
 	if pi.Description != "" {
 		m["description"] = pi.Description
 	}
-	if pi.Network != "" {
-		m["network"] = pi.Network
-	}
-	if pi.Last4 != "" {
-		m["last4"] = pi.Last4
-	}
-	if pi.Token != "" {
-		m["token"] = pi.Token
-	}
 	for _, k := range slices.Sorted(maps.Keys(pi.Extensions)) {
 		switch k {
 		case "id", "type", "description":
 			return nil, fmt.Errorf("%w: payment instrument extension key %q collides with reserved field", ErrInvalidMandate, k)
-		case "network":
-			if pi.Network != "" {
-				return nil, fmt.Errorf("%w: payment instrument extension key %q collides with deprecated Network field", ErrInvalidMandate, k)
-			}
-		case "last4":
-			if pi.Last4 != "" {
-				return nil, fmt.Errorf("%w: payment instrument extension key %q collides with deprecated Last4 field", ErrInvalidMandate, k)
-			}
-		case "token":
-			if pi.Token != "" {
-				return nil, fmt.Errorf("%w: payment instrument extension key %q collides with deprecated Token field", ErrInvalidMandate, k)
-			}
 		}
 		raw := bytes.TrimSpace(pi.Extensions[k])
 		if len(raw) == 0 {

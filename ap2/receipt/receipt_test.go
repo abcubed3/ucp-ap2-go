@@ -8,7 +8,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 )
@@ -25,49 +24,46 @@ func TestSignAndVerifyCheckoutAndPaymentReceipts(t *testing.T) {
 		t.Fatalf("GenerateKey(processor) failed: %v", err)
 	}
 
-	chkMandateHash := vdc.DigestToken("closed-checkout-vdc-sample")
-	payMandateHash := vdc.DigestToken("closed-payment-vdc-sample")
+	chkMandateRef := vdc.DigestToken("closed-checkout-jwt-sample")
+	payMandateRef := vdc.DigestToken("closed-payment-jwt-sample")
 
 	chkRec := receipt.CheckoutReceipt{
-		ReceiptID:           "rcpt_chk_1",
-		OrderID:             "ord_1001",
-		MerchantID:          "merchant.example.com",
-		CheckoutMandateHash: chkMandateHash,
-		Total:               mandate.Money{AmountMinor: 4999, Currency: "USD"},
-		IssuedAt:            1750000100,
+		Status:    receipt.StatusSuccess,
+		ISS:       "merchant.example.com",
+		IAT:       1750000100,
+		Reference: chkMandateRef,
+		OrderID:   "ord_1001",
 	}
 	signedChk, err := receipt.SignCheckoutReceipt(merchantPriv, chkRec, receipt.WithKeyID("merch-key-1"))
 	if err != nil {
 		t.Fatalf("SignCheckoutReceipt() failed: %v", err)
 	}
-	verifiedChk, err := receipt.VerifyCheckoutReceipt(&merchantPriv.PublicKey, signedChk, chkMandateHash)
+	verifiedChk, err := receipt.VerifyCheckoutReceipt(&merchantPriv.PublicKey, signedChk, chkMandateRef)
 	if err != nil {
 		t.Fatalf("VerifyCheckoutReceipt() failed: %v", err)
 	}
-	if verifiedChk.OrderID != "ord_1001" || verifiedChk.Total.AmountMinor != 4999 {
+	if verifiedChk.OrderID != "ord_1001" || verifiedChk.Status != receipt.StatusSuccess {
 		t.Fatalf("unexpected CheckoutReceipt: %+v", verifiedChk)
 	}
 
-	chkReceiptHash := receipt.DigestReceipt(signedChk)
 	payRec := receipt.PaymentReceipt{
-		ReceiptID:           "rcpt_pay_1",
-		TransactionID:       "txn_9001",
-		ProcessorID:         "proc.example",
-		PaymentMandateHash:  payMandateHash,
-		CheckoutReceiptHash: chkReceiptHash,
-		Amount:              mandate.Money{AmountMinor: 4999, Currency: "USD"},
-		Status:              receipt.StatusCaptured,
-		IssuedAt:            1750000105,
+		Status:                receipt.StatusSuccess,
+		ISS:                   "proc.example",
+		IAT:                   1750000105,
+		Reference:             payMandateRef,
+		PaymentID:             "pay_9001",
+		PSPConfirmationID:     "psp_9001",
+		NetworkConfirmationID: "net_9001",
 	}
 	signedPay, err := receipt.SignPaymentReceipt(processorPriv, payRec, receipt.WithKeyID("proc-key-1"))
 	if err != nil {
 		t.Fatalf("SignPaymentReceipt() failed: %v", err)
 	}
-	verifiedPay, err := receipt.VerifyPaymentReceipt(processorPub, signedPay, payMandateHash, chkReceiptHash)
+	verifiedPay, err := receipt.VerifyPaymentReceipt(processorPub, signedPay, payMandateRef)
 	if err != nil {
 		t.Fatalf("VerifyPaymentReceipt() failed: %v", err)
 	}
-	if verifiedPay.TransactionID != "txn_9001" || verifiedPay.Status != receipt.StatusCaptured {
+	if verifiedPay.PaymentID != "pay_9001" || verifiedPay.Status != receipt.StatusSuccess {
 		t.Fatalf("unexpected PaymentReceipt: %+v", verifiedPay)
 	}
 }
@@ -85,44 +81,37 @@ func TestRejectTamperedReceiptMandateHash(t *testing.T) {
 	}
 
 	signedChk, err := receipt.SignCheckoutReceipt(merchantPriv, receipt.CheckoutReceipt{
-		ReceiptID:           "rcpt_chk_2",
-		OrderID:             "ord_2",
-		MerchantID:          "merchant.example.com",
-		CheckoutMandateHash: "expected-checkout-hash",
-		Total:               mandate.Money{AmountMinor: 1000, Currency: "USD"},
-		IssuedAt:            1750000100,
+		Status:    receipt.StatusSuccess,
+		ISS:       "merchant.example.com",
+		IAT:       1750000100,
+		Reference: "expected-checkout-ref",
+		OrderID:   "ord_2",
 	})
 	if err != nil {
 		t.Fatalf("SignCheckoutReceipt() failed: %v", err)
 	}
 
-	_, err = receipt.VerifyCheckoutReceipt(&merchantPriv.PublicKey, signedChk, "tampered-checkout-hash")
+	_, err = receipt.VerifyCheckoutReceipt(&merchantPriv.PublicKey, signedChk, "tampered-checkout-ref")
 	if !errors.Is(err, receipt.ErrMandateHashMismatch) {
 		t.Fatalf("CheckoutReceipt mandate hash mismatch: got %v, want ErrMandateHashMismatch", err)
 	}
 
 	signedPay, err := receipt.SignPaymentReceipt(processorPriv, receipt.PaymentReceipt{
-		ReceiptID:           "rcpt_pay_2",
-		TransactionID:       "txn_2",
-		ProcessorID:         "proc.example",
-		PaymentMandateHash:  "expected-payment-hash",
-		CheckoutReceiptHash: receipt.DigestReceipt(signedChk),
-		Amount:              mandate.Money{AmountMinor: 1000, Currency: "USD"},
-		Status:              receipt.StatusAuthorized,
-		IssuedAt:            1750000105,
+		Status:                receipt.StatusSuccess,
+		ISS:                   "proc.example",
+		IAT:                   1750000105,
+		Reference:             "expected-payment-ref",
+		PaymentID:             "pay_2",
+		PSPConfirmationID:     "psp_2",
+		NetworkConfirmationID: "net_2",
 	})
 	if err != nil {
 		t.Fatalf("SignPaymentReceipt() failed: %v", err)
 	}
 
-	_, err = receipt.VerifyPaymentReceipt(processorPub, signedPay, "tampered-payment-hash", receipt.DigestReceipt(signedChk))
+	_, err = receipt.VerifyPaymentReceipt(processorPub, signedPay, "tampered-payment-ref")
 	if !errors.Is(err, receipt.ErrMandateHashMismatch) {
 		t.Fatalf("PaymentReceipt mandate hash mismatch: got %v, want ErrMandateHashMismatch", err)
-	}
-
-	_, err = receipt.VerifyPaymentReceipt(processorPub, signedPay, "expected-payment-hash", "tampered-receipt-hash")
-	if !errors.Is(err, receipt.ErrReceiptHashMismatch) {
-		t.Fatalf("PaymentReceipt checkout receipt hash mismatch: got %v, want ErrReceiptHashMismatch", err)
 	}
 }
 
@@ -135,34 +124,32 @@ func TestReceiptValidationAndDecodeErrors(t *testing.T) {
 	}
 
 	validChk := receipt.CheckoutReceipt{
-		ReceiptID:           "rcpt_1",
-		OrderID:             "ord_1",
-		MerchantID:          "m.example",
-		CheckoutMandateHash: "h_1",
-		Total:               mandate.Money{AmountMinor: 100, Currency: "USD"},
-		IssuedAt:            1750000000,
+		Status:    receipt.StatusSuccess,
+		ISS:       "m.example",
+		IAT:       1750000000,
+		Reference: "ref_1",
+		OrderID:   "ord_1",
 	}
 	validPay := receipt.PaymentReceipt{
-		ReceiptID:           "rcpt_2",
-		TransactionID:       "txn_1",
-		ProcessorID:         "psp.example",
-		PaymentMandateHash:  "h_2",
-		CheckoutReceiptHash: "h_3",
-		Amount:              mandate.Money{AmountMinor: 100, Currency: "USD"},
-		Status:              receipt.StatusSettled,
-		IssuedAt:            1750000000,
+		Status:                receipt.StatusSuccess,
+		ISS:                   "psp.example",
+		IAT:                   1750000000,
+		Reference:             "ref_2",
+		PaymentID:             "pay_1",
+		PSPConfirmationID:     "psp_1",
+		NetworkConfirmationID: "net_1",
 	}
 
 	invalidCheckout := []struct {
 		name string
 		edit func(*receipt.CheckoutReceipt)
 	}{
-		{"empty_receipt_id", func(r *receipt.CheckoutReceipt) { r.ReceiptID = "" }},
+		{"empty_iss", func(r *receipt.CheckoutReceipt) { r.ISS = "" }},
+		{"non_positive_iat", func(r *receipt.CheckoutReceipt) { r.IAT = 0 }},
+		{"empty_ref", func(r *receipt.CheckoutReceipt) { r.Reference = "" }},
 		{"empty_order_id", func(r *receipt.CheckoutReceipt) { r.OrderID = "" }},
-		{"empty_merchant_id", func(r *receipt.CheckoutReceipt) { r.MerchantID = "" }},
-		{"empty_mandate_hash", func(r *receipt.CheckoutReceipt) { r.CheckoutMandateHash = "" }},
-		{"bad_total", func(r *receipt.CheckoutReceipt) { r.Total = mandate.Money{AmountMinor: -1, Currency: "USD"} }},
-		{"non_positive_iat", func(r *receipt.CheckoutReceipt) { r.IssuedAt = 0 }},
+		{"bad_status", func(r *receipt.CheckoutReceipt) { r.Status = "unknown" }},
+		{"success_with_error", func(r *receipt.CheckoutReceipt) { r.Error = "invalid_mandate" }},
 	}
 	for _, tc := range invalidCheckout {
 		t.Run("chk_"+tc.name, func(t *testing.T) {
@@ -179,15 +166,13 @@ func TestReceiptValidationAndDecodeErrors(t *testing.T) {
 		name string
 		edit func(*receipt.PaymentReceipt)
 	}{
-		{"empty_receipt_id", func(r *receipt.PaymentReceipt) { r.ReceiptID = "" }},
-		{"empty_tx_id", func(r *receipt.PaymentReceipt) { r.TransactionID = "" }},
-		{"empty_processor_id", func(r *receipt.PaymentReceipt) { r.ProcessorID = "" }},
-		{"empty_mandate_hash", func(r *receipt.PaymentReceipt) { r.PaymentMandateHash = "" }},
-		{"empty_chk_hash", func(r *receipt.PaymentReceipt) { r.CheckoutReceiptHash = "" }},
-		{"bad_currency", func(r *receipt.PaymentReceipt) { r.Amount = mandate.Money{AmountMinor: 100, Currency: "usd"} }},
-		{"zero_amount", func(r *receipt.PaymentReceipt) { r.Amount = mandate.Money{AmountMinor: 0, Currency: "USD"} }},
+		{"empty_iss", func(r *receipt.PaymentReceipt) { r.ISS = "" }},
+		{"non_positive_iat", func(r *receipt.PaymentReceipt) { r.IAT = -5 }},
+		{"empty_ref", func(r *receipt.PaymentReceipt) { r.Reference = "" }},
+		{"empty_payment_id", func(r *receipt.PaymentReceipt) { r.PaymentID = "" }},
+		{"empty_psp_id", func(r *receipt.PaymentReceipt) { r.PSPConfirmationID = "" }},
+		{"empty_net_id", func(r *receipt.PaymentReceipt) { r.NetworkConfirmationID = "" }},
 		{"bad_status", func(r *receipt.PaymentReceipt) { r.Status = "unknown" }},
-		{"non_positive_iat", func(r *receipt.PaymentReceipt) { r.IssuedAt = -5 }},
 	}
 	for _, tc := range invalidPayment {
 		t.Run("pay_"+tc.name, func(t *testing.T) {
@@ -200,7 +185,6 @@ func TestReceiptValidationAndDecodeErrors(t *testing.T) {
 		})
 	}
 
-	// Wrong typ or malformed/invalid JSON payload in VerifyCheckoutReceipt & VerifyPaymentReceipt.
 	wrongTypTok, err := vdc.SignJWS(priv, vdc.JWSHeader{Typ: "wrong+jwt"}, []byte(`{}`))
 	if err != nil {
 		t.Fatalf("SignJWS: %v", err)
@@ -208,7 +192,7 @@ func TestReceiptValidationAndDecodeErrors(t *testing.T) {
 	if _, err := receipt.VerifyCheckoutReceipt(priv.Public(), wrongTypTok, ""); !errors.Is(err, vdc.ErrSignatureInvalid) {
 		t.Fatalf("wrong typ chk: got %v, want vdc.ErrSignatureInvalid", err)
 	}
-	if _, err := receipt.VerifyPaymentReceipt(priv.Public(), wrongTypTok, "", ""); !errors.Is(err, vdc.ErrSignatureInvalid) {
+	if _, err := receipt.VerifyPaymentReceipt(priv.Public(), wrongTypTok, ""); !errors.Is(err, vdc.ErrSignatureInvalid) {
 		t.Fatalf("wrong typ pay: got %v, want vdc.ErrSignatureInvalid", err)
 	}
 
@@ -220,7 +204,7 @@ func TestReceiptValidationAndDecodeErrors(t *testing.T) {
 		t.Fatalf("bad json chk: got %v, want ErrInvalidReceipt", err)
 	}
 
-	emptyFieldsChk, err := vdc.SignJWS(priv, vdc.JWSHeader{Typ: receipt.TypCheckoutReceipt}, []byte(`{"receipt_id":"only"}`))
+	emptyFieldsChk, err := vdc.SignJWS(priv, vdc.JWSHeader{Typ: receipt.TypCheckoutReceipt}, []byte(`{"iss":"m.example"}`))
 	if err != nil {
 		t.Fatalf("SignJWS: %v", err)
 	}
@@ -228,19 +212,19 @@ func TestReceiptValidationAndDecodeErrors(t *testing.T) {
 		t.Fatalf("incomplete chk: got %v, want ErrInvalidReceipt", err)
 	}
 
-	badTypePay, err := vdc.SignJWS(priv, vdc.JWSHeader{Typ: receipt.TypPaymentReceipt}, []byte(`{"receipt_id":123}`))
+	badTypePay, err := vdc.SignJWS(priv, vdc.JWSHeader{Typ: receipt.TypPaymentReceipt}, []byte(`{"iss":123}`))
 	if err != nil {
 		t.Fatalf("SignJWS: %v", err)
 	}
-	if _, err := receipt.VerifyPaymentReceipt(priv.Public(), badTypePay, "", ""); !errors.Is(err, receipt.ErrInvalidReceipt) {
+	if _, err := receipt.VerifyPaymentReceipt(priv.Public(), badTypePay, ""); !errors.Is(err, receipt.ErrInvalidReceipt) {
 		t.Fatalf("type mismatch pay: got %v, want ErrInvalidReceipt", err)
 	}
 
-	incompletePay, err := vdc.SignJWS(priv, vdc.JWSHeader{Typ: receipt.TypPaymentReceipt}, []byte(`{"receipt_id":"only"}`))
+	incompletePay, err := vdc.SignJWS(priv, vdc.JWSHeader{Typ: receipt.TypPaymentReceipt}, []byte(`{"iss":"psp.example"}`))
 	if err != nil {
 		t.Fatalf("SignJWS: %v", err)
 	}
-	if _, err := receipt.VerifyPaymentReceipt(priv.Public(), incompletePay, "", ""); !errors.Is(err, receipt.ErrInvalidReceipt) {
+	if _, err := receipt.VerifyPaymentReceipt(priv.Public(), incompletePay, ""); !errors.Is(err, receipt.ErrInvalidReceipt) {
 		t.Fatalf("incomplete pay: got %v, want ErrInvalidReceipt", err)
 	}
 }

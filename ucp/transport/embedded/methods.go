@@ -70,7 +70,10 @@ func TelemetryOperation(method string) string {
 		MethodCartUpdate,
 		MethodPaymentCredentialRequest,
 		MethodPaymentInstrumentsChangeRequest,
-		MethodFulfillmentAddressChangeRequest:
+		MethodFulfillmentAddressChangeRequest,
+		MethodActionReady,
+		MethodActionDone,
+		MethodActionError:
 		return method
 	default:
 		return TelemetryOperationUnknown
@@ -337,7 +340,7 @@ type PaymentCredentialRequestParams struct {
 	Currency             string                                  `json:"currency,omitzero"`
 	PaymentHandlers      map[string][]schema.PaymentHandlerEntry `json:"payment_handlers,omitzero"`
 	PaymentTerms         *schema.PaymentTerms                    `json:"payment_terms,omitzero"`
-	AuthenticationAction *schema.Action                          `json:"authentication_action,omitzero"`
+	AuthenticationAction *schema.PaymentAction                   `json:"authentication_action,omitzero"`
 	AP2Required          bool                                    `json:"ap2_required,omitzero"`
 }
 
@@ -372,15 +375,14 @@ func (p *PaymentCredentialRequestParams) Validate() error {
 }
 
 // PaymentCredentialResponse is the host response returned for
-// ec.payment.credential_request, carrying tokenized PaymentInstrument(s),
-// optional 3DS2 PaymentAuthenticationResult, and optional AP2 mandates.
+// ec.payment.credential_request, carrying tokenized PaymentInstrument(s) and
+// optional AP2 mandates.
 type PaymentCredentialResponse struct {
-	Instrument           *schema.PaymentInstrument           `json:"instrument,omitzero"`
-	Instruments          []schema.PaymentInstrument          `json:"instruments,omitzero"`
-	AuthenticationResult *schema.PaymentAuthenticationResult `json:"authentication_result,omitzero"`
-	AP2                  *ap2bridge.AP2CheckoutBlock         `json:"ap2,omitzero"`
-	BillingAddress       *schema.PostalAddress               `json:"billing_address,omitzero"`
-	Metadata             map[string]any                      `json:"metadata,omitzero"`
+	Instrument     *schema.PaymentInstrument  `json:"instrument,omitzero"`
+	Instruments    []schema.PaymentInstrument `json:"instruments,omitzero"`
+	AP2            *ap2bridge.AP2CheckoutBlock `json:"ap2,omitzero"`
+	BillingAddress *schema.PostalAddress      `json:"billing_address,omitzero"`
+	Metadata       map[string]any             `json:"metadata,omitzero"`
 }
 
 // Validate enforces schema validity and strict PCI raw-PAN rejection on r.
@@ -388,8 +390,8 @@ func (r *PaymentCredentialResponse) Validate() error {
 	if r == nil {
 		return fmt.Errorf("%w: nil PaymentCredentialResponse", payment.ErrInvalidCredential)
 	}
-	if r.Instrument == nil && len(r.Instruments) == 0 && r.AuthenticationResult == nil {
-		return fmt.Errorf("%w: credential response requires instrument, instruments, or authentication_result", payment.ErrInvalidCredential)
+	if r.Instrument == nil && len(r.Instruments) == 0 {
+		return fmt.Errorf("%w: credential response requires instrument or instruments", payment.ErrInvalidCredential)
 	}
 	if r.Instrument != nil {
 		if err := validatePaymentInstrumentNoPAN(r.Instrument); err != nil {
@@ -399,11 +401,6 @@ func (r *PaymentCredentialResponse) Validate() error {
 	for i := range r.Instruments {
 		if err := validatePaymentInstrumentNoPAN(&r.Instruments[i]); err != nil {
 			return fmt.Errorf("instruments[%d]: %w", i, err)
-		}
-	}
-	if r.AuthenticationResult != nil {
-		if err := r.AuthenticationResult.Validate(); err != nil {
-			return fmt.Errorf("authentication_result: %w", err)
 		}
 	}
 	if r.BillingAddress != nil {

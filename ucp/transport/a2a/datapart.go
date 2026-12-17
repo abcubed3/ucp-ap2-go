@@ -181,23 +181,83 @@ func EmbedAP2MandateBundle(bundle ap2a2a.MandateBundle) (Part, error) {
 }
 
 // ExtractAP2MandateBundle searches parts for an AP2 v0.2 mandate bundle DataPart
-// and decodes it via [ap2a2a.ExtractMandateBundle].
+// or AP2 v1 DataPart keys (ap2.mandates.CheckoutMandateSdJwt / PaymentMandateSdJwt)
+// and decodes them cleanly.
 func ExtractAP2MandateBundle(parts []Part) (*ap2a2a.MandateBundle, bool, error) {
+	var ap2Parts []*ap2a2a.DataPart
 	for _, p := range parts {
-		if !isAP2DataPart(p, "mandate_bundle") {
-			continue
+		if isAP2DataPart(p, "mandate_bundle") ||
+			isAP2DataPart(p, ap2a2a.DataKeyCheckoutMandateSDJWT) ||
+			isAP2DataPart(p, ap2a2a.DataKeyPaymentMandateSDJWT) {
+			ap2Part, err := p.ToAP2DataPart()
+			if err != nil {
+				return nil, true, err
+			}
+			ap2Parts = append(ap2Parts, ap2Part)
 		}
-		ap2Part, err := p.ToAP2DataPart()
-		if err != nil {
-			return nil, true, err
-		}
-		bundle, err := ap2a2a.ExtractMandateBundle(ap2Part)
-		if err != nil {
-			return nil, true, err
-		}
-		return bundle, true, nil
 	}
-	return nil, false, nil
+	if len(ap2Parts) == 0 {
+		return nil, false, nil
+	}
+	if len(ap2Parts) == 1 {
+		if _, isLegacy := ap2Parts[0].Data["mandate_bundle"]; isLegacy {
+			bundle, err := ap2a2a.ExtractMandateBundle(ap2Parts[0])
+			if err != nil {
+				return nil, true, err
+			}
+			return bundle, true, nil
+		}
+	}
+	v1, err := ap2a2a.ExtractMandatesFromDataParts(ap2Parts)
+	if err != nil {
+		return nil, true, err
+	}
+	mode := "direct"
+	if strings.Contains(v1.CheckoutMandateSDJWT, "~~") || strings.Contains(v1.PaymentMandateSDJWT, "~~") {
+		mode = "autonomous"
+	}
+	return &ap2a2a.MandateBundle{
+		Mode:                  mode,
+		ClosedCheckoutMandate: v1.CheckoutMandateSDJWT,
+		ClosedPaymentMandate:  v1.PaymentMandateSDJWT,
+		CheckoutPayload:       v1.CheckoutPayload,
+	}, true, nil
+}
+
+// EmbedAP2V1MandateParts encodes m using canonical AP2 v1 DataPart keys
+// (ap2.mandates.CheckoutMandateSdJwt and ap2.mandates.PaymentMandateSdJwt).
+func EmbedAP2V1MandateParts(m ap2a2a.V1Mandates) ([]Part, error) {
+	ap2Parts, err := ap2a2a.EncodeV1MandateDataParts(m)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Part, 0, len(ap2Parts))
+	for _, ap := range ap2Parts {
+		p, err := PartFromAP2DataPart(ap)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// EmbedAP2V1ReceiptParts encodes r using canonical AP2 v1 DataPart keys
+// (ap2.CheckoutReceipt and ap2.PaymentReceipt).
+func EmbedAP2V1ReceiptParts(r ap2a2a.V1Receipts) ([]Part, error) {
+	ap2Parts, err := ap2a2a.EncodeV1ReceiptDataParts(r)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Part, 0, len(ap2Parts))
+	for _, ap := range ap2Parts {
+		p, err := PartFromAP2DataPart(ap)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 // EmbedAP2ReceiptBundle serializes bundle into a canonical A2A [Part] using
@@ -211,23 +271,40 @@ func EmbedAP2ReceiptBundle(bundle ap2a2a.ReceiptBundle) (Part, error) {
 }
 
 // ExtractAP2ReceiptBundle searches parts for an AP2 v0.2 receipt bundle DataPart
-// and decodes it via [ap2a2a.ExtractReceiptBundle].
+// or AP2 v1 DataPart keys (ap2.CheckoutReceipt / ap2.PaymentReceipt).
 func ExtractAP2ReceiptBundle(parts []Part) (*ap2a2a.ReceiptBundle, bool, error) {
+	var ap2Parts []*ap2a2a.DataPart
 	for _, p := range parts {
-		if !isAP2DataPart(p, "receipt_bundle") {
-			continue
+		if isAP2DataPart(p, "receipt_bundle") ||
+			isAP2DataPart(p, ap2a2a.DataKeyCheckoutReceipt) ||
+			isAP2DataPart(p, ap2a2a.DataKeyPaymentReceipt) {
+			ap2Part, err := p.ToAP2DataPart()
+			if err != nil {
+				return nil, true, err
+			}
+			ap2Parts = append(ap2Parts, ap2Part)
 		}
-		ap2Part, err := p.ToAP2DataPart()
-		if err != nil {
-			return nil, true, err
-		}
-		bundle, err := ap2a2a.ExtractReceiptBundle(ap2Part)
-		if err != nil {
-			return nil, true, err
-		}
-		return bundle, true, nil
 	}
-	return nil, false, nil
+	if len(ap2Parts) == 0 {
+		return nil, false, nil
+	}
+	if len(ap2Parts) == 1 {
+		if _, isLegacy := ap2Parts[0].Data["receipt_bundle"]; isLegacy {
+			bundle, err := ap2a2a.ExtractReceiptBundle(ap2Parts[0])
+			if err != nil {
+				return nil, true, err
+			}
+			return bundle, true, nil
+		}
+	}
+	v1, err := ap2a2a.ExtractReceiptsFromDataParts(ap2Parts)
+	if err != nil {
+		return nil, true, err
+	}
+	return &ap2a2a.ReceiptBundle{
+		CheckoutReceipt: v1.CheckoutReceipt,
+		PaymentReceipt:  v1.PaymentReceipt,
+	}, true, nil
 }
 
 func isAP2DataPart(p Part, dataKey string) bool {
@@ -241,11 +318,14 @@ func isAP2DataPart(p Part, dataKey string) bool {
 	if p.Metadata == nil {
 		return false
 	}
-	if uri, ok := p.Metadata[MetadataExtensionKey].(string); ok && uri == AP2ExtensionURI {
+	if uri, ok := p.Metadata[MetadataExtensionKey].(string); ok && (uri == AP2ExtensionURI || uri == AP2ExtensionURIV1) {
 		return true
 	}
-	_, hasURIKey := p.Metadata[AP2ExtensionURI]
-	return hasURIKey
+	if _, hasURIKey := p.Metadata[AP2ExtensionURI]; hasURIKey {
+		return true
+	}
+	_, hasV1Key := p.Metadata[AP2ExtensionURIV1]
+	return hasV1Key
 }
 
 type decodedActionRequest struct {
@@ -260,12 +340,23 @@ func decodeInboundMessageAction(msg Message) (*decodedActionRequest, error) {
 	out := &decodedActionRequest{}
 	var fallbackPayload json.RawMessage
 
+	var v1MandateParts []*ap2a2a.DataPart
 	for _, part := range msg.Parts {
 		kind, err := part.EffectiveKind()
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 		}
 		if kind != PartKindData || len(part.Data) == 0 {
+			continue
+		}
+
+		// Check for AP2 v1 flat mandate DataParts.
+		if isAP2DataPart(part, ap2a2a.DataKeyCheckoutMandateSDJWT) || isAP2DataPart(part, ap2a2a.DataKeyPaymentMandateSDJWT) {
+			ap2Part, err := part.ToAP2DataPart()
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+			}
+			v1MandateParts = append(v1MandateParts, ap2Part)
 			continue
 		}
 
@@ -341,6 +432,26 @@ func decodeInboundMessageAction(msg Message) (*decodedActionRequest, error) {
 			} else if ok && len(fallbackPayload) == 0 {
 				fallbackPayload = raw
 			}
+		}
+	}
+
+	if len(v1MandateParts) > 0 {
+		if out.AP2Bundle != nil {
+			return nil, fmt.Errorf("%w: mixed AP2 mandate_bundle and v1 mandate DataParts", transport.ErrInvalidRequest)
+		}
+		v1, err := ap2a2a.ExtractMandatesFromDataParts(v1MandateParts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+		}
+		mode := "direct"
+		if strings.Contains(v1.CheckoutMandateSDJWT, "~~") || strings.Contains(v1.PaymentMandateSDJWT, "~~") {
+			mode = "autonomous"
+		}
+		out.AP2Bundle = &ap2a2a.MandateBundle{
+			Mode:                  mode,
+			ClosedCheckoutMandate: v1.CheckoutMandateSDJWT,
+			ClosedPaymentMandate:  v1.PaymentMandateSDJWT,
+			CheckoutPayload:       v1.CheckoutPayload,
 		}
 	}
 

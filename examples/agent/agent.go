@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
@@ -45,9 +46,10 @@ type DelegationRequest struct {
 	Issuer             string
 	Subject            string
 	PayerID            string
-	MaxAmount          mandate.Money
+	MaxAmount          mandate.Amount
 	AllowedMerchants   []string
 	AllowedSKUs        []string
+	Quantity           int64
 	AllowedInstruments []string
 	IssuedAt           int64
 	NotBefore          int64
@@ -61,58 +63,79 @@ type DelegatedOpenMandates struct {
 	OpenPaymentVDC  string
 }
 
-// DelegateOpenMandates issues User-signed SD-JWT Open Checkout and Open Payment
-// Mandates delegating authority to agentJWK with selective disclosure enabled.
+// DelegateOpenMandates issues User-signed AP2 v0.2 SD-JWT Open Checkout and Open
+// Payment Mandates delegating authority to agentJWK with selective disclosure enabled.
 func DelegateOpenMandates(userPriv crypto.Signer, agentJWK *vdc.JWK, req DelegationRequest) (*DelegatedOpenMandates, error) {
 	if userPriv == nil || agentJWK == nil {
 		return nil, errors.New("agent: user signer and agent JWK are required")
 	}
 
-	oc, err := mandate.NewOpenCheckoutMandateBuilder().
-		MandateID("mnd_open_chk_" + randomHex(6)).
-		Issuer(req.Issuer).
-		Subject(req.Subject).
-		PromptSummary("Autonomous shopping delegation").
-		MaxAmount(req.MaxAmount).
-		AllowedMerchants(req.AllowedMerchants...).
-		AllowedSKUs(req.AllowedSKUs...).
+	qty := req.Quantity
+	if qty <= 0 {
+		qty = 4
+	}
+	acceptItems := make([]mandate.Item, 0, len(req.AllowedSKUs))
+	for _, sku := range req.AllowedSKUs {
+		acceptItems = append(acceptItems, mandate.Item{ID: sku, Title: sku})
+	}
+
+	ocBuilder := mandate.NewOpenCheckoutMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.CheckoutLineItemsConstraint{
+			Items: []mandate.LineItemRequirements{{
+				ID:              "li_open_1",
+				AcceptableItems: acceptItems,
+				Quantity:        qty,
+			}},
+		}).
 		IssuedAt(req.IssuedAt).
-		NotBefore(req.NotBefore).
-		ExpiresAt(req.ExpiresAt).
-		Build()
+		ExpiresAt(req.ExpiresAt)
+	oc, err := ocBuilder.Build()
 	if err != nil {
 		return nil, fmt.Errorf("agent: building OpenCheckoutMandate: %w", err)
 	}
-	openChk, err := vdc.IssueOpenCheckoutMandate(userPriv, oc, vdc.MandateIssueOptions{
-		KeyID:               "user-root-k1",
-		JTI:                 "jti_open_chk_" + randomHex(8),
-		CNF:                 agentJWK,
-		SelectivelyDisclose: []string{"constraints"},
+	openChk, err := vdc.IssueOpenCheckoutMandateV2(userPriv, oc, vdc.MandateIssueOptions{
+		KeyID: "user-root-k1",
+		JTI:   "jti_open_chk_" + randomHex(8),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("agent: issuing OpenCheckoutMandate SD-JWT: %w", err)
 	}
 
-	op, err := mandate.NewOpenPaymentMandateBuilder().
-		MandateID("mnd_open_pay_" + randomHex(6)).
-		Issuer(req.Issuer).
-		Subject(req.Subject).
-		PayerID(req.PayerID).
-		MaxAmount(req.MaxAmount).
-		AllowedMerchants(req.AllowedMerchants...).
-		AllowedInstruments(req.AllowedInstruments...).
+	opBuilder := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{
+			ConditionalTransactionID: vdc.DigestToken(openChk),
+		}).
 		IssuedAt(req.IssuedAt).
-		NotBefore(req.NotBefore).
-		ExpiresAt(req.ExpiresAt).
-		Build()
+		ExpiresAt(req.ExpiresAt)
+	if req.MaxAmount.Currency != "" && req.MaxAmount.Amount > 0 {
+		opBuilder.AddConstraint(mandate.PaymentAmountRangeConstraint{
+			Currency: req.MaxAmount.Currency,
+			Max:      req.MaxAmount.Amount,
+		})
+	}
+	if len(req.AllowedMerchants) > 0 {
+		payees := make([]mandate.Merchant, 0, len(req.AllowedMerchants))
+		for _, m := range req.AllowedMerchants {
+			payees = append(payees, mandate.Merchant{ID: m, Name: m})
+		}
+		opBuilder.AddConstraint(mandate.PaymentAllowedPayeesConstraint{Allowed: payees})
+	}
+	if len(req.AllowedInstruments) > 0 {
+		insts := make([]mandate.PaymentInstrument, 0, len(req.AllowedInstruments))
+		for _, id := range req.AllowedInstruments {
+			insts = append(insts, mandate.PaymentInstrument{ID: id, Type: "tokenized_card"})
+		}
+		opBuilder.AddConstraint(mandate.PaymentAllowedInstrumentsConstraint{Allowed: insts})
+	}
+	op, err := opBuilder.Build()
 	if err != nil {
 		return nil, fmt.Errorf("agent: building OpenPaymentMandate: %w", err)
 	}
-	openPay, err := vdc.IssueOpenPaymentMandate(userPriv, op, vdc.MandateIssueOptions{
-		KeyID:               "user-root-k1",
-		JTI:                 "jti_open_pay_" + randomHex(8),
-		CNF:                 agentJWK,
-		SelectivelyDisclose: []string{"constraints", "payer_id"},
+	openPay, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{
+		KeyID: "user-root-k1",
+		JTI:   "jti_open_pay_" + randomHex(8),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("agent: issuing OpenPaymentMandate SD-JWT: %w", err)
@@ -501,7 +524,7 @@ func (r *Runner) RunAutonomousCheckout(ctx context.Context, cfg CheckoutConfig) 
 		return nil, fmt.Errorf("agent: extracting verified merchant public key: %w", err)
 	}
 
-	completeReq, closedChkHash, closedPayHash, err := r.buildCompletionRequest(cfg, chk, item)
+	completeReq, closedChkHash, closedPayHash, err := r.buildCompletionRequest(cfg, chk, merchantProf)
 	if err != nil {
 		return nil, err
 	}
@@ -668,37 +691,30 @@ func (r *Runner) prepareCart(ctx context.Context, client transport.CommerceClien
 func (r *Runner) buildCompletionRequest(
 	cfg CheckoutConfig,
 	chk *schema.Checkout,
-	item *schema.CatalogItem,
+	merchantProf *discovery.Profile,
 ) (*schema.CompleteCheckoutRequest, string, string, error) {
 	now := r.clock().UTC()
-	nbf := now.Unix()
+	iat := now.Unix()
 	exp := now.Add(30 * time.Minute).Unix()
 
-	checkoutHash, err := ap2bridge.CheckoutDigest(chk.WireJSON())
-	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: CheckoutDigest: %w", err)
-	}
-
-	openChkKB, err := vdc.AttachKeyBinding(cfg.OpenCheckoutVDC, r.ap2Key, vdc.KeyBindingOptions{
-		Audience:     cfg.MerchantID,
-		Nonce:        chk.ID,
-		IssuedAt:     nbf,
-		KeyID:        r.ap2KeyID,
-		HolderSigner: r.ap2Key,
+	chkChain, err := ap2bridge.MintUCPCheckoutMandate(context.Background(), ap2bridge.MintCheckoutMandateInput{
+		RawCheckout:       chk.WireJSON(),
+		MerchantProfile:   merchantProf,
+		OpenCheckoutChain: cfg.OpenCheckoutVDC,
+		HolderSigner:      r.ap2Key,
+		HolderKeyID:       r.ap2KeyID,
+		Audience:          cfg.MerchantID,
+		Nonce:             chk.ID,
+		IssuedAt:          iat,
+		ExpiresAt:         exp,
 	})
 	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: attaching kb+jwt to OpenCheckoutMandate: %w", err)
+		return nil, "", "", fmt.Errorf("agent: minting CheckoutMandate: %w", err)
 	}
 
-	openPayKB, err := vdc.AttachKeyBinding(cfg.OpenPaymentVDC, r.ap2Key, vdc.KeyBindingOptions{
-		Audience:     cfg.MerchantID,
-		Nonce:        chk.ID,
-		IssuedAt:     nbf,
-		KeyID:        r.ap2KeyID,
-		HolderSigner: r.ap2Key,
-	})
+	_, chkHash, err := ap2bridge.ReconstructCheckoutJWTFromMerchantAuth(chk.WireJSON(), vdc.HashAlgSHA256)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: attaching kb+jwt to OpenPaymentMandate: %w", err)
+		return nil, "", "", fmt.Errorf("agent: reconstructing checkout_jwt digest: %w", err)
 	}
 
 	totalMoney, err := ap2bridge.ToAP2Money(schema.Money{
@@ -709,80 +725,59 @@ func (r *Runner) buildCompletionRequest(
 		return nil, "", "", fmt.Errorf("agent: converting checkout total: %w", err)
 	}
 
-	ccBuilder := mandate.NewClosedCheckoutMandateBuilder().
-		MandateID("mnd_cc_" + chk.ID).
-		CheckoutID(chk.ID).
-		MerchantID(cfg.MerchantID).
-		CheckoutHash(checkoutHash).
-		OpenCheckoutMandateHash(vdc.DigestToken(openChkKB)).
-		Total(totalMoney).
-		IssuedAt(nbf).
-		NotBefore(nbf).
-		ExpiresAt(exp)
-	for _, li := range chk.LineItems {
-		if li.Item.ID == "" && item != nil && item.SKU != "" {
-			li.Item.ID = item.SKU
-		}
-		ap2Item, err := ap2bridge.ToAP2LineItem(li, chk.Currency)
-		if err != nil {
-			return nil, "", "", fmt.Errorf("agent: converting line item %q: %w", li.Item.ID, err)
-		}
-		ccBuilder.AddLineItem(ap2Item)
-	}
-	cc, err := ccBuilder.Build()
-	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: building ClosedCheckoutMandate: %w", err)
-	}
-	closedChkVDC, err := vdc.IssueClosedCheckoutMandate(r.ap2Key, cc, vdc.MandateIssueOptions{
-		KeyID:      r.ap2KeyID,
-		JTI:        "jti_cc_" + randomHex(8),
-		IncludeJWK: true,
-	})
-	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: issuing ClosedCheckoutMandate SD-JWT: %w", err)
-	}
-
-	cp, err := mandate.NewClosedPaymentMandateBuilder().
-		MandateID("mnd_cp_" + chk.ID).
-		MerchantID(cfg.MerchantID).
-		CheckoutMandateHash(vdc.DigestToken(closedChkVDC)).
-		OpenPaymentMandateHash(vdc.DigestToken(openPayKB)).
-		Amount(totalMoney).
-		Instrument(cfg.Instrument).
-		PayerID(cfg.PayerID).
-		IssuedAt(nbf).
-		NotBefore(nbf).
+	cp, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: cfg.MerchantID, Name: cfg.MerchantID}).
+		PaymentAmount(totalMoney).
+		PaymentInstrument(cfg.Instrument).
+		IssuedAt(iat).
 		ExpiresAt(exp).
 		Build()
 	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: building ClosedPaymentMandate: %w", err)
+		return nil, "", "", fmt.Errorf("agent: building PaymentMandate: %w", err)
 	}
-	closedPayVDC, err := vdc.IssueClosedPaymentMandate(r.ap2Key, cp, vdc.MandateIssueOptions{
-		KeyID:      r.ap2KeyID,
-		JTI:        "jti_cp_" + randomHex(8),
-		IncludeJWK: true,
+	payChain, err := vdc.DelegateMandate(cfg.OpenPaymentVDC, r.ap2Key, vdc.DelegateHopOptions{
+		KeyID:    r.ap2KeyID,
+		Audience: cfg.MerchantID,
+		Nonce:    chk.ID,
+		IssuedAt: iat,
+	}, cp)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("agent: delegating PaymentMandate: %w", err)
+	}
+
+	credJSON, err := json.Marshal(map[string]string{
+		"type":  "ap2_payment_mandate",
+		"token": payChain,
 	})
 	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: issuing ClosedPaymentMandate SD-JWT: %w", err)
+		return nil, "", "", fmt.Errorf("agent: marshaling payment credential: %w", err)
 	}
 
 	req := &schema.CompleteCheckoutRequest{
 		PaymentData: &schema.PaymentInstrument{
-			ID:        cfg.Instrument.ID,
-			HandlerID: "ap2_mandate",
-			Type:      cfg.Instrument.Type,
+			ID:         cfg.Instrument.ID,
+			HandlerID:  "ap2_mandate",
+			Type:       cfg.Instrument.Type,
+			Credential: credJSON,
 		},
 	}
 	if err := schema.EncodeExtension(&req.Extensions, ap2bridge.AP2BlockKey, ap2bridge.AP2CheckoutBlock{
-		OpenCheckoutMandate: openChkKB,
-		OpenPaymentMandate:  openPayKB,
-		CheckoutMandate:     closedChkVDC,
-		PaymentMandate:      closedPayVDC,
+		CheckoutMandate: chkChain,
+		PaymentMandate:  payChain,
 	}); err != nil {
 		return nil, "", "", fmt.Errorf("agent: encoding AP2 completion block: %w", err)
 	}
 
-	return req, vdc.DigestToken(closedChkVDC), vdc.DigestToken(closedPayVDC), nil
+	chkRef, err := receipt.MandateReference(chkChain)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("agent: computing checkout mandate reference: %w", err)
+	}
+	payRef, err := receipt.MandateReference(payChain)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("agent: computing payment mandate reference: %w", err)
+	}
+	return req, chkRef, payRef, nil
 }
 
 func (c *CheckoutConfig) normalize() {
@@ -815,10 +810,8 @@ func (c *CheckoutConfig) normalize() {
 	}
 	if c.Instrument.IsZero() {
 		c.Instrument = mandate.PaymentInstrument{
-			ID:      "card_visa_4242",
-			Type:    "tokenized_card",
-			Network: "visa",
-			Last4:   "4242",
+			ID:   "card_visa_4242",
+			Type: "tokenized_card",
 		}
 	}
 	if c.Buyer == nil {
@@ -954,6 +947,7 @@ func buildAgentProfile(jwk discovery.SigningKey, webhookURL string) *discovery.P
 					Version: schema.SpecVersion,
 					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
 					Extends: []string{schema.CapabilityCheckoutID},
+					Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`),
 				}},
 			},
 		},

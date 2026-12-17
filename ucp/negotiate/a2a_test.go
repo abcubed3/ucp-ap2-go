@@ -31,6 +31,14 @@ func TestA2ASkillMapping(t *testing.T) {
 				}},
 			},
 		},
+		Keys: []discovery.SigningKey{{
+			Kty: "EC",
+			Crv: "P-256",
+			Kid: "k1",
+			Use: "sig",
+			X:   "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+			Y:   "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+		}},
 	}
 	sess, err := negotiate.Intersect(merchant, merchant)
 	if err != nil {

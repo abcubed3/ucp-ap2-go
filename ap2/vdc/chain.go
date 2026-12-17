@@ -437,6 +437,11 @@ func VerifyChain(ctx context.Context, chainToken string, opts VerifyChainOptions
 		if _, hasIAT := hopParsed.Claims["iat"]; !hasIAT {
 			return nil, fmt.Errorf("%w: hop %d KB-SD-JWT missing required iat claim", ErrSignatureInvalid, i)
 		}
+		if isLast && !opts.AllowPendingDelegation {
+			if err := validateKBTimes(hopParsed.Claims, now, skew, opts.MaxKeyBindingAge); err != nil {
+				return nil, fmt.Errorf("hop %d: %w", i, err)
+			}
+		}
 
 		hopHashMode, err := verifyHopBinding(hopParsed.Claims, prevHop, i)
 		if err != nil {

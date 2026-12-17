@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -30,7 +31,19 @@ var (
 	ErrAP2SessionLockViolation = errors.New("negotiate: AP2 session security lock violation")
 	// ErrAP2SessionStateUnknown indicates prior AP2 session lock state could not be verified.
 	ErrAP2SessionStateUnknown = errors.New("negotiate: AP2 session lock state unknown")
+	// ErrAgentMissingKey indicates an agent profile omitted usable signing keys[] when negotiating AP2 mandates.
+	ErrAgentMissingKey = errors.New("negotiate: agent_missing_key: agent profile lacks usable signing keys for AP2 mandate negotiation")
 )
+
+// VPFormatDCSDJWT is the default Verifiable Presentation format advertised and
+// intersected on dev.ucp.common.payment.ap2_mandate capability configs.
+const VPFormatDCSDJWT = "dc+sd-jwt"
+
+// AP2MandateCapabilityConfig models the configuration object advertised on
+// dev.ucp.common.payment.ap2_mandate capability descriptors.
+type AP2MandateCapabilityConfig struct {
+	VPFormatsSupported map[string]json.RawMessage `json:"vp_formats_supported,omitzero"`
+}
 
 // CapabilityKey uniquely identifies a capability entry by name and version.
 type CapabilityKey struct {
@@ -191,6 +204,7 @@ type config struct {
 	agentProfile     string
 	requestedVersion string
 	clock            func() time.Time
+	allowDPCX5C      bool
 }
 
 // WithTelemetryHook attaches a [telemetry.Hook] to receive negotiation events.
@@ -220,6 +234,15 @@ func WithClock(clock func() time.Time) Option {
 		if clock != nil {
 			c.clock = clock
 		}
+	}
+}
+
+// WithAllowDPCX5C enables User Credential DPC x5c root-of-trust mode where a
+// calling agent's /.well-known/ucp profile may omit top-level keys[] when
+// negotiating dev.ucp.common.payment.ap2_mandate.
+func WithAllowDPCX5C(allow bool) Option {
+	return func(c *config) {
+		c.allowDPCX5C = allow
 	}
 }
 
@@ -261,7 +284,7 @@ func IntersectContext(ctx context.Context, merchant, agent *discovery.Profile, o
 		return nil, err
 	}
 
-	return intersectProfiles(merchant, agent, &ev)
+	return intersectProfiles(merchant, agent, cfg, &ev)
 }
 
 // IntersectMultiContext selects the first profile in serverProfiles matching the
@@ -320,7 +343,7 @@ func IntersectMultiContext(ctx context.Context, serverProfiles []*discovery.Prof
 		return nil, err
 	}
 
-	return intersectProfiles(selected, agent, &ev)
+	return intersectProfiles(selected, agent, cfg, &ev)
 }
 
 func newConfig(opts ...Option) config {
@@ -336,7 +359,7 @@ func newConfig(opts ...Option) config {
 	return cfg
 }
 
-func intersectProfiles(merchant, agent *discovery.Profile, ev *telemetry.NegotiateEvent) (*NegotiatedSession, error) {
+func intersectProfiles(merchant, agent *discovery.Profile, cfg config, ev *telemetry.NegotiateEvent) (*NegotiatedSession, error) {
 	if err := detectCycles(merchant.UCP.Capabilities); err != nil {
 		ev.Err = err
 		return nil, err
@@ -357,9 +380,18 @@ func intersectProfiles(merchant, agent *discovery.Profile, ev *telemetry.Negotia
 	for name, entries := range merchant.UCP.Capabilities {
 		for _, mc := range entries {
 			key := CapabilityKey{Name: name, Version: mc.Version}
-			if _, ok := agentMap[key]; ok {
-				candidates[key] = mc
+			ac, ok := agentMap[key]
+			if !ok {
+				continue
 			}
+			if name == schema.AP2MandateExtensionID {
+				intersected, match := intersectAP2Capability(mc, ac)
+				if !match {
+					continue
+				}
+				mc = intersected
+			}
+			candidates[key] = mc
 		}
 	}
 
@@ -454,6 +486,12 @@ func intersectProfiles(merchant, agent *discovery.Profile, ev *telemetry.Negotia
 	}
 
 	_, ap2Locked := capMap[schema.AP2MandateExtensionID]
+	if ap2Locked && !cfg.allowDPCX5C {
+		if err := ValidateAP2AgentKeys(agent); err != nil {
+			ev.Err = err
+			return nil, err
+		}
+	}
 	session := &NegotiatedSession{
 		Version:            merchant.UCP.Version,
 		Services:           activeServicesMap,
@@ -557,6 +595,112 @@ func EnforceSessionLock(prev, next *NegotiatedSession) error {
 		}
 	}
 	return nil
+}
+
+// ParseAP2MandateCapabilityConfig decodes raw CapabilityEntry.Config into an
+// [AP2MandateCapabilityConfig]. Empty or null configs return an empty struct.
+func ParseAP2MandateCapabilityConfig(raw json.RawMessage) (*AP2MandateCapabilityConfig, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return &AP2MandateCapabilityConfig{}, nil
+	}
+	var cfg AP2MandateCapabilityConfig
+	if err := json.Unmarshal(trimmed, &cfg); err != nil {
+		return nil, fmt.Errorf("negotiate: invalid ap2_mandate config: %w", err)
+	}
+	return &cfg, nil
+}
+
+// ValidateAP2AgentKeys verifies that an agent profile advertises at least one
+// usable top-level signature verification key in keys[] for AP2 mandate checks.
+func ValidateAP2AgentKeys(agent *discovery.Profile) error {
+	if agent == nil || len(agent.Keys) == 0 {
+		return fmt.Errorf("%w: empty profile keys[]", ErrAgentMissingKey)
+	}
+	for _, k := range agent.Keys {
+		if isUsableSigningKey(k) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: no usable sig verification key in keys[]", ErrAgentMissingKey)
+}
+
+func isUsableSigningKey(k discovery.SigningKey) bool {
+	if k.Use != "" && k.Use != "sig" {
+		return false
+	}
+	switch k.Kty {
+	case "EC":
+		return strings.TrimSpace(k.Crv) != "" && strings.TrimSpace(k.X) != "" && strings.TrimSpace(k.Y) != ""
+	case "OKP":
+		return strings.TrimSpace(k.Crv) != "" && strings.TrimSpace(k.X) != ""
+	case "RSA":
+		return strings.TrimSpace(k.N) != "" && strings.TrimSpace(k.E) != ""
+	default:
+		return false
+	}
+}
+
+func intersectAP2Capability(mc, ac discovery.CapabilityEntry) (discovery.CapabilityEntry, bool) {
+	mFormats, _ := extractVPFormatsSupported(mc.Config)
+	aFormats, _ := extractVPFormatsSupported(ac.Config)
+	if len(mFormats) == 0 || len(aFormats) == 0 {
+		return discovery.CapabilityEntry{}, false
+	}
+
+	common := make(map[string]json.RawMessage)
+	for _, formatName := range slices.Sorted(maps.Keys(mFormats)) {
+		if _, ok := aFormats[formatName]; !ok {
+			continue
+		}
+		val := bytes.TrimSpace(mFormats[formatName])
+		if len(val) == 0 || bytes.Equal(val, []byte("null")) {
+			val = json.RawMessage(`{}`)
+		}
+		common[formatName] = val
+	}
+	if len(common) == 0 {
+		return discovery.CapabilityEntry{}, false
+	}
+
+	out := mc
+	top := make(map[string]json.RawMessage)
+	if trimmed := bytes.TrimSpace(mc.Config); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := json.Unmarshal(trimmed, &top); err != nil {
+			top = make(map[string]json.RawMessage)
+		}
+	}
+	rawVP, err := json.Marshal(common)
+	if err != nil {
+		return discovery.CapabilityEntry{}, false
+	}
+	top["vp_formats_supported"] = rawVP
+	mergedCfg, err := json.Marshal(top)
+	if err != nil {
+		return discovery.CapabilityEntry{}, false
+	}
+	out.Config = mergedCfg
+	return out, true
+}
+
+func extractVPFormatsSupported(rawConfig json.RawMessage) (map[string]json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(rawConfig)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return map[string]json.RawMessage{VPFormatDCSDJWT: json.RawMessage(`{}`)}, false
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &top); err != nil {
+		return nil, true
+	}
+	rawVP, exists := top["vp_formats_supported"]
+	if !exists || len(bytes.TrimSpace(rawVP)) == 0 || bytes.Equal(bytes.TrimSpace(rawVP), []byte("null")) {
+		return map[string]json.RawMessage{VPFormatDCSDJWT: json.RawMessage(`{}`)}, false
+	}
+	var formats map[string]json.RawMessage
+	if err := json.Unmarshal(rawVP, &formats); err != nil {
+		return nil, true
+	}
+	return formats, true
 }
 
 // EnforceSessionLockStrict enforces [EnforceSessionLock] when prevKnown is true

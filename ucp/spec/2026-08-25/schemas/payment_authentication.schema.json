@@ -1,110 +1,76 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ucp.dev/2026-08-25/schemas/payment_authentication.schema.json",
-  "title": "PaymentAuthenticationResult",
-  "description": "UCP 2026-08-25 dev.ucp.common.payment.authentication (3DS2) action config and result schemas.",
-  "$ref": "#/$defs/PaymentAuthenticationResult",
+  "title": "PaymentAuthenticationExtension",
+  "description": "UCP 2026-08-25 dev.ucp.common.payment.authentication type-keyed action map and Action occurrence schemas.",
+  "type": "object",
+  "ucp_request": "omit",
+  "properties": {
+    "actions": {
+      "type": "object",
+      "ucp_request": "omit",
+      "minProperties": 1,
+      "properties": {
+        "dev.ucp.common.payment.device_data_collection": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/PaymentAction"
+          }
+        },
+        "dev.ucp.common.payment.three_ds_challenge": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/PaymentAction"
+          }
+        }
+      },
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "$ref": "#/$defs/PaymentAction"
+        }
+      }
+    }
+  },
   "$defs": {
-    "DeviceDataCollectionConfig": {
+    "PaymentActionConfig": {
       "type": "object",
       "additionalProperties": true,
       "required": [
-        "method_url",
-        "three_ds_method_data"
+        "payment_instrument_id",
+        "url"
       ],
       "properties": {
-        "method_url": {
-          "type": "string",
-          "format": "uri"
-        },
-        "notification_url": {
-          "type": "string",
-          "format": "uri"
-        },
-        "server_trans_id": {
-          "type": "string"
-        },
-        "three_ds_method_data": {
-          "type": "string",
-          "minLength": 1
-        }
-      }
-    },
-    "ThreeDSChallengeConfig": {
-      "type": "object",
-      "additionalProperties": true,
-      "required": [
-        "acs_url",
-        "creq"
-      ],
-      "properties": {
-        "acs_url": {
-          "type": "string",
-          "format": "uri"
-        },
-        "creq": {
+        "payment_instrument_id": {
           "type": "string",
           "minLength": 1
         },
-        "three_ds_session_data": {
-          "type": "string"
-        },
-        "server_trans_id": {
-          "type": "string"
-        },
-        "acs_trans_id": {
-          "type": "string"
-        },
-        "challenge_window_size": {
-          "type": "string"
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://"
         }
       }
     },
-    "PaymentAuthenticationResult": {
+    "PaymentAction": {
       "type": "object",
       "additionalProperties": true,
       "required": [
-        "status"
+        "id",
+        "config"
       ],
       "properties": {
-        "action_id": {
-          "type": "string"
-        },
-        "status": {
+        "id": {
           "type": "string",
-          "enum": [
-            "authenticated",
-            "attempted",
-            "challenged",
-            "failed",
-            "unavailable",
-            "rejected",
-            "method_completed"
-          ]
+          "minLength": 1,
+          "ucp_request": "omit"
         },
-        "server_trans_id": {
-          "type": "string"
-        },
-        "ds_trans_id": {
-          "type": "string"
-        },
-        "acs_trans_id": {
-          "type": "string"
-        },
-        "three_ds_version": {
-          "type": "string"
-        },
-        "eci": {
-          "type": "string"
-        },
-        "cavv": {
-          "type": "string"
-        },
-        "cres": {
-          "type": "string"
-        },
-        "three_ds_method_completed": {
-          "type": "boolean"
+        "config": {
+          "$ref": "#/$defs/PaymentActionConfig",
+          "ucp_request": "omit"
         }
       }
     }

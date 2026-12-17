@@ -2,17 +2,19 @@ package ap2bridge
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
@@ -23,19 +25,6 @@ const (
 	ExtensionID = schema.AP2MandateExtensionID
 	// AP2BlockKey is the top-level JSON key carrying AP2 payloads on UCP messages.
 	AP2BlockKey = "ap2"
-)
-
-var (
-	// ErrMissingAP2Block indicates no top-level "ap2" object was found.
-	ErrMissingAP2Block = errors.New("ap2bridge: missing ap2 extension block")
-	// ErrMissingMerchantAuthorization indicates ap2.merchant_authorization is empty.
-	ErrMissingMerchantAuthorization = errors.New("ap2bridge: missing ap2 merchant_authorization")
-	// ErrInvalidCheckoutJSON indicates malformed or non-object checkout JSON.
-	ErrInvalidCheckoutJSON = errors.New("ap2bridge: invalid checkout JSON")
-	// ErrDuplicateJSONKey indicates a JSON object contained duplicate member keys.
-	ErrDuplicateJSONKey = errors.New("ap2bridge: duplicate JSON object key")
-	// ErrKeyNotFound indicates no verification key matched the detached JWS header.
-	ErrKeyNotFound = errors.New("ap2bridge: verification key not found")
 )
 
 // AP2CheckoutBlock represents the "ap2" extension object carried on UCP
@@ -54,8 +43,10 @@ type AP2CheckoutBlock struct {
 type SignOption func(*signConfig)
 
 type signConfig struct {
-	kid string
-	typ string
+	kid                 string
+	typ                 string
+	strictEdDSAEntropy  bool
+	minEdDSAEntropyByte int
 }
 
 // WithKeyID sets the JOSE kid protected header parameter on the detached JWS.
@@ -66,6 +57,17 @@ func WithKeyID(kid string) SignOption {
 // WithType sets the JOSE typ protected header parameter on the detached JWS.
 func WithType(typ string) SignOption {
 	return func(c *signConfig) { c.typ = typ }
+}
+
+// WithStrictEdDSAEntropy requires at least 128 bits of non-repetitive nonce/id
+// entropy when signing ap2.merchant_authorization with deterministic EdDSA.
+func WithStrictEdDSAEntropy(strict bool) SignOption {
+	return func(c *signConfig) {
+		c.strictEdDSAEntropy = strict
+		if strict && c.minEdDSAEntropyByte <= 0 {
+			c.minEdDSAEntropyByte = 16
+		}
+	}
 }
 
 // KeyResolver resolves a verification public key by JWS kid header.
@@ -84,7 +86,8 @@ type verifyAuthConfig struct {
 	ctx           context.Context
 }
 
-// WithAllowedAlgs restricts permitted JWS signing algorithms (defaults to ES256 and EdDSA).
+// WithAllowedAlgs restricts permitted JWS signing algorithms (defaults to ES256,
+// ES384, ES512, and EdDSA).
 func WithAllowedAlgs(algs ...string) VerifyAuthOption {
 	return func(c *verifyAuthConfig) { c.allowedAlgs = slices.Clone(algs) }
 }
@@ -118,8 +121,7 @@ func WithAuthContext(ctx context.Context) VerifyAuthOption {
 
 // CanonicalCheckoutWithoutAP2 parses rawCheckout as a JSON object, strips only
 // the top-level "ap2" key (if present), and returns its RFC 8785 JCS canonical
-// byte representation. The returned slice is always a fresh allocation safe
-// from sync.Pool aliasing.
+// byte representation.
 func CanonicalCheckoutWithoutAP2(rawCheckout []byte) ([]byte, error) {
 	trimmed := bytes.TrimSpace(rawCheckout)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -147,10 +149,14 @@ func CheckoutDigest(rawCheckout []byte) (string, error) {
 }
 
 func mapJCSError(err error) error {
-	if errors.Is(err, jcs.ErrDuplicateKey) {
+	if isDuplicateKeyErr(err) {
 		return fmt.Errorf("%w: %w", ErrDuplicateJSONKey, err)
 	}
 	return fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
+}
+
+func isDuplicateKeyErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), jcs.ErrDuplicateKey.Error())
 }
 
 // SignCheckout marshals fresh JSON bytes from checkout, computes a detached JWS
@@ -216,6 +222,16 @@ func signCheckoutRawWithDigest(signer crypto.Signer, rawCheckout []byte, existin
 	if err := schema.ValidateFoodCheckoutRaw(rawCheckout); err != nil {
 		return nil, "", "", fmt.Errorf("ap2bridge: food checkout integrity check failed: %w", err)
 	}
+
+	if cfg.strictEdDSAEntropy {
+		jwk, err := vdc.JWKFromPublicKey(cachedSigner.Public())
+		if err == nil {
+			if alg, _ := jwk.Algorithm(); alg == vdc.AlgEdDSA && !hasCheckoutEntropyBytes(canon, cfg.minEdDSAEntropyByte) {
+				return nil, "", "", fmt.Errorf("%w: %w: checkout id/nonce lacks %d-byte entropy for EdDSA", ErrMerchantAuthorizationInvalid, vdc.ErrLowEntropyCheckoutJWT, cfg.minEdDSAEntropyByte)
+			}
+		}
+	}
+
 	sig, err := vdc.SignDetachedJWS(cachedSigner, vdc.JWSHeader{
 		Typ: cfg.typ,
 		Kid: cfg.kid,
@@ -263,8 +279,6 @@ func signCheckoutRawWithDigest(signer crypto.Signer, rawCheckout []byte, existin
 
 // VerifyMerchantAuthorization verifies ap2.merchant_authorization on checkout
 // against pub (or a key resolved via [WithProfile] / [WithKeyResolver]).
-// When checkout.WireJSON() is non-empty, it hashes the exact wire bytes
-// (excluding top-level "ap2"); otherwise it marshals checkout first.
 func VerifyMerchantAuthorization(pub crypto.PublicKey, checkout *schema.Checkout, opts ...VerifyAuthOption) (*vdc.ParsedJWS, error) {
 	if checkout == nil {
 		return nil, fmt.Errorf("%w: nil checkout", ErrInvalidCheckoutJSON)
@@ -298,7 +312,7 @@ func VerifyMerchantAuthorizationRaw(pub crypto.PublicKey, rawCheckout []byte, op
 		return nil, ErrMissingAP2Block
 	}
 	if block.MerchantAuthorization == "" {
-		return nil, ErrMissingMerchantAuthorization
+		return nil, ErrMerchantAuthorizationMissing
 	}
 
 	canon, err := CanonicalCheckoutWithoutAP2(rawCheckout)
@@ -310,15 +324,248 @@ func VerifyMerchantAuthorizationRaw(pub crypto.PublicKey, rawCheckout []byte, op
 	if verifyPub == nil {
 		verifyPub, err = resolveAuthKey(block.MerchantAuthorization, cfg)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", ErrMerchantAuthorizationInvalid, err)
 		}
 	}
 
-	return vdc.VerifyDetachedJWS(verifyPub, block.MerchantAuthorization, canon, vdc.JWSVerifyOptions{
-		AllowedAlgs:   cfg.allowedAlgs,
+	allowedAlgs := cfg.allowedAlgs
+	if len(allowedAlgs) == 0 {
+		allowedAlgs = []string{vdc.AlgES256, vdc.AlgES384, vdc.AlgES512, vdc.AlgEdDSA}
+	}
+	parsed, err := vdc.VerifyDetachedJWS(verifyPub, block.MerchantAuthorization, canon, vdc.JWSVerifyOptions{
+		AllowedAlgs:   allowedAlgs,
 		SupportedCrit: cfg.supportedCrit,
 		ExpectedTyp:   cfg.expectedTyp,
 	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrMerchantAuthorizationInvalid, err)
+	}
+	return parsed, nil
+}
+
+// ReconstructCheckoutJWTFromMerchantAuth reconstructs a standard compact JWS
+// from rawCheckout's detached ap2.merchant_authorization signature over
+// JCS(rawCheckout \ "ap2"), returning (compactJWT, sha256Hash, nil).
+func ReconstructCheckoutJWTFromMerchantAuth(rawCheckout []byte, sdAlg string) (string, string, error) {
+	block, ok, err := ExtractAP2BlockFromJSON(rawCheckout)
+	if err != nil {
+		return "", "", err
+	}
+	if !ok || block.MerchantAuthorization == "" {
+		return "", "", ErrMerchantAuthorizationMissing
+	}
+	hdrSeg, sigSeg, ok := strings.Cut(block.MerchantAuthorization, "..")
+	if !ok || hdrSeg == "" || sigSeg == "" {
+		return "", "", fmt.Errorf("%w: malformed detached merchant_authorization", ErrMerchantAuthorizationInvalid)
+	}
+	canon, err := CanonicalCheckoutWithoutAP2(rawCheckout)
+	if err != nil {
+		return "", "", err
+	}
+	payloadSeg := base64.RawURLEncoding.EncodeToString(canon)
+	compactJWT := hdrSeg + "." + payloadSeg + "." + sigSeg
+	hash, err := vdc.DigestTokenWithAlg(cmp.Or(sdAlg, vdc.HashAlgSHA256), compactJWT)
+	if err != nil {
+		return "", "", err
+	}
+	return compactJWT, hash, nil
+}
+
+// MintCheckoutMandateInput configures UCP nested ap2.checkout_mandate creation.
+type MintCheckoutMandateInput struct {
+	Checkout            *schema.Checkout
+	RawCheckout         []byte
+	MerchantProfile     *discovery.Profile
+	MerchantPublicKey   crypto.PublicKey
+	MerchantKeyResolver KeyResolver
+	AllowedAlgs         []string
+
+	// HolderSigner signs the kb+jwt binding on direct SD-JWT+kb or the
+	// terminal delegation hop when OpenCheckoutChain is non-empty.
+	HolderSigner crypto.Signer
+	// IssuerSigner signs the direct SD-JWT (defaults to HolderSigner when nil).
+	IssuerSigner crypto.Signer
+	IssuerKeyID  string
+	IssuerX5C    []string
+	HolderKeyID  string
+	// OpenCheckoutChain switches minting into Autonomous dSD-JWT delegation mode,
+	// appending a terminal KB-SD-JWT CheckoutMandate hop via HolderSigner.
+	OpenCheckoutChain string
+	HashMode          string
+
+	CheckoutJWT string
+	Audience    string
+	Nonce       string
+	IssuedAt    int64
+	ExpiresAt   int64
+	SDAlg       string
+	Clock       func() time.Time
+}
+
+// MintUCPCheckoutMandate verifies checkout.ap2.merchant_authorization against the
+// merchant's signing keys and mints an AP2 v0.2 CheckoutMandate SD-JWT+kb (or
+// delegated dSD-JWT chain when OpenCheckoutChain is set) embedding the complete
+// signed Checkout JSON (including ap2.merchant_authorization).
+func MintUCPCheckoutMandate(ctx context.Context, in MintCheckoutMandateInput) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rawCheckout := bytes.Clone(in.RawCheckout)
+	if len(bytes.TrimSpace(rawCheckout)) == 0 {
+		if in.Checkout == nil {
+			return "", fmt.Errorf("%w: checkout or raw_checkout is required", ErrInvalidCheckoutJSON)
+		}
+		if w := in.Checkout.WireJSON(); len(w) > 0 {
+			rawCheckout = bytes.Clone(w)
+		} else {
+			var err error
+			rawCheckout, err = json.Marshal(in.Checkout)
+			if err != nil {
+				return "", fmt.Errorf("marshaling checkout: %w", err)
+			}
+		}
+	}
+
+	var verifyOpts []VerifyAuthOption
+	if in.MerchantProfile != nil {
+		verifyOpts = append(verifyOpts, WithProfile(in.MerchantProfile))
+	}
+	if in.MerchantKeyResolver != nil {
+		verifyOpts = append(verifyOpts, WithKeyResolver(in.MerchantKeyResolver))
+	}
+	if len(in.AllowedAlgs) > 0 {
+		verifyOpts = append(verifyOpts, WithAllowedAlgs(in.AllowedAlgs...))
+	}
+	verifyOpts = append(verifyOpts, WithAuthContext(ctx))
+
+	if _, err := VerifyMerchantAuthorizationRaw(in.MerchantPublicKey, rawCheckout, verifyOpts...); err != nil {
+		return "", err
+	}
+
+	sdAlg := cmp.Or(in.SDAlg, vdc.HashAlgSHA256)
+	chkJWT := in.CheckoutJWT
+	var chkHash string
+	var err error
+	if chkJWT == "" {
+		chkJWT, chkHash, err = ReconstructCheckoutJWTFromMerchantAuth(rawCheckout, sdAlg)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		chkHash, err = vdc.DigestTokenWithAlg(sdAlg, chkJWT)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	var embeddedCheckout map[string]any
+	if err := json.Unmarshal(rawCheckout, &embeddedCheckout); err != nil {
+		return "", fmt.Errorf("%w: decoding signed checkout JSON: %w", ErrInvalidCheckoutJSON, err)
+	}
+
+	now := time.Now()
+	if in.Clock != nil {
+		now = in.Clock()
+	}
+	iat := in.IssuedAt
+	if iat <= 0 {
+		iat = now.Unix()
+	}
+	exp := in.ExpiresAt
+	if exp <= 0 {
+		exp = iat + 900
+	}
+
+	cm := &mandate.CheckoutMandate{
+		VCT:          mandate.VCTCheckoutMandate,
+		CheckoutJWT:  chkJWT,
+		CheckoutHash: chkHash,
+		IAT:          iat,
+		EXP:          exp,
+	}
+	extra := map[string]any{
+		"checkout": embeddedCheckout,
+	}
+
+	if in.OpenCheckoutChain != "" {
+		if in.HolderSigner == nil {
+			return "", fmt.Errorf("%w: HolderSigner is required for autonomous CheckoutMandate delegation", ErrMandateInvalidSignature)
+		}
+		return vdc.DelegateMandate(in.OpenCheckoutChain, in.HolderSigner, vdc.DelegateHopOptions{
+			KeyID:               in.HolderKeyID,
+			Audience:            in.Audience,
+			Nonce:               in.Nonce,
+			IssuedAt:            iat,
+			HashMode:            in.HashMode,
+			SDAlg:               sdAlg,
+			DelegatePayloadSpec: vdc.CheckoutMandateDisclosureSpec(),
+			ExtraClaims:         extra,
+		}, cm)
+	}
+
+	issuer := in.IssuerSigner
+	if issuer == nil {
+		issuer = in.HolderSigner
+	}
+	if issuer == nil {
+		return "", fmt.Errorf("%w: IssuerSigner or HolderSigner is required to mint CheckoutMandate", ErrMandateInvalidSignature)
+	}
+
+	var kbOpts *vdc.KeyBindingOptions
+	var holderCNF *vdc.JWK
+	if in.HolderSigner != nil {
+		holderCNF, err = vdc.JWKFromPublicKey(in.HolderSigner.Public())
+		if err != nil {
+			return "", err
+		}
+		kbOpts = &vdc.KeyBindingOptions{
+			HolderSigner: in.HolderSigner,
+			KeyID:        in.HolderKeyID,
+			Audience:     in.Audience,
+			Nonce:        in.Nonce,
+			IssuedAt:     iat,
+		}
+	}
+
+	return vdc.IssueDirectCheckoutMandate(issuer, cm, vdc.MandateIssueOptions{
+		KeyID:       in.IssuerKeyID,
+		X5C:         in.IssuerX5C,
+		SDAlg:       sdAlg,
+		CNF:         holderCNF,
+		ExtraClaims: extra,
+		KeyBinding:  kbOpts,
+	})
+}
+
+func hasCheckoutEntropyBytes(canon []byte, minBytes int) bool {
+	if minBytes <= 0 {
+		minBytes = 16
+	}
+	var m map[string]any
+	if err := json.Unmarshal(canon, &m); err != nil {
+		return false
+	}
+	for _, field := range []string{"nonce", "jti", "session_id", "checkout_id", "id"} {
+		s, ok := m[field].(string)
+		if !ok || len(s) < 22 {
+			continue
+		}
+		if _, after, cutOK := strings.Cut(s, "_"); cutOK && len(after) >= 16 {
+			s = after
+		}
+		s = strings.ReplaceAll(s, "-", "")
+		if len(s) < 22 {
+			continue
+		}
+		distinct := make(map[byte]struct{}, 16)
+		for i := range len(s) {
+			distinct[s[i]] = struct{}{}
+		}
+		if len(distinct) >= 8 && (len(s)*3)/4 >= minBytes {
+			return true
+		}
+	}
+	return false
 }
 
 // ExtractAP2Block reads the top-level "ap2" extension block from checkout.

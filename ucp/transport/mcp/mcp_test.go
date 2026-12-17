@@ -274,6 +274,11 @@ func TestMCPStreamableHTTPAllOperationsAndSessionLock(t *testing.T) {
 			Version:      schema.SpecVersion,
 			Capabilities: merchantProf.UCP.Capabilities,
 		},
+		Keys: []discovery.SigningKey{{
+			Kty: "EC", Crv: "P-256", Kid: "agent-ap2-k1", Use: "sig",
+			X: "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+			Y: "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+		}},
 	}
 	agentNoAP2 := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{

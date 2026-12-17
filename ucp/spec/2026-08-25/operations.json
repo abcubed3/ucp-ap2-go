@@ -236,14 +236,24 @@
         "cancel_checkout"
       ]
     },
+    "dev.ucp.common.payment.ap2_mandate": {
+      "schema": "payment_ap2_mandate",
+      "operations": [
+        "create_checkout",
+        "get_checkout",
+        "update_checkout",
+        "complete_checkout",
+        "cancel_checkout"
+      ]
+    },
     "dev.ucp.common.payment.authentication": {
       "schema": "payment_authentication",
-      "properties": [
-        "authentication_result",
-        "dev.ucp.common.payment.authentication"
-      ],
       "operations": [
-        "complete_checkout"
+        "create_checkout",
+        "get_checkout",
+        "update_checkout",
+        "complete_checkout",
+        "cancel_checkout"
       ]
     },
     "dev.ucp.common.loyalty": {

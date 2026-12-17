@@ -152,7 +152,7 @@ func run(ctx context.Context) error {
 		Issuer:             "did:web:buyer.example",
 		Subject:            "agent:autonomous-shopper",
 		PayerID:            "usr_alice_01",
-		MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+		MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
 		AllowedMerchants:   []string{merchantID},
 		AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 		AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
@@ -187,14 +187,13 @@ func run(ctx context.Context) error {
 		}
 
 		fmt.Printf(
-			"Completed [%s] checkout=%s order=%s total=%d %s loyalty_earned=%d receipt_txn=%s\n",
+			"Completed [%s] checkout=%s order=%s order_id_rcpt=%s loyalty_earned=%d receipt_pay_id=%s\n",
 			kind,
 			res.CompletedCheckout.ID,
 			res.CompletedCheckout.Order.ID,
-			res.VerifiedReceipts.Checkout.Total.AmountMinor,
-			res.VerifiedReceipts.Checkout.Total.Currency,
+			res.VerifiedReceipts.Checkout.OrderID,
 			res.CompletedCheckout.Loyalty.PointsEarned,
-			res.VerifiedReceipts.Payment.TransactionID,
+			res.VerifiedReceipts.Payment.PaymentID,
 		)
 	}
 

@@ -1067,12 +1067,11 @@ func (v *Money) Validate() error {
 
 // PaymentBlock represents the UCP PaymentBlock schema type.
 type PaymentBlock struct {
-	Handlers             []PaymentHandlerRef          `json:"handlers,omitzero"`
-	SelectedInstrumentID string                       `json:"selected_instrument_id,omitzero"`
-	Instruments          []PaymentInstrument          `json:"instruments,omitzero"`
-	Terms                *PaymentTerms                `json:"terms,omitzero"`
-	Schedules            []InstallmentMilestone       `json:"schedules,omitzero"`
-	AuthenticationResult *PaymentAuthenticationResult `json:"authentication_result,omitzero"`
+	Handlers             []PaymentHandlerRef    `json:"handlers,omitzero"`
+	SelectedInstrumentID string                 `json:"selected_instrument_id,omitzero"`
+	Instruments          []PaymentInstrument    `json:"instruments,omitzero"`
+	Terms                *PaymentTerms          `json:"terms,omitzero"`
+	Schedules            []InstallmentMilestone `json:"schedules,omitzero"`
 }
 
 // Validate checks schema constraints on PaymentBlock.
@@ -1099,11 +1098,6 @@ func (v *PaymentBlock) Validate() error {
 	for i := range v.Schedules {
 		if err := v.Schedules[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("schedules[%d]: %w", i, err))
-		}
-	}
-	if v.AuthenticationResult != nil {
-		if err := v.AuthenticationResult.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("authentication_result: %w", err))
 		}
 	}
 	if len(errs) > 0 {

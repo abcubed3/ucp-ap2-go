@@ -5,8 +5,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"sync"
@@ -373,51 +371,71 @@ func TestObserverBoundedErrorCodeAndVerifyDirectContext(t *testing.T) {
 		t.Fatalf("JWKFromPublicKey(): %v", err)
 	}
 	now := time.Unix(1750000000, 0)
-	payload := []byte(`{"currency":"USD","id":"chk_1","total":{"amount_minor":1500,"currency":"USD"}}`)
-	sum := sha256.Sum256(payload)
-	cc, err := mandate.NewClosedCheckoutMandateBuilder().
-		MandateID("mnd_cc").
-		CheckoutID("chk_1").
-		MerchantID("merchant.example.com").
-		CheckoutHash(base64.RawURLEncoding.EncodeToString(sum[:])).
-		Total(mandate.Money{AmountMinor: 1500, Currency: "USD"}).
+	payload := []byte(`{"currency":"USD","id":"chk_1","totals":[{"amount":1500,"type":"total"}]}`)
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, payload, vdc.CheckoutJWTConfig{KeyID: "merch-1"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT(): %v", err)
+	}
+	cc, err := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(chkJWT).
+		CheckoutHash(chkHash).
 		IssuedAt(now.Unix()).
 		ExpiresAt(now.Add(15 * time.Minute).Unix()).
 		Build()
 	if err != nil {
 		t.Fatalf("Build(cc): %v", err)
 	}
-	ccToken, err := vdc.IssueClosedCheckoutMandate(userPriv, cc, vdc.MandateIssueOptions{})
+	ccToken, err := vdc.IssueDirectCheckoutMandate(userPriv, cc, vdc.MandateIssueOptions{
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "merchant.example.com",
+			Nonce:        "n_otel_1",
+			IssuedAt:     now.Unix(),
+		},
+	})
 	if err != nil {
-		t.Fatalf("IssueClosedCheckoutMandate(): %v", err)
+		t.Fatalf("IssueDirectCheckoutMandate(): %v", err)
 	}
-	cp, err := mandate.NewClosedPaymentMandateBuilder().
-		MandateID("mnd_cp").
-		MerchantID("merchant.example.com").
-		CheckoutMandateHash(vdc.DigestToken(ccToken)).
-		Amount(mandate.Money{AmountMinor: 1500, Currency: "USD"}).
-		Instrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+	cp, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: "merchant.example.com", Name: "Merchant"}).
+		PaymentAmount(mandate.Amount{Amount: 1500, Currency: "USD"}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
 		IssuedAt(now.Unix()).
 		ExpiresAt(now.Add(15 * time.Minute).Unix()).
 		Build()
 	if err != nil {
 		t.Fatalf("Build(cp): %v", err)
 	}
-	cpToken, err := vdc.IssueClosedPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{})
+	cpToken, err := vdc.IssueDirectPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "merchant.example.com",
+			Nonce:        "n_otel_1",
+			IssuedAt:     now.Unix(),
+		},
+	})
 	if err != nil {
-		t.Fatalf("IssueClosedPaymentMandate(): %v", err)
+		t.Fatalf("IssueDirectPaymentMandate(): %v", err)
 	}
+	_ = userJWK
 
 	outerCtx, outerSpan := tp.Tracer("gateway").Start(t.Context(), "checkout.complete")
-	if _, err := verify.VerifyDirectContext(outerCtx, verify.DirectInput{
-		ClosedCheckoutVDC:  ccToken,
-		ClosedPaymentVDC:   cpToken,
-		CheckoutPayload:    payload,
-		UserPublicKey:      userJWK,
-		ExpectedMerchantID: "merchant.example.com",
-	}, verify.VerifyOptions{
-		Clock:    func() time.Time { return now.Add(time.Minute) },
-		Observer: obs,
+	if _, err := verify.VerifyDirectContext(outerCtx, verify.DirectV2Input{
+		CheckoutMandateToken: ccToken,
+		PaymentMandateToken:  cpToken,
+	}, verify.ChainVerifyOptions{
+		RootKey:           &userPriv.PublicKey,
+		MerchantPublicKey: &merchPriv.PublicKey,
+		CheckoutPayload:   payload,
+		ExpectedAudience:  "merchant.example.com",
+		ExpectedNonce:     "n_otel_1",
+		Clock:             func() time.Time { return now.Add(time.Minute) },
+		Observer:          obs,
 	}); err != nil {
 		t.Fatalf("VerifyDirectContext(): %v", err)
 	}

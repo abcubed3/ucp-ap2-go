@@ -602,54 +602,6 @@
         }
       }
     },
-    "PaymentAuthenticationResult": {
-      "type": "object",
-      "additionalProperties": true,
-      "required": [
-        "status"
-      ],
-      "properties": {
-        "action_id": {
-          "type": "string"
-        },
-        "status": {
-          "type": "string",
-          "enum": [
-            "authenticated",
-            "attempted",
-            "challenged",
-            "failed",
-            "unavailable",
-            "rejected",
-            "method_completed"
-          ]
-        },
-        "server_trans_id": {
-          "type": "string"
-        },
-        "ds_trans_id": {
-          "type": "string"
-        },
-        "acs_trans_id": {
-          "type": "string"
-        },
-        "three_ds_version": {
-          "type": "string"
-        },
-        "eci": {
-          "type": "string"
-        },
-        "cavv": {
-          "type": "string"
-        },
-        "cres": {
-          "type": "string"
-        },
-        "three_ds_method_completed": {
-          "type": "boolean"
-        }
-      }
-    },
     "PaymentBlock": {
       "type": "object",
       "additionalProperties": false,
@@ -677,9 +629,6 @@
           "items": {
             "$ref": "#/$defs/InstallmentMilestone"
           }
-        },
-        "authentication_result": {
-          "$ref": "#/$defs/PaymentAuthenticationResult"
         }
       }
     },

@@ -7,13 +7,16 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"unicode/utf8"
 )
 
 var patternCheckoutCurrency = regexp.MustCompile("^[A-Z]{3}$")
+var patternCheckoutRequestCurrency = regexp.MustCompile("^[A-Z]{3}$")
 var patternCreateCheckoutRequestCurrency = regexp.MustCompile("^[A-Z]{3}$")
+var patternOrderRequestCurrency = regexp.MustCompile("^[A-Z]{3}$")
 
 // Checkout represents the UCP Checkout schema type.
 type Checkout struct {
@@ -32,7 +35,7 @@ type Checkout struct {
 	OrderID     string                     `json:"order_id,omitzero"`
 	Order       *Order                     `json:"order,omitzero"`
 	Messages    []CheckoutMessage          `json:"messages,omitzero"`
-	Actions     []Action                   `json:"actions,omitzero"`
+	Actions     map[string][]PaymentAction `json:"actions,omitzero"`
 	ExpiresAt   string                     `json:"expires_at,omitzero"`
 	Extensions  map[string]json.RawMessage `json:"-"`
 	wireJSON    []byte
@@ -214,9 +217,15 @@ func (v *Checkout) Validate() error {
 			errs = append(errs, fmt.Errorf("messages[%d]: %w", i, err))
 		}
 	}
-	for i := range v.Actions {
-		if err := v.Actions[i].Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("actions[%d]: %w", i, err))
+	for _, k := range slices.Sorted(maps.Keys(v.Actions)) {
+		list := v.Actions[k]
+		if len(list) < 1 {
+			errs = append(errs, fmt.Errorf("actions[%q]: requires at least %d item(s)", k, 1))
+		}
+		for i := range list {
+			if err := list[i].Validate(); err != nil {
+				errs = append(errs, fmt.Errorf("actions[%q][%d]: %w", k, i, err))
+			}
 		}
 	}
 	if v.ExpiresAt != "" {
@@ -296,22 +305,145 @@ func (v *CheckoutMessage) Validate() error {
 	return nil
 }
 
+// CheckoutRequest represents the UCP CheckoutRequest schema type.
+type CheckoutRequest struct {
+	Buyer       *Buyer              `json:"buyer,omitzero"`
+	ContinueURL string              `json:"continue_url,omitzero"`
+	Currency    string              `json:"currency"`
+	Discounts   *DiscountsExtension `json:"discounts,omitzero"`
+	ExpiresAt   string              `json:"expires_at,omitzero"`
+	Fulfillment *Fulfillment        `json:"fulfillment,omitzero"`
+	ID          string              `json:"id"`
+	LineItems   []LineItemRequest   `json:"line_items"`
+	Loyalty     *LoyaltyExtension   `json:"loyalty,omitzero"`
+	Messages    []CheckoutMessage   `json:"messages,omitzero"`
+	Order       *OrderRequest       `json:"order,omitzero"`
+	OrderID     string              `json:"order_id,omitzero"`
+	Payment     *PaymentBlock       `json:"payment,omitzero"`
+	Status      string              `json:"status"`
+	Totals      []TotalRequest      `json:"totals"`
+	UCP         *UCPMetaRequest     `json:"ucp,omitzero"`
+}
+
+// Validate checks schema constraints on CheckoutRequest.
+func (v *CheckoutRequest) Validate() error {
+	if v == nil {
+		return errors.New("CheckoutRequest: nil value")
+	}
+	var errs []error
+	if v.Buyer != nil {
+		if err := v.Buyer.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("buyer: %w", err))
+		}
+	}
+	if v.ContinueURL != "" {
+		if err := validateStringFormat("continue_url", "uri", v.ContinueURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.Currency == "" {
+		errs = append(errs, errors.New("currency: required"))
+	}
+	if v.Currency != "" {
+		if utf8.RuneCountInString(v.Currency) < 3 {
+			errs = append(errs, fmt.Errorf("currency: minLength is %d", 3))
+		}
+		if utf8.RuneCountInString(v.Currency) > 3 {
+			errs = append(errs, fmt.Errorf("currency: maxLength is %d", 3))
+		}
+		if !patternCheckoutRequestCurrency.MatchString(v.Currency) {
+			errs = append(errs, fmt.Errorf("currency: value %q does not match pattern", v.Currency))
+		}
+	}
+	if v.Discounts != nil {
+		if err := v.Discounts.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("discounts: %w", err))
+		}
+	}
+	if v.ExpiresAt != "" {
+		if err := validateStringFormat("expires_at", "date-time", v.ExpiresAt); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.Fulfillment != nil {
+		if err := v.Fulfillment.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("fulfillment: %w", err))
+		}
+	}
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.LineItems == nil {
+		errs = append(errs, errors.New("line_items: required"))
+	}
+	for i := range v.LineItems {
+		if err := v.LineItems[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("line_items[%d]: %w", i, err))
+		}
+	}
+	if v.Loyalty != nil {
+		if err := v.Loyalty.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("loyalty: %w", err))
+		}
+	}
+	for i := range v.Messages {
+		if err := v.Messages[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("messages[%d]: %w", i, err))
+		}
+	}
+	if v.Order != nil {
+		if err := v.Order.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("order: %w", err))
+		}
+	}
+	if v.Payment != nil {
+		if err := v.Payment.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("payment: %w", err))
+		}
+	}
+	if v.Status == "" {
+		errs = append(errs, errors.New("status: required"))
+	}
+	if v.Status != "" {
+		switch v.Status {
+		case "incomplete", "requires_escalation", "ready_for_complete", "complete_in_progress", "completed", "canceled":
+		default:
+			errs = append(errs, fmt.Errorf("status: invalid enum value %q", v.Status))
+		}
+	}
+	if v.Totals == nil {
+		errs = append(errs, errors.New("totals: required"))
+	}
+	for i := range v.Totals {
+		if err := v.Totals[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("totals[%d]: %w", i, err))
+		}
+	}
+	if v.UCP != nil {
+		if err := v.UCP.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("ucp: %w", err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
 // CompleteCheckoutRequest represents the UCP CompleteCheckoutRequest schema type.
 type CompleteCheckoutRequest struct {
-	PaymentData          *PaymentInstrument           `json:"payment_data,omitzero"`
-	Instruments          []PaymentInstrument          `json:"instruments,omitzero"`
-	Payment              *PaymentBlock                `json:"payment,omitzero"`
-	AuthenticationResult *PaymentAuthenticationResult `json:"authentication_result,omitzero"`
-	Signals              map[string]json.RawMessage   `json:"signals,omitzero"`
-	Extensions           map[string]json.RawMessage   `json:"-"`
+	PaymentData *PaymentInstrument         `json:"payment_data,omitzero"`
+	Instruments []PaymentInstrument        `json:"instruments,omitzero"`
+	Payment     *PaymentBlock              `json:"payment,omitzero"`
+	Signals     map[string]json.RawMessage `json:"signals,omitzero"`
+	Extensions  map[string]json.RawMessage `json:"-"`
 }
 
 var completeCheckoutRequestKnownKeys = map[string]struct{}{
-	"payment_data":          {},
-	"instruments":           {},
-	"payment":               {},
-	"authentication_result": {},
-	"signals":               {},
+	"payment_data": {},
+	"instruments":  {},
+	"payment":      {},
+	"signals":      {},
 }
 
 type completeCheckoutRequestAlias CompleteCheckoutRequest
@@ -370,11 +502,6 @@ func (v *CompleteCheckoutRequest) Validate() error {
 	if v.Payment != nil {
 		if err := v.Payment.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("payment: %w", err))
-		}
-	}
-	if v.AuthenticationResult != nil {
-		if err := v.AuthenticationResult.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("authentication_result: %w", err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
@@ -501,6 +628,304 @@ func (v *CreateCheckoutRequest) Validate() error {
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// LineItemRequest represents the UCP LineItemRequest schema type.
+type LineItemRequest struct {
+	ID       string         `json:"id"`
+	Item     ItemRef        `json:"item"`
+	Quantity int64          `json:"quantity"`
+	Totals   []TotalRequest `json:"totals"`
+}
+
+// Validate checks schema constraints on LineItemRequest.
+func (v *LineItemRequest) Validate() error {
+	if v == nil {
+		return errors.New("LineItemRequest: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if err := v.Item.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("item: %w", err))
+	}
+	if v.Quantity < 1 {
+		errs = append(errs, fmt.Errorf("quantity: minimum is %d", 1))
+	}
+	if v.Totals == nil {
+		errs = append(errs, errors.New("totals: required"))
+	}
+	for i := range v.Totals {
+		if err := v.Totals[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("totals[%d]: %w", i, err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// OrderLineItemRequest represents the UCP OrderLineItemRequest schema type.
+type OrderLineItemRequest struct {
+	ID       string                `json:"id"`
+	Item     ItemRef               `json:"item"`
+	Quantity OrderLineItemQuantity `json:"quantity"`
+	Status   string                `json:"status,omitzero"`
+	Totals   []TotalRequest        `json:"totals"`
+}
+
+// Validate checks schema constraints on OrderLineItemRequest.
+func (v *OrderLineItemRequest) Validate() error {
+	if v == nil {
+		return errors.New("OrderLineItemRequest: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if err := v.Item.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("item: %w", err))
+	}
+	if err := v.Quantity.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("quantity: %w", err))
+	}
+	if v.Status != "" {
+		switch v.Status {
+		case "processing", "partial", "fulfilled", "removed":
+		default:
+			errs = append(errs, fmt.Errorf("status: invalid enum value %q", v.Status))
+		}
+	}
+	if v.Totals == nil {
+		errs = append(errs, errors.New("totals: required"))
+	}
+	for i := range v.Totals {
+		if err := v.Totals[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("totals[%d]: %w", i, err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// OrderRequest represents the UCP OrderRequest schema type.
+type OrderRequest struct {
+	Adjustments  []OrderAdjustment      `json:"adjustments,omitzero"`
+	CheckoutID   string                 `json:"checkout_id,omitzero"`
+	CreatedAt    string                 `json:"created_at,omitzero"`
+	Currency     string                 `json:"currency"`
+	Discounts    *DiscountsExtension    `json:"discounts,omitzero"`
+	Fulfillment  *OrderFulfillment      `json:"fulfillment,omitzero"`
+	ID           string                 `json:"id"`
+	LineItems    []OrderLineItemRequest `json:"line_items"`
+	Loyalty      *LoyaltyExtension      `json:"loyalty,omitzero"`
+	Payment      *PaymentBlock          `json:"payment,omitzero"`
+	PermalinkURL string                 `json:"permalink_url,omitzero"`
+	Status       string                 `json:"status"`
+	Totals       []TotalRequest         `json:"totals"`
+	UCP          *UCPMetaRequest        `json:"ucp,omitzero"`
+	UpdatedAt    string                 `json:"updated_at,omitzero"`
+}
+
+// Validate checks schema constraints on OrderRequest.
+func (v *OrderRequest) Validate() error {
+	if v == nil {
+		return errors.New("OrderRequest: nil value")
+	}
+	var errs []error
+	for i := range v.Adjustments {
+		if err := v.Adjustments[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("adjustments[%d]: %w", i, err))
+		}
+	}
+	if v.CreatedAt != "" {
+		if err := validateStringFormat("created_at", "date-time", v.CreatedAt); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.Currency == "" {
+		errs = append(errs, errors.New("currency: required"))
+	}
+	if v.Currency != "" {
+		if utf8.RuneCountInString(v.Currency) < 3 {
+			errs = append(errs, fmt.Errorf("currency: minLength is %d", 3))
+		}
+		if utf8.RuneCountInString(v.Currency) > 3 {
+			errs = append(errs, fmt.Errorf("currency: maxLength is %d", 3))
+		}
+		if !patternOrderRequestCurrency.MatchString(v.Currency) {
+			errs = append(errs, fmt.Errorf("currency: value %q does not match pattern", v.Currency))
+		}
+	}
+	if v.Discounts != nil {
+		if err := v.Discounts.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("discounts: %w", err))
+		}
+	}
+	if v.Fulfillment != nil {
+		if err := v.Fulfillment.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("fulfillment: %w", err))
+		}
+	}
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.LineItems == nil {
+		errs = append(errs, errors.New("line_items: required"))
+	}
+	for i := range v.LineItems {
+		if err := v.LineItems[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("line_items[%d]: %w", i, err))
+		}
+	}
+	if v.Loyalty != nil {
+		if err := v.Loyalty.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("loyalty: %w", err))
+		}
+	}
+	if v.Payment != nil {
+		if err := v.Payment.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("payment: %w", err))
+		}
+	}
+	if v.PermalinkURL != "" {
+		if err := validateStringFormat("permalink_url", "uri", v.PermalinkURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.Status == "" {
+		errs = append(errs, errors.New("status: required"))
+	}
+	if v.Status != "" {
+		switch v.Status {
+		case "confirmed", "processing", "fulfilled", "canceled", "refunded":
+		default:
+			errs = append(errs, fmt.Errorf("status: invalid enum value %q", v.Status))
+		}
+	}
+	if v.Totals == nil {
+		errs = append(errs, errors.New("totals: required"))
+	}
+	for i := range v.Totals {
+		if err := v.Totals[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("totals[%d]: %w", i, err))
+		}
+	}
+	if v.UCP != nil {
+		if err := v.UCP.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("ucp: %w", err))
+		}
+	}
+	if v.UpdatedAt != "" {
+		if err := validateStringFormat("updated_at", "date-time", v.UpdatedAt); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// TotalRequest represents the UCP TotalRequest schema type.
+type TotalRequest struct {
+	Amount      int64  `json:"amount"`
+	DisplayText string `json:"display_text,omitzero"`
+	Type        string `json:"type"`
+}
+
+// Validate checks schema constraints on TotalRequest.
+func (v *TotalRequest) Validate() error {
+	if v == nil {
+		return errors.New("TotalRequest: nil value")
+	}
+	var errs []error
+	if v.Type == "" {
+		errs = append(errs, errors.New("type: required"))
+	}
+	if v.Type != "" {
+		switch v.Type {
+		case "subtotal", "discount", "tax", "fulfillment", "deposit", "due_now", "total":
+		default:
+			errs = append(errs, fmt.Errorf("type: invalid enum value %q", v.Type))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// UCPMetaRequest represents the UCP UCPMetaRequest schema type.
+type UCPMetaRequest struct {
+	Capabilities    map[string][]CapabilityEntry     `json:"capabilities,omitzero"`
+	MapOrder        map[string][]string              `json:"map_order,omitzero"`
+	PaymentHandlers map[string][]PaymentHandlerEntry `json:"payment_handlers,omitzero"`
+	Profile         string                           `json:"profile,omitzero"`
+	Services        map[string][]ServiceBinding      `json:"services,omitzero"`
+	SessionID       string                           `json:"session_id,omitzero"`
+	Version         string                           `json:"version"`
+}
+
+// Validate checks schema constraints on UCPMetaRequest.
+func (v *UCPMetaRequest) Validate() error {
+	if v == nil {
+		return errors.New("UCPMetaRequest: nil value")
+	}
+	var errs []error
+	for _, k := range slices.Sorted(maps.Keys(v.Capabilities)) {
+		list := v.Capabilities[k]
+		for i := range list {
+			if err := list[i].Validate(); err != nil {
+				errs = append(errs, fmt.Errorf("capabilities[%q][%d]: %w", k, i, err))
+			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(v.MapOrder)) {
+		list := v.MapOrder[k]
+		for i, elem := range list {
+			if utf8.RuneCountInString(elem) < 1 {
+				errs = append(errs, fmt.Errorf("map_order[%q][%d]: minLength is %d", k, i, 1))
+			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(v.PaymentHandlers)) {
+		list := v.PaymentHandlers[k]
+		for i := range list {
+			if err := list[i].Validate(); err != nil {
+				errs = append(errs, fmt.Errorf("payment_handlers[%q][%d]: %w", k, i, err))
+			}
+		}
+	}
+	if v.Profile != "" {
+		if err := validateStringFormat("profile", "uri", v.Profile); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(v.Services)) {
+		list := v.Services[k]
+		for i := range list {
+			if err := list[i].Validate(); err != nil {
+				errs = append(errs, fmt.Errorf("services[%q][%d]: %w", k, i, err))
+			}
+		}
+	}
+	if v.SessionID != "" {
+		if utf8.RuneCountInString(v.SessionID) < 1 {
+			errs = append(errs, fmt.Errorf("session_id: minLength is %d", 1))
+		}
+	}
+	if v.Version == "" {
+		errs = append(errs, errors.New("version: required"))
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)

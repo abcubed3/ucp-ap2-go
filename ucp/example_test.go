@@ -79,6 +79,14 @@ func Example_checkoutOnlyHandler() {
 }
 
 func Example_intersectMultiContext() {
+	testKey := discovery.SigningKey{
+		Kty: "EC",
+		Crv: "P-256",
+		Kid: "agent-k1",
+		Use: "sig",
+		X:   "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+		Y:   "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+	}
 	makeProfile := func(version string) *discovery.Profile {
 		return &discovery.Profile{
 			UCP: discovery.ProfileUCPMeta{
@@ -89,6 +97,7 @@ func Example_intersectMultiContext() {
 					schema.AP2MandateExtensionID: {{Version: version, Spec: "https://ucp.dev/" + version + "/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}}},
 				},
 			},
+			Keys: []discovery.SigningKey{testKey},
 		}
 	}
 
@@ -128,38 +137,37 @@ func Example_wrapCheckoutService() {
 	sessionStore := transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, fixedClock)
 
 	wrappedCheckout, err := ap2bridge.WrapCheckoutService(merchant, ap2bridge.CheckoutMiddlewareConfig{
-		MerchantSigner:       merchPriv,
-		MerchantKeyID:        "merch-k1",
-		ExpectedMerchantID:   "https://merchant.example",
-		ExpectedAudience:     "https://merchant.example",
-		CheckoutSessionStore: sessionStore,
-		VerifyOptions:        verify.VerifyOptions{Clock: fixedClock},
+		MerchantSigner:                merchPriv,
+		MerchantKeyID:                 "merch-k1",
+		ExpectedMerchantID:            "https://merchant.example",
+		ExpectedAudience:              "https://merchant.example",
+		CheckoutSessionStore:          sessionStore,
+		VerifyPaymentMandateInProcess: true,
+		VerifyOptions:                 verify.ChainVerifyOptions{Clock: fixedClock},
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return userJWK, nil, nil
 		},
-		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *verify.VerifiedSummary) (string, string, error) {
+		IssueReceipts: func(_ context.Context, rawCompleted []byte, summary *ap2bridge.VerifiedSummary) (string, string, error) {
 			var chk schema.Checkout
 			_ = json.Unmarshal(rawCompleted, &chk)
 			chkRcpt, err := receipt.SignCheckoutReceipt(merchPriv, receipt.CheckoutReceipt{
-				ReceiptID:           "rcpt_chk_ex",
-				OrderID:             chk.OrderID,
-				MerchantID:          "https://merchant.example",
-				CheckoutMandateHash: summary.CheckoutMandateHash,
-				Total:               summary.Total,
-				IssuedAt:            now.Unix(),
+				Status:    receipt.StatusSuccess,
+				ISS:       "https://merchant.example",
+				IAT:       now.Unix(),
+				Reference: summary.ClosedCheckoutReference,
+				OrderID:   chk.OrderID,
 			}, receipt.WithKeyID("merch-k1"))
 			if err != nil {
 				return "", "", err
 			}
 			payRcpt, err := receipt.SignPaymentReceipt(procPriv, receipt.PaymentReceipt{
-				ReceiptID:           "rcpt_pay_ex",
-				TransactionID:       "txn_ex",
-				ProcessorID:         "proc.example",
-				PaymentMandateHash:  summary.PaymentMandateHash,
-				CheckoutReceiptHash: receipt.DigestReceipt(chkRcpt),
-				Amount:              summary.Amount,
-				Status:              receipt.StatusCaptured,
-				IssuedAt:            now.Unix(),
+				Status:                receipt.StatusSuccess,
+				ISS:                   "proc.example",
+				IAT:                   now.Unix(),
+				Reference:             summary.ClosedPaymentReference,
+				PaymentID:             "pay_" + chk.OrderID,
+				PSPConfirmationID:     "psp_" + chk.OrderID,
+				NetworkConfirmationID: "net_" + chk.OrderID,
 			}, receipt.WithKeyID("proc-k1"))
 			return chkRcpt, payRcpt, err
 		},
@@ -169,14 +177,21 @@ func Example_wrapCheckoutService() {
 		return
 	}
 
+	userSigningKey, _ := ap2bridge.JWKToSigningKey(userJWK)
 	prof := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
 			Version: ucp.SpecVersion,
 			Capabilities: map[string][]discovery.CapabilityEntry{
-				schema.CapabilityCheckoutID:  {{Version: ucp.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
-				schema.AP2MandateExtensionID: {{Version: ucp.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/ap2-mandate", Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.CapabilityCheckoutID: {{Version: ucp.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+				schema.AP2MandateExtensionID: {{
+					Version: ucp.SpecVersion,
+					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
+					Extends: []string{schema.CapabilityCheckoutID},
+					Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`),
+				}},
 			},
 		},
+		Keys: []discovery.SigningKey{userSigningKey},
 	}
 
 	wrapper := transport.NewServiceWrapperFromHandlers(
@@ -198,29 +213,37 @@ func Example_wrapCheckoutService() {
 		fmt.Println("create error:", err)
 		return
 	}
-	digest, _ := ap2bridge.CheckoutDigest(created.RawBody)
+	chkMandate, _ := ap2bridge.MintUCPCheckoutMandate(context.Background(), ap2bridge.MintCheckoutMandateInput{
+		RawCheckout:       created.RawBody,
+		MerchantPublicKey: &merchPriv.PublicKey,
+		HolderSigner:      userPriv,
+		HolderKeyID:       "user-k1",
+		Audience:          "https://merchant.example",
+		Nonce:             created.Value.ID,
+		IssuedAt:          now.Unix(),
+		ExpiresAt:         now.Add(10 * time.Minute).Unix(),
+	})
+	_, chkHash, _ := ap2bridge.ReconstructCheckoutJWTFromMerchantAuth(created.RawBody, vdc.HashAlgSHA256)
 	total, _ := ap2bridge.ToAP2Money(schema.Money{Amount: 1850, Currency: "USD"})
 
-	chkMandate, _ := vdc.IssueClosedCheckoutMandate(userPriv, &mandate.ClosedCheckoutMandate{
-		MandateType:  mandate.TypeClosedCheckout,
-		MandateID:    "mnd_chk_1",
-		CheckoutID:   created.Value.ID,
-		MerchantID:   "https://merchant.example",
-		CheckoutHash: digest,
-		Total:        total,
-		IssuedAt:     now.Unix(),
-		ExpiresAt:    now.Add(10 * time.Minute).Unix(),
-	}, vdc.MandateIssueOptions{KeyID: "user-k1", Audience: "https://merchant.example"})
-	payMandate, _ := vdc.IssueClosedPaymentMandate(userPriv, &mandate.ClosedPaymentMandate{
-		MandateType:         mandate.TypeClosedPayment,
-		MandateID:           "mnd_pay_1",
-		MerchantID:          "https://merchant.example",
-		CheckoutMandateHash: vdc.DigestToken(chkMandate),
-		Amount:              total,
-		Instrument:          mandate.PaymentInstrument{ID: "card_1", Type: "card"},
-		IssuedAt:            now.Unix(),
-		ExpiresAt:           now.Add(10 * time.Minute).Unix(),
-	}, vdc.MandateIssueOptions{KeyID: "user-k1", Audience: "https://merchant.example"})
+	cp, _ := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: "https://merchant.example", Name: "Merchant"}).
+		PaymentAmount(total).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(10 * time.Minute).Unix()).
+		Build()
+	payMandate, _ := vdc.IssueDirectPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{
+		KeyID: "user-k1",
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			KeyID:        "user-k1",
+			Audience:     "https://merchant.example",
+			Nonce:        created.Value.ID,
+			IssuedAt:     now.Unix(),
+		},
+	})
 
 	compReq := &schema.CompleteCheckoutRequest{
 		PaymentData: &schema.PaymentInstrument{ID: "card_1", HandlerID: "ap2_mandate", Type: "card", Token: "tok_ap2"},
@@ -234,11 +257,15 @@ func Example_wrapCheckoutService() {
 		fmt.Println("complete error:", err)
 		return
 	}
+	chkRef, _ := receipt.MandateReference(chkMandate)
+	payRef, _ := receipt.MandateReference(payMandate)
 	verified, err := ap2bridge.VerifyReceipts(ap2bridge.VerifyReceiptsInput{
-		Checkout:           completed.Value,
-		Order:              completed.Value.Order,
-		MerchantPublicKey:  &merchPriv.PublicKey,
-		ProcessorPublicKey: procPriv.Public(),
+		Checkout:                    completed.Value,
+		Order:                       completed.Value.Order,
+		MerchantPublicKey:           &merchPriv.PublicKey,
+		ProcessorPublicKey:          procPriv.Public(),
+		ExpectedCheckoutMandateHash: chkRef,
+		ExpectedPaymentMandateHash:  payRef,
 	})
 	if err != nil {
 		fmt.Println("receipt verify error:", err)

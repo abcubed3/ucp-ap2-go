@@ -175,6 +175,11 @@ func IssueDirectPaymentMandate(signer crypto.Signer, m *mandate.PaymentMandate, 
 }
 
 func applyRegisteredMandateClaims(claims map[string]any, opts MandateIssueOptions) {
+	for _, k := range slices.Sorted(maps.Keys(opts.ExtraClaims)) {
+		if _, exists := claims[k]; !exists {
+			claims[k] = opts.ExtraClaims[k]
+		}
+	}
 	if opts.JTI != "" {
 		claims["jti"] = opts.JTI
 	}

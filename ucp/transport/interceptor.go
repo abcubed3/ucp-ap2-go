@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -1493,10 +1494,13 @@ func validateCheckoutContinueURLsWithOptions(chk *schema.Checkout, opts discover
 			}
 		}
 	}
-	for i := range chk.Actions {
-		if chk.Actions[i].ContinueURL != "" {
-			if _, err := ValidateContinueURLWithOptions(chk.Actions[i].ContinueURL, opts); err != nil {
-				return fmt.Errorf("actions[%d].continue_url: %w", i, err)
+	for _, actionType := range slices.Sorted(maps.Keys(chk.Actions)) {
+		acts := chk.Actions[actionType]
+		for i := range acts {
+			if acts[i].Config.URL != "" {
+				if _, err := ValidateContinueURLWithOptions(acts[i].Config.URL, opts); err != nil {
+					return fmt.Errorf("actions[%q][%d].config.url: %w", actionType, i, err)
+				}
 			}
 		}
 	}

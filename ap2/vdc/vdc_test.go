@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
@@ -601,34 +600,153 @@ func TestIssueTypedMandatesAndVerifyAutonomous(t *testing.T) {
 	}
 	agentJWK := agentSigner.JWK()
 
-	now := time.Unix(1750000000, 0)
-	iat := now.Unix()
-	nbf := now.Unix()
-	exp := now.Add(30 * time.Minute).Unix()
-	merchantID := "merchant.example.com"
-	checkoutPayload := []byte(`{"id":"chk_typed_1","line_items":[{"sku":"SKU-1","quantity":1,"unit_price":{"amount_minor":14900,"currency":"USD"}}],"total":{"amount_minor":14900,"currency":"USD"}}`)
-	checkoutHash, err := jcs.DigestSHA256Base64URL(checkoutPayload)
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		t.Fatalf("DigestSHA256Base64URL(): %v", err)
+		t.Fatalf("GenerateKey(merchant): %v", err)
 	}
 
-	oc, err := mandate.NewOpenCheckoutMandateBuilder().
-		MandateID("mnd_oc_typed").
-		Issuer("did:web:user.example").
-		Subject("agent:assistant").
-		MaxAmount(mandate.Money{AmountMinor: 20000, Currency: "USD"}).
-		AllowedMerchants(merchantID).
-		AllowedSKUs("SKU-1").
+	now := time.Unix(1750000000, 0)
+	iat := now.Unix()
+	exp := now.Add(30 * time.Minute).Unix()
+	merchantID := "merchant.example.com"
+	checkoutPayload := []byte(`{"id":"chk_typed_1","currency":"USD","merchant":{"id":"merchant.example.com","name":"Merchant Example"},"line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"SKU 1","price":14900},"quantity":1}],"totals":[{"type":"total","amount":14900}]}`)
+	checkoutJWT, checkoutHash, err := vdc.SignCheckoutJWT(merchPriv, checkoutPayload, vdc.CheckoutJWTConfig{KeyID: "merch-k1"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT(): %v", err)
+	}
+
+	oc, err := mandate.NewOpenCheckoutMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.CheckoutAllowedMerchantsConstraint{
+			Allowed: []mandate.Merchant{{ID: merchantID, Name: "Merchant Example"}},
+		}).
+		AddConstraint(mandate.CheckoutLineItemsConstraint{
+			Items: []mandate.LineItemRequirements{{
+				ID:              "li_1",
+				AcceptableItems: []mandate.Item{{ID: "SKU-1", Title: "SKU 1", Price: 14900}},
+				Quantity:        1,
+			}},
+		}).
 		IssuedAt(iat).
-		NotBefore(nbf).
 		ExpiresAt(exp).
 		Build()
 	if err != nil {
 		t.Fatalf("OpenCheckoutMandate Build(): %v", err)
 	}
 
+	if _, err := vdc.IssueOpenCheckoutMandateV2(userSigner, nil, vdc.MandateIssueOptions{}); !errors.Is(err, mandate.ErrInvalidMandate) {
+		t.Fatalf("nil OpenCheckoutMandate error = %v, want ErrInvalidMandate", err)
+	}
+	if _, err := vdc.IssueOpenPaymentMandateV2(userSigner, nil, vdc.MandateIssueOptions{}); !errors.Is(err, mandate.ErrInvalidMandate) {
+		t.Fatalf("nil OpenPaymentMandate = %v, want ErrInvalidMandate", err)
+	}
+
+	openChkVDC, err := vdc.IssueOpenCheckoutMandateV2(userSigner, oc, vdc.MandateIssueOptions{
+		IncludeJWK: true,
+		JTI:        "mnd_oc_typed",
+		Issuer:     "did:web:user.example",
+		Subject:    "agent:assistant",
+		Audience:   merchantID,
+	})
+	if err != nil {
+		t.Fatalf("IssueOpenCheckoutMandateV2() failed: %v", err)
+	}
+	parsedOC, err := vdc.ParseAndVerifySDJWT(openChkVDC, vdc.VerifySDJWTOptions{
+		IssuerKey: userSigner.Public(),
+		Now:       now,
+	})
+	if err != nil {
+		t.Fatalf("ParseAndVerifySDJWT(openChk) failed: %v", err)
+	}
+	if parsedOC.Header.JWK == nil || !parsedOC.Header.JWK.Equal(userJWK) {
+		t.Fatalf("openChk Header.JWK = %+v, want %+v", parsedOC.Header.JWK, userJWK)
+	}
+	if !parsedOC.CNF.Equal(agentJWK) {
+		t.Fatalf("openChk cnf = %+v, want %+v", parsedOC.CNF, agentJWK)
+	}
+
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: vdc.DigestToken(openChkVDC)}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 20000}).
+		AddConstraint(mandate.PaymentAllowedPayeesConstraint{Allowed: []mandate.Merchant{{ID: merchantID, Name: "Merchant Example"}}}).
+		AddConstraint(mandate.PaymentAllowedInstrumentsConstraint{Allowed: []mandate.PaymentInstrument{{ID: "card_1", Type: "card"}}}).
+		IssuedAt(iat).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPaymentMandate Build(): %v", err)
+	}
+	openPayVDC, err := vdc.IssueOpenPaymentMandateV2(userSigner, op, vdc.MandateIssueOptions{
+		IncludeJWK: true,
+		JTI:        "jti_op_custom",
+		Issuer:     "https://wallet.example",
+		Subject:    "agent:override",
+		Audience:   merchantID,
+	})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2() failed: %v", err)
+	}
+
+	cc, err := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(checkoutJWT).
+		CheckoutHash(checkoutHash).
+		IssuedAt(iat).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("CheckoutMandate Build(): %v", err)
+	}
+	chkChain, err := vdc.DelegateMandate(openChkVDC, agentSigner, vdc.DelegateHopOptions{
+		Audience: merchantID,
+		Nonce:    "nonce-typed",
+		IssuedAt: iat,
+	}, cc)
+	if err != nil {
+		t.Fatalf("DelegateMandate(cc) failed: %v", err)
+	}
+
+	cp, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(checkoutHash).
+		Payee(mandate.Merchant{ID: merchantID, Name: "Merchant Example"}).
+		PaymentAmount(mandate.Amount{Amount: 14900, Currency: "USD"}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+		IssuedAt(iat).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build(): %v", err)
+	}
+	payChain, err := vdc.DelegateMandate(openPayVDC, agentSigner, vdc.DelegateHopOptions{
+		Audience: merchantID,
+		Nonce:    "nonce-typed",
+		IssuedAt: iat,
+	}, cp)
+	if err != nil {
+		t.Fatalf("DelegateMandate(cp) failed: %v", err)
+	}
+
+	summary, err := verify.VerifyAutonomous(verify.AutonomousV2Input{
+		CheckoutMandateChain: chkChain,
+		PaymentMandateChain:  payChain,
+	}, verify.ChainVerifyOptions{
+		RootKey:           userSigner.Public(),
+		MerchantPublicKey: &merchPriv.PublicKey,
+		CheckoutPayload:   checkoutPayload,
+		ExpectedTotal:     &mandate.Amount{Amount: 14900, Currency: "USD"},
+		ExpectedAudience:  merchantID,
+		ExpectedNonce:     "nonce-typed",
+		Clock:             func() time.Time { return now.Add(30 * time.Second) },
+	})
+	if err != nil {
+		t.Fatalf("VerifyAutonomous() failed: %v", err)
+	}
+	if summary.Checkout.ChainDepth != 2 || summary.Payment.ClosedMandate.PaymentAmount.Amount != 14900 {
+		t.Fatalf("unexpected VerifiedChainSummary: %+v", summary)
+	}
+
 	// Missing HolderSigner in KeyBindingOptions must wrap ErrMissingKeyBinding.
-	if _, err := vdc.IssueOpenCheckoutMandate(userSigner, oc, vdc.MandateIssueOptions{
+	if _, err := vdc.IssueDirectCheckoutMandate(userSigner, cc, vdc.MandateIssueOptions{
 		CNF: agentJWK,
 		KeyBinding: &vdc.KeyBindingOptions{
 			Audience: merchantID,
@@ -637,198 +755,6 @@ func TestIssueTypedMandatesAndVerifyAutonomous(t *testing.T) {
 		},
 	}); !errors.Is(err, vdc.ErrMissingKeyBinding) {
 		t.Fatalf("nil HolderSigner error = %v, want ErrMissingKeyBinding", err)
-	}
-
-	// Nil mandate must fail validation cleanly.
-	if _, err := vdc.IssueOpenCheckoutMandate(userSigner, nil, vdc.MandateIssueOptions{}); !errors.Is(err, mandate.ErrInvalidMandate) {
-		t.Fatalf("nil OpenCheckoutMandate error = %v, want ErrInvalidMandate", err)
-	}
-
-	openChkVDC, err := vdc.IssueOpenCheckoutMandate(userSigner, oc, vdc.MandateIssueOptions{
-		IncludeJWK:          true,
-		Audience:            merchantID,
-		SelectivelyDisclose: []string{"constraints"},
-		CNF:                 agentJWK,
-		KeyBinding: &vdc.KeyBindingOptions{
-			Audience:     merchantID,
-			Nonce:        "nonce-typed",
-			IssuedAt:     iat,
-			HolderSigner: agentSigner,
-		},
-	})
-	if err != nil {
-		t.Fatalf("IssueOpenCheckoutMandate() failed: %v", err)
-	}
-
-	parsedOC, err := vdc.ParseAndVerifySDJWT(openChkVDC, vdc.VerifySDJWTOptions{
-		IssuerKey:         userSigner.Public(),
-		Now:               now,
-		RequireKeyBinding: true,
-		ExpectedAudience:  merchantID,
-		ExpectedNonce:     "nonce-typed",
-	})
-	if err != nil {
-		t.Fatalf("ParseAndVerifySDJWT(openChk) failed: %v", err)
-	}
-	if parsedOC.Header.JWK == nil || !parsedOC.Header.JWK.Equal(userJWK) {
-		t.Fatalf("openChk Header.JWK = %+v, want %+v", parsedOC.Header.JWK, userJWK)
-	}
-	if parsedOC.Claims["jti"] != "mnd_oc_typed" ||
-		parsedOC.Claims["iss"] != "did:web:user.example" ||
-		parsedOC.Claims["sub"] != "agent:assistant" ||
-		parsedOC.Claims["aud"] != merchantID {
-		t.Fatalf("unexpected openChk registered claims: %+v", parsedOC.Claims)
-	}
-	if !parsedOC.CNF.Equal(agentJWK) {
-		t.Fatalf("openChk cnf = %+v, want %+v", parsedOC.CNF, agentJWK)
-	}
-
-	op, err := mandate.NewOpenPaymentMandateBuilder().
-		MandateID("mnd_op_typed").
-		Issuer("did:web:user.example").
-		Subject("agent:assistant").
-		PayerID("payer_typed").
-		MaxAmount(mandate.Money{AmountMinor: 20000, Currency: "USD"}).
-		AllowedMerchants(merchantID).
-		AllowedInstruments("card_1").
-		IssuedAt(iat).
-		NotBefore(nbf).
-		ExpiresAt(exp).
-		Build()
-	if err != nil {
-		t.Fatalf("OpenPaymentMandate Build(): %v", err)
-	}
-	openPayVDC, err := vdc.IssueOpenPaymentMandate(userSigner, op, vdc.MandateIssueOptions{
-		IncludeJWK:          true,
-		JTI:                 "jti_op_custom",
-		Issuer:              "https://wallet.example",
-		Subject:             "agent:override",
-		Audience:            merchantID,
-		SelectivelyDisclose: []string{"constraints", "payer_id"},
-		KeyBinding: &vdc.KeyBindingOptions{
-			Audience:     merchantID,
-			Nonce:        "nonce-typed",
-			IssuedAt:     iat,
-			HolderSigner: agentSigner,
-		},
-	})
-	if err != nil {
-		t.Fatalf("IssueOpenPaymentMandate() failed: %v", err)
-	}
-	parsedOP, err := vdc.ParseAndVerifySDJWT(openPayVDC, vdc.VerifySDJWTOptions{
-		IssuerKey:         userSigner.Public(),
-		Now:               now,
-		RequireKeyBinding: true,
-		ExpectedAudience:  merchantID,
-		ExpectedNonce:     "nonce-typed",
-	})
-	if err != nil {
-		t.Fatalf("ParseAndVerifySDJWT(openPay) failed: %v", err)
-	}
-	if parsedOP.Claims["jti"] != "jti_op_custom" ||
-		parsedOP.Claims["iss"] != "https://wallet.example" ||
-		parsedOP.Claims["sub"] != "agent:override" ||
-		!parsedOP.CNF.Equal(agentJWK) {
-		t.Fatalf("unexpected openPay overrides: claims=%+v cnf=%+v", parsedOP.Claims, parsedOP.CNF)
-	}
-
-	cc, err := mandate.NewClosedCheckoutMandateBuilder().
-		MandateID("mnd_cc_typed").
-		CheckoutID("chk_typed_1").
-		MerchantID(merchantID).
-		CheckoutHash(checkoutHash).
-		OpenCheckoutMandateHash(vdc.DigestToken(openChkVDC)).
-		Total(mandate.Money{AmountMinor: 14900, Currency: "USD"}).
-		AddLineItem(mandate.LineItem{
-			SKU:       "SKU-1",
-			Quantity:  1,
-			UnitPrice: mandate.Money{AmountMinor: 14900, Currency: "USD"},
-		}).
-		ExpiresAt(exp).
-		Build()
-	if err != nil {
-		t.Fatalf("ClosedCheckoutMandate Build(): %v", err)
-	}
-	closedChkVDC, err := vdc.IssueClosedCheckoutMandate(agentSigner, cc, vdc.MandateIssueOptions{
-		IncludeJWK: true,
-	})
-	if err != nil {
-		t.Fatalf("IssueClosedCheckoutMandate() failed: %v", err)
-	}
-	parsedCC, err := vdc.ParseAndVerifySDJWT(closedChkVDC, vdc.VerifySDJWTOptions{
-		IssuerKey: agentSigner.Public(),
-		Now:       now,
-	})
-	if err != nil {
-		t.Fatalf("ParseAndVerifySDJWT(closedChk) failed: %v", err)
-	}
-	if _, hasIAT := parsedCC.Claims["iat"]; hasIAT {
-		t.Fatal("iat should be omitted when IssuedAt == 0")
-	}
-	if _, hasNBF := parsedCC.Claims["nbf"]; hasNBF {
-		t.Fatal("nbf should be omitted when NotBefore == 0")
-	}
-	if _, hasISS := parsedCC.Claims["iss"]; hasISS {
-		t.Fatal("iss should be omitted on closed mandate when opts.Issuer is empty")
-	}
-	if _, hasSUB := parsedCC.Claims["sub"]; hasSUB {
-		t.Fatal("sub should be omitted on closed mandate when opts.Subject is empty")
-	}
-	if _, hasAUD := parsedCC.Claims["aud"]; hasAUD {
-		t.Fatal("aud should be omitted when opts.Audience is empty")
-	}
-
-	cp, err := mandate.NewClosedPaymentMandateBuilder().
-		MandateID("mnd_cp_typed").
-		MerchantID(merchantID).
-		CheckoutMandateHash(vdc.DigestToken(closedChkVDC)).
-		OpenPaymentMandateHash(vdc.DigestToken(openPayVDC)).
-		Amount(mandate.Money{AmountMinor: 14900, Currency: "USD"}).
-		Instrument(mandate.PaymentInstrument{ID: "card_1", Type: "card", Last4: "4242"}).
-		IssuedAt(iat).
-		NotBefore(nbf).
-		ExpiresAt(exp).
-		Build()
-	if err != nil {
-		t.Fatalf("ClosedPaymentMandate Build(): %v", err)
-	}
-	closedPayVDC, err := vdc.IssueClosedPaymentMandate(agentSigner, cp, vdc.MandateIssueOptions{
-		IncludeJWK: true,
-	})
-	if err != nil {
-		t.Fatalf("IssueClosedPaymentMandate() failed: %v", err)
-	}
-
-	summary, err := verify.VerifyAutonomous(verify.AutonomousInput{
-		OpenCheckoutVDC:    openChkVDC,
-		OpenPaymentVDC:     openPayVDC,
-		ClosedCheckoutVDC:  closedChkVDC,
-		ClosedPaymentVDC:   closedPayVDC,
-		CheckoutPayload:    checkoutPayload,
-		UserPublicKey:      userJWK,
-		AgentPublicKey:     agentJWK,
-		ExpectedMerchantID: merchantID,
-		ExpectedAudience:   merchantID,
-		ExpectedNonce:      "nonce-typed",
-	}, verify.VerifyOptions{
-		Clock: func() time.Time { return now.Add(30 * time.Second) },
-	})
-	if err != nil {
-		t.Fatalf("VerifyAutonomous() failed: %v", err)
-	}
-	if summary.ClosedCheckoutMandateID != "mnd_cc_typed" || summary.OpenPaymentJTI != "jti_op_custom" {
-		t.Fatalf("unexpected VerifiedSummary: %+v", summary)
-	}
-
-	// Nil/invalid mandate inputs for the other 3 Issue*Mandate helpers.
-	if _, err := vdc.IssueOpenPaymentMandate(userSigner, nil, vdc.MandateIssueOptions{}); !errors.Is(err, mandate.ErrInvalidMandate) {
-		t.Fatalf("nil OpenPaymentMandate = %v, want ErrInvalidMandate", err)
-	}
-	if _, err := vdc.IssueClosedCheckoutMandate(agentSigner, nil, vdc.MandateIssueOptions{}); !errors.Is(err, mandate.ErrInvalidMandate) {
-		t.Fatalf("nil ClosedCheckoutMandate = %v, want ErrInvalidMandate", err)
-	}
-	if _, err := vdc.IssueClosedPaymentMandate(agentSigner, nil, vdc.MandateIssueOptions{}); !errors.Is(err, mandate.ErrInvalidMandate) {
-		t.Fatalf("nil ClosedPaymentMandate = %v, want ErrInvalidMandate", err)
 	}
 }
 

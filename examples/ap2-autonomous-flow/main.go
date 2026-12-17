@@ -1,5 +1,5 @@
 // Command ap2-autonomous-flow demonstrates a standalone AP2 v0.2 Autonomous
-// (human-not-present) Open-to-Closed mandate delegation flow, A2A DataPart
+// (human-not-present) Open-to-Closed `dSD-JWT` delegation flow, A2A v1 DataPart
 // envelope embedding and extraction, stateless chain verification, and signed
 // CheckoutReceipt and PaymentReceipt verification without any UCP dependency.
 package main
@@ -10,8 +10,6 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -25,17 +23,16 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 )
 
-// Result captures the verified outputs of a standalone AP2 autonomous flow run.
+// Result captures the verified outputs of a standalone AP2 v0.2 autonomous flow run.
 type Result struct {
-	MandatePart         *a2a.DataPart
-	ReceiptPart         *a2a.DataPart
-	ExtractedMandates   *a2a.MandateBundle
-	ExtractedReceipts   *a2a.ReceiptBundle
-	Summary             *verify.VerifiedSummary
-	CheckoutReceipt     *receipt.CheckoutReceipt
-	PaymentReceipt      *receipt.PaymentReceipt
-	CheckoutReceiptHash string
-	VerifyEvents        []ap2telemetry.VerifyEvent
+	MandateParts      []*a2a.DataPart
+	ReceiptParts      []*a2a.DataPart
+	ExtractedMandates *a2a.V1Mandates
+	ExtractedReceipts *a2a.V1Receipts
+	Summary           *verify.VerifiedChainSummary
+	CheckoutReceipt   *receipt.CheckoutReceipt
+	PaymentReceipt    *receipt.PaymentReceipt
+	VerifyEvents      []ap2telemetry.VerifyEvent
 }
 
 type eventRecorder struct {
@@ -62,11 +59,6 @@ func RunAt(ctx context.Context, now time.Time) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generating user root key: %w", err)
 	}
-	userJWK, err := vdc.JWKFromPublicKey(&userPriv.PublicKey)
-	if err != nil {
-		return nil, fmt.Errorf("encoding user public JWK: %w", err)
-	}
-
 	_, agentPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generating agent key: %w", err)
@@ -90,130 +82,124 @@ func RunAt(ctx context.Context, now time.Time) (*Result, error) {
 		processorID = "proc.example.com"
 		checkoutID  = "chk_auto_001"
 		orderID     = "ord_auto_001"
+		paymentID   = "pay_auto_001"
 		nonce       = "a2a-nonce-001"
 	)
 
 	nbf := now.Unix()
 	exp := now.Add(30 * time.Minute).Unix()
 
+	checkoutPayload := []byte(`{"currency":"USD","id":"chk_auto_001","line_items":[{"id":"li_1","item":{"id":"SKU-HEADPHONES-PRO","price":19900,"title":"Pro Wireless Headphones"},"quantity":1}],"merchant":{"id":"merchant.example.com","name":"Merchant Example","website":"https://merchant.example.com"},"totals":[{"amount":19900,"type":"total"}]}`)
+	checkoutJWT, checkoutHash, err := vdc.SignCheckoutJWT(merchantPriv, checkoutPayload, vdc.CheckoutJWTConfig{KeyID: "merch-p256-k1"})
+	if err != nil {
+		return nil, fmt.Errorf("signing checkout_jwt: %w", err)
+	}
+
 	openCheckout, openPayment, err := buildUserOpenMandates(
-		userPriv, agentPriv, agentJWK, merchantID, nonce, nbf, exp,
+		userPriv, agentJWK, merchantID, nbf, exp,
 	)
 	if err != nil {
 		return nil, err
 	}
-
-	// RFC 8785 canonical JSON checkout payload (sorted keys, integer minor units).
-	checkoutPayload := []byte(`{"currency":"USD","id":"chk_auto_001","line_items":[{"quantity":1,"sku":"SKU-HEADPHONES-PRO","unit_price":{"amount_minor":19900,"currency":"USD"}}],"total":{"amount_minor":19900,"currency":"USD"}}`)
-	sum := sha256.Sum256(checkoutPayload)
-	checkoutHash := base64.RawURLEncoding.EncodeToString(sum[:])
 
 	closedCheckout, closedPayment, err := buildAgentClosedMandates(
-		agentPriv, merchantID, checkoutID, checkoutHash, openCheckout, openPayment, nbf, exp,
+		agentPriv, merchantID, nonce, checkoutJWT, checkoutHash, openCheckout, openPayment, nbf, exp,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	mandatePart, err := a2a.EmbedMandateBundle(a2a.MandateBundle{
-		Mode:                  "autonomous",
-		OpenCheckoutMandate:   openCheckout,
-		OpenPaymentMandate:    openPayment,
-		ClosedCheckoutMandate: closedCheckout,
-		ClosedPaymentMandate:  closedPayment,
-		CheckoutPayload:       checkoutPayload,
+	mandateParts, err := a2a.EncodeV1MandateDataParts(a2a.V1Mandates{
+		CheckoutMandateSDJWT: closedCheckout,
+		PaymentMandateSDJWT:  closedPayment,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("embedding mandate bundle into A2A DataPart: %w", err)
+		return nil, fmt.Errorf("embedding mandates into A2A DataParts: %w", err)
 	}
 
-	mandateWire, err := json.Marshal(mandatePart)
+	mandateWire, err := json.Marshal(mandateParts)
 	if err != nil {
-		return nil, fmt.Errorf("marshaling A2A mandate DataPart: %w", err)
+		return nil, fmt.Errorf("marshaling A2A mandate DataParts: %w", err)
 	}
-	var receivedMandatePart a2a.DataPart
-	if err := json.Unmarshal(mandateWire, &receivedMandatePart); err != nil {
-		return nil, fmt.Errorf("unmarshaling A2A mandate DataPart: %w", err)
+	var receivedMandateParts []*a2a.DataPart
+	if err := json.Unmarshal(mandateWire, &receivedMandateParts); err != nil {
+		return nil, fmt.Errorf("unmarshaling A2A mandate DataParts: %w", err)
 	}
-	extractedMandates, err := a2a.ExtractMandateBundle(&receivedMandatePart)
+	extractedMandates, err := a2a.ExtractMandatesFromDataParts(receivedMandateParts)
 	if err != nil {
-		return nil, fmt.Errorf("extracting mandate bundle from A2A DataPart: %w", err)
+		return nil, fmt.Errorf("extracting mandate bundle from A2A DataParts: %w", err)
 	}
 
 	obs := &eventRecorder{}
 	verifyNow := now.Add(1 * time.Minute)
-	summary, err := verify.VerifyAutonomousContext(ctx, verify.AutonomousInput{
-		OpenCheckoutVDC:    extractedMandates.OpenCheckoutMandate,
-		OpenPaymentVDC:     extractedMandates.OpenPaymentMandate,
-		ClosedCheckoutVDC:  extractedMandates.ClosedCheckoutMandate,
-		ClosedPaymentVDC:   extractedMandates.ClosedPaymentMandate,
-		CheckoutPayload:    extractedMandates.CheckoutPayload,
-		UserPublicKey:      userJWK,
-		AgentPublicKey:     agentJWK,
-		ExpectedMerchantID: merchantID,
-		ExpectedAudience:   merchantID,
-		ExpectedNonce:      nonce,
-	}, verify.VerifyOptions{
-		Clock:    func() time.Time { return verifyNow },
-		Observer: obs,
+	summary, err := verify.VerifyAutonomousContext(ctx, verify.AutonomousV2Input{
+		CheckoutMandateChain: extractedMandates.CheckoutMandateSDJWT,
+		PaymentMandateChain:  extractedMandates.PaymentMandateSDJWT,
+	}, verify.ChainVerifyOptions{
+		RootKey:           &userPriv.PublicKey,
+		MerchantPublicKey: &merchantPriv.PublicKey,
+		ExpectedAudience:  merchantID,
+		ExpectedNonce:     nonce,
+		ExpectedTotal:     &mandate.Amount{Amount: 19900, Currency: "USD"},
+		Clock:             func() time.Time { return verifyNow },
+		Observer:          obs,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("verifying autonomous mandate chain: %w", err)
 	}
 
 	issuedAt := verifyNow.Unix()
-	signedCheckoutReceipt, err := receipt.SignCheckoutReceipt(merchantPriv, receipt.CheckoutReceipt{
-		ReceiptID:           "rcpt_chk_001",
-		OrderID:             orderID,
-		MerchantID:          merchantID,
-		CheckoutMandateHash: summary.CheckoutMandateHash,
-		Total:               summary.Total,
-		IssuedAt:            issuedAt,
-	}, receipt.WithKeyID("merch-p256-k1"))
+	signedCheckoutReceipt, err := receipt.IssueCheckoutSuccessReceipt(
+		merchantPriv,
+		merchantID,
+		orderID,
+		extractedMandates.CheckoutMandateSDJWT,
+		receipt.WithKeyID("merch-p256-k1"),
+		receipt.WithIssuedAt(issuedAt),
+	)
 	if err != nil {
-		return nil, fmt.Errorf("signing CheckoutReceipt: %w", err)
+		return nil, fmt.Errorf("issuing CheckoutReceipt: %w", err)
 	}
 
-	chkReceiptHash := receipt.DigestReceipt(signedCheckoutReceipt)
-	signedPaymentReceipt, err := receipt.SignPaymentReceipt(processorPriv, receipt.PaymentReceipt{
-		ReceiptID:           "rcpt_pay_001",
-		TransactionID:       "txn_auto_001",
-		ProcessorID:         processorID,
-		PaymentMandateHash:  summary.PaymentMandateHash,
-		CheckoutReceiptHash: chkReceiptHash,
-		Amount:              summary.Amount,
-		Status:              receipt.StatusCaptured,
-		IssuedAt:            issuedAt,
-	}, receipt.WithKeyID("proc-ed-k1"))
+	signedPaymentReceipt, err := receipt.IssuePaymentSuccessReceipt(
+		processorPriv,
+		processorID,
+		paymentID,
+		"psp_auto_001",
+		"net_auto_001",
+		extractedMandates.PaymentMandateSDJWT,
+		receipt.WithKeyID("proc-ed-k1"),
+		receipt.WithIssuedAt(issuedAt),
+	)
 	if err != nil {
-		return nil, fmt.Errorf("signing PaymentReceipt: %w", err)
+		return nil, fmt.Errorf("issuing PaymentReceipt: %w", err)
 	}
 
-	receiptPart, err := a2a.EmbedReceiptBundle(a2a.ReceiptBundle{
+	receiptParts, err := a2a.EncodeV1ReceiptDataParts(a2a.V1Receipts{
 		CheckoutReceipt: signedCheckoutReceipt,
 		PaymentReceipt:  signedPaymentReceipt,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("embedding receipt bundle into A2A DataPart: %w", err)
+		return nil, fmt.Errorf("embedding receipts into A2A DataParts: %w", err)
 	}
 
-	receiptWire, err := json.Marshal(receiptPart)
+	receiptWire, err := json.Marshal(receiptParts)
 	if err != nil {
-		return nil, fmt.Errorf("marshaling A2A receipt DataPart: %w", err)
+		return nil, fmt.Errorf("marshaling A2A receipt DataParts: %w", err)
 	}
-	var receivedReceiptPart a2a.DataPart
-	if err := json.Unmarshal(receiptWire, &receivedReceiptPart); err != nil {
-		return nil, fmt.Errorf("unmarshaling A2A receipt DataPart: %w", err)
+	var receivedReceiptParts []*a2a.DataPart
+	if err := json.Unmarshal(receiptWire, &receivedReceiptParts); err != nil {
+		return nil, fmt.Errorf("unmarshaling A2A receipt DataParts: %w", err)
 	}
-	extractedReceipts, err := a2a.ExtractReceiptBundle(&receivedReceiptPart)
+	extractedReceipts, err := a2a.ExtractReceiptsFromDataParts(receivedReceiptParts)
 	if err != nil {
-		return nil, fmt.Errorf("extracting receipt bundle from A2A DataPart: %w", err)
+		return nil, fmt.Errorf("extracting receipts from A2A DataParts: %w", err)
 	}
 
 	verifiedChkReceipt, err := receipt.VerifyCheckoutReceipt(
 		&merchantPriv.PublicKey,
 		extractedReceipts.CheckoutReceipt,
-		summary.CheckoutMandateHash,
+		summary.ClosedCheckoutReference,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("verifying CheckoutReceipt: %w", err)
@@ -222,92 +208,83 @@ func RunAt(ctx context.Context, now time.Time) (*Result, error) {
 	verifiedPayReceipt, err := receipt.VerifyPaymentReceipt(
 		processorPub,
 		extractedReceipts.PaymentReceipt,
-		summary.PaymentMandateHash,
-		receipt.DigestReceipt(extractedReceipts.CheckoutReceipt),
+		summary.ClosedPaymentReference,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("verifying PaymentReceipt: %w", err)
 	}
 
 	return &Result{
-		MandatePart:         mandatePart,
-		ReceiptPart:         receiptPart,
-		ExtractedMandates:   extractedMandates,
-		ExtractedReceipts:   extractedReceipts,
-		Summary:             summary,
-		CheckoutReceipt:     verifiedChkReceipt,
-		PaymentReceipt:      verifiedPayReceipt,
-		CheckoutReceiptHash: chkReceiptHash,
-		VerifyEvents:        obs.events,
+		MandateParts:      mandateParts,
+		ReceiptParts:      receiptParts,
+		ExtractedMandates: extractedMandates,
+		ExtractedReceipts: extractedReceipts,
+		Summary:           summary,
+		CheckoutReceipt:   verifiedChkReceipt,
+		PaymentReceipt:    verifiedPayReceipt,
+		VerifyEvents:      obs.events,
 	}, nil
 }
 
 func buildUserOpenMandates(
 	userPriv *ecdsa.PrivateKey,
-	agentPriv ed25519.PrivateKey,
 	agentJWK *vdc.JWK,
-	merchantID, nonce string,
+	merchantID string,
 	nbf, exp int64,
 ) (string, string, error) {
-	oc, err := mandate.NewOpenCheckoutMandateBuilder().
-		MandateID("mnd_open_chk_001").
-		Issuer("did:web:user.example").
-		Subject("agent:shopping-assistant").
-		PromptSummary("Buy noise-canceling headphones up to $250 from merchant.example.com").
-		MaxAmount(mandate.Money{AmountMinor: 25000, Currency: "USD"}).
-		AllowedMerchants(merchantID).
-		AllowedSKUs("SKU-HEADPHONES-PRO", "SKU-HEADPHONES-STD").
+	oc, err := mandate.NewOpenCheckoutMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.CheckoutAllowedMerchantsConstraint{
+			Allowed: []mandate.Merchant{{ID: merchantID, Name: "Merchant Example"}},
+		}).
+		AddConstraint(mandate.CheckoutLineItemsConstraint{
+			Items: []mandate.LineItemRequirements{{
+				ID: "li_open_1",
+				AcceptableItems: []mandate.Item{
+					{ID: "SKU-HEADPHONES-PRO", Title: "Pro Wireless Headphones"},
+					{ID: "SKU-HEADPHONES-STD", Title: "Standard Headphones"},
+				},
+				Quantity: 1,
+			}},
+		}).
 		IssuedAt(nbf).
-		NotBefore(nbf).
 		ExpiresAt(exp).
 		Build()
 	if err != nil {
 		return "", "", fmt.Errorf("building OpenCheckoutMandate: %w", err)
 	}
-	openCheckout, err := vdc.IssueOpenCheckoutMandate(userPriv, oc, vdc.MandateIssueOptions{
-		KeyID:               "user-p256-k1",
-		JTI:                 "jti_open_chk_001",
-		CNF:                 agentJWK,
-		SelectivelyDisclose: []string{"constraints"},
-		KeyBinding: &vdc.KeyBindingOptions{
-			HolderSigner: agentPriv,
-			Audience:     merchantID,
-			Nonce:        nonce,
-			IssuedAt:     nbf,
-			KeyID:        "agent-ed-k1",
-		},
+	openCheckout, err := vdc.IssueOpenCheckoutMandateV2(userPriv, oc, vdc.MandateIssueOptions{
+		KeyID: "user-p256-k1",
+		JTI:   "jti_open_chk_001",
 	})
 	if err != nil {
 		return "", "", fmt.Errorf("issuing OpenCheckoutMandate SD-JWT: %w", err)
 	}
 
-	op, err := mandate.NewOpenPaymentMandateBuilder().
-		MandateID("mnd_open_pay_001").
-		Issuer("did:web:user.example").
-		Subject("agent:shopping-assistant").
-		PayerID("usr_alice_01").
-		MaxAmount(mandate.Money{AmountMinor: 25000, Currency: "USD"}).
-		AllowedMerchants(merchantID).
-		AllowedInstruments("tokenized_card", "card_visa_4242").
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{
+			ConditionalTransactionID: vdc.DigestToken(openCheckout),
+		}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{
+			Currency: "USD",
+			Max:      25000,
+		}).
+		AddConstraint(mandate.PaymentAllowedPayeesConstraint{
+			Allowed: []mandate.Merchant{{ID: merchantID, Name: "Merchant Example"}},
+		}).
+		AddConstraint(mandate.PaymentAllowedInstrumentsConstraint{
+			Allowed: []mandate.PaymentInstrument{{ID: "card_visa_4242", Type: "tokenized_card"}},
+		}).
 		IssuedAt(nbf).
-		NotBefore(nbf).
 		ExpiresAt(exp).
 		Build()
 	if err != nil {
 		return "", "", fmt.Errorf("building OpenPaymentMandate: %w", err)
 	}
-	openPayment, err := vdc.IssueOpenPaymentMandate(userPriv, op, vdc.MandateIssueOptions{
-		KeyID:               "user-p256-k1",
-		JTI:                 "jti_open_pay_001",
-		CNF:                 agentJWK,
-		SelectivelyDisclose: []string{"constraints", "payer_id"},
-		KeyBinding: &vdc.KeyBindingOptions{
-			HolderSigner: agentPriv,
-			Audience:     merchantID,
-			Nonce:        nonce,
-			IssuedAt:     nbf,
-			KeyID:        "agent-ed-k1",
-		},
+	openPayment, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{
+		KeyID: "user-p256-k1",
+		JTI:   "jti_open_pay_001",
 	})
 	if err != nil {
 		return "", "", fmt.Errorf("issuing OpenPaymentMandate SD-JWT: %w", err)
@@ -317,65 +294,47 @@ func buildUserOpenMandates(
 
 func buildAgentClosedMandates(
 	agentPriv ed25519.PrivateKey,
-	merchantID, checkoutID, checkoutHash, openCheckout, openPayment string,
+	merchantID, nonce, checkoutJWT, checkoutHash, openCheckout, openPayment string,
 	nbf, exp int64,
 ) (string, string, error) {
-	cc, err := mandate.NewClosedCheckoutMandateBuilder().
-		MandateID("mnd_closed_chk_001").
-		CheckoutID(checkoutID).
-		MerchantID(merchantID).
+	cc, err := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(checkoutJWT).
 		CheckoutHash(checkoutHash).
-		OpenCheckoutMandateHash(vdc.DigestToken(openCheckout)).
-		Total(mandate.Money{AmountMinor: 19900, Currency: "USD"}).
-		AddLineItem(mandate.LineItem{
-			SKU:       "SKU-HEADPHONES-PRO",
-			Name:      "Pro Wireless Headphones",
-			Quantity:  1,
-			UnitPrice: mandate.Money{AmountMinor: 19900, Currency: "USD"},
-		}).
 		IssuedAt(nbf).
-		NotBefore(nbf).
 		ExpiresAt(exp).
 		Build()
 	if err != nil {
-		return "", "", fmt.Errorf("building ClosedCheckoutMandate: %w", err)
+		return "", "", fmt.Errorf("building CheckoutMandate: %w", err)
 	}
-	closedCheckout, err := vdc.IssueClosedCheckoutMandate(agentPriv, cc, vdc.MandateIssueOptions{
-		KeyID:      "agent-ed-k1",
-		JTI:        "jti_closed_chk_001",
-		IncludeJWK: true,
-	})
+	closedCheckout, err := vdc.DelegateMandate(openCheckout, agentPriv, vdc.DelegateHopOptions{
+		KeyID:    "agent-ed-k1",
+		Audience: merchantID,
+		Nonce:    nonce,
+		IssuedAt: nbf,
+	}, cc)
 	if err != nil {
-		return "", "", fmt.Errorf("issuing ClosedCheckoutMandate SD-JWT: %w", err)
+		return "", "", fmt.Errorf("delegating CheckoutMandate chain: %w", err)
 	}
 
-	cp, err := mandate.NewClosedPaymentMandateBuilder().
-		MandateID("mnd_closed_pay_001").
-		MerchantID(merchantID).
-		CheckoutMandateHash(vdc.DigestToken(closedCheckout)).
-		OpenPaymentMandateHash(vdc.DigestToken(openPayment)).
-		Amount(mandate.Money{AmountMinor: 19900, Currency: "USD"}).
-		Instrument(mandate.PaymentInstrument{
-			ID:      "card_visa_4242",
-			Type:    "tokenized_card",
-			Network: "visa",
-			Last4:   "4242",
-		}).
-		PayerID("usr_alice_01").
+	cp, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(checkoutHash).
+		Payee(mandate.Merchant{ID: merchantID, Name: "Merchant Example"}).
+		PaymentAmount(mandate.Amount{Amount: 19900, Currency: "USD"}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card"}).
 		IssuedAt(nbf).
-		NotBefore(nbf).
 		ExpiresAt(exp).
 		Build()
 	if err != nil {
-		return "", "", fmt.Errorf("building ClosedPaymentMandate: %w", err)
+		return "", "", fmt.Errorf("building PaymentMandate: %w", err)
 	}
-	closedPayment, err := vdc.IssueClosedPaymentMandate(agentPriv, cp, vdc.MandateIssueOptions{
-		KeyID:      "agent-ed-k1",
-		JTI:        "jti_closed_pay_001",
-		IncludeJWK: true,
-	})
+	closedPayment, err := vdc.DelegateMandate(openPayment, agentPriv, vdc.DelegateHopOptions{
+		KeyID:    "agent-ed-k1",
+		Audience: merchantID,
+		Nonce:    nonce,
+		IssuedAt: nbf,
+	}, cp)
 	if err != nil {
-		return "", "", fmt.Errorf("issuing ClosedPaymentMandate SD-JWT: %w", err)
+		return "", "", fmt.Errorf("delegating PaymentMandate chain: %w", err)
 	}
 
 	return closedCheckout, closedPayment, nil
@@ -388,15 +347,14 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Printf(
-		"AP2 v0.2 Autonomous Flow Verified: mode=%s merchant=%s checkout=%s amount=%d %s cnf=%s order=%s txn=%s status=%s\n",
+		"AP2 v0.2 Autonomous Flow Verified: mode=%s checkout=%s amount=%d %s depth=%d order=%s payment=%s status=%s\n",
 		res.Summary.Mode,
-		res.Summary.MerchantID,
-		res.Summary.CheckoutID,
-		res.Summary.Amount.AmountMinor,
-		res.Summary.Amount.Currency,
-		res.Summary.AgentKeyThumbprint,
+		res.Summary.Checkout.Checkout.ID,
+		res.Summary.Payment.ClosedMandate.PaymentAmount.Amount,
+		res.Summary.Payment.ClosedMandate.PaymentAmount.Currency,
+		res.Summary.Checkout.ChainDepth,
 		res.CheckoutReceipt.OrderID,
-		res.PaymentReceipt.TransactionID,
+		res.PaymentReceipt.PaymentID,
 		res.PaymentReceipt.Status,
 	)
 }

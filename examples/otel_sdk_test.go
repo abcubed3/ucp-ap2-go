@@ -71,42 +71,66 @@ func TestAP2ObserverSpansAndMetrics(t *testing.T) {
 	}
 
 	now := time.Unix(1750000000, 0)
-	payload := []byte(`{"currency":"USD","id":"chk_otel_1","total":{"amount_minor":2500,"currency":"USD"}}`)
-	sum := sha256.Sum256(payload)
+	iat := now.Unix()
+	exp := now.Add(15 * time.Minute).Unix()
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+	payload := []byte(`{"currency":"USD","id":"chk_otel_1","totals":[{"amount":2500,"type":"total"}]}`)
+	chkJWT, _, err := vdc.SignCheckoutJWT(merchPriv, payload, vdc.CheckoutJWTConfig{KeyID: "m1"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT: %v", err)
+	}
+	sum := sha256.Sum256([]byte(chkJWT))
 	checkoutHash := base64.RawURLEncoding.EncodeToString(sum[:])
 
-	cc, err := mandate.NewClosedCheckoutMandateBuilder().
-		MandateID("mnd_cc_otel").
-		CheckoutID("chk_otel_1").
-		MerchantID("merchant.example.com").
+	cm, err := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(chkJWT).
 		CheckoutHash(checkoutHash).
-		Total(mandate.Money{AmountMinor: 2500, Currency: "USD"}).
-		IssuedAt(now.Unix()).
-		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		IssuedAt(iat).
+		ExpiresAt(exp).
 		Build()
 	if err != nil {
-		t.Fatalf("Build(cc): %v", err)
+		t.Fatalf("Build(cm): %v", err)
 	}
-	ccToken, err := vdc.IssueClosedCheckoutMandate(userPriv, cc, vdc.MandateIssueOptions{})
+	ccToken, err := vdc.IssueDirectCheckoutMandate(userPriv, cm, vdc.MandateIssueOptions{
+		JTI: "mnd_cc_otel",
+		CNF: userJWK,
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "merchant.example.com",
+			Nonce:        "chk_otel_1",
+			IssuedAt:     iat,
+		},
+	})
 	if err != nil {
-		t.Fatalf("IssueClosedCheckoutMandate(cc): %v", err)
+		t.Fatalf("IssueDirectCheckoutMandate: %v", err)
 	}
 
-	cp, err := mandate.NewClosedPaymentMandateBuilder().
-		MandateID("mnd_cp_otel").
-		MerchantID("merchant.example.com").
-		CheckoutMandateHash(vdc.DigestToken(ccToken)).
-		Amount(mandate.Money{AmountMinor: 2500, Currency: "USD"}).
-		Instrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
-		IssuedAt(now.Unix()).
-		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(checkoutHash).
+		Payee(mandate.Merchant{ID: "merchant.example.com", Name: "merchant.example.com"}).
+		PaymentAmount(mandate.Amount{Amount: 2500, Currency: "USD"}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+		IssuedAt(iat).
+		ExpiresAt(exp).
 		Build()
 	if err != nil {
-		t.Fatalf("Build(cp): %v", err)
+		t.Fatalf("Build(pm): %v", err)
 	}
-	cpToken, err := vdc.IssueClosedPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{})
+	cpToken, err := vdc.IssueDirectPaymentMandate(userPriv, pm, vdc.MandateIssueOptions{
+		JTI: "mnd_cp_otel",
+		CNF: userJWK,
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "merchant.example.com",
+			Nonce:        "chk_otel_1",
+			IssuedAt:     iat,
+		},
+	})
 	if err != nil {
-		t.Fatalf("IssueClosedPaymentMandate(cp): %v", err)
+		t.Fatalf("IssueDirectPaymentMandate: %v", err)
 	}
 
 	tick := 0
@@ -115,29 +139,33 @@ func TestAP2ObserverSpansAndMetrics(t *testing.T) {
 		return now.Add(time.Duration(tick) * 25 * time.Millisecond)
 	}
 
-	if _, err := verify.VerifyDirectContext(t.Context(), verify.DirectInput{
-		ClosedCheckoutVDC:  ccToken,
-		ClosedPaymentVDC:   cpToken,
-		CheckoutPayload:    payload,
-		UserPublicKey:      userJWK,
-		ExpectedMerchantID: "merchant.example.com",
-	}, verify.VerifyOptions{
-		Clock:    clock,
-		Observer: obs,
+	if _, err := verify.VerifyDirectContext(t.Context(), verify.DirectV2Input{
+		CheckoutMandateToken: ccToken,
+		PaymentMandateToken:  cpToken,
+	}, verify.ChainVerifyOptions{
+		RootKey:           &userPriv.PublicKey,
+		MerchantPublicKey: &merchPriv.PublicKey,
+		CheckoutPayload:   payload,
+		ExpectedAudience:  "merchant.example.com",
+		ExpectedNonce:     "chk_otel_1",
+		Clock:             clock,
+		Observer:          obs,
 	}); err != nil {
 		t.Fatalf("VerifyDirectContext(valid) failed: %v", err)
 	}
 
 	// Trigger a deterministic failure (tampered checkout payload).
-	if _, err := verify.VerifyDirectContext(t.Context(), verify.DirectInput{
-		ClosedCheckoutVDC:  ccToken,
-		ClosedPaymentVDC:   cpToken,
-		CheckoutPayload:    []byte(`{"currency":"USD","id":"chk_otel_1","total":{"amount_minor":9999,"currency":"USD"}}`),
-		UserPublicKey:      userJWK,
-		ExpectedMerchantID: "merchant.example.com",
-	}, verify.VerifyOptions{
-		Clock:    clock,
-		Observer: obs,
+	if _, err := verify.VerifyDirectContext(t.Context(), verify.DirectV2Input{
+		CheckoutMandateToken: ccToken,
+		PaymentMandateToken:  cpToken,
+	}, verify.ChainVerifyOptions{
+		RootKey:           &userPriv.PublicKey,
+		MerchantPublicKey: &merchPriv.PublicKey,
+		CheckoutPayload:   []byte(`{"currency":"USD","id":"chk_otel_1","totals":[{"amount":9999,"type":"total"}]}`),
+		ExpectedAudience:  "merchant.example.com",
+		ExpectedNonce:     "chk_otel_1",
+		Clock:             clock,
+		Observer:          obs,
 	}); !errors.Is(err, verify.ErrCheckoutDigestMismatch) {
 		t.Fatalf("VerifyDirectContext(tampered) = %v, want ErrCheckoutDigestMismatch", err)
 	}
@@ -277,6 +305,11 @@ func TestUCPHookSpansAndMetrics(t *testing.T) {
 				schema.AP2MandateExtensionID: {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
 			},
 		},
+		Keys: []discovery.SigningKey{{
+			Kty: "EC", Crv: "P-256", Kid: "agent-otel-k1", Use: "sig",
+			X: "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+			Y: "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+		}},
 	}
 	if _, err := negotiate.IntersectContext(
 		t.Context(),
@@ -571,7 +604,7 @@ func TestTraceHierarchyAgentProxyMerchantAP2VerifyWebhook(t *testing.T) {
 				ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 					return userJWK, runner.AP2PublicJWK(), nil
 				},
-				VerifyOptions: verify.VerifyOptions{
+				VerifyOptions: verify.ChainVerifyOptions{
 					Observer: ap2Obs,
 				},
 				Telemetry: ucpHook,
@@ -636,7 +669,7 @@ func TestTraceHierarchyAgentProxyMerchantAP2VerifyWebhook(t *testing.T) {
 				Issuer:             "did:web:buyer.example",
 				Subject:            "agent:otel-hierarchy",
 				PayerID:            "usr_alice_01",
-				MaxAmount:          mandate.Money{AmountMinor: 25000, Currency: "USD"},
+				MaxAmount:          mandate.Amount{Amount: 25000, Currency: "USD"},
 				AllowedMerchants:   []string{mSrv.MerchantID()},
 				AllowedSKUs:        []string{"COF-ESP-001", "sku_espresso"},
 				AllowedInstruments: []string{"tokenized_card", "card_visa_4242"},
