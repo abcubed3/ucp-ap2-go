@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"crypto"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -26,8 +25,6 @@ const (
 	DefaultSDJWTTyp = "vc+sd-jwt"
 	// KeyBindingJWTTyp is the mandatory JOSE typ header for RFC 9901 Key Binding JWTs.
 	KeyBindingJWTTyp = "kb+jwt"
-	// HashAlgSHA256 is the supported RFC 9901 _sd_alg identifier.
-	HashAlgSHA256 = "sha-256"
 	// DefaultMaxKeyBindingAge is the default maximum freshness window for kb+jwt iat timestamps.
 	DefaultMaxKeyBindingAge = 5 * time.Minute
 )
@@ -37,8 +34,54 @@ type IssueOptions struct {
 	Type                string
 	KeyID               string
 	IncludeJWK          bool
+	SDAlg               string
+	DecoyCount          int
 	SelectivelyDisclose []string
+	DisclosureSpec      *DisclosureSpec
 	CNF                 *JWK
+}
+
+// IssueOption mutates [IssueOptions] for fluent SD-JWT configuration.
+type IssueOption func(*IssueOptions)
+
+// WithSDAlg configures `_sd_alg` ("sha-256", "sha-384", or "sha-512").
+func WithSDAlg(alg string) IssueOption {
+	return func(o *IssueOptions) {
+		o.SDAlg = alg
+	}
+}
+
+// WithDecoyCount injects n cryptographically random decoy digests into `_sd`.
+func WithDecoyCount(n int) IssueOption {
+	return func(o *IssueOptions) {
+		o.DecoyCount = n
+	}
+}
+
+// WithDisclosureSpec attaches a recursive [DisclosureSpec] tree for nested
+// objects and array element disclosures.
+func WithDisclosureSpec(spec *DisclosureSpec) IssueOption {
+	return func(o *IssueOptions) {
+		o.DisclosureSpec = spec
+	}
+}
+
+// WithSelectivelyDisclose marks top-level claim names as selectively disclosable.
+func WithSelectivelyDisclose(claims ...string) IssueOption {
+	return func(o *IssueOptions) {
+		o.SelectivelyDisclose = append(o.SelectivelyDisclose, claims...)
+	}
+}
+
+// NewIssueOptions builds an [IssueOptions] from functional [IssueOption] values.
+func NewIssueOptions(opts ...IssueOption) IssueOptions {
+	var cfg IssueOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
 }
 
 // KeyBindingOptions configures RFC 9901 Key Binding JWT attachment.
@@ -57,11 +100,14 @@ type MandateIssueOptions struct {
 	Type                string
 	KeyID               string
 	IncludeJWK          bool
+	SDAlg               string
+	DecoyCount          int
 	JTI                 string
 	Issuer              string
 	Subject             string
 	Audience            string
 	SelectivelyDisclose []string
+	DisclosureSpec      *DisclosureSpec
 	CNF                 *JWK
 	KeyBinding          *KeyBindingOptions
 }
@@ -83,12 +129,16 @@ type VerifySDJWTOptions struct {
 	RequiredClaims   []string
 	ExpectedAudience string
 	ExpectedNonce    string
+	// StrictSaltEntropy requires every disclosure salt to carry >= 16 bytes
+	// (>= 22 base64url characters) per RFC 9901 Section 4.2.1.
+	StrictSaltEntropy bool
 }
 
 // ParsedSDJWT holds the verified claims, disclosures, holder cnf key, and KB-JWT metadata.
 type ParsedSDJWT struct {
 	Header            JWSHeader
 	IssuerKey         *JWK
+	SDAlg             string
 	Claims            map[string]any
 	DisclosedClaims   map[string]any
 	UnresolvedDigests int
@@ -133,8 +183,34 @@ func IssueSDJWT(signer crypto.Signer, claims map[string]any, opts IssueOptions) 
 	if signer == nil {
 		return "", fmt.Errorf("%w: nil signer", ErrSignatureInvalid)
 	}
+	sdAlg := opts.SDAlg
+	if sdAlg == "" {
+		sdAlg = HashAlgSHA256
+	}
+	if !SupportedSDAlg(sdAlg) {
+		return "", fmt.Errorf("%w: unsupported _sd_alg %q", ErrDisclosureTampered, sdAlg)
+	}
+	if opts.DecoyCount < 0 || opts.DecoyCount > MaxDecoyDigests {
+		return "", fmt.Errorf("%w: decoy count %d out of range [0, %d]", ErrDisclosureTampered, opts.DecoyCount, MaxDecoyDigests)
+	}
+	for _, claimName := range opts.SelectivelyDisclose {
+		if isDisallowedDisclosureClaim(claimName) {
+			return "", fmt.Errorf("%w: cannot selectively disclose reserved claim %q", ErrDisclosureTampered, claimName)
+		}
+	}
+
 	payload := make(map[string]any, len(claims)+4)
 	maps.Copy(payload, claims)
+
+	if opts.DisclosureSpec != nil {
+		// Normalize typed Go structs/slices into generic JSON map/slice trees
+		// so recursive DisclosureSpec traversal handles arbitrary nesting.
+		norm, err := ClaimsMap(payload)
+		if err != nil {
+			return "", err
+		}
+		payload = norm
+	}
 
 	if opts.CNF != nil {
 		if _, err := opts.CNF.PublicKey(); err != nil {
@@ -143,38 +219,41 @@ func IssueSDJWT(signer crypto.Signer, claims map[string]any, opts IssueOptions) 
 		payload["cnf"] = map[string]any{"jwk": opts.CNF}
 	}
 
-	var disclosures []string
-	var digests []string
-	for _, claimName := range opts.SelectivelyDisclose {
-		if isDisallowedDisclosureClaim(claimName) {
-			return "", fmt.Errorf("%w: cannot selectively disclose reserved claim %q", ErrDisclosureTampered, claimName)
+	var spec *DisclosureSpec
+	if opts.DisclosureSpec != nil || len(opts.SelectivelyDisclose) > 0 {
+		merged := &DisclosureSpec{}
+		if opts.DisclosureSpec != nil {
+			*merged = *opts.DisclosureSpec
 		}
-		val, exists := payload[claimName]
-		if !exists {
-			continue
-		}
-		salt := make([]byte, 16)
-		if _, err := rand.Read(salt); err != nil {
-			return "", fmt.Errorf("generating disclosure salt: %w", err)
-		}
-		saltStr := base64.RawURLEncoding.EncodeToString(salt)
-		discRaw, err := json.Marshal([]any{saltStr, claimName, val})
-		if err != nil {
-			return "", fmt.Errorf("encoding disclosure for %q: %w", claimName, err)
-		}
-		encDisc := base64.RawURLEncoding.EncodeToString(discRaw)
-		sum := sha256.Sum256([]byte(encDisc))
-		digest := base64.RawURLEncoding.EncodeToString(sum[:])
-
-		disclosures = append(disclosures, encDisc)
-		digests = append(digests, digest)
-		delete(payload, claimName)
+		merged.SDKeys = append(slices.Clone(merged.SDKeys), opts.SelectivelyDisclose...)
+		spec = merged
 	}
 
-	if len(disclosures) > 0 {
+	emitter := &sdEmitter{sdAlg: sdAlg}
+	if spec != nil {
+		transformed, err := emitter.applyToObject(payload, spec, 0)
+		if err != nil {
+			return "", err
+		}
+		payload = transformed
+	}
+
+	if opts.DecoyCount > 0 {
+		decoys, err := generateDecoyDigests(sdAlg, opts.DecoyCount)
+		if err != nil {
+			return "", err
+		}
+		var digests []string
+		if existing, ok := payload["_sd"].([]string); ok {
+			digests = existing
+		}
+		digests = append(digests, decoys...)
 		slices.Sort(digests)
-		payload["_sd_alg"] = HashAlgSHA256
 		payload["_sd"] = digests
+	}
+
+	if len(emitter.disclosures) > 0 || opts.DecoyCount > 0 {
+		payload["_sd_alg"] = sdAlg
 	}
 
 	rawPayload, err := json.Marshal(payload)
@@ -210,42 +289,27 @@ func IssueSDJWT(signer crypto.Signer, claims map[string]any, opts IssueOptions) 
 	var sb strings.Builder
 	sb.WriteString(issuerJWT)
 	sb.WriteByte('~')
-	for _, d := range disclosures {
+	for _, d := range emitter.disclosures {
 		sb.WriteString(d)
 		sb.WriteByte('~')
 	}
 	return sb.String(), nil
 }
 
-// SelectDisclosures returns a derived SD-JWT presentation retaining only disclosures
-// whose claim names are listed in keepClaims (removing any prior KB-JWT).
+// SelectDisclosures returns a derived SD-JWT presentation retaining only top-level
+// disclosures whose claim names are listed in keepClaims (removing any prior KB-JWT).
 func SelectDisclosures(sdJWT string, keepClaims ...string) (string, error) {
-	parts := strings.Split(sdJWT, "~")
-	if len(parts) < 2 || parts[0] == "" {
-		return "", fmt.Errorf("%w: invalid SD-JWT structure", ErrDisclosureTampered)
-	}
 	keepSet := make(map[string]struct{}, len(keepClaims))
 	for _, k := range keepClaims {
 		keepSet[k] = struct{}{}
 	}
-
-	var sb strings.Builder
-	sb.WriteString(parts[0])
-	sb.WriteByte('~')
-	for _, d := range parts[1 : len(parts)-1] {
-		if d == "" {
-			return "", fmt.Errorf("%w: empty disclosure segment", ErrDisclosureTampered)
+	return SelectDisclosuresTree(sdJWT, func(node DisclosureNode) bool {
+		if len(node.Path) == 0 && !node.IsArray {
+			_, keep := keepSet[node.Name]
+			return keep
 		}
-		_, claimName, _, err := decodeDisclosure(d)
-		if err != nil {
-			return "", err
-		}
-		if _, keep := keepSet[claimName]; keep {
-			sb.WriteString(d)
-			sb.WriteByte('~')
-		}
-	}
-	return sb.String(), nil
+		return true
+	})
 }
 
 // AttachKeyBinding appends an RFC 9901 Key Binding JWT (`typ: "kb+jwt"`) bound via
@@ -267,6 +331,15 @@ func AttachKeyBinding(sdJWT string, holderSigner crypto.Signer, opts KeyBindingO
 		}
 	}
 
+	sdAlg, err := extractSDAlgFromCompactJWT(parts[0])
+	if err != nil {
+		return "", err
+	}
+	sdHash, err := DigestTokenWithAlg(sdAlg, sdJWT)
+	if err != nil {
+		return "", err
+	}
+
 	iat := opts.IssuedAt
 	if iat == 0 {
 		iat = time.Now().Unix()
@@ -274,7 +347,7 @@ func AttachKeyBinding(sdJWT string, holderSigner crypto.Signer, opts KeyBindingO
 
 	kbClaims := map[string]any{
 		"iat":     iat,
-		"sd_hash": DigestToken(sdJWT),
+		"sd_hash": sdHash,
 	}
 	if opts.Audience != "" {
 		kbClaims["aud"] = opts.Audience
@@ -300,6 +373,29 @@ func AttachKeyBinding(sdJWT string, holderSigner crypto.Signer, opts KeyBindingO
 		return "", err
 	}
 	return sdJWT + kbJWT, nil
+}
+
+func extractSDAlgFromCompactJWT(compactJWT string) (string, error) {
+	jwtParts := strings.Split(compactJWT, ".")
+	if len(jwtParts) != 3 {
+		return "", fmt.Errorf("%w: malformed issuer JWT", ErrSignatureInvalid)
+	}
+	payloadBytes, err := decodeStrictBase64URL(jwtParts[1])
+	if err != nil {
+		return "", fmt.Errorf("%w: decoding issuer JWT payload: %w", ErrSignatureInvalid, err)
+	}
+	claims, err := decodeJSONMap(payloadBytes)
+	if err != nil {
+		return "", fmt.Errorf("%w: decoding issuer JWT claims: %w", ErrSignatureInvalid, err)
+	}
+	if rawAlg, hasAlg := claims["_sd_alg"]; hasAlg {
+		algStr, ok := rawAlg.(string)
+		if !ok || !SupportedSDAlg(algStr) {
+			return "", fmt.Errorf("%w: unsupported _sd_alg %v", ErrDisclosureTampered, rawAlg)
+		}
+		return algStr, nil
+	}
+	return HashAlgSHA256, nil
 }
 
 type mandateClaimMeta struct {
@@ -421,7 +517,10 @@ func issueMandateSDJWT(signer crypto.Signer, m any, meta mandateClaimMeta, opts 
 		Type:                opts.Type,
 		KeyID:               opts.KeyID,
 		IncludeJWK:          opts.IncludeJWK,
+		SDAlg:               opts.SDAlg,
+		DecoyCount:          opts.DecoyCount,
 		SelectivelyDisclose: opts.SelectivelyDisclose,
+		DisclosureSpec:      opts.DisclosureSpec,
 		CNF:                 cnf,
 	})
 	if err != nil {
@@ -468,7 +567,17 @@ func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, e
 		return nil, fmt.Errorf("%w: decoding JWT claims: %w", ErrSignatureInvalid, err)
 	}
 
-	disclosed, unresolvedCount, err := resolveDisclosures(claims, parts[1:len(parts)-1])
+	sdAlg := HashAlgSHA256
+	if rawAlg, hasAlg := claims["_sd_alg"]; hasAlg {
+		if s, ok := rawAlg.(string); ok && SupportedSDAlg(s) {
+			sdAlg = s
+		}
+	}
+
+	disclosed, unresolvedCount, err := resolveDisclosuresTree(claims, parts[1:len(parts)-1], resolveConfig{
+		strictSalt: opts.StrictSaltEntropy,
+		maxDepth:   MaxSDNestingDepth,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -501,6 +610,7 @@ func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, e
 	parsed := &ParsedSDJWT{
 		Header:            issuerJWS.Header,
 		IssuerKey:         issuerJWS.Key,
+		SDAlg:             sdAlg,
 		Claims:            claims,
 		DisclosedClaims:   disclosed,
 		UnresolvedDigests: unresolvedCount,
@@ -567,7 +677,10 @@ func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, e
 	if !ok || sdHash == "" {
 		return nil, fmt.Errorf("%w: missing kb+jwt sd_hash", ErrDisclosureTampered)
 	}
-	expectedSDHash := DigestToken(rawWithoutKB)
+	expectedSDHash, err := DigestTokenWithAlg(sdAlg, rawWithoutKB)
+	if err != nil {
+		return nil, err
+	}
 	if !hmac.Equal([]byte(sdHash), []byte(expectedSDHash)) {
 		return nil, fmt.Errorf("%w: kb+jwt sd_hash mismatch", ErrDisclosureTampered)
 	}
@@ -633,89 +746,6 @@ func decodeJSONMap(raw []byte) (map[string]any, error) {
 		return nil, fmt.Errorf("expected JSON object")
 	}
 	return m, nil
-}
-
-func resolveDisclosures(claims map[string]any, rawDisclosures []string) (map[string]any, int, error) {
-	sdSet := make(map[string]struct{})
-	if rawAlg, hasAlg := claims["_sd_alg"]; hasAlg {
-		algStr, ok := rawAlg.(string)
-		if !ok || algStr != HashAlgSHA256 {
-			return nil, 0, fmt.Errorf("%w: unsupported _sd_alg %v", ErrDisclosureTampered, rawAlg)
-		}
-		delete(claims, "_sd_alg")
-	}
-
-	if rawSD, hasSD := claims["_sd"]; hasSD {
-		arr, ok := rawSD.([]any)
-		if !ok {
-			return nil, 0, fmt.Errorf("%w: _sd must be an array", ErrDisclosureTampered)
-		}
-		for _, item := range arr {
-			d, ok := item.(string)
-			if !ok || d == "" {
-				return nil, 0, fmt.Errorf("%w: invalid _sd digest entry", ErrDisclosureTampered)
-			}
-			if _, dup := sdSet[d]; dup {
-				return nil, 0, fmt.Errorf("%w: duplicate digest in _sd", ErrDisclosureTampered)
-			}
-			sdSet[d] = struct{}{}
-		}
-		delete(claims, "_sd")
-	}
-
-	disclosed := make(map[string]any, len(rawDisclosures))
-	seenDigests := make(map[string]struct{}, len(rawDisclosures))
-	for _, enc := range rawDisclosures {
-		digest := DigestToken(enc)
-		if _, listed := sdSet[digest]; !listed {
-			return nil, 0, fmt.Errorf("%w: disclosure digest %q not found in _sd", ErrDisclosureTampered, digest)
-		}
-		if _, dup := seenDigests[digest]; dup {
-			return nil, 0, fmt.Errorf("%w: duplicate disclosure digest %q", ErrDisclosureTampered, digest)
-		}
-		seenDigests[digest] = struct{}{}
-
-		_, claimName, claimVal, err := decodeDisclosure(enc)
-		if err != nil {
-			return nil, 0, err
-		}
-		if _, exists := claims[claimName]; exists {
-			return nil, 0, fmt.Errorf("%w: disclosure overwrites existing claim %q", ErrDisclosureTampered, claimName)
-		}
-		claims[claimName] = claimVal
-		disclosed[claimName] = claimVal
-	}
-
-	unresolved := len(sdSet) - len(seenDigests)
-	return disclosed, unresolved, nil
-}
-
-func decodeDisclosure(enc string) (string, string, any, error) {
-	raw, err := decodeStrictBase64URL(enc)
-	if err != nil {
-		return "", "", nil, fmt.Errorf("%w: invalid base64url disclosure: %w", ErrDisclosureTampered, err)
-	}
-	if _, err := jcs.Canonicalize(raw); err != nil {
-		return "", "", nil, fmt.Errorf("%w: malformed disclosure JSON: %w", ErrDisclosureTampered, err)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var arr []any
-	if err := dec.Decode(&arr); err != nil {
-		return "", "", nil, fmt.Errorf("%w: decoding disclosure array: %w", ErrDisclosureTampered, err)
-	}
-	if len(arr) != 3 {
-		return "", "", nil, fmt.Errorf("%w: disclosure array must have 3 elements, got %d", ErrDisclosureTampered, len(arr))
-	}
-	salt, ok := arr[0].(string)
-	if !ok || salt == "" {
-		return "", "", nil, fmt.Errorf("%w: disclosure salt must be a non-empty string", ErrDisclosureTampered)
-	}
-	claimName, ok := arr[1].(string)
-	if !ok || isDisallowedDisclosureClaim(claimName) {
-		return "", "", nil, fmt.Errorf("%w: invalid disclosed claim name %v", ErrDisclosureTampered, arr[1])
-	}
-	return salt, claimName, arr[2], nil
 }
 
 // isDisallowedDisclosureClaim reports whether claimName is forbidden from

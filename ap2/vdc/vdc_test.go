@@ -484,6 +484,14 @@ func TestNewCachedPublicKeySigner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateKey(P256): %v", err)
 	}
+	p384Priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(P384): %v", err)
+	}
+	p521Priv, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(P521): %v", err)
+	}
 	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("ed25519.GenerateKey: %v", err)
@@ -495,6 +503,8 @@ func TestNewCachedPublicKeySigner(t *testing.T) {
 		wantAlg string
 	}{
 		{name: "P256", signer: p256Priv, wantAlg: vdc.AlgES256},
+		{name: "P384", signer: p384Priv, wantAlg: vdc.AlgES384},
+		{name: "P521", signer: p521Priv, wantAlg: vdc.AlgES512},
 		{name: "Ed25519", signer: edPriv, wantAlg: vdc.AlgEdDSA},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -543,13 +553,13 @@ func TestNewCachedPublicKeySigner(t *testing.T) {
 		})
 	}
 
-	// P-384 must fail eagerly at NewCachedPublicKeySigner construction.
-	p384Priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	// P-224 must fail eagerly at NewCachedPublicKeySigner construction.
+	p224Priv, err := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
 	if err != nil {
-		t.Fatalf("GenerateKey(P384): %v", err)
+		t.Fatalf("GenerateKey(P224): %v", err)
 	}
-	if _, err := vdc.NewCachedPublicKeySigner(p384Priv); !errors.Is(err, vdc.ErrAlgDisallowed) || !errors.Is(err, vdc.ErrInvalidJWK) {
-		t.Fatalf("P-384 signer error = %v, want ErrAlgDisallowed + ErrInvalidJWK", err)
+	if _, err := vdc.NewCachedPublicKeySigner(p224Priv); !errors.Is(err, vdc.ErrAlgDisallowed) || !errors.Is(err, vdc.ErrInvalidJWK) {
+		t.Fatalf("P-224 signer error = %v, want ErrAlgDisallowed + ErrInvalidJWK", err)
 	}
 
 	// Nil and typed-nil signers must return ErrSignatureInvalid without panicking.

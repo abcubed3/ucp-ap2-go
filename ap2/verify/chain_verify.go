@@ -1,0 +1,616 @@
+package verify
+
+import (
+	"context"
+	"crypto"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
+	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+)
+
+// ChainVerifyOptions configures AP2 v0.2 Direct and Autonomous `dSD-JWT` chain verification.
+type ChainVerifyOptions struct {
+	RootKey                      crypto.PublicKey
+	RootKeyProvider              vdc.KeyProvider
+	AllowEmbeddedJWK             bool
+	MerchantPublicKey            crypto.PublicKey
+	MerchantKeyProvider          vdc.KeyProvider
+	CheckoutJWTConfig            vdc.CheckoutJWTConfig
+	Registry                     *ConstraintRegistry
+	Clock                        func() time.Time
+	ClockSkew                    time.Duration
+	AllowedAlgs                  []string
+	SupportedCrit                []string
+	MaxHops                      int
+	MaxKeyBindingAge             time.Duration
+	AllowMissingExpiration       bool
+	AllowMissingExpectedAudNonce bool
+	StrictSaltEntropy            bool
+	AllowDPCRoot                 bool
+	Location                     *time.Location
+	ExpectedAudience             string
+	ExpectedNonce                string
+	CheckoutPayload              []byte
+	AllowMissingCheckoutPayload  bool
+	ExpectedCheckoutDigest       string
+	ExpectedTotal                *mandate.Amount
+	ExpectedTransactionID        string
+	ExpectedOpenCheckoutHash     string
+	Usage                        *MandateUsageContext
+	Observer                     telemetry.Observer
+}
+
+// VerifiedCheckoutChain holds the verified artifacts from a Checkout Mandate
+// (`mandate.checkout.1` or `mandate.checkout.open.1 -> ... -> mandate.checkout.1`) chain.
+type VerifiedCheckoutChain struct {
+	Mode                    string
+	ClosedMandate           *mandate.CheckoutMandate
+	OpenMandates            []*mandate.OpenCheckoutMandate
+	CheckoutPayload         []byte
+	Checkout                *CheckoutContext
+	ChainDepth              int
+	HashMode                string
+	SDAlg                   string
+	OpenCheckoutSDHash      string
+	ClosedCheckoutReference string
+	ParsedChain             *vdc.ParsedChain
+}
+
+// VerifiedPaymentChain holds the verified artifacts from a Payment Mandate
+// (`mandate.payment.1` or `mandate.payment.open.1 -> ... -> mandate.payment.1`) chain.
+type VerifiedPaymentChain struct {
+	Mode                   string
+	ClosedMandate          *mandate.PaymentMandate
+	OpenMandates           []*mandate.OpenPaymentMandate
+	ChainDepth             int
+	HashMode               string
+	SDAlg                  string
+	OpenPaymentSDHash      string
+	ClosedPaymentReference string
+	ParsedChain            *vdc.ParsedChain
+}
+
+// DirectV2Input pairs Direct-mode Checkout and Payment Mandate presentations.
+type DirectV2Input struct {
+	CheckoutMandateToken string
+	PaymentMandateToken  string
+}
+
+// AutonomousV2Input pairs Autonomous-mode Checkout and Payment `dSD-JWT` chains.
+type AutonomousV2Input struct {
+	CheckoutMandateChain string
+	PaymentMandateChain  string
+}
+
+// VerifiedChainSummary captures the combined verification output across
+// Checkout and Payment chains in AP2 v0.2 Direct or Autonomous flows.
+type VerifiedChainSummary struct {
+	Mode                    string
+	Checkout                *VerifiedCheckoutChain
+	Payment                 *VerifiedPaymentChain
+	CheckoutHash            string
+	OpenCheckoutSDHash      string
+	ClosedCheckoutReference string
+	ClosedPaymentReference  string
+	VerifiedAt              time.Time
+}
+
+// VerifyCheckoutMandateChain cryptographically verifies a 1-hop Direct or
+// multi-hop Autonomous `dSD-JWT` Checkout Mandate chain, enforces `vct` versions,
+// validates `checkout_jwt` binding, and evaluates every intermediate
+// OpenCheckoutMandate's constraints monotonically against the checkout payload.
+//
+//nolint:revive // Function name matches AP2 v0.2 verification API conventions.
+func VerifyCheckoutMandateChain(ctx context.Context, chainToken string, opts ChainVerifyOptions) (res *VerifiedCheckoutChain, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clk := opts.Clock
+	if clk == nil {
+		clk = time.Now
+	}
+	now := clk()
+	_, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
+	defer finishVerifySpan(endSpan, telemetry.ModeAutonomous, clk, now, &err)
+
+	parsed, err := vdc.VerifyChain(ctx, chainToken, buildVDCVerifyOpts(opts, now))
+	if err != nil {
+		return nil, mapVDCError(err)
+	}
+	if len(parsed.Hops) == 0 {
+		return nil, fmt.Errorf("%w: empty chain", ErrInvalidMandate)
+	}
+
+	startIdx := 0
+	if opts.AllowDPCRoot && len(parsed.Hops) > 1 {
+		if vct, _ := parsed.Hops[0].Claims["vct"].(string); vct == "com.emvco.dpc" {
+			startIdx = 1
+		}
+	}
+
+	openMandates := make([]*mandate.OpenCheckoutMandate, 0, max(0, len(parsed.Hops)-startIdx-1))
+	openSDHash := ""
+	for i := startIdx; i < len(parsed.Hops)-1; i++ {
+		payloadMap, err := selectSingleHopPayload(parsed.Hops[i])
+		if err != nil {
+			return nil, fmt.Errorf("hop %d: %w", i, err)
+		}
+		vct, _ := payloadMap["vct"].(string)
+		if vct != mandate.VCTOpenCheckoutMandate {
+			return nil, fmt.Errorf("%w: hop %d vct %q, want %q", ErrInvalidMandate, i, vct, mandate.VCTOpenCheckoutMandate)
+		}
+		var ocm mandate.OpenCheckoutMandate
+		if err := decodeMapViaJCS(payloadMap, &ocm); err != nil {
+			return nil, fmt.Errorf("%w: hop %d OpenCheckoutMandate: %w", ErrInvalidMandate, i, err)
+		}
+		if err := ocm.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: hop %d: %w", ErrInvalidMandate, i, err)
+		}
+		openMandates = append(openMandates, &ocm)
+		if i == startIdx {
+			openSDHash, err = vdc.DigestTokenWithAlg(parsed.Hops[i].SDAlg, parsed.Hops[i].SDJWTNoKB)
+			if err != nil {
+				return nil, fmt.Errorf("%w: computing open_checkout_sd_hash: %w", ErrDisclosureTampered, err)
+			}
+		}
+	}
+
+	termHop := parsed.TerminalHop
+	termMap, err := selectMandatePayloadByVCT(termHop, mandate.VCTCheckoutMandate)
+	if err != nil {
+		return nil, fmt.Errorf("terminal hop: %w", err)
+	}
+	var closed mandate.CheckoutMandate
+	if err := decodeMapViaJCS(termMap, &closed); err != nil {
+		return nil, fmt.Errorf("%w: terminal CheckoutMandate: %w", ErrInvalidMandate, err)
+	}
+	if err := closed.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: terminal: %w", ErrInvalidMandate, err)
+	}
+
+	// Verify checkout_hash == hash_by_sd_alg(checkout_jwt) and merchant signature/payload binding.
+	resolvedPayload, checkoutCtx, err := verifyCheckoutJWTAndBinding(ctx, &closed, termHop.SDAlg, opts, now)
+	if err != nil {
+		return nil, err
+	}
+
+	// Evaluate every OpenCheckoutMandate hop monotonically against CheckoutContext.
+	reg := opts.Registry
+	if reg == nil {
+		reg = DefaultConstraintRegistry()
+	}
+	for i, ocm := range openMandates {
+		if err := reg.EvaluateCheckout(ocm, checkoutCtx); err != nil {
+			return nil, fmt.Errorf("open checkout hop %d: %w", i, err)
+		}
+	}
+
+	closedRef, err := vdc.DigestTokenWithAlg(termHop.SDAlg, termHop.IssuerJWT)
+	if err != nil {
+		return nil, fmt.Errorf("%w: computing ClosedCheckoutReference: %w", ErrDisclosureTampered, err)
+	}
+
+	mode := telemetry.ModeDirect
+	if len(openMandates) > 0 {
+		mode = telemetry.ModeAutonomous
+	}
+
+	return &VerifiedCheckoutChain{
+		Mode:                    mode,
+		ClosedMandate:           &closed,
+		OpenMandates:            openMandates,
+		CheckoutPayload:         resolvedPayload,
+		Checkout:                checkoutCtx,
+		ChainDepth:              len(parsed.Hops),
+		HashMode:                parsed.HashMode,
+		SDAlg:                   termHop.SDAlg,
+		OpenCheckoutSDHash:      openSDHash,
+		ClosedCheckoutReference: closedRef,
+		ParsedChain:             parsed,
+	}, nil
+}
+
+// VerifyPaymentMandateChain cryptographically verifies a 1-hop Direct or
+// multi-hop Autonomous `dSD-JWT` Payment Mandate chain, enforces `vct` versions,
+// `transaction_id`, pre-set claim immutability, and evaluates every intermediate
+// OpenPaymentMandate's constraints monotonically against the terminal PaymentMandate.
+//
+//nolint:revive // Function name matches AP2 v0.2 verification API conventions.
+func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts ChainVerifyOptions) (res *VerifiedPaymentChain, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clk := opts.Clock
+	if clk == nil {
+		clk = time.Now
+	}
+	now := clk()
+	_, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
+	defer finishVerifySpan(endSpan, telemetry.ModeAutonomous, clk, now, &err)
+
+	parsed, err := vdc.VerifyChain(ctx, chainToken, buildVDCVerifyOpts(opts, now))
+	if err != nil {
+		return nil, mapVDCError(err)
+	}
+	if len(parsed.Hops) == 0 {
+		return nil, fmt.Errorf("%w: empty chain", ErrInvalidMandate)
+	}
+
+	startIdx := 0
+	if opts.AllowDPCRoot && len(parsed.Hops) > 1 {
+		if vct, _ := parsed.Hops[0].Claims["vct"].(string); vct == "com.emvco.dpc" {
+			startIdx = 1
+		}
+	}
+
+	openMandates := make([]*mandate.OpenPaymentMandate, 0, max(0, len(parsed.Hops)-startIdx-1))
+	openSDHash := ""
+	for i := startIdx; i < len(parsed.Hops)-1; i++ {
+		payloadMap, err := selectSingleHopPayload(parsed.Hops[i])
+		if err != nil {
+			return nil, fmt.Errorf("hop %d: %w", i, err)
+		}
+		vct, _ := payloadMap["vct"].(string)
+		if vct != mandate.VCTOpenPaymentMandate {
+			return nil, fmt.Errorf("%w: hop %d vct %q, want %q", ErrInvalidMandate, i, vct, mandate.VCTOpenPaymentMandate)
+		}
+		var opm mandate.OpenPaymentMandate
+		if err := decodeMapViaJCS(payloadMap, &opm); err != nil {
+			return nil, fmt.Errorf("%w: hop %d OpenPaymentMandate: %w", ErrInvalidMandate, i, err)
+		}
+		if err := opm.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: hop %d: %w", ErrInvalidMandate, i, err)
+		}
+		openMandates = append(openMandates, &opm)
+		if i == startIdx {
+			openSDHash, err = vdc.DigestTokenWithAlg(parsed.Hops[i].SDAlg, parsed.Hops[i].SDJWTNoKB)
+			if err != nil {
+				return nil, fmt.Errorf("%w: computing open_payment_sd_hash: %w", ErrDisclosureTampered, err)
+			}
+		}
+	}
+
+	termHop := parsed.TerminalHop
+	termMap, err := selectMandatePayloadByVCT(termHop, mandate.VCTPaymentMandate)
+	if err != nil {
+		return nil, fmt.Errorf("terminal hop: %w", err)
+	}
+	var closed mandate.PaymentMandate
+	if err := decodeMapViaJCS(termMap, &closed); err != nil {
+		return nil, fmt.Errorf("%w: terminal PaymentMandate: %w", ErrInvalidMandate, err)
+	}
+	if err := closed.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: terminal: %w", ErrInvalidMandate, err)
+	}
+
+	if opts.ExpectedTransactionID != "" && subtle.ConstantTimeCompare([]byte(closed.TransactionID), []byte(opts.ExpectedTransactionID)) != 1 {
+		return nil, fmt.Errorf("%w: payment.transaction_id %q != expected %q", ErrPaymentBindingMismatch, closed.TransactionID, opts.ExpectedTransactionID)
+	}
+
+	usage := opts.Usage
+	if usage == nil {
+		usage = &MandateUsageContext{
+			Now:      now,
+			Location: opts.Location,
+		}
+	} else {
+		cp := *usage
+		if cp.Now.IsZero() {
+			cp.Now = now
+		}
+		if cp.Location == nil {
+			cp.Location = opts.Location
+		}
+		usage = &cp
+	}
+
+	reg := opts.Registry
+	if reg == nil {
+		reg = DefaultConstraintRegistry()
+	}
+	for i, opm := range openMandates {
+		if err := reg.EvaluatePayment(opm, &closed, opts.ExpectedOpenCheckoutHash, usage); err != nil {
+			return nil, fmt.Errorf("open payment hop %d: %w", i, err)
+		}
+	}
+
+	closedRef, err := vdc.DigestTokenWithAlg(termHop.SDAlg, termHop.IssuerJWT)
+	if err != nil {
+		return nil, fmt.Errorf("%w: computing ClosedPaymentReference: %w", ErrDisclosureTampered, err)
+	}
+
+	mode := telemetry.ModeDirect
+	if len(openMandates) > 0 {
+		mode = telemetry.ModeAutonomous
+	}
+
+	return &VerifiedPaymentChain{
+		Mode:                   mode,
+		ClosedMandate:          &closed,
+		OpenMandates:           openMandates,
+		ChainDepth:             len(parsed.Hops),
+		HashMode:               parsed.HashMode,
+		SDAlg:                  termHop.SDAlg,
+		OpenPaymentSDHash:      openSDHash,
+		ClosedPaymentReference: closedRef,
+		ParsedChain:            parsed,
+	}, nil
+}
+
+// VerifyDirectV2Context verifies a Direct-mode CheckoutMandate + PaymentMandate
+// pair and enforces cross-mandate `transaction_id == checkout_hash` and
+// payee/amount alignment.
+//
+//nolint:revive // Function name matches AP2 v0.2 verification API conventions.
+func VerifyDirectV2Context(ctx context.Context, input DirectV2Input, opts ChainVerifyOptions) (summary *VerifiedChainSummary, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clk := opts.Clock
+	if clk == nil {
+		clk = time.Now
+	}
+	now := clk()
+	_, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeDirect)
+	defer finishVerifySpan(endSpan, telemetry.ModeDirect, clk, now, &err)
+
+	chkOpts := opts
+	chkOpts.Observer = nil
+	chkRes, err := VerifyCheckoutMandateChain(ctx, input.CheckoutMandateToken, chkOpts)
+	if err != nil {
+		return nil, err
+	}
+	if len(chkRes.OpenMandates) != 0 {
+		return nil, fmt.Errorf("%w: Direct flow checkout mandate must not contain open delegation hops", ErrInvalidMandate)
+	}
+
+	payOpts := opts
+	payOpts.Observer = nil
+	payOpts.ExpectedTransactionID = chkRes.ClosedMandate.CheckoutHash
+	payRes, err := VerifyPaymentMandateChain(ctx, input.PaymentMandateToken, payOpts)
+	if err != nil {
+		return nil, err
+	}
+	if len(payRes.OpenMandates) != 0 {
+		return nil, fmt.Errorf("%w: Direct flow payment mandate must not contain open delegation hops", ErrInvalidMandate)
+	}
+
+	if err := verifyCrossMandateTerms(chkRes, payRes); err != nil {
+		return nil, err
+	}
+
+	return &VerifiedChainSummary{
+		Mode:                    telemetry.ModeDirect,
+		Checkout:                chkRes,
+		Payment:                 payRes,
+		CheckoutHash:            chkRes.ClosedMandate.CheckoutHash,
+		ClosedCheckoutReference: chkRes.ClosedCheckoutReference,
+		ClosedPaymentReference:  payRes.ClosedPaymentReference,
+		VerifiedAt:              now,
+	}, nil
+}
+
+// VerifyAutonomousV2Context verifies an Autonomous-mode Checkout + Payment
+// `dSD-JWT` pair, enforcing `payment.transaction_id == checkout_hash`,
+// `payment.reference == open_checkout_sd_hash`, monotonic constraint narrowing
+// across all delegation hops, and cross-mandate payee/amount parity.
+//
+//nolint:revive // Function name matches AP2 v0.2 verification API conventions.
+func VerifyAutonomousV2Context(ctx context.Context, input AutonomousV2Input, opts ChainVerifyOptions) (summary *VerifiedChainSummary, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clk := opts.Clock
+	if clk == nil {
+		clk = time.Now
+	}
+	now := clk()
+	_, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
+	defer finishVerifySpan(endSpan, telemetry.ModeAutonomous, clk, now, &err)
+
+	chkOpts := opts
+	chkOpts.Observer = nil
+	chkRes, err := VerifyCheckoutMandateChain(ctx, input.CheckoutMandateChain, chkOpts)
+	if err != nil {
+		return nil, err
+	}
+	if len(chkRes.OpenMandates) == 0 {
+		return nil, fmt.Errorf("%w: Autonomous checkout chain requires at least one OpenCheckoutMandate hop", ErrInvalidMandate)
+	}
+
+	payOpts := opts
+	payOpts.Observer = nil
+	payOpts.ExpectedTransactionID = chkRes.ClosedMandate.CheckoutHash
+	payOpts.ExpectedOpenCheckoutHash = chkRes.OpenCheckoutSDHash
+	payRes, err := VerifyPaymentMandateChain(ctx, input.PaymentMandateChain, payOpts)
+	if err != nil {
+		return nil, err
+	}
+	if len(payRes.OpenMandates) == 0 {
+		return nil, fmt.Errorf("%w: Autonomous payment chain requires at least one OpenPaymentMandate hop", ErrInvalidMandate)
+	}
+
+	if err := verifyCrossMandateTerms(chkRes, payRes); err != nil {
+		return nil, err
+	}
+
+	return &VerifiedChainSummary{
+		Mode:                    telemetry.ModeAutonomous,
+		Checkout:                chkRes,
+		Payment:                 payRes,
+		CheckoutHash:            chkRes.ClosedMandate.CheckoutHash,
+		OpenCheckoutSDHash:      chkRes.OpenCheckoutSDHash,
+		ClosedCheckoutReference: chkRes.ClosedCheckoutReference,
+		ClosedPaymentReference:  payRes.ClosedPaymentReference,
+		VerifiedAt:              now,
+	}, nil
+}
+
+func buildVDCVerifyOpts(opts ChainVerifyOptions, now time.Time) vdc.VerifyChainOptions {
+	return vdc.VerifyChainOptions{
+		RootKey:                      opts.RootKey,
+		RootKeyProvider:              opts.RootKeyProvider,
+		AllowEmbeddedJWK:             opts.AllowEmbeddedJWK,
+		Now:                          now,
+		ClockSkew:                    opts.ClockSkew,
+		AllowedAlgs:                  opts.AllowedAlgs,
+		SupportedCrit:                opts.SupportedCrit,
+		ExpectedAudience:             opts.ExpectedAudience,
+		ExpectedNonce:                opts.ExpectedNonce,
+		AllowMissingExpectedAudNonce: opts.AllowMissingExpectedAudNonce,
+		RequireExpiration:            !opts.AllowMissingExpiration,
+		MaxKeyBindingAge:             opts.MaxKeyBindingAge,
+		MaxHops:                      opts.MaxHops,
+		StrictSaltEntropy:            opts.StrictSaltEntropy,
+	}
+}
+
+func verifyCheckoutJWTAndBinding(ctx context.Context, closed *mandate.CheckoutMandate, sdAlg string, opts ChainVerifyOptions, now time.Time) ([]byte, *CheckoutContext, error) {
+	actualHash, err := vdc.DigestTokenWithAlg(sdAlg, closed.CheckoutJWT)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", ErrDisclosureTampered, err)
+	}
+	if subtle.ConstantTimeCompare([]byte(actualHash), []byte(closed.CheckoutHash)) != 1 {
+		return nil, nil, fmt.Errorf("%w: checkout_hash %q != hash(%s)(checkout_jwt) %q", ErrCheckoutDigestMismatch, closed.CheckoutHash, sdAlg, actualHash)
+	}
+	if opts.ExpectedCheckoutDigest != "" && subtle.ConstantTimeCompare([]byte(closed.CheckoutHash), []byte(opts.ExpectedCheckoutDigest)) != 1 {
+		return nil, nil, fmt.Errorf("%w: checkout_hash %q != expected %q", ErrCheckoutDigestMismatch, closed.CheckoutHash, opts.ExpectedCheckoutDigest)
+	}
+
+	var jwtPayloadBytes []byte
+	merchPub := opts.MerchantPublicKey
+	if merchPub == nil && opts.MerchantKeyProvider != nil {
+		hdr, err := vdc.ParseUnverifiedJWSHeader(closed.CheckoutJWT)
+		if err != nil {
+			return nil, nil, mapVDCError(err)
+		}
+		merchPub, err = opts.MerchantKeyProvider.ResolveKey(ctx, hdr, now)
+		if err != nil {
+			return nil, nil, mapVDCError(err)
+		}
+	}
+
+	switch {
+	case merchPub != nil:
+		parsedJWT, err := vdc.VerifyCheckoutJWT(merchPub, closed.CheckoutJWT, closed.CheckoutHash, sdAlg, opts.CheckoutJWTConfig)
+		if err != nil {
+			return nil, nil, mapVDCError(err)
+		}
+		jwtPayloadBytes = parsedJWT.Payload
+	case len(opts.CheckoutPayload) == 0 && (opts.ExpectedCheckoutDigest == "" || opts.ExpectedTotal == nil) && !opts.AllowMissingCheckoutPayload:
+		return nil, nil, ErrMissingCheckoutBinding
+	default:
+		jwtPayloadBytes, err = decodeUnverifiedJWTPayload(closed.CheckoutJWT)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if len(opts.CheckoutPayload) > 0 {
+		canonSupplied, err := jcs.Canonicalize(opts.CheckoutPayload)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: supplied CheckoutPayload: %w", ErrCheckoutDigestMismatch, err)
+		}
+		canonJWT, err := jcs.Canonicalize(jwtPayloadBytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: checkout_jwt payload: %w", ErrCheckoutDigestMismatch, err)
+		}
+		if subtle.ConstantTimeCompare(canonSupplied, canonJWT) != 1 {
+			return nil, nil, fmt.Errorf("%w: supplied CheckoutPayload differs from checkout_jwt payload", ErrCheckoutDigestMismatch)
+		}
+	}
+
+	checkoutCtx, err := ExtractCheckoutContext(jwtPayloadBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	if opts.ExpectedTotal != nil && checkoutCtx.TotalAmount > 0 {
+		if checkoutCtx.TotalAmount != opts.ExpectedTotal.Amount || (checkoutCtx.Currency != "" && checkoutCtx.Currency != opts.ExpectedTotal.Currency) {
+			return nil, nil, fmt.Errorf("%w: checkout total mismatch", ErrCheckoutDigestMismatch)
+		}
+	}
+	return jwtPayloadBytes, checkoutCtx, nil
+}
+
+func verifyCrossMandateTerms(chk *VerifiedCheckoutChain, pay *VerifiedPaymentChain) error {
+	if subtle.ConstantTimeCompare([]byte(pay.ClosedMandate.TransactionID), []byte(chk.ClosedMandate.CheckoutHash)) != 1 {
+		return fmt.Errorf("%w: payment.transaction_id != checkout.checkout_hash", ErrPaymentBindingMismatch)
+	}
+	if chk.Checkout != nil {
+		if chk.Checkout.TotalAmount > 0 && pay.ClosedMandate.PaymentAmount.Amount != chk.Checkout.TotalAmount {
+			return fmt.Errorf("%w: payment_amount %d != checkout total %d", ErrPaymentBindingMismatch, pay.ClosedMandate.PaymentAmount.Amount, chk.Checkout.TotalAmount)
+		}
+		if chk.Checkout.Currency != "" && pay.ClosedMandate.PaymentAmount.Currency != chk.Checkout.Currency {
+			return fmt.Errorf("%w: payment currency %q != checkout currency %q", ErrPaymentBindingMismatch, pay.ClosedMandate.PaymentAmount.Currency, chk.Checkout.Currency)
+		}
+		if chk.Checkout.Merchant != nil && !MerchantMatches(pay.ClosedMandate.Payee, *chk.Checkout.Merchant) {
+			return fmt.Errorf("%w: payment payee %q != checkout merchant %q", ErrPaymentBindingMismatch, pay.ClosedMandate.Payee.Name, chk.Checkout.Merchant.Name)
+		}
+	}
+	return nil
+}
+
+func decodeUnverifiedJWTPayload(compactJWT string) ([]byte, error) {
+	parts := strings.Split(compactJWT, ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return nil, fmt.Errorf("%w: malformed checkout_jwt", ErrCheckoutDigestMismatch)
+	}
+	if strings.ContainsAny(parts[1], " \t\r\n=+/") {
+		return nil, fmt.Errorf("%w: invalid base64url in checkout_jwt payload", ErrCheckoutDigestMismatch)
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
+	if err != nil {
+		return nil, fmt.Errorf("%w: decoding checkout_jwt payload: %w", ErrCheckoutDigestMismatch, err)
+	}
+	if _, err := jcs.Canonicalize(raw); err != nil {
+		return nil, fmt.Errorf("%w: canonicalizing checkout_jwt payload: %w", ErrCheckoutDigestMismatch, err)
+	}
+	return raw, nil
+}
+
+func selectSingleHopPayload(hop vdc.ChainHop) (map[string]any, error) {
+	if len(hop.DelegateItems) == 1 {
+		return hop.DelegateItems[0], nil
+	}
+	if len(hop.DelegateItems) > 1 {
+		return nil, fmt.Errorf("%w: intermediate hop %d has %d delegate_payload entries, expected 1", ErrInvalidMandate, hop.Index, len(hop.DelegateItems))
+	}
+	return hop.Claims, nil
+}
+
+func selectMandatePayloadByVCT(hop vdc.ChainHop, wantVCT string) (map[string]any, error) {
+	if len(hop.DelegateItems) > 0 {
+		for _, item := range hop.DelegateItems {
+			if vct, _ := item["vct"].(string); vct == wantVCT {
+				return item, nil
+			}
+		}
+		return nil, fmt.Errorf("%w: delegate_payload missing vct %q", ErrInvalidMandate, wantVCT)
+	}
+	if vct, _ := hop.Claims["vct"].(string); vct != wantVCT {
+		return nil, fmt.Errorf("%w: vct %q, want %q", ErrInvalidMandate, vct, wantVCT)
+	}
+	return hop.Claims, nil
+}
+
+func decodeMapViaJCS(m map[string]any, dst any) error {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	if _, err := jcs.Canonicalize(raw); err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+var _ = errors.Is

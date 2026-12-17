@@ -4,8 +4,10 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -20,6 +22,8 @@ import (
 // Supported JWS algorithms.
 const (
 	AlgES256 = "ES256"
+	AlgES384 = "ES384"
+	AlgES512 = "ES512"
 	AlgEdDSA = "EdDSA"
 	AlgNone  = "none"
 )
@@ -43,13 +47,61 @@ var (
 	ErrMissingKeyBinding = errors.New("vdc: missing key binding jwt")
 )
 
+type ecdsaAlgParams struct {
+	curve    elliptic.Curve
+	hash     crypto.Hash
+	coordLen int
+	sum      func([]byte) []byte
+}
+
+func lookupECDSAAlg(alg string) (ecdsaAlgParams, bool) {
+	switch alg {
+	case AlgES256:
+		return ecdsaAlgParams{
+			curve:    elliptic.P256(),
+			hash:     crypto.SHA256,
+			coordLen: 32,
+			sum: func(b []byte) []byte {
+				d := sha256.Sum256(b)
+				return d[:]
+			},
+		}, true
+	case AlgES384:
+		return ecdsaAlgParams{
+			curve:    elliptic.P384(),
+			hash:     crypto.SHA384,
+			coordLen: 48,
+			sum: func(b []byte) []byte {
+				d := sha512.Sum384(b)
+				return d[:]
+			},
+		}, true
+	case AlgES512:
+		return ecdsaAlgParams{
+			curve:    elliptic.P521(),
+			hash:     crypto.SHA512,
+			coordLen: 66,
+			sum: func(b []byte) []byte {
+				d := sha512.Sum512(b)
+				return d[:]
+			},
+		}, true
+	default:
+		return ecdsaAlgParams{}, false
+	}
+}
+
 // JWSHeader models the JOSE protected header fields used by AP2 VDCs and receipts.
 type JWSHeader struct {
-	Alg  string   `json:"alg"`
-	Typ  string   `json:"typ,omitzero"`
-	Kid  string   `json:"kid,omitzero"`
-	Crit []string `json:"crit,omitzero"`
-	JWK  *JWK     `json:"jwk,omitzero"`
+	Alg     string   `json:"alg"`
+	Typ     string   `json:"typ,omitzero"`
+	Kid     string   `json:"kid,omitzero"`
+	Crit    []string `json:"crit,omitzero"`
+	JWK     *JWK     `json:"jwk,omitzero"`
+	X5U     string   `json:"x5u,omitzero"`
+	X5C     []string `json:"x5c,omitzero"`
+	X5T     string   `json:"x5t,omitzero"`
+	X5TS256 string   `json:"x5t#S256,omitzero"`
 }
 
 // JWSVerifyOptions configures signature and header verification.
@@ -72,9 +124,9 @@ type ParsedJWS struct {
 
 // CachedPublicKeySigner wraps a [crypto.Signer] (such as a Cloud KMS or HSM
 // signer), eagerly validating at construction that its public key is an
-// *ecdsa.PublicKey on P-256 or an ed25519.PublicKey and caching the public key
-// so subsequent [SignJWS] and [IssueSDJWT] calls never invoke signer.Public()
-// per signature.
+// *ecdsa.PublicKey on P-256/P-384/P-521 or an ed25519.PublicKey and caching the
+// public key so subsequent [SignJWS] and [IssueSDJWT] calls never invoke
+// signer.Public() per signature.
 type CachedPublicKeySigner struct {
 	signer crypto.Signer
 	pub    crypto.PublicKey
@@ -85,8 +137,8 @@ type CachedPublicKeySigner struct {
 var _ crypto.Signer = (*CachedPublicKeySigner)(nil)
 
 // NewCachedPublicKeySigner validates signer.Public() once (requiring ECDSA
-// P-256 or Ed25519) and returns a [CachedPublicKeySigner] that caches the key
-// for all future Public() and Sign() calls.
+// P-256/P-384/P-521 or Ed25519) and returns a [CachedPublicKeySigner] that
+// caches the key for all future Public() and Sign() calls.
 func NewCachedPublicKeySigner(signer crypto.Signer) (*CachedPublicKeySigner, error) {
 	if signer == nil {
 		return nil, fmt.Errorf("%w: nil signer", ErrSignatureInvalid)
@@ -131,8 +183,8 @@ func (s *CachedPublicKeySigner) Sign(rng io.Reader, digest []byte, opts crypto.S
 	return s.signer.Sign(rng, digest, opts)
 }
 
-// Algorithm returns the JWA signing algorithm ("ES256" or "EdDSA") for the
-// cached public key.
+// Algorithm returns the JWA signing algorithm ("ES256", "ES384", "ES512", or
+// "EdDSA") for the cached public key.
 func (s *CachedPublicKeySigner) Algorithm() string {
 	if s == nil {
 		return ""
@@ -145,12 +197,10 @@ func (s *CachedPublicKeySigner) JWK() *JWK {
 	if s == nil || s.jwk == nil {
 		return nil
 	}
-	cp := *s.jwk
-	cp.KeyOps = slices.Clone(s.jwk.KeyOps)
-	return &cp
+	return s.jwk.clone()
 }
 
-// SignJWS signs payload as an RFC 7515 compact JWS using ES256 or EdDSA.
+// SignJWS signs payload as an RFC 7515 compact JWS using ES256, ES384, ES512, or EdDSA.
 // If header.Alg is empty, it is inferred from signer.Public().
 func SignJWS(signer crypto.Signer, header JWSHeader, payload []byte) (string, error) {
 	encodedHeader, encodedPayload, sig, err := signRawJWS(signer, header, payload, false)
@@ -201,18 +251,17 @@ func signRawJWS(signer crypto.Signer, header JWSHeader, payload []byte, detached
 	signingInput := encodedHeader + "." + encodedPayload
 
 	var sig []byte
-	switch header.Alg {
-	case AlgES256:
-		digest := sha256.Sum256([]byte(signingInput))
-		derSig, err := signer.Sign(rand.Reader, digest[:], crypto.SHA256)
+	if spec, ok := lookupECDSAAlg(header.Alg); ok {
+		digest := spec.sum([]byte(signingInput))
+		derSig, err := signer.Sign(rand.Reader, digest, spec.hash)
 		if err != nil {
-			return "", "", nil, fmt.Errorf("signing ES256: %w", err)
+			return "", "", nil, fmt.Errorf("signing %s: %w", header.Alg, err)
 		}
-		sig, err = ES256DERToP1363(derSig)
+		sig, err = ECDSADERToP1363(derSig, spec.coordLen)
 		if err != nil {
-			return "", "", nil, fmt.Errorf("transcoding ES256 signature: %w", err)
+			return "", "", nil, fmt.Errorf("transcoding %s signature: %w", header.Alg, err)
 		}
-	case AlgEdDSA:
+	} else if header.Alg == AlgEdDSA {
 		sig, err = signer.Sign(rand.Reader, []byte(signingInput), crypto.Hash(0))
 		if err != nil {
 			return "", "", nil, fmt.Errorf("signing EdDSA: %w", err)
@@ -220,7 +269,7 @@ func signRawJWS(signer crypto.Signer, header JWSHeader, payload []byte, detached
 		if len(sig) != ed25519.SignatureSize {
 			return "", "", nil, fmt.Errorf("%w: unexpected EdDSA signature length %d", ErrSignatureInvalid, len(sig))
 		}
-	default:
+	} else {
 		return "", "", nil, fmt.Errorf("%w: %q", ErrAlgDisallowed, header.Alg)
 	}
 
@@ -260,26 +309,8 @@ func VerifyDetachedJWS(pub crypto.PublicKey, token string, payload []byte, opts 
 }
 
 func verifySegments(pub crypto.PublicKey, encHdr, encPayload, encSig string, payload []byte, opts JWSVerifyOptions) (*ParsedJWS, error) {
-	hdrBytes, err := decodeStrictBase64URL(encHdr)
+	header, rawHeader, err := decodeAndValidateJWSHeader(encHdr, opts)
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid header base64url: %w", ErrSignatureInvalid, err)
-	}
-	// Canonicalize header first to reject duplicate JSON keys or malformed JSON.
-	if _, err := jcs.Canonicalize(hdrBytes); err != nil {
-		return nil, fmt.Errorf("%w: malformed header JSON: %w", ErrSignatureInvalid, err)
-	}
-
-	var rawHeader map[string]json.RawMessage
-	if err := json.Unmarshal(hdrBytes, &rawHeader); err != nil {
-		return nil, fmt.Errorf("%w: decoding header map: %w", ErrSignatureInvalid, err)
-	}
-
-	var header JWSHeader
-	if err := json.Unmarshal(hdrBytes, &header); err != nil {
-		return nil, fmt.Errorf("%w: decoding JWS header: %w", ErrSignatureInvalid, err)
-	}
-
-	if err := validateHeader(header, rawHeader, opts); err != nil {
 		return nil, err
 	}
 
@@ -306,27 +337,43 @@ func verifySegments(pub crypto.PublicKey, encHdr, encPayload, encSig string, pay
 		return nil, fmt.Errorf("%w: header alg %q does not match key alg %q", ErrAlgDisallowed, header.Alg, expectedAlg)
 	}
 
+	if len(header.X5C) > 0 {
+		certs, err := parseX5CEntries(header.X5C)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
+		}
+		if err := validateCertThumbprints(certs[0], header.X5T, header.X5TS256); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
+		}
+		certJWK, err := JWKFromPublicKey(certs[0].PublicKey)
+		if err != nil {
+			return nil, fmt.Errorf("%w: x5c[0] public key: %w", ErrSignatureInvalid, err)
+		}
+		if !certJWK.equalCoordinates(pubJWK) {
+			return nil, fmt.Errorf("%w: x5c[0] public key does not match verification key", ErrSignatureInvalid)
+		}
+	}
+
 	sigBytes, err := decodeStrictBase64URL(encSig)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid signature base64url: %w", ErrSignatureInvalid, err)
 	}
 
 	signingInput := encHdr + "." + encPayload
-	switch header.Alg {
-	case AlgES256:
+	if spec, ok := lookupECDSAAlg(header.Alg); ok {
 		ecPub, ok := verifyPub.(*ecdsa.PublicKey)
-		if !ok {
-			return nil, fmt.Errorf("%w: ES256 requires ECDSA P-256 key", ErrAlgDisallowed)
+		if !ok || ecPub.Curve != spec.curve {
+			return nil, fmt.Errorf("%w: %s requires matching ECDSA curve key", ErrAlgDisallowed, header.Alg)
 		}
-		derSig, err := ES256P1363ToDER(sigBytes)
+		derSig, err := ECDSAP1363ToDER(sigBytes, spec.coordLen)
 		if err != nil {
-			return nil, fmt.Errorf("%w: invalid ES256 signature encoding: %w", ErrSignatureInvalid, err)
+			return nil, fmt.Errorf("%w: invalid %s signature encoding: %w", ErrSignatureInvalid, header.Alg, err)
 		}
-		digest := sha256.Sum256([]byte(signingInput))
-		if !ecdsa.VerifyASN1(ecPub, digest[:], derSig) {
-			return nil, fmt.Errorf("%w: ES256 verification failed", ErrSignatureInvalid)
+		digest := spec.sum([]byte(signingInput))
+		if !ecdsa.VerifyASN1(ecPub, digest, derSig) {
+			return nil, fmt.Errorf("%w: %s verification failed", ErrSignatureInvalid, header.Alg)
 		}
-	case AlgEdDSA:
+	} else if header.Alg == AlgEdDSA {
 		edPub, ok := verifyPub.(ed25519.PublicKey)
 		if !ok {
 			return nil, fmt.Errorf("%w: EdDSA requires Ed25519 key", ErrAlgDisallowed)
@@ -337,7 +384,7 @@ func verifySegments(pub crypto.PublicKey, encHdr, encPayload, encSig string, pay
 		if !ed25519.Verify(edPub, []byte(signingInput), sigBytes) {
 			return nil, fmt.Errorf("%w: EdDSA verification failed", ErrSignatureInvalid)
 		}
-	default:
+	} else {
 		return nil, fmt.Errorf("%w: %q", ErrAlgDisallowed, header.Alg)
 	}
 
@@ -349,6 +396,63 @@ func verifySegments(pub crypto.PublicKey, encHdr, encPayload, encSig string, pay
 	}, nil
 }
 
+func decodeAndValidateJWSHeader(encHdr string, opts JWSVerifyOptions) (JWSHeader, map[string]json.RawMessage, error) {
+	hdrBytes, err := decodeStrictBase64URL(encHdr)
+	if err != nil {
+		return JWSHeader{}, nil, fmt.Errorf("%w: invalid header base64url: %w", ErrSignatureInvalid, err)
+	}
+	// Canonicalize header first to reject duplicate JSON keys or malformed JSON.
+	if _, err := jcs.Canonicalize(hdrBytes); err != nil {
+		return JWSHeader{}, nil, fmt.Errorf("%w: malformed header JSON: %w", ErrSignatureInvalid, err)
+	}
+
+	var rawHeader map[string]json.RawMessage
+	if err := json.Unmarshal(hdrBytes, &rawHeader); err != nil {
+		return JWSHeader{}, nil, fmt.Errorf("%w: decoding header map: %w", ErrSignatureInvalid, err)
+	}
+
+	var header JWSHeader
+	if err := json.Unmarshal(hdrBytes, &header); err != nil {
+		return JWSHeader{}, nil, fmt.Errorf("%w: decoding JWS header: %w", ErrSignatureInvalid, err)
+	}
+
+	if err := validateHeader(header, rawHeader, opts); err != nil {
+		return JWSHeader{}, nil, err
+	}
+	return header, rawHeader, nil
+}
+
+// ParseUnverifiedJWSHeader decodes and validates the structure of a compact JWS
+// protected header without verifying the signature. Callers must subsequently
+// verify the full token with [VerifyJWS].
+func ParseUnverifiedJWSHeader(token string) (JWSHeader, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[2] == "" {
+		return JWSHeader{}, fmt.Errorf("%w: compact JWS must have 3 dot-separated segments", ErrSignatureInvalid)
+	}
+	hdrBytes, err := decodeStrictBase64URL(parts[0])
+	if err != nil {
+		return JWSHeader{}, fmt.Errorf("%w: invalid header base64url: %w", ErrSignatureInvalid, err)
+	}
+	if _, err := jcs.Canonicalize(hdrBytes); err != nil {
+		return JWSHeader{}, fmt.Errorf("%w: malformed header JSON: %w", ErrSignatureInvalid, err)
+	}
+	var header JWSHeader
+	if err := json.Unmarshal(hdrBytes, &header); err != nil {
+		return JWSHeader{}, fmt.Errorf("%w: decoding JWS header: %w", ErrSignatureInvalid, err)
+	}
+	return header, nil
+}
+
+func isSupportedJWSAlg(alg string) bool {
+	switch alg {
+	case AlgES256, AlgES384, AlgES512, AlgEdDSA:
+		return true
+	default:
+		return false
+	}
+}
+
 func validateHeader(header JWSHeader, rawHeader map[string]json.RawMessage, opts JWSVerifyOptions) error {
 	if header.Alg == "" || strings.EqualFold(header.Alg, AlgNone) {
 		return fmt.Errorf("%w: alg %q is forbidden", ErrAlgDisallowed, header.Alg)
@@ -356,9 +460,9 @@ func validateHeader(header JWSHeader, rawHeader map[string]json.RawMessage, opts
 
 	allowed := opts.AllowedAlgs
 	if len(allowed) == 0 {
-		allowed = []string{AlgES256, AlgEdDSA}
+		allowed = []string{AlgES256, AlgES384, AlgES512, AlgEdDSA}
 	}
-	if !slices.Contains(allowed, header.Alg) || (header.Alg != AlgES256 && header.Alg != AlgEdDSA) {
+	if !slices.Contains(allowed, header.Alg) || !isSupportedJWSAlg(header.Alg) {
 		return fmt.Errorf("%w: alg %q is not permitted", ErrAlgDisallowed, header.Alg)
 	}
 
@@ -395,19 +499,52 @@ func decodeStrictBase64URLAllowEmpty(s string) ([]byte, error) {
 // ES256DERToP1363 transcodes a canonical ASN.1 DER ECDSA P-256 signature into a
 // fixed-width 64-byte IEEE P1363 (R || S) signature per RFC 7518 §3.4.
 func ES256DERToP1363(der []byte) ([]byte, error) {
-	if len(der) < 8 || len(der) > 72 || der[0] != 0x30 {
+	return ECDSADERToP1363(der, 32)
+}
+
+// ES256P1363ToDER transcodes a 64-byte IEEE P1363 (R || S) ECDSA P-256 signature
+// into canonical ASN.1 DER format.
+func ES256P1363ToDER(p1363 []byte) ([]byte, error) {
+	return ECDSAP1363ToDER(p1363, 32)
+}
+
+// ECDSADERToP1363 transcodes a canonical ASN.1 DER ECDSA signature into a
+// fixed-width 2*coordLen-byte IEEE P1363 (R || S) signature (32 for P-256,
+// 48 for P-384, 66 for P-521) per RFC 7518 §3.4.
+func ECDSADERToP1363(der []byte, coordLen int) ([]byte, error) {
+	if coordLen != 32 && coordLen != 48 && coordLen != 66 {
+		return nil, fmt.Errorf("%w: unsupported ECDSA coordinate length %d", ErrAlgDisallowed, coordLen)
+	}
+	if len(der) < 8 || der[0] != 0x30 {
 		return nil, fmt.Errorf("%w: invalid ASN.1 SEQUENCE header", ErrSignatureInvalid)
 	}
-	seqLen := int(der[1])
-	if seqLen&0x80 != 0 || 2+seqLen != len(der) {
+	var seqLen int
+	var content []byte
+	switch {
+	case der[1]&0x80 == 0:
+		seqLen = int(der[1])
+		content = der[2:]
+	case der[1] == 0x81:
+		if len(der) < 4 {
+			return nil, fmt.Errorf("%w: truncated ASN.1 SEQUENCE length", ErrSignatureInvalid)
+		}
+		seqLen = int(der[2])
+		if seqLen < 128 {
+			return nil, fmt.Errorf("%w: non-canonical ASN.1 long-form length %d", ErrSignatureInvalid, seqLen)
+		}
+		content = der[3:]
+	default:
+		return nil, fmt.Errorf("%w: unsupported ASN.1 SEQUENCE length encoding", ErrSignatureInvalid)
+	}
+	if seqLen != len(content) {
 		return nil, fmt.Errorf("%w: invalid ASN.1 SEQUENCE length", ErrSignatureInvalid)
 	}
 
-	r, rest, err := parseDERInt32(der[2:])
+	r, rest, err := parseDERIntN(content, coordLen)
 	if err != nil {
 		return nil, err
 	}
-	s, rest, err := parseDERInt32(rest)
+	s, rest, err := parseDERIntN(rest, coordLen)
 	if err != nil {
 		return nil, err
 	}
@@ -415,18 +552,18 @@ func ES256DERToP1363(der []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: trailing ASN.1 bytes", ErrSignatureInvalid)
 	}
 
-	out := make([]byte, 64)
-	copy(out[32-len(r):32], r)
-	copy(out[64-len(s):64], s)
+	out := make([]byte, 2*coordLen)
+	copy(out[coordLen-len(r):coordLen], r)
+	copy(out[2*coordLen-len(s):2*coordLen], s)
 	return out, nil
 }
 
-func parseDERInt32(in []byte) ([]byte, []byte, error) {
+func parseDERIntN(in []byte, coordLen int) ([]byte, []byte, error) {
 	if len(in) < 3 || in[0] != 0x02 {
 		return nil, nil, fmt.Errorf("%w: expected ASN.1 INTEGER", ErrSignatureInvalid)
 	}
 	n := int(in[1])
-	if n <= 0 || n > 33 || 2+n > len(in) {
+	if n <= 0 || n > coordLen+1 || 2+n > len(in) {
 		return nil, nil, fmt.Errorf("%w: invalid ASN.1 INTEGER length %d", ErrSignatureInvalid, n)
 	}
 	val := in[2 : 2+n]
@@ -439,39 +576,48 @@ func parseDERInt32(in []byte) ([]byte, []byte, error) {
 		}
 		val = val[1:]
 	}
-	if len(val) > 32 || isAllZero(val) {
-		return nil, nil, fmt.Errorf("%w: out-of-range P-256 signature scalar", ErrSignatureInvalid)
+	if len(val) > coordLen || isAllZero(val) {
+		return nil, nil, fmt.Errorf("%w: out-of-range ECDSA signature scalar", ErrSignatureInvalid)
 	}
 	return val, in[2+n:], nil
 }
 
-// ES256P1363ToDER transcodes a 64-byte IEEE P1363 (R || S) ECDSA P-256 signature
-// into canonical ASN.1 DER format.
-func ES256P1363ToDER(p1363 []byte) ([]byte, error) {
-	if len(p1363) != 64 {
-		return nil, fmt.Errorf("%w: expected 64-byte P1363 signature, got %d", ErrSignatureInvalid, len(p1363))
+// ECDSAP1363ToDER transcodes a 2*coordLen-byte IEEE P1363 (R || S) ECDSA
+// signature into canonical ASN.1 DER format.
+func ECDSAP1363ToDER(p1363 []byte, coordLen int) ([]byte, error) {
+	if coordLen != 32 && coordLen != 48 && coordLen != 66 {
+		return nil, fmt.Errorf("%w: unsupported ECDSA coordinate length %d", ErrAlgDisallowed, coordLen)
 	}
-	rEnc, err := encodeDERInt(p1363[:32])
+	if len(p1363) != 2*coordLen {
+		return nil, fmt.Errorf("%w: expected %d-byte P1363 signature, got %d", ErrSignatureInvalid, 2*coordLen, len(p1363))
+	}
+	rEnc, err := encodeDERIntN(p1363[:coordLen], coordLen)
 	if err != nil {
 		return nil, err
 	}
-	sEnc, err := encodeDERInt(p1363[32:])
+	sEnc, err := encodeDERIntN(p1363[coordLen:], coordLen)
 	if err != nil {
 		return nil, err
 	}
 
 	totalLen := len(rEnc) + len(sEnc)
-	if totalLen < 0 || totalLen > 127 {
+	var out []byte
+	switch {
+	case totalLen <= 127:
+		out = make([]byte, 0, 2+totalLen)
+		out = append(out, 0x30, byte(totalLen))
+	case totalLen <= 255:
+		out = make([]byte, 0, 3+totalLen)
+		out = append(out, 0x30, 0x81, byte(totalLen))
+	default:
 		return nil, fmt.Errorf("%w: invalid DER sequence length %d", ErrSignatureInvalid, totalLen)
 	}
-	out := make([]byte, 0, 2+totalLen)
-	out = append(out, 0x30, byte(totalLen))
 	out = append(out, rEnc...)
 	out = append(out, sEnc...)
 	return out, nil
 }
 
-func encodeDERInt(b []byte) ([]byte, error) {
+func encodeDERIntN(b []byte, coordLen int) ([]byte, error) {
 	i := 0
 	for i < len(b) && b[i] == 0x00 {
 		i++
@@ -485,11 +631,12 @@ func encodeDERInt(b []byte) ([]byte, error) {
 		pad = 1
 	}
 	n := pad + len(trimmed)
-	if n < 1 || n > 33 {
+	if n < 1 || n > coordLen+1 {
 		return nil, fmt.Errorf("%w: invalid DER integer length %d", ErrSignatureInvalid, n)
 	}
 	out := make([]byte, 2+n)
 	out[0] = 0x02
+	//nolint:gosec // n is bounded in [1, coordLen+1] <= 67 and fits safely in one byte.
 	out[1] = byte(n)
 	copy(out[2+pad:], trimmed)
 	return out, nil

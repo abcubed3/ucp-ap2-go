@@ -2103,9 +2103,9 @@ func TestWrapEnvelopeHandlerRawAP2AndNonAP2(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected WrapCheckoutService(nil) error")
 	}
-	p384Priv, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
-	if _, err := ap2bridge.WrapCheckoutService(&stubCheckoutService{}, ap2bridge.CheckoutMiddlewareConfig{MerchantSigner: p384Priv}); !errors.Is(err, vdc.ErrAlgDisallowed) {
-		t.Fatalf("WrapCheckoutService(P-384) = %v, want ErrAlgDisallowed", err)
+	p224Priv, _ := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
+	if _, err := ap2bridge.WrapCheckoutService(&stubCheckoutService{}, ap2bridge.CheckoutMiddlewareConfig{MerchantSigner: p224Priv}); !errors.Is(err, vdc.ErrAlgDisallowed) {
+		t.Fatalf("WrapCheckoutService(P-224) = %v, want ErrAlgDisallowed", err)
 	}
 }
 

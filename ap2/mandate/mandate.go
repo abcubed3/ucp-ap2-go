@@ -1,164 +1,120 @@
-// Package mandate defines AP2 v0.2 Open and Closed Checkout and Payment
-// Mandate domain types, integer minor-unit Money values, Constraints, and
-// fluent builders.
 package mandate
 
 import (
-	"errors"
+	"encoding/json"
 	"fmt"
-	"slices"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
 )
 
-// Mandate type identifiers carried in AP2 v0.2 mandate payloads.
-const (
-	TypeOpenCheckout   = "open_checkout"
-	TypeClosedCheckout = "closed_checkout"
-	TypeOpenPayment    = "open_payment"
-	TypeClosedPayment  = "closed_payment"
-)
-
-// ErrInvalidMandate indicates a mandate, money, or constraint validation failure.
-var ErrInvalidMandate = errors.New("mandate: invalid mandate")
-
-// Money represents a monetary amount in integer minor units (for example, cents)
-// paired with an ISO 4217 uppercase 3-letter currency code.
-type Money struct {
-	AmountMinor int64  `json:"amount_minor"`
-	Currency    string `json:"currency"`
+// CheckoutMandate represents the canonical AP2 v0.2 Closed Checkout Mandate
+// (`vct: "mandate.checkout.1"`).
+type CheckoutMandate struct {
+	VCT          string `json:"vct"`
+	CheckoutJWT  string `json:"checkout_jwt"`
+	CheckoutHash string `json:"checkout_hash"`
+	IAT          int64  `json:"iat,omitzero"`
+	EXP          int64  `json:"exp,omitzero"`
 }
 
-// IsZero reports whether Money is the zero value.
-func (m Money) IsZero() bool {
-	return m.AmountMinor == 0 && m.Currency == ""
+// Validate verifies required fields and timestamps of CheckoutMandate.
+func (m *CheckoutMandate) Validate() error {
+	if m == nil {
+		return fmt.Errorf("%w: nil CheckoutMandate", ErrInvalidMandate)
+	}
+	if m.VCT != VCTCheckoutMandate {
+		return fmt.Errorf("%w: vct %q, want %q", ErrInvalidMandate, m.VCT, VCTCheckoutMandate)
+	}
+	if m.CheckoutJWT == "" {
+		return fmt.Errorf("%w: checkout_jwt is required", ErrInvalidMandate)
+	}
+	if m.CheckoutHash == "" {
+		return fmt.Errorf("%w: checkout_hash is required", ErrInvalidMandate)
+	}
+	return validateTimeWindow(m.IAT, 0, m.EXP)
 }
 
-// Validate checks that AmountMinor is non-negative and Currency is a 3-letter
-// uppercase ASCII ISO 4217 code.
-func (m Money) Validate() error {
-	if m.AmountMinor < 0 {
-		return fmt.Errorf("%w: negative amount_minor %d", ErrInvalidMandate, m.AmountMinor)
-	}
-	if !isValidCurrency(m.Currency) {
-		return fmt.Errorf("%w: invalid currency %q (must be 3 uppercase ASCII letters)", ErrInvalidMandate, m.Currency)
-	}
-	return nil
+// PaymentMandate represents the canonical AP2 v0.2 Closed Payment Mandate
+// (`vct: "mandate.payment.1"`).
+type PaymentMandate struct {
+	VCT               string            `json:"vct"`
+	TransactionID     string            `json:"transaction_id"`
+	Payee             Merchant          `json:"payee"`
+	PISP              *PISP             `json:"pisp,omitzero"`
+	PaymentAmount     Amount            `json:"payment_amount"`
+	PaymentInstrument PaymentInstrument `json:"payment_instrument"`
+	ExecutionDate     string            `json:"execution_date,omitzero"`
+	RiskData          map[string]any    `json:"risk_data,omitzero"`
+	IAT               int64             `json:"iat,omitzero"`
+	EXP               int64             `json:"exp,omitzero"`
 }
 
-func isValidCurrency(c string) bool {
-	if len(c) != 3 {
-		return false
+// Validate verifies required fields, nested types, and timestamps of PaymentMandate.
+func (m *PaymentMandate) Validate() error {
+	if m == nil {
+		return fmt.Errorf("%w: nil PaymentMandate", ErrInvalidMandate)
 	}
-	for i := range 3 {
-		if c[i] < 'A' || c[i] > 'Z' {
-			return false
+	if m.VCT != VCTPaymentMandate {
+		return fmt.Errorf("%w: vct %q, want %q", ErrInvalidMandate, m.VCT, VCTPaymentMandate)
+	}
+	if m.TransactionID == "" {
+		return fmt.Errorf("%w: transaction_id is required", ErrInvalidMandate)
+	}
+	if err := m.Payee.Validate(); err != nil {
+		return fmt.Errorf("payee: %w", err)
+	}
+	if m.PISP != nil {
+		if err := m.PISP.Validate(); err != nil {
+			return fmt.Errorf("pisp: %w", err)
 		}
 	}
-	return true
-}
-
-// LineItem describes a checkout or cart item priced in integer minor units.
-type LineItem struct {
-	SKU       string `json:"sku"`
-	Name      string `json:"name,omitzero"`
-	Quantity  int64  `json:"quantity"`
-	UnitPrice Money  `json:"unit_price"`
-}
-
-// Validate checks line item invariants.
-func (li LineItem) Validate() error {
-	if li.SKU == "" {
-		return fmt.Errorf("%w: line item sku is required", ErrInvalidMandate)
+	if err := m.PaymentAmount.Validate(); err != nil {
+		return fmt.Errorf("payment_amount: %w", err)
 	}
-	if li.Quantity <= 0 {
-		return fmt.Errorf("%w: line item quantity must be positive", ErrInvalidMandate)
+	if err := m.PaymentInstrument.Validate(); err != nil {
+		return fmt.Errorf("payment_instrument: %w", err)
 	}
-	if err := li.UnitPrice.Validate(); err != nil {
-		return fmt.Errorf("line item %q unit_price: %w", li.SKU, err)
-	}
-	return nil
-}
-
-// PaymentInstrument identifies the payment method authorized by a Closed Payment Mandate.
-type PaymentInstrument struct {
-	ID      string `json:"id"`
-	Type    string `json:"type"`
-	Network string `json:"network,omitzero"`
-	Last4   string `json:"last4,omitzero"`
-	Token   string `json:"token,omitzero"`
-}
-
-// IsZero reports whether PaymentInstrument is the zero value.
-func (pi PaymentInstrument) IsZero() bool {
-	return pi.ID == "" && pi.Type == "" && pi.Network == "" && pi.Last4 == "" && pi.Token == ""
-}
-
-// Validate checks that ID and Type are non-empty.
-func (pi PaymentInstrument) Validate() error {
-	if pi.ID == "" {
-		return fmt.Errorf("%w: payment instrument id is required", ErrInvalidMandate)
-	}
-	if pi.Type == "" {
-		return fmt.Errorf("%w: payment instrument type is required", ErrInvalidMandate)
-	}
-	return nil
-}
-
-// Constraints specifies delegated authorization boundaries on an Open Mandate.
-type Constraints struct {
-	MaxAmount             Money    `json:"max_amount,omitzero"`
-	AllowedMerchants      []string `json:"allowed_merchants,omitzero"`
-	AllowedInstruments    []string `json:"allowed_instruments,omitzero"`
-	AllowedSKUs           []string `json:"allowed_skus,omitzero"`
-	ExpiresAt             int64    `json:"expires_at,omitzero"`
-	RequiresHumanApproval bool     `json:"requires_human_approval,omitzero"`
-}
-
-// IsZero reports whether Constraints has no fields set.
-func (c Constraints) IsZero() bool {
-	return c.MaxAmount.IsZero() &&
-		len(c.AllowedMerchants) == 0 &&
-		len(c.AllowedInstruments) == 0 &&
-		len(c.AllowedSKUs) == 0 &&
-		c.ExpiresAt == 0 &&
-		!c.RequiresHumanApproval
-}
-
-// Validate verifies constraint fields.
-func (c Constraints) Validate() error {
-	if !c.MaxAmount.IsZero() {
-		if err := c.MaxAmount.Validate(); err != nil {
-			return fmt.Errorf("constraints max_amount: %w", err)
-		}
-		if c.MaxAmount.AmountMinor <= 0 {
-			return fmt.Errorf("%w: constraints max_amount must be positive", ErrInvalidMandate)
+	if m.ExecutionDate != "" {
+		if _, err := parseISO8601Time(m.ExecutionDate); err != nil {
+			return fmt.Errorf("%w: execution_date: %w", ErrInvalidMandate, err)
 		}
 	}
-	if err := validateNonEmptyStrings("allowed_merchants", c.AllowedMerchants); err != nil {
-		return err
-	}
-	if err := validateNonEmptyStrings("allowed_instruments", c.AllowedInstruments); err != nil {
-		return err
-	}
-	if err := validateNonEmptyStrings("allowed_skus", c.AllowedSKUs); err != nil {
-		return err
-	}
-	if c.ExpiresAt < 0 {
-		return fmt.Errorf("%w: constraints expires_at must be non-negative", ErrInvalidMandate)
-	}
-	return nil
+	return validateTimeWindow(m.IAT, 0, m.EXP)
 }
 
-func validateNonEmptyStrings(field string, values []string) error {
-	for i, v := range values {
-		if v == "" {
-			return fmt.Errorf("%w: %s[%d] must not be empty", ErrInvalidMandate, field, i)
-		}
-	}
-	return nil
-}
-
-// OpenCheckoutMandate captures user-delegated intent and constraints for autonomous shopping.
+// OpenCheckoutMandate represents the AP2 v0.2 Open Checkout Mandate
+// (`vct: "mandate.checkout.open.1"`). During Phases 1-2, legacy pre-v0.2 fields
+// are retained behind [MandateType] until Phase 3 migration completes.
 type OpenCheckoutMandate struct {
+	// Canonical AP2 v0.2 fields:
+	VCT              string         `json:"vct,omitzero"`
+	TypedConstraints ConstraintList `json:"-"`
+	CNF              map[string]any `json:"cnf,omitzero"`
+	IAT              int64          `json:"iat,omitzero"`
+	EXP              int64          `json:"exp,omitzero"`
+
+	// Transitional legacy pre-v0.2 fields retained until Phase 3.
+	MandateType   string      `json:"mandate_type,omitzero"`
+	MandateID     string      `json:"mandate_id,omitzero"`
+	Issuer        string      `json:"issuer,omitzero"`
+	Subject       string      `json:"subject,omitzero"`
+	PromptSummary string      `json:"prompt_summary,omitzero"`
+	Constraints   Constraints `json:"-"`
+	CartItems     []LineItem  `json:"cart_items,omitzero"`
+	IssuedAt      int64       `json:"issued_at,omitzero"`
+	NotBefore     int64       `json:"not_before,omitzero"`
+	ExpiresAt     int64       `json:"expires_at,omitzero"`
+}
+
+type openCheckoutV2Wire struct {
+	VCT         string         `json:"vct"`
+	Constraints ConstraintList `json:"constraints"`
+	CNF         map[string]any `json:"cnf"`
+	IAT         int64          `json:"iat,omitzero"`
+	EXP         int64          `json:"exp,omitzero"`
+}
+
+type openCheckoutLegacyWire struct {
 	MandateType   string      `json:"mandate_type"`
 	MandateID     string      `json:"mandate_id"`
 	Issuer        string      `json:"issuer,omitzero"`
@@ -171,11 +127,116 @@ type OpenCheckoutMandate struct {
 	ExpiresAt     int64       `json:"expires_at,omitzero"`
 }
 
-// Validate validates the OpenCheckoutMandate fields.
+// MarshalJSON serializes OpenCheckoutMandate in AP2 v0.2 format when VCT is set,
+// or legacy pre-v0.2 format otherwise.
+func (m OpenCheckoutMandate) MarshalJSON() ([]byte, error) {
+	if m.VCT != "" || len(m.TypedConstraints) > 0 || m.CNF != nil {
+		vct := m.VCT
+		if vct == "" {
+			vct = VCTOpenCheckoutMandate
+		}
+		cs := m.TypedConstraints
+		if cs == nil {
+			cs = ConstraintList{}
+		}
+		return json.Marshal(openCheckoutV2Wire{
+			VCT:         vct,
+			Constraints: cs,
+			CNF:         m.CNF,
+			IAT:         m.IAT,
+			EXP:         m.EXP,
+		})
+	}
+	return json.Marshal(openCheckoutLegacyWire{
+		MandateType:   m.MandateType,
+		MandateID:     m.MandateID,
+		Issuer:        m.Issuer,
+		Subject:       m.Subject,
+		PromptSummary: m.PromptSummary,
+		Constraints:   m.Constraints,
+		CartItems:     m.CartItems,
+		IssuedAt:      m.IssuedAt,
+		NotBefore:     m.NotBefore,
+		ExpiresAt:     m.ExpiresAt,
+	})
+}
+
+// UnmarshalJSON decodes OpenCheckoutMandate from AP2 v0.2 or legacy JSON,
+// rejecting duplicate JSON keys and floating-point amounts/quantities.
+func (m *OpenCheckoutMandate) UnmarshalJSON(data []byte) error {
+	if _, err := jcs.Canonicalize(data); err != nil {
+		return fmt.Errorf("%w: OpenCheckoutMandate JSON: %w", ErrInvalidMandate, err)
+	}
+	var probe struct {
+		VCT string `json:"vct"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return fmt.Errorf("%w: OpenCheckoutMandate: %w", ErrInvalidMandate, err)
+	}
+	if probe.VCT != "" {
+		var wire openCheckoutV2Wire
+		if err := json.Unmarshal(data, &wire); err != nil {
+			return fmt.Errorf("%w: OpenCheckoutMandate: %w", ErrInvalidMandate, err)
+		}
+		*m = OpenCheckoutMandate{
+			VCT:              wire.VCT,
+			TypedConstraints: wire.Constraints,
+			CNF:              wire.CNF,
+			IAT:              wire.IAT,
+			EXP:              wire.EXP,
+		}
+		return nil
+	}
+	var leg openCheckoutLegacyWire
+	if err := json.Unmarshal(data, &leg); err != nil {
+		return fmt.Errorf("%w: OpenCheckoutMandate: %w", ErrInvalidMandate, err)
+	}
+	*m = OpenCheckoutMandate{
+		MandateType:   leg.MandateType,
+		MandateID:     leg.MandateID,
+		Issuer:        leg.Issuer,
+		Subject:       leg.Subject,
+		PromptSummary: leg.PromptSummary,
+		Constraints:   leg.Constraints,
+		CartItems:     leg.CartItems,
+		IssuedAt:      leg.IssuedAt,
+		NotBefore:     leg.NotBefore,
+		ExpiresAt:     leg.ExpiresAt,
+	}
+	return nil
+}
+
+// Validate validates OpenCheckoutMandate according to its version (v0.2 when VCT
+// is set, or legacy when MandateType is set).
 func (m *OpenCheckoutMandate) Validate() error {
 	if m == nil {
 		return fmt.Errorf("%w: nil OpenCheckoutMandate", ErrInvalidMandate)
 	}
+	if m.VCT != "" || len(m.TypedConstraints) > 0 || m.CNF != nil {
+		if m.VCT != VCTOpenCheckoutMandate {
+			return fmt.Errorf("%w: vct %q, want %q", ErrInvalidMandate, m.VCT, VCTOpenCheckoutMandate)
+		}
+		if len(m.CNF) == 0 {
+			return fmt.Errorf("%w: OpenCheckoutMandate cnf is required", ErrInvalidMandate)
+		}
+		hasLineItems := false
+		for i, c := range m.TypedConstraints {
+			if c == nil {
+				return fmt.Errorf("%w: constraints[%d] is nil", ErrInvalidMandate, i)
+			}
+			if err := c.Validate(); err != nil {
+				return err
+			}
+			if c.ConstraintType() == ConstraintCheckoutLineItems {
+				hasLineItems = true
+			}
+		}
+		if !hasLineItems {
+			return fmt.Errorf("%w: OpenCheckoutMandate requires %s constraint", ErrInvalidMandate, ConstraintCheckoutLineItems)
+		}
+		return validateTimeWindow(m.IAT, 0, m.EXP)
+	}
+
 	if m.MandateType != TypeOpenCheckout {
 		return fmt.Errorf("%w: mandate_type %q, want %q", ErrInvalidMandate, m.MandateType, TypeOpenCheckout)
 	}
@@ -193,55 +254,50 @@ func (m *OpenCheckoutMandate) Validate() error {
 	return validateTimeWindow(m.IssuedAt, m.NotBefore, m.ExpiresAt)
 }
 
-// ClosedCheckoutMandate binds a specific merchant checkout payload digest and total.
-type ClosedCheckoutMandate struct {
-	MandateType             string     `json:"mandate_type"`
-	MandateID               string     `json:"mandate_id"`
-	CheckoutID              string     `json:"checkout_id"`
-	MerchantID              string     `json:"merchant_id"`
-	CheckoutHash            string     `json:"checkout_hash"`
-	OpenCheckoutMandateHash string     `json:"open_checkout_mandate_hash,omitzero"`
-	Total                   Money      `json:"total"`
-	LineItems               []LineItem `json:"line_items,omitzero"`
-	ShippingAddress         string     `json:"shipping_address,omitzero"`
-	IssuedAt                int64      `json:"issued_at,omitzero"`
-	NotBefore               int64      `json:"not_before,omitzero"`
-	ExpiresAt               int64      `json:"expires_at,omitzero"`
-}
-
-// Validate validates the ClosedCheckoutMandate fields.
-func (m *ClosedCheckoutMandate) Validate() error {
-	if m == nil {
-		return fmt.Errorf("%w: nil ClosedCheckoutMandate", ErrInvalidMandate)
-	}
-	if m.MandateType != TypeClosedCheckout {
-		return fmt.Errorf("%w: mandate_type %q, want %q", ErrInvalidMandate, m.MandateType, TypeClosedCheckout)
-	}
-	if m.MandateID == "" {
-		return fmt.Errorf("%w: mandate_id is required", ErrInvalidMandate)
-	}
-	if m.CheckoutID == "" {
-		return fmt.Errorf("%w: checkout_id is required", ErrInvalidMandate)
-	}
-	if m.MerchantID == "" {
-		return fmt.Errorf("%w: merchant_id is required", ErrInvalidMandate)
-	}
-	if m.CheckoutHash == "" {
-		return fmt.Errorf("%w: checkout_hash is required", ErrInvalidMandate)
-	}
-	if err := m.Total.Validate(); err != nil {
-		return fmt.Errorf("total: %w", err)
-	}
-	for i := range m.LineItems {
-		if err := m.LineItems[i].Validate(); err != nil {
-			return err
-		}
-	}
-	return validateTimeWindow(m.IssuedAt, m.NotBefore, m.ExpiresAt)
-}
-
-// OpenPaymentMandate captures user-delegated spending and payment instrument constraints.
+// OpenPaymentMandate represents the AP2 v0.2 Open Payment Mandate
+// (`vct: "mandate.payment.open.1"`). During Phases 1-2, legacy pre-v0.2 fields
+// are retained behind [MandateType] until Phase 3 migration completes.
 type OpenPaymentMandate struct {
+	// Canonical AP2 v0.2 fields:
+	VCT               string             `json:"vct,omitzero"`
+	TypedConstraints  ConstraintList     `json:"-"`
+	CNF               map[string]any     `json:"cnf,omitzero"`
+	Payee             *Merchant          `json:"payee,omitzero"`
+	PaymentAmount     *Amount            `json:"payment_amount,omitzero"`
+	PaymentInstrument *PaymentInstrument `json:"payment_instrument,omitzero"`
+	PISP              *PISP              `json:"pisp,omitzero"`
+	ExecutionDate     string             `json:"execution_date,omitzero"`
+	RiskData          map[string]any     `json:"risk_data,omitzero"`
+	IAT               int64              `json:"iat,omitzero"`
+	EXP               int64              `json:"exp,omitzero"`
+
+	// Transitional legacy pre-v0.2 fields retained until Phase 3.
+	MandateType string      `json:"mandate_type,omitzero"`
+	MandateID   string      `json:"mandate_id,omitzero"`
+	Issuer      string      `json:"issuer,omitzero"`
+	Subject     string      `json:"subject,omitzero"`
+	PayerID     string      `json:"payer_id,omitzero"`
+	Constraints Constraints `json:"-"`
+	IssuedAt    int64       `json:"issued_at,omitzero"`
+	NotBefore   int64       `json:"not_before,omitzero"`
+	ExpiresAt   int64       `json:"expires_at,omitzero"`
+}
+
+type openPaymentV2Wire struct {
+	VCT               string             `json:"vct"`
+	Constraints       ConstraintList     `json:"constraints"`
+	CNF               map[string]any     `json:"cnf"`
+	Payee             *Merchant          `json:"payee,omitzero"`
+	PaymentAmount     *Amount            `json:"payment_amount,omitzero"`
+	PaymentInstrument *PaymentInstrument `json:"payment_instrument,omitzero"`
+	PISP              *PISP              `json:"pisp,omitzero"`
+	ExecutionDate     string             `json:"execution_date,omitzero"`
+	RiskData          map[string]any     `json:"risk_data,omitzero"`
+	IAT               int64              `json:"iat,omitzero"`
+	EXP               int64              `json:"exp,omitzero"`
+}
+
+type openPaymentLegacyWire struct {
 	MandateType string      `json:"mandate_type"`
 	MandateID   string      `json:"mandate_id"`
 	Issuer      string      `json:"issuer,omitzero"`
@@ -253,11 +309,151 @@ type OpenPaymentMandate struct {
 	ExpiresAt   int64       `json:"expires_at,omitzero"`
 }
 
-// Validate validates the OpenPaymentMandate fields.
+// MarshalJSON serializes OpenPaymentMandate in AP2 v0.2 format when VCT is set,
+// or legacy pre-v0.2 format otherwise.
+func (m OpenPaymentMandate) MarshalJSON() ([]byte, error) {
+	if m.VCT != "" || len(m.TypedConstraints) > 0 || m.CNF != nil {
+		vct := m.VCT
+		if vct == "" {
+			vct = VCTOpenPaymentMandate
+		}
+		cs := m.TypedConstraints
+		if cs == nil {
+			cs = ConstraintList{}
+		}
+		return json.Marshal(openPaymentV2Wire{
+			VCT:               vct,
+			Constraints:       cs,
+			CNF:               m.CNF,
+			Payee:             m.Payee,
+			PaymentAmount:     m.PaymentAmount,
+			PaymentInstrument: m.PaymentInstrument,
+			PISP:              m.PISP,
+			ExecutionDate:     m.ExecutionDate,
+			RiskData:          m.RiskData,
+			IAT:               m.IAT,
+			EXP:               m.EXP,
+		})
+	}
+	return json.Marshal(openPaymentLegacyWire{
+		MandateType: m.MandateType,
+		MandateID:   m.MandateID,
+		Issuer:      m.Issuer,
+		Subject:     m.Subject,
+		PayerID:     m.PayerID,
+		Constraints: m.Constraints,
+		IssuedAt:    m.IssuedAt,
+		NotBefore:   m.NotBefore,
+		ExpiresAt:   m.ExpiresAt,
+	})
+}
+
+// UnmarshalJSON decodes OpenPaymentMandate from AP2 v0.2 or legacy JSON,
+// rejecting duplicate JSON keys and floating-point monetary amounts.
+func (m *OpenPaymentMandate) UnmarshalJSON(data []byte) error {
+	if _, err := jcs.Canonicalize(data); err != nil {
+		return fmt.Errorf("%w: OpenPaymentMandate JSON: %w", ErrInvalidMandate, err)
+	}
+	var probe struct {
+		VCT string `json:"vct"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return fmt.Errorf("%w: OpenPaymentMandate: %w", ErrInvalidMandate, err)
+	}
+	if probe.VCT != "" {
+		var wire openPaymentV2Wire
+		if err := json.Unmarshal(data, &wire); err != nil {
+			return fmt.Errorf("%w: OpenPaymentMandate: %w", ErrInvalidMandate, err)
+		}
+		*m = OpenPaymentMandate{
+			VCT:               wire.VCT,
+			TypedConstraints:  wire.Constraints,
+			CNF:               wire.CNF,
+			Payee:             wire.Payee,
+			PaymentAmount:     wire.PaymentAmount,
+			PaymentInstrument: wire.PaymentInstrument,
+			PISP:              wire.PISP,
+			ExecutionDate:     wire.ExecutionDate,
+			RiskData:          wire.RiskData,
+			IAT:               wire.IAT,
+			EXP:               wire.EXP,
+		}
+		return nil
+	}
+	var leg openPaymentLegacyWire
+	if err := json.Unmarshal(data, &leg); err != nil {
+		return fmt.Errorf("%w: OpenPaymentMandate: %w", ErrInvalidMandate, err)
+	}
+	*m = OpenPaymentMandate{
+		MandateType: leg.MandateType,
+		MandateID:   leg.MandateID,
+		Issuer:      leg.Issuer,
+		Subject:     leg.Subject,
+		PayerID:     leg.PayerID,
+		Constraints: leg.Constraints,
+		IssuedAt:    leg.IssuedAt,
+		NotBefore:   leg.NotBefore,
+		ExpiresAt:   leg.ExpiresAt,
+	}
+	return nil
+}
+
+// Validate validates OpenPaymentMandate according to its version (v0.2 when VCT
+// is set, or legacy when MandateType is set).
 func (m *OpenPaymentMandate) Validate() error {
 	if m == nil {
 		return fmt.Errorf("%w: nil OpenPaymentMandate", ErrInvalidMandate)
 	}
+	if m.VCT != "" || len(m.TypedConstraints) > 0 || m.CNF != nil {
+		if m.VCT != VCTOpenPaymentMandate {
+			return fmt.Errorf("%w: vct %q, want %q", ErrInvalidMandate, m.VCT, VCTOpenPaymentMandate)
+		}
+		if len(m.CNF) == 0 {
+			return fmt.Errorf("%w: OpenPaymentMandate cnf is required", ErrInvalidMandate)
+		}
+		hasPaymentRef := false
+		for i, c := range m.TypedConstraints {
+			if c == nil {
+				return fmt.Errorf("%w: constraints[%d] is nil", ErrInvalidMandate, i)
+			}
+			if err := c.Validate(); err != nil {
+				return err
+			}
+			if c.ConstraintType() == ConstraintPaymentReference {
+				hasPaymentRef = true
+			}
+		}
+		if !hasPaymentRef {
+			return fmt.Errorf("%w: OpenPaymentMandate requires %s constraint", ErrInvalidMandate, ConstraintPaymentReference)
+		}
+		if m.Payee != nil {
+			if err := m.Payee.Validate(); err != nil {
+				return fmt.Errorf("payee: %w", err)
+			}
+		}
+		if m.PaymentAmount != nil {
+			if err := m.PaymentAmount.Validate(); err != nil {
+				return fmt.Errorf("payment_amount: %w", err)
+			}
+		}
+		if m.PaymentInstrument != nil {
+			if err := m.PaymentInstrument.Validate(); err != nil {
+				return fmt.Errorf("payment_instrument: %w", err)
+			}
+		}
+		if m.PISP != nil {
+			if err := m.PISP.Validate(); err != nil {
+				return fmt.Errorf("pisp: %w", err)
+			}
+		}
+		if m.ExecutionDate != "" {
+			if _, err := parseISO8601Time(m.ExecutionDate); err != nil {
+				return fmt.Errorf("%w: execution_date: %w", ErrInvalidMandate, err)
+			}
+		}
+		return validateTimeWindow(m.IAT, 0, m.EXP)
+	}
+
 	if m.MandateType != TypeOpenPayment {
 		return fmt.Errorf("%w: mandate_type %q, want %q", ErrInvalidMandate, m.MandateType, TypeOpenPayment)
 	}
@@ -265,50 +461,6 @@ func (m *OpenPaymentMandate) Validate() error {
 		return fmt.Errorf("%w: mandate_id is required", ErrInvalidMandate)
 	}
 	if err := m.Constraints.Validate(); err != nil {
-		return err
-	}
-	return validateTimeWindow(m.IssuedAt, m.NotBefore, m.ExpiresAt)
-}
-
-// ClosedPaymentMandate binds a payment amount and instrument to a ClosedCheckoutMandate.
-type ClosedPaymentMandate struct {
-	MandateType            string            `json:"mandate_type"`
-	MandateID              string            `json:"mandate_id"`
-	MerchantID             string            `json:"merchant_id"`
-	CheckoutMandateHash    string            `json:"checkout_mandate_hash"`
-	OpenPaymentMandateHash string            `json:"open_payment_mandate_hash,omitzero"`
-	Amount                 Money             `json:"amount"`
-	Instrument             PaymentInstrument `json:"instrument"`
-	PayerID                string            `json:"payer_id,omitzero"`
-	IssuedAt               int64             `json:"issued_at,omitzero"`
-	NotBefore              int64             `json:"not_before,omitzero"`
-	ExpiresAt              int64             `json:"expires_at,omitzero"`
-}
-
-// Validate validates the ClosedPaymentMandate fields.
-func (m *ClosedPaymentMandate) Validate() error {
-	if m == nil {
-		return fmt.Errorf("%w: nil ClosedPaymentMandate", ErrInvalidMandate)
-	}
-	if m.MandateType != TypeClosedPayment {
-		return fmt.Errorf("%w: mandate_type %q, want %q", ErrInvalidMandate, m.MandateType, TypeClosedPayment)
-	}
-	if m.MandateID == "" {
-		return fmt.Errorf("%w: mandate_id is required", ErrInvalidMandate)
-	}
-	if m.MerchantID == "" {
-		return fmt.Errorf("%w: merchant_id is required", ErrInvalidMandate)
-	}
-	if m.CheckoutMandateHash == "" {
-		return fmt.Errorf("%w: checkout_mandate_hash is required", ErrInvalidMandate)
-	}
-	if err := m.Amount.Validate(); err != nil {
-		return fmt.Errorf("amount: %w", err)
-	}
-	if m.Amount.AmountMinor <= 0 {
-		return fmt.Errorf("%w: amount must be positive", ErrInvalidMandate)
-	}
-	if err := m.Instrument.Validate(); err != nil {
 		return err
 	}
 	return validateTimeWindow(m.IssuedAt, m.NotBefore, m.ExpiresAt)
@@ -322,15 +474,4 @@ func validateTimeWindow(iat, nbf, exp int64) error {
 		return fmt.Errorf("%w: not_before %d must precede expires_at %d", ErrInvalidMandate, nbf, exp)
 	}
 	return nil
-}
-
-func cloneConstraints(c Constraints) Constraints {
-	return Constraints{
-		MaxAmount:             c.MaxAmount,
-		AllowedMerchants:      slices.Clone(c.AllowedMerchants),
-		AllowedInstruments:    slices.Clone(c.AllowedInstruments),
-		AllowedSKUs:           slices.Clone(c.AllowedSKUs),
-		ExpiresAt:             c.ExpiresAt,
-		RequiresHumanApproval: c.RequiresHumanApproval,
-	}
 }

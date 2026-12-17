@@ -1,0 +1,666 @@
+package mandate
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+)
+
+// Official AP2 v0.2 constraint `type` identifiers.
+const (
+	ConstraintCheckoutAllowedMerchants = "checkout.allowed_merchants"
+	ConstraintCheckoutLineItems        = "checkout.line_items"
+
+	ConstraintPaymentAmountRange        = "payment.amount_range"
+	ConstraintPaymentAllowedPayees      = "payment.allowed_payees"
+	ConstraintPaymentAllowedInstruments = "payment.allowed_payment_instruments"
+	ConstraintPaymentAllowedPISPs       = "payment.allowed_pisps"
+	ConstraintPaymentReference          = "payment.reference"
+	ConstraintPaymentAgentRecurrence    = "payment.agent_recurrence"
+	ConstraintPaymentBudget             = "payment.budget"
+	ConstraintPaymentExecutionDate      = "payment.execution_date"
+)
+
+// Recurrence frequency values for `payment.agent_recurrence`.
+const (
+	FrequencyOnDemand  = "ON_DEMAND"
+	FrequencyDaily     = "DAILY"
+	FrequencyWeekly    = "WEEKLY"
+	FrequencyBiweekly  = "BIWEEKLY"
+	FrequencyMonthly   = "MONTHLY"
+	FrequencyQuarterly = "QUARTERLY"
+	FrequencyAnnually  = "ANNUALLY"
+)
+
+// Constraint is implemented by all typed AP2 v0.2 constraint structs and
+// [RawConstraint] for unrecognized extension constraint types.
+type Constraint interface {
+	ConstraintType() string
+	Validate() error
+}
+
+// CheckoutAllowedMerchantsConstraint (`checkout.allowed_merchants`).
+type CheckoutAllowedMerchantsConstraint struct {
+	Type    string     `json:"type"`
+	Allowed []Merchant `json:"allowed"`
+}
+
+// ConstraintType returns [ConstraintCheckoutAllowedMerchants].
+func (c CheckoutAllowedMerchantsConstraint) ConstraintType() string {
+	return ConstraintCheckoutAllowedMerchants
+}
+
+// Validate verifies the constraint structure.
+func (c CheckoutAllowedMerchantsConstraint) Validate() error {
+	if c.Type != "" && c.Type != ConstraintCheckoutAllowedMerchants {
+		return fmt.Errorf("%w: unexpected constraint type %q", ErrInvalidMandate, c.Type)
+	}
+	if c.Allowed == nil {
+		return fmt.Errorf("%w: %s.allowed is required", ErrInvalidMandate, ConstraintCheckoutAllowedMerchants)
+	}
+	for i := range c.Allowed {
+		if err := c.Allowed[i].Validate(); err != nil {
+			return fmt.Errorf("%s.allowed[%d]: %w", ConstraintCheckoutAllowedMerchants, i, err)
+		}
+	}
+	return nil
+}
+
+// MarshalJSON ensures `type` and non-null `allowed` array are serialized.
+func (c CheckoutAllowedMerchantsConstraint) MarshalJSON() ([]byte, error) {
+	allowed := c.Allowed
+	if allowed == nil {
+		allowed = []Merchant{}
+	}
+	return json.Marshal(struct {
+		Type    string     `json:"type"`
+		Allowed []Merchant `json:"allowed"`
+	}{
+		Type:    ConstraintCheckoutAllowedMerchants,
+		Allowed: allowed,
+	})
+}
+
+// CheckoutLineItemsConstraint (`checkout.line_items`).
+type CheckoutLineItemsConstraint struct {
+	Type  string                 `json:"type"`
+	Items []LineItemRequirements `json:"items"`
+}
+
+// ConstraintType returns [ConstraintCheckoutLineItems].
+func (c CheckoutLineItemsConstraint) ConstraintType() string {
+	return ConstraintCheckoutLineItems
+}
+
+// Validate checks that at least one valid LineItemRequirements entry exists.
+func (c CheckoutLineItemsConstraint) Validate() error {
+	if c.Type != "" && c.Type != ConstraintCheckoutLineItems {
+		return fmt.Errorf("%w: unexpected constraint type %q", ErrInvalidMandate, c.Type)
+	}
+	if len(c.Items) == 0 {
+		return fmt.Errorf("%w: %s.items must be non-empty", ErrInvalidMandate, ConstraintCheckoutLineItems)
+	}
+	for i := range c.Items {
+		if err := c.Items[i].Validate(); err != nil {
+			return fmt.Errorf("%s.items[%d]: %w", ConstraintCheckoutLineItems, i, err)
+		}
+	}
+	return nil
+}
+
+// MarshalJSON ensures `type` and non-null `acceptable_items` slices serialize cleanly.
+func (c CheckoutLineItemsConstraint) MarshalJSON() ([]byte, error) {
+	items := make([]LineItemRequirements, len(c.Items))
+	for i, it := range c.Items {
+		items[i] = it
+		if items[i].AcceptableItems == nil {
+			items[i].AcceptableItems = []Item{}
+		}
+	}
+	return json.Marshal(struct {
+		Type  string                 `json:"type"`
+		Items []LineItemRequirements `json:"items"`
+	}{
+		Type:  ConstraintCheckoutLineItems,
+		Items: items,
+	})
+}
+
+// PaymentAmountRangeConstraint (`payment.amount_range`).
+type PaymentAmountRangeConstraint struct {
+	Type     string `json:"type"`
+	Currency string `json:"currency"`
+	Max      int64  `json:"max"`
+	Min      *int64 `json:"min,omitzero"`
+}
+
+// ConstraintType returns [ConstraintPaymentAmountRange].
+func (c PaymentAmountRangeConstraint) ConstraintType() string {
+	return ConstraintPaymentAmountRange
+}
+
+// Validate verifies currency and integer minor-unit min/max bounds.
+func (c PaymentAmountRangeConstraint) Validate() error {
+	if c.Type != "" && c.Type != ConstraintPaymentAmountRange {
+		return fmt.Errorf("%w: unexpected constraint type %q", ErrInvalidMandate, c.Type)
+	}
+	if !isValidCurrency(c.Currency) {
+		return fmt.Errorf("%w: %s invalid currency %q", ErrInvalidMandate, ConstraintPaymentAmountRange, c.Currency)
+	}
+	if c.Max < 0 {
+		return fmt.Errorf("%w: %s negative max %d", ErrInvalidMandate, ConstraintPaymentAmountRange, c.Max)
+	}
+	if c.Min != nil {
+		if *c.Min < 0 {
+			return fmt.Errorf("%w: %s negative min %d", ErrInvalidMandate, ConstraintPaymentAmountRange, *c.Min)
+		}
+		if *c.Min > c.Max {
+			return fmt.Errorf("%w: %s min %d exceeds max %d", ErrInvalidMandate, ConstraintPaymentAmountRange, *c.Min, c.Max)
+		}
+	}
+	return nil
+}
+
+// MarshalJSON ensures canonical `type` serialization.
+func (c PaymentAmountRangeConstraint) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Type     string `json:"type"`
+		Currency string `json:"currency"`
+		Max      int64  `json:"max"`
+		Min      *int64 `json:"min,omitzero"`
+	}{
+		Type:     ConstraintPaymentAmountRange,
+		Currency: c.Currency,
+		Max:      c.Max,
+		Min:      c.Min,
+	})
+}
+
+// PaymentAllowedPayeesConstraint (`payment.allowed_payees`).
+type PaymentAllowedPayeesConstraint struct {
+	Type    string     `json:"type"`
+	Allowed []Merchant `json:"allowed"`
+}
+
+// ConstraintType returns [ConstraintPaymentAllowedPayees].
+func (c PaymentAllowedPayeesConstraint) ConstraintType() string {
+	return ConstraintPaymentAllowedPayees
+}
+
+// Validate verifies payee list entries.
+func (c PaymentAllowedPayeesConstraint) Validate() error {
+	if c.Type != "" && c.Type != ConstraintPaymentAllowedPayees {
+		return fmt.Errorf("%w: unexpected constraint type %q", ErrInvalidMandate, c.Type)
+	}
+	if c.Allowed == nil {
+		return fmt.Errorf("%w: %s.allowed is required", ErrInvalidMandate, ConstraintPaymentAllowedPayees)
+	}
+	for i := range c.Allowed {
+		if err := c.Allowed[i].Validate(); err != nil {
+			return fmt.Errorf("%s.allowed[%d]: %w", ConstraintPaymentAllowedPayees, i, err)
+		}
+	}
+	return nil
+}
+
+// MarshalJSON ensures canonical `type` and non-null `allowed`.
+func (c PaymentAllowedPayeesConstraint) MarshalJSON() ([]byte, error) {
+	allowed := c.Allowed
+	if allowed == nil {
+		allowed = []Merchant{}
+	}
+	return json.Marshal(struct {
+		Type    string     `json:"type"`
+		Allowed []Merchant `json:"allowed"`
+	}{
+		Type:    ConstraintPaymentAllowedPayees,
+		Allowed: allowed,
+	})
+}
+
+// PaymentAllowedInstrumentsConstraint (`payment.allowed_payment_instruments`).
+type PaymentAllowedInstrumentsConstraint struct {
+	Type    string              `json:"type"`
+	Allowed []PaymentInstrument `json:"allowed"`
+}
+
+// ConstraintType returns [ConstraintPaymentAllowedInstruments].
+func (c PaymentAllowedInstrumentsConstraint) ConstraintType() string {
+	return ConstraintPaymentAllowedInstruments
+}
+
+// Validate verifies allowed payment instruments.
+func (c PaymentAllowedInstrumentsConstraint) Validate() error {
+	if c.Type != "" && c.Type != ConstraintPaymentAllowedInstruments {
+		return fmt.Errorf("%w: unexpected constraint type %q", ErrInvalidMandate, c.Type)
+	}
+	if c.Allowed == nil {
+		return fmt.Errorf("%w: %s.allowed is required", ErrInvalidMandate, ConstraintPaymentAllowedInstruments)
+	}
+	for i := range c.Allowed {
+		if err := c.Allowed[i].Validate(); err != nil {
+			return fmt.Errorf("%s.allowed[%d]: %w", ConstraintPaymentAllowedInstruments, i, err)
+		}
+	}
+	return nil
+}
+
+// MarshalJSON ensures canonical `type` and non-null `allowed`.
+func (c PaymentAllowedInstrumentsConstraint) MarshalJSON() ([]byte, error) {
+	allowed := c.Allowed
+	if allowed == nil {
+		allowed = []PaymentInstrument{}
+	}
+	return json.Marshal(struct {
+		Type    string              `json:"type"`
+		Allowed []PaymentInstrument `json:"allowed"`
+	}{
+		Type:    ConstraintPaymentAllowedInstruments,
+		Allowed: allowed,
+	})
+}
+
+// PaymentAllowedPISPsConstraint (`payment.allowed_pisps`).
+type PaymentAllowedPISPsConstraint struct {
+	Type    string `json:"type"`
+	Allowed []PISP `json:"allowed"`
+}
+
+// ConstraintType returns [ConstraintPaymentAllowedPISPs].
+func (c PaymentAllowedPISPsConstraint) ConstraintType() string {
+	return ConstraintPaymentAllowedPISPs
+}
+
+// Validate verifies allowed PISP entries.
+func (c PaymentAllowedPISPsConstraint) Validate() error {
+	if c.Type != "" && c.Type != ConstraintPaymentAllowedPISPs {
+		return fmt.Errorf("%w: unexpected constraint type %q", ErrInvalidMandate, c.Type)
+	}
+	if c.Allowed == nil {
+		return fmt.Errorf("%w: %s.allowed is required", ErrInvalidMandate, ConstraintPaymentAllowedPISPs)
+	}
+	for i := range c.Allowed {
+		if err := c.Allowed[i].Validate(); err != nil {
+			return fmt.Errorf("%s.allowed[%d]: %w", ConstraintPaymentAllowedPISPs, i, err)
+		}
+	}
+	return nil
+}
+
+// MarshalJSON ensures canonical `type` and non-null `allowed`.
+func (c PaymentAllowedPISPsConstraint) MarshalJSON() ([]byte, error) {
+	allowed := c.Allowed
+	if allowed == nil {
+		allowed = []PISP{}
+	}
+	return json.Marshal(struct {
+		Type    string `json:"type"`
+		Allowed []PISP `json:"allowed"`
+	}{
+		Type:    ConstraintPaymentAllowedPISPs,
+		Allowed: allowed,
+	})
+}
+
+// PaymentReferenceConstraint (`payment.reference`).
+type PaymentReferenceConstraint struct {
+	Type                     string `json:"type"`
+	ConditionalTransactionID string `json:"conditional_transaction_id"`
+}
+
+// ConstraintType returns [ConstraintPaymentReference].
+func (c PaymentReferenceConstraint) ConstraintType() string {
+	return ConstraintPaymentReference
+}
+
+// Validate verifies conditional_transaction_id is present.
+func (c PaymentReferenceConstraint) Validate() error {
+	if c.Type != "" && c.Type != ConstraintPaymentReference {
+		return fmt.Errorf("%w: unexpected constraint type %q", ErrInvalidMandate, c.Type)
+	}
+	if c.ConditionalTransactionID == "" {
+		return fmt.Errorf("%w: %s.conditional_transaction_id is required", ErrInvalidMandate, ConstraintPaymentReference)
+	}
+	return nil
+}
+
+// MarshalJSON ensures canonical `type` serialization.
+func (c PaymentReferenceConstraint) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Type                     string `json:"type"`
+		ConditionalTransactionID string `json:"conditional_transaction_id"`
+	}{
+		Type:                     ConstraintPaymentReference,
+		ConditionalTransactionID: c.ConditionalTransactionID,
+	})
+}
+
+// PaymentAgentRecurrenceConstraint (`payment.agent_recurrence`).
+type PaymentAgentRecurrenceConstraint struct {
+	Type           string `json:"type"`
+	Frequency      string `json:"frequency"`
+	MaxOccurrences *int64 `json:"max_occurrences,omitzero"`
+}
+
+// ConstraintType returns [ConstraintPaymentAgentRecurrence].
+func (c PaymentAgentRecurrenceConstraint) ConstraintType() string {
+	return ConstraintPaymentAgentRecurrence
+}
+
+// Validate verifies frequency enum and optional max_occurrences.
+func (c PaymentAgentRecurrenceConstraint) Validate() error {
+	if c.Type != "" && c.Type != ConstraintPaymentAgentRecurrence {
+		return fmt.Errorf("%w: unexpected constraint type %q", ErrInvalidMandate, c.Type)
+	}
+	switch c.Frequency {
+	case FrequencyOnDemand, FrequencyDaily, FrequencyWeekly, FrequencyBiweekly, FrequencyMonthly, FrequencyQuarterly, FrequencyAnnually:
+	default:
+		return fmt.Errorf("%w: %s invalid frequency %q", ErrInvalidMandate, ConstraintPaymentAgentRecurrence, c.Frequency)
+	}
+	if c.MaxOccurrences != nil && *c.MaxOccurrences <= 0 {
+		return fmt.Errorf("%w: %s max_occurrences must be positive", ErrInvalidMandate, ConstraintPaymentAgentRecurrence)
+	}
+	return nil
+}
+
+// MarshalJSON ensures canonical `type` serialization.
+func (c PaymentAgentRecurrenceConstraint) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Type           string `json:"type"`
+		Frequency      string `json:"frequency"`
+		MaxOccurrences *int64 `json:"max_occurrences,omitzero"`
+	}{
+		Type:           ConstraintPaymentAgentRecurrence,
+		Frequency:      c.Frequency,
+		MaxOccurrences: c.MaxOccurrences,
+	})
+}
+
+// PaymentBudgetConstraint (`payment.budget`).
+type PaymentBudgetConstraint struct {
+	Type     string `json:"type"`
+	Max      int64  `json:"max"`
+	Currency string `json:"currency"`
+}
+
+// ConstraintType returns [ConstraintPaymentBudget].
+func (c PaymentBudgetConstraint) ConstraintType() string {
+	return ConstraintPaymentBudget
+}
+
+// Validate verifies non-negative integer minor-unit Max and ISO-4217 Currency.
+func (c PaymentBudgetConstraint) Validate() error {
+	if c.Type != "" && c.Type != ConstraintPaymentBudget {
+		return fmt.Errorf("%w: unexpected constraint type %q", ErrInvalidMandate, c.Type)
+	}
+	if c.Max < 0 {
+		return fmt.Errorf("%w: %s negative max %d", ErrInvalidMandate, ConstraintPaymentBudget, c.Max)
+	}
+	if !isValidCurrency(c.Currency) {
+		return fmt.Errorf("%w: %s invalid currency %q", ErrInvalidMandate, ConstraintPaymentBudget, c.Currency)
+	}
+	return nil
+}
+
+// MarshalJSON ensures canonical `type` serialization.
+func (c PaymentBudgetConstraint) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Type     string `json:"type"`
+		Max      int64  `json:"max"`
+		Currency string `json:"currency"`
+	}{
+		Type:     ConstraintPaymentBudget,
+		Max:      c.Max,
+		Currency: c.Currency,
+	})
+}
+
+// PaymentExecutionDateConstraint (`payment.execution_date`).
+type PaymentExecutionDateConstraint struct {
+	Type      string `json:"type"`
+	NotBefore string `json:"not_before,omitzero"`
+	NotAfter  string `json:"not_after,omitzero"`
+}
+
+// ConstraintType returns [ConstraintPaymentExecutionDate].
+func (c PaymentExecutionDateConstraint) ConstraintType() string {
+	return ConstraintPaymentExecutionDate
+}
+
+// Validate verifies ISO-8601/RFC 3339 timestamps if present.
+func (c PaymentExecutionDateConstraint) Validate() error {
+	if c.Type != "" && c.Type != ConstraintPaymentExecutionDate {
+		return fmt.Errorf("%w: unexpected constraint type %q", ErrInvalidMandate, c.Type)
+	}
+	var nb, na time.Time
+	if c.NotBefore != "" {
+		t, err := parseISO8601Time(c.NotBefore)
+		if err != nil {
+			return fmt.Errorf("%w: %s.not_before: %w", ErrInvalidMandate, ConstraintPaymentExecutionDate, err)
+		}
+		nb = t
+	}
+	if c.NotAfter != "" {
+		t, err := parseISO8601Time(c.NotAfter)
+		if err != nil {
+			return fmt.Errorf("%w: %s.not_after: %w", ErrInvalidMandate, ConstraintPaymentExecutionDate, err)
+		}
+		na = t
+	}
+	if !nb.IsZero() && !na.IsZero() && nb.After(na) {
+		return fmt.Errorf("%w: %s not_before exceeds not_after", ErrInvalidMandate, ConstraintPaymentExecutionDate)
+	}
+	return nil
+}
+
+// MarshalJSON ensures canonical `type` serialization.
+func (c PaymentExecutionDateConstraint) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Type      string `json:"type"`
+		NotBefore string `json:"not_before,omitzero"`
+		NotAfter  string `json:"not_after,omitzero"`
+	}{
+		Type:      ConstraintPaymentExecutionDate,
+		NotBefore: c.NotBefore,
+		NotAfter:  c.NotAfter,
+	})
+}
+
+// RawConstraint preserves an unrecognized constraint object for extensible
+// evaluators or fail-closed rejection during verification.
+type RawConstraint struct {
+	Type string          `json:"type"`
+	Raw  json.RawMessage `json:"-"`
+}
+
+// ConstraintType returns the raw constraint `type` identifier.
+func (c RawConstraint) ConstraintType() string {
+	return c.Type
+}
+
+// Validate ensures Type is non-empty.
+func (c RawConstraint) Validate() error {
+	if c.Type == "" {
+		return fmt.Errorf("%w: constraint missing type", ErrInvalidMandate)
+	}
+	return nil
+}
+
+// MarshalJSON serializes the preserved raw JSON object.
+func (c RawConstraint) MarshalJSON() ([]byte, error) {
+	trimmed := bytes.TrimSpace(c.Raw)
+	if len(trimmed) > 0 {
+		return trimmed, nil
+	}
+	return json.Marshal(struct {
+		Type string `json:"type"`
+	}{Type: c.Type})
+}
+
+// ConstraintList is a slice of [Constraint] values supporting polymorphic JSON
+// serialization and strict numeric/duplicate-key validation.
+type ConstraintList []Constraint
+
+// UnmarshalJSON decodes each constraint element according to its `type` field.
+func (cl *ConstraintList) UnmarshalJSON(data []byte) error {
+	if _, err := jcs.Canonicalize(data); err != nil {
+		return fmt.Errorf("%w: constraints JSON: %w", ErrInvalidMandate, err)
+	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(data, &rawItems); err != nil {
+		return fmt.Errorf("%w: decoding constraints array: %w", ErrInvalidMandate, err)
+	}
+	if rawItems == nil {
+		*cl = nil
+		return nil
+	}
+	out := make(ConstraintList, 0, len(rawItems))
+	for i, raw := range rawItems {
+		c, err := decodeConstraintJSON(raw)
+		if err != nil {
+			return fmt.Errorf("constraints[%d]: %w", i, err)
+		}
+		out = append(out, c)
+	}
+	*cl = out
+	return nil
+}
+
+func decodeConstraintJSON(raw json.RawMessage) (Constraint, error) {
+	m, err := decodeStrictNumberObject(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+	}
+	typ, _ := m["type"].(string)
+	if typ == "" {
+		return nil, fmt.Errorf("%w: constraint missing non-empty type", ErrInvalidMandate)
+	}
+
+	switch typ {
+	case ConstraintCheckoutAllowedMerchants:
+		var c CheckoutAllowedMerchantsConstraint
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+		}
+		return c, nil
+	case ConstraintCheckoutLineItems:
+		// Validate strict integer quantity & item prices before struct unmarshal.
+		if rawItems, ok := m["items"].([]any); ok {
+			for idx, ri := range rawItems {
+				im, ok := ri.(map[string]any)
+				if !ok {
+					continue
+				}
+				if q, hasQ := im["quantity"]; hasQ {
+					if _, err := parseStrictInt64(q); err != nil {
+						return nil, fmt.Errorf("%w: items[%d].quantity: %w", ErrInvalidMandate, idx, err)
+					}
+				}
+				if acc, hasAcc := im["acceptable_items"].([]any); hasAcc {
+					for j, ra := range acc {
+						am, ok := ra.(map[string]any)
+						if !ok {
+							continue
+						}
+						if p, hasP := am["price"]; hasP {
+							if _, err := parseStrictInt64(p); err != nil {
+								return nil, fmt.Errorf("%w: items[%d].acceptable_items[%d].price: %w", ErrInvalidMandate, idx, j, err)
+							}
+						}
+					}
+				}
+			}
+		}
+		var c CheckoutLineItemsConstraint
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+		}
+		return c, nil
+	case ConstraintPaymentAmountRange:
+		maxVal, ok := m["max"]
+		if !ok {
+			return nil, fmt.Errorf("%w: %s.max is required", ErrInvalidMandate, typ)
+		}
+		maxInt, err := parseStrictInt64(maxVal)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s.max: %w", ErrInvalidMandate, typ, err)
+		}
+		var minPtr *int64
+		if minVal, hasMin := m["min"]; hasMin && minVal != nil {
+			minInt, err := parseStrictInt64(minVal)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %s.min: %w", ErrInvalidMandate, typ, err)
+			}
+			minPtr = &minInt
+		}
+		cur, _ := m["currency"].(string)
+		return PaymentAmountRangeConstraint{Type: typ, Currency: cur, Max: maxInt, Min: minPtr}, nil
+	case ConstraintPaymentAllowedPayees:
+		var c PaymentAllowedPayeesConstraint
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+		}
+		return c, nil
+	case ConstraintPaymentAllowedInstruments:
+		var c PaymentAllowedInstrumentsConstraint
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+		}
+		return c, nil
+	case ConstraintPaymentAllowedPISPs:
+		var c PaymentAllowedPISPsConstraint
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+		}
+		return c, nil
+	case ConstraintPaymentReference:
+		var c PaymentReferenceConstraint
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+		}
+		return c, nil
+	case ConstraintPaymentAgentRecurrence:
+		var maxOcc *int64
+		if v, has := m["max_occurrences"]; has && v != nil {
+			n, err := parseStrictInt64(v)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %s.max_occurrences: %w", ErrInvalidMandate, typ, err)
+			}
+			maxOcc = &n
+		}
+		freq, _ := m["frequency"].(string)
+		return PaymentAgentRecurrenceConstraint{Type: typ, Frequency: freq, MaxOccurrences: maxOcc}, nil
+	case ConstraintPaymentBudget:
+		maxVal, ok := m["max"]
+		if !ok {
+			return nil, fmt.Errorf("%w: %s.max is required", ErrInvalidMandate, typ)
+		}
+		maxInt, err := parseStrictInt64(maxVal)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s.max: %w", ErrInvalidMandate, typ, err)
+		}
+		cur, _ := m["currency"].(string)
+		return PaymentBudgetConstraint{Type: typ, Max: maxInt, Currency: cur}, nil
+	case ConstraintPaymentExecutionDate:
+		var c PaymentExecutionDateConstraint
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+		}
+		return c, nil
+	default:
+		return RawConstraint{Type: typ, Raw: slices.Clone(raw)}, nil
+	}
+}
+
+func parseISO8601Time(s string) (time.Time, error) {
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("invalid ISO-8601 timestamp %q", s)
+}

@@ -439,19 +439,19 @@ func TestProxyConstructorValidation(t *testing.T) {
 		t.Fatalf("NewRESTProxyHandler(http loopback without option) = %v, want ErrInsecureScheme", err)
 	}
 
-	// Unsupported P-384 signer in AP2Config fails eagerly at proxy construction.
-	p384Priv, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	// Unsupported P-224 signer in AP2Config fails eagerly at proxy construction.
+	p224Priv, _ := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
 	if _, err := proxy.NewRESTProxyHandler("http://127.0.0.1:8080",
 		proxy.WithAllowInsecureLoopback(true),
-		proxy.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{MerchantSigner: p384Priv}),
+		proxy.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{MerchantSigner: p224Priv}),
 	); !errors.Is(err, vdc.ErrAlgDisallowed) {
-		t.Fatalf("NewRESTProxyHandler(P-384) = %v, want ErrAlgDisallowed", err)
+		t.Fatalf("NewRESTProxyHandler(P-224) = %v, want ErrAlgDisallowed", err)
 	}
 	if _, err := proxy.NewMCPProxyHandler("http://127.0.0.1:8080",
 		proxy.WithAllowInsecureLoopback(true),
-		proxy.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{MerchantSigner: p384Priv}),
+		proxy.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{MerchantSigner: p224Priv}),
 	); !errors.Is(err, vdc.ErrAlgDisallowed) {
-		t.Fatalf("NewMCPProxyHandler(P-384) = %v, want ErrAlgDisallowed", err)
+		t.Fatalf("NewMCPProxyHandler(P-224) = %v, want ErrAlgDisallowed", err)
 	}
 }
 

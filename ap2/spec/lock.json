@@ -1,16 +1,46 @@
 {
   "spec": "AP2",
   "version": "v0.2",
-  "source_url": "https://ap2-protocol.org/ap2/specification/",
+  "source_url": "https://github.com/google-agentic-commerce/AP2/tree/main/code/sdk/schemas/ap2",
   "files": {
-    "schemas/checkout_mandate.schema.json": {
-      "sha256": "6ec782e701ca801bf87ef81ae133fabf82bd461536d979cb9035b70e46b99aa5"
+    "schemas/checkout_mandate.json": {
+      "sha256": "10c0341edfeaa9084d3704ef8e94869de20499c8e357068d65f8d622bf79483a"
     },
-    "schemas/payment_mandate.schema.json": {
-      "sha256": "383b0ea24e98d1ecd1ce8eb78b8d5700390e4bce25b927f591fc8365bc781688"
+    "schemas/checkout_receipt.json": {
+      "sha256": "941198a1fc1916d04813a8b8ccba4b407471305a6eb1b5338b1f67b6299764ea"
     },
-    "schemas/receipt.schema.json": {
-      "sha256": "0b14529155b2d883bf3d6677fc9d015fe4aecc82b094798be2779c5234a04cc5"
+    "schemas/open_checkout_mandate.json": {
+      "sha256": "bd6eb1c95a5ccb967259fae49100287755251c9d1bdb48342d96dd99fcb30b41"
+    },
+    "schemas/open_payment_mandate.json": {
+      "sha256": "65394d52af4d3326ab6b4bdcc2aa38d65a918d11b90efd8518c583bf015ab568"
+    },
+    "schemas/payment_mandate.json": {
+      "sha256": "94c4af64ed29825cb956705ae763d42f3c04d22feb60b8d838dae2bb1eea1fb1"
+    },
+    "schemas/payment_receipt.json": {
+      "sha256": "e7d52266c407d32bcc49959f91e8ddb73024a1803bef75b7bd368fb93849ba88"
+    },
+    "schemas/types/amount.json": {
+      "sha256": "15271efa8064539b8ded7c69f213ed7a1e64f8d9634b405ce926c2dcbbc41c0f"
+    },
+    "schemas/types/item.json": {
+      "sha256": "48c24532f105fda096ab89a27e04e896a597fda7e308e96cc88e11ce6a6632f9"
+    },
+    "schemas/types/jwk.json": {
+      "sha256": "4040c2b2a105cc5d66241896189cb9c59956246c9fab7dc38f9c1da98f12cacb"
+    },
+    "schemas/types/merchant.json": {
+      "sha256": "13457334d8577230a1cce5265971cfc02f68f5d4e97f74bd2e78128105d3ab31"
+    },
+    "schemas/types/payment_instrument.json": {
+      "sha256": "b3bcea7a7b5bbf2b0aa781135ac3b6907280822aa84797161c2d3d104d0cbe8c"
+    },
+    "schemas/types/pisp.json": {
+      "sha256": "60a5c8c09236f5d1e84a25bff4fd4cff05fb3fa8e3648cbab483322f27388630"
+    },
+    "schemas/types/receipt_status.json": {
+      "sha256": "ad51c1c20be72e286f4ff6fe2819145dcec7e5e3e0f6dc7870fcf748c06c1da0"
     },
     "vectors/autonomous_flow.json": {
       "sha256": "512175f8cf53d91814f378575c079433cbb019d63501dc03dacd00972949d991"

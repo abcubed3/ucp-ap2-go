@@ -3,7 +3,10 @@ package ap2_test
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"time"
@@ -208,4 +211,127 @@ func Example_signPaymentReceipt() {
 	fmt.Println(verified.Status, verified.Amount.AmountMinor, verified.Amount.Currency)
 	// Output:
 	// captured 4990 USD
+}
+
+func Example_verifyAutonomousV2ChainAndDispute() {
+	userPriv := deterministicEd25519Key(0x50)
+	agentPriv := deterministicEd25519Key(0x60)
+	merchPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	procPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentJWK, _ := vdc.JWKFromPublicKey(agentPriv.Public())
+
+	now := time.Unix(1750000000, 0)
+	exp := now.Add(30 * time.Minute).Unix()
+	checkoutJSON := map[string]any{
+		"id":       "chk_v2_ex",
+		"currency": "USD",
+		"merchant": map[string]any{"id": "merch_ex", "name": "Example Store"},
+		"totals":   []map[string]any{{"type": "total", "amount": 4990}},
+		"line_items": []map[string]any{
+			{"item": map[string]any{"id": "sku_ex", "price": 4990}, "quantity": 1},
+		},
+	}
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, checkoutJSON, vdc.CheckoutJWTConfig{KeyID: "merch-ex-1"})
+	if err != nil {
+		fmt.Println("SignCheckoutJWT:", err)
+		return
+	}
+
+	openChk, err := mandate.NewOpenCheckoutMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.CheckoutAllowedMerchantsConstraint{
+			Allowed: []mandate.Merchant{{ID: "merch_ex", Name: "Example Store"}},
+		}).
+		AddConstraint(mandate.CheckoutLineItemsConstraint{
+			Items: []mandate.LineItemRequirements{{
+				ID:              "req_ex",
+				AcceptableItems: []mandate.Item{{ID: "sku_ex", Title: "Example Item", Price: 4990}},
+				Quantity:        1,
+			}},
+		}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		fmt.Println("openChk:", err)
+		return
+	}
+	openChkTok, err := vdc.IssueOpenCheckoutMandateV2(userPriv, openChk, vdc.MandateIssueOptions{})
+	if err != nil {
+		fmt.Println("IssueOpenCheckoutMandateV2:", err)
+		return
+	}
+	openChkSDHash, _ := vdc.DigestTokenWithAlg(vdc.HashAlgSHA256, openChkTok)
+
+	closedChk, err := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(chkJWT).
+		CheckoutHash(chkHash).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	if err != nil {
+		fmt.Println("closedChk:", err)
+		return
+	}
+	chkChain, err := vdc.DelegateMandate(openChkTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://merchant.example",
+		Nonce:    "nonce-v2-ex",
+		IssuedAt: now.Unix(),
+	}, closedChk)
+	if err != nil {
+		fmt.Println("DelegateMandate chk:", err)
+		return
+	}
+	chkRec, err := receipt.IssueCheckoutSuccessReceipt(merchPriv, "https://merchant.example", "ord_v2_ex", chkChain, receipt.WithIssuedAt(now.Unix()))
+	if err != nil {
+		fmt.Println("chkRec:", err)
+		return
+	}
+
+	openPay, _ := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: openChkSDHash}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 10000}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	openPayTok, _ := vdc.IssueOpenPaymentMandateV2(userPriv, openPay, vdc.MandateIssueOptions{})
+
+	closedPay, _ := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: "merch_ex", Name: "Example Store"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 4990}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_ex", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	payChain, _ := vdc.DelegateMandate(openPayTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://processor.example",
+		Nonce:    "nonce-v2-ex",
+		IssuedAt: now.Unix(),
+	}, closedPay)
+	payRec, _ := receipt.IssuePaymentSuccessReceipt(procPriv, "https://processor.example", "pay_v2_ex", "psp_ex", "net_ex", payChain, receipt.WithIssuedAt(now.Unix()))
+
+	ev, err := verify.VerifyDispute(context.Background(), verify.DisputeBundle{
+		CheckoutMandateToken: chkChain,
+		CheckoutReceiptJWT:   chkRec,
+		PaymentMandateToken:  payChain,
+		PaymentReceiptJWT:    payRec,
+	}, verify.DisputeVerifyOptions{
+		ChainOptions: verify.ChainVerifyOptions{
+			RootKey:                      userPriv.Public(),
+			MerchantPublicKey:            &merchPriv.PublicKey,
+			Clock:                        func() time.Time { return now.Add(time.Minute) },
+			AllowMissingExpectedAudNonce: true,
+		},
+		ProcessorKey: &procPriv.PublicKey,
+	})
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+
+	fmt.Println(ev.Mode, ev.CheckoutReceipt.OrderID, ev.PaymentReceipt.PaymentID)
+	// Output:
+	// autonomous ord_v2_ex pay_v2_ex
 }
