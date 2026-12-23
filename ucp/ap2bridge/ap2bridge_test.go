@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -1204,13 +1205,13 @@ func TestRedemptionGuardBoundedEvictionZeroValueLeaseExpiryAndMultiTenant(t *tes
 	// 1. Zero-value &RedemptionGuard{} works out of the box with default bound.
 	var zeroGuard ap2bridge.RedemptionGuard
 	s1 := &ap2bridge.VerifiedSummary{
-		ClosedCheckoutJTI:    "zero_cc_1",
-		ClosedPaymentJTI:     "zero_cp_1",
-		ClosedCheckoutReference:  "zero_ch_1",
-		ClosedPaymentReference:   "zero_ph_1",
-		OpenPaymentJTI:       "zero_op_1",
-		OpenPaymentMaxAmount: mandate.Amount{Amount: 1000, Currency: "USD"},
-		Amount:               mandate.Amount{Amount: 600, Currency: "USD"},
+		ClosedCheckoutJTI:       "zero_cc_1",
+		ClosedPaymentJTI:        "zero_cp_1",
+		ClosedCheckoutReference: "zero_ch_1",
+		ClosedPaymentReference:  "zero_ph_1",
+		OpenPaymentJTI:          "zero_op_1",
+		OpenPaymentMaxAmount:    mandate.Amount{Amount: 1000, Currency: "USD"},
+		Amount:                  mandate.Amount{Amount: 600, Currency: "USD"},
 	}
 	if err := zeroGuard.RecordRedemption(t.Context(), s1); err != nil {
 		t.Fatalf("zeroGuard first redemption failed: %v", err)
@@ -1240,8 +1241,8 @@ func TestRedemptionGuardBoundedEvictionZeroValueLeaseExpiryAndMultiTenant(t *tes
 		return &ap2bridge.VerifiedSummary{
 			ClosedCheckoutJTI:       "cc_" + id,
 			ClosedPaymentJTI:        "cp_" + id,
-			ClosedCheckoutReference:     "ch_" + id,
-			ClosedPaymentReference:      "ph_" + id,
+			ClosedCheckoutReference: "ch_" + id,
+			ClosedPaymentReference:  "ph_" + id,
 			ClosedCheckoutExpiresAt: exp,
 			ClosedPaymentExpiresAt:  exp,
 			OpenPaymentExpiresAt:    exp,
@@ -1367,8 +1368,8 @@ func TestRedemptionGuardMinHeapEvictionAt16384Entries(t *testing.T) {
 		lease, err := guard.Reserve(t.Context(), "tenant-heap", &ap2bridge.VerifiedSummary{
 			ClosedCheckoutJTI:       "cc_" + strconv.Itoa(i),
 			ClosedPaymentJTI:        "cp_" + strconv.Itoa(i),
-			ClosedCheckoutReference:     "ch_" + strconv.Itoa(i),
-			ClosedPaymentReference:      "ph_" + strconv.Itoa(i),
+			ClosedCheckoutReference: "ch_" + strconv.Itoa(i),
+			ClosedPaymentReference:  "ph_" + strconv.Itoa(i),
 			ClosedCheckoutExpiresAt: exp,
 			ClosedPaymentExpiresAt:  exp,
 		}, 30*time.Second)
@@ -1398,8 +1399,8 @@ func TestRedemptionGuardMinHeapEvictionAt16384Entries(t *testing.T) {
 		lease, err := guard.Reserve(t.Context(), "tenant-heap", &ap2bridge.VerifiedSummary{
 			ClosedCheckoutJTI:       "cc_new_" + strconv.Itoa(i),
 			ClosedPaymentJTI:        "cp_new_" + strconv.Itoa(i),
-			ClosedCheckoutReference:     "ch_new_" + strconv.Itoa(i),
-			ClosedPaymentReference:      "ph_new_" + strconv.Itoa(i),
+			ClosedCheckoutReference: "ch_new_" + strconv.Itoa(i),
+			ClosedPaymentReference:  "ph_new_" + strconv.Itoa(i),
 			ClosedCheckoutExpiresAt: now.Add(30 * time.Minute),
 			ClosedPaymentExpiresAt:  now.Add(30 * time.Minute),
 		}, 30*time.Second)
@@ -2585,6 +2586,251 @@ func TestCumulativeBudgetEnforcedAcrossFreshKeyBindingsAndDisclosures(t *testing
 	if summary4.ClosedPaymentReference == summary1.ClosedPaymentReference {
 		t.Fatalf("expected distinct ClosedPaymentReference across delegations")
 	}
+}
+
+func TestRedemptionGuardEnforcesBudgetAcrossDisclosureReorderingAndSubsetting(t *testing.T) {
+	t.Parallel()
+
+	splitDisclosures := func(t *testing.T, opTok, merchA, merchB, instID string) (reordered, subsetA, subsetB string) {
+		t.Helper()
+		parts := strings.Split(opTok, "~")
+		if len(parts) < 5 {
+			t.Fatalf("expected at least 3 disclosures in opTok, got %d parts", len(parts))
+		}
+		issuerJWT := parts[0]
+
+		reorderedParts := append([]string(nil), parts...)
+		reorderedParts[1], reorderedParts[2] = reorderedParts[2], reorderedParts[1]
+		reordered = strings.Join(reorderedParts, "~")
+
+		var discA, discB, discInst string
+		for _, d := range parts[1 : len(parts)-1] {
+			raw, err := base64.RawURLEncoding.DecodeString(d)
+			if err != nil {
+				t.Fatalf("decode disclosure: %v", err)
+			}
+			s := string(raw)
+			switch {
+			case strings.Contains(s, `"`+merchA+`"`):
+				discA = d
+			case strings.Contains(s, `"`+merchB+`"`):
+				discB = d
+			case strings.Contains(s, `"`+instID+`"`):
+				discInst = d
+			}
+		}
+		if discA == "" || discB == "" || discInst == "" {
+			t.Fatalf("missing disclosures: merchA=%q merchB=%q inst=%q", discA, discB, discInst)
+		}
+		subsetA = strings.Join([]string{issuerJWT, discA, discInst, ""}, "~")
+		subsetB = strings.Join([]string{issuerJWT, discB, discInst, ""}, "~")
+		return reordered, subsetA, subsetB
+	}
+
+	t.Run("reordered disclosures share budget ledger in RedemptionGuard.Reserve", func(t *testing.T) {
+		t.Parallel()
+
+		fx := newAutonomousBridgeFixture(t, 1000)
+		guard := ap2bridge.NewRedemptionGuard()
+		nbf := fx.now.Unix()
+		exp := fx.now.Add(1 * time.Hour).Unix()
+		verifyOpts := verify.ChainVerifyOptions{
+			Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+		}
+
+		openChkSDHash, err := vdc.DigestTokenWithAlg(vdc.HashAlgSHA256, fx.openChk)
+		if err != nil {
+			t.Fatalf("DigestTokenWithAlg(fx.openChk): %v", err)
+		}
+		otherMerch := mandate.Merchant{ID: "merchant_other", Name: "Other Merchant"}
+		op, err := mandate.NewOpenPaymentMandateV2Builder().
+			CNF(cnfFromJWK(t, fx.agentJWK)).
+			PaymentInstrument(mandate.PaymentInstrument{ID: "card_4242", Type: "tokenized_card"}).
+			AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: openChkSDHash}).
+			AddConstraint(mandate.PaymentBudgetConstraint{Max: 1000, Currency: "USD"}).
+			AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 1000}).
+			AddConstraint(mandate.PaymentAllowedPayeesConstraint{Allowed: []mandate.Merchant{
+				{ID: fx.merchantID, Name: fx.merchantID},
+				otherMerch,
+			}}).
+			AddConstraint(mandate.PaymentAllowedInstrumentsConstraint{Allowed: []mandate.PaymentInstrument{
+				{ID: "card_4242", Type: "tokenized_card"},
+			}}).
+			IssuedAt(nbf).
+			ExpiresAt(exp).
+			Build()
+		if err != nil {
+			t.Fatalf("OpenPaymentMandateV2 Build: %v", err)
+		}
+		opBase, err := vdc.IssueOpenPaymentMandateV2(fx.userPriv, op, vdc.MandateIssueOptions{
+			JTI: "jti_op_reorder_guard",
+			CNF: fx.agentJWK,
+		})
+		if err != nil {
+			t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+		}
+		opReordered, _, _ := splitDisclosures(t, opBase, fx.merchantID, otherMerch.ID, "card_4242")
+
+		verifyOnly := func(t *testing.T, opRaw, checkoutID, ccJTI, cpJTI string, kbIat, amountMinor int64) *ap2bridge.VerifiedSummary {
+			t.Helper()
+			subFx := *fx
+			subFx.openPay = opRaw
+			subFx.now = time.Unix(kbIat, 0)
+			chk, req := subFx.buildClosedCompletion(t, checkoutID, ccJTI, cpJTI, amountMinor)
+			s, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+				PreviousSession:               fx.session,
+				CurrentSession:                fx.session,
+				Checkout:                      chk,
+				CompleteRequest:               req,
+				UserPublicKey:                 fx.userJWK,
+				AgentPublicKey:                fx.agentJWK,
+				MerchantPublicKey:             &fx.merchantPriv.PublicKey,
+				ExpectedMerchantID:            fx.merchantID,
+				ExpectedAudience:              fx.merchantID,
+				ExpectedNonce:                 checkoutID,
+				VerifyPaymentMandateInProcess: true,
+				VerifyOptions:                 verifyOpts,
+			})
+			if err != nil {
+				t.Fatalf("VerifyCompletion(%s): %v", checkoutID, err)
+			}
+			return s
+		}
+
+		s1 := verifyOnly(t, opBase, "chk_reord_1", "jti_cc_r1", "jti_cp_r1", nbf, 1000)
+		s2 := verifyOnly(t, opReordered, "chk_reord_2", "jti_cc_r2", "jti_cp_r2", nbf+1, 1000)
+
+		if s1.OpenPaymentSDHash == "" || s1.OpenPaymentSDHash != s2.OpenPaymentSDHash {
+			t.Fatalf("OpenPaymentSDHash mismatch across reordered disclosures: %q vs %q", s1.OpenPaymentSDHash, s2.OpenPaymentSDHash)
+		}
+
+		lease1, err := guard.Reserve(t.Context(), "tenant_1", s1, time.Minute)
+		if err != nil {
+			t.Fatalf("Reserve #1 (1000/1000) failed: %v", err)
+		}
+		if err := lease1.Commit(t.Context()); err != nil {
+			t.Fatalf("Commit #1 failed: %v", err)
+		}
+
+		_, err = guard.Reserve(t.Context(), "tenant_1", s2, time.Minute)
+		if !errors.Is(err, ap2bridge.ErrCumulativeBudgetExceeded) {
+			t.Fatalf("Reserve #2 (reordered disclosures) got err=%v, want ErrCumulativeBudgetExceeded", err)
+		}
+	})
+
+	t.Run("subsetted disclosures across two merchants share budget ledger in RedemptionGuard.Reserve", func(t *testing.T) {
+		t.Parallel()
+
+		fxA := newAutonomousBridgeFixture(t, 5000)
+		guard := ap2bridge.NewRedemptionGuard()
+		nbf := fxA.now.Unix()
+		exp := fxA.now.Add(1 * time.Hour).Unix()
+		verifyOpts := verify.ChainVerifyOptions{
+			Clock: func() time.Time { return fxA.now.Add(1 * time.Minute) },
+		}
+
+		// Build a second merchant fixture sharing the same user and agent keys and OpenCheckoutMandate.
+		merchBPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("GenerateKey(merchB): %v", err)
+		}
+		merchBID := "merchant_b"
+		merchB := mandate.Merchant{ID: merchBID, Name: "Merchant B"}
+
+		openChkSDHash, err := vdc.DigestTokenWithAlg(vdc.HashAlgSHA256, fxA.openChk)
+		if err != nil {
+			t.Fatalf("DigestTokenWithAlg(fxA.openChk): %v", err)
+		}
+
+		op, err := mandate.NewOpenPaymentMandateV2Builder().
+			CNF(cnfFromJWK(t, fxA.agentJWK)).
+			PaymentInstrument(mandate.PaymentInstrument{ID: "card_4242", Type: "tokenized_card"}).
+			AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: openChkSDHash}).
+			AddConstraint(mandate.PaymentBudgetConstraint{Max: 5000, Currency: "USD"}).
+			AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 5000}).
+			AddConstraint(mandate.PaymentAllowedPayeesConstraint{Allowed: []mandate.Merchant{
+				{ID: fxA.merchantID, Name: fxA.merchantID},
+				merchB,
+			}}).
+			AddConstraint(mandate.PaymentAllowedInstrumentsConstraint{Allowed: []mandate.PaymentInstrument{
+				{ID: "card_4242", Type: "tokenized_card"},
+			}}).
+			IssuedAt(nbf).
+			ExpiresAt(exp).
+			Build()
+		if err != nil {
+			t.Fatalf("OpenPaymentMandateV2 Build: %v", err)
+		}
+		opBase, err := vdc.IssueOpenPaymentMandateV2(fxA.userPriv, op, vdc.MandateIssueOptions{
+			JTI: "jti_op_subset_guard",
+			CNF: fxA.agentJWK,
+		})
+		if err != nil {
+			t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+		}
+		_, opSubsetA, opSubsetB := splitDisclosures(t, opBase, fxA.merchantID, merchBID, "card_4242")
+
+		fxA.openPay = opSubsetA
+		chkA, reqA := fxA.buildClosedCompletion(t, "chk_sub_a", "jti_cc_sa", "jti_cp_sa", 3000)
+		sA, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+			PreviousSession:               fxA.session,
+			CurrentSession:                fxA.session,
+			Checkout:                      chkA,
+			CompleteRequest:               reqA,
+			UserPublicKey:                 fxA.userJWK,
+			AgentPublicKey:                fxA.agentJWK,
+			MerchantPublicKey:             &fxA.merchantPriv.PublicKey,
+			ExpectedMerchantID:            fxA.merchantID,
+			ExpectedAudience:              fxA.merchantID,
+			ExpectedNonce:                 "chk_sub_a",
+			VerifyPaymentMandateInProcess: true,
+			VerifyOptions:                 verifyOpts,
+		})
+		if err != nil {
+			t.Fatalf("VerifyCompletion(Merchant A): %v", err)
+		}
+
+		fxB := *fxA
+		fxB.merchantID = merchBID
+		fxB.merchantPriv = merchBPriv
+		fxB.openPay = opSubsetB
+		fxB.now = time.Unix(nbf+1, 0)
+		chkB, reqB := fxB.buildClosedCompletion(t, "chk_sub_b", "jti_cc_sb", "jti_cp_sb", 3000)
+		sB, err := ap2bridge.VerifyCompletion(t.Context(), ap2bridge.CompletionInput{
+			PreviousSession:               fxB.session,
+			CurrentSession:                fxB.session,
+			Checkout:                      chkB,
+			CompleteRequest:               reqB,
+			UserPublicKey:                 fxB.userJWK,
+			AgentPublicKey:                fxB.agentJWK,
+			MerchantPublicKey:             &fxB.merchantPriv.PublicKey,
+			ExpectedMerchantID:            merchBID,
+			ExpectedAudience:              merchBID,
+			ExpectedNonce:                 "chk_sub_b",
+			VerifyPaymentMandateInProcess: true,
+			VerifyOptions:                 verifyOpts,
+		})
+		if err != nil {
+			t.Fatalf("VerifyCompletion(Merchant B): %v", err)
+		}
+
+		if sA.OpenPaymentSDHash == "" || sA.OpenPaymentSDHash != sB.OpenPaymentSDHash {
+			t.Fatalf("OpenPaymentSDHash mismatch across subsetted disclosures: %q vs %q", sA.OpenPaymentSDHash, sB.OpenPaymentSDHash)
+		}
+
+		leaseA, err := guard.Reserve(t.Context(), "tenant_shared", sA, time.Minute)
+		if err != nil {
+			t.Fatalf("Reserve(Merchant A 3000/5000) failed: %v", err)
+		}
+		if err := leaseA.Commit(t.Context()); err != nil {
+			t.Fatalf("Commit(Merchant A) failed: %v", err)
+		}
+
+		_, err = guard.Reserve(t.Context(), "tenant_shared", sB, time.Minute)
+		if !errors.Is(err, ap2bridge.ErrCumulativeBudgetExceeded) {
+			t.Fatalf("Reserve(Merchant B 3000/5000 subsetted) got err=%v, want ErrCumulativeBudgetExceeded", err)
+		}
+	})
 }
 
 func TestRedemptionGuardOpenKeyFallbackIgnoresPresentationHash(t *testing.T) {

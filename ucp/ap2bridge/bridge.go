@@ -38,6 +38,8 @@ type VerifiedSummary struct {
 	ClosedCheckoutReference string
 	ClosedPaymentReference  string
 	OpenCheckoutSDHash      string
+	// OpenPaymentSDHash is the digest of the root OpenPaymentMandate's immutable
+	// issuer-signed JWT, making it invariant across disclosure reordering and subsetting.
 	OpenPaymentSDHash       string
 	Total                   mandate.Amount
 	Amount                  mandate.Amount
@@ -1720,25 +1722,25 @@ func findTotalEntry(totals []schema.Total) (int64, bool) {
 
 // CheckoutMiddlewareConfig configures [WrapCheckoutService] and [WrapEnvelopeHandler].
 type CheckoutMiddlewareConfig struct {
-	MerchantSigner               crypto.Signer
-	MerchantKeyID                string
-	MerchantProfile              *discovery.Profile
-	MerchantKeyResolver          KeyResolver
-	CredentialProviderPublicKey  crypto.PublicKey
-	ExpectedMerchantID           string
-	ExpectedAudience             string
-	TenantID                     string
+	MerchantSigner                crypto.Signer
+	MerchantKeyID                 string
+	MerchantProfile               *discovery.Profile
+	MerchantKeyResolver           KeyResolver
+	CredentialProviderPublicKey   crypto.PublicKey
+	ExpectedMerchantID            string
+	ExpectedAudience              string
+	TenantID                      string
 	VerifyPaymentMandateInProcess bool
-	AllowLegacyAP2PaymentMandate bool
-	EmitRejectionReceipts        bool
-	ResolveTrustAnchors          func(ctx context.Context, meta transport.RequestMeta) (userKey, agentKey *vdc.JWK, err error)
-	IssueReceipts                func(ctx context.Context, rawCompletedCheckout []byte, summary *VerifiedSummary) (checkoutReceiptJWS, paymentReceiptJWS string, err error)
-	RedemptionStore              RedemptionStore
-	CheckoutSessionStore         transport.CheckoutSessionStore
-	CheckoutStateResolver        transport.CheckoutStateResolver
-	LeaseTTL                     time.Duration
-	VerifyOptions                verify.ChainVerifyOptions
-	Telemetry                    ucptelemetry.Hook
+	AllowLegacyAP2PaymentMandate  bool
+	EmitRejectionReceipts         bool
+	ResolveTrustAnchors           func(ctx context.Context, meta transport.RequestMeta) (userKey, agentKey *vdc.JWK, err error)
+	IssueReceipts                 func(ctx context.Context, rawCompletedCheckout []byte, summary *VerifiedSummary) (checkoutReceiptJWS, paymentReceiptJWS string, err error)
+	RedemptionStore               RedemptionStore
+	CheckoutSessionStore          transport.CheckoutSessionStore
+	CheckoutStateResolver         transport.CheckoutStateResolver
+	LeaseTTL                      time.Duration
+	VerifyOptions                 verify.ChainVerifyOptions
+	Telemetry                     ucptelemetry.Hook
 }
 
 const maxPendingAuthLeaseTTL = 15 * time.Minute

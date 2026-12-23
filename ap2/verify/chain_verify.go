@@ -45,9 +45,9 @@ type ChainVerifyOptions struct {
 	ExpectedTotal                *mandate.Amount
 	ExpectedTransactionID        string
 	ExpectedOpenCheckoutHash     string
-	Usage              *MandateUsageContext
-	InstrumentRegistry *mandate.InstrumentBinderRegistry
-	Observer           telemetry.Observer
+	Usage                        *MandateUsageContext
+	InstrumentRegistry           *mandate.InstrumentBinderRegistry
+	Observer                     telemetry.Observer
 }
 
 // VerifiedCheckoutChain holds the verified artifacts from a Checkout Mandate
@@ -69,12 +69,15 @@ type VerifiedCheckoutChain struct {
 // VerifiedPaymentChain holds the verified artifacts from a Payment Mandate
 // (`mandate.payment.1` or `mandate.payment.open.1 -> ... -> mandate.payment.1`) chain.
 type VerifiedPaymentChain struct {
-	Mode                   string
-	ClosedMandate          *mandate.PaymentMandate
-	OpenMandates           []*mandate.OpenPaymentMandate
-	ChainDepth             int
-	HashMode               string
-	SDAlg                  string
+	Mode          string
+	ClosedMandate *mandate.PaymentMandate
+	OpenMandates  []*mandate.OpenPaymentMandate
+	ChainDepth    int
+	HashMode      string
+	SDAlg         string
+	// OpenPaymentSDHash is the digest of the root OpenPaymentMandate's immutable
+	// issuer-signed JWT (computed with its `_sd_alg`), making it invariant across
+	// holder disclosure reordering and subsetting.
 	OpenPaymentSDHash      string
 	ClosedPaymentReference string
 	ParsedChain            *vdc.ParsedChain
@@ -299,7 +302,7 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 		}
 		openMandates = append(openMandates, &opm)
 		if i == startIdx {
-			openSDHash, err = vdc.DigestTokenWithAlg(parsed.Hops[i].SDAlg, parsed.Hops[i].SDJWTNoKB)
+			openSDHash, err = vdc.DigestTokenWithAlg(parsed.Hops[i].SDAlg, parsed.Hops[i].IssuerJWT)
 			if err != nil {
 				return nil, fmt.Errorf("%w: computing open_payment_sd_hash: %w", ErrDisclosureTampered, err)
 			}
