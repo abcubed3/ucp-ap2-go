@@ -3,27 +3,23 @@ package signing
 import (
 	"context"
 	"crypto/ecdsa"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/internal/profilehttp"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 )
 
 // WellKnownAgentProfilePath is the standard well-known path for hosting a
 // platform or agent UCP discovery profile and P-256 signing keys.
 const WellKnownAgentProfilePath = "/.well-known/ucp-agent"
-
-const defaultAgentProfileCacheMaxAge = 5 * time.Minute
 
 // AgentProfileConfig configures [NewAgentProfileHandler] for serving a
 // /.well-known/ucp-agent (or /.well-known/ucp) profile document with P-256
@@ -63,37 +59,27 @@ type AgentProfileConfig struct {
 // compatible with [discovery.Fetcher] and [ProfileKeyResolver].
 func NewAgentProfileHandler(cfg AgentProfileConfig) (http.Handler, error) {
 	urlOpts := discovery.URLValidationOptions{AllowInsecureLoopback: cfg.AllowInsecureLoopback}
-	cacheControl := formatProfileCacheControl(cfg.CacheMaxAge)
+	cacheControl := profilehttp.FormatCacheControl(cfg.CacheMaxAge)
 
 	if cfg.ProfileProvider != nil {
 		provider := cfg.ProfileProvider
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodGet && r.Method != http.MethodHead {
-				w.Header().Set("Allow", "GET, HEAD")
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			if !profilehttp.CheckMethodGetOrHead(w, r) {
 				return
 			}
 			prof, err := provider(r.Context())
 			if err != nil || prof == nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("X-Content-Type-Options", "nosniff")
-				w.WriteHeader(http.StatusInternalServerError)
-				if r.Method != http.MethodHead {
-					_, _ = w.Write([]byte(`{"code":"profile_unavailable","message":"failed to load agent profile"}`))
-				}
+				profilehttp.WriteJSONError(w, r, http.StatusInternalServerError,
+					[]byte(`{"code":"profile_unavailable","message":"failed to load agent profile"}`))
 				return
 			}
 			body, etag, err := marshalValidatedAgentProfile(prof, urlOpts)
 			if err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("X-Content-Type-Options", "nosniff")
-				w.WriteHeader(http.StatusInternalServerError)
-				if r.Method != http.MethodHead {
-					_, _ = w.Write([]byte(`{"code":"invalid_profile","message":"agent profile validation failed"}`))
-				}
+				profilehttp.WriteJSONError(w, r, http.StatusInternalServerError,
+					[]byte(`{"code":"invalid_profile","message":"agent profile validation failed"}`))
 				return
 			}
-			writeProfileResponse(w, r, body, etag, cacheControl)
+			profilehttp.WriteProfileResponse(w, r, body, etag, cacheControl)
 		}), nil
 	}
 
@@ -107,12 +93,10 @@ func NewAgentProfileHandler(cfg AgentProfileConfig) (http.Handler, error) {
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		if !profilehttp.CheckMethodGetOrHead(w, r) {
 			return
 		}
-		writeProfileResponse(w, r, body, etag, cacheControl)
+		profilehttp.WriteProfileResponse(w, r, body, etag, cacheControl)
 	}), nil
 }
 
@@ -194,51 +178,5 @@ func marshalValidatedAgentProfile(prof *discovery.Profile, urlOpts discovery.URL
 	if err != nil {
 		return nil, "", fmt.Errorf("signing: marshaling agent profile: %w", err)
 	}
-	sum := sha256.Sum256(body)
-	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
-	return body, etag, nil
-}
-
-func formatProfileCacheControl(maxAge time.Duration) string {
-	if maxAge < 0 {
-		return "no-store"
-	}
-	if maxAge == 0 {
-		maxAge = defaultAgentProfileCacheMaxAge
-	}
-	secs := int64(maxAge / time.Second)
-	if secs <= 0 {
-		secs = 1
-	}
-	return "public, max-age=" + strconv.FormatInt(secs, 10)
-}
-
-func writeProfileResponse(w http.ResponseWriter, r *http.Request, body []byte, etag, cacheControl string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", cacheControl)
-	w.Header().Set("ETag", etag)
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-
-	if matchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(body) // #nosec G705 -- validated JSON profile with application/json and nosniff headers
-	}
-}
-
-func matchesIfNoneMatch(headerVal, etag string) bool {
-	if strings.TrimSpace(headerVal) == "" {
-		return false
-	}
-	for part := range strings.SplitSeq(headerVal, ",") {
-		tag := strings.TrimSpace(part)
-		if tag == "*" || tag == etag || strings.TrimPrefix(tag, "W/") == etag {
-			return true
-		}
-	}
-	return false
+	return body, profilehttp.ComputeETag(body), nil
 }

@@ -1477,12 +1477,19 @@ func startGoConformanceTargets(simSecret string) (*httptest.Server, *httptest.Se
 		Transport: backendTLSClient.Transport,
 	}
 
-	proxyMux := http.NewServeMux()
-	proxyMux.HandleFunc("GET /.well-known/ucp", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "public, max-age=3600")
-		_ = json.NewEncoder(w).Encode(proxyProfile)
+	proxyDiscoveryHandler, err := transport.NewDiscoveryHandler(discovery.HandlerConfig{
+		Profile:               proxyProfile,
+		CacheMaxAge:           time.Hour,
+		AllowInsecureLoopback: true,
 	})
+	if err != nil {
+		directTS.Close()
+		_ = proxyLn.Close()
+		return nil, nil, "", "", nil, err
+	}
+
+	proxyMux := http.NewServeMux()
+	proxyMux.Handle(discovery.WellKnownPath, proxyDiscoveryHandler)
 	proxyMux.Handle("/ucp/", restProxy)
 	proxyMux.Handle("/mcp", mcpProxy)
 	proxyMux.Handle("/testing/", simForwarder)

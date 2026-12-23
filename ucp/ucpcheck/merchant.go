@@ -254,7 +254,6 @@ type Server struct {
 	versions     []string
 	profile      *discovery.Profile
 	profiles     []*discovery.Profile
-	etag         string
 	signingKeyID string
 	signingKey   *ecdsa.PrivateKey
 	signer       crypto.Signer
@@ -502,12 +501,16 @@ func NewServer(opts ...Option) (*Server, error) {
 		}),
 	)
 
+	discoveryHandler, err := wrapper.DiscoveryHandler()
+	if err != nil {
+		return nil, fmt.Errorf("ucpcheck: creating discovery handler: %w", err)
+	}
+
 	s := &Server{
 		baseURL:      cfg.baseURL,
 		versions:     versions,
 		profile:      primaryProfile,
 		profiles:     profiles,
-		etag:         fmt.Sprintf("%q", "ucpcheck-"+primaryProfile.UCP.Version+"-v1"),
 		signingKeyID: cfg.signingKeyID,
 		signingKey:   cfg.signingKey,
 		signer:       cachedSigner,
@@ -521,7 +524,7 @@ func NewServer(opts ...Option) (*Server, error) {
 		mockVerifier: mockVerifier,
 		mux:          http.NewServeMux(),
 	}
-	s.mux.HandleFunc("GET /.well-known/ucp", s.handleWellKnown)
+	s.mux.Handle(discovery.WellKnownPath, discoveryHandler)
 	s.mux.Handle(a2a.WellKnownAgentCardPath, a2aHandler)
 	if oauthMeta != nil {
 		s.mux.Handle(identity.WellKnownOAuthPath, identity.NewMetadataHandler(*oauthMeta))
@@ -650,28 +653,6 @@ func (s *Server) RevokeAccessToken(token string) {
 		return
 	}
 	s.mockVerifier.revoke(token)
-}
-
-func (s *Server) handleWellKnown(w http.ResponseWriter, r *http.Request) {
-	prof := s.profile
-	etag := s.etag
-	if reqVer := strings.TrimSpace(r.URL.Query().Get("version")); reqVer != "" {
-		for _, candidate := range s.profiles {
-			if candidate != nil && candidate.UCP.Version == reqVer {
-				prof = candidate
-				etag = fmt.Sprintf("%q", "ucpcheck-"+candidate.UCP.Version+"-v1")
-				break
-			}
-		}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "max-age=60")
-	w.Header().Set("ETag", etag)
-	if r.Header.Get("If-None-Match") == etag {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	_ = json.NewEncoder(w).Encode(prof)
 }
 
 func filterHandlersByCapabilities(merchant *Merchant, caps []string) transport.Handlers {
