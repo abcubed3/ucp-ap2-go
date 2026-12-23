@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -77,6 +78,7 @@ type options struct {
 	webhookTargetResolver WebhookTargetResolver
 	ap2Observer           ap2telemetry.Observer
 	ucpHook               ucptelemetry.Hook
+	logger                *slog.Logger
 	requireSignatures     bool
 	clock                 func() time.Time
 	redemptionGuard       *ap2bridge.RedemptionGuard
@@ -186,6 +188,12 @@ func WithAP2Observer(obs ap2telemetry.Observer) Option {
 // negotiation, transport, and webhook telemetry.
 func WithUCPHook(hook ucptelemetry.Hook) Option {
 	return func(o *options) { o.ucpHook = hook }
+}
+
+// WithLogger enables built-in [log/slog] structured diagnostics across UCP
+// transport, AP2 verification, and webhooks without requiring OpenTelemetry.
+func WithLogger(logger *slog.Logger) Option {
+	return func(o *options) { o.logger = logger }
 }
 
 // WithRequireSignatures controls RFC 9421 request signature enforcement (default true).
@@ -338,6 +346,13 @@ func NewServer(opts ...Option) (*Server, error) {
 	if cfg.httpClient != nil {
 		senderOpts = append(senderOpts, webhooks.WithHTTPClient(cfg.httpClient))
 	}
+	effectiveUCPHook := cfg.ucpHook
+	effectiveAP2Obs := cfg.ap2Observer
+	if cfg.logger != nil {
+		effectiveUCPHook = ucptelemetry.NewMultiHook(effectiveUCPHook, ucptelemetry.NewSlogHook(cfg.logger))
+		effectiveAP2Obs = ap2telemetry.NewMultiObserver(effectiveAP2Obs, ap2telemetry.NewSlogObserver(cfg.logger))
+	}
+
 	whSender, err := webhooks.NewSender(senderOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("merchant: creating webhook sender: %w", err)
@@ -356,7 +371,7 @@ func NewServer(opts ...Option) (*Server, error) {
 		userPublicKey:         cfg.userPublicKey,
 		userKeyResolver:       cfg.userKeyResolver,
 		agentKey:              cfg.agentPublicKey,
-		ap2Observer:           cfg.ap2Observer,
+		ap2Observer:           effectiveAP2Obs,
 		webhookSender:         whSender,
 		webhookURL:            cfg.webhookURL,
 		webhookTargetResolver: cfg.webhookTargetResolver,
@@ -375,9 +390,9 @@ func NewServer(opts ...Option) (*Server, error) {
 		VerifyPaymentMandateInProcess: true,
 		VerifyOptions: verify.ChainVerifyOptions{
 			Clock:    cfg.clock,
-			Observer: cfg.ap2Observer,
+			Observer: effectiveAP2Obs,
 		},
-		Telemetry: cfg.ucpHook,
+		Telemetry: effectiveUCPHook,
 		ResolveTrustAnchors: func(ctx context.Context, meta transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			var completeReq schema.CompleteCheckoutRequest
 			if len(meta.RawRequest) > 0 {
@@ -415,6 +430,7 @@ func NewServer(opts ...Option) (*Server, error) {
 		transport.WithMerchantProfile(profile),
 		transport.WithMerchantURL(cfg.baseURL),
 		transport.WithTelemetryHook(cfg.ucpHook),
+		transport.WithLogger(cfg.logger),
 		transport.WithClock(cfg.clock),
 		transport.WithRequireUCPAgent(true),
 		transport.WithAllowedOrigins([]string{"https://agent.example"}),

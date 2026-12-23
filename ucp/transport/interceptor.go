@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"slices"
@@ -86,6 +87,8 @@ type wrapperConfig struct {
 	requireAgent             bool
 	allowedOrigins           []string
 	hook                     telemetry.Hook
+	logger                   *slog.Logger
+	debugLogging             bool
 	clock                    func() time.Time
 	maxIdemEntries           int
 	maxSessions              int
@@ -129,6 +132,12 @@ func (c *wrapperConfig) normalize() {
 		c.hook = telemetry.Nop()
 	} else {
 		c.hook = telemetry.Safe(c.hook)
+	}
+	if c.logger != nil || c.debugLogging {
+		c.hook = telemetry.NewMultiHook(
+			c.hook,
+			telemetry.NewSlogHook(c.logger, telemetry.WithSlogDebug(c.debugLogging)),
+		)
 	}
 	if c.fetcher == nil && c.agentResolver == nil {
 		fetcherOpts := []discovery.Option{discovery.WithAllowInsecureLoopback(c.allowInsecureLoopback)}
@@ -238,6 +247,19 @@ func WithAllowedOrigins(origins []string) WrapperOption {
 // WithTelemetryHook attaches a [telemetry.Hook] to receive negotiation and server transport events.
 func WithTelemetryHook(hook telemetry.Hook) WrapperOption {
 	return func(c *wrapperConfig) { c.hook = telemetry.Safe(hook) }
+}
+
+// WithLogger enables structured [log/slog] diagnostics on the wrapper via
+// [telemetry.SlogHook]. When combined with [WithTelemetryHook], both hooks
+// receive every event via [telemetry.MultiHook].
+func WithLogger(logger *slog.Logger) WrapperOption {
+	return func(c *wrapperConfig) { c.logger = logger }
+}
+
+// WithDebugLogging enables verbose [log/slog] diagnostics on the wrapper.
+// When no explicit logger is configured via [WithLogger], [slog.Default] is used.
+func WithDebugLogging(enabled bool) WrapperOption {
+	return func(c *wrapperConfig) { c.debugLogging = enabled }
 }
 
 // WithClock overrides the clock used for telemetry duration measurement and store TTLs.

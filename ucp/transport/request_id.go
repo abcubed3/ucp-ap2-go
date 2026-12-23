@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ucp/internal/pii"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 )
@@ -17,36 +18,64 @@ const (
 	HeaderRequestID = "Request-Id"
 	// MaxRequestIDLength bounds accepted Request-Id header values to prevent
 	// unbounded cardinality and header/log abuse.
-	MaxRequestIDLength = 128
+	MaxRequestIDLength = pii.MaxRequestIDLength
 )
 
-type requestIDContextKey struct{}
+type (
+	requestIDContextKey    struct{}
+	responseMetaContextKey struct{}
+)
+
+// ResponseMeta captures sanitized HTTP response metadata (the echoed
+// [HeaderRequestID] and HTTP status code) recorded during a client transport
+// call via [WithResponseMeta].
+type ResponseMeta struct {
+	RequestID  string
+	StatusCode int
+}
+
+// WithResponseMeta returns a derived context that records sanitized response
+// metadata (echoed [HeaderRequestID] and HTTP status code) into dst when a
+// client call receives an HTTP response (on both success and failure).
+// If dst is nil, ctx is returned unchanged.
+func WithResponseMeta(ctx context.Context, dst *ResponseMeta) context.Context {
+	if dst == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, responseMetaContextKey{}, dst)
+}
+
+// RecordResponseMeta populates any [*ResponseMeta] attached to ctx via
+// [WithResponseMeta] with statusCode and the sanitized [HeaderRequestID] from
+// header. It is a no-op when no recorder is attached to ctx.
+func RecordResponseMeta(ctx context.Context, statusCode int, header http.Header) {
+	if ctx == nil {
+		return
+	}
+	dst, ok := ctx.Value(responseMetaContextKey{}).(*ResponseMeta)
+	if !ok || dst == nil {
+		return
+	}
+	dst.StatusCode = statusCode
+	if header != nil {
+		dst.RequestID = SanitizeRequestID(header.Get(HeaderRequestID))
+	} else {
+		dst.RequestID = ""
+	}
+}
 
 // ValidateRequestID reports whether id is a non-empty ASCII token composed
 // strictly of [A-Za-z0-9._-] with length <= [MaxRequestIDLength].
 func ValidateRequestID(id string) bool {
-	if len(id) == 0 || len(id) > MaxRequestIDLength {
-		return false
-	}
-	for i := range len(id) {
-		b := id[i]
-		if (b >= 'A' && b <= 'Z') ||
-			(b >= 'a' && b <= 'z') ||
-			(b >= '0' && b <= '9') ||
-			b == '.' || b == '_' || b == '-' {
-			continue
-		}
-		return false
-	}
-	return true
+	return pii.ValidateRequestID(id)
 }
 
 // SanitizeRequestID returns id if it satisfies [ValidateRequestID], or "" otherwise.
 func SanitizeRequestID(id string) string {
-	if !ValidateRequestID(id) {
-		return ""
-	}
-	return id
+	return pii.SanitizeRequestID(id)
 }
 
 // GenerateRequestID returns a cryptographically random RFC 4122 UUIDv4 string

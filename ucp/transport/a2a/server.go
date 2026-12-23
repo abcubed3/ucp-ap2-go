@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"slices"
@@ -188,6 +189,22 @@ func WithRequireLinkedIdentity(ops ...string) ServerOption {
 	}
 }
 
+// WithServerLogger enables structured [log/slog] diagnostics on the underlying
+// [transport.ServiceWrapper] via [telemetry.SlogHook].
+func WithServerLogger(logger *slog.Logger) ServerOption {
+	return func(c *serverConfig) {
+		c.wrapperOpts = append(c.wrapperOpts, transport.WithLogger(logger))
+	}
+}
+
+// WithServerDebugLogging enables verbose [log/slog] diagnostics on the underlying
+// [transport.ServiceWrapper].
+func WithServerDebugLogging(enabled bool) ServerOption {
+	return func(c *serverConfig) {
+		c.wrapperOpts = append(c.wrapperOpts, transport.WithDebugLogging(enabled))
+	}
+}
+
 // Server serves UCP 2026-08-25 commerce operations over A2A JSON-RPC 2.0
 // backed by a [*transport.EnvelopeEngine] and optional /.well-known/agent-card.json.
 type Server struct {
@@ -323,6 +340,10 @@ func (s *Server) AgentCard() *AgentCard {
 
 // ServeHTTP implements [http.Handler].
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	transport.RequestIDMiddleware(http.HandlerFunc(s.serveHTTP)).ServeHTTP(w, r)
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	hook := s.telemetryHook()
 	ctx := telemetry.ExtractHTTP(r.Context(), hook, r.Header)
 	if ctx != r.Context() {
@@ -496,6 +517,9 @@ func (s *Server) handleMessageSend(w http.ResponseWriter, r *http.Request, req R
 	if err != nil {
 		writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
 		return
+	}
+	if reqMeta.RequestID == "" {
+		reqMeta.RequestID = transport.RequestIDFromContext(ctx)
 	}
 
 	env := &transport.OperationEnvelope{

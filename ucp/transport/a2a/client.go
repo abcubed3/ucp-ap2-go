@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -95,6 +96,19 @@ func WithClock(clock func() time.Time) ClientOption {
 // WithTelemetryHook attaches a [telemetry.Hook] to receive client transport events.
 func WithTelemetryHook(hook telemetry.Hook) ClientOption {
 	return func(c *Client) { c.cfg.TelemetryHook = hook }
+}
+
+// WithLogger enables structured [log/slog] diagnostics on the A2A client via
+// [telemetry.SlogHook]. When combined with [WithTelemetryHook], both hooks
+// receive every event via [telemetry.MultiHook].
+func WithLogger(logger *slog.Logger) ClientOption {
+	return func(c *Client) { c.cfg.Logger = logger }
+}
+
+// WithDebugLogging enables verbose [log/slog] diagnostics on the A2A client.
+// When no explicit logger is configured via [WithLogger], [slog.Default] is used.
+func WithDebugLogging(enabled bool) ClientOption {
+	return func(c *Client) { c.cfg.DebugLogging = enabled }
 }
 
 // WithRetryBackoffs overrides the transient 429/502/503/504 retry backoff schedule.
@@ -833,7 +847,7 @@ func (c *Client) callRPC(ctx context.Context, op, method string, params any, mut
 		extHeader = extHeader + ", " + AP2ExtensionURI
 	}
 
-	status, _, respBody, err := transport.DoHTTPWithRetry(
+	status, respHeader, respBody, err := transport.DoHTTPWithRetry(
 		ctx,
 		&c.cfg,
 		transport.TransportA2A,
@@ -887,15 +901,15 @@ func (c *Client) callRPC(ctx context.Context, op, method string, params any, mut
 	var rpcResp RPCResponse
 	if uErr := json.Unmarshal(respBody, &rpcResp); uErr != nil {
 		if status < 200 || status >= 300 {
-			return nil, transport.DecodeHTTPError(status, respBody)
+			return nil, transport.DecodeHTTPErrorWithHeader(status, respHeader, respBody)
 		}
 		return nil, fmt.Errorf("%w: decoding A2A JSON-RPC response: %w", transport.ErrInvalidResponse, uErr)
 	}
 	if rpcResp.Error != nil {
-		return nil, normalizeRPCError(rpcResp.Error, status)
+		return nil, normalizeRPCError(rpcResp.Error, status, respHeader)
 	}
 	if status < 200 || status >= 300 {
-		return nil, transport.DecodeHTTPError(status, respBody)
+		return nil, transport.DecodeHTTPErrorWithHeader(status, respHeader, respBody)
 	}
 	if len(bytes.TrimSpace(rpcResp.Result)) == 0 {
 		return nil, fmt.Errorf("%w: empty A2A JSON-RPC result", transport.ErrInvalidResponse)
@@ -907,12 +921,15 @@ func (c *Client) callRPC(ctx context.Context, op, method string, params any, mut
 	return &task, nil
 }
 
-func normalizeRPCError(rpcErr *RPCError, httpStatus int) error {
+func normalizeRPCError(rpcErr *RPCError, httpStatus int, header http.Header) error {
 	if rpcErr == nil {
 		return nil
 	}
 	cp := *rpcErr
 	cp.Message = transport.SanitizeMessage(rpcErr.Message)
+	if header != nil {
+		cp.RequestID = transport.SanitizeRequestID(header.Get(transport.HeaderRequestID))
+	}
 	switch rpcErr.Code {
 	case CodeTaskNotFound:
 		cp.cause = fmt.Errorf("%w: %w", ErrTaskNotFound, transport.ErrNotFound)
@@ -944,7 +961,7 @@ func normalizeRPCError(rpcErr *RPCError, httpStatus int) error {
 		cp.cause = transport.ErrInvalidRequest
 	default:
 		if httpStatus >= 400 {
-			cp.cause = transport.DecodeHTTPError(httpStatus, nil)
+			cp.cause = transport.DecodeHTTPErrorWithHeader(httpStatus, header, nil)
 		}
 	}
 	return &cp

@@ -153,10 +153,11 @@ type RPCResponse struct {
 
 // RPCError represents a structured JSON-RPC 2.0 error payload.
 type RPCError struct {
-	Code    int             `json:"code"`
-	Message string          `json:"message"`
-	Data    json.RawMessage `json:"data,omitzero"`
-	cause   error
+	Code      int             `json:"code"`
+	Message   string          `json:"message"`
+	Data      json.RawMessage `json:"data,omitzero"`
+	RequestID string          `json:"-"`
+	cause     error
 }
 
 // Error implements error without exposing buyer PII.
@@ -164,7 +165,11 @@ func (e *RPCError) Error() string {
 	if e == nil {
 		return "<nil>"
 	}
-	return fmt.Sprintf("a2a rpc error (%d): %s", e.Code, transport.SanitizeMessage(e.Message))
+	base := fmt.Sprintf("a2a rpc error (%d): %s", e.Code, transport.SanitizeMessage(e.Message))
+	if reqID := transport.SanitizeRequestID(e.RequestID); reqID != "" {
+		return fmt.Sprintf("%s (request_id=%s)", base, reqID)
+	}
+	return base
 }
 
 // Unwrap returns any mapped transport sentinel error.
