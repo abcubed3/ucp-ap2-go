@@ -459,7 +459,15 @@ func enrichToolInputSchema(raw json.RawMessage, includeAP2 bool) json.RawMessage
 	return encoded
 }
 
+// onExtractMarshalFallback is an internal test hook invoked when
+// extractSDKToolPayloadWithRaw falls back to json.Marshal (nil in production).
+var onExtractMarshalFallback func()
+
 func extractSDKToolPayload(res *sdkmcp.CallToolResult) []byte {
+	return extractSDKToolPayloadWithRaw(res, nil, "")
+}
+
+func extractSDKToolPayloadWithRaw(res *sdkmcp.CallToolResult, rawHTTPBody []byte, contentType string) []byte {
 	if res == nil {
 		return nil
 	}
@@ -473,18 +481,80 @@ func extractSDKToolPayload(res *sdkmcp.CallToolResult) []byte {
 			if len(v) > 0 {
 				return v
 			}
-		default:
-			if raw, err := json.Marshal(v); err == nil && len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
-				return raw
-			}
 		}
 	}
 	for _, c := range res.Content {
-		if tc, ok := c.(*sdkmcp.TextContent); ok && tc.Text != "" {
+		if tc, ok := c.(*sdkmcp.TextContent); ok && strings.TrimSpace(tc.Text) != "" {
 			return []byte(tc.Text)
 		}
 	}
+	if res.StructuredContent != nil {
+		if len(rawHTTPBody) > 0 {
+			if raw := extractStructuredContentFromHTTPBody(contentType, rawHTTPBody); len(raw) > 0 {
+				return raw
+			}
+		}
+		if onExtractMarshalFallback != nil {
+			onExtractMarshalFallback()
+		}
+		if raw, err := json.Marshal(res.StructuredContent); err == nil && len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+			return raw
+		}
+	}
 	return nil
+}
+
+func extractStructuredContentFromHTTPBody(contentType string, body []byte) []byte {
+	mediaType := strings.ToLower(strings.TrimSpace(contentType))
+	if semi := strings.IndexByte(mediaType, ';'); semi >= 0 {
+		mediaType = strings.TrimSpace(mediaType[:semi])
+	}
+	if mediaType == "text/event-stream" {
+		var dataLines []string
+		extract := func() []byte {
+			if len(dataLines) == 0 {
+				return nil
+			}
+			payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
+			dataLines = dataLines[:0]
+			if payload == "" || payload == "[DONE]" {
+				return nil
+			}
+			return extractStructuredContentFromJSON([]byte(payload))
+		}
+		scanner := bufio.NewScanner(bytes.NewReader(body))
+		scanner.Buffer(make([]byte, 0, 4096), len(body)+64)
+		for scanner.Scan() {
+			line := strings.TrimSuffix(scanner.Text(), "\r")
+			if line == "" {
+				if raw := extract(); len(raw) > 0 {
+					return raw
+				}
+				continue
+			}
+			if rest, ok := strings.CutPrefix(line, "data:"); ok {
+				dataLines = append(dataLines, strings.TrimPrefix(rest, " "))
+			}
+		}
+		return extract()
+	}
+	return extractStructuredContentFromJSON(body)
+}
+
+func extractStructuredContentFromJSON(body []byte) []byte {
+	var rpcResp struct {
+		Result struct {
+			StructuredContent json.RawMessage `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &rpcResp); err != nil {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(rpcResp.Result.StructuredContent)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	return trimmed
 }
 
 func classifyMCPDeclineResponseWithOptions(contentType string, body []byte, opts discovery.URLValidationOptions) (bool, string) {
