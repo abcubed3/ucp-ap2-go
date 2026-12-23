@@ -4,7 +4,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -139,6 +141,301 @@ func TestCredentialProviderBudgetReserveErrorRollbackAndCommit(t *testing.T) {
 		}
 		if !cp.Store().HasReference(cred3.ClosedPaymentReference) {
 			t.Fatalf("expected HasReference true for committed token")
+		}
+	})
+}
+
+func TestCredentialProviderBudgetAndRecurrenceEnforcedAcrossDisclosurePermutations(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	clk := func() time.Time { return now }
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	cpPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(cp): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+
+	merchA := mandate.Merchant{ID: "merch_a", Name: "Merchant A"}
+	merchB := mandate.Merchant{ID: "merch_b", Name: "Merchant B"}
+	inst := mandate.PaymentInstrument{ID: "pm_1", Type: "card"}
+
+	newCP := func(t *testing.T) *provider.CredentialProvider {
+		t.Helper()
+		cp, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
+			Issuer: "https://cp.example",
+			Signer: cpPriv,
+			KeyID:  "cp-1",
+			Clock:  clk,
+			ChainVerifyBase: verify.ChainVerifyOptions{
+				RootKey:                      &userPriv.PublicKey,
+				AllowMissingExpectedAudNonce: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewCredentialProvider: %v", err)
+		}
+		return cp
+	}
+
+	splitDisclosures := func(t *testing.T, opTok string) (issuerJWT, reordered, subsetA, subsetB string) {
+		t.Helper()
+		parts := strings.Split(opTok, "~")
+		if len(parts) < 5 {
+			t.Fatalf("expected at least 3 disclosures in opTok, got %d parts", len(parts))
+		}
+		issuerJWT = parts[0]
+
+		reorderedParts := append([]string(nil), parts...)
+		reorderedParts[1], reorderedParts[2] = reorderedParts[2], reorderedParts[1]
+		reordered = strings.Join(reorderedParts, "~")
+
+		var discMerchA, discMerchB, discInst string
+		for _, d := range parts[1 : len(parts)-1] {
+			raw, decErr := base64.RawURLEncoding.DecodeString(d)
+			if decErr != nil {
+				t.Fatalf("decode disclosure: %v", decErr)
+			}
+			s := string(raw)
+			switch {
+			case strings.Contains(s, `"merch_a"`):
+				discMerchA = d
+			case strings.Contains(s, `"merch_b"`):
+				discMerchB = d
+			case strings.Contains(s, `"pm_1"`):
+				discInst = d
+			}
+		}
+		if discMerchA == "" || discMerchB == "" || discInst == "" {
+			t.Fatalf("missing disclosures: merchA=%q merchB=%q inst=%q", discMerchA, discMerchB, discInst)
+		}
+		subsetA = strings.Join([]string{issuerJWT, discMerchA, discInst, ""}, "~")
+		subsetB = strings.Join([]string{issuerJWT, discMerchB, discInst, ""}, "~")
+		return issuerJWT, reordered, subsetA, subsetB
+	}
+
+	delegatePayment := func(t *testing.T, opTok string, payee mandate.Merchant, amount int64, txnID, nonce string) string {
+		t.Helper()
+		pm, err := mandate.NewPaymentMandateBuilder().
+			TransactionID(txnID).
+			Payee(payee).
+			PaymentAmount(mandate.Amount{Currency: "USD", Amount: amount}).
+			PaymentInstrument(inst).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(15 * time.Minute).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("PaymentMandate Build(%s): %v", txnID, err)
+		}
+		chain, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+			Audience: "https://cp.example",
+			Nonce:    nonce,
+			IssuedAt: now.Unix(),
+		}, pm)
+		if err != nil {
+			t.Fatalf("DelegateMandate(%s): %v", txnID, err)
+		}
+		return chain
+	}
+
+	t.Run("budget rejected on reordered disclosures", func(t *testing.T) {
+		t.Parallel()
+		cp := newCP(t)
+		op, err := mandate.NewOpenPaymentMandateV2Builder().
+			CNF(map[string]any{"jwk": agentJWK}).
+			AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "open_chk_reord"}).
+			AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 1000}).
+			AddConstraint(mandate.PaymentBudgetConstraint{Currency: "USD", Max: 1000}).
+			AddConstraint(mandate.PaymentAllowedPayeesConstraint{Allowed: []mandate.Merchant{merchA, merchB}}).
+			AddConstraint(mandate.PaymentAllowedInstrumentsConstraint{Allowed: []mandate.PaymentInstrument{inst}}).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(24 * time.Hour).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("OpenPaymentMandateV2 Build: %v", err)
+		}
+		opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+		if err != nil {
+			t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+		}
+		_, opTokReordered, _, _ := splitDisclosures(t, opTok)
+
+		chain1 := delegatePayment(t, opTok, merchA, 1000, "txn_reord_1", "n_reord_1")
+		if _, rej, err := cp.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+			PaymentMandateChain:      chain1,
+			ExpectedOpenCheckoutHash: "open_chk_reord",
+		}); err != nil || rej != "" {
+			t.Fatalf("first payment failed: err=%v rej=%q", err, rej)
+		}
+
+		chain2 := delegatePayment(t, opTokReordered, merchA, 1000, "txn_reord_2", "n_reord_2")
+		_, rej2, err := cp.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+			PaymentMandateChain:      chain2,
+			ExpectedOpenCheckoutHash: "open_chk_reord",
+		})
+		if !errors.Is(err, verify.ErrUnresolvedConstraint) || rej2 == "" {
+			t.Fatalf("reordered disclosure budget bypass: got err=%v rej=%q, want ErrUnresolvedConstraint + rejection receipt", err, rej2)
+		}
+	})
+
+	t.Run("budget rejected on subsetted disclosures across merchants", func(t *testing.T) {
+		t.Parallel()
+		cp := newCP(t)
+		op, err := mandate.NewOpenPaymentMandateV2Builder().
+			CNF(map[string]any{"jwk": agentJWK}).
+			AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "open_chk_sub"}).
+			AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 5000}).
+			AddConstraint(mandate.PaymentBudgetConstraint{Currency: "USD", Max: 5000}).
+			AddConstraint(mandate.PaymentAllowedPayeesConstraint{Allowed: []mandate.Merchant{merchA, merchB}}).
+			AddConstraint(mandate.PaymentAllowedInstrumentsConstraint{Allowed: []mandate.PaymentInstrument{inst}}).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(24 * time.Hour).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("OpenPaymentMandateV2 Build: %v", err)
+		}
+		opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+		if err != nil {
+			t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+		}
+		_, _, opTokSubsetA, opTokSubsetB := splitDisclosures(t, opTok)
+
+		// $30.00 at Merchant A (disclosing only Merchant A) succeeds.
+		chainA := delegatePayment(t, opTokSubsetA, merchA, 3000, "txn_sub_a", "n_sub_a")
+		if _, rej, err := cp.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+			PaymentMandateChain:      chainA,
+			ExpectedOpenCheckoutHash: "open_chk_sub",
+		}); err != nil || rej != "" {
+			t.Fatalf("Merchant A payment failed: err=%v rej=%q", err, rej)
+		}
+
+		// $30.00 at Merchant B (disclosing only Merchant B) shares the $50.00 ledger and must fail.
+		chainB := delegatePayment(t, opTokSubsetB, merchB, 3000, "txn_sub_b", "n_sub_b")
+		_, rejB, err := cp.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+			PaymentMandateChain:      chainB,
+			ExpectedOpenCheckoutHash: "open_chk_sub",
+		})
+		if !errors.Is(err, verify.ErrUnresolvedConstraint) || rejB == "" {
+			t.Fatalf("subsetted disclosure budget bypass: got err=%v rej=%q, want ErrUnresolvedConstraint + rejection receipt", err, rejB)
+		}
+	})
+
+	t.Run("recurrence rejected on reordered and subsetted disclosures", func(t *testing.T) {
+		t.Parallel()
+		recNow := time.Now().UTC().Truncate(time.Second)
+		recClk := func() time.Time { return recNow }
+		mppPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("GenerateKey(mpp): %v", err)
+		}
+		cp, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
+			Issuer: "https://cp.example",
+			Signer: cpPriv,
+			KeyID:  "cp-1",
+			Clock:  recClk,
+			ChainVerifyBase: verify.ChainVerifyOptions{
+				RootKey:                      &userPriv.PublicKey,
+				AllowMissingExpectedAudNonce: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewCredentialProvider: %v", err)
+		}
+
+		maxOccurrences := int64(1)
+		op, err := mandate.NewOpenPaymentMandateV2Builder().
+			CNF(map[string]any{"jwk": agentJWK}).
+			AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "open_chk_rec"}).
+			AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 5000}).
+			AddConstraint(mandate.PaymentBudgetConstraint{Currency: "USD", Max: 5000}).
+			AddConstraint(mandate.PaymentAgentRecurrenceConstraint{
+				Frequency:      mandate.FrequencyDaily,
+				MaxOccurrences: &maxOccurrences,
+			}).
+			AddConstraint(mandate.PaymentAllowedPayeesConstraint{Allowed: []mandate.Merchant{merchA, merchB}}).
+			AddConstraint(mandate.PaymentAllowedInstrumentsConstraint{Allowed: []mandate.PaymentInstrument{inst}}).
+			IssuedAt(recNow.Unix()).
+			ExpiresAt(recNow.Add(72 * time.Hour).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("OpenPaymentMandateV2 Build: %v", err)
+		}
+		opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+		if err != nil {
+			t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+		}
+		_, opTokReordered, _, opTokSubsetB := splitDisclosures(t, opTok)
+
+		delegateAt := func(t *testing.T, presentedOP string, payee mandate.Merchant, amount int64, txnID, nonce string) string {
+			t.Helper()
+			pm, err := mandate.NewPaymentMandateBuilder().
+				TransactionID(txnID).
+				Payee(payee).
+				PaymentAmount(mandate.Amount{Currency: "USD", Amount: amount}).
+				PaymentInstrument(inst).
+				IssuedAt(recNow.Unix()).
+				ExpiresAt(recNow.Add(15 * time.Minute).Unix()).
+				Build()
+			if err != nil {
+				t.Fatalf("PaymentMandate Build(%s): %v", txnID, err)
+			}
+			chain, err := vdc.DelegateMandate(presentedOP, agentPriv, vdc.DelegateHopOptions{
+				Audience: "https://cp.example",
+				Nonce:    nonce,
+				IssuedAt: recNow.Unix(),
+			}, pm)
+			if err != nil {
+				t.Fatalf("DelegateMandate(%s): %v", txnID, err)
+			}
+			return chain
+		}
+
+		// First $10.00 charge succeeds and settles (well within $50.00 budget).
+		chain1 := delegateAt(t, opTok, merchA, 1000, "txn_rec_1", "n_rec_1")
+		if _, rej, err := cp.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+			PaymentMandateChain:      chain1,
+			ExpectedOpenCheckoutHash: "open_chk_rec",
+		}); err != nil || rej != "" {
+			t.Fatalf("first recurring payment failed: err=%v rej=%q", err, rej)
+		}
+		mppOKRec, err := receipt.IssuePaymentSuccessReceipt(mppPriv, "https://mpp.example", "pay_rec_1", "psp_1", "net_1", chain1, receipt.WithIssuedAt(recNow.Unix()))
+		if err != nil {
+			t.Fatalf("IssuePaymentSuccessReceipt: %v", err)
+		}
+		if _, err := cp.RecordPaymentReceipt(t.Context(), &mppPriv.PublicKey, mppOKRec, nil); err != nil {
+			t.Fatalf("RecordPaymentReceipt(Success): %v", err)
+		}
+
+		// Same-day second charge with reordered disclosures must violate recurrence.
+		chain2 := delegateAt(t, opTokReordered, merchA, 1000, "txn_rec_2", "n_rec_2")
+		_, rej2, err := cp.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+			PaymentMandateChain:      chain2,
+			ExpectedOpenCheckoutHash: "open_chk_rec",
+		})
+		if !errors.Is(err, verify.ErrRecurrenceExceeded) || rej2 == "" {
+			t.Fatalf("reordered disclosure recurrence bypass: got err=%v rej=%q, want ErrRecurrenceExceeded + rejection receipt", err, rej2)
+		}
+
+		// Same-day third charge with subsetted disclosures (Merchant B) must also violate recurrence.
+		chain3 := delegateAt(t, opTokSubsetB, merchB, 1000, "txn_rec_3", "n_rec_3")
+		_, rej3, err := cp.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+			PaymentMandateChain:      chain3,
+			ExpectedOpenCheckoutHash: "open_chk_rec",
+		})
+		if !errors.Is(err, verify.ErrRecurrenceExceeded) || rej3 == "" {
+			t.Fatalf("subsetted disclosure recurrence bypass: got err=%v rej=%q, want ErrRecurrenceExceeded + rejection receipt", err, rej3)
 		}
 	})
 }
