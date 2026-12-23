@@ -228,7 +228,6 @@ type Server struct {
 	processorKeyID string
 	processorPub   ed25519.PublicKey
 	profile        *discovery.Profile
-	etag           string
 	wellKnownHits  atomic.Int64
 	service        *ap2MerchantService
 	wrapper        *transport.ServiceWrapper
@@ -319,9 +318,16 @@ func NewServer(opts ...Option) (*Server, error) {
 		return nil, fmt.Errorf("merchant: converting processor JWK to signing key: %w", err)
 	}
 
-	profile := buildProfile(cfg.baseURL, jwk, procSigningKey)
-	if err := discovery.VerifyProfileAuthoritiesWithOptions(profile, urlOpts); err != nil {
-		return nil, fmt.Errorf("merchant: profile authority verification failed: %w", err)
+	baseMerchant := ucpcheck.NewMerchant(cfg.baseURL, cfg.clock)
+	profile, err := buildProfile(cfg.baseURL, transport.Handlers{
+		Catalog:  baseMerchant,
+		Location: baseMerchant,
+		Cart:     baseMerchant,
+		Checkout: baseMerchant,
+		Order:    baseMerchant,
+	}, cfg.allowLoopback, jwk, procSigningKey)
+	if err != nil {
+		return nil, fmt.Errorf("merchant: building discovery profile: %w", err)
 	}
 
 	guard := cfg.redemptionGuard
@@ -331,7 +337,7 @@ func NewServer(opts ...Option) (*Server, error) {
 
 	senderOpts := []webhooks.SenderOption{
 		webhooks.WithSigner(cfg.signingKeyID, merchantSigner),
-		webhooks.WithMerchantProfileURL(cfg.baseURL + "/.well-known/ucp"),
+		webhooks.WithMerchantProfileURL(cfg.baseURL + discovery.WellKnownPath),
 		webhooks.WithClock(cfg.clock),
 		webhooks.WithTelemetryHook(cfg.ucpHook),
 		webhooks.WithAllowPrivateNetworks(cfg.allowPrivate),
@@ -352,7 +358,6 @@ func NewServer(opts ...Option) (*Server, error) {
 		return nil, fmt.Errorf("merchant: creating webhook sender: %w", err)
 	}
 
-	baseMerchant := ucpcheck.NewMerchant(cfg.baseURL, cfg.clock)
 	sessionStore := transport.NewMemoryCheckoutSessionStore(0, 0, cfg.clock)
 
 	svc := &ap2MerchantService{
@@ -476,6 +481,11 @@ func NewServer(opts ...Option) (*Server, error) {
 	}
 	mcpHandler := mcp.NewHandlerFromWrapper(wrapper, mcpOpts...)
 
+	discoveryHandler, err := wrapper.DiscoveryHandler(transport.WithDiscoveryCacheMaxAge(time.Minute))
+	if err != nil {
+		return nil, fmt.Errorf("merchant: creating discovery handler: %w", err)
+	}
+
 	s := &Server{
 		baseURL:        cfg.baseURL,
 		merchantID:     cfg.merchantID,
@@ -485,14 +495,16 @@ func NewServer(opts ...Option) (*Server, error) {
 		processorKeyID: cfg.processorKeyID,
 		processorPub:   procPub,
 		profile:        profile,
-		etag:           `"ucp-merchant-2026-08-25-v1"`,
 		service:        svc,
 		wrapper:        wrapper,
 		restHandler:    restHandler,
 		mcpHandler:     mcpHandler,
 		mux:            http.NewServeMux(),
 	}
-	s.mux.HandleFunc("GET /.well-known/ucp", s.handleWellKnown)
+	s.mux.Handle(discovery.WellKnownPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.wellKnownHits.Add(1)
+		discoveryHandler.ServeHTTP(w, r)
+	}))
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("POST /3ds/simulate", s.handleSimulateThreeDS)
 	s.mux.Handle("/ucp/", restHandler)
@@ -611,133 +623,53 @@ func (s *Server) Close() error {
 	return s.FlushWebhooks(ctx)
 }
 
-func (s *Server) handleWellKnown(w http.ResponseWriter, r *http.Request) {
-	s.wellKnownHits.Add(1)
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "max-age=60")
-	w.Header().Set("ETag", s.etag)
-	if r.Header.Get("If-None-Match") == s.etag {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	_ = json.NewEncoder(w).Encode(s.profile)
-}
-
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }
 
-func buildProfile(baseURL string, signingKeys ...discovery.SigningKey) *discovery.Profile {
-	return &discovery.Profile{
-		UCP: discovery.ProfileUCPMeta{
-			Version: schema.SpecVersion,
-			Services: map[string][]discovery.ServiceBinding{
-				transport.DefaultShoppingService: {
-					{
-						Version:   schema.SpecVersion,
-						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
-						Transport: "rest",
-						Schema:    "https://ucp.dev/2026-08-25/services/shopping/rest.openapi.json",
-						Endpoint:  baseURL + "/ucp",
-					},
-					{
-						Version:   schema.SpecVersion,
-						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
-						Transport: "mcp",
-						Schema:    "https://ucp.dev/2026-08-25/services/shopping/mcp.openrpc.json",
-						Endpoint:  baseURL + "/mcp",
-					},
-					{
-						Version:   schema.SpecVersion,
-						Spec:      "https://ucp.dev/2026-08-25/specification/overview",
-						Transport: "a2a",
-						Schema:    "https://ucp.dev/2026-08-25/services/shopping/a2a.agent.json",
-						Endpoint:  baseURL + "/a2a",
-					},
-					{
-						Version:        schema.SpecVersion,
-						Spec:           "https://ucp.dev/2026-08-25/specification/overview",
-						Transport:      "embedded",
-						Schema:         "https://ucp.dev/2026-08-25/services/shopping/embedded.json",
-						ContinueURL:    baseURL + "/embedded/checkout",
-						AllowedOrigins: []string{"https://agent.example"},
-					},
-				},
+func buildProfile(baseURL string, handlers transport.Handlers, allowLoopback bool, signingKeys ...discovery.SigningKey) (*discovery.Profile, error) {
+	return transport.BuildMerchantProfile(
+		baseURL,
+		schema.SpecVersion,
+		handlers,
+		transport.WithProfileRESTEndpoint(baseURL+"/ucp"),
+		transport.WithProfileMCPEndpoint(baseURL+"/mcp"),
+		transport.WithProfileA2AEndpoint(baseURL+"/a2a"),
+		transport.WithProfileEmbeddedBinding(baseURL+"/embedded/checkout", []string{"https://agent.example"}),
+		transport.WithProfileAP2Mandate(),
+		transport.WithProfileExtensions(map[string][]discovery.CapabilityEntry{
+			schema.DiscountExtensionID: {{
+				Version: schema.SpecVersion,
+				Spec:    "https://ucp.dev/2026-08-25/specification/discount",
+				Schema:  "https://ucp.dev/2026-08-25/schemas/discount.schema.json",
+				Extends: []string{schema.CapabilityCheckoutID},
+			}},
+			schema.LoyaltyExtensionID: {{
+				Version: schema.SpecVersion,
+				Spec:    "https://ucp.dev/2026-08-25/specification/loyalty",
+				Schema:  "https://ucp.dev/2026-08-25/schemas/loyalty.schema.json",
+				Extends: []string{schema.CapabilityCheckoutID},
+			}},
+			schema.PaymentAuthenticationExtensionID: {{
+				Version: schema.SpecVersion,
+				Spec:    "https://ucp.dev/2026-08-25/specification/payment/extensions/authentication/",
+				Schema:  "https://ucp.dev/2026-08-25/schemas/payment_authentication.schema.json",
+				Extends: []string{schema.CapabilityCheckoutID},
+			}},
+		}),
+		transport.WithProfilePaymentHandlers(map[string][]discovery.PaymentHandlerEntry{
+			"com.example.card": {
+				{ID: "card", Version: "1.0"},
 			},
-			Capabilities: map[string][]discovery.CapabilityEntry{
-				schema.CapabilityCheckoutID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/checkout.schema.json",
-				}},
-				schema.CapabilityCartID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/cart",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/cart.schema.json",
-				}},
-				schema.CapabilityCatalogID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/catalog.schema.json",
-				}},
-				schema.CapabilityCatalogSearchID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/catalog.schema.json",
-				}},
-				schema.CapabilityCatalogLookupID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/catalog.schema.json",
-				}},
-				schema.CapabilityLocationID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/location",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/location.schema.json",
-				}},
-				schema.CapabilityOrderID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/order",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/order.schema.json",
-				}},
-				schema.DiscountExtensionID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/discount",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/discount.schema.json",
-					Extends: []string{schema.CapabilityCheckoutID},
-				}},
-				schema.LoyaltyExtensionID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/loyalty",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/loyalty.schema.json",
-					Extends: []string{schema.CapabilityCheckoutID},
-				}},
-				schema.AP2MandateExtensionID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
-					Extends: []string{schema.CapabilityCheckoutID},
-					Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`),
-				}},
-				schema.PaymentAuthenticationExtensionID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/payment/extensions/authentication/",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/payment_authentication.schema.json",
-					Extends: []string{schema.CapabilityCheckoutID},
-				}},
+			schema.AP2MandateExtensionID: {
+				{ID: "ap2_mandate", Version: schema.SpecVersion},
 			},
-			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{
-				"com.example.card": {
-					{ID: "card", Version: "1.0"},
-				},
-				schema.AP2MandateExtensionID: {
-					{ID: "ap2_mandate", Version: schema.SpecVersion},
-				},
-			},
-		},
-		Keys: slices.Clone(signingKeys),
-	}
+		}),
+		transport.WithProfileSigningKeys(signingKeys...),
+		transport.WithProfileAllowInsecureLoopback(allowLoopback),
+	)
 }
 
 type ap2MerchantService struct {

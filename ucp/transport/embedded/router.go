@@ -3,6 +3,7 @@ package embedded
 import (
 	"bytes"
 	"cmp"
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,6 +36,14 @@ const (
 	StateCompleted LifecycleState = "completed"
 	// StateError indicates a fatal ec.error terminated the embedded session.
 	StateError LifecycleState = "error"
+
+	// DefaultMaxSessions is the default maximum number of embedded session
+	// lifecycle entries retained in memory by [HostRouter].
+	DefaultMaxSessions = 10000
+
+	// DefaultSessionTTL is the default time-to-live for embedded session
+	// lifecycle entries retained in memory by [HostRouter].
+	DefaultSessionTTL = time.Hour
 )
 
 // Handlers defines typed host-side callbacks invoked by [HostRouter] after
@@ -61,19 +70,22 @@ type CompletionVerifier func(ctx context.Context, params CompleteParams) (*Compl
 type RouterOption func(*routerConfig)
 
 type routerConfig struct {
-	allowedOrigins     []string
-	originOpts         OriginOptions
-	ecVersion          string
-	delegated          []string
-	defaultSessionID   string
-	decodeOpts         DecodeOptions
-	enforceLifecycle   bool
-	ap2Locked          bool
-	sessionStore       transport.CheckoutSessionStore
-	merchantID         string
-	completionVerifier CompletionVerifier
-	hook               telemetry.Hook
-	clock              func() time.Time
+	allowedOrigins          []string
+	originOpts              OriginOptions
+	ecVersion               string
+	delegated               []string
+	defaultSessionID        string
+	decodeOpts              DecodeOptions
+	enforceLifecycle        bool
+	ap2Locked               bool
+	allowUnverifiedComplete bool
+	maxSessions             int
+	sessionTTL              time.Duration
+	sessionStore            transport.CheckoutSessionStore
+	merchantID              string
+	completionVerifier      CompletionVerifier
+	hook                    telemetry.Hook
+	clock                   func() time.Time
 }
 
 // WithAllowedOrigins configures the strict postMessage/HTTP origin allowlist
@@ -171,6 +183,34 @@ func WithCompletionVerifier(verifier CompletionVerifier) RouterOption {
 	}
 }
 
+// WithAllowUnverifiedComplete explicitly opts in to accepting non-AP2
+// ec.complete frames when no [CompletionVerifier] is configured. This option is
+// intended for local prototypes or unit tests and never bypasses AP2 lock
+// enforcement.
+func WithAllowUnverifiedComplete(allow bool) RouterOption {
+	return func(c *routerConfig) {
+		c.allowUnverifiedComplete = allow
+	}
+}
+
+// WithMaxSessions configures the maximum number of session lifecycle entries
+// cached in memory by [HostRouter] before least-recently-used eviction occurs.
+// Non-positive values fall back to [DefaultMaxSessions].
+func WithMaxSessions(limit int) RouterOption {
+	return func(c *routerConfig) {
+		c.maxSessions = limit
+	}
+}
+
+// WithSessionTTL configures the time-to-live for session lifecycle entries
+// cached in memory by [HostRouter]. Non-positive values fall back to
+// [DefaultSessionTTL].
+func WithSessionTTL(ttl time.Duration) RouterOption {
+	return func(c *routerConfig) {
+		c.sessionTTL = ttl
+	}
+}
+
 // WithTelemetryHook attaches a [telemetry.Hook] receiving bounded-cardinality
 // [telemetry.TransportEvent] records with Transport="embedded".
 func WithTelemetryHook(hook telemetry.Hook) RouterOption {
@@ -179,13 +219,21 @@ func WithTelemetryHook(hook telemetry.Hook) RouterOption {
 	}
 }
 
-// WithClock overrides the clock used for telemetry duration measurement.
+// WithClock overrides the clock used for telemetry duration measurement and
+// session lifecycle TTL expiration.
 func WithClock(clock func() time.Time) RouterOption {
 	return func(c *routerConfig) {
 		if clock != nil {
 			c.clock = clock
 		}
 	}
+}
+
+type sessionStateEntry struct {
+	key       string
+	state     LifecycleState
+	expiresAt time.Time
+	lruElem   *list.Element
 }
 
 // HostRouter validates and dispatches inbound Embedded Checkout Protocol (ECP)
@@ -195,8 +243,9 @@ type HostRouter struct {
 	handlers Handlers
 	cfg      routerConfig
 
-	mu     sync.Mutex
-	states map[string]LifecycleState
+	mu       sync.Mutex
+	states   map[string]*sessionStateEntry
+	stateLRU *list.List
 }
 
 // NewHostRouter constructs a [*HostRouter] enforcing strict origin allowlisting,
@@ -206,6 +255,8 @@ func NewHostRouter(handlers Handlers, opts ...RouterOption) *HostRouter {
 	cfg := routerConfig{
 		ecVersion:        schema.SpecVersion,
 		enforceLifecycle: true,
+		maxSessions:      DefaultMaxSessions,
+		sessionTTL:       DefaultSessionTTL,
 		hook:             telemetry.Nop(),
 		clock:            time.Now,
 	}
@@ -219,15 +270,22 @@ func NewHostRouter(handlers Handlers, opts ...RouterOption) *HostRouter {
 	if cfg.clock == nil {
 		cfg.clock = time.Now
 	}
+	if cfg.maxSessions <= 0 {
+		cfg.maxSessions = DefaultMaxSessions
+	}
+	if cfg.sessionTTL <= 0 {
+		cfg.sessionTTL = DefaultSessionTTL
+	}
 	return &HostRouter{
 		handlers: handlers,
 		cfg:      cfg,
-		states:   make(map[string]LifecycleState),
+		states:   make(map[string]*sessionStateEntry),
+		stateLRU: list.New(),
 	}
 }
 
 // State returns the current [LifecycleState] recorded for sessionKey (defaulting
-// to [StateInit] when unseen).
+// to [StateInit] when unseen or expired).
 func (r *HostRouter) State(sessionKey string) LifecycleState {
 	if r == nil {
 		return StateInit
@@ -235,10 +293,7 @@ func (r *HostRouter) State(sessionKey string) LifecycleState {
 	key := r.resolveSessionKey(sessionKey, "")
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if st, ok := r.states[key]; ok {
-		return st
-	}
-	return StateInit
+	return r.getStateLocked(key)
 }
 
 // Dispatch validates origin and raw JSON-RPC 2.0 request bytes, executes the
@@ -355,9 +410,17 @@ func (r *HostRouter) HTTPHandler() http.Handler {
 		origin := req.Header.Get("Origin")
 
 		maxBytes := int64(r.cfg.decodeOpts.MaxBytes)
-		limited := http.MaxBytesReader(w, req.Body, maxBytes+1)
-		body, readErr := io.ReadAll(limited)
-		if readErr != nil {
+		var body []byte
+		if req.Body != nil {
+			var readErr error
+			body, readErr = io.ReadAll(io.LimitReader(req.Body, maxBytes+1))
+			if readErr != nil {
+				rpcErr := NewRPCError(CodeParseError, "failed to read request body", readErr)
+				r.writeJSONRPCError(w, http.StatusBadRequest, nil, rpcErr)
+				return
+			}
+		}
+		if int64(len(body)) > maxBytes {
 			rpcErr := NewRPCError(CodeInvalidRequest, "request body exceeds maximum size", ErrPayloadTooLarge)
 			r.writeJSONRPCError(w, http.StatusRequestEntityTooLarge, nil, rpcErr)
 			return
@@ -386,9 +449,10 @@ func (r *HostRouter) HTTPHandler() http.Handler {
 
 func (r *HostRouter) writeJSONRPCError(w http.ResponseWriter, status int, id json.RawMessage, rpcErr *RPCError) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	if encoded, err := EncodeResponse(id, nil, rpcErr); err == nil {
-		_, _ = w.Write(encoded)
+		_, _ = w.Write(encoded) // #nosec G705 -- encoded application/json JSON-RPC 2.0 response with nosniff
 	}
 }
 
@@ -528,7 +592,8 @@ func (r *HostRouter) executeMethod(ctx context.Context, req *Request) (any, erro
 		}
 
 		var verified *CompletionVerificationResult
-		if r.cfg.completionVerifier != nil {
+		switch {
+		case r.cfg.completionVerifier != nil:
 			verified, err = r.cfg.completionVerifier(ctx, params)
 			if err != nil {
 				return nil, err
@@ -536,11 +601,17 @@ func (r *HostRouter) executeMethod(ctx context.Context, req *Request) (any, erro
 			if verified == nil || !verified.Verified {
 				return nil, NewRPCError(CodeInvalidState, "checkout completion verification returned unverified outcome", ErrCompletionNotVerified)
 			}
-		} else if ap2Locked {
+		case ap2Locked:
 			return nil, NewRPCError(
 				CodeAP2LockViolation,
 				"AP2-locked checkout cannot complete without authoritative server verification",
 				negotiate.ErrAP2SessionLockViolation,
+			)
+		case !r.cfg.allowUnverifiedComplete:
+			return nil, NewRPCError(
+				CodeInvalidState,
+				"checkout completion requires authoritative verification unless unverified completion is explicitly allowed",
+				ErrCompletionNotVerified,
 			)
 		}
 
@@ -779,10 +850,7 @@ func (r *HostRouter) checkLifecycle(sessionKey, method string) error {
 		return nil
 	}
 	r.mu.Lock()
-	st := r.states[sessionKey]
-	if st == "" {
-		st = StateInit
-	}
+	st := r.getStateLocked(sessionKey)
 	r.mu.Unlock()
 
 	switch method {
@@ -810,10 +878,78 @@ func (r *HostRouter) checkLifecycle(sessionKey, method string) error {
 	}
 }
 
+func (r *HostRouter) getStateLocked(sessionKey string) LifecycleState {
+	if r.states == nil {
+		return StateInit
+	}
+	ent, ok := r.states[sessionKey]
+	if !ok {
+		return StateInit
+	}
+	now := r.cfg.clock()
+	if !ent.expiresAt.IsZero() && !now.Before(ent.expiresAt) {
+		delete(r.states, sessionKey)
+		if r.stateLRU != nil && ent.lruElem != nil {
+			r.stateLRU.Remove(ent.lruElem)
+		}
+		return StateInit
+	}
+	if r.stateLRU != nil && ent.lruElem != nil {
+		r.stateLRU.MoveToFront(ent.lruElem)
+	}
+	if ent.state == "" {
+		return StateInit
+	}
+	return ent.state
+}
+
 func (r *HostRouter) setState(sessionKey string, st LifecycleState) {
 	r.mu.Lock()
-	r.states[sessionKey] = st
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+
+	if r.states == nil {
+		r.states = make(map[string]*sessionStateEntry)
+	}
+	if r.stateLRU == nil {
+		r.stateLRU = list.New()
+	}
+
+	now := r.cfg.clock()
+	ttl := r.cfg.sessionTTL
+	if ttl <= 0 {
+		ttl = DefaultSessionTTL
+	}
+	expiresAt := now.Add(ttl)
+
+	if ent, exists := r.states[sessionKey]; exists {
+		ent.state = st
+		ent.expiresAt = expiresAt
+		r.stateLRU.MoveToFront(ent.lruElem)
+		return
+	}
+
+	maxSessions := r.cfg.maxSessions
+	if maxSessions <= 0 {
+		maxSessions = DefaultMaxSessions
+	}
+	for r.stateLRU.Len() >= maxSessions {
+		back := r.stateLRU.Back()
+		if back == nil {
+			break
+		}
+		if evicted, ok := back.Value.(*sessionStateEntry); ok {
+			delete(r.states, evicted.key)
+		}
+		r.stateLRU.Remove(back)
+	}
+
+	ent := &sessionStateEntry{
+		key:       sessionKey,
+		state:     st,
+		expiresAt: expiresAt,
+	}
+	ent.lruElem = r.stateLRU.PushFront(ent)
+	r.states[sessionKey] = ent
 }
 
 func (r *HostRouter) isAP2Locked(ctx context.Context, checkoutID string, paramRequiresAP2 bool) (bool, error) {

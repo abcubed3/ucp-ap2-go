@@ -372,8 +372,18 @@ func NewRunner(opts ...Option) (*Runner, error) {
 		webhooks.WithReceiverTelemetryHook(effectiveHook),
 	)
 
-	r.mux.HandleFunc("GET "+cfg.profilePath, r.handleProfile)
-	r.mux.HandleFunc("GET /.well-known/ucp", r.handleProfile)
+	profileHandler, err := transport.AgentProfileHandler(signing.AgentProfileConfig{
+		Profile:               profile,
+		AllowInsecureLoopback: cfg.allowLoopback,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("agent: creating agent profile handler: %w", err)
+	}
+
+	r.mux.Handle(cfg.profilePath, profileHandler)
+	if cfg.profilePath != discovery.WellKnownPath {
+		r.mux.Handle(discovery.WellKnownPath, profileHandler)
+	}
 	r.mux.Handle("POST "+cfg.webhookPath, r.whHandler)
 	return r, nil
 }
@@ -866,12 +876,6 @@ func (c *CheckoutConfig) normalize() {
 			Email:     "ada@example.com",
 		}
 	}
-}
-
-func (r *Runner) handleProfile(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "max-age=60")
-	_ = json.NewEncoder(w).Encode(r.profile)
 }
 
 func (r *Runner) registerMerchantSigningKeys(prof *discovery.Profile) {

@@ -50,24 +50,19 @@ prof, err := transport.BuildMerchantProfile(
 	transport.WithProfileMCPEndpoint("https://merchant.example/mcp"),
 	transport.WithProfileSigningKeys(signingKey),
 	// Optional: include if you accept AP2 mandates
-	transport.WithProfilePaymentHandlers(discovery.PaymentHandlerRef{
-		ID:      "ap2_mandate",
-		Name:    schema.AP2MandateExtensionID,
-		Version: ucp.SpecVersion,
+	transport.WithProfilePaymentHandlers(map[string][]discovery.PaymentHandlerEntry{
+		schema.AP2MandateExtensionID: {{
+			ID:      "ap2_mandate",
+			Version: ucp.SpecVersion,
+		}},
 	}),
-	transport.WithProfileExtensions(discovery.Capability{
-		Name:    schema.AP2MandateExtensionID,
-		Version: ucp.SpecVersion,
-		Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
-		Schema:  "https://ucp.dev/2026-08-25/schemas/ap2-mandate.json",
-		Extends: []string{schema.CapabilityCheckoutID},
-	}),
+	transport.WithProfileAP2Mandate(),
 	// Local http://127.0.0.1 / http://localhost development only:
 	// transport.WithProfileAllowInsecureLoopback(true),
 )
 ```
 
-Serve `prof` as `application/json` on `GET /.well-known/ucp` (see [examples/merchant/server.go](../examples/merchant/server.go) for an example with `Cache-Control` and `ETag`).
+Mount `wrapper.DiscoveryHandler()` (or `discovery.NewHandler`) on `discovery.WellKnownPath` (`"/.well-known/ucp"`) in Step 4 to serve `prof` with validated JSON, `Cache-Control`, strong SHA-256 `ETag`, `If-None-Match` 304 revalidation, and `Request-Id` headers automatically.
 
 ---
 
@@ -95,7 +90,7 @@ wrappedCheckout, err := ap2bridge.WrapCheckoutService(myCheckoutSvc, ap2bridge.C
 			Status:    receipt.StatusSuccess,
 			ISS:       "https://merchant.example",
 			IAT:       time.Now().Unix(),
-			Reference: summary.CheckoutMandateHash,
+			Reference: summary.ClosedCheckoutReference,
 			OrderID:   chk.ID,
 		}, receipt.WithKeyID("merch-k1"))
 		if err != nil {
@@ -147,8 +142,13 @@ mcpHandler := mcp.NewHandlerFromWrapper(
 	mcp.WithOmitDuplicateTextContent(true),
 )
 
+discoveryHandler, err := wrapper.DiscoveryHandler()
+if err != nil {
+	return err
+}
+
 mux := http.NewServeMux()
-mux.Handle("GET /.well-known/ucp", wellKnownHandler(prof))
+mux.Handle(discovery.WellKnownPath, discoveryHandler)
 mux.Handle("/ucp/", restHandler)
 mux.Handle("/mcp", mcpHandler)
 ```

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1051,5 +1052,272 @@ func TestMerchantBridgePrepareHandoffAndFrameAncestors(t *testing.T) {
 	}
 	if csp != "frame-ancestors https://host.platform.example https://partner.example:8443" {
 		t.Fatalf("CSP = %q", csp)
+	}
+}
+
+type failingReader struct {
+	err error
+}
+
+func (f failingReader) Read(_ []byte) (int, error) {
+	return 0, f.err
+}
+
+func TestHostRouterHTTPHandlerReadErrorVsOversized(t *testing.T) {
+	router := embedded.NewHostRouter(
+		embedded.Handlers{},
+		embedded.WithAllowedOrigins("https://merchant.example"),
+		embedded.WithDecodeOptions(embedded.DecodeOptions{MaxBytes: 128}),
+	)
+	h := router.HTTPHandler()
+
+	// Failing body reader -> HTTP 400 + CodeParseError + nosniff (not 413).
+	req := httptest.NewRequest(http.MethodPost, "/ecp", io.NopCloser(failingReader{err: io.ErrUnexpectedEOF}))
+	req.Header.Set("Origin", "https://merchant.example")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("body read error status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	resp, err := embedded.DecodeResponse(rec.Body.Bytes())
+	if err != nil {
+		t.Fatalf("DecodeResponse(400): %v", err)
+	}
+	if resp.Error == nil || resp.Error.Code != embedded.CodeParseError {
+		t.Fatalf("400 response error = %+v, want CodeParseError (%d)", resp.Error, embedded.CodeParseError)
+	}
+
+	// Oversized body -> HTTP 413 + CodeInvalidRequest + ErrPayloadTooLarge message + nosniff.
+	big := bytes.Repeat([]byte("x"), 256)
+	req = httptest.NewRequest(http.MethodPost, "/ecp", bytes.NewReader(big))
+	req.Header.Set("Origin", "https://merchant.example")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status = %d, want 413 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	resp, err = embedded.DecodeResponse(rec.Body.Bytes())
+	if err != nil {
+		t.Fatalf("DecodeResponse(413): %v", err)
+	}
+	if resp.Error == nil || resp.Error.Code != embedded.CodeInvalidRequest || !strings.Contains(resp.Error.Message, "maximum size") {
+		t.Fatalf("413 response error = %+v, want CodeInvalidRequest with maximum size message", resp.Error)
+	}
+}
+
+func TestHostRouterBoundedLRUSessionCacheAndTTL(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	router := embedded.NewHostRouter(
+		embedded.Handlers{},
+		embedded.WithAllowedOrigins("https://merchant.example"),
+		embedded.WithClock(clock),
+		embedded.WithMaxSessions(2),
+		embedded.WithSessionTTL(10*time.Minute),
+		embedded.WithAllowUnverifiedComplete(true),
+	)
+
+	sendReady := func(sid string) {
+		t.Helper()
+		raw, err := embedded.EncodeRequest(1, embedded.MethodReady, embedded.ReadyParams{SessionID: sid, CheckoutID: sid})
+		if err != nil {
+			t.Fatalf("EncodeRequest(ready %s): %v", sid, err)
+		}
+		if _, err := router.Dispatch(ctx, "https://merchant.example", raw); err != nil {
+			t.Fatalf("Dispatch(ready %s): %v", sid, err)
+		}
+	}
+
+	// Fill cache to capacity (s1, s2).
+	sendReady("s1")
+	sendReady("s2")
+	if router.State("s1") != embedded.StateReady || router.State("s2") != embedded.StateReady {
+		t.Fatalf("unexpected initial states: s1=%q s2=%q", router.State("s1"), router.State("s2"))
+	}
+
+	// Touch s1 so s2 becomes the least recently used entry, then insert s3.
+	if got := router.State("s1"); got != embedded.StateReady {
+		t.Fatalf("State(s1) = %q, want ready", got)
+	}
+	sendReady("s3")
+	if got := router.State("s2"); got != embedded.StateInit {
+		t.Fatalf("evicted State(s2) = %q, want init", got)
+	}
+	if router.State("s1") != embedded.StateReady || router.State("s3") != embedded.StateReady {
+		t.Fatalf("remaining states: s1=%q s3=%q, want both ready", router.State("s1"), router.State("s3"))
+	}
+
+	// Complete s1 and verify terminal state blocks immediate replays until TTL expires.
+	compRaw, _ := embedded.EncodeRequest(2, embedded.MethodComplete, embedded.CompleteParams{
+		SessionID:  "s1",
+		CheckoutID: "s1",
+		Status:     "completed",
+	})
+	if _, err := router.Dispatch(ctx, "https://merchant.example", compRaw); err != nil {
+		t.Fatalf("Dispatch(complete s1): %v", err)
+	}
+	if got := router.State("s1"); got != embedded.StateCompleted {
+		t.Fatalf("State(s1) = %q, want completed", got)
+	}
+	if _, err := router.Dispatch(ctx, "https://merchant.example", compRaw); !errors.Is(err, embedded.ErrInvalidLifecycleState) {
+		t.Fatalf("immediate replay ec.complete err = %v, want ErrInvalidLifecycleState", err)
+	}
+
+	// Advance clock just before TTL: entries are still active/terminal.
+	now = now.Add(9*time.Minute + 59*time.Second)
+	if got := router.State("s1"); got != embedded.StateCompleted {
+		t.Fatalf("before-TTL State(s1) = %q, want completed", got)
+	}
+	if got := router.State("s3"); got != embedded.StateReady {
+		t.Fatalf("before-TTL State(s3) = %q, want ready", got)
+	}
+
+	// Advance clock past TTL: both State and checkLifecycle treat expired entries as StateInit.
+	now = now.Add(2 * time.Second)
+	startS3Raw, _ := embedded.EncodeRequest(3, embedded.MethodStart, embedded.StartParams{SessionID: "s3", CheckoutID: "s3"})
+	if _, err := router.Dispatch(ctx, "https://merchant.example", startS3Raw); !errors.Is(err, embedded.ErrInvalidLifecycleState) {
+		t.Fatalf("ec.start on expired session err = %v, want ErrInvalidLifecycleState", err)
+	}
+	if got := router.State("s1"); got != embedded.StateInit {
+		t.Fatalf("expired State(s1) = %q, want init", got)
+	}
+	if got := router.State("s3"); got != embedded.StateInit {
+		t.Fatalf("expired State(s3) = %q, want init", got)
+	}
+	// Expired terminal session can now start a fresh lifecycle via ec.ready.
+	sendReady("s1")
+	if got := router.State("s1"); got != embedded.StateReady {
+		t.Fatalf("re-initialized State(s1) = %q, want ready", got)
+	}
+}
+
+func TestHostRouterFailClosedUnverifiedComplete(t *testing.T) {
+	ctx := t.Context()
+
+	readyRaw, _ := embedded.EncodeRequest(1, embedded.MethodReady, embedded.ReadyParams{SessionID: "s_plain", CheckoutID: "chk_plain"})
+	startRaw, _ := embedded.EncodeRequest(2, embedded.MethodStart, embedded.StartParams{SessionID: "s_plain", CheckoutID: "chk_plain"})
+	compRaw, _ := embedded.EncodeRequest(3, embedded.MethodComplete, embedded.CompleteParams{
+		SessionID:  "s_plain",
+		CheckoutID: "chk_plain",
+		Status:     "completed",
+		OrderID:    "ord_plain",
+	})
+
+	// 1. Default non-AP2 router without CompletionVerifier rejects ec.complete and preserves state.
+	onCompleteCalled := false
+	strictRouter := embedded.NewHostRouter(
+		embedded.Handlers{
+			OnComplete: func(_ context.Context, p embedded.CompleteParams) (*embedded.CompleteResult, error) {
+				onCompleteCalled = true
+				return &embedded.CompleteResult{CheckoutID: p.CheckoutID, Status: "completed"}, nil
+			},
+		},
+		embedded.WithAllowedOrigins("https://merchant.example"),
+	)
+	if _, err := strictRouter.Dispatch(ctx, "https://merchant.example", readyRaw); err != nil {
+		t.Fatalf("strict ec.ready: %v", err)
+	}
+	if _, err := strictRouter.Dispatch(ctx, "https://merchant.example", startRaw); err != nil {
+		t.Fatalf("strict ec.start: %v", err)
+	}
+	resp, err := strictRouter.Dispatch(ctx, "https://merchant.example", compRaw)
+	if !errors.Is(err, embedded.ErrCompletionNotVerified) || resp == nil || resp.Error == nil || resp.Error.Code != embedded.CodeInvalidState {
+		t.Fatalf("strict non-AP2 ec.complete = (%+v, %v), want ErrCompletionNotVerified / CodeInvalidState", resp, err)
+	}
+	if onCompleteCalled {
+		t.Fatal("OnComplete must not be called when unverified completion is rejected")
+	}
+	if got := strictRouter.State("s_plain"); got != embedded.StateStarted {
+		t.Fatalf("State after rejected ec.complete = %q, want started", got)
+	}
+
+	// 2. WithAllowUnverifiedComplete(true) permits non-AP2 ec.complete.
+	optInRouter := embedded.NewHostRouter(
+		embedded.Handlers{
+			OnComplete: func(_ context.Context, p embedded.CompleteParams) (*embedded.CompleteResult, error) {
+				onCompleteCalled = true
+				return &embedded.CompleteResult{CheckoutID: p.CheckoutID, SessionID: p.SessionID, Status: p.Status, OrderID: p.OrderID}, nil
+			},
+		},
+		embedded.WithAllowedOrigins("https://merchant.example"),
+		embedded.WithAllowUnverifiedComplete(true),
+	)
+	if _, err := optInRouter.Dispatch(ctx, "https://merchant.example", readyRaw); err != nil {
+		t.Fatalf("opt-in ec.ready: %v", err)
+	}
+	if _, err := optInRouter.Dispatch(ctx, "https://merchant.example", startRaw); err != nil {
+		t.Fatalf("opt-in ec.start: %v", err)
+	}
+	optInResp, err := optInRouter.Dispatch(ctx, "https://merchant.example", compRaw)
+	if err != nil || optInResp == nil || optInResp.Error != nil {
+		t.Fatalf("opt-in non-AP2 ec.complete = (%+v, %v)", optInResp, err)
+	}
+	if !onCompleteCalled {
+		t.Fatal("expected OnComplete to be called with WithAllowUnverifiedComplete(true)")
+	}
+	var compRes embedded.CompleteResult
+	if err := json.Unmarshal(optInResp.Result, &compRes); err != nil {
+		t.Fatalf("Unmarshal CompleteResult: %v", err)
+	}
+	if compRes.Verified {
+		t.Fatalf("expected Verified=false for unverified opt-in completion: %+v", compRes)
+	}
+	if got := optInRouter.State("s_plain"); got != embedded.StateCompleted {
+		t.Fatalf("State after opt-in ec.complete = %q, want completed", got)
+	}
+
+	// 3. WithAllowUnverifiedComplete(true) MUST NOT bypass AP2 lock enforcement (static or store-backed).
+	ap2StaticRouter := embedded.NewHostRouter(
+		embedded.Handlers{},
+		embedded.WithAllowedOrigins("https://merchant.example"),
+		embedded.WithAP2Locked(true),
+		embedded.WithAllowUnverifiedComplete(true),
+	)
+	if _, err := ap2StaticRouter.Dispatch(ctx, "https://merchant.example", readyRaw); err != nil {
+		t.Fatalf("ap2 static ec.ready: %v", err)
+	}
+	ap2Resp, err := ap2StaticRouter.Dispatch(ctx, "https://merchant.example", compRaw)
+	if !errors.Is(err, negotiate.ErrAP2SessionLockViolation) || ap2Resp == nil || ap2Resp.Error == nil || ap2Resp.Error.Code != embedded.CodeAP2LockViolation {
+		t.Fatalf("ap2 static ec.complete with opt-in = (%+v, %v), want ErrAP2SessionLockViolation / CodeAP2LockViolation", ap2Resp, err)
+	}
+	if got := ap2StaticRouter.State("s_plain"); got != embedded.StateReady {
+		t.Fatalf("ap2 static State = %q, want ready", got)
+	}
+
+	store := transport.NewMemoryCheckoutSessionStore(16, time.Hour, time.Now)
+	if err := store.UpsertAndLock(ctx, transport.SessionKey{MerchantID: "https://merchant.example", CheckoutID: "chk_plain"}, transport.CheckoutSessionRecord{
+		AP2Locked: true,
+	}); err != nil {
+		t.Fatalf("UpsertAndLock: %v", err)
+	}
+	ap2StoreRouter := embedded.NewHostRouter(
+		embedded.Handlers{},
+		embedded.WithAllowedOrigins("https://merchant.example"),
+		embedded.WithCheckoutSessionStore(store, "https://merchant.example"),
+		embedded.WithAllowUnverifiedComplete(true),
+	)
+	if _, err := ap2StoreRouter.Dispatch(ctx, "https://merchant.example", readyRaw); err != nil {
+		t.Fatalf("ap2 store ec.ready: %v", err)
+	}
+	ap2StoreResp, err := ap2StoreRouter.Dispatch(ctx, "https://merchant.example", compRaw)
+	if !errors.Is(err, negotiate.ErrAP2SessionLockViolation) || ap2StoreResp == nil || ap2StoreResp.Error == nil || ap2StoreResp.Error.Code != embedded.CodeAP2LockViolation {
+		t.Fatalf("ap2 store ec.complete with opt-in = (%+v, %v), want ErrAP2SessionLockViolation / CodeAP2LockViolation", ap2StoreResp, err)
+	}
+	if got := ap2StoreRouter.State("s_plain"); got != embedded.StateReady {
+		t.Fatalf("ap2 store State = %q, want ready", got)
 	}
 }

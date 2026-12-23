@@ -82,10 +82,17 @@ mcpProxy, err := proxy.NewMCPProxyHandler(
 	proxy.WithAP2Config(ap2Cfg),
 )
 
+discoveryHandler, err := transport.NewDiscoveryHandler(discovery.HandlerConfig{
+	Profile: prof,
+})
+if err != nil {
+	return err
+}
+
 mux := http.NewServeMux()
+mux.Handle(discovery.WellKnownPath, discoveryHandler)
 mux.Handle("/ucp/", restProxy)
 mux.Handle("/mcp", mcpProxy)
-// Also serve GET /.well-known/ucp with your merchant profile.
 ```
 
 When your upstream MCP server responds with `Content-Type: text/event-stream`, the proxy flushes progress frames immediately, splices `"ucp"` and `"ap2"` fields onto checkout tool results, and handles `DELETE /mcp` session termination directly using `mcp.SessionStore`.

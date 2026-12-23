@@ -521,27 +521,23 @@ func (c *Client) CancelOrder(ctx context.Context, id string) (*schema.Order, err
 	return doJSON[schema.Order](ctx, c, http.MethodPost, "/orders/"+url.PathEscape(id)+"/cancel", transport.OpCancelOrder, nil, true)
 }
 
-func (c *Client) urlOpts() discovery.URLValidationOptions {
-	return discovery.URLValidationOptions{AllowInsecureLoopback: c.cfg.AllowInsecureLoopback}
-}
-
 func (c *Client) doCheckout(ctx context.Context, method, path, op string, reqBody any, mutating bool) (*schema.Checkout, error) {
-	raw, err := c.doRaw(ctx, method, path, op, reqBody, mutating)
+	buildReq, err := c.prepareRequest(ctx, method, path, op, reqBody, mutating)
 	if err != nil {
 		return nil, err
 	}
-	return transport.DecodeCheckoutResponseWithOptions(raw, c.urlOpts())
+	return transport.DoHTTPAndDecodeCheckoutWithRetry(ctx, &c.cfg, transport.TransportREST, op, buildReq)
 }
 
 func doJSON[T any](ctx context.Context, c *Client, method, path, op string, reqBody any, mutating bool) (*T, error) {
-	raw, err := c.doRaw(ctx, method, path, op, reqBody, mutating)
+	buildReq, err := c.prepareRequest(ctx, method, path, op, reqBody, mutating)
 	if err != nil {
 		return nil, err
 	}
-	return transport.DecodeJSONOrRecoverableWithOptions[T](raw, c.urlOpts())
+	return transport.DoHTTPAndDecodeWithRetry[T](ctx, &c.cfg, transport.TransportREST, op, buildReq)
 }
 
-func (c *Client) doRaw(ctx context.Context, method, path, op string, reqBody any, mutating bool) ([]byte, error) {
+func (c *Client) prepareRequest(ctx context.Context, method, path, op string, reqBody any, mutating bool) (func(context.Context) (*http.Request, error), error) {
 	if c == nil {
 		return nil, errors.New("rest: nil client")
 	}
@@ -564,6 +560,7 @@ func (c *Client) doRaw(ctx context.Context, method, path, op string, reqBody any
 
 	target := c.endpoint + path
 	status, respHeader, respBody, err := transport.DoHTTPWithRetry(ctx, &c.cfg, transport.TransportREST, op, func(reqCtx context.Context) (*http.Request, error) {
+	return func(reqCtx context.Context) (*http.Request, error) {
 		var bodyReader *bytes.Reader
 		var req *http.Request
 		var rErr error
@@ -592,4 +589,5 @@ func (c *Client) doRaw(ctx context.Context, method, path, op string, reqBody any
 		return nil, transport.DecodeHTTPErrorWithHeader(status, respHeader, respBody)
 	}
 	return respBody, nil
+	}, nil
 }

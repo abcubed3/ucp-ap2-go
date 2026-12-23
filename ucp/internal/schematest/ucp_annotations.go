@@ -237,11 +237,13 @@ func (r *directionalResolver) finishSchema(name string, transformed any) (*Schem
 	if patterns == nil {
 		patterns = r.bundle.patterns
 	}
-	return &Schema{
+	s := &Schema{
 		name:     name,
 		root:     rootMap,
 		patterns: patterns,
-	}, nil
+	}
+	s.finalize()
+	return s, nil
 }
 
 func (r *directionalResolver) resolveRefFrom(curDoc *Schema, ref string) (*Schema, any, string, error) {

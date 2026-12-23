@@ -3,10 +3,13 @@ package transport
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/internal/pii"
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 )
 
@@ -151,4 +154,70 @@ func AgentProfileHandler(cfg signing.AgentProfileConfig) (http.Handler, error) {
 		return nil, err
 	}
 	return RequestIDMiddleware(h), nil
+}
+
+// NewDiscoveryHandler constructs an [http.Handler] serving validated
+// /.well-known/ucp discovery profile(s) with ?version= selection, ETag /
+// Cache-Control headers, and [HeaderRequestID] correlation echoing.
+func NewDiscoveryHandler(cfg discovery.HandlerConfig) (http.Handler, error) {
+	h, err := discovery.NewHandler(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return RequestIDMiddleware(h), nil
+}
+
+// DiscoveryHandlerOption customizes [ServiceWrapper.DiscoveryHandler].
+type DiscoveryHandlerOption func(*discovery.HandlerConfig)
+
+// WithDiscoveryCacheMaxAge overrides the Cache-Control max-age emitted by
+// [ServiceWrapper.DiscoveryHandler] (default 5m; negative emits "no-store").
+func WithDiscoveryCacheMaxAge(d time.Duration) DiscoveryHandlerOption {
+	return func(cfg *discovery.HandlerConfig) {
+		cfg.CacheMaxAge = d
+	}
+}
+
+// WithDiscoveryStrictVersion configures [ServiceWrapper.DiscoveryHandler] to
+// return HTTP 404 when a request specifies an unrecognized ?version= value
+// instead of falling back to the primary profile.
+func WithDiscoveryStrictVersion(strict bool) DiscoveryHandlerOption {
+	return func(cfg *discovery.HandlerConfig) {
+		cfg.StrictVersion = strict
+	}
+}
+
+// DiscoveryHandler constructs an [http.Handler] serving the merchant discovery
+// profile(s) configured on w (via [WithMerchantProfile], [WithServerProfiles],
+// or [WithMerchantProfileResolver]) wrapped with [RequestIDMiddleware].
+func (w *ServiceWrapper) DiscoveryHandler(opts ...DiscoveryHandlerOption) (http.Handler, error) {
+	if w == nil || w.engine == nil {
+		return nil, errors.New("transport: nil service wrapper")
+	}
+	cfg := discovery.HandlerConfig{
+		AllowInsecureLoopback: w.engine.cfg.allowInsecureLoopback,
+	}
+	if resolver := w.engine.cfg.merchantProfileResolver; resolver != nil {
+		cfg.ProfileProvider = func(r *http.Request) ([]*discovery.Profile, error) {
+			meta := RequestMeta{
+				Transport: TransportREST,
+				Operation: "discovery",
+				Headers:   r.Header,
+				RequestID: RequestIDFromContext(r.Context()),
+			}
+			profiles, _, err := resolver(r.Context(), r.Header, meta)
+			if err != nil {
+				return nil, err
+			}
+			return profiles, nil
+		}
+	} else if len(w.engine.cfg.serverProfiles) > 0 {
+		cfg.Profiles = w.engine.cfg.serverProfiles
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return NewDiscoveryHandler(cfg)
 }

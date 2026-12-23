@@ -633,3 +633,307 @@ func TestDraft202012Keywords(t *testing.T) {
 		}
 	})
 }
+
+func TestUnevaluatedPropertiesAcrossApplicators(t *testing.T) {
+	bundle, err := CompileBundle(map[string][]byte{
+		"base": []byte(`{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"$id": "https://example.test/schemas/base.schema.json",
+			"$defs": {
+				"RefProps": {
+					"type": "object",
+					"properties": {
+						"ref_id": { "type": "string" }
+					}
+				}
+			}
+		}`),
+		"root": []byte(`{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"$id": "https://example.test/schemas/root.schema.json",
+			"type": "object",
+			"$ref": "base.schema.json#/$defs/RefProps",
+			"allOf": [
+				{ "properties": { "all_a": { "type": "string" } } }
+			],
+			"anyOf": [
+				{ "properties": { "any_x": { "type": "integer" } }, "required": ["any_x"] },
+				{ "properties": { "any_y": { "type": "boolean" } }, "required": ["any_y"] }
+			],
+			"oneOf": [
+				{ "properties": { "kind": { "const": "alpha" }, "alpha_val": { "type": "string" } }, "required": ["kind"] },
+				{ "properties": { "kind": { "const": "beta" }, "beta_val": { "type": "integer" } }, "required": ["kind"] }
+			],
+			"if": {
+				"properties": { "flag": { "const": true } },
+				"required": ["flag"]
+			},
+			"then": {
+				"properties": { "then_only": { "type": "string" } }
+			},
+			"else": {
+				"properties": { "else_only": { "type": "string" } }
+			},
+			"properties": {
+				"flag": { "type": "boolean" },
+				"nested": {
+					"type": "object",
+					"allOf": [
+						{ "properties": { "inner_ok": { "type": "string" } } }
+					],
+					"unevaluatedProperties": false
+				}
+			},
+			"unevaluatedProperties": false
+		}`),
+	})
+	if err != nil {
+		t.Fatalf("CompileBundle: %v", err)
+	}
+	s, ok := bundle.Schema("root")
+	if !ok {
+		t.Fatal("missing root schema in bundle")
+	}
+
+	validCases := []struct {
+		name string
+		json string
+	}{
+		{
+			"then branch with alpha and any_x",
+			`{"ref_id":"r1","all_a":"ok","any_x":1,"kind":"alpha","alpha_val":"v","flag":true,"then_only":"yes","nested":{"inner_ok":"ok"}}`,
+		},
+		{
+			"else branch with beta and any_y",
+			`{"ref_id":"r2","all_a":"ok","any_y":true,"kind":"beta","beta_val":2,"flag":false,"else_only":"no"}`,
+		},
+		{
+			"both anyOf branches matched",
+			`{"any_x":1,"any_y":true,"kind":"alpha","alpha_val":"v"}`,
+		},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			if err := s.ValidateJSON([]byte(tc.json)); err != nil {
+				t.Fatalf("expected valid payload, got: %v", err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name    string
+		json    string
+		wantSub string
+	}{
+		{
+			"unknown top-level property",
+			`{"ref_id":"r1","any_x":1,"kind":"alpha","unexpected":true}`,
+			`unexpected unevaluated property "unexpected"`,
+		},
+		{
+			"property from unmatched oneOf branch",
+			`{"any_x":1,"kind":"alpha","beta_val":2}`,
+			`unexpected unevaluated property "beta_val"`,
+		},
+		{
+			"property from unmatched else branch when if matched",
+			`{"any_x":1,"kind":"alpha","flag":true,"else_only":"nope"}`,
+			`unexpected unevaluated property "else_only"`,
+		},
+		{
+			"property from unmatched then branch when if failed",
+			`{"any_x":1,"kind":"alpha","flag":false,"then_only":"nope"}`,
+			`unexpected unevaluated property "then_only"`,
+		},
+		{
+			"unexpected property inside nested unevaluatedProperties object",
+			`{"any_x":1,"kind":"alpha","nested":{"inner_ok":"ok","inner_extra":1}}`,
+			`$.nested: unexpected unevaluated property "inner_extra"`,
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			err := s.ValidateJSON([]byte(tc.json))
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestDeterministicErrorPathsForMultipleInvalidProperties(t *testing.T) {
+	t.Run("multiple invalid properties and nested objects", func(t *testing.T) {
+		s, err := Compile([]byte(`{
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"alpha": {
+					"type": "object",
+					"properties": {
+						"a_inner": { "type": "integer" },
+						"z_inner": { "type": "integer" }
+					}
+				},
+				"beta": { "type": "string" },
+				"gamma": { "type": "boolean" },
+				"zeta": { "type": "integer" }
+			}
+		}`))
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+
+		// Multiple invalid top-level keys plus multiple invalid nested keys inside "alpha".
+		payload := []byte(`{
+			"zeta": "bad",
+			"gamma": "bad",
+			"beta": 123,
+			"alpha": {"z_inner": "bad", "a_inner": "bad"},
+			"extra_z": true,
+			"extra_a": true
+		}`)
+
+		var firstErr string
+		for i := range 50 {
+			err := s.ValidateJSON(payload)
+			if err == nil {
+				t.Fatal("expected validation error, got nil")
+			}
+			if !strings.HasPrefix(err.Error(), "$.alpha.a_inner:") {
+				t.Fatalf("iter %d: got error %q, want prefix $.alpha.a_inner:", i, err.Error())
+			}
+			if i == 0 {
+				firstErr = err.Error()
+			} else if err.Error() != firstErr {
+				t.Fatalf("iter %d: non-deterministic error %q != %q", i, err.Error(), firstErr)
+			}
+		}
+	})
+
+	t.Run("multiple unexpected unevaluated properties", func(t *testing.T) {
+		s, err := Compile([]byte(`{
+			"type": "object",
+			"allOf": [
+				{ "properties": { "ok": { "type": "string" } } }
+			],
+			"unevaluatedProperties": false
+		}`))
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+
+		payload := []byte(`{"ok":"yes","z_extra":1,"m_extra":2,"a_extra":3}`)
+		for i := range 50 {
+			err := s.ValidateJSON(payload)
+			if err == nil {
+				t.Fatal("expected unevaluatedProperties error, got nil")
+			}
+			want := `$: unexpected unevaluated property "a_extra"`
+			if err.Error() != want {
+				t.Fatalf("iter %d: got error %q, want %q", i, err.Error(), want)
+			}
+		}
+	})
+}
+
+func buildValidFastPathFixture(tb testing.TB) (*Schema, any) {
+	tb.Helper()
+
+	rawSchema := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"$ref": "#/$defs/Response",
+		"$defs": {
+			"Money": {
+				"type": "object",
+				"additionalProperties": false,
+				"required": ["amount", "currency"],
+				"properties": {
+					"amount": { "type": "integer", "minimum": 0 },
+					"currency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" }
+				}
+			},
+			"LineItem": {
+				"type": "object",
+				"additionalProperties": true,
+				"required": ["id", "title", "quantity", "price"],
+				"properties": {
+					"id": { "type": "string", "minLength": 1 },
+					"title": { "type": "string", "minLength": 1 },
+					"quantity": { "type": "integer", "minimum": 1 },
+					"price": { "$ref": "#/$defs/Money" }
+				}
+			},
+			"Response": {
+				"type": "object",
+				"additionalProperties": true,
+				"required": ["id", "status", "items"],
+				"properties": {
+					"id": { "type": "string", "minLength": 1 },
+					"status": { "type": "string", "enum": ["ready", "completed"] },
+					"items": {
+						"type": "array",
+						"items": { "$ref": "#/$defs/LineItem" }
+					}
+				}
+			}
+		}
+	}`)
+	s, err := Compile(rawSchema)
+	if err != nil {
+		tb.Fatalf("Compile: %v", err)
+	}
+
+	var b strings.Builder
+	b.WriteString(`{"id":"resp_1","status":"ready","items":[`)
+	for i := range 25 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"id":"li_1","title":"Widget","quantity":2,"price":{"amount":1999,"currency":"USD"}}`)
+	}
+	b.WriteString(`]}`)
+
+	val, err := decodeJSON([]byte(b.String()))
+	if err != nil {
+		tb.Fatalf("decodeJSON: %v", err)
+	}
+	return s, val
+}
+
+func TestValidateNodeValidPathAllocs(t *testing.T) {
+	s, val := buildValidFastPathFixture(t)
+
+	// Sanity check that the fixture validates cleanly before measuring allocations.
+	var ps pathStack
+	if _, err := s.validateNode(&ps, s.root, val, 0, false); err != nil {
+		t.Fatalf("validateNode failed on valid fixture: %v", err)
+	}
+
+	// Non-race runs achieve 0 allocs/run; -race instrumentation adds ~6 fixed
+	// runtime allocations. Any per-item or per-node allocation regression across
+	// the 25-item fixture will exceed this threshold immediately.
+	const maxAllowedAllocs = 10.0
+	allocs := testing.AllocsPerRun(100, func() {
+		var stack pathStack
+		if _, err := s.validateNode(&stack, s.root, val, 0, false); err != nil {
+			t.Fatalf("validateNode: %v", err)
+		}
+	})
+	if allocs > maxAllowedAllocs {
+		t.Fatalf("validateNode valid-path allocations regressed: got %.1f allocs/run, want <= %.1f", allocs, maxAllowedAllocs)
+	}
+}
+
+func BenchmarkValidateNodeFastPath(b *testing.B) {
+	s, val := buildValidFastPathFixture(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		var stack pathStack
+		if _, err := s.validateNode(&stack, s.root, val, 0, false); err != nil {
+			b.Fatalf("validateNode: %v", err)
+		}
+	}
+}
