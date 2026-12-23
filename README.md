@@ -139,6 +139,7 @@ To run a self-contained AP2 `v0.2` offline multi-role demo — OpenID4VP `com.em
 - **Guides:**
   - [docs/merchant-server-guide.md](docs/merchant-server-guide.md) — Building a Go merchant server step by step
   - [docs/gateway-proxy-guide.md](docs/gateway-proxy-guide.md) — Deploying a UCP + AP2 reverse-proxy gateway in front of non-Go backends
+  - [docs/ap2-roles-guide.md](docs/ap2-roles-guide.md) — Coordinating AP2 v0.2 Shopping Agent, Credential Provider, Processor, and OpenID4VP delegation
   - [docs/state-stores.md](docs/state-stores.md) — Scaling across replicas with Redis, PostgreSQL, or Cloud Spanner
   - [docs/kms-signing.md](docs/kms-signing.md) — Choosing signing keys, caching Cloud KMS signers, and sizing quota
 - **Governance & Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) · [Taskfile.yml](Taskfile.yml) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · [LICENSE](LICENSE)

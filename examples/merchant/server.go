@@ -636,8 +636,6 @@ func buildProfile(baseURL string, handlers transport.Handlers, allowLoopback boo
 		handlers,
 		transport.WithProfileRESTEndpoint(baseURL+"/ucp"),
 		transport.WithProfileMCPEndpoint(baseURL+"/mcp"),
-		transport.WithProfileA2AEndpoint(baseURL+"/a2a"),
-		transport.WithProfileEmbeddedBinding(baseURL+"/embedded/checkout", []string{"https://agent.example"}),
 		transport.WithProfileAP2Mandate(),
 		transport.WithProfileExtensions(map[string][]discovery.CapabilityEntry{
 			schema.DiscountExtensionID: {{
