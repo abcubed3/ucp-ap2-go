@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"log/slog"
 	"net/http"
 	"slices"
 	"sync"
@@ -93,6 +94,19 @@ func WithClock(clock func() time.Time) ClientOption {
 // WithTelemetryHook attaches a [telemetry.Hook] to receive client transport events.
 func WithTelemetryHook(hook telemetry.Hook) ClientOption {
 	return func(c *Client) { c.cfg.TelemetryHook = hook }
+}
+
+// WithLogger enables structured [log/slog] diagnostics on the MCP client via
+// [telemetry.SlogHook]. When combined with [WithTelemetryHook], both hooks
+// receive every event via [telemetry.MultiHook].
+func WithLogger(logger *slog.Logger) ClientOption {
+	return func(c *Client) { c.cfg.Logger = logger }
+}
+
+// WithDebugLogging enables verbose [log/slog] diagnostics on the MCP client.
+// When no explicit logger is configured via [WithLogger], [slog.Default] is used.
+func WithDebugLogging(enabled bool) ClientOption {
+	return func(c *Client) { c.cfg.DebugLogging = enabled }
 }
 
 // WithRetryBackoffs overrides the transient 429/502/503/504 retry backoff schedule.
@@ -1055,6 +1069,8 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 			return nil, err
 		}
 
+		transport.RecordResponseMeta(ctx, resp.StatusCode, resp.Header)
+
 		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, rt.cfg.MaxResponseBytes+1))
 		_, _ = io.CopyN(io.Discard, resp.Body, 4096)
 		_ = resp.Body.Close()
@@ -1091,12 +1107,12 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 					ev.DeclineCode = code
 				}
 			} else {
-				ev.Err = transport.DecodeHTTPError(resp.StatusCode, respBody)
+				ev.Err = transport.DecodeHTTPErrorWithHeader(resp.StatusCode, resp.Header, respBody)
 			}
 			return resp, nil
 		}
 
-		lastErr = transport.DecodeHTTPError(resp.StatusCode, respBody)
+		lastErr = transport.DecodeHTTPErrorWithHeader(resp.StatusCode, resp.Header, respBody)
 		if attempt < maxAttempts {
 			delay := rt.cfg.RetryBackoffs[attempt-1]
 			if ra, ok := transport.ParseRetryAfter(resp.Header.Get("Retry-After"), rt.cfg.Clock()); ok && ra > delay {

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/examples/agent"
 	"github.com/abcubed3/ucp-ap2-go/examples/merchant"
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
+	ucptelemetry "github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -49,6 +51,8 @@ func run(ctx context.Context) error {
 		transportFlag  = flag.String("transport", "both", "Transport to execute: rest, mcp, or both")
 		threeDSFlag    = flag.Bool("three-ds", false, "Trigger 3DS Challenge complete_in_progress + Embedded Action reconciliation")
 		webhookWait    = flag.Duration("webhook-wait", 5*time.Second, "Bounded wait duration for inbound order.created webhooks")
+		debugLog       = flag.Bool("debug", false, "Enable verbose debug slog diagnostics")
+		enableOTel     = flag.Bool("otel", false, "Also export OpenTelemetry traces and metrics to stdout")
 	)
 	flag.Parse()
 
@@ -76,21 +80,33 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("unsupported -transport %q (expected rest, mcp, or both)", *transportFlag)
 	}
 
-	traceExp, err := stdouttrace.New(stdouttrace.WithWriter(os.Stdout))
-	if err != nil {
-		return fmt.Errorf("initializing stdout trace exporter: %w", err)
+	logLevel := slog.LevelInfo
+	if *debugLog {
+		logLevel = slog.LevelDebug
 	}
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(traceExp))
-	defer func() { _ = tp.Shutdown(context.Background()) }()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 
-	metricReader := sdkmetric.NewManualReader()
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
-	defer func() { _ = mp.Shutdown(context.Background()) }()
-
-	ucpHook := ucpotel.NewHook(
-		ucpotel.WithTracerProvider(tp),
-		ucpotel.WithMeterProvider(mp),
+	var (
+		ucpHook      ucptelemetry.Hook
+		metricReader *sdkmetric.ManualReader
 	)
+	if *enableOTel {
+		traceExp, err := stdouttrace.New(stdouttrace.WithWriter(os.Stdout))
+		if err != nil {
+			return fmt.Errorf("initializing stdout trace exporter: %w", err)
+		}
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(traceExp))
+		defer func() { _ = tp.Shutdown(context.Background()) }()
+
+		metricReader = sdkmetric.NewManualReader()
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
+		defer func() { _ = mp.Shutdown(context.Background()) }()
+
+		ucpHook = ucpotel.NewHook(
+			ucpotel.WithTracerProvider(tp),
+			ucpotel.WithMeterProvider(mp),
+		)
+	}
 
 	userPriv, _, err := merchant.DemoUserKey()
 	if err != nil {
@@ -115,6 +131,7 @@ func run(ctx context.Context) error {
 	runnerOpts := []agent.Option{
 		agent.WithBaseURL(agentURL),
 		agent.WithAllowInsecureLoopback(true),
+		agent.WithLogger(logger),
 		agent.WithUCPHook(ucpHook),
 		agent.WithDiscoveryClock(discClock),
 	}
@@ -211,13 +228,15 @@ func run(ctx context.Context) error {
 			ev.EventID, ev.EventType, ev.OrderID, ev.CheckoutID)
 	}
 
-	var rm metricdata.ResourceMetrics
-	if err := metricReader.Collect(ctx, &rm); err != nil {
-		return fmt.Errorf("collecting OpenTelemetry metrics: %w", err)
+	if metricReader != nil {
+		var rm metricdata.ResourceMetrics
+		if err := metricReader.Collect(ctx, &rm); err != nil {
+			return fmt.Errorf("collecting OpenTelemetry metrics: %w", err)
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"otel_metrics_scopes": len(rm.ScopeMetrics),
+			"webhooks_received":   len(events),
+		})
 	}
-	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-		"otel_metrics_scopes": len(rm.ScopeMetrics),
-		"webhooks_received":   len(events),
-	})
 	return nil
 }

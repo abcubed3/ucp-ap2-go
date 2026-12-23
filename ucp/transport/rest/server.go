@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -100,6 +101,22 @@ func WithTokenVerifier(v identity.TokenVerifier) ServerOption {
 func WithRequireLinkedIdentity(ops ...string) ServerOption {
 	return func(c *serverConfig) {
 		c.wrapperOpts = append(c.wrapperOpts, transport.WithRequireLinkedIdentity(ops...))
+	}
+}
+
+// WithServerLogger enables structured [log/slog] diagnostics on the underlying
+// [transport.ServiceWrapper] via [telemetry.SlogHook].
+func WithServerLogger(logger *slog.Logger) ServerOption {
+	return func(c *serverConfig) {
+		c.wrapperOpts = append(c.wrapperOpts, transport.WithLogger(logger))
+	}
+}
+
+// WithServerDebugLogging enables verbose [log/slog] diagnostics on the underlying
+// [transport.ServiceWrapper].
+func WithServerDebugLogging(enabled bool) ServerOption {
+	return func(c *serverConfig) {
+		c.wrapperOpts = append(c.wrapperOpts, transport.WithDebugLogging(enabled))
 	}
 }
 

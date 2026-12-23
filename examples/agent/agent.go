@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -165,6 +166,7 @@ type options struct {
 	allowPrivate   bool
 	allowLoopback  bool
 	ucpHook        ucptelemetry.Hook
+	logger         *slog.Logger
 	clock          func() time.Time
 	discoveryClock func() time.Time
 }
@@ -212,6 +214,12 @@ func WithUCPHook(hook ucptelemetry.Hook) Option {
 	return func(o *options) { o.ucpHook = hook }
 }
 
+// WithLogger enables built-in [log/slog] structured diagnostics on the agent's
+// REST and MCP clients without requiring OpenTelemetry.
+func WithLogger(logger *slog.Logger) Option {
+	return func(o *options) { o.logger = logger }
+}
+
 // WithClock overrides the clock used for signing, mandates, and webhook verification.
 func WithClock(clock func() time.Time) Option {
 	return func(o *options) {
@@ -248,6 +256,7 @@ type Runner struct {
 	allowPriv     bool
 	allowLoopback bool
 	ucpHook       ucptelemetry.Hook
+	logger        *slog.Logger
 	clock         func() time.Time
 	mux           *http.ServeMux
 	whHandler     http.Handler
@@ -317,9 +326,14 @@ func NewRunner(opts ...Option) (*Runner, error) {
 		return nil, fmt.Errorf("agent: profile authority check failed: %w", err)
 	}
 
+	effectiveHook := cfg.ucpHook
+	if cfg.logger != nil {
+		effectiveHook = ucptelemetry.NewMultiHook(cfg.ucpHook, ucptelemetry.NewSlogHook(cfg.logger))
+	}
+
 	fetcherOpts := []discovery.Option{
 		discovery.WithClock(cfg.discoveryClock),
-		discovery.WithTelemetryHook(cfg.ucpHook),
+		discovery.WithTelemetryHook(effectiveHook),
 		discovery.WithAllowPrivateNetworks(cfg.allowPrivate),
 		discovery.WithAllowInsecureLoopback(cfg.allowLoopback),
 	}
@@ -343,6 +357,7 @@ func NewRunner(opts ...Option) (*Runner, error) {
 		allowPriv:     cfg.allowPrivate,
 		allowLoopback: cfg.allowLoopback,
 		ucpHook:       cfg.ucpHook,
+		logger:        cfg.logger,
 		clock:         cfg.clock,
 		mux:           http.NewServeMux(),
 		merchantKey:   make(map[string]*ecdsa.PublicKey),
@@ -354,7 +369,7 @@ func NewRunner(opts ...Option) (*Runner, error) {
 		webhooks.WithKeyResolver(r.resolveMerchantSigningKey),
 		webhooks.WithAllowReceiverInsecureLoopback(cfg.allowLoopback),
 		webhooks.WithReceiverClock(cfg.clock),
-		webhooks.WithReceiverTelemetryHook(cfg.ucpHook),
+		webhooks.WithReceiverTelemetryHook(effectiveHook),
 	)
 
 	r.mux.HandleFunc("GET "+cfg.profilePath, r.handleProfile)
@@ -629,6 +644,7 @@ func (r *Runner) NewCommerceClient(ctx context.Context, prof *discovery.Profile,
 			rest.WithAgentProfileURL(r.profileURL),
 			rest.WithSigningKey(r.httpKeyID, r.httpKey),
 			rest.WithTelemetryHook(r.ucpHook),
+			rest.WithLogger(r.logger),
 			rest.WithClock(r.clock),
 			rest.WithAllowPrivateNetworks(r.allowPriv),
 			rest.WithAllowInsecureLoopback(r.allowLoopback),
@@ -651,6 +667,7 @@ func (r *Runner) NewCommerceClient(ctx context.Context, prof *discovery.Profile,
 			mcp.WithAgentProfileURL(r.profileURL),
 			mcp.WithSigningKey(r.httpKeyID, r.httpKey),
 			mcp.WithTelemetryHook(r.ucpHook),
+			mcp.WithLogger(r.logger),
 			mcp.WithClock(r.clock),
 			mcp.WithAllowPrivateNetworks(r.allowPriv),
 			mcp.WithAllowInsecureLoopback(r.allowLoopback),

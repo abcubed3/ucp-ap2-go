@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -49,9 +50,12 @@ type HTTPClientConfig struct {
 	SigningKey            *ecdsa.PrivateKey
 	SigningSigner         crypto.Signer
 	TokenSource           identity.TokenSource
-	Clock                 func() time.Time
-	TelemetryHook         telemetry.Hook
-	RetryBackoffs         []time.Duration
+	Clock         func() time.Time
+	TelemetryHook telemetry.Hook
+	Logger        *slog.Logger
+	DebugLogging  bool
+	loggerApplied bool
+	RetryBackoffs []time.Duration
 	// JitterFunc optionally applies jitter to retry backoff delays (nil keeps exact delays for deterministic tests).
 	JitterFunc       func(time.Duration) time.Duration
 	RequestTimeout   time.Duration
@@ -68,6 +72,13 @@ func (c *HTTPClientConfig) Normalize() {
 		c.TelemetryHook = telemetry.Nop()
 	} else {
 		c.TelemetryHook = telemetry.Safe(c.TelemetryHook)
+	}
+	if !c.loggerApplied && (c.Logger != nil || c.DebugLogging) {
+		c.TelemetryHook = telemetry.NewMultiHook(
+			c.TelemetryHook,
+			telemetry.NewSlogHook(c.Logger, telemetry.WithSlogDebug(c.DebugLogging)),
+		)
+		c.loggerApplied = true
 	}
 	if c.RetryBackoffs == nil {
 		c.RetryBackoffs = slices.Clone(DefaultRetryBackoffs)
@@ -304,6 +315,8 @@ func DoHTTPWithRetry(
 			return 0, nil, nil, err
 		}
 
+		RecordResponseMeta(ctx, resp.StatusCode, resp.Header)
+
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, cfg.MaxResponseBytes+1))
 		_ = resp.Body.Close()
 		if cancel != nil {
@@ -348,12 +361,12 @@ func DoHTTPWithRetry(
 					ev.DeclineCode = rec.Code
 				}
 			} else {
-				ev.Err = DecodeHTTPError(resp.StatusCode, body)
+				ev.Err = DecodeHTTPErrorWithHeader(resp.StatusCode, resp.Header, body)
 			}
 			return resp.StatusCode, resp.Header, body, nil
 		}
 
-		lastErr = DecodeHTTPError(resp.StatusCode, body)
+		lastErr = DecodeHTTPErrorWithHeader(resp.StatusCode, resp.Header, body)
 		if attempt < maxAttempts {
 			delay := cfg.RetryBackoffs[attempt-1]
 			if ra, ok := ParseRetryAfter(resp.Header.Get("Retry-After"), cfg.Clock()); ok && ra > delay {
@@ -451,6 +464,13 @@ func TryDecodeRecoverableErrorWithOptions(raw []byte, opts discovery.URLValidati
 
 // DecodeHTTPError constructs a sanitized [*StatusError] from an error HTTP response.
 func DecodeHTTPError(statusCode int, body []byte) error {
+	return DecodeHTTPErrorWithHeader(statusCode, nil, body)
+}
+
+// DecodeHTTPErrorWithHeader constructs a sanitized [*StatusError] from an error
+// HTTP response and attaches the sanitized [HeaderRequestID] from header when
+// present.
+func DecodeHTTPErrorWithHeader(statusCode int, header http.Header, body []byte) error {
 	var payload struct {
 		Code    string `json:"code"`
 		Error   string `json:"error"`
@@ -482,7 +502,11 @@ func DecodeHTTPError(statusCode int, body []byte) error {
 	case "invalid_token":
 		cause = identity.ErrInvalidToken
 	}
-	return NewStatusError(statusCode, code, msg, cause)
+	stErr := NewStatusError(statusCode, code, msg, cause)
+	if header != nil {
+		stErr.RequestID = SanitizeRequestID(header.Get(HeaderRequestID))
+	}
+	return stErr
 }
 
 // DecodeCheckoutResponse unmarshals raw into *schema.Checkout, handling

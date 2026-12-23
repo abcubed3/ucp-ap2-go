@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/url"
@@ -85,6 +86,19 @@ func WithClock(clock func() time.Time) ClientOption {
 // WithTelemetryHook attaches a [telemetry.Hook] to receive client transport events.
 func WithTelemetryHook(hook telemetry.Hook) ClientOption {
 	return func(c *Client) { c.cfg.TelemetryHook = hook }
+}
+
+// WithLogger enables structured [log/slog] diagnostics on the REST client via
+// [telemetry.SlogHook]. When combined with [WithTelemetryHook], both hooks
+// receive every event via [telemetry.MultiHook].
+func WithLogger(logger *slog.Logger) ClientOption {
+	return func(c *Client) { c.cfg.Logger = logger }
+}
+
+// WithDebugLogging enables verbose [log/slog] diagnostics on the REST client.
+// When no explicit logger is configured via [WithLogger], [slog.Default] is used.
+func WithDebugLogging(enabled bool) ClientOption {
+	return func(c *Client) { c.cfg.DebugLogging = enabled }
 }
 
 // WithRetryBackoffs overrides the transient 429/502/503/504 retry backoff schedule.
@@ -549,7 +563,7 @@ func (c *Client) doRaw(ctx context.Context, method, path, op string, reqBody any
 	}
 
 	target := c.endpoint + path
-	status, _, respBody, err := transport.DoHTTPWithRetry(ctx, &c.cfg, transport.TransportREST, op, func(reqCtx context.Context) (*http.Request, error) {
+	status, respHeader, respBody, err := transport.DoHTTPWithRetry(ctx, &c.cfg, transport.TransportREST, op, func(reqCtx context.Context) (*http.Request, error) {
 		var bodyReader *bytes.Reader
 		var req *http.Request
 		var rErr error
@@ -575,7 +589,7 @@ func (c *Client) doRaw(ctx context.Context, method, path, op string, reqBody any
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, transport.DecodeHTTPError(status, respBody)
+		return nil, transport.DecodeHTTPErrorWithHeader(status, respHeader, respBody)
 	}
 	return respBody, nil
 }

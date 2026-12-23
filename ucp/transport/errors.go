@@ -4,9 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/netip"
-	"regexp"
-	"strings"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
@@ -55,17 +52,6 @@ var (
 	ErrCapacityExceeded = errors.New("transport: capacity exceeded")
 	// ErrUnprocessable indicates a semantically invalid request or mandate verification failure (HTTP 422).
 	ErrUnprocessable = errors.New("transport: unprocessable entity")
-)
-
-var (
-	authHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*`)
-	emailPattern      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	phonePattern      = regexp.MustCompile(`(?:\+\d{1,3}[\s.-]?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}|\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}|\b\d{10})\b`)
-	ipv4Pattern       = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	ipv6Pattern       = regexp.MustCompile(`(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}`)
-	urlUserinfoRegexp = regexp.MustCompile(`https?://[^/\s@]+@`)
-	accessCodePattern = regexp.MustCompile(`(?i)\b((?:gate|door|entry|access|buzzer|building|keypad|lockbox)\s+(?:code|pin|number)(?:\s+is)?\s*[:=#]?\s*)(?:#?[0-9*#][0-9A-Za-z*#-]{1,11})`)
-	accessHashPattern = regexp.MustCompile(`(?i)\b((?:gate|door|entry|access|buzzer|building|keypad|lockbox)\s*)#[0-9*#]{2,12}`)
 )
 
 // RecoverableError represents a UCP recoverable payment or checkout decline
@@ -126,33 +112,7 @@ func SanitizeRecoverableError(rec *schema.RecoverableError) *schema.RecoverableE
 // SanitizeMessage redacts common buyer PII patterns (emails, phone numbers,
 // Luhn-valid payment card numbers, and URL userinfo credentials) from s.
 func SanitizeMessage(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	s = authHeaderPattern.ReplaceAllString(s, "$1 [REDACTED]")
-	s = urlUserinfoRegexp.ReplaceAllString(s, "https://[REDACTED]@")
-	s = emailPattern.ReplaceAllString(s, "[REDACTED]")
-	s = pii.RedactPANs(s)
-	s = phonePattern.ReplaceAllString(s, "[REDACTED]")
-	s = accessCodePattern.ReplaceAllString(s, "${1}[REDACTED]")
-	s = accessHashPattern.ReplaceAllString(s, "${1}[REDACTED]")
-	s = ipv4Pattern.ReplaceAllStringFunc(s, func(m string) string {
-		if addr, err := netip.ParseAddr(m); err == nil && addr.Is4() {
-			return "[REDACTED]"
-		}
-		return m
-	})
-	s = ipv6Pattern.ReplaceAllStringFunc(s, func(m string) string {
-		if m == "::" || strings.Count(m, ":") < 2 {
-			return m
-		}
-		if addr, err := netip.ParseAddr(m); err == nil && addr.Is6() {
-			return "[REDACTED]"
-		}
-		return m
-	})
-	return s
+	return pii.SanitizeMessage(s)
 }
 
 // Error implements error without exposing buyer PII.
@@ -181,6 +141,7 @@ type StatusError struct {
 	StatusCode int
 	Code       string
 	Message    string
+	RequestID  string
 	Err        error
 }
 
@@ -200,16 +161,21 @@ func (e *StatusError) Error() string {
 		return "<nil>"
 	}
 	msg := SanitizeMessage(e.Message)
+	var base string
 	switch {
 	case e.Code != "" && msg != "":
-		return fmt.Sprintf("transport HTTP %d [%s]: %s", e.StatusCode, e.Code, msg)
+		base = fmt.Sprintf("transport HTTP %d [%s]: %s", e.StatusCode, e.Code, msg)
 	case msg != "":
-		return fmt.Sprintf("transport HTTP %d: %s", e.StatusCode, msg)
+		base = fmt.Sprintf("transport HTTP %d: %s", e.StatusCode, msg)
 	case e.Err != nil:
-		return fmt.Sprintf("transport HTTP %d: %v", e.StatusCode, e.Err)
+		base = fmt.Sprintf("transport HTTP %d: %v", e.StatusCode, e.Err)
 	default:
-		return fmt.Sprintf("transport HTTP %d", e.StatusCode)
+		base = fmt.Sprintf("transport HTTP %d", e.StatusCode)
 	}
+	if reqID := SanitizeRequestID(e.RequestID); reqID != "" {
+		return fmt.Sprintf("%s (request_id=%s)", base, reqID)
+	}
+	return base
 }
 
 // Unwrap returns the wrapped sentinel or cause error.

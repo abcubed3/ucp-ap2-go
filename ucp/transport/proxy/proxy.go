@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -130,6 +131,21 @@ func WithAllowPrivateNetworks(allow bool) Option {
 // underlying [transport.EnvelopeEngine].
 func WithWrapperOptions(opts ...transport.WrapperOption) Option {
 	return func(c *Config) { c.WrapperOptions = append(c.WrapperOptions, opts...) }
+}
+
+// WithLogger enables structured [log/slog] diagnostics on the reverse proxy's
+// underlying [transport.EnvelopeEngine] and AP2 middleware via [telemetry.SlogHook].
+func WithLogger(logger *slog.Logger) Option {
+	return func(c *Config) {
+		c.WrapperOptions = append(c.WrapperOptions, transport.WithLogger(logger))
+	}
+}
+
+// WithDebugLogging enables verbose [log/slog] diagnostics on the reverse proxy.
+func WithDebugLogging(enabled bool) Option {
+	return func(c *Config) {
+		c.WrapperOptions = append(c.WrapperOptions, transport.WithDebugLogging(enabled))
+	}
 }
 
 // WithAP2Config configures AP2 detached signing, fast-path completion

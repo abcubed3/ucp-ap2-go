@@ -20,11 +20,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/examples/merchant"
 	"github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	ucptelemetry "github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -48,33 +50,46 @@ func run(ctx context.Context) error {
 		userJWKJSON = flag.String("user-jwk", "", "Optional trusted buyer root public JWK JSON")
 		allowPriv   = flag.Bool("allow-private", false, "Allow private network targets beyond localhost loopback")
 		requireSigs = flag.Bool("require-sigs", true, "Enforce RFC 9421 request signatures on REST/MCP")
+		debugLog    = flag.Bool("debug", false, "Enable verbose debug slog diagnostics")
+		enableOTel  = flag.Bool("otel", false, "Also export OpenTelemetry traces and metrics to stdout")
 	)
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-
-	traceExp, err := stdouttrace.New(stdouttrace.WithWriter(os.Stdout))
-	if err != nil {
-		return fmt.Errorf("initializing stdout trace exporter: %w", err)
+	logLevel := slog.LevelInfo
+	if *debugLog {
+		logLevel = slog.LevelDebug
 	}
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(traceExp))
-	defer func() { _ = tp.Shutdown(context.Background()) }()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 
-	metricReader := sdkmetric.NewManualReader()
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
-	defer func() { _ = mp.Shutdown(context.Background()) }()
+	var (
+		ap2Obs       telemetry.Observer
+		ucpHook      ucptelemetry.Hook
+		metricReader *sdkmetric.ManualReader
+	)
+	if *enableOTel {
+		traceExp, err := stdouttrace.New(stdouttrace.WithWriter(os.Stdout))
+		if err != nil {
+			return fmt.Errorf("initializing stdout trace exporter: %w", err)
+		}
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(traceExp))
+		defer func() { _ = tp.Shutdown(context.Background()) }()
 
-	ap2Obs := ap2otel.NewObserver(
-		ap2otel.WithTracerProvider(tp),
-		ap2otel.WithMeterProvider(mp),
-	)
-	ucpHook := ucpotel.NewHook(
-		ucpotel.WithTracerProvider(tp),
-		ucpotel.WithMeterProvider(mp),
-	)
+		metricReader = sdkmetric.NewManualReader()
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
+		defer func() { _ = mp.Shutdown(context.Background()) }()
+
+		ap2Obs = ap2otel.NewObserver(
+			ap2otel.WithTracerProvider(tp),
+			ap2otel.WithMeterProvider(mp),
+		)
+		ucpHook = ucpotel.NewHook(
+			ucpotel.WithTracerProvider(tp),
+			ucpotel.WithMeterProvider(mp),
+		)
+	}
 
 	userJWK, err := parseOrDemoUserJWK(*userJWKJSON, logger)
 	if err != nil {
@@ -106,7 +121,7 @@ func run(ctx context.Context) error {
 	fetcher := discovery.NewFetcher(
 		discovery.WithAllowInsecureLoopback(true),
 		discovery.WithAllowPrivateNetworks(*allowPriv),
-		discovery.WithTelemetryHook(ucpHook),
+		discovery.WithTelemetryHook(ucptelemetry.NewMultiHook(ucpHook, ucptelemetry.NewSlogHook(logger, ucptelemetry.WithSlogDebug(*debugLog)))),
 	)
 
 	srvOpts := []merchant.Option{
@@ -115,6 +130,7 @@ func run(ctx context.Context) error {
 		merchant.WithProfileFetcher(fetcher),
 		merchant.WithAllowInsecureLoopback(true),
 		merchant.WithAllowPrivateNetworks(*allowPriv),
+		merchant.WithLogger(logger),
 		merchant.WithAP2Observer(ap2Obs),
 		merchant.WithUCPHook(ucpHook),
 		merchant.WithRequireSignatures(*requireSigs),
@@ -175,13 +191,15 @@ func run(ctx context.Context) error {
 		runErr = closeErr
 	}
 
-	var rm metricdata.ResourceMetrics
-	if err := metricReader.Collect(context.Background(), &rm); err == nil {
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-			"otel_metrics_scopes": len(rm.ScopeMetrics),
-			"well_known_hits":     mSrv.WellKnownHits(),
-			"webhook_acks":        len(mSrv.WebhookAcks()),
-		})
+	if metricReader != nil {
+		var rm metricdata.ResourceMetrics
+		if err := metricReader.Collect(context.Background(), &rm); err == nil {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+				"otel_metrics_scopes": len(rm.ScopeMetrics),
+				"well_known_hits":     mSrv.WellKnownHits(),
+				"webhook_acks":        len(mSrv.WebhookAcks()),
+			})
+		}
 	}
 	return runErr
 }
