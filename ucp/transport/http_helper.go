@@ -203,7 +203,115 @@ func DoHTTPWithRetry(
 		endSpan(ev)
 	}()
 
+	status, hdr, body, err := doHTTPRequestLoop(spanCtx, cfg, buildReq, &ev)
+	if err != nil {
+		return status, hdr, body, err
+	}
+	if status >= 200 && status < 300 {
+		if cfg.ClassifyDecline != nil {
+			if ok, code := cfg.ClassifyDecline(body); ok {
+				ev.RecoverableDecline = true
+				ev.DeclineCode = code
+			}
+		} else {
+			urlOpts := discovery.URLValidationOptions{AllowInsecureLoopback: cfg.AllowInsecureLoopback}
+			if rec, ok, recErr := TryDecodeRecoverableErrorWithOptions(body, urlOpts); ok {
+				if recErr != nil {
+					ev.Err = recErr
+					return status, hdr, body, recErr
+				}
+				ev.RecoverableDecline = true
+				ev.DeclineCode = rec.Code
+			}
+		}
+	}
+	return status, hdr, body, nil
+}
+
+// DoHTTPAndDecodeWithRetry executes buildReq with exponential backoff retries
+// and decodes a 2xx response into *T in a single JSON unmarshal pass inside the
+// transport telemetry span.
+func DoHTTPAndDecodeWithRetry[T any](
+	ctx context.Context,
+	cfg *HTTPClientConfig,
+	transportKind TransportKind,
+	operation string,
+	buildReq func(ctx context.Context) (*http.Request, error),
+) (*T, error) {
+	return doHTTPAndDecodeWithRetry[T](ctx, cfg, transportKind, operation, buildReq, "response", false)
+}
+
+// DoHTTPAndDecodeCheckoutWithRetry executes buildReq with exponential backoff
+// retries and decodes a 2xx checkout response in a single JSON unmarshal pass
+// inside the transport telemetry span, validating embedded continue_url values.
+func DoHTTPAndDecodeCheckoutWithRetry(
+	ctx context.Context,
+	cfg *HTTPClientConfig,
+	transportKind TransportKind,
+	operation string,
+	buildReq func(ctx context.Context) (*http.Request, error),
+) (*schema.Checkout, error) {
+	return doHTTPAndDecodeWithRetry[schema.Checkout](ctx, cfg, transportKind, operation, buildReq, "checkout", true)
+}
+
+func doHTTPAndDecodeWithRetry[T any](
+	ctx context.Context,
+	cfg *HTTPClientConfig,
+	transportKind TransportKind,
+	operation string,
+	buildReq func(ctx context.Context) (*http.Request, error),
+	decodeErrLabel string,
+	validateCheckout bool,
+) (*T, error) {
+	start := cfg.Clock()
+	reqID := RequestIDFromContext(ctx)
+	spanCtx, endSpan := telemetry.StartTransportCall(ctx, cfg.TelemetryHook, "client", string(transportKind), operation)
+	ev := telemetry.TransportEvent{
+		Role:        "client",
+		Transport:   string(transportKind),
+		Operation:   operation,
+		SpecVersion: cfg.NegotiatedVersion,
+		RequestID:   reqID,
+	}
+	defer func() {
+		ev.Duration = cfg.Clock().Sub(start)
+		endSpan(ev)
+	}()
+
+	status, _, respBody, err := doHTTPRequestLoop(spanCtx, cfg, buildReq, &ev)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, DecodeHTTPError(status, respBody)
+	}
+	if cfg.ClassifyDecline != nil {
+		if ok, code := cfg.ClassifyDecline(respBody); ok {
+			ev.RecoverableDecline = true
+			ev.DeclineCode = code
+		}
+	}
 	urlOpts := discovery.URLValidationOptions{AllowInsecureLoopback: cfg.AllowInsecureLoopback}
+	out, rec, decErr := decodeSinglePass[T](respBody, urlOpts, decodeErrLabel, validateCheckout)
+	if decErr != nil {
+		ev.Err = decErr
+		return nil, decErr
+	}
+	if rec != nil {
+		ev.RecoverableDecline = true
+		ev.DeclineCode = rec.Code
+		return nil, rec
+	}
+	return out, nil
+}
+
+func doHTTPRequestLoop(
+	spanCtx context.Context,
+	cfg *HTTPClientConfig,
+	buildReq func(ctx context.Context) (*http.Request, error),
+	ev *telemetry.TransportEvent,
+) (int, http.Header, []byte, error) {
+	reqID := ev.RequestID
 	maxAttempts := 1 + len(cfg.RetryBackoffs)
 	var lastStatus int
 	var lastHeader http.Header
@@ -333,21 +441,7 @@ func DoHTTPWithRetry(
 		}
 
 		if !IsRetryableStatus(resp.StatusCode) {
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				if cfg.ClassifyDecline != nil {
-					if ok, code := cfg.ClassifyDecline(body); ok {
-						ev.RecoverableDecline = true
-						ev.DeclineCode = code
-					}
-				} else if rec, ok, recErr := TryDecodeRecoverableErrorWithOptions(body, urlOpts); ok {
-					if recErr != nil {
-						ev.Err = recErr
-						return resp.StatusCode, resp.Header, body, recErr
-					}
-					ev.RecoverableDecline = true
-					ev.DeclineCode = rec.Code
-				}
-			} else {
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				ev.Err = DecodeHTTPError(resp.StatusCode, body)
 			}
 			return resp.StatusCode, resp.Header, body, nil
@@ -419,9 +513,16 @@ func TryDecodeRecoverableError(data []byte) (*RecoverableError, bool, error) {
 	return TryDecodeRecoverableErrorWithOptions(data, discovery.URLValidationOptions{})
 }
 
+// onTryDecodeRecoverable is an internal test hook invoked when
+// TryDecodeRecoverableErrorWithOptions runs (nil in production).
+var onTryDecodeRecoverable func()
+
 // TryDecodeRecoverableErrorWithOptions detects and decodes a UCP RecoverableError
 // JSON payload, validating any embedded continue_url with opts.
 func TryDecodeRecoverableErrorWithOptions(raw []byte, opts discovery.URLValidationOptions) (*RecoverableError, bool, error) {
+	if onTryDecodeRecoverable != nil {
+		onTryDecodeRecoverable()
+	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, false, nil
@@ -495,20 +596,21 @@ func DecodeCheckoutResponse(raw []byte) (*schema.Checkout, error) {
 // handling RecoverableError payloads and validating embedded continue_url values
 // using opts.
 func DecodeCheckoutResponseWithOptions(raw []byte, opts discovery.URLValidationOptions) (*schema.Checkout, error) {
-	if rec, ok, err := TryDecodeRecoverableErrorWithOptions(raw, opts); ok {
-		if err != nil {
-			return nil, err
-		}
-		return nil, rec
-	}
-	var chk schema.Checkout
-	if err := json.Unmarshal(raw, &chk); err != nil {
-		return nil, fmt.Errorf("%w: decoding checkout: %w", ErrInvalidRequest, err)
-	}
-	if err := validateCheckoutContinueURLsWithOptions(&chk, opts); err != nil {
+	out, rec, err := DecodeCheckoutSinglePassWithOptions(raw, opts)
+	if err != nil {
 		return nil, err
 	}
-	return &chk, nil
+	if rec != nil {
+		return nil, rec
+	}
+	return out, nil
+}
+
+// DecodeCheckoutSinglePassWithOptions decodes raw into *schema.Checkout in a
+// single JSON unmarshal pass, returning a validated, PII-scrubbed
+// *RecoverableError when raw represents a recoverable decline payload.
+func DecodeCheckoutSinglePassWithOptions(raw []byte, opts discovery.URLValidationOptions) (*schema.Checkout, *RecoverableError, error) {
+	return decodeSinglePass[schema.Checkout](raw, opts, "checkout", true)
 }
 
 // DecodeJSONOrRecoverable decodes raw into *T unless raw represents a UCP RecoverableError.
@@ -519,17 +621,143 @@ func DecodeJSONOrRecoverable[T any](raw []byte) (*T, error) {
 // DecodeJSONOrRecoverableWithOptions decodes raw into *T unless raw represents
 // a UCP RecoverableError, validating any recoverable continue_url with opts.
 func DecodeJSONOrRecoverableWithOptions[T any](raw []byte, opts discovery.URLValidationOptions) (*T, error) {
-	if rec, ok, err := TryDecodeRecoverableErrorWithOptions(raw, opts); ok {
-		if err != nil {
-			return nil, err
-		}
+	out, rec, err := DecodeSinglePassWithOptions[T](raw, opts)
+	if err != nil {
+		return nil, err
+	}
+	if rec != nil {
 		return nil, rec
 	}
+	return out, nil
+}
+
+// DecodeSinglePassWithOptions decodes raw into *T in a single JSON unmarshal
+// pass for UCP schema types, inspecting top-level id, code, and severity fields
+// to detect a UCP RecoverableError without a separate pre-parse.
+func DecodeSinglePassWithOptions[T any](raw []byte, opts discovery.URLValidationOptions) (*T, *RecoverableError, error) {
+	return decodeSinglePass[T](raw, opts, "response", false)
+}
+
+func decodeSinglePass[T any](
+	raw []byte,
+	opts discovery.URLValidationOptions,
+	decodeErrLabel string,
+	validateCheckout bool,
+) (*T, *RecoverableError, error) {
 	var out T
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("%w: decoding response: %w", ErrInvalidRequest, err)
+	if _, _, _, supported := schemaProbeInfo(&out); !supported {
+		if rec, ok, err := TryDecodeRecoverableErrorWithOptions(raw, opts); ok {
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, rec, nil
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, nil, fmt.Errorf("%w: decoding %s: %w", ErrInvalidRequest, decodeErrLabel, err)
+		}
+		return &out, nil, nil
 	}
-	return &out, nil
+
+	if err := json.Unmarshal(raw, &out); err != nil {
+		// Fall back to recoverable-error detection only on unmarshal failure
+		// (e.g. a RecoverableError whose extension key collides in type with T).
+		if rec, ok, recErr := TryDecodeRecoverableErrorWithOptions(raw, opts); ok {
+			if recErr != nil {
+				return nil, nil, recErr
+			}
+			return nil, rec, nil
+		}
+		return nil, nil, fmt.Errorf("%w: decoding %s: %w", ErrInvalidRequest, decodeErrLabel, err)
+	}
+
+	id, hasIDField, ext, _ := schemaProbeInfo(&out)
+	if id == "" && len(ext) >= 2 && isRecoverableProbeMatch(hasIDField, ext) {
+		var rec schema.RecoverableError
+		if err := json.Unmarshal(bytes.TrimSpace(raw), &rec); err != nil {
+			return nil, nil, fmt.Errorf("%w: decoding recoverable error: %w", ErrInvalidRequest, err)
+		}
+		if rec.ContinueURL != "" {
+			if _, err := ValidateContinueURLWithOptions(rec.ContinueURL, opts); err != nil {
+				return nil, nil, err
+			}
+		}
+		return nil, NewRecoverableError(&rec), nil
+	}
+
+	if validateCheckout {
+		if chk, ok := any(&out).(*schema.Checkout); ok {
+			if err := validateCheckoutContinueURLsWithOptions(chk, opts); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return &out, nil, nil
+}
+
+func schemaProbeInfo(v any) (id string, hasIDField bool, ext map[string]json.RawMessage, supported bool) {
+	switch t := v.(type) {
+	case *schema.Checkout:
+		return t.ID, true, t.Extensions, true
+	case *schema.Cart:
+		return t.ID, true, t.Extensions, true
+	case *schema.Order:
+		return t.ID, true, t.Extensions, true
+	case *schema.CatalogItem:
+		return t.ID, true, t.Extensions, true
+	case *schema.Location:
+		return t.ID, true, t.Extensions, true
+	case *schema.CatalogSearchResponse:
+		return "", false, t.Extensions, true
+	case *schema.CatalogLookupResponse:
+		return "", false, t.Extensions, true
+	case *schema.LocationSearchResponse:
+		return "", false, t.Extensions, true
+	case *schema.LocationLookupResponse:
+		return "", false, t.Extensions, true
+	case *schema.AskResponse:
+		return "", false, t.Extensions, true
+	default:
+		return "", false, nil, false
+	}
+}
+
+func isRecoverableProbeMatch(hasIDField bool, ext map[string]json.RawMessage) bool {
+	var (
+		hasCode, hasSeverity bool
+		code, severity, id   string
+	)
+	for k, v := range ext {
+		switch {
+		case strings.EqualFold(k, "code"):
+			if !unmarshalProbeString(v, &code) {
+				return false
+			}
+			hasCode = true
+		case strings.EqualFold(k, "severity"):
+			if !unmarshalProbeString(v, &severity) {
+				return false
+			}
+			hasSeverity = true
+		case !hasIDField && strings.EqualFold(k, "id"):
+			if !unmarshalProbeString(v, &id) {
+				return false
+			}
+		}
+	}
+	return hasCode && hasSeverity && code != "" && severity != "" && id == ""
+}
+
+func unmarshalProbeString(raw json.RawMessage, dst *string) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return false
+	}
+	*dst = s
+	return true
 }
 
 // WriteJSONError writes a sanitized JSON error body matching err's mapped HTTP status.

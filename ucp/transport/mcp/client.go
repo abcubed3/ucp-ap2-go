@@ -578,11 +578,7 @@ func (c *Client) CreateCheckout(ctx context.Context, req *schema.CreateCheckoutR
 	if req == nil {
 		return nil, fmt.Errorf("%w: create checkout request is required", transport.ErrInvalidRequest)
 	}
-	raw, err := c.callToolRaw(ctx, ToolCreateCheckout, req, true)
-	if err != nil {
-		return nil, err
-	}
-	return transport.DecodeCheckoutResponseWithOptions(raw, c.urlOpts())
+	return c.callToolCheckout(ctx, ToolCreateCheckout, req, true)
 }
 
 // GetCheckout invokes the get_checkout tool.
@@ -590,11 +586,7 @@ func (c *Client) GetCheckout(ctx context.Context, id string) (*schema.Checkout, 
 	if id == "" {
 		return nil, fmt.Errorf("%w: checkout id is required", transport.ErrInvalidRequest)
 	}
-	raw, err := c.callToolRaw(ctx, ToolGetCheckout, map[string]string{"id": id}, false)
-	if err != nil {
-		return nil, err
-	}
-	return transport.DecodeCheckoutResponseWithOptions(raw, c.urlOpts())
+	return c.callToolCheckout(ctx, ToolGetCheckout, map[string]string{"id": id}, false)
 }
 
 // UpdateCheckout invokes the update_checkout tool.
@@ -606,11 +598,7 @@ func (c *Client) UpdateCheckout(ctx context.Context, id string, req *schema.Upda
 	if err != nil {
 		return nil, err
 	}
-	raw, err := c.callToolRaw(ctx, ToolUpdateCheckout, args, true)
-	if err != nil {
-		return nil, err
-	}
-	return transport.DecodeCheckoutResponseWithOptions(raw, c.urlOpts())
+	return c.callToolCheckout(ctx, ToolUpdateCheckout, args, true)
 }
 
 // CompleteCheckout invokes the complete_checkout tool.
@@ -625,11 +613,7 @@ func (c *Client) CompleteCheckout(ctx context.Context, id string, req *schema.Co
 	if err != nil {
 		return nil, err
 	}
-	raw, err := c.callToolRaw(ctx, ToolCompleteCheckout, args, true)
-	if err != nil {
-		return nil, err
-	}
-	return transport.DecodeCheckoutResponseWithOptions(raw, c.urlOpts())
+	return c.callToolCheckout(ctx, ToolCompleteCheckout, args, true)
 }
 
 // CancelCheckout invokes the cancel_checkout tool.
@@ -637,11 +621,7 @@ func (c *Client) CancelCheckout(ctx context.Context, id string) (*schema.Checkou
 	if id == "" {
 		return nil, fmt.Errorf("%w: checkout id is required", transport.ErrInvalidRequest)
 	}
-	raw, err := c.callToolRaw(ctx, ToolCancelCheckout, map[string]string{"id": id}, true)
-	if err != nil {
-		return nil, err
-	}
-	return transport.DecodeCheckoutResponseWithOptions(raw, c.urlOpts())
+	return c.callToolCheckout(ctx, ToolCancelCheckout, map[string]string{"id": id}, true)
 }
 
 // GetOrder invokes the get_order tool.
@@ -672,12 +652,12 @@ func (c *Client) CancelOrder(ctx context.Context, id string) (*schema.Order, err
 	return callToolJSON[schema.Order](ctx, c, ToolCancelOrder, map[string]string{"id": id}, true)
 }
 
+func (c *Client) callToolCheckout(ctx context.Context, toolName string, args any, mutating bool) (*schema.Checkout, error) {
+	return callToolDecode[schema.Checkout](ctx, c, toolName, args, mutating, transport.DecodeCheckoutSinglePassWithOptions)
+}
+
 func callToolJSON[T any](ctx context.Context, c *Client, toolName string, args any, mutating bool) (*T, error) {
-	raw, err := c.callToolRaw(ctx, toolName, args, mutating)
-	if err != nil {
-		return nil, err
-	}
-	return transport.DecodeJSONOrRecoverableWithOptions[T](raw, c.urlOpts())
+	return callToolDecode[T](ctx, c, toolName, args, mutating, transport.DecodeSinglePassWithOptions[T])
 }
 
 type transportSpanStateKey struct{}
@@ -690,6 +670,8 @@ type transportSpanState struct {
 	identityLinked     bool
 	authOutcome        string
 	err                error
+	rawBody            []byte
+	contentType        string
 }
 
 func (s *transportSpanState) record(status int, decl bool, declCode string, identityLinked bool, authOutcome string, err error) {
@@ -713,7 +695,28 @@ func (s *transportSpanState) record(status int, decl bool, declCode string, iden
 	s.mu.Unlock()
 }
 
-func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mutating bool) ([]byte, error) {
+func (s *transportSpanState) recordRawResponse(contentType string, body []byte) {
+	s.mu.Lock()
+	s.contentType = contentType
+	s.rawBody = body
+	s.mu.Unlock()
+}
+
+func (s *transportSpanState) rawResponse() (string, []byte) {
+	s.mu.Lock()
+	ct, body := s.contentType, s.rawBody
+	s.mu.Unlock()
+	return ct, body
+}
+
+func callToolDecode[T any](
+	ctx context.Context,
+	c *Client,
+	toolName string,
+	args any,
+	mutating bool,
+	decode func(raw []byte, opts discovery.URLValidationOptions) (*T, *transport.RecoverableError, error),
+) (*T, error) {
 	if c == nil {
 		return nil, errors.New("mcp: nil client")
 	}
@@ -801,7 +804,8 @@ func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mut
 		return nil, normErr
 	}
 
-	payload := extractSDKToolPayload(callRes)
+	contentType, rawBody := spanState.rawResponse()
+	payload := extractSDKToolPayloadWithRaw(callRes, rawBody, contentType)
 	if callRes.IsError {
 		if rec, ok, recErr := transport.TryDecodeRecoverableErrorWithOptions(payload, c.urlOpts()); ok {
 			if recErr != nil {
@@ -815,7 +819,17 @@ func (c *Client) callToolRaw(ctx context.Context, toolName string, args any, mut
 		spanState.record(http.StatusBadRequest, false, "", false, "", stErr)
 		return nil, stErr
 	}
-	return payload, nil
+
+	out, rec, decErr := decode(payload, c.urlOpts())
+	if decErr != nil {
+		spanState.record(0, false, "", false, "", decErr)
+		return nil, decErr
+	}
+	if rec != nil {
+		spanState.record(0, true, rec.Code, false, "", nil)
+		return nil, rec
+	}
+	return out, nil
 }
 
 func (c *Client) normalizeSDKError(sess *sdkmcp.ClientSession, err error) error {
@@ -905,6 +919,10 @@ func mergeIDArgs(id string, req any) (map[string]json.RawMessage, error) {
 	obj["id"] = idJSON
 	return obj, nil
 }
+
+// onRoundTripDeclineClassify is an internal test hook invoked when
+// ucpMCPRoundTripper.RoundTrip runs classifyMCPDeclineResponseWithOptions (nil in production).
+var onRoundTripDeclineClassify func()
 
 // ucpMCPRoundTripper injects UCP-Agent, RFC 9421 signing, bounded retries with
 // Retry-After/JitterFunc, redirect blocking, response size caps, and telemetry
@@ -1086,9 +1104,16 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 
 		if !transport.IsRetryableStatus(resp.StatusCode) {
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				if ok, code := classifyMCPDeclineResponseWithOptions(resp.Header.Get("Content-Type"), respBody, urlOpts); ok {
-					ev.RecoverableDecline = true
-					ev.DeclineCode = code
+				if hasOuterSpan {
+					spanState.recordRawResponse(resp.Header.Get("Content-Type"), respBody)
+				} else {
+					if onRoundTripDeclineClassify != nil {
+						onRoundTripDeclineClassify()
+					}
+					if ok, code := classifyMCPDeclineResponseWithOptions(resp.Header.Get("Content-Type"), respBody, urlOpts); ok {
+						ev.RecoverableDecline = true
+						ev.DeclineCode = code
+					}
 				}
 			} else {
 				ev.Err = transport.DecodeHTTPError(resp.StatusCode, respBody)
