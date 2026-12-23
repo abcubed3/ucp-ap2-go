@@ -1,9 +1,12 @@
 package delegation
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -13,7 +16,11 @@ const (
 	ResponseTypeVPToken       = "vp_token"
 	ResponseModeDCAPI         = "dc_api"
 	FormatDCSDJWT             = "dc+sd-jwt"
-	VCTEMVCoDPC               = "com.emvco.dpc"
+	VCTEMVCoDPC = "com.emvco.dpc"
+	// ClientIDSchemeX509SANDNS is a legacy OpenID4VP draft client_id_scheme value.
+	//
+	// Deprecated: OpenID4VP 1.0 removed client_id_scheme; unsigned dc_api
+	// requests omit client_id_scheme.
 	ClientIDSchemeX509SANDNS = "x509_san_dns"
 	//nolint:gosec // Default DCQL query identifier constant, not a secret.
 	DefaultDPCCredentialID = "dpc_credential"
@@ -45,15 +52,217 @@ type CredentialMeta struct {
 	VCTValues []string `json:"vct_values"`
 }
 
+// ClaimPathElementKind identifies the type of an OpenID4VP 1.0 Section 7.1
+// DCQL claims path pointer element.
+type ClaimPathElementKind uint8
+
+const (
+	// ClaimPathElementInvalid is the zero value of [ClaimPathElementKind].
+	ClaimPathElementInvalid ClaimPathElementKind = iota
+	// ClaimPathElementString selects an object member by string key.
+	ClaimPathElementString
+	// ClaimPathElementIndex selects an array element by non-negative integer index.
+	ClaimPathElementIndex
+	// ClaimPathElementWildcard selects all elements of an array (JSON null).
+	ClaimPathElementWildcard
+)
+
+// ClaimPathElement represents a single element in an OpenID4VP 1.0 Section 7.1
+// DCQL claims path pointer: a string key, a non-negative integer array index,
+// or a JSON null wildcard.
+type ClaimPathElement struct {
+	kind  ClaimPathElementKind
+	key   string
+	index int
+}
+
+// ClaimPathString returns a [ClaimPathElement] selecting an object property by key.
+func ClaimPathString(key string) ClaimPathElement {
+	return ClaimPathElement{kind: ClaimPathElementString, key: key}
+}
+
+// ClaimPathIndex returns a [ClaimPathElement] selecting an array element by non-negative integer index.
+func ClaimPathIndex(index int) ClaimPathElement {
+	return ClaimPathElement{kind: ClaimPathElementIndex, index: index}
+}
+
+// ClaimPathWildcard returns a [ClaimPathElement] representing a JSON null array wildcard.
+func ClaimPathWildcard() ClaimPathElement {
+	return ClaimPathElement{kind: ClaimPathElementWildcard}
+}
+
+// Kind returns the element kind.
+func (e ClaimPathElement) Kind() ClaimPathElementKind {
+	return e.kind
+}
+
+// Key returns the string key for a [ClaimPathElementString] element.
+func (e ClaimPathElement) Key() string {
+	return e.key
+}
+
+// Index returns the integer index for a [ClaimPathElementIndex] element.
+func (e ClaimPathElement) Index() int {
+	return e.index
+}
+
+// IsWildcard reports whether e is a JSON null array wildcard element.
+func (e ClaimPathElement) IsWildcard() bool {
+	return e.kind == ClaimPathElementWildcard
+}
+
+// Validate checks that e is a valid OpenID4VP 1.0 Section 7.1 claim path element
+// and satisfies DPC PAN/CVV privacy minimization rules.
+func (e ClaimPathElement) Validate() error {
+	switch e.kind {
+	case ClaimPathElementString:
+		if e.key == "" {
+			return fmt.Errorf("%w: claim path segment must not be empty", ErrInvalidRequest)
+		}
+		if isDisallowedPANSegment(e.key) {
+			return fmt.Errorf("%w: %q", ErrPANDisallowed, e.key)
+		}
+		return nil
+	case ClaimPathElementIndex:
+		if e.index < 0 {
+			return fmt.Errorf("%w: claim path index must be non-negative, got %d", ErrInvalidRequest, e.index)
+		}
+		return nil
+	case ClaimPathElementWildcard:
+		return nil
+	default:
+		return fmt.Errorf("%w: invalid claim path element", ErrInvalidRequest)
+	}
+}
+
+// MarshalJSON encodes e as a JSON string, non-negative integer, or null.
+func (e ClaimPathElement) MarshalJSON() ([]byte, error) {
+	switch e.kind {
+	case ClaimPathElementString:
+		return json.Marshal(e.key)
+	case ClaimPathElementIndex:
+		if e.index < 0 {
+			return nil, fmt.Errorf("%w: claim path index must be non-negative, got %d", ErrInvalidRequest, e.index)
+		}
+		return json.Marshal(e.index)
+	case ClaimPathElementWildcard:
+		return []byte("null"), nil
+	default:
+		return nil, fmt.Errorf("%w: invalid claim path element", ErrInvalidRequest)
+	}
+}
+
+// UnmarshalJSON decodes an OpenID4VP 1.0 Section 7.1 claim path element from a
+// JSON string, non-negative integer, or null.
+func (e *ClaimPathElement) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*e = ClaimPathWildcard()
+		return nil
+	}
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return fmt.Errorf("%w: invalid claim path string element: %w", ErrInvalidRequest, err)
+		}
+		*e = ClaimPathString(s)
+		return nil
+	}
+	if len(trimmed) > 0 && (trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9')) {
+		var num json.Number
+		if err := json.Unmarshal(trimmed, &num); err != nil {
+			return fmt.Errorf("%w: invalid claim path integer element: %w", ErrInvalidRequest, err)
+		}
+		idx, err := strconv.Atoi(string(trimmed))
+		if err != nil {
+			return fmt.Errorf("%w: claim path index must be an integer, got %s", ErrInvalidRequest, string(trimmed))
+		}
+		if idx < 0 {
+			return fmt.Errorf("%w: claim path index must be non-negative, got %d", ErrInvalidRequest, idx)
+		}
+		*e = ClaimPathIndex(idx)
+		return nil
+	}
+	return fmt.Errorf("%w: claim path element must be a string, non-negative integer, or null", ErrInvalidRequest)
+}
+
 // ClaimQuery selects an individual selectively-disclosable or flat claim path.
+// When PathElements is non-empty, it is serialized under "path" instead of Path.
 type ClaimQuery struct {
-	Path []string `json:"path"`
+	Path         []string           `json:"path"`
+	PathElements []ClaimPathElement `json:"-"`
+}
+
+// MarshalJSON encodes [ClaimQuery], serializing PathElements under "path" when
+// populated and falling back to Path otherwise.
+func (c ClaimQuery) MarshalJSON() ([]byte, error) {
+	if len(c.PathElements) > 0 {
+		return json.Marshal(struct {
+			Path []ClaimPathElement `json:"path"`
+		}{Path: c.PathElements})
+	}
+	return json.Marshal(struct {
+		Path []string `json:"path"`
+	}{Path: c.Path})
+}
+
+// UnmarshalJSON decodes a [ClaimQuery] "path" array into PathElements, and
+// also populates Path when every element is a string key.
+func (c *ClaimQuery) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	var wire struct {
+		Path []ClaimPathElement `json:"path"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	c.PathElements = wire.Path
+	allStrings := len(wire.Path) > 0
+	for _, elem := range wire.Path {
+		if elem.Kind() != ClaimPathElementString {
+			allStrings = false
+			break
+		}
+	}
+	if allStrings {
+		c.Path = make([]string, len(wire.Path))
+		for i, elem := range wire.Path {
+			c.Path[i] = elem.Key()
+		}
+	} else {
+		c.Path = nil
+	}
+	return nil
 }
 
 // CredentialSetQuery groups alternative credential ID combinations satisfying a query.
 type CredentialSetQuery struct {
 	Options  [][]string `json:"options"`
-	Required bool       `json:"required,omitzero"`
+	Required bool       `json:"required"`
+}
+
+// UnmarshalJSON decodes a [CredentialSetQuery], defaulting an omitted
+// "required" key to true per OpenID4VP 1.0 Section 6.2.
+func (c *CredentialSetQuery) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	var wire struct {
+		Options  [][]string `json:"options"`
+		Required *bool      `json:"required"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	c.Options = wire.Options
+	if wire.Required == nil {
+		c.Required = true
+	} else {
+		c.Required = *wire.Required
+	}
+	return nil
 }
 
 // Validate checks DCQL query structural invariants and privacy rules.
@@ -82,8 +291,13 @@ func (q DCQLQuery) Validate() error {
 			}
 		}
 		for _, claim := range cred.Claims {
-			if len(claim.Path) == 0 {
+			if len(claim.PathElements) == 0 && len(claim.Path) == 0 {
 				return fmt.Errorf("%w: claim path must not be empty", ErrInvalidRequest)
+			}
+			for _, elem := range claim.PathElements {
+				if err := elem.Validate(); err != nil {
+					return err
+				}
 			}
 			for _, seg := range claim.Path {
 				if seg == "" {
@@ -168,6 +382,14 @@ func (b *DPCQueryBuilder) Claims(paths ...[]string) *DPCQueryBuilder {
 // AddClaim appends an additional requested claim path.
 func (b *DPCQueryBuilder) AddClaim(path ...string) *DPCQueryBuilder {
 	b.claims = append(b.claims, ClaimQuery{Path: slices.Clone(path)})
+	return b
+}
+
+// AddClaimPath appends an additional requested claim path using typed
+// OpenID4VP 1.0 Section 7.1 path elements (string keys, non-negative integer
+// indices, and null wildcards).
+func (b *DPCQueryBuilder) AddClaimPath(elements ...ClaimPathElement) *DPCQueryBuilder {
+	b.claims = append(b.claims, ClaimQuery{PathElements: slices.Clone(elements)})
 	return b
 }
 
