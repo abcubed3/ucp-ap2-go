@@ -9,7 +9,7 @@ Pure-Go implementation of the **Agent Payments Protocol (AP2 `v0.2`)** using **o
 Requires **Go 1.27+**:
 
 ```sh
-go get github.com/abcubed3/ucp-ap2-go/ap2@v0.1.3
+go get github.com/abcubed3/ucp-ap2-go/ap2@v0.2.0
 ```
 
 ## Zero-Dependency Guarantee

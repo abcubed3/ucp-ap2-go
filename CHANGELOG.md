@@ -4,7 +4,52 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`).
 
-## [0.1.3] - 2026-12-1
+## [Unreleased]
+
+## [0.2.0] - 2026-12-23
+
+AP2 `v0.2` protocol parity, UCP `2026-08-25` capability expansion, and PR-gated two-wave release automation.
+
+### Breaking Changes & Migration Guide
+
+- **`ap2/verify`**:
+  - Removed legacy v0.1 types `DirectInput`, `AutonomousInput`, `VerifyOptions`, and `VerifiedSummary`.
+  - **Migration**: Update callers of `VerifyDirect`, `VerifyDirectContext`, `VerifyAutonomous`, and `VerifyAutonomousContext` to pass `verify.DirectV2Input` / `verify.AutonomousV2Input` and `verify.ChainVerifyOptions`, and consume `*verify.VerifiedChainSummary`.
+- **`ap2/receipt`**:
+  - Changed `VerifyCheckoutReceipt` and `VerifyPaymentReceipt` from 4 parameters to 3 parameters: `(pub crypto.PublicKey, token string, expectedReference string)`.
+  - **Migration**: Remove the 4th argument for simple reference checks, or call `VerifyCheckoutReceiptWithOptions` / `VerifyPaymentReceiptWithOptions` with `receipt.VerifyOptions` when configuring `AllowedAlgs`, `ExpectedTyp`, or `HasReferenceInStore`.
+- **`ucp/ap2bridge`**:
+  - Changed `VerifyCompletion`, `RedemptionHook`, and `RedemptionStore.Reserve` to return/accept `*ap2bridge.VerifiedSummary` instead of `*verify.VerifiedSummary`.
+  - **Migration**: Update `RedemptionHook` and `RedemptionStore` implementations to accept `*ap2bridge.VerifiedSummary`; read chain verification details from `summary.ChainSummary`, monetary amounts from `summary.Total` / `summary.Amount` (`mandate.Amount`), and key cumulative open-payment spend on `summary.OpenPaymentSDHash` (the immutable issuer-signed JWT digest).
+
+### Added
+
+- **AP2 `v0.2` Core & Role SDKs (`ap2`)**:
+  - Delegated `dSD-JWT` mandate chains (`vdc.DelegateMandate`, `vdc.SelectMinimalMandateDisclosures`), `mandate.OpenCheckoutMandateV2` / `OpenPaymentMandateV2` builders, Dinic constraint evaluation, and 5-step dispute auditing (`verify.VerifyDispute`).
+  - OpenID4VP `com.emvco.dpc` delegation verification (`ap2/delegation`), Shopping Agent `MandateSigner` & `MandateStore` (`ap2/agent`), Credential Provider (`ap2/provider`), Merchant Payment Processor (`ap2/processor`), A2A v1 `DataPart` helpers (`ap2/a2a`), and v0.2 `RoleObserver` telemetry (`ap2/telemetry`).
+  - Success and Rejection (`Error`) signed receipts (`IssueCheckoutSuccessReceipt`, `IssueCheckoutErrorReceipt`, `IssuePaymentSuccessReceipt`, `IssuePaymentErrorReceipt`).
+- **UCP `2026-08-25` Capabilities & Transports (`ucp`)**:
+  - Embedded Action Protocol JSON-RPC 2.0 host (`ucp/transport/embedded`: `ActionHostSession`, `ReconcileActionOutcome`, `HostRouter`), payment instrument & split/3DS validation (`ucp/payment`), OAuth 2.0 identity linking & `CachingTokenSource` (`ucp/identity`), and `discovery.NewHandler`.
+  - A2A transport binding and agent card support, order management & full-snapshot webhooks, `dev.ucp.common` service, catalog batch lookup/variants/media/feeds, food & lodging vertical draft capabilities, RFC 9421 response signing, TLS 1.3 hardening, `slog` telemetry hooks, and `Request-Id` propagation.
+  - `ucpcheck` store contract test suites and bidirectional containerized upstream conformance testing.
+- **OpenTelemetry (`otel`)**:
+  - Added `ap2otel` role operation spans/metrics (`SpanRoleOperation`, `MetricRoleOperations`, `MetricRoleDuration`) and `ucpotel` payment action spans/metrics (`SpanPaymentAction`, `MetricPaymentActions`), plus identity/request-id attributes.
+- **Release & CI Infrastructure**:
+  - Extracted reusable `.github/workflows/verify.yml` invoked by both CI and Release workflows with SHA-pinned GitHub Actions and explicit versions for `golangci-lint`, `govulncheck`, and `gorelease`.
+  - Added PR-gated multi-stage release pipeline (`prepare-pr`, `wave1-ap2`, `wave2a-ucp`, `wave2b-otel`, `github-releases`) plus `./scripts/check-changelog.sh` and `./scripts/check-gorelease.sh` CI guards.
+
+### Changed
+
+- Updated Go toolchain pin in `go.work` to `1.27.5`, `github.com/modelcontextprotocol/go-sdk` to `v1.9.0`, and `go.opentelemetry.io/otel` APIs to `v1.48.0`.
+- Optimized `ap2/jcs` parser arena pooling, `ucp/schema` single-pass `json/v2` decoding, `ucp/transport` single-pass REST/MCP decoding, and `ucp/internal/schematest` validator fast paths.
+
+### Fixed
+
+- Keyed `OpenPaymentSDHash` on the immutable root issuer-signed JWT digest to prevent disclosure-reordering budget bypasses.
+- Hardened `ap2` SD-JWT time, audience, and nonce checks, bound autonomous `allowed_skus` checks to actual checkout SKUs, required signed `UCP-Agent` headers, bound MCP sessions to `KeyID`, and hardened `ucp/transport/embedded` `HostRouter` LRU state and fail-closed completion.
+- Fixed `scripts/release.sh` to run `GOWORK=off go test ./...` before committing `otel/go.mod` and eliminated direct pushes to protected `main`.
+
+## [0.1.3] - 2026-12-01
 
 Initial open-source release of `ucp-ap2-go` targeting Go `1.27+`, **UCP `2026-08-25`**, and **AP2 `v0.2`**.
 
@@ -53,4 +98,13 @@ Initial open-source release of `ucp-ap2-go` targeting Go `1.27+`, **UCP `2026-08
 ### Added — Repository, CI & Documentation
 
 - Multi-module CI, standalone `GOWORK=off` proxy verification (`./scripts/verify-standalone.sh`), topological two-wave release automation (`./scripts/release.sh`, `.github/workflows/release.yml`), and SHA-pinned upstream UCP/AP2 conformance workflow (`.github/workflows/conformance.yml`).
-- Operational and contributor documentation: `SECURITY.md`, `CONTRIBUTING.md`, `docs/architecture.md`, `docs/gateway-proxy-guide.md`, `docs/merchant-server-guide.md`, `docs/state-stores.md`, `docs/kms-signing.md`, `docs/releasing.md`, and archived `docs/archive/mvp-plan.md`.
+- Operational and contributor documentation: `SECURITY.md`, `CONTRIBUTING.md`, `docs/gateway-proxy-guide.md`, `docs/merchant-server-guide.md`, `docs/state-stores.md`, and `docs/kms-signing.md`.
+
+## [0.1.1] - 2026-12-01
+
+Initial published module tags (`ap2/v0.1.1`, `ucp/v0.1.1`, `otel/v0.1.1`).
+
+### Added
+
+- Published initial multi-module workspace tags for `ap2`, `ucp` (with `github.com/modelcontextprotocol/go-sdk` integration and consolidated `ucp/ap2bridge`), and `otel`.
+- Added `Taskfile.yml` version management, tagging, and release automation targets.

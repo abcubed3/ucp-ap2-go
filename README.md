@@ -12,13 +12,13 @@ Requires **Go 1.27+**. Install only the module(s) you need:
 
 ```sh
 # Standalone AP2 v0.2 mandates, verification, receipts, and A2A envelopes (stdlib-only)
-go get github.com/abcubed3/ucp-ap2-go/ap2@v0.1.3
+go get github.com/abcubed3/ucp-ap2-go/ap2@v0.2.0
 
 # Full UCP 2026-08-25 client, merchant server, REST/MCP/SSE reverse proxy, and AP2 bridge
-go get github.com/abcubed3/ucp-ap2-go/ucp@v0.1.3
+go get github.com/abcubed3/ucp-ap2-go/ucp@v0.2.0
 
 # Optional OpenTelemetry API adapters (lockstep version with ucp; zero otel/sdk dependency)
-go get github.com/abcubed3/ucp-ap2-go/otel@v0.1.3
+go get github.com/abcubed3/ucp-ap2-go/otel@v0.2.0
 ```
 
 ---

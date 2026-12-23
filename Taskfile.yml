@@ -33,12 +33,15 @@ tasks:
 
   _release:tag:
     internal: true
+    vars:
+      STAGE: '{{.STAGE | default "wave1-ap2"}}'
     env:
       VERSION: '{{.VERSION}}'
+      STAGE: '{{.STAGE}}'
       RELEASE_REMOTE: '{{.REMOTE}}'
       GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
     cmds:
-      - ./scripts/release.sh "$VERSION"
+      - ./scripts/release.sh --stage "$STAGE" "$VERSION"
 
   version:show:
     desc: Show current version from VERSION file, CHANGELOG.md, and latest git tags
@@ -260,8 +263,10 @@ tasks:
 
   tag:release:
     aliases: [tag:all]
-    desc: Run two-wave topological tagging via scripts/release.sh (ap2 -> ucp -> otel)
-    prompt: 'Run two-wave release tagging for {{.VERSION}} (ap2, ucp, otel) and push to {{.REMOTE}}?'
+    desc: Run a PR-gated release stage via scripts/release.sh (STAGE=prepare-pr|preflight|wave1-ap2|wave2a-ucp-pin|wave2a-ucp-tag|wave2b-otel-pin|wave2b-otel-tag)
+    vars:
+      STAGE: '{{.STAGE | default "wave1-ap2"}}'
+    prompt: 'Run release stage {{.STAGE}} for {{.VERSION}} against {{.REMOTE}}?'
     cmds:
       - task: _validate:version
         vars:
@@ -269,6 +274,7 @@ tasks:
       - task: _release:tag
         vars:
           VERSION: '{{.VERSION}}'
+          STAGE: '{{.STAGE}}'
 
   changelog:add:
     desc: Generate and prepend a CHANGELOG.md section for VERSION from git commits (DRY_RUN=true to preview)
@@ -641,7 +647,9 @@ tasks:
 
   release:workflow:
     aliases: [release:github:workflow]
-    desc: Dispatch the GitHub Actions Release workflow (.github/workflows/release.yml) via gh CLI
+    desc: Dispatch the GitHub Actions Release workflow (.github/workflows/release.yml) via gh CLI (STAGE=prepare-pr|wave1-ap2|wave2a-ucp|wave2b-otel|github-releases)
+    vars:
+      STAGE: '{{.STAGE | default "wave1-ap2"}}'
     preconditions:
       - sh: 'test -n "{{.VERSION}}"'
         msg: 'VERSION is required (pass VERSION=v0.x.y or run "task version:set VERSION=v0.x.y").'
@@ -649,17 +657,18 @@ tasks:
         msg: 'gh CLI is required (install GitHub CLI from https://cli.github.com/ and run "gh auth login").'
       - sh: gh auth status >/dev/null 2>&1
         msg: 'gh CLI is not authenticated; run "gh auth login" first.'
-    prompt: 'Dispatch GitHub Actions workflow release.yml for {{.VERSION}}?'
+    prompt: 'Dispatch GitHub Actions workflow release.yml stage {{.STAGE}} for {{.VERSION}}?'
     env:
       VERSION: '{{.VERSION}}'
+      STAGE: '{{.STAGE}}'
     cmds:
       - task: _validate:version
         vars:
           VERSION: '{{.VERSION}}'
       - task --silent release:notes VERSION="$VERSION" >/dev/null
-      - gh workflow run release.yml -f version="$VERSION"
+      - gh workflow run release.yml -f stage="$STAGE" -f version="$VERSION"
       - |
-        echo "Dispatched release.yml for ${VERSION}."
+        echo "Dispatched release.yml (stage=${STAGE}) for ${VERSION}."
         echo "Track progress with: gh run watch"
 
   release:publish:

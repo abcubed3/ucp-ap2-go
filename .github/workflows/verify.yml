@@ -1,0 +1,81 @@
+name: Verify
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Test, Lint, and Module Invariants
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+
+      - name: Install pinned golangci-lint v2, govulncheck, and gorelease
+        run: |
+          set -euo pipefail
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          go install golang.org/x/exp/cmd/gorelease@v0.0.0-20261221221335-b60be12c2001
+
+      - name: Verify ucp schema codegen
+        run: |
+          set -euo pipefail
+          (cd ucp && GOWORK=off go generate ./schema/... && git diff --exit-code -- schema)
+          if [ -n "$(git status --porcelain -- ucp/schema)" ]; then
+            echo "ERROR: ucp schema codegen produced untracked or modified files" >&2
+            git status --short -- ucp/schema >&2
+            exit 1
+          fi
+          go test -run TestGenerateIdempotent ./ucp/schema
+
+      - name: Run workspace race tests
+        run: |
+          set -euo pipefail
+          go test -race ./ap2/... ./ucp/... ./otel/... ./examples/...
+
+      - name: Lint and vulnerability-check all modules
+        run: |
+          set -euo pipefail
+          ROOT_DIR="$PWD"
+          for mod in ./ap2 ./ucp ./otel ./examples; do
+            echo "=== Linting and scanning $mod ==="
+            (
+              cd "$ROOT_DIR/$mod"
+              golangci-lint run -c "$ROOT_DIR/.golangci.yml" ./...
+              govulncheck ./...
+            )
+          done
+
+      - name: Run bounded fuzz targets
+        run: |
+          set -euo pipefail
+          (cd ap2 && go test -run=^$ -fuzz=^FuzzCanonicalize$ -fuzztime=15s ./jcs)
+          (cd ap2 && go test -run=^$ -fuzz=^FuzzParseVDC$ -fuzztime=15s ./vdc)
+          (cd ap2 && go test -run=^$ -fuzz=^FuzzVerifyChain$ -fuzztime=15s ./verify)
+          (cd ucp && go test -run=^$ -fuzz=^FuzzVerifyHTTPSignature$ -fuzztime=15s ./signing)
+
+      - name: Verify docs, GoDoc examples, and standalone examples (GOWORK=off)
+        run: |
+          set -euo pipefail
+          ./scripts/verify-standalone.sh --check-docs
+          (cd examples && GOWORK=off go build -mod=readonly ./... && GOWORK=off go test -mod=readonly ./...)
+
+      - name: Validate CHANGELOG.md
+        run: ./scripts/check-changelog.sh
+
+      - name: Verify standalone modules and invariants
+        run: ./scripts/verify-standalone.sh
+
+      - name: Check gorelease API compatibility
+        run: ./scripts/check-gorelease.sh
