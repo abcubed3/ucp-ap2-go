@@ -9,12 +9,12 @@ Pure-Go SDK for the **Universal Commerce Protocol (UCP `2026-08-25`)**, includin
 Requires **Go 1.27+**:
 
 ```sh
-go get github.com/abcubed3/ucp-ap2-go/ucp@v0.1.3
+go get github.com/abcubed3/ucp-ap2-go/ucp@v0.2.0
 ```
 
 Direct dependencies of `github.com/abcubed3/ucp-ap2-go/ucp`:
-* `github.com/abcubed3/ucp-ap2-go/ap2 v0.1.3` (stdlib-only)
-* `github.com/modelcontextprotocol/go-sdk v1.8.0`
+* `github.com/abcubed3/ucp-ap2-go/ap2 v0.2.0` (stdlib-only)
+* `github.com/modelcontextprotocol/go-sdk v1.9.0`
 
 ## Package Map
 
