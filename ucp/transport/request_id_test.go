@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
@@ -182,5 +184,138 @@ func TestAgentProfileHandlerEchoesRequestID(t *testing.T) {
 	}
 	if got := rec.Header().Get(transport.HeaderRequestID); got != "agent-prof-req-1" {
 		t.Fatalf("echoed Request-Id = %q, want agent-prof-req-1", got)
+	}
+}
+
+func makeTestDiscoveryProfile(version, endpoint string) *discovery.Profile {
+	return &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: version,
+			Services: map[string][]discovery.ServiceBinding{
+				"dev.ucp.shopping": {{
+					Version:   version,
+					Spec:      "https://ucp.dev/" + version + "/specification/overview",
+					Transport: "rest",
+					Endpoint:  endpoint,
+				}},
+			},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+		},
+	}
+}
+
+func TestServiceWrapperDiscoveryHandler(t *testing.T) {
+	profNew := makeTestDiscoveryProfile("2026-08-25", "https://merchant.example/ucp")
+	profOld := makeTestDiscoveryProfile("2026-01-11", "https://merchant.example/v1/ucp")
+
+	// 1. Nil wrapper and unconfigured wrapper return errors.
+	var nilWrapper *transport.ServiceWrapper
+	if _, err := nilWrapper.DiscoveryHandler(); err == nil {
+		t.Fatal("expected error for nil ServiceWrapper.DiscoveryHandler")
+	}
+	emptyWrapper := transport.NewServiceWrapperFromHandlers(transport.Handlers{})
+	if _, err := emptyWrapper.DiscoveryHandler(); err == nil {
+		t.Fatal("expected error for ServiceWrapper without profiles")
+	}
+
+	// 2. WithMerchantProfile echoes Request-Id and serves profile.
+	singleWrapper := transport.NewServiceWrapperFromHandlers(
+		transport.Handlers{},
+		transport.WithMerchantProfile(profNew),
+	)
+	singleH, err := singleWrapper.DiscoveryHandler()
+	if err != nil {
+		t.Fatalf("DiscoveryHandler(single): %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://merchant.example"+discovery.WellKnownPath, nil)
+	req.Header.Set(transport.HeaderRequestID, "disc-req-1")
+	rec := httptest.NewRecorder()
+	singleH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("single GET status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get(transport.HeaderRequestID); got != "disc-req-1" {
+		t.Fatalf("echoed Request-Id = %q, want disc-req-1", got)
+	}
+	var decoded discovery.Profile
+	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+		t.Fatalf("unmarshal single profile: %v", err)
+	}
+	if decoded.UCP.Version != "2026-08-25" {
+		t.Fatalf("decoded version = %q, want 2026-08-25", decoded.UCP.Version)
+	}
+
+	// 3. WithServerProfiles serves multi-version profiles + options.
+	multiWrapper := transport.NewServiceWrapperFromHandlers(
+		transport.Handlers{},
+		transport.WithServerProfiles(profNew, profOld),
+	)
+	multiH, err := multiWrapper.DiscoveryHandler(
+		transport.WithDiscoveryCacheMaxAge(time.Minute),
+		transport.WithDiscoveryStrictVersion(true),
+	)
+	if err != nil {
+		t.Fatalf("DiscoveryHandler(multi): %v", err)
+	}
+	recOld := httptest.NewRecorder()
+	multiH.ServeHTTP(recOld, httptest.NewRequest(http.MethodGet, "https://merchant.example"+discovery.WellKnownPath+"?version=2026-01-11", nil))
+	if recOld.Code != http.StatusOK {
+		t.Fatalf("multi ?version=2026-01-11 status = %d, want 200", recOld.Code)
+	}
+	if !transport.ValidateRequestID(recOld.Header().Get(transport.HeaderRequestID)) {
+		t.Fatalf("expected generated valid Request-Id, got %q", recOld.Header().Get(transport.HeaderRequestID))
+	}
+	if got := recOld.Header().Get("Cache-Control"); got != "public, max-age=60" {
+		t.Fatalf("Cache-Control = %q, want %q", got, "public, max-age=60")
+	}
+	var decodedOld discovery.Profile
+	if err := json.Unmarshal(recOld.Body.Bytes(), &decodedOld); err != nil {
+		t.Fatalf("unmarshal old profile: %v", err)
+	}
+	if decodedOld.UCP.Version != "2026-01-11" {
+		t.Fatalf("decoded old version = %q, want 2026-01-11", decodedOld.UCP.Version)
+	}
+	recMissing := httptest.NewRecorder()
+	multiH.ServeHTTP(recMissing, httptest.NewRequest(http.MethodGet, "https://merchant.example"+discovery.WellKnownPath+"?version=2000-01-01", nil))
+	if recMissing.Code != http.StatusNotFound {
+		t.Fatalf("strict unmatched status = %d, want 404", recMissing.Code)
+	}
+
+	// 4. WithMerchantProfileResolver dynamically resolves profiles per request.
+	profTenantA := makeTestDiscoveryProfile("2026-08-25", "https://tenant-a.example/ucp")
+	profTenantB := makeTestDiscoveryProfile("2026-08-25", "https://tenant-b.example/ucp")
+	dynWrapper := transport.NewServiceWrapperFromHandlers(
+		transport.Handlers{},
+		transport.WithMerchantProfileResolver(func(_ context.Context, headers http.Header, meta transport.RequestMeta) ([]*discovery.Profile, string, error) {
+			if meta.RequestID == "" {
+				t.Errorf("expected RequestID in RequestMeta")
+			}
+			if headers.Get("X-Tenant") == "b" {
+				return []*discovery.Profile{profTenantB}, "https://tenant-b.example", nil
+			}
+			return []*discovery.Profile{profTenantA}, "https://tenant-a.example", nil
+		}),
+	)
+	dynH, err := dynWrapper.DiscoveryHandler()
+	if err != nil {
+		t.Fatalf("DiscoveryHandler(resolver): %v", err)
+	}
+	reqB := httptest.NewRequest(http.MethodGet, "https://gateway.example"+discovery.WellKnownPath, nil)
+	reqB.Header.Set("X-Tenant", "b")
+	reqB.Header.Set(transport.HeaderRequestID, "tenant-b-req-7")
+	recB := httptest.NewRecorder()
+	dynH.ServeHTTP(recB, reqB)
+	if recB.Code != http.StatusOK {
+		t.Fatalf("resolver tenant B status = %d, want 200", recB.Code)
+	}
+	if got := recB.Header().Get(transport.HeaderRequestID); got != "tenant-b-req-7" {
+		t.Fatalf("resolver Request-Id = %q, want tenant-b-req-7", got)
+	}
+	var decodedB discovery.Profile
+	if err := json.Unmarshal(recB.Body.Bytes(), &decodedB); err != nil {
+		t.Fatalf("unmarshal tenant B profile: %v", err)
+	}
+	if ep := decodedB.UCP.Services["dev.ucp.shopping"][0].Endpoint; ep != "https://tenant-b.example/ucp" {
+		t.Fatalf("tenant B endpoint = %q, want https://tenant-b.example/ucp", ep)
 	}
 }

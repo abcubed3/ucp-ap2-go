@@ -50,7 +50,6 @@ const (
 	proxySigningKeyID     = "proxy-k1"
 	proxyProcessorKeyID   = "proxy-proc-k1"
 	proxyProcessorID      = "proc.reverse-proxy.example"
-	proxyWellKnownETag    = `"ucp-reverse-proxy-2026-08-25-v1"`
 	upstreamFetchTimeout  = 2 * time.Second
 	defaultSessionTimeout = 30 * time.Minute
 )
@@ -247,19 +246,21 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("creating MCP proxy handler: %w", err)
 	}
 
+	discoveryHandler, err := transport.NewDiscoveryHandler(discovery.HandlerConfig{
+		Profile:               proxyProf,
+		AllowInsecureLoopback: *allowLoopback,
+	})
+	if err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("creating discovery handler: %w", err)
+	}
+
 	var wellKnownHits atomic.Int64
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /.well-known/ucp", func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle(discovery.WellKnownPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wellKnownHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "max-age=60")
-		w.Header().Set("ETag", proxyWellKnownETag)
-		if r.Header.Get("If-None-Match") == proxyWellKnownETag {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(proxyProf)
-	})
+		discoveryHandler.ServeHTTP(w, r)
+	}))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
