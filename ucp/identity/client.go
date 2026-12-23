@@ -322,6 +322,15 @@ func (r *TokenResponse) ExpiresAt() time.Time {
 	return r.IssuedAt.Add(time.Duration(r.ExpiresIn) * time.Second)
 }
 
+// Clone returns a shallow copy of r safe for independent mutation.
+func (r *TokenResponse) Clone() *TokenResponse {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	return &cp
+}
+
 // ClientOption configures an OAuth 2.0 [Client].
 type ClientOption func(*Client)
 
