@@ -201,4 +201,14 @@ func TestAll8PaymentConstraintsAndPresetClaims(t *testing.T) {
 			t.Fatalf("expected ErrPresetClaimMismatch for execution_date, got %v", err)
 		}
 	})
+
+	t.Run("AllowedPaymentInstrumentsRequiresMatchingType", func(t *testing.T) {
+		t.Parallel()
+		op := baseOpen()
+		closedWrongType := baseClosed()
+		closedWrongType.PaymentInstrument = mandate.PaymentInstrument{ID: "pi_1", Type: "x402"}
+		if err := reg.EvaluatePayment(op, closedWrongType, "oc_sd_hash_1", usage); !errors.Is(err, verify.ErrUnresolvedConstraint) {
+			t.Fatalf("expected ErrUnresolvedConstraint when instrument type differs, got %v", err)
+		}
+	})
 }

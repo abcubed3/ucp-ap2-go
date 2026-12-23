@@ -5,14 +5,17 @@ import (
 	"maps"
 	"math"
 	"slices"
-	"strings"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 )
 
-// MaxLineItemNodes bounds total bipartite flow graph nodes (source + SKUs +
+// MaxLineItemNodes bounds total bipartite graph nodes (source + SKUs +
 // requirements + sink) to prevent adversarial memory/CPU exhaustion.
 const MaxLineItemNodes = 1024
+
+// maxLineItemSolverSteps bounds backtracking search steps for pathological
+// overlapping requirement slots so adversarial inputs fail closed cleanly.
+const maxLineItemSolverSteps = 50000
 
 // CartLineItem represents an aggregated checkout line item evaluated against
 // `checkout.line_items` constraints.
@@ -23,10 +26,13 @@ type CartLineItem struct {
 	Price    int64  `json:"price,omitzero"`
 }
 
-// EvaluateLineItemsMaxFlow verifies that every unit of every item in cartItems
-// can be assigned to an eligible [mandate.LineItemRequirements] slot without
-// exceeding any requirement's quantity cap, using degree-1 greedy pre-elimination
-// followed by a sparse Dinic bipartite maximal-flow solver.
+// EvaluateLineItemsMaxFlow verifies that cartItems exactly satisfy requirements
+// per AP2 v0.2 `checkout.line_items` rules: every requirement slot must have at
+// least one revealed acceptable item, total cart quantity must equal the sum of
+// all required quantities, and every requirement slot must map atomically to a
+// single SKU in its `acceptable_items` for its full `Quantity`. It applies
+// deterministic degree-1 and exact-quantity pruning followed by bounded
+// backtracking.
 func EvaluateLineItemsMaxFlow(cartItems []CartLineItem, requirements []mandate.LineItemRequirements) error {
 	if len(requirements) == 0 {
 		return fmt.Errorf("%w: checkout.line_items requires at least one requirement", ErrUnresolvedConstraint)
@@ -36,6 +42,7 @@ func EvaluateLineItemsMaxFlow(cartItems []CartLineItem, requirements []mandate.L
 	}
 
 	cartQty := make(map[string]int64, len(cartItems))
+	var totalCartQty int64
 	hasPositive := false
 	for _, li := range cartItems {
 		if li.ID == "" {
@@ -48,7 +55,11 @@ func EvaluateLineItemsMaxFlow(cartItems []CartLineItem, requirements []mandate.L
 		if cartQty[li.ID] > math.MaxInt64-li.Quantity {
 			return fmt.Errorf("%w: cart quantity overflow for SKU %q", ErrUnresolvedConstraint, li.ID)
 		}
+		if totalCartQty > math.MaxInt64-li.Quantity {
+			return fmt.Errorf("%w: total cart quantity overflow", ErrUnresolvedConstraint)
+		}
 		cartQty[li.ID] += li.Quantity
+		totalCartQty += li.Quantity
 	}
 	if !hasPositive {
 		return fmt.Errorf("%w: cart contains no positive-quantity line items", ErrUnresolvedConstraint)
@@ -60,201 +71,254 @@ func EvaluateLineItemsMaxFlow(cartItems []CartLineItem, requirements []mandate.L
 		return fmt.Errorf("%w: line_items bipartite graph size %d exceeds max %d", ErrUnresolvedConstraint, nodeCount, MaxLineItemNodes)
 	}
 
-	reqAcceptable := make([]map[string]bool, len(requirements))
-	reqWildcard := make([]bool, len(requirements))
+	skuIndex := make(map[string]int, len(skuList))
+	remQty := make([]int64, len(skuList))
+	for i, sku := range skuList {
+		skuIndex[sku] = i
+		remQty[i] = cartQty[sku]
+	}
+
+	reqCandidates := make([][]int, len(requirements))
+	reqQty := make([]int64, len(requirements))
 	allAcceptable := make(map[string]bool)
-	hasWildcard := false
+	var totalReqQty int64
 
 	for j, req := range requirements {
 		if req.Quantity <= 0 {
 			return fmt.Errorf("%w: line item requirement %q has non-positive quantity %d", ErrUnresolvedConstraint, req.ID, req.Quantity)
 		}
-		if len(req.AcceptableItems) == 0 {
-			reqWildcard[j] = true
-			hasWildcard = true
-			continue
+		if totalReqQty > math.MaxInt64-req.Quantity {
+			return fmt.Errorf("%w: total requirement quantity overflow", ErrUnresolvedConstraint)
 		}
-		acc := make(map[string]bool, len(req.AcceptableItems))
-		for _, item := range req.AcceptableItems {
-			acc[item.ID] = true
-			allAcceptable[item.ID] = true
-		}
-		reqAcceptable[j] = acc
-	}
+		totalReqQty += req.Quantity
+		reqQty[j] = req.Quantity
 
-	if !hasWildcard {
-		for _, sku := range skuList {
-			if !allAcceptable[sku] {
-				return fmt.Errorf("%w: item %q not in any requirement's acceptable_items", ErrUnresolvedConstraint, sku)
+		if len(req.AcceptableItems) == 0 {
+			return fmt.Errorf("%w: line item requirement %q has no revealed acceptable_items", ErrUnresolvedConstraint, req.ID)
+		}
+		seen := make(map[string]bool, len(req.AcceptableItems))
+		var cands []int
+		for _, item := range req.AcceptableItems {
+			if item.ID == "" || seen[item.ID] {
+				continue
+			}
+			seen[item.ID] = true
+			allAcceptable[item.ID] = true
+			if sIdx, ok := skuIndex[item.ID]; ok {
+				cands = append(cands, sIdx)
 			}
 		}
+		if len(seen) == 0 {
+			return fmt.Errorf("%w: line item requirement %q has no revealed acceptable_items", ErrUnresolvedConstraint, req.ID)
+		}
+		slices.Sort(cands)
+		reqCandidates[j] = cands
 	}
-
-	// Greedy elimination for degree-1 SKUs matching exactly one requirement.
-	reqCap := make([]int64, len(requirements))
-	for j, req := range requirements {
-		reqCap[j] = req.Quantity
-	}
-
-	var complexSKUs []string
-	var unassigned []string
 
 	for _, sku := range skuList {
-		qty := cartQty[sku]
-		matchIdx := -1
-		isComplex := false
+		if !allAcceptable[sku] {
+			return fmt.Errorf("%w: item %q not in any requirement's acceptable_items", ErrUnresolvedConstraint, sku)
+		}
+	}
+
+	if totalCartQty != totalReqQty {
+		return fmt.Errorf("%w: cart total quantity %d does not equal required quantity %d", ErrUnresolvedConstraint, totalCartQty, totalReqQty)
+	}
+
+	// Deterministic fixpoint propagation: degree-1 requirement elimination and
+	// exact-quantity SKU elimination.
+	assigned := make([]bool, len(requirements))
+	assignedCount := 0
+
+	for {
+		progressed := false
+
+		// 1. Prune infeasible candidates and force degree-1 requirements.
 		for j := range requirements {
-			if reqWildcard[j] || reqAcceptable[j][sku] {
-				if matchIdx == -1 {
-					matchIdx = j
-				} else {
-					isComplex = true
-					break
+			if assigned[j] {
+				continue
+			}
+			q := reqQty[j]
+			feasibleIdx := -1
+			feasibleCount := 0
+			for _, s := range reqCandidates[j] {
+				if remQty[s] >= q {
+					feasibleIdx = s
+					feasibleCount++
 				}
 			}
-		}
-		if matchIdx != -1 && !isComplex {
-			assigned := min(qty, reqCap[matchIdx])
-			reqCap[matchIdx] -= assigned
-			if leftover := qty - assigned; leftover > 0 {
-				unassigned = append(unassigned, fmt.Sprintf("%s (%d)", sku, leftover))
+			if feasibleCount == 0 {
+				return fmt.Errorf("%w: line item requirement %q (quantity %d) cannot be satisfied atomically by any acceptable SKU", ErrUnresolvedConstraint, requirements[j].ID, q)
 			}
-		} else {
-			complexSKUs = append(complexSKUs, sku)
+			if feasibleCount == 1 {
+				assigned[j] = true
+				assignedCount++
+				remQty[feasibleIdx] -= q
+				progressed = true
+			}
+		}
+
+		// 2. Check SKU demand bounds and force exact-sum SKU assignments.
+		for s := range skuList {
+			if remQty[s] == 0 {
+				continue
+			}
+			var maxSupply int64
+			var eligReqs []int
+			for j := range requirements {
+				if assigned[j] || reqQty[j] > remQty[s] {
+					continue
+				}
+				if slices.Contains(reqCandidates[j], s) {
+					maxSupply += reqQty[j]
+					eligReqs = append(eligReqs, j)
+				}
+			}
+			if maxSupply < remQty[s] {
+				return fmt.Errorf("%w: cannot assign remaining %d units of SKU %q to acceptable requirements", ErrUnresolvedConstraint, remQty[s], skuList[s])
+			}
+			if maxSupply == remQty[s] {
+				for _, j := range eligReqs {
+					assigned[j] = true
+					assignedCount++
+					remQty[s] -= reqQty[j]
+				}
+				progressed = true
+			}
+		}
+
+		if !progressed || assignedCount == len(requirements) {
+			break
 		}
 	}
 
-	if len(complexSKUs) > 0 {
-		maxFlow, srcResidual := solveDinicBipartite(complexSKUs, cartQty, reqAcceptable, reqWildcard, reqCap)
-		var totalComplex int64
-		for _, sku := range complexSKUs {
-			totalComplex += cartQty[sku]
-		}
-		if maxFlow < totalComplex {
-			for i, sku := range complexSKUs {
-				if rem := srcResidual[i]; rem > 0 {
-					unassigned = append(unassigned, fmt.Sprintf("%s (%d)", sku, rem))
-				}
+	if assignedCount == len(requirements) {
+		for s, rem := range remQty {
+			if rem != 0 {
+				return fmt.Errorf("%w: unassigned %s (%d)", ErrUnresolvedConstraint, skuList[s], rem)
 			}
+		}
+		return nil
+	}
+
+	// Compact remaining unassigned requirements and active SKUs for bounded backtracking.
+	var remReqs []int
+	for j := range requirements {
+		if !assigned[j] {
+			remReqs = append(remReqs, j)
 		}
 	}
 
-	if len(unassigned) > 0 {
-		return fmt.Errorf("%w: cannot satisfy line_items constraints: unassigned %s", ErrUnresolvedConstraint, strings.Join(unassigned, ", "))
+	solved, exceeded := solveExactLineItemAssignment(remReqs, reqQty, reqCandidates, remQty, maxLineItemSolverSteps)
+	if exceeded {
+		return fmt.Errorf("%w: line_items constraint solver exceeded step limit %d", ErrUnresolvedConstraint, maxLineItemSolverSteps)
+	}
+	if !solved {
+		return fmt.Errorf("%w: cannot satisfy line_items constraints with exact single-SKU slot assignments", ErrUnresolvedConstraint)
 	}
 	return nil
 }
 
-type dinicEdge struct {
-	to  int
-	rev int
-	cap int64
-}
+func solveExactLineItemAssignment(
+	remReqs []int,
+	reqQty []int64,
+	reqCandidates [][]int,
+	remQty []int64,
+	stepLimit int,
+) (solved bool, exceeded bool) {
+	nReqs := len(remReqs)
+	nSKUs := len(remQty)
+	used := make([]bool, nReqs)
+	skuSupply := make([]int64, nSKUs)
+	steps := 0
 
-func solveDinicBipartite(
-	complexSKUs []string,
-	cartQty map[string]int64,
-	reqAcceptable []map[string]bool,
-	reqWildcard []bool,
-	reqCap []int64,
-) (int64, []int64) {
-	sCount := len(complexSKUs)
-	rCount := len(reqCap)
-	n := 1 + sCount + rCount + 1
-	source, sink := 0, n-1
-	skuOffset := 1
-	reqOffset := skuOffset + sCount
+	var dfs func(placed int) bool
+	dfs = func(placed int) bool {
+		if placed == nReqs {
+			for _, rem := range remQty {
+				if rem != 0 {
+					return false
+				}
+			}
+			return true
+		}
 
-	adj := make([][]dinicEdge, n)
-	addEdge := func(u, v int, capacity int64) int {
-		fwdIdx := len(adj[u])
-		revIdx := len(adj[v])
-		adj[u] = append(adj[u], dinicEdge{to: v, rev: revIdx, cap: capacity})
-		adj[v] = append(adj[v], dinicEdge{to: u, rev: fwdIdx, cap: 0})
-		return fwdIdx
-	}
+		steps++
+		if steps > stepLimit {
+			exceeded = true
+			return false
+		}
 
-	const infCap = int64(1e15)
+		// Reset SKU supply bounds and select MRV unassigned requirement.
+		clear(skuSupply)
+		bestPos := -1
+		bestCount := math.MaxInt
+		var bestQty int64
 
-	srcEdgeIdx := make([]int, sCount)
-	for i, sku := range complexSKUs {
-		srcEdgeIdx[i] = addEdge(source, skuOffset+i, cartQty[sku])
-	}
-	for i, sku := range complexSKUs {
-		for j := range rCount {
-			if reqWildcard[j] || reqAcceptable[j][sku] {
-				addEdge(skuOffset+i, reqOffset+j, infCap)
+		for pos, j := range remReqs {
+			if used[pos] {
+				continue
+			}
+			q := reqQty[j]
+			feas := 0
+			for _, s := range reqCandidates[j] {
+				if remQty[s] >= q {
+					feas++
+					skuSupply[s] += q
+				}
+			}
+			if feas == 0 {
+				return false
+			}
+			if feas < bestCount || (feas == bestCount && q > bestQty) {
+				bestPos = pos
+				bestCount = feas
+				bestQty = q
 			}
 		}
-	}
-	for j := range rCount {
-		if reqCap[j] > 0 {
-			addEdge(reqOffset+j, sink, reqCap[j])
-		}
-	}
 
-	level := make([]int, n)
-	bfs := func() bool {
-		for i := range level {
-			level[i] = -1
+		for s := range nSKUs {
+			if remQty[s] > 0 && skuSupply[s] < remQty[s] {
+				return false
+			}
 		}
-		level[source] = 0
-		queue := make([]int, 0, n)
-		queue = append(queue, source)
-		for head := 0; head < len(queue); head++ {
-			u := queue[head]
-			for _, e := range adj[u] {
-				if level[e.to] < 0 && e.cap > 0 {
-					level[e.to] = level[u] + 1
-					queue = append(queue, e.to)
+
+		j := remReqs[bestPos]
+		q := reqQty[j]
+		cands := reqCandidates[j]
+		used[bestPos] = true
+
+		// Try exact-fit SKUs first to resolve tight partitions quickly.
+		for _, s := range cands {
+			if remQty[s] == q {
+				remQty[s] = 0
+				if dfs(placed + 1) {
+					return true
+				}
+				remQty[s] = q
+				if exceeded {
+					used[bestPos] = false
+					return false
 				}
 			}
 		}
-		return level[sink] >= 0
-	}
-
-	it := make([]int, n)
-	var dfs func(u int, pushed int64) int64
-	dfs = func(u int, pushed int64) int64 {
-		if u == sink || pushed == 0 {
-			return pushed
-		}
-		var total int64
-		for ; it[u] < len(adj[u]); it[u]++ {
-			e := &adj[u][it[u]]
-			if level[e.to] == level[u]+1 && e.cap > 0 {
-				d := dfs(e.to, min(pushed, e.cap))
-				if d > 0 {
-					e.cap -= d
-					adj[e.to][e.rev].cap += d
-					total += d
-					pushed -= d
-					if pushed == 0 {
-						break
-					}
+		for _, s := range cands {
+			if remQty[s] > q {
+				remQty[s] -= q
+				if dfs(placed + 1) {
+					return true
+				}
+				remQty[s] += q
+				if exceeded {
+					used[bestPos] = false
+					return false
 				}
 			}
 		}
-		return total
+
+		used[bestPos] = false
+		return false
 	}
 
-	var maxFlow int64
-	for bfs() {
-		for i := range it {
-			it[i] = 0
-		}
-		for {
-			f := dfs(source, infCap)
-			if f == 0 {
-				break
-			}
-			maxFlow += f
-		}
-	}
-
-	srcResidual := make([]int64, sCount)
-	for i := range sCount {
-		srcResidual[i] = adj[source][srcEdgeIdx[i]].cap
-	}
-	return maxFlow, srcResidual
+	return dfs(0), exceeded
 }

@@ -310,3 +310,74 @@ func TestMandateSDJWTIssuanceAndMinimalDisclosureRedaction(t *testing.T) {
 		t.Fatalf("VerifyChain(dirPay): %v", err)
 	}
 }
+
+func TestSelectMinimalMandateDisclosuresFiltersByInstrumentTypeAndRejectsEmptyAcceptableItemsIssuance(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	userPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentJWK, _ := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+
+	// Allowlist reuses ID "pi_shared" across two instrument types ("card" and "x402").
+	opm, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "oc_hash"}).
+		AddConstraint(mandate.PaymentAllowedInstrumentsConstraint{
+			Allowed: []mandate.PaymentInstrument{
+				{ID: "pi_shared", Type: "card"},
+				{ID: "pi_shared", Type: "x402"},
+			},
+		}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(1 * time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("Build OpenPaymentMandate: %v", err)
+	}
+	opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, opm, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+
+	minOP, err := vdc.SelectMinimalMandateDisclosures(opTok, 0, vdc.MandateDisclosureFilter{
+		InstrumentID:   "pi_shared",
+		InstrumentType: "x402",
+	})
+	if err != nil {
+		t.Fatalf("SelectMinimalMandateDisclosures: %v", err)
+	}
+	verified, err := vdc.VerifyChain(t.Context(), minOP, vdc.VerifyChainOptions{
+		RootKey:                      &userPriv.PublicKey,
+		Now:                          now,
+		AllowMissingExpectedAudNonce: true,
+	})
+	if err != nil {
+		t.Fatalf("VerifyChain: %v", err)
+	}
+	constraints := verified.Hops[0].Claims["constraints"].([]any)
+	revealed := constraints[1].(map[string]any)["allowed"].([]any)
+	if len(revealed) != 1 {
+		t.Fatalf("expected 1 revealed instrument, got %d (%#v)", len(revealed), revealed)
+	}
+	inst := revealed[0].(map[string]any)
+	if inst["id"] != "pi_shared" || inst["type"] != "x402" {
+		t.Fatalf("expected (pi_shared, x402), got %#v", inst)
+	}
+
+	// IssueOpenCheckoutMandateV2 must reject empty AcceptableItems even when constructed directly.
+	ocmEmpty := &mandate.OpenCheckoutMandate{
+		VCT: mandate.VCTOpenCheckoutMandate,
+		CNF: map[string]any{"jwk": agentJWK},
+		TypedConstraints: mandate.ConstraintList{
+			mandate.CheckoutLineItemsConstraint{
+				Items: []mandate.LineItemRequirements{{ID: "r1", AcceptableItems: []mandate.Item{}, Quantity: 1}},
+			},
+		},
+		IAT: now.Unix(),
+		EXP: now.Add(1 * time.Hour).Unix(),
+	}
+	if _, err := vdc.IssueOpenCheckoutMandateV2(userPriv, ocmEmpty, vdc.MandateIssueOptions{}); !errors.Is(err, mandate.ErrInvalidMandate) {
+		t.Fatalf("IssueOpenCheckoutMandateV2(empty acceptable_items): got %v, want ErrInvalidMandate", err)
+	}
+}

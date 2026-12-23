@@ -157,7 +157,7 @@ func TestV2MandatesAndCoreTypesRoundTrip(t *testing.T) {
 		}
 
 		// Unknown constraint type round-trips as RawConstraint.
-		withUnknown := `{"vct":"mandate.checkout.open.1","cnf":{"jwk":{"kty":"EC"}},"constraints":[{"type":"checkout.line_items","items":[{"id":"r1","acceptable_items":[],"quantity":1}]},{"type":"com.example.custom","limit":42}]}`
+		withUnknown := `{"vct":"mandate.checkout.open.1","cnf":{"jwk":{"kty":"EC"}},"constraints":[{"type":"checkout.line_items","items":[{"id":"r1","acceptable_items":[{"id":"sku_1","title":"Widget","price":100}],"quantity":1}]},{"type":"com.example.custom","limit":42}]}`
 		var ocm mandate.OpenCheckoutMandate
 		if err := json.Unmarshal([]byte(withUnknown), &ocm); err != nil {
 			t.Fatalf("Unmarshal unknown constraint: %v", err)
@@ -186,9 +186,17 @@ func TestStrictAmountAndDuplicateKeyRejection(t *testing.T) {
 	}
 	// Missing cnf fails Validate.
 	if _, err := mandate.NewOpenCheckoutMandateV2Builder().AddConstraint(mandate.CheckoutLineItemsConstraint{
-		Items: []mandate.LineItemRequirements{{ID: "r1", AcceptableItems: []mandate.Item{}, Quantity: 1}},
+		Items: []mandate.LineItemRequirements{{ID: "r1", AcceptableItems: []mandate.Item{{ID: "sku_1", Title: "Widget", Price: 100}}, Quantity: 1}},
 	}).Build(); !errors.Is(err, mandate.ErrInvalidMandate) {
 		t.Fatalf("expected ErrInvalidMandate for missing cnf, got %v", err)
+	}
+	// Empty acceptable_items fails OpenCheckoutMandateV2Builder.Build.
+	if _, err := mandate.NewOpenCheckoutMandateV2Builder().
+		CNF(map[string]any{"jwk": map[string]any{}}).
+		AddConstraint(mandate.CheckoutLineItemsConstraint{
+			Items: []mandate.LineItemRequirements{{ID: "r1", AcceptableItems: []mandate.Item{}, Quantity: 1}},
+		}).Build(); !errors.Is(err, mandate.ErrInvalidMandate) {
+		t.Fatalf("expected ErrInvalidMandate for empty acceptable_items on build, got %v", err)
 	}
 	_ = ocm
 }

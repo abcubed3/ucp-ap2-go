@@ -93,11 +93,11 @@ func evaluatePaymentAllowedInstruments(c mandate.Constraint, closed *mandate.Pay
 		return fmt.Errorf("%w: payment.allowed_payment_instruments has no revealed allowed instruments", ErrUnresolvedConstraint)
 	}
 	for _, allowed := range ai.Allowed {
-		if allowed.ID == closed.PaymentInstrument.ID {
+		if allowed.ID == closed.PaymentInstrument.ID && allowed.Type == closed.PaymentInstrument.Type {
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: instrument %q not in allowed_payment_instruments", ErrUnresolvedConstraint, closed.PaymentInstrument.ID)
+	return fmt.Errorf("%w: instrument (%q, %q) not in allowed_payment_instruments", ErrUnresolvedConstraint, closed.PaymentInstrument.ID, closed.PaymentInstrument.Type)
 }
 
 func evaluatePaymentAllowedPISPs(c mandate.Constraint, closed *mandate.PaymentMandate, _ string, _ *MandateUsageContext) error {
