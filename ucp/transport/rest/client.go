@@ -559,7 +559,6 @@ func (c *Client) prepareRequest(ctx context.Context, method, path, op string, re
 	}
 
 	target := c.endpoint + path
-	status, respHeader, respBody, err := transport.DoHTTPWithRetry(ctx, &c.cfg, transport.TransportREST, op, func(reqCtx context.Context) (*http.Request, error) {
 	return func(reqCtx context.Context) (*http.Request, error) {
 		var bodyReader *bytes.Reader
 		var req *http.Request
@@ -581,13 +580,5 @@ func (c *Client) prepareRequest(ctx context.Context, method, path, op string, re
 			req.Header.Set("Idempotency-Key", idemKey)
 		}
 		return req, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if status < 200 || status >= 300 {
-		return nil, transport.DecodeHTTPErrorWithHeader(status, respHeader, respBody)
-	}
-	return respBody, nil
 	}, nil
 }

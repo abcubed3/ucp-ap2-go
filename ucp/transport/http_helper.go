@@ -50,12 +50,12 @@ type HTTPClientConfig struct {
 	SigningKey            *ecdsa.PrivateKey
 	SigningSigner         crypto.Signer
 	TokenSource           identity.TokenSource
-	Clock         func() time.Time
-	TelemetryHook telemetry.Hook
-	Logger        *slog.Logger
-	DebugLogging  bool
-	loggerApplied bool
-	RetryBackoffs []time.Duration
+	Clock                 func() time.Time
+	TelemetryHook         telemetry.Hook
+	Logger                *slog.Logger
+	DebugLogging          bool
+	loggerApplied         bool
+	RetryBackoffs         []time.Duration
 	// JitterFunc optionally applies jitter to retry backoff delays (nil keeps exact delays for deterministic tests).
 	JitterFunc       func(time.Duration) time.Duration
 	RequestTimeout   time.Duration
@@ -289,12 +289,12 @@ func doHTTPAndDecodeWithRetry[T any](
 		endSpan(ev)
 	}()
 
-	status, _, respBody, err := doHTTPRequestLoop(spanCtx, cfg, buildReq, &ev)
+	status, respHeader, respBody, err := doHTTPRequestLoop(spanCtx, cfg, buildReq, &ev)
 	if err != nil {
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, DecodeHTTPError(status, respBody)
+		return nil, DecodeHTTPErrorWithHeader(status, respHeader, respBody)
 	}
 	if cfg.ClassifyDecline != nil {
 		if ok, code := cfg.ClassifyDecline(respBody); ok {
@@ -423,7 +423,7 @@ func doHTTPRequestLoop(
 			return 0, nil, nil, err
 		}
 
-		RecordResponseMeta(ctx, resp.StatusCode, resp.Header)
+		RecordResponseMeta(spanCtx, resp.StatusCode, resp.Header)
 
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, cfg.MaxResponseBytes+1))
 		_ = resp.Body.Close()
@@ -454,24 +454,8 @@ func doHTTPRequestLoop(
 		}
 
 		if !IsRetryableStatus(resp.StatusCode) {
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				if cfg.ClassifyDecline != nil {
-					if ok, code := cfg.ClassifyDecline(body); ok {
-						ev.RecoverableDecline = true
-						ev.DeclineCode = code
-					}
-				} else if rec, ok, recErr := TryDecodeRecoverableErrorWithOptions(body, urlOpts); ok {
-					if recErr != nil {
-						ev.Err = recErr
-						return resp.StatusCode, resp.Header, body, recErr
-					}
-					ev.RecoverableDecline = true
-					ev.DeclineCode = rec.Code
-				}
-			} else {
-				ev.Err = DecodeHTTPErrorWithHeader(resp.StatusCode, resp.Header, body)
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				ev.Err = DecodeHTTPError(resp.StatusCode, body)
+				ev.Err = DecodeHTTPErrorWithHeader(resp.StatusCode, resp.Header, body)
 			}
 			return resp.StatusCode, resp.Header, body, nil
 		}

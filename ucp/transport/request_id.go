@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/internal/pii"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/internal/pii"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 )
 
