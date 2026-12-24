@@ -22,6 +22,7 @@ go get github.com/abcubed3/ucp-ap2-go/ap2@v0.2.0
 | Package | Purpose |
 | --- | --- |
 | `github.com/abcubed3/ucp-ap2-go/ap2` | Module root exporting `SpecVersion = "v0.2"` |
+| `github.com/abcubed3/ucp-ap2-go/ap2/spec` | Embedded official AP2 v0.2 Draft 2020-12 JSON Schemas (mandates, receipts, shared types) and SHA-256 `lock.json` integrity verification (`DefaultRegistry`, `Load`, `LoadFromFS`) |
 | `github.com/abcubed3/ucp-ap2-go/ap2/jcs` | RFC 8785 JSON Canonicalization Scheme (`Canonicalize`, `CanonicalizeExcluding`, `DigestSHA256Base64URL`, `DigestSHA256Base64URLExcluding`) with UTF-16 sorting, duplicate-key rejection, and copy-safe `sync.Pool` buffers |
 | `github.com/abcubed3/ucp-ap2-go/ap2/mandate` | `OpenCheckoutMandateV2`, `OpenPaymentMandateV2`, `CheckoutMandate`, `PaymentMandate` (+ v0.1 compatibility types), integer minor-unit `Amount`/`Money` (`int64`), `Constraint` types, and fluent `New*Builder()` constructors |
 | `github.com/abcubed3/ucp-ap2-go/ap2/vdc` | RFC 7517/7638 `JWK` (`ES256`/`ES384`/`ES512` and `EdDSA`), JWS & detached JWS, `NewCachedPublicKeySigner`, RFC 9901 SD-JWT & delegated `dSD-JWT` chains (`DelegateMandate`, `SelectMinimalMandateDisclosures`) + `kb+jwt`, `SignCheckoutJWT`, and `Issue*Mandate` helpers |
@@ -169,6 +170,121 @@ verifiedPay, err := receipt.VerifyPaymentReceipt(processorSigner.Public(), payRe
 
 ---
 
+## Multi-Role AP2 v0.2 Services
+
+For an end-to-end walkthrough of how the four AP2 v0.2 role packages coordinate across User Wallet, Shopping Agent, Credential Provider, Merchant, and Merchant Payment Processor, see [../docs/ap2-roles-guide.md](../docs/ap2-roles-guide.md).
+
+### OpenID4VP Delegation Verification (`ap2/delegation`)
+
+Build `transaction_data` parity payloads, generate high-entropy nonces, and verify `com.emvco.dpc` wallet delegation responses:
+
+```go
+nonce, err := delegation.GenerateHighEntropyNonce()
+td, err := delegation.BuildTransactionData(
+	&delegation.PaymentCardTransactionData{
+		CredentialIDs: []string{"dpc"},
+		MerchantName:  "Merchant Example",
+		Amount:        "USD 199.00",
+	},
+	&delegation.DelegateTransactionData{
+		CredentialIDs:   []string{"dpc"},
+		DelegatePayload: []json.RawMessage{openMandateJSON},
+	},
+)
+verified, err := delegation.VerifyDPCDelegationResponse(ctx, vpToken, delegation.DPCVerifyOptions{
+	DPCKeyProvider:          dpcKeyProvider,
+	ExpectedNonce:           nonce,
+	ExpectedAudience:        "https://agent.example.com",
+	ExpectedTransactionData: td,
+	ExpectedAgentJWK:        agentJWK,
+})
+```
+
+### Key-Isolated Shopping Agent (`ap2/agent`)
+
+Register delegated Open Mandates behind opaque handles, sign closed chains with pre-sign constraint checks (`EscalationRequiredError`), and unlock leases on signed `unresolved_constraint` Rejection Receipts:
+
+```go
+signer, err := agent.NewMandateSigner(agent.MandateSignerConfig{
+	Signer: agentPriv,
+	KeyID:  "agent-ed-k1",
+})
+chkHandle, err := signer.RegisterOpenCheckout(ctx, openCheckoutToken)
+payHandle, err := signer.RegisterOpenPayment(ctx, openPaymentToken)
+
+signedChk, err := signer.SignClosedCheckout(ctx, chkHandle, agent.SignCheckoutInput{
+	CheckoutJWT:     checkoutJWT,
+	CheckoutHash:    checkoutHash,
+	CheckoutPayload: checkoutPayload,
+	Audience:        "merchant.example.com",
+	Nonce:           nonce,
+})
+signedPay, err := signer.SignClosedPayment(ctx, payHandle, agent.SignPaymentInput{
+	TransactionID:      checkoutHash,
+	OpenCheckoutSDHash: openCheckoutSDHash,
+	Payee:              mandate.Merchant{ID: "merchant.example.com", Name: "Merchant Example"},
+	PaymentAmount:      mandate.Amount{Currency: "USD", Amount: 19900},
+	PaymentInstrument:  mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card"},
+	Audience:           "merchant.example.com",
+	Nonce:              nonce,
+})
+// Record signed Success or Rejection receipts (unresolved_constraint unlocks the handle for retry):
+rec, escalation, err := signer.RecordCheckoutReceipt(ctx, chkHandle, merchantPub, checkoutReceiptJWT, nil)
+```
+
+### Credential Provider (`ap2/provider`)
+
+Verify `PaymentMandate` chains, atomically reserve cumulative budgets, issue scoped `composite_jws` payment credentials, and settle leases on signed `PaymentReceipt` delivery:
+
+```go
+cp, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
+	Issuer:          "https://cp.example.com",
+	Signer:          cpPriv,
+	KeyID:           "cp-p256-k1",
+	ChainVerifyBase: chainVerifyBase,
+})
+issued, rejectionReceipt, err := cp.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+	PaymentMandateChain:      signedPay.ChainToken,
+	ExpectedAudience:         "merchant.example.com",
+	ExpectedNonce:            nonce,
+	ExpectedTransactionID:    checkoutHash,
+	ExpectedOpenCheckoutHash: openCheckoutSDHash,
+})
+// After MPP settlement, commit or release the reservation from the signed PaymentReceipt:
+settledReceipt, err := cp.RecordPaymentReceipt(ctx, processorPub, paymentReceiptJWT, nil)
+```
+
+### Merchant Payment Processor (`ap2/processor`)
+
+Verify the Credential Provider's payment token and `PaymentMandate` chain against `checkout_jwt`, invoke your payment authorizer, and issue a signed `PaymentReceipt`:
+
+```go
+mpp, err := processor.New(processor.Config{
+	Issuer:          "proc.example.com",
+	Signer:          processorPriv,
+	KeyID:           "proc-ed-k1",
+	CPPublicKey:     cpPub,
+	ChainVerifyBase: chainVerifyBase,
+})
+res, err := mpp.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+	PaymentToken:       issued.Token,
+	CheckoutJWT:        checkoutJWT,
+	OpenCheckoutSDHash: openCheckoutSDHash,
+	ExpectedAudience:   "merchant.example.com",
+	ExpectedNonce:      nonce,
+	Authorizer: func(ctx context.Context, in processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+		return processor.AuthorizeDecision{
+			Approved:              true,
+			PaymentID:             "pay_001",
+			PSPConfirmationID:     "psp_conf_001",
+			NetworkConfirmationID: "net_conf_001",
+		}, nil
+	},
+})
+```
+
+---
+
 ## A2A `DataPart` Envelopes (`ap2/a2a`)
 
 Serialize and extract AP2 v0.2 mandate and receipt payloads inside Agent2Agent (`A2A` v1) `DataPart` structures (`ExtensionURI = "https://github.com/google-agentic-commerce/ap2/tree/v0.2"`) with zero A2A SDK dependency:
@@ -181,4 +297,4 @@ receiptPart, err := a2a.EncodeV1ReceiptDataPart(payReceiptJWS, a2a.DataKeyPaymen
 extractedReceipt, err := a2a.ExtractReceiptFromDataPart(receiptPart, a2a.DataKeyPaymentReceipt)
 ```
 
-For a complete runnable CLI demonstration, see [../examples/ap2-autonomous-flow/main.go](../examples/ap2-autonomous-flow/main.go) and [ap2/example_test.go](example_test.go).
+For a complete end-to-end roles walkthrough and runnable CLI demonstration, see [../docs/ap2-roles-guide.md](../docs/ap2-roles-guide.md), [../examples/ap2-autonomous-flow/main.go](../examples/ap2-autonomous-flow/main.go), and [ap2/example_test.go](example_test.go).

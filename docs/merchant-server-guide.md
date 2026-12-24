@@ -10,15 +10,22 @@ You do not need to implement unused endpoints. Fill in only the interfaces your 
 
 | Field (`transport.Handlers`) | Interface | Operations |
 | --- | --- | --- |
-| `Catalog` | `CatalogService` | `SearchCatalog`, `LookupCatalogItem` |
-| `Location` | `LocationService` | `SearchLocations`, `LookupLocation` |
+| `Catalog` | `CatalogService` | `SearchCatalog`, `LookupCatalogItem` (backward-compatible combined interface; if it also implements `CatalogLookupService`, batch lookup and product detail are exposed automatically) |
+| `CatalogSearch` | `CatalogSearchService` | `SearchCatalog` (`dev.ucp.shopping.catalog.search`) |
+| `CatalogLookup` | `CatalogLookupService` | `LookupCatalog`, `GetProduct` (`dev.ucp.shopping.catalog.lookup`) |
+| `Location` | `LocationService` | `SearchLocations`, `LookupLocation`, `LookupLocations` |
+| `Ask` | `AskService` | `Ask` (`dev.ucp.common.ask`, read-only Q&A) |
 | `Cart` | `CartService` | `CreateCart`, `GetCart`, `UpdateCart`, `CancelCart` |
 | `Checkout` | `CheckoutService` | `CreateCheckout`, `GetCheckout`, `UpdateCheckout`, `CompleteCheckout`, `CancelCheckout` |
+| `Order` | `OrderService` | `GetOrder`, `UpdateOrder`, `CancelOrder` (`dev.ucp.shopping.order`) |
 
 ```go
 handlers := transport.Handlers{
-	Catalog:  myCatalogSvc,  // optional
-	Checkout: myCheckoutSvc, // omit Cart and Location if your store doesn't need them
+	CatalogSearch: myCatalogSearchSvc, // optional; or use Catalog for combined search + lookup
+	CatalogLookup: myCatalogLookupSvc, // optional
+	Ask:           myAskSvc,           // optional
+	Checkout:      myCheckoutSvc,      // omit Cart, Location, or Order if your store doesn't need them
+	Order:         myOrderSvc,         // optional
 }
 ```
 
@@ -107,6 +114,7 @@ wrappedCheckout, err := ap2bridge.WrapCheckoutService(myCheckoutSvc, ap2bridge.C
 * **Signs `ap2.merchant_authorization`** on `CreateCheckout`, `GetCheckout`, and `UpdateCheckout`, and locks the session against AP2 downgrades.
 * **Verifies Direct or Autonomous mandates** on `CompleteCheckout` and prevents double-redemption or budget overruns before calling your store.
 * **Attaches signed receipts** on completion and cleans up session state on cancel.
+* **Implements `transport.CheckoutWireFinalizer`**: When serving down-level UCP wire versions (such as `"2026-01-11"` via `ucp/schema/legacy` and `transport.WithLegacyCodecs`), the typed adapter invokes `FinalizeCheckoutWire(ctx, op, specVersion, chk, raw, session)` after down-converting the checkout so `ap2bridge` re-signs `ap2.merchant_authorization` over—and records the session digest of—the exact legacy wire JSON served to the caller. Custom `CheckoutService` wrappers can also implement `transport.CheckoutWireFinalizer` to post-process versioned wire bytes before they leave the server.
 
 ---
 
@@ -152,6 +160,28 @@ mux.Handle(discovery.WellKnownPath, discoveryHandler)
 mux.Handle("/ucp/", restHandler)
 mux.Handle("/mcp", mcpHandler)
 ```
+
+---
+
+## Step 5: Sign HTTP responses with RFC 9421 (optional)
+
+To cryptographically sign outbound HTTP responses with ECDSA P-256 (`ecdsa-p256-sha256`), wrap your handlers with `signing.NewResponseSigningMiddleware` (or sign individual `*http.Response` values with `signing.SignResponse` / `signing.SignResponseHeaders`):
+
+```go
+signRespMW, err := signing.NewResponseSigningMiddleware(signing.SignOptions{
+	Signer: kmsP256Signer, // must be ECDSA P-256; validated and cached at startup
+	KeyID:  "merch-k1",
+	// Defaults to ["@status", "content-digest"] when CoveredComponents is omitted.
+	// Request-bound components such as `"@method";req` or `"@authority";req` are also supported.
+})
+if err != nil {
+	return err
+}
+
+mux.Handle("/ucp/", signRespMW(restHandler))
+```
+
+`NewResponseSigningMiddleware` buffers non-streaming responses, computes a fresh RFC 9530 `Content-Digest`, and attaches RFC 9421 `Signature-Input` and `Signature` headers after downstream handlers finish modifying the response body. For custom HTTP transports or proxies constructing `*http.Response` directly, call `signing.SignResponse(resp, req, opts)`.
 
 ---
 
