@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
 	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 )
@@ -257,6 +258,32 @@ func WithSpecRegistry(reg *spec.Registry) Option {
 	}
 }
 
+// WithCodecRegistry configures the [*schema.CodecRegistry] used to normalize
+// down-level UCP profile payloads (whose ucp.version is not directly registered
+// in the spec registry) before canonical schema validation and decoding.
+func WithCodecRegistry(reg *schema.CodecRegistry) Option {
+	return func(f *Fetcher) {
+		f.codecRegistry = reg
+	}
+}
+
+// WithLegacyCodecs enables the built-in down-level UCP "2026-04-08",
+// "2026-01-23", and "2026-01-11" [schema.RawVersionCodec] adapters when
+// fetching and validating discovery profiles (cloning any configured registry
+// or [schema.DefaultCodecRegistry] so shared global state is never mutated).
+func WithLegacyCodecs() Option {
+	return func(f *Fetcher) {
+		var reg *schema.CodecRegistry
+		if f.codecRegistry != nil {
+			reg = f.codecRegistry.Clone()
+		} else {
+			reg = schema.DefaultCodecRegistry().Clone()
+		}
+		legacy.Register(reg)
+		f.codecRegistry = reg
+	}
+}
+
 type inflightFetch struct {
 	done       chan struct{}
 	profile    *Profile
@@ -287,6 +314,7 @@ type Fetcher struct {
 	sem                   chan struct{}
 	hook                  telemetry.Hook
 	specRegistry          *spec.Registry
+	codecRegistry         *schema.CodecRegistry
 
 	inflightMu sync.Mutex
 	inflight   map[string]*inflightFetch
@@ -664,15 +692,39 @@ func (f *Fetcher) fetchNetwork(ctx context.Context, cacheKey, staleETag string, 
 		return nil, resp.StatusCode, false, fmt.Errorf("%w: exceeded %d bytes", ErrResponseTooLarge, f.maxBodyBytes)
 	}
 
-	var profile Profile
-	if err := json.Unmarshal(body, &profile); err != nil {
+	var probe struct {
+		UCP struct {
+			Version string `json:"version"`
+		} `json:"ucp"`
+	}
+	if err := json.Unmarshal(body, &probe); err != nil {
 		return nil, resp.StatusCode, false, fmt.Errorf("discovery: decoding profile: %w", err)
 	}
 	reg := f.specRegistry
 	if reg == nil {
 		reg = spec.DefaultRegistry()
 	}
-	if err := reg.ValidateWirePayload(profile.UCP.Version, "profile", body); err != nil {
+	decodeBody := body
+	validateBody := body
+	valVersion := probe.UCP.Version
+	if probe.UCP.Version != "" && !slices.Contains(reg.SupportedVersions(), probe.UCP.Version) && f.codecRegistry != nil {
+		if c, ok := f.codecRegistry.Codec(probe.UCP.Version); ok {
+			if rc, isRaw := c.(schema.RawVersionCodec); isRaw && rc != nil {
+				normalized, normErr := rc.NormalizeRequestJSON("profile", body)
+				if normErr != nil {
+					return nil, resp.StatusCode, false, fmt.Errorf("discovery: normalizing %s profile: %w", probe.UCP.Version, normErr)
+				}
+				decodeBody = normalized
+				validateBody = normalized
+				valVersion = schema.SpecVersion
+			}
+		}
+	}
+	var profile Profile
+	if err := json.Unmarshal(decodeBody, &profile); err != nil {
+		return nil, resp.StatusCode, false, fmt.Errorf("discovery: decoding profile: %w", err)
+	}
+	if err := reg.ValidateWirePayload(valVersion, "profile", validateBody); err != nil {
 		return nil, resp.StatusCode, false, fmt.Errorf("discovery: validating profile schema: %w", err)
 	}
 	if err := VerifyProfileAuthoritiesWithOptions(&profile, f.urlValidationOpts()); err != nil {

@@ -139,8 +139,14 @@ func (c *wrapperConfig) normalize() {
 			telemetry.NewSlogHook(c.logger, telemetry.WithSlogDebug(c.debugLogging)),
 		)
 	}
+	if c.codecRegistry == nil {
+		c.codecRegistry = schema.DefaultCodecRegistry()
+	}
 	if c.fetcher == nil && c.agentResolver == nil {
-		fetcherOpts := []discovery.Option{discovery.WithAllowInsecureLoopback(c.allowInsecureLoopback)}
+		fetcherOpts := []discovery.Option{
+			discovery.WithAllowInsecureLoopback(c.allowInsecureLoopback),
+			discovery.WithCodecRegistry(c.codecRegistry),
+		}
 		if c.specRegistry != nil {
 			fetcherOpts = append(fetcherOpts, discovery.WithSpecRegistry(c.specRegistry))
 		}
@@ -163,9 +169,6 @@ func (c *wrapperConfig) normalize() {
 	}
 	if !c.specRegistrySet && c.specRegistry == nil && c.wireValidationMode != WireValidationDisabled {
 		c.specRegistry = spec.DefaultRegistry()
-	}
-	if c.codecRegistry == nil {
-		c.codecRegistry = schema.DefaultCodecRegistry()
 	}
 	if len(c.allowedOrigins) == 0 && len(c.serverProfiles) > 0 && c.serverProfiles[0] != nil {
 		for _, b := range c.serverProfiles[0].UCP.Services[DefaultShoppingService] {
@@ -322,10 +325,10 @@ func WithCodecRegistry(reg *schema.CodecRegistry) WrapperOption {
 	return func(c *wrapperConfig) { c.codecRegistry = reg }
 }
 
-// WithLegacyCodecs registers the built-in down-level UCP "2026-04-08" and
-// "2026-01-11" [schema.VersionCodec] adapters onto the wrapper's codec registry
-// (cloning [schema.DefaultCodecRegistry] if none was configured so shared
-// global state is never mutated).
+// WithLegacyCodecs registers the built-in down-level UCP "2026-04-08",
+// "2026-01-23", and "2026-01-11" [schema.VersionCodec] adapters onto the
+// wrapper's codec registry (cloning [schema.DefaultCodecRegistry] if none was
+// configured so shared global state is never mutated).
 func WithLegacyCodecs() WrapperOption {
 	return func(c *wrapperConfig) {
 		var reg *schema.CodecRegistry

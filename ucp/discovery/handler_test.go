@@ -1,6 +1,10 @@
 package discovery_test
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -11,6 +15,9 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 )
 
 func testMerchantProfile(version, endpoint string) *discovery.Profile {
@@ -348,5 +355,154 @@ func TestNewHandlerDynamicProviderRotationAndErrors(t *testing.T) {
 	h.ServeHTTP(recInvalid, httptest.NewRequest(http.MethodGet, "https://merchant.example"+discovery.WellKnownPath, nil))
 	if recInvalid.Code != http.StatusInternalServerError || !strings.Contains(recInvalid.Body.String(), "invalid_profile") {
 		t.Fatalf("invalid dynamic profile = (%d, %q), want (500, invalid_profile)", recInvalid.Code, recInvalid.Body.String())
+	}
+}
+
+func TestNewHandlerLegacyCodecsDualKeysRoundTripAndNegotiate(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	sigJWK, err := signing.ECDSAPublicKeyToJWK("sig-k1", &priv.PublicKey)
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK: %v", err)
+	}
+	encJWK := discovery.SigningKey{
+		Kty: "OKP",
+		Crv: "X25519",
+		Kid: "enc-x1",
+		Use: "enc",
+		X:   "QZ3G0FHgwBIWoN6xkQPPLxIqnU0qkWVqXQjvFeNJLH8",
+	}
+
+	makeProfile := func(version string) *discovery.Profile {
+		p := testMerchantProfile(version, "https://merchant.example/ucp")
+		p.Keys = []discovery.SigningKey{sigJWK, encJWK}
+		p.UCP.Capabilities[schema.FulfillmentExtensionID] = []discovery.CapabilityEntry{{
+			Version: version,
+			Spec:    "https://ucp.dev/" + version + "/specification/fulfillment",
+			Schema:  "https://ucp.dev/" + version + "/schemas/fulfillment.schema.json",
+			Extends: []string{schema.CapabilityCheckoutID},
+		}}
+		p.UCP.MapOrder = map[string][]string{"capabilities": {schema.CapabilityCheckoutID}}
+		return p
+	}
+
+	profCanonical := makeProfile(schema.SpecVersion)
+	prof408 := makeProfile("2026-04-08")
+	prof123 := makeProfile("2026-01-23")
+	prof111 := makeProfile("2026-01-11")
+
+	h, err := discovery.NewHandler(discovery.HandlerConfig{
+		Profiles:     []*discovery.Profile{profCanonical, prof408, prof123, prof111},
+		LegacyCodecs: true,
+	})
+	if err != nil {
+		t.Fatalf("NewHandler(LegacyCodecs): %v", err)
+	}
+
+	// Verify static serving for 2026-04-08, 2026-01-23, and 2026-01-11.
+	etags := make(map[string]string)
+	for _, ver := range []string{"2026-04-08", "2026-01-23", "2026-01-11"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://merchant.example"+discovery.WellKnownPath+"?version="+ver, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET ?version=%s status = %d, want 200", ver, rec.Code)
+		}
+		body := rec.Body.Bytes()
+		if bytes.Contains(body, []byte("\n")) {
+			t.Fatalf("expected minified single-line JSON for %s, got %s", ver, body)
+		}
+		if bytes.Contains(body, []byte(`"map_order"`)) {
+			t.Fatalf("expected map_order omitted for %s, got %s", ver, body)
+		}
+		top, err := schema.ParseTopLevelEnvelope(body)
+		if err != nil {
+			t.Fatalf("ParseTopLevelEnvelope(%s): %v", ver, err)
+		}
+		if _, hasSigKeys := top["signing_keys"]; !hasSigKeys {
+			t.Fatalf("expected signing_keys in %s response: %s", ver, body)
+		}
+		if ver == "2026-01-11" {
+			if _, hasKeys := top["keys"]; hasKeys {
+				t.Fatalf("expected 2026-01-11 to omit top-level keys: %s", body)
+			}
+		} else {
+			if _, hasKeys := top["keys"]; !hasKeys {
+				t.Fatalf("expected dual-key %s response to include keys: %s", ver, body)
+			}
+			var sigKeys []discovery.SigningKey
+			if err := json.Unmarshal(top["signing_keys"], &sigKeys); err != nil {
+				t.Fatalf("unmarshal signing_keys(%s): %v", ver, err)
+			}
+			if len(sigKeys) != 1 || sigKeys[0].Kid != "sig-k1" {
+				t.Fatalf("expected sig-only signing_keys for %s, got %+v", ver, sigKeys)
+			}
+			var ucpProbe struct {
+				Capabilities map[string][]json.RawMessage `json:"capabilities"`
+			}
+			if err := json.Unmarshal(top["ucp"], &ucpProbe); err != nil {
+				t.Fatalf("unmarshal ucp(%s): %v", ver, err)
+			}
+			fulTop, err := schema.ParseTopLevelEnvelope(ucpProbe.Capabilities[schema.FulfillmentExtensionID][0])
+			if err != nil {
+				t.Fatalf("ParseTopLevelEnvelope(fulfillment %s): %v", ver, err)
+			}
+			if got := string(bytes.TrimSpace(fulTop["extends"])); got != `"`+schema.CapabilityCheckoutID+`"` {
+				t.Fatalf("%s single-element extends = %s, want string", ver, got)
+			}
+		}
+		etag := rec.Header().Get("ETag")
+		if etag == "" || etags[etag] != "" {
+			t.Fatalf("expected unique strong ETag for %s, got %q (dup of %s)", ver, etag, etags[etag])
+		}
+		etags[etag] = ver
+	}
+
+	// Dynamic ProfileProvider with LegacyCodecs: true also down-converts.
+	dynH, err := discovery.NewHandler(discovery.HandlerConfig{
+		LegacyCodecs: true,
+		ProfileProvider: func(_ *http.Request) ([]*discovery.Profile, error) {
+			return []*discovery.Profile{prof408}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHandler(dynamic LegacyCodecs): %v", err)
+	}
+	dynRec := httptest.NewRecorder()
+	dynH.ServeHTTP(dynRec, httptest.NewRequest(http.MethodGet, "https://merchant.example/profiles/ucp.json", nil))
+	if dynRec.Code != http.StatusOK || !bytes.Contains(dynRec.Body.Bytes(), []byte(`"signing_keys"`)) || !bytes.Contains(dynRec.Body.Bytes(), []byte(`"keys"`)) {
+		t.Fatalf("dynamic legacy response unexpected: status=%d body=%s", dynRec.Code, dynRec.Body.String())
+	}
+
+	// Round-trip through discovery.Fetcher(WithLegacyCodecs()), ProfileKeyResolver, and negotiate.IntersectMultiContext.
+	srv := httptest.NewTestServer(t, h)
+	fetcher := discovery.NewFetcher(
+		discovery.WithHTTPClient(srv.Client()),
+		discovery.WithLegacyCodecs(),
+	)
+	for _, ver := range []string{"2026-04-08", "2026-01-23"} {
+		fetched, err := fetcher.FetchProfileURL(t.Context(), "https://merchant.example"+discovery.WellKnownPath+"?version="+ver)
+		if err != nil {
+			t.Fatalf("round-trip FetchProfileURL(%s): %v", ver, err)
+		}
+		if fetched.UCP.Version != ver {
+			t.Fatalf("fetched version = %q, want %q", fetched.UCP.Version, ver)
+		}
+		resolver := signing.ProfileKeyResolver(fetched)
+		pub, err := resolver(t.Context(), "sig-k1")
+		if err != nil || pub == nil || !pub.Equal(&priv.PublicKey) {
+			t.Fatalf("ProfileKeyResolver(sig-k1, %s) = (%v, %v), want matching P-256 key", ver, pub, err)
+		}
+		if _, err := resolver(t.Context(), "enc-x1"); !errors.Is(err, signing.ErrKeyNotFound) {
+			t.Fatalf("ProfileKeyResolver(enc-x1, %s) err = %v, want ErrKeyNotFound", ver, err)
+		}
+		sess, err := negotiate.IntersectMultiContext(t.Context(), []*discovery.Profile{profCanonical, prof408, prof123}, fetched)
+		if err != nil {
+			t.Fatalf("IntersectMultiContext(%s): %v", ver, err)
+		}
+		if sess.Version != ver || !sess.HasCapability(schema.FulfillmentExtensionID) {
+			t.Fatalf("unexpected negotiated session for %s: %+v", ver, sess)
+		}
 	}
 }

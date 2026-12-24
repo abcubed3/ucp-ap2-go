@@ -19,6 +19,9 @@ go get github.com/abcubed3/ucp-ap2-go/ucp@v0.1.3
 
 # Optional OpenTelemetry API adapters (lockstep version with ucp; zero otel/sdk dependency)
 go get github.com/abcubed3/ucp-ap2-go/otel@v0.1.3
+
+# Optional Google UCP merchant integration CLI (keygen, init, serve, validate, webhook, feed, mtls)
+go install github.com/abcubed3/ucp-ap2-go/ucp/cmd/ucp@latest
 ```
 
 ---
@@ -138,6 +141,7 @@ To run a self-contained AP2 `v0.2` offline multi-role demo — OpenID4VP `com.em
 - **Module Guides (`pkg.go.dev`):** [ap2/README.md](ap2/README.md) · [ucp/README.md](ucp/README.md) · [otel/README.md](otel/README.md)
 - **Guides:**
   - [docs/merchant-server-guide.md](docs/merchant-server-guide.md) — Building a Go merchant server step by step
+  - [docs/google-ucp-integration.md](docs/google-ucp-integration.md) — Integrating a merchant with Google UCP using the `ucp` CLI (`ucp/cmd/ucp`) and `ucp/google` SDK
   - [docs/gateway-proxy-guide.md](docs/gateway-proxy-guide.md) — Deploying a UCP + AP2 reverse-proxy gateway in front of non-Go backends
   - [docs/state-stores.md](docs/state-stores.md) — Scaling across replicas with Redis, PostgreSQL, or Cloud Spanner
   - [docs/kms-signing.md](docs/kms-signing.md) — Choosing signing keys, caching Cloud KMS signers, and sizing quota

@@ -291,10 +291,11 @@ func WithUpstreamTokenSource(ts identity.TokenSource) Option {
 	return func(c *Config) { c.UpstreamTokenSource = ts }
 }
 
-// WithLegacyCodecs enables the built-in down-level UCP "2026-04-08" and
-// "2026-01-11" [schema.VersionCodec] adapters on the proxy's [transport.EnvelopeEngine]
-// and translates legacy wire requests/responses to and from a canonical
-// "2026-08-25" upstream backend before AP2 signing and response signing execute.
+// WithLegacyCodecs enables the built-in down-level UCP "2026-04-08",
+// "2026-01-23", and "2026-01-11" [schema.VersionCodec] adapters on the proxy's
+// [transport.EnvelopeEngine] and translates legacy wire requests/responses to
+// and from a canonical "2026-08-25" upstream backend before AP2 signing and
+// response signing execute.
 func WithLegacyCodecs() Option {
 	return func(c *Config) {
 		c.WrapperOptions = append(c.WrapperOptions, transport.WithLegacyCodecs())

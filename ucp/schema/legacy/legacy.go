@@ -1,7 +1,8 @@
 // Package legacy implements deterministic [schema.VersionCodec] and
 // [schema.RawVersionCodec] adapters translating down-level UCP wire formats
-// ("2026-04-08" and "2026-01-11") to and from canonical UCP "2026-08-25"
-// Go structs and JSON envelopes while preserving unrecognized extension fields.
+// ("2026-04-08", "2026-01-23", and "2026-01-11") to and from canonical UCP
+// "2026-08-25" Go structs and JSON envelopes while preserving unrecognized
+// extension fields.
 package legacy
 
 import (
@@ -19,27 +20,31 @@ import (
 const (
 	// Version20260408 is the UCP 2026-04-08 specification version identifier.
 	Version20260408 = "2026-04-08"
+	// Version20260123 is the UCP 2026-01-23 specification version identifier.
+	Version20260123 = "2026-01-23"
 	// Version20260111 is the UCP 2026-01-11 specification version identifier.
 	Version20260111 = "2026-01-11"
 )
 
-// Register registers [Codec20260408] and [Codec20260111] into reg.
+// Register registers [Codec20260408], [Codec20260123], and [Codec20260111] into reg.
 func Register(reg *schema.CodecRegistry) {
 	if reg == nil {
 		return
 	}
 	reg.Register(Codec20260408{})
+	reg.Register(Codec20260123{})
 	reg.Register(Codec20260111{})
 }
 
-// RegisterDefault registers [Codec20260408] and [Codec20260111] into
-// [schema.DefaultCodecRegistry].
+// RegisterDefault registers [Codec20260408], [Codec20260123], and [Codec20260111]
+// into [schema.DefaultCodecRegistry].
 func RegisterDefault() {
 	Register(schema.DefaultCodecRegistry())
 }
 
 // NewCodecRegistry returns a new [*schema.CodecRegistry] populated with the
-// canonical "2026-08-25" codec plus [Codec20260408] and [Codec20260111].
+// canonical "2026-08-25" codec plus [Codec20260408], [Codec20260123], and
+// [Codec20260111].
 func NewCodecRegistry() *schema.CodecRegistry {
 	reg := schema.DefaultCodecRegistry().Clone()
 	Register(reg)
@@ -50,6 +55,10 @@ func NewCodecRegistry() *schema.CodecRegistry {
 // canonical UCP "2026-08-25" structs and envelopes.
 type Codec20260408 struct{}
 
+// Codec20260123 translates UCP "2026-01-23" wire JSON payloads to and from
+// canonical UCP "2026-08-25" structs and envelopes.
+type Codec20260123 struct{}
+
 // Codec20260111 translates UCP "2026-01-11" wire JSON payloads (array-shaped
 // ucp.capabilities / ucp.payment_handlers, flat line_items, signing_keys) to
 // and from canonical UCP "2026-08-25" structs and envelopes.
@@ -58,6 +67,8 @@ type Codec20260111 struct{}
 var (
 	_ schema.VersionCodec    = Codec20260408{}
 	_ schema.RawVersionCodec = Codec20260408{}
+	_ schema.VersionCodec    = Codec20260123{}
+	_ schema.RawVersionCodec = Codec20260123{}
 	_ schema.VersionCodec    = Codec20260111{}
 	_ schema.RawVersionCodec = Codec20260111{}
 )
@@ -87,6 +98,33 @@ func (Codec20260408) NormalizeRequestJSON(op string, raw []byte) ([]byte, error)
 // 2026-04-08 wire JSON while preserving unrecognized fields (including "ap2").
 func (Codec20260408) DownconvertResponseJSON(_ string, canonicalRaw []byte) ([]byte, error) {
 	return downconvertPayload(Version20260408, canonicalRaw)
+}
+
+// Version returns "2026-01-23".
+func (Codec20260123) Version() string { return Version20260123 }
+
+// DecodeRequest normalizes a UCP 2026-01-23 wire request payload into canonical
+// 2026-08-25 Go struct dst while preserving unrecognized fields in Extensions.
+func (c Codec20260123) DecodeRequest(op string, raw []byte, dst any) error {
+	return decodeLegacyRequest(c, op, raw, dst)
+}
+
+// EncodeResponse marshals canonical 2026-08-25 value src and down-converts it
+// into UCP 2026-01-23 wire JSON.
+func (c Codec20260123) EncodeResponse(op string, src any) ([]byte, error) {
+	return encodeLegacyResponse(c, op, src)
+}
+
+// NormalizeRequestJSON translates a raw UCP 2026-01-23 JSON object into
+// canonical 2026-08-25 JSON while preserving unrecognized fields.
+func (Codec20260123) NormalizeRequestJSON(op string, raw []byte) ([]byte, error) {
+	return normalizeLegacyPayload(Version20260123, op, raw)
+}
+
+// DownconvertResponseJSON down-converts canonical 2026-08-25 JSON into UCP
+// 2026-01-23 wire JSON while preserving unrecognized fields (including "ap2").
+func (Codec20260123) DownconvertResponseJSON(_ string, canonicalRaw []byte) ([]byte, error) {
+	return downconvertPayload(Version20260123, canonicalRaw)
 }
 
 // Version returns "2026-01-11".
@@ -172,10 +210,22 @@ func normalizeLegacyPayload(version, _ string, raw []byte) ([]byte, error) {
 		}
 	}
 
-	if rawSigningKeys, hasSigningKeys := top["signing_keys"]; hasSigningKeys && isNonNull(rawSigningKeys) {
-		if _, hasKeys := top["keys"]; !hasKeys {
-			updates["keys"] = rawSigningKeys
-			deletes["signing_keys"] = struct{}{}
+	if rawSigningKeys, hasSigningKeys := top["signing_keys"]; hasSigningKeys {
+		// Always delete top-level "signing_keys" (even when null or alongside "keys")
+		// to satisfy canonical 2026-08-25 profile.schema.json.
+		deletes["signing_keys"] = struct{}{}
+		if isNonNull(rawSigningKeys) {
+			if rawKeys, hasKeys := top["keys"]; !hasKeys || !isNonNull(rawKeys) {
+				updates["keys"] = rawSigningKeys
+			} else {
+				mergedKeys, merged, err := mergeSigningKeysIntoKeys(rawKeys, rawSigningKeys)
+				if err != nil {
+					return nil, fmt.Errorf("legacy(%s): merging signing_keys into keys: %w", version, err)
+				}
+				if merged {
+					updates["keys"] = mergedKeys
+				}
+			}
 		}
 	}
 
@@ -279,6 +329,20 @@ func downconvertPayload(version string, canonicalRaw []byte) ([]byte, error) {
 		}
 		if changed {
 			updates["ucp"] = downUCP
+		}
+	}
+
+	if version == Version20260408 || version == Version20260123 {
+		if rawKeys, hasKeys := top["keys"]; hasKeys && isNonNull(rawKeys) {
+			if _, hasSigningKeys := top["signing_keys"]; !hasSigningKeys {
+				sigKeys, err := filterSigningKeys(rawKeys)
+				if err != nil {
+					return nil, fmt.Errorf("legacy(%s): filtering signing_keys: %w", version, err)
+				}
+				if len(sigKeys) > 0 {
+					updates["signing_keys"] = sigKeys
+				}
+			}
 		}
 	}
 
@@ -523,6 +587,7 @@ func normalizePaymentHandlers(raw json.RawMessage) (json.RawMessage, bool, error
 				idBytes, _ := json.Marshal(name)
 				itemUpdates["id"] = idBytes
 			}
+			applyPaymentHandlerAvailableInstruments(itemObj, itemUpdates, itemDeletes)
 			cleaned, err := applyTopLevelEdits(elem, itemUpdates, itemDeletes)
 			if err != nil {
 				return nil, false, err
@@ -548,16 +613,34 @@ func normalizePaymentHandlers(raw json.RawMessage) (json.RawMessage, bool, error
 			if len(val) == 0 || bytes.Equal(val, []byte("null")) {
 				continue
 			}
+			var entries []json.RawMessage
 			switch val[0] {
 			case '[':
-				var entries []json.RawMessage
 				if err := json.Unmarshal(val, &entries); err != nil {
 					return nil, false, err
 				}
-				out[lowerK] = append(out[lowerK], entries...)
 			case '{':
-				out[lowerK] = append(out[lowerK], val)
+				entries = []json.RawMessage{val}
 				changed = true
+			default:
+				continue
+			}
+			for _, elem := range entries {
+				itemObj, err := schema.ParseTopLevelEnvelope(elem)
+				if err != nil {
+					out[lowerK] = append(out[lowerK], elem)
+					continue
+				}
+				itemUpdates := make(map[string]json.RawMessage)
+				itemDeletes := make(map[string]struct{})
+				if applyPaymentHandlerAvailableInstruments(itemObj, itemUpdates, itemDeletes) {
+					elem, err = applyTopLevelEdits(elem, itemUpdates, itemDeletes)
+					if err != nil {
+						return nil, false, err
+					}
+					changed = true
+				}
+				out[lowerK] = append(out[lowerK], elem)
 			}
 		}
 		if !changed {
@@ -810,8 +893,16 @@ func normalizeFulfillment(raw json.RawMessage) (json.RawMessage, bool, error) {
 	deletes := make(map[string]struct{})
 
 	if v, ok := obj["shipping_address"]; ok && isNonNull(v) && !hasNonNull(obj, "destination") {
-		updates["destination"] = v
+		if normAddr, _, err := normalizePostalAddress(v); err == nil {
+			updates["destination"] = normAddr
+		} else {
+			updates["destination"] = v
+		}
 		deletes["shipping_address"] = struct{}{}
+	} else if v, ok := obj["destination"]; ok && isNonNull(v) {
+		if normAddr, addrChanged, err := normalizePostalAddress(v); err == nil && addrChanged {
+			updates["destination"] = normAddr
+		}
 	}
 
 	if rawMethods, ok := obj["methods"]; ok && isNonNull(rawMethods) {
@@ -853,7 +944,24 @@ func normalizeFulfillment(raw json.RawMessage) (json.RawMessage, bool, error) {
 					}
 					if v, ok := mObj["destination"]; ok && isNonNull(v) && !hasNonNull(obj, "destination") {
 						if _, already := updates["destination"]; !already {
-							updates["destination"] = v
+							if normAddr, _, err := normalizePostalAddress(v); err == nil {
+								updates["destination"] = normAddr
+							} else {
+								updates["destination"] = v
+							}
+						}
+					}
+					if !hasNonNull(obj, "destination") {
+						if _, already := updates["destination"]; !already {
+							if rawDests, ok := mObj["destinations"]; ok && isNonNull(rawDests) {
+								if picked, found := pickSelectedDestination(rawDests, decodeJSONString(mObj["selected_destination_id"])); found {
+									if normAddr, _, err := normalizePostalAddress(picked); err == nil {
+										updates["destination"] = normAddr
+									} else {
+										updates["destination"] = picked
+									}
+								}
+							}
 						}
 					}
 					if v, ok := mObj["location_id"]; ok && isNonNull(v) && !hasNonNull(obj, "location_id") {
@@ -1011,6 +1119,23 @@ func downconvertUCPBlock(version string, raw json.RawMessage) (json.RawMessage, 
 	verBytes, _ := json.Marshal(version)
 	if decodeJSONString(obj["version"]) != version {
 		updates["version"] = verBytes
+	}
+
+	if version == Version20260408 || version == Version20260123 {
+		if _, hasMapOrder := obj["map_order"]; hasMapOrder {
+			deletes["map_order"] = struct{}{}
+		}
+		if rawCaps, ok := obj["capabilities"]; ok && isNonNull(rawCaps) {
+			if tr := bytes.TrimSpace(rawCaps); len(tr) > 0 && tr[0] == '{' {
+				collapsed, capsChanged, err := collapseSingleExtendsInMap(tr)
+				if err != nil {
+					return nil, false, err
+				}
+				if capsChanged {
+					updates["capabilities"] = collapsed
+				}
+			}
+		}
 	}
 
 	if version == Version20260111 {
@@ -1329,4 +1454,223 @@ func decodeJSONString(raw json.RawMessage) string {
 		return ""
 	}
 	return s
+}
+
+func mergeSigningKeysIntoKeys(rawKeys, rawSigningKeys json.RawMessage) (json.RawMessage, bool, error) {
+	var keys []json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSpace(rawKeys), &keys); err != nil {
+		return nil, false, err
+	}
+	var sigKeys []json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSpace(rawSigningKeys), &sigKeys); err != nil {
+		return nil, false, err
+	}
+	seenKids := make(map[string]struct{}, len(keys))
+	seenRaw := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		trimmed := string(bytes.TrimSpace(k))
+		seenRaw[trimmed] = struct{}{}
+		if obj, err := schema.ParseTopLevelEnvelope(k); err == nil {
+			if kid := decodeJSONString(obj["kid"]); kid != "" {
+				seenKids[kid] = struct{}{}
+			}
+		}
+	}
+	merged := false
+	for _, sk := range sigKeys {
+		trimmed := string(bytes.TrimSpace(sk))
+		var kid string
+		if obj, err := schema.ParseTopLevelEnvelope(sk); err == nil {
+			kid = decodeJSONString(obj["kid"])
+		}
+		if kid != "" {
+			if _, exists := seenKids[kid]; exists {
+				continue
+			}
+			seenKids[kid] = struct{}{}
+		} else {
+			if _, exists := seenRaw[trimmed]; exists {
+				continue
+			}
+		}
+		seenRaw[trimmed] = struct{}{}
+		keys = append(keys, sk)
+		merged = true
+	}
+	if !merged {
+		return rawKeys, false, nil
+	}
+	b, err := json.Marshal(keys)
+	return b, true, err
+}
+
+func filterSigningKeys(rawKeys json.RawMessage) (json.RawMessage, error) {
+	var keys []json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSpace(rawKeys), &keys); err != nil {
+		return nil, err
+	}
+	var out []json.RawMessage
+	for _, k := range keys {
+		obj, err := schema.ParseTopLevelEnvelope(k)
+		if err != nil {
+			continue
+		}
+		use := decodeJSONString(obj["use"])
+		if use != "" && use != "sig" {
+			continue
+		}
+		out = append(out, k)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return json.Marshal(out)
+}
+
+func applyPaymentHandlerAvailableInstruments(itemObj map[string]json.RawMessage, itemUpdates map[string]json.RawMessage, itemDeletes map[string]struct{}) bool {
+	rawAI, hasAI := itemObj["available_instruments"]
+	if !hasAI {
+		return false
+	}
+	itemDeletes["available_instruments"] = struct{}{}
+	if !isNonNull(rawAI) {
+		return true
+	}
+	rawCfg, hasCfg := itemObj["config"]
+	if !hasCfg || !isNonNull(rawCfg) {
+		if b, err := marshalSortedRawMap(map[string]json.RawMessage{"available_instruments": rawAI}); err == nil {
+			itemUpdates["config"] = b
+		}
+		return true
+	}
+	trimmedCfg := bytes.TrimSpace(rawCfg)
+	if len(trimmedCfg) > 0 && trimmedCfg[0] == '{' {
+		cfgObj, err := schema.ParseTopLevelEnvelope(trimmedCfg)
+		if err == nil {
+			if _, exists := cfgObj["available_instruments"]; !exists {
+				if spliced, sErr := schema.SpliceTopLevelFields(trimmedCfg, map[string]json.RawMessage{"available_instruments": rawAI}); sErr == nil {
+					itemUpdates["config"] = spliced
+				}
+			}
+		}
+	}
+	return true
+}
+
+func pickSelectedDestination(rawDests json.RawMessage, selectedID string) (json.RawMessage, bool) {
+	var dests []json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSpace(rawDests), &dests); err != nil || len(dests) == 0 {
+		return nil, false
+	}
+	if selectedID != "" {
+		for _, d := range dests {
+			obj, err := schema.ParseTopLevelEnvelope(d)
+			if err != nil {
+				continue
+			}
+			if decodeJSONString(obj["id"]) == selectedID {
+				return d, true
+			}
+		}
+	}
+	return dests[0], true
+}
+
+var canonicalPostalAddressKeys = map[string]struct{}{
+	"street_address": {},
+	"locality":       {},
+	"region":         {},
+	"postal_code":    {},
+	"country":        {},
+}
+
+func normalizePostalAddress(raw json.RawMessage) (json.RawMessage, bool, error) {
+	obj, err := schema.ParseTopLevelEnvelope(raw)
+	if err != nil {
+		return raw, false, err
+	}
+	changed := false
+	out := make(map[string]json.RawMessage, len(canonicalPostalAddressKeys))
+	for k, v := range obj {
+		if _, ok := canonicalPostalAddressKeys[k]; ok {
+			out[k] = v
+			continue
+		}
+		changed = true
+		switch k {
+		case "address_country":
+			if !hasNonNull(obj, "country") && isNonNull(v) {
+				out["country"] = v
+			}
+		case "address_locality":
+			if !hasNonNull(obj, "locality") && isNonNull(v) {
+				out["locality"] = v
+			}
+		case "address_region":
+			if !hasNonNull(obj, "region") && isNonNull(v) {
+				out["region"] = v
+			}
+		}
+	}
+	if !changed {
+		return raw, false, nil
+	}
+	b, err := marshalSortedRawMap(out)
+	return b, true, err
+}
+
+func collapseSingleExtendsInMap(rawMap []byte) (json.RawMessage, bool, error) {
+	m, err := schema.ParseTopLevelEnvelope(rawMap)
+	if err != nil {
+		return nil, false, err
+	}
+	changed := false
+	out := make(map[string]json.RawMessage, len(m))
+	for _, name := range slices.Sorted(maps.Keys(m)) {
+		val := bytes.TrimSpace(m[name])
+		if len(val) == 0 || bytes.Equal(val, []byte("null")) || val[0] != '[' {
+			out[name] = val
+			continue
+		}
+		var entries []json.RawMessage
+		if err := json.Unmarshal(val, &entries); err != nil {
+			return nil, false, err
+		}
+		entryChanged := false
+		for i, elem := range entries {
+			itemObj, err := schema.ParseTopLevelEnvelope(elem)
+			if err != nil {
+				continue
+			}
+			rawExt, ok := itemObj["extends"]
+			if !ok || !isNonNull(rawExt) {
+				continue
+			}
+			var exts []string
+			if err := json.Unmarshal(rawExt, &exts); err == nil && len(exts) == 1 {
+				singleExt, _ := json.Marshal(exts[0])
+				spliced, err := schema.SpliceTopLevelFields(elem, map[string]json.RawMessage{"extends": singleExt})
+				if err != nil {
+					return nil, false, err
+				}
+				entries[i] = spliced
+				entryChanged = true
+			}
+		}
+		if entryChanged {
+			b, err := json.Marshal(entries)
+			if err != nil {
+				return nil, false, err
+			}
+			out[name] = b
+			changed = true
+		} else {
+			out[name] = val
+		}
+	}
+	if !changed {
+		return rawMap, false, nil
+	}
+	b, err := marshalSortedRawMap(out)
+	return b, true, err
 }

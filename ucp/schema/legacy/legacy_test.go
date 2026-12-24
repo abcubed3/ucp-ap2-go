@@ -1,6 +1,7 @@
 package legacy_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"testing"
@@ -8,6 +9,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
+	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 )
 
@@ -285,7 +287,7 @@ func (s *legacyTestCheckoutSvc) CancelCheckout(context.Context, string) (*schema
 }
 
 func TestEnvelopeEngineRoundTripWithLegacyCodecs(t *testing.T) {
-	for _, ver := range []string{legacy.Version20260408, legacy.Version20260111} {
+	for _, ver := range []string{legacy.Version20260408, legacy.Version20260123, legacy.Version20260111} {
 		t.Run(ver, func(t *testing.T) {
 			svc := &legacyTestCheckoutSvc{}
 			profCanonical, err := transport.BuildMerchantProfile(
@@ -351,6 +353,243 @@ func TestEnvelopeEngineRoundTripWithLegacyCodecs(t *testing.T) {
 			}
 			if ver == legacy.Version20260111 && ucpProbe.Capabilities[0] != '[' {
 				t.Fatalf("expected 2026-01-11 array capabilities, got %s", ucpProbe.Capabilities)
+			}
+			if (ver == legacy.Version20260408 || ver == legacy.Version20260123) && ucpProbe.Capabilities[0] != '{' {
+				t.Fatalf("expected %s map-keyed capabilities, got %s", ver, ucpProbe.Capabilities)
+			}
+		})
+	}
+}
+
+func TestGoogleMinifiedProfiles20260408And20260123(t *testing.T) {
+	reg := spec.DefaultRegistry()
+
+	googleMinified20260408 := []byte(`{"keys":[{"kty":"EC","use":"sig","alg":"ES256","kid":"sig-k1","crv":"P-256","x":"WbbXwVYGdJoP4Xm3qCkGvBRcRvKtEfXDbWvPzpPS8LA","y":"sP4jHHxYqC89HBo8TjrtVOAGHfJDflYxw7MFMxuFMPY"},{"kty":"OKP","use":"enc","kid":"enc-x1","crv":"X25519","x":"QZ3G0FHgwBIWoN6xkQPPLxIqnU0qkWVqXQjvFeNJLH8"}],"signing_keys":[{"kty":"EC","use":"sig","alg":"ES256","kid":"sig-k1","crv":"P-256","x":"WbbXwVYGdJoP4Xm3qCkGvBRcRvKtEfXDbWvPzpPS8LA","y":"sP4jHHxYqC89HBo8TjrtVOAGHfJDflYxw7MFMxuFMPY"},{"kty":"EC","use":"sig","alg":"ES256","kid":"sig-only-k2","crv":"P-256","x":"wkUE7ivWrHuWf_El1I-tvVeTndU-1eLkz9udSUlKZX0","y":"k27hZyIchX41PBnP19_GwD4cjGexjyD6c7CGz-un9mo"}],"ucp":{"version":"2026-04-08","services":{"dev.ucp.shopping":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/overview","transport":"rest","schema":"https://ucp.dev/2026-04-08/services/shopping/rest.openapi.json"},{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/overview","transport":"mcp","schema":"https://ucp.dev/2026-04-08/services/shopping/mcp.openrpc.json"}]},"capabilities":{"dev.ucp.shopping.checkout":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/checkout","schema":"https://ucp.dev/2026-04-08/schemas/shopping/checkout.json"}],"dev.ucp.shopping.cart":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/cart","schema":"https://ucp.dev/2026-04-08/schemas/shopping/cart.json"}],"dev.ucp.shopping.fulfillment":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/fulfillment","schema":"https://ucp.dev/2026-04-08/schemas/shopping/fulfillment.json","extends":"dev.ucp.shopping.checkout"}],"dev.ucp.common.loyalty":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/loyalty","schema":"https://ucp.dev/2026-04-08/schemas/common/loyalty.json","extends":"dev.ucp.shopping.checkout"}],"dev.ucp.shopping.discount":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/discount","schema":"https://ucp.dev/2026-04-08/schemas/shopping/discount.json","extends":["dev.ucp.shopping.cart","dev.ucp.shopping.checkout"]}]},"payment_handlers":{"com.google.pay":[{"id":"gpay_01_23","version":"2026-01-23","spec":"https://pay.google.com/gp/p/ucp/2026-01-23","schema":"https://pay.google.com/gp/p/ucp/2026-01-23/schemas/config.json","available_instruments":[{"type":"card","constraints":{"brands":["visa","mastercard"]}}]}]}}}`)
+
+	googleMinified20260123 := []byte(`{"keys":[{"kty":"EC","use":"sig","alg":"ES256","kid":"sig-k1","crv":"P-256","x":"WbbXwVYGdJoP4Xm3qCkGvBRcRvKtEfXDbWvPzpPS8LA","y":"sP4jHHxYqC89HBo8TjrtVOAGHfJDflYxw7MFMxuFMPY"},{"kty":"OKP","use":"enc","kid":"enc-x1","crv":"X25519","x":"QZ3G0FHgwBIWoN6xkQPPLxIqnU0qkWVqXQjvFeNJLH8"}],"signing_keys":[{"kty":"EC","use":"sig","alg":"ES256","kid":"sig-k1","crv":"P-256","x":"WbbXwVYGdJoP4Xm3qCkGvBRcRvKtEfXDbWvPzpPS8LA","y":"sP4jHHxYqC89HBo8TjrtVOAGHfJDflYxw7MFMxuFMPY"}],"ucp":{"version":"2026-01-23","services":{"dev.ucp.shopping":[{"version":"2026-01-23","spec":"https://ucp.dev/2026-01-23/specification/overview","transport":"rest","schema":"https://ucp.dev/2026-01-23/services/shopping/openapi.json"}]},"capabilities":{"dev.ucp.shopping.checkout":[{"version":"2026-01-23","spec":"https://ucp.dev/2026-01-23/specification/checkout","schema":"https://ucp.dev/2026-01-23/schemas/shopping/checkout.json"}],"dev.ucp.shopping.fulfillment":[{"version":"2026-01-23","spec":"https://ucp.dev/2026-01-23/specification/fulfillment","schema":"https://ucp.dev/2026-01-23/schemas/shopping/fulfillment.json","extends":"dev.ucp.shopping.checkout"}]},"payment_handlers":{"com.google.pay":[{"id":"gpay_01_23","version":"2026-01-23","spec":"https://pay.google.com/gp/p/ucp/2026-01-23","schema":"https://pay.google.com/gp/p/ucp/2026-01-23/schemas/config.json"}]}}}`)
+
+	cases := []struct {
+		name     string
+		codec    schema.RawVersionCodec
+		raw      []byte
+		wantVer  string
+		wantKeys int
+		checkAI  bool
+	}{
+		{
+			name:     "2026-04-08_google_minified",
+			codec:    legacy.Codec20260408{},
+			raw:      googleMinified20260408,
+			wantVer:  legacy.Version20260408,
+			wantKeys: 3, // sig-k1, enc-x1, plus merged sig-only-k2
+			checkAI:  true,
+		},
+		{
+			name:     "2026-01-23_google_minified",
+			codec:    legacy.Codec20260123{},
+			raw:      googleMinified20260123,
+			wantVer:  legacy.Version20260123,
+			wantKeys: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.codec.Version() != tc.wantVer {
+				t.Fatalf("Version() = %q, want %q", tc.codec.Version(), tc.wantVer)
+			}
+			normalized, err := tc.codec.NormalizeRequestJSON("profile", tc.raw)
+			if err != nil {
+				t.Fatalf("NormalizeRequestJSON: %v", err)
+			}
+			if bytes.Contains(normalized, []byte(`"signing_keys"`)) {
+				t.Fatalf("expected signing_keys removed after normalization: %s", normalized)
+			}
+			if err := reg.ValidateWirePayload(schema.SpecVersion, "profile", normalized); err != nil {
+				t.Fatalf("canonical profile schema validation failed: %v\nnormalized=%s", err, normalized)
+			}
+
+			var prof schema.Profile
+			if err := json.Unmarshal(normalized, &prof); err != nil {
+				t.Fatalf("Unmarshal(normalized profile): %v", err)
+			}
+			if prof.UCP.Version != tc.wantVer {
+				t.Fatalf("prof.UCP.Version = %q, want %q", prof.UCP.Version, tc.wantVer)
+			}
+			if len(prof.Keys) != tc.wantKeys {
+				t.Fatalf("len(prof.Keys) = %d, want %d (keys=%+v)", len(prof.Keys), tc.wantKeys, prof.Keys)
+			}
+			if ext := prof.UCP.Capabilities[schema.FulfillmentExtensionID][0].Extends; len(ext) != 1 || ext[0] != schema.CapabilityCheckoutID {
+				t.Fatalf("fulfillment extends = %v, want [%s]", ext, schema.CapabilityCheckoutID)
+			}
+			if tc.checkAI {
+				if discExt := prof.UCP.Capabilities[schema.DiscountExtensionID][0].Extends; len(discExt) != 2 {
+					t.Fatalf("discount extends = %v, want 2 parents", discExt)
+				}
+				cfgRaw := prof.UCP.PaymentHandlers["com.google.pay"][0].Config
+				if !bytes.Contains(cfgRaw, []byte(`"available_instruments"`)) {
+					t.Fatalf("expected available_instruments preserved inside config, got %s", cfgRaw)
+				}
+			}
+
+			// Down-convert canonical profile back to legacy version and check dual-key output.
+			prof.UCP.MapOrder = map[string][]string{"capabilities": {schema.CapabilityCheckoutID}}
+			down, err := tc.codec.EncodeResponse("profile", &prof)
+			if err != nil {
+				t.Fatalf("EncodeResponse(profile): %v", err)
+			}
+			if bytes.Contains(down, []byte(`"map_order"`)) {
+				t.Fatalf("expected map_order omitted in %s output: %s", tc.wantVer, down)
+			}
+			top, err := schema.ParseTopLevelEnvelope(down)
+			if err != nil {
+				t.Fatalf("ParseTopLevelEnvelope(down): %v", err)
+			}
+			if _, hasKeys := top["keys"]; !hasKeys {
+				t.Fatalf("expected dual-key output to retain keys: %s", down)
+			}
+			rawSigKeys, hasSigKeys := top["signing_keys"]
+			if !hasSigKeys {
+				t.Fatalf("expected dual-key output to include signing_keys: %s", down)
+			}
+			var sigKeys []schema.SigningKey
+			if err := json.Unmarshal(rawSigKeys, &sigKeys); err != nil {
+				t.Fatalf("Unmarshal(signing_keys): %v", err)
+			}
+			for _, k := range sigKeys {
+				if k.Use == "enc" {
+					t.Fatalf("expected enc key filtered out of signing_keys, got %+v", sigKeys)
+				}
+			}
+			if len(sigKeys) != tc.wantKeys-1 {
+				t.Fatalf("len(signing_keys) = %d, want %d (sigKeys=%+v)", len(sigKeys), tc.wantKeys-1, sigKeys)
+			}
+
+			// Single-element extends collapsed to string; multi-element remains array.
+			var ucpProbe struct {
+				Version      string                       `json:"version"`
+				Capabilities map[string][]json.RawMessage `json:"capabilities"`
+			}
+			if err := json.Unmarshal(top["ucp"], &ucpProbe); err != nil {
+				t.Fatalf("Unmarshal(ucp): %v", err)
+			}
+			if ucpProbe.Version != tc.wantVer {
+				t.Fatalf("down-converted ucp.version = %q, want %q", ucpProbe.Version, tc.wantVer)
+			}
+			fulTop, err := schema.ParseTopLevelEnvelope(ucpProbe.Capabilities[schema.FulfillmentExtensionID][0])
+			if err != nil {
+				t.Fatalf("ParseTopLevelEnvelope(fulfillment): %v", err)
+			}
+			if got := string(bytes.TrimSpace(fulTop["extends"])); got != `"`+schema.CapabilityCheckoutID+`"` {
+				t.Fatalf("expected single-element extends collapsed to string, got %s", got)
+			}
+			if tc.checkAI {
+				discTop, err := schema.ParseTopLevelEnvelope(ucpProbe.Capabilities[schema.DiscountExtensionID][0])
+				if err != nil {
+					t.Fatalf("ParseTopLevelEnvelope(discount): %v", err)
+				}
+				if got := bytes.TrimSpace(discTop["extends"]); len(got) == 0 || got[0] != '[' {
+					t.Fatalf("expected multi-element extends preserved as array, got %s", got)
+				}
+			}
+
+			// Round-trip back through NormalizeRequestJSON passes canonical validation.
+			reNorm, err := tc.codec.NormalizeRequestJSON("profile", down)
+			if err != nil {
+				t.Fatalf("round-trip NormalizeRequestJSON: %v", err)
+			}
+			if err := reg.ValidateWirePayload(schema.SpecVersion, "profile", reNorm); err != nil {
+				t.Fatalf("round-trip canonical validation failed: %v\nreNorm=%s", err, reNorm)
+			}
+		})
+	}
+}
+
+func TestGooglePaymentHandlerAvailableInstrumentsWithExistingConfig(t *testing.T) {
+	raw := []byte(`{
+		"ucp": {
+			"version": "2026-04-08",
+			"services": {},
+			"payment_handlers": {
+				"com.google.pay": [{
+					"id": "gpay",
+					"version": "2026-01-23",
+					"config": {"environment": "TEST"},
+					"available_instruments": [{"type": "card"}]
+				}]
+			}
+		},
+		"signing_keys": null
+	}`)
+	norm, err := legacy.Codec20260408{}.NormalizeRequestJSON("profile", raw)
+	if err != nil {
+		t.Fatalf("NormalizeRequestJSON: %v", err)
+	}
+	if err := spec.DefaultRegistry().ValidateWirePayload(schema.SpecVersion, "profile", norm); err != nil {
+		t.Fatalf("ValidateWirePayload: %v\nnorm=%s", err, norm)
+	}
+	var prof schema.Profile
+	if err := json.Unmarshal(norm, &prof); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	cfg := string(prof.UCP.PaymentHandlers["com.google.pay"][0].Config)
+	if !bytes.Contains([]byte(cfg), []byte(`"environment":"TEST"`)) || !bytes.Contains([]byte(cfg), []byte(`"available_instruments"`)) {
+		t.Fatalf("expected config to retain environment and include available_instruments, got %s", cfg)
+	}
+}
+
+func TestGoogleFulfillmentDestinationsAndAddressNormalization(t *testing.T) {
+	raw := []byte(`{
+		"currency": "USD",
+		"line_items": [{"item": {"id": "product_12345"}, "quantity": 1}],
+		"fulfillment": {
+			"methods": [{
+				"type": "shipping",
+				"selected_destination_id": "addr_2",
+				"destinations": [
+					{
+						"id": "addr_1",
+						"address_locality": "Sunnyvale",
+						"address_region": "CA",
+						"postal_code": "94089",
+						"address_country": "US"
+					},
+					{
+						"id": "addr_2",
+						"first_name": "Ada",
+						"last_name": "Lovelace",
+						"street_address": "1600 Amphitheatre Pkwy",
+						"extended_address": "Suite 10",
+						"address_locality": "Mountain View",
+						"address_region": "CA",
+						"postal_code": "94043",
+						"address_country": "US",
+						"phone_number": "+15551234567"
+					}
+				]
+			}]
+		}
+	}`)
+
+	for _, codec := range []schema.RawVersionCodec{legacy.Codec20260408{}, legacy.Codec20260123{}} {
+		t.Run(codec.Version(), func(t *testing.T) {
+			norm, err := codec.NormalizeRequestJSON(transport.OpCreateCheckout, raw)
+			if err != nil {
+				t.Fatalf("NormalizeRequestJSON: %v", err)
+			}
+			if err := spec.DefaultRegistry().ValidateOperationRequest(schema.SpecVersion, transport.OpCreateCheckout, norm); err != nil {
+				t.Fatalf("ValidateOperationRequest failed: %v\nnorm=%s", err, norm)
+			}
+			var req schema.CreateCheckoutRequest
+			if err := json.Unmarshal(norm, &req); err != nil {
+				t.Fatalf("Unmarshal: %v", err)
+			}
+			if req.Fulfillment == nil || req.Fulfillment.Destination == nil {
+				t.Fatalf("expected destination extracted, got %+v", req.Fulfillment)
+			}
+			dst := req.Fulfillment.Destination
+			if dst.Country != "US" || dst.Locality != "Mountain View" || dst.Region != "CA" || dst.PostalCode != "94043" || dst.StreetAddress != "1600 Amphitheatre Pkwy" {
+				t.Fatalf("unexpected normalized destination: %+v", dst)
 			}
 		})
 	}

@@ -255,3 +255,133 @@ func TestProxyResponseSigningAfterAP2AndLegacyDownconvert(t *testing.T) {
 		t.Fatalf("expected custom merchant extension preserved byte-for-byte, got %s", verifyRes.Body)
 	}
 }
+
+func TestProxySignedRequestWithMinifiedGoogleLegacyProfile(t *testing.T) {
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	agentJWK, err := signing.ECDSAPublicKeyToJWK("g-proxy-k1", &agentPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK: %v", err)
+	}
+	jwkBytes, err := json.Marshal(agentJWK)
+	if err != nil {
+		t.Fatalf("Marshal(agentJWK): %v", err)
+	}
+
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	minifiedAgent20260408 := `{"keys":[` + string(jwkBytes) + `,{"kty":"OKP","use":"enc","kid":"enc-x1","crv":"X25519","x":"QZ3G0FHgwBIWoN6xkQPPLxIqnU0qkWVqXQjvFeNJLH8"}],"signing_keys":[` + string(jwkBytes) + `],"ucp":{"version":"2026-04-08","services":{"dev.ucp.shopping":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/overview","transport":"rest","schema":"https://ucp.dev/2026-04-08/services/shopping/rest.openapi.json"}]},"capabilities":{"dev.ucp.shopping.checkout":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/checkout","schema":"https://ucp.dev/2026-04-08/schemas/shopping/checkout.json"}],"dev.ucp.shopping.fulfillment":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/fulfillment","schema":"https://ucp.dev/2026-04-08/schemas/shopping/fulfillment.json","extends":"dev.ucp.shopping.checkout"}]},"payment_handlers":{"com.google.pay":[{"id":"gpay_01_23","version":"2026-01-23","spec":"https://pay.google.com/gp/p/ucp/2026-01-23","schema":"https://pay.google.com/gp/p/ucp/2026-01-23/schemas/config.json","available_instruments":[{"type":"card"}]}]}}}`
+
+	profSrv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/profiles/ucp.json" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(minifiedAgent20260408))
+	}))
+	fetcher := discovery.NewFetcher(
+		discovery.WithHTTPClient(profSrv.Client()),
+		discovery.WithLegacyCodecs(),
+	)
+
+	upstreamSvc := &checkoutSvc{}
+	upstreamREST := rest.NewHandlerFromHandlers(
+		transport.Handlers{Checkout: upstreamSvc},
+		rest.WithWrapperOptions(transport.WithRequireUCPAgent(false)),
+	)
+	var upstreamVer string
+	upstreamRT := rtFunc(func(r *http.Request) (*http.Response, error) {
+		upstreamVer = r.Header.Get(transport.HeaderNegotiatedVersion)
+		rec := httptest.NewRecorder()
+		upstreamREST.ServeHTTP(rec, r)
+		return rec.Result(), nil
+	})
+
+	profLegacy, err := transport.BuildMerchantProfile(
+		"https://edge.example",
+		legacy.Version20260408,
+		transport.Handlers{Checkout: upstreamSvc},
+		transport.WithProfileRESTEndpoint("https://edge.example/ucp"),
+		transport.WithProfileExtensions(map[string][]discovery.CapabilityEntry{
+			schema.FulfillmentExtensionID: {{
+				Version: legacy.Version20260408,
+				Spec:    "https://ucp.dev/2026-04-08/specification/fulfillment",
+				Schema:  "https://ucp.dev/2026-04-08/schemas/shopping/fulfillment.json",
+				Extends: []string{schema.CapabilityCheckoutID},
+			}},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("BuildMerchantProfile(2026-04-08): %v", err)
+	}
+
+	proxyHandler, err := proxy.NewRESTProxyHandler(
+		"https://backend.example",
+		proxy.WithRoundTripper(upstreamRT),
+		proxy.WithAllowPrivateNetworks(true),
+		proxy.WithLegacyCodecs(),
+		proxy.WithVerifySignatures(signing.VerifyOptions{Clock: clock}),
+		proxy.WithWrapperOptions(
+			transport.WithServerProfiles(profLegacy),
+			transport.WithProfileFetcher(fetcher),
+			transport.WithClock(clock),
+		),
+	)
+	if err != nil {
+		t.Fatalf("NewRESTProxyHandler: %v", err)
+	}
+
+	reqBody := []byte(`{"currency":"USD","line_items":[{"item":{"id":"product_p1","title":"Proxy Hat","price":2500},"quantity":2}],"fulfillment":{"methods":[{"type":"shipping","selected_destination_id":"d1","destinations":[{"id":"d1","address_locality":"Mountain View","address_region":"CA","postal_code":"94043","address_country":"US"}]}]}}`)
+	req := httptest.NewRequest(http.MethodPost, "https://edge.example/checkout-sessions", bytes.NewReader(reqBody))
+	req.Host = "edge.example"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("UCP-Agent", `profile="https://agent.example/profiles/ucp.json"`)
+	if err := signing.SignRequest(req, signing.SignOptions{
+		KeyID:      "g-proxy-k1",
+		PrivateKey: agentPriv,
+		Clock:      clock,
+	}); err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("proxy status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if upstreamVer != schema.SpecVersion {
+		t.Fatalf("upstream UCP-Negotiated-Version = %q, want %q", upstreamVer, schema.SpecVersion)
+	}
+	if upstreamSvc.gotReq == nil || upstreamSvc.gotReq.Fulfillment == nil || upstreamSvc.gotReq.Fulfillment.Destination == nil {
+		t.Fatalf("upstream did not receive normalized fulfillment destination: %+v", upstreamSvc.gotReq)
+	}
+	if dst := upstreamSvc.gotReq.Fulfillment.Destination; dst.Country != "US" || dst.Locality != "Mountain View" {
+		t.Fatalf("unexpected upstream destination: %+v", dst)
+	}
+
+	top, err := schema.ParseTopLevelEnvelope(rec.Body.Bytes())
+	if err != nil {
+		t.Fatalf("ParseTopLevelEnvelope: %v", err)
+	}
+	var ucpProbe struct {
+		Version      string                       `json:"version"`
+		Capabilities map[string][]json.RawMessage `json:"capabilities"`
+	}
+	if err := json.Unmarshal(top["ucp"], &ucpProbe); err != nil {
+		t.Fatalf("unmarshal ucp: %v", err)
+	}
+	if ucpProbe.Version != legacy.Version20260408 {
+		t.Fatalf("proxy response ucp.version = %q, want %q", ucpProbe.Version, legacy.Version20260408)
+	}
+	fulTop, err := schema.ParseTopLevelEnvelope(ucpProbe.Capabilities[schema.FulfillmentExtensionID][0])
+	if err != nil {
+		t.Fatalf("ParseTopLevelEnvelope(fulfillment): %v", err)
+	}
+	if got := string(bytes.TrimSpace(fulTop["extends"])); got != `"`+schema.CapabilityCheckoutID+`"` {
+		t.Fatalf("expected single-element extends collapsed to string, got %s", got)
+	}
+}

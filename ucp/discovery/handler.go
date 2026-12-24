@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/internal/profilehttp"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
 )
 
 // WellKnownPath is the standard well-known HTTP path for serving a UCP
@@ -47,6 +49,16 @@ type HandlerConfig struct {
 	// AllowInsecureLoopback permits plain HTTP loopback URLs when validating
 	// profile authority declarations.
 	AllowInsecureLoopback bool
+
+	// CodecRegistry optionally supplies [*schema.CodecRegistry] adapters used
+	// to down-convert non-canonical profile versions (e.g. "2026-04-08",
+	// "2026-01-23", "2026-01-11") before marshaling and ETag computation.
+	CodecRegistry *schema.CodecRegistry
+
+	// LegacyCodecs enables the built-in down-level UCP "2026-04-08",
+	// "2026-01-23", and "2026-01-11" profile down-conversion adapters (cloning
+	// CodecRegistry or [schema.DefaultCodecRegistry] without mutating globals).
+	LegacyCodecs bool
 }
 
 type preparedProfile struct {
@@ -66,6 +78,15 @@ type preparedProfile struct {
 func NewHandler(cfg HandlerConfig) (http.Handler, error) {
 	urlOpts := URLValidationOptions{AllowInsecureLoopback: cfg.AllowInsecureLoopback}
 	cacheControl := profilehttp.FormatCacheControl(cfg.CacheMaxAge)
+	codecReg := cfg.CodecRegistry
+	if cfg.LegacyCodecs {
+		if codecReg != nil {
+			codecReg = codecReg.Clone()
+		} else {
+			codecReg = schema.DefaultCodecRegistry().Clone()
+		}
+		legacy.Register(codecReg)
+	}
 
 	if cfg.ProfileProvider != nil {
 		provider := cfg.ProfileProvider
@@ -102,7 +123,7 @@ func NewHandler(cfg HandlerConfig) (http.Handler, error) {
 				selected = nonNil[0]
 			}
 
-			prepared, err := prepareProfile(selected, urlOpts)
+			prepared, err := prepareProfile(selected, urlOpts, codecReg)
 			if err != nil {
 				profilehttp.WriteJSONError(w, r, http.StatusInternalServerError,
 					[]byte(`{"code":"invalid_profile","message":"discovery profile validation failed"}`))
@@ -120,7 +141,7 @@ func NewHandler(cfg HandlerConfig) (http.Handler, error) {
 	preparedList := make([]preparedProfile, 0, len(rawProfiles))
 	byVersion := make(map[string]preparedProfile, len(rawProfiles))
 	for i, p := range rawProfiles {
-		prep, err := prepareProfile(p, urlOpts)
+		prep, err := prepareProfile(p, urlOpts, codecReg)
 		if err != nil {
 			return nil, fmt.Errorf("discovery: invalid profile at index %d: %w", i, err)
 		}
@@ -183,7 +204,7 @@ func selectDynamicProfile(profiles []*Profile, reqVer string) (*Profile, bool) {
 	return nil, false
 }
 
-func prepareProfile(prof *Profile, urlOpts URLValidationOptions) (preparedProfile, error) {
+func prepareProfile(prof *Profile, urlOpts URLValidationOptions, codecReg *schema.CodecRegistry) (preparedProfile, error) {
 	if prof == nil {
 		return preparedProfile{}, errors.New("discovery: nil profile")
 	}
@@ -197,6 +218,17 @@ func prepareProfile(prof *Profile, urlOpts URLValidationOptions) (preparedProfil
 	body, err := json.Marshal(cp)
 	if err != nil {
 		return preparedProfile{}, fmt.Errorf("discovery: marshaling profile: %w", err)
+	}
+	if codecReg != nil && cp.UCP.Version != "" && cp.UCP.Version != schema.SpecVersion {
+		if c, ok := codecReg.Codec(cp.UCP.Version); ok {
+			if rc, isRaw := c.(schema.RawVersionCodec); isRaw && rc != nil {
+				down, downErr := rc.DownconvertResponseJSON("profile", body)
+				if downErr != nil {
+					return preparedProfile{}, fmt.Errorf("discovery: down-converting %s profile: %w", cp.UCP.Version, downErr)
+				}
+				body = down
+			}
+		}
 	}
 	return preparedProfile{
 		version: cp.UCP.Version,

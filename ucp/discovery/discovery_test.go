@@ -1379,3 +1379,78 @@ func TestCloneProfileDeepCopy(t *testing.T) {
 		t.Fatalf("CloneProfile mutation leaked into original: %+v", orig)
 	}
 }
+
+func TestFetchProfileURLLegacy20260408And20260123MinifiedAndStandard(t *testing.T) {
+	minified20260408 := `{"keys":[{"kty":"EC","use":"sig","alg":"ES256","kid":"sig-k1","crv":"P-256","x":"WbbXwVYGdJoP4Xm3qCkGvBRcRvKtEfXDbWvPzpPS8LA","y":"sP4jHHxYqC89HBo8TjrtVOAGHfJDflYxw7MFMxuFMPY"},{"kty":"OKP","use":"enc","kid":"enc-x1","crv":"X25519","x":"QZ3G0FHgwBIWoN6xkQPPLxIqnU0qkWVqXQjvFeNJLH8"}],"signing_keys":[{"kty":"EC","use":"sig","alg":"ES256","kid":"sig-k1","crv":"P-256","x":"WbbXwVYGdJoP4Xm3qCkGvBRcRvKtEfXDbWvPzpPS8LA","y":"sP4jHHxYqC89HBo8TjrtVOAGHfJDflYxw7MFMxuFMPY"}],"ucp":{"version":"2026-04-08","services":{"dev.ucp.shopping":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/overview","transport":"rest","schema":"https://ucp.dev/2026-04-08/services/shopping/rest.openapi.json"}]},"capabilities":{"dev.ucp.shopping.checkout":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/checkout","schema":"https://ucp.dev/2026-04-08/schemas/shopping/checkout.json"}],"dev.ucp.shopping.fulfillment":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/fulfillment","schema":"https://ucp.dev/2026-04-08/schemas/shopping/fulfillment.json","extends":"dev.ucp.shopping.checkout"}],"dev.ucp.shopping.cart":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/cart","schema":"https://ucp.dev/2026-04-08/schemas/shopping/cart.json"}],"dev.ucp.shopping.discount":[{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/discount","schema":"https://ucp.dev/2026-04-08/schemas/shopping/discount.json","extends":["dev.ucp.shopping.cart","dev.ucp.shopping.checkout"]}]},"payment_handlers":{"com.google.pay":[{"id":"gpay_01_23","version":"2026-01-23","spec":"https://pay.google.com/gp/p/ucp/2026-01-23","schema":"https://pay.google.com/gp/p/ucp/2026-01-23/schemas/config.json","available_instruments":[{"type":"card"}]}]}}}`
+
+	minified20260123 := `{"keys":[{"kty":"EC","use":"sig","alg":"ES256","kid":"sig-k1","crv":"P-256","x":"WbbXwVYGdJoP4Xm3qCkGvBRcRvKtEfXDbWvPzpPS8LA","y":"sP4jHHxYqC89HBo8TjrtVOAGHfJDflYxw7MFMxuFMPY"},{"kty":"OKP","use":"enc","kid":"enc-x1","crv":"X25519","x":"QZ3G0FHgwBIWoN6xkQPPLxIqnU0qkWVqXQjvFeNJLH8"}],"signing_keys":[{"kty":"EC","use":"sig","alg":"ES256","kid":"sig-k1","crv":"P-256","x":"WbbXwVYGdJoP4Xm3qCkGvBRcRvKtEfXDbWvPzpPS8LA","y":"sP4jHHxYqC89HBo8TjrtVOAGHfJDflYxw7MFMxuFMPY"}],"ucp":{"version":"2026-01-23","services":{"dev.ucp.shopping":[{"version":"2026-01-23","spec":"https://ucp.dev/2026-01-23/specification/overview","transport":"rest","schema":"https://ucp.dev/2026-01-23/services/shopping/openapi.json"}]},"capabilities":{"dev.ucp.shopping.checkout":[{"version":"2026-01-23","spec":"https://ucp.dev/2026-01-23/specification/checkout","schema":"https://ucp.dev/2026-01-23/schemas/shopping/checkout.json"}],"dev.ucp.shopping.fulfillment":[{"version":"2026-01-23","spec":"https://ucp.dev/2026-01-23/specification/fulfillment","schema":"https://ucp.dev/2026-01-23/schemas/shopping/fulfillment.json","extends":"dev.ucp.shopping.checkout"}]},"payment_handlers":{"com.google.pay":[{"id":"gpay_01_23","version":"2026-01-23","spec":"https://pay.google.com/gp/p/ucp/2026-01-23","schema":"https://pay.google.com/gp/p/ucp/2026-01-23/schemas/config.json"}]}}}`
+
+	pretty20260408 := "{\n  \"keys\": [\n    {\"kty\":\"EC\",\"use\":\"sig\",\"alg\":\"ES256\",\"kid\":\"sig-k1\",\"crv\":\"P-256\",\"x\":\"WbbXwVYGdJoP4Xm3qCkGvBRcRvKtEfXDbWvPzpPS8LA\",\"y\":\"sP4jHHxYqC89HBo8TjrtVOAGHfJDflYxw7MFMxuFMPY\"}\n  ],\n  \"signing_keys\": [\n    {\"kty\":\"EC\",\"use\":\"sig\",\"alg\":\"ES256\",\"kid\":\"sig-k1\",\"crv\":\"P-256\",\"x\":\"WbbXwVYGdJoP4Xm3qCkGvBRcRvKtEfXDbWvPzpPS8LA\",\"y\":\"sP4jHHxYqC89HBo8TjrtVOAGHfJDflYxw7MFMxuFMPY\"}\n  ],\n  \"ucp\": {\n    \"version\": \"2026-04-08\",\n    \"services\": {},\n    \"capabilities\": {\n      \"dev.ucp.shopping.checkout\": [{\"version\":\"2026-04-08\",\"spec\":\"https://ucp.dev/2026-04-08/specification/checkout\"}],\n      \"dev.ucp.shopping.fulfillment\": [{\"version\":\"2026-04-08\",\"spec\":\"https://ucp.dev/2026-04-08/specification/fulfillment\",\"extends\":\"dev.ucp.shopping.checkout\"}]\n    },\n    \"payment_handlers\": {}\n  }\n}"
+
+	badAuthority := `{"ucp":{"version":"2026-04-08","services":{},"capabilities":{"dev.ucp.shopping.checkout":[{"version":"2026-04-08","spec":"https://evil.example/checkout"}]},"payment_handlers":{}}}`
+	unknownVersion := `{"ucp":{"version":"2099-01-01","services":{},"payment_handlers":{}}}`
+
+	bodies := map[string]string{
+		"/profiles/ucp.json":            minified20260408,
+		"/.well-known/ucp.json":         pretty20260408,
+		"/profiles/2026-01-23/ucp.json": minified20260123,
+		"/bad-authority.json":           badAuthority,
+		"/unknown-version.json":         unknownVersion,
+	}
+
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, ok := bodies[r.URL.Path]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+
+	// Default fetcher (without WithLegacyCodecs) MUST fail closed on legacy profiles.
+	strictFetcher := NewFetcher(WithHTTPClient(srv.Client()), WithNegativeCache(0, 0))
+	for _, path := range []string{"/profiles/ucp.json", "/.well-known/ucp.json", "/profiles/2026-01-23/ucp.json"} {
+		if _, err := strictFetcher.FetchProfileURL(t.Context(), "https://agent.example"+path); err == nil {
+			t.Fatalf("default FetchProfileURL(%s) succeeded, want fail-closed error", path)
+		}
+	}
+
+	// Fetcher with WithLegacyCodecs accepts minified and pretty-printed 2026-04-08 and 2026-01-23 profiles.
+	legacyFetcher := NewFetcher(
+		WithHTTPClient(srv.Client()),
+		WithLegacyCodecs(),
+		WithNegativeCache(0, 0),
+	)
+	for _, tc := range []struct {
+		path    string
+		wantVer string
+		wantKey int
+	}{
+		{"/profiles/ucp.json", "2026-04-08", 2},
+		{"/.well-known/ucp.json", "2026-04-08", 1},
+		{"/profiles/2026-01-23/ucp.json", "2026-01-23", 2},
+	} {
+		prof, err := legacyFetcher.FetchProfileURL(t.Context(), "https://agent.example"+tc.path)
+		if err != nil {
+			t.Fatalf("legacy FetchProfileURL(%s): %v", tc.path, err)
+		}
+		if prof.UCP.Version != tc.wantVer {
+			t.Fatalf("%s version = %q, want %q", tc.path, prof.UCP.Version, tc.wantVer)
+		}
+		if len(prof.Keys) != tc.wantKey {
+			t.Fatalf("%s len(Keys) = %d, want %d", tc.path, len(prof.Keys), tc.wantKey)
+		}
+		if ext := prof.UCP.Capabilities[schema.FulfillmentExtensionID][0].Extends; len(ext) != 1 || ext[0] != schema.CapabilityCheckoutID {
+			t.Fatalf("%s fulfillment extends = %v, want [%s]", tc.path, ext, schema.CapabilityCheckoutID)
+		}
+	}
+
+	// WithLegacyCodecs still fails closed on authority mismatch and unknown versions.
+	if _, err := legacyFetcher.FetchProfileURL(t.Context(), "https://agent.example/bad-authority.json"); !errors.Is(err, ErrAuthorityMismatch) {
+		t.Fatalf("bad-authority err = %v, want ErrAuthorityMismatch", err)
+	}
+	if _, err := legacyFetcher.FetchProfileURL(t.Context(), "https://agent.example/unknown-version.json"); err == nil {
+		t.Fatal("unknown-version succeeded with WithLegacyCodecs, want error")
+	}
+}

@@ -34,6 +34,8 @@ Direct dependencies of `github.com/abcubed3/ucp-ap2-go/ucp`:
 | `github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy` | HTTP, MCP, and `http.Flusher`-preserving SSE reverse-proxy handlers (`NewRESTProxyHandler`, `NewMCPProxyHandler`) |
 | `github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge` | `WrapCheckoutService`, `WrapEnvelopeHandler`, `SignCheckout` / `SignCheckoutRaw`, `VerifyCompletion`, `AttachReceipts` / `AttachReceiptsRaw`, `VerifyReceipts` / `VerifyReceiptsRaw`, `RedemptionStore` / `RedemptionGuard`, all 7 normative UCP AP2 error codes, and `ucp` ↔ `ap2` converters |
 | `github.com/abcubed3/ucp-ap2-go/ucp/webhooks` | RFC 9421 signed Order Lifecycle `Sender` (`4` attempts) and `NewReceiverHandler` with `DeduplicationStore` |
+| `github.com/abcubed3/ucp-ap2-go/ucp/google` | Google UCP merchant integration SDK (`NewMerchantMux`, `NewGatewayGooglePayHandler` / `NewDirectGooglePayHandler`, `APIKeyMiddleware`, `OrderWebhookClient` & `ValidateOrderWebhook`, canonical error/warning helpers, `ExtractCheckoutRiskSignals`, `VerifyRootCACert` / `NewMTLSConfig`, `ValidateEndpoint`, and `WriteNativeCommerceFeedTSV`) |
+| `github.com/abcubed3/ucp-ap2-go/ucp/cmd/ucp` | Standalone Google UCP merchant CLI (`keygen`, `init`, `serve`, `validate`, `webhook`, `feed`, `mtls`, `version`) |
 | `github.com/abcubed3/ucp-ap2-go/ucp/telemetry` | Zero-dependency `Hook`, `SpanHook`, `PropagationHook`, `EventHook`, and `PaymentActionHook` (`StartPaymentAction` / `RecordPaymentAction`) interfaces |
 | `github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck` | In-memory reference merchant and protocol conformance test suite |
 
@@ -150,3 +152,17 @@ session, err := negotiate.IntersectMultiContext(
 Raw-JSON requests and responses can be validated against any registered version via `spec.DefaultRegistry().ValidateOperationRequest(version, op, raw)` / `ValidateOperationResponse`, and typed Go handlers can register `schema.VersionCodec` translators in `schema.CodecRegistry`.
 
 See [ucp/example_test.go](example_test.go) for runnable GoDoc examples across all of these APIs.
+
+---
+
+## Google UCP Merchant Integration (`ucp/google` & `ucp` CLI)
+
+For merchants integrating with Google UCP (Native Checkout in AI Mode / Gemini and Universal Cart handoff), `ucp/google` provides single-constructor server wiring (`google.NewMerchantMux`), `com.google.pay` payment handler builders, canonical HTTP `200 OK` error/warning helpers, risk signal extraction, Google UCP Root CA mTLS helpers, signed Order Lifecycle webhook delivery, and Merchant Center `native_commerce` supplemental feed TSV tools.
+
+Install the companion `ucp` CLI to scaffold profiles, run a local sandbox server, validate endpoints, test webhooks, generate feeds, and verify Google's Root CA:
+
+```sh
+go install github.com/abcubed3/ucp-ap2-go/ucp/cmd/ucp@latest
+```
+
+See [../docs/google-ucp-integration.md](../docs/google-ucp-integration.md) for the complete CLI and SDK guide.
