@@ -113,6 +113,9 @@ func OrderWebhookURL(partnerID string) (string, error) {
 	if pid == "" {
 		return "", errors.New("google: partner ID is required")
 	}
+	if pid == "." || pid == ".." {
+		return "", fmt.Errorf("google: invalid partner ID %q", partnerID)
+	}
 	if strings.ContainsAny(pid, "/\\?# \t\r\n") {
 		return "", fmt.Errorf("google: invalid partner ID %q", partnerID)
 	}

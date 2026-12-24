@@ -272,13 +272,14 @@ func ValidateEndpoint(ctx context.Context, baseURL string, opts ...ValidateOptio
 	runProfileChecks(report, profile, cfg)
 
 	// Optional OAuth 2.0 RFC 8414 check when dev.ucp.common.identity_linking is declared.
+	cleanBase := strings.TrimSpace(baseURL)
 	if idEntries := profile.UCP.Capabilities[schema.CapabilityIdentityLinkingID]; len(idEntries) > 0 {
-		checkOAuthMetadataEndpoint(ctx, report, baseURL, idEntries[0], cfg)
+		checkOAuthMetadataEndpoint(ctx, report, cleanBase, idEntries[0], cfg)
 	}
 
 	// Optional live smoke check.
 	if cfg.smokeTest {
-		runLiveSmokeCheck(ctx, report, baseURL, profile, cfg)
+		runLiveSmokeCheck(ctx, report, cleanBase, profile, cfg)
 	}
 
 	return report, nil
@@ -310,10 +311,24 @@ func decodeProfileForValidation(raw []byte) (*schema.Profile, error) {
 	}
 
 	// Normalize down-level 2026-04-08 / 2026-01-23 / 2026-01-11 shapes into
-	// canonical schema.Profile for uniform readiness checks.
-	normalized, err := legacy.Codec20260111{}.NormalizeRequestJSON("profile", trimmed)
-	if err != nil {
-		return nil, err
+	// canonical schema.Profile and validate against the canonical profile schema.
+	var (
+		normalized []byte
+		normErr    error
+	)
+	switch ver {
+	case Version20260408:
+		normalized, normErr = legacy.Codec20260408{}.NormalizeRequestJSON("profile", trimmed)
+	case Version20260123:
+		normalized, normErr = legacy.Codec20260123{}.NormalizeRequestJSON("profile", trimmed)
+	default:
+		normalized, normErr = legacy.Codec20260111{}.NormalizeRequestJSON("profile", trimmed)
+	}
+	if normErr != nil {
+		return nil, normErr
+	}
+	if err := spec.DefaultRegistry().ValidateWirePayload(Version20260825, "profile", normalized); err != nil {
+		return nil, fmt.Errorf("profile schema validation failed (normalized from %s): %w", ver, err)
 	}
 	var prof schema.Profile
 	if err := json.Unmarshal(normalized, &prof); err != nil {
@@ -427,12 +442,24 @@ func checkSigningKeys(report *ValidationReport, profile *schema.Profile) {
 		return
 	}
 	validP256 := 0
+	seenKids := make(map[string]struct{}, len(profile.Keys))
 	var keyErrs []string
 	for i, k := range profile.Keys {
+		if kid := strings.TrimSpace(k.Kid); kid != "" {
+			if _, dup := seenKids[kid]; dup {
+				keyErrs = append(keyErrs, fmt.Sprintf("keys[%d]: duplicate kid %q", i, kid))
+				continue
+			}
+			seenKids[kid] = struct{}{}
+		}
 		if k.Use != "" && k.Use != "sig" {
 			continue
 		}
 		if k.Kty == "EC" && k.Crv == "P-256" {
+			if k.Alg != "" && k.Alg != "ES256" {
+				keyErrs = append(keyErrs, fmt.Sprintf("keys[%d] (%s): unsupported alg %q for EC P-256 signing key (expected ES256)", i, k.Kid, k.Alg))
+				continue
+			}
 			if _, err := signing.JWKToECDSAPublicKey(k); err != nil {
 				keyErrs = append(keyErrs, fmt.Sprintf("keys[%d] (%s): %v", i, k.Kid, err))
 				continue
@@ -522,8 +549,6 @@ func runLiveSmokeCheck(ctx context.Context, report *ValidationReport, baseURL st
 			report.add("live_smoke", SeverityFail, "live discovery and transport binding smoke check failed", err.Error())
 			return
 		}
-		report.add("live_smoke", SeverityPass, "live discovery and transport binding smoke check passed", "")
-		return
 	}
 
 	urlOpts := discovery.URLValidationOptions{AllowInsecureLoopback: cfg.allowInsecureLoopback}
@@ -536,7 +561,106 @@ func runLiveSmokeCheck(ctx context.Context, report *ValidationReport, baseURL st
 		report.add("live_smoke", SeverityFail, "live transport binding smoke check failed", detail)
 		return
 	}
-	report.add("live_smoke", SeverityPass, fmt.Sprintf("verified %d shopping transport binding(s) for version %s", len(bindings), profile.UCP.Version), "")
+
+	httpClient := transport.BuildSafeHTTPClientWithOptions(cfg.httpClient, cfg.allowPrivateNetworks, cfg.allowInsecureLoopback)
+	var (
+		probed   []string
+		probeErr []string
+	)
+	for _, b := range bindings {
+		switch b.Transport {
+		case string(transport.TransportREST):
+			probePath := "/checkout-sessions/__ucp_smoke_probe__"
+			if cfg.mode == ModeCart {
+				probePath = "/carts/__ucp_smoke_probe__"
+			}
+			target := strings.TrimSuffix(b.Endpoint, "/") + probePath
+			status, pErr := probeSmokeEndpoint(ctx, httpClient, http.MethodGet, target, nil, cfg.timeout)
+			if pErr != nil {
+				probeErr = append(probeErr, fmt.Sprintf("rest %s: %v", discovery.ScrubURLForTelemetry(b.Endpoint), pErr))
+				continue
+			}
+			if !isReachableSmokeStatus(status, true) {
+				probeErr = append(probeErr, fmt.Sprintf("rest %s: HTTP %d", discovery.ScrubURLForTelemetry(b.Endpoint), status))
+				continue
+			}
+			probed = append(probed, fmt.Sprintf("rest=%d", status))
+
+		case string(transport.TransportMCP):
+			payload := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+			status, pErr := probeSmokeEndpoint(ctx, httpClient, http.MethodPost, b.Endpoint, payload, cfg.timeout)
+			if pErr != nil {
+				probeErr = append(probeErr, fmt.Sprintf("mcp %s: %v", discovery.ScrubURLForTelemetry(b.Endpoint), pErr))
+				continue
+			}
+			if !isReachableSmokeStatus(status, false) {
+				probeErr = append(probeErr, fmt.Sprintf("mcp %s: HTTP %d", discovery.ScrubURLForTelemetry(b.Endpoint), status))
+				continue
+			}
+			probed = append(probed, fmt.Sprintf("mcp=%d", status))
+		}
+	}
+
+	if len(probeErr) > 0 {
+		report.add("live_smoke", SeverityFail, "live transport endpoint probe failed", strings.Join(probeErr, "; "))
+		return
+	}
+	if len(probed) == 0 {
+		report.add("live_smoke", SeveritySkip, fmt.Sprintf("no probeable REST or MCP bindings found for version %s", profile.UCP.Version), "")
+		return
+	}
+	report.add("live_smoke", SeverityPass, fmt.Sprintf("live transport probe succeeded (%s) for version %s", strings.Join(probed, ", "), profile.UCP.Version), "")
+}
+
+func isReachableSmokeStatus(status int, allowNotFound bool) bool {
+	if status >= 200 && status < 300 {
+		return true
+	}
+	switch status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+		return true
+	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		return allowNotFound
+	default:
+		return false
+	}
+}
+
+func probeSmokeEndpoint(ctx context.Context, client *http.Client, method, targetURL string, body []byte, timeout time.Duration) (int, error) {
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && timeout > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	var reader io.Reader
+	if len(body) > 0 {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, method, targetURL, reader)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("UCP-Agent", `profile="`+AgentProfileURL+`"`)
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+	} else {
+		req.Header.Set("Accept", "application/json")
+	}
+
+	resp, err := client.Do(req) // #nosec G107,G704 -- URL validated via discovery bindings and client hardened by BuildSafeHTTPClientWithOptions
+	if err != nil {
+		return 0, sanitizeHTTPClientError(err)
+	}
+	defer func() {
+		_, _ = io.CopyN(io.Discard, resp.Body, 4096)
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return resp.StatusCode, fmt.Errorf("%w: HTTP %d", discovery.ErrRedirectBlocked, resp.StatusCode)
+	}
+	return resp.StatusCode, nil
 }
 
 func fetchPublicWellKnown(ctx context.Context, client *http.Client, targetURL string, timeout time.Duration) ([]byte, int, error) {

@@ -59,7 +59,7 @@ Run "ucp mtls <subcommand> --help" for subcommand flags.
 }
 
 func runMTLSVerify(args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ucp mtls verify", stderr, func(w io.Writer) {
+	usage := func(w io.Writer) {
 		_, _ = fmt.Fprint(w, `Usage:
   ucp mtls verify --cert <path> [--json]
 
@@ -70,12 +70,13 @@ Flags:
   --cert <path>  Path to PEM-encoded X.509 certificate [required]
   --json         Emit structured JSON output
 `)
-	})
+	}
+	fs := newFlagSet("ucp mtls verify")
 
 	certPath := fs.String("cert", "", "Path to PEM certificate file")
 	jsonOut := fs.Bool("json", false, "Emit structured JSON output")
 
-	if code, done := parseFlags(fs, args); done {
+	if code, done := parseFlags(fs, args, stdout, stderr, usage); done {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -147,9 +148,9 @@ Flags:
 }
 
 func runMTLSNGINX(args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ucp mtls nginx", stderr, func(w io.Writer) {
+	usage := func(w io.Writer) {
 		_, _ = fmt.Fprint(w, `Usage:
-  ucp mtls nginx --domain <fqdn> --cert <path> --key <path> --root-ca <path> --upstream <url> [--rest-path /ucp/] [--port 443] [--out <path|->] [--force]
+  ucp mtls nginx --domain <fqdn> --cert <path> --key <path> --root-ca <path> --upstream <url> [--rest-path /ucp/v1] [--mcp-path /mcp] [--port 443] [--out <path|->] [--force]
 
 Generate an NGINX TLS 1.3 reverse-proxy configuration that keeps /.well-known/
 publicly accessible without client certificates while requiring verified Google
@@ -161,24 +162,27 @@ Flags:
   --key <path>        Server TLS private key path [required]
   --root-ca <path>    Google UCP Root CA bundle path [required]
   --upstream <url>    Local backend upstream URL (e.g. "http://127.0.0.1:8080") [required]
-  --rest-path <path>  Protected UCP API path prefix (default "/ucp/")
+  --rest-path <path>  Protected UCP REST API path prefix (default "/ucp/v1")
+  --mcp-path <path>   Optional protected UCP MCP endpoint path (e.g. "/mcp")
   --port <port>       HTTPS listen port (default 443)
   --out <path|->      Output file path or "-" for stdout (default "-")
   --force             Overwrite existing output file
 `)
-	})
+	}
+	fs := newFlagSet("ucp mtls nginx")
 
 	domain := fs.String("domain", "", "Public merchant hostname")
 	certPath := fs.String("cert", "", "Server TLS certificate path")
 	keyPath := fs.String("key", "", "Server TLS private key path")
 	rootCA := fs.String("root-ca", "", "Google UCP Root CA bundle path")
 	upstream := fs.String("upstream", "", "Local upstream backend URL")
-	restPath := fs.String("rest-path", "/ucp/", "Protected UCP API path prefix")
+	restPath := fs.String("rest-path", "/ucp/v1", "Protected UCP REST API path prefix")
+	mcpPath := fs.String("mcp-path", "", "Optional protected UCP MCP endpoint path")
 	port := fs.Int("port", 443, "HTTPS listen port")
 	outPath := fs.String("out", "-", "Output file path or \"-\" for stdout")
 	force := fs.Bool("force", false, "Overwrite existing output file")
 
-	if code, done := parseFlags(fs, args); done {
+	if code, done := parseFlags(fs, args, stdout, stderr, usage); done {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -215,6 +219,7 @@ Flags:
 		ClientCAPath: strings.TrimSpace(*rootCA),
 		UpstreamURL:  strings.TrimSpace(*upstream),
 		UCPBasePath:  strings.TrimSpace(*restPath),
+		MCPPath:      strings.TrimSpace(*mcpPath),
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "ucp mtls nginx: %v\n", err)

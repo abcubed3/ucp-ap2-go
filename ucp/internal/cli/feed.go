@@ -18,8 +18,8 @@ import (
 type feedJSONRow struct {
 	ID                  string `json:"id"`
 	MerchantItemID      string `json:"merchant_item_id,omitempty"`
-	CheckoutEligibility bool   `json:"checkout_eligibility"`
-	CartEligibility     bool   `json:"cart_eligibility"`
+	CheckoutEligibility *bool  `json:"checkout_eligibility"`
+	CartEligibility     *bool  `json:"cart_eligibility"`
 }
 
 type feedValidateOutput struct {
@@ -66,7 +66,7 @@ Run "ucp feed <subcommand> --help" for subcommand flags.
 }
 
 func runFeedGenerate(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ucp feed generate", stderr, func(w io.Writer) {
+	usage := func(w io.Writer) {
 		_, _ = fmt.Fprint(w, `Usage:
   ucp feed generate --in <csv|json|-> [--out <tsv|->] [--force]
   ucp feed generate --items <id:checkout:cart,...> [--out <tsv|->] [--force]
@@ -81,14 +81,15 @@ Flags:
   --out <path|->   Output TSV path or "-" for stdout (default "-")
   --force          Overwrite existing output file
 `)
-	})
+	}
+	fs := newFlagSet("ucp feed generate")
 
 	inPath := fs.String("in", "", "Input CSV or JSON file (or \"-\" for stdin)")
 	itemsFlag := fs.String("items", "", "Comma-separated id:checkout:cart items")
 	outPath := fs.String("out", "-", "Output TSV path or \"-\" for stdout")
 	force := fs.Bool("force", false, "Overwrite existing output file")
 
-	if code, done := parseFlags(fs, args); done {
+	if code, done := parseFlags(fs, args, stdout, stderr, usage); done {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -141,7 +142,7 @@ Flags:
 }
 
 func runFeedValidate(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ucp feed validate", stderr, func(w io.Writer) {
+	usage := func(w io.Writer) {
 		_, _ = fmt.Fprint(w, `Usage:
   ucp feed validate --in <tsv|-> [--json]
 
@@ -152,12 +153,13 @@ Flags:
   --in <path|->  Input TSV file path or "-" for stdin [required]
   --json         Emit structured JSON output
 `)
-	})
+	}
+	fs := newFlagSet("ucp feed validate")
 
 	inPath := fs.String("in", "", "Input TSV file path or \"-\" for stdin")
 	jsonOut := fs.Bool("json", false, "Emit structured JSON output")
 
-	if code, done := parseFlags(fs, args); done {
+	if code, done := parseFlags(fs, args, stdout, stderr, usage); done {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -268,7 +270,7 @@ func loadFeedRowsFromInput(path string, stdin io.Reader) ([]google.FeedEligibili
 	if err != nil {
 		return nil, err
 	}
-	trimmed := bytes.TrimSpace(raw)
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}))
 	if len(trimmed) == 0 {
 		return nil, errors.New("input file is empty")
 	}
@@ -281,17 +283,29 @@ func loadFeedRowsFromInput(path string, stdin io.Reader) ([]google.FeedEligibili
 }
 
 func parseFeedJSON(raw []byte) ([]google.FeedEligibilityRow, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
 	var items []feedJSONRow
-	if err := json.Unmarshal(raw, &items); err != nil {
+	if err := dec.Decode(&items); err != nil {
 		return nil, fmt.Errorf("parsing JSON feed rows: %w", err)
 	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, errors.New("parsing JSON feed rows: unexpected trailing content")
+	}
 	rows := make([]google.FeedEligibilityRow, 0, len(items))
-	for _, it := range items {
+	for i, it := range items {
+		if it.CheckoutEligibility == nil {
+			return nil, fmt.Errorf("JSON row %d: missing required boolean field \"checkout_eligibility\"", i+1)
+		}
+		if it.CartEligibility == nil {
+			return nil, fmt.Errorf("JSON row %d: missing required boolean field \"cart_eligibility\"", i+1)
+		}
 		rows = append(rows, google.FeedEligibilityRow{
 			ID:                  it.ID,
 			MerchantItemID:      it.MerchantItemID,
-			CheckoutEligibility: it.CheckoutEligibility,
-			CartEligibility:     it.CartEligibility,
+			CheckoutEligibility: *it.CheckoutEligibility,
+			CartEligibility:     *it.CartEligibility,
 		})
 	}
 	return rows, nil

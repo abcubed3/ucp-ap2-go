@@ -597,8 +597,19 @@ func (s *mcpServer) verifyRequest(r *http.Request, requireDigest bool) (*signing
 			return nil, ctx, err
 		}
 	}
-	res, err := transport.VerifyInboundHTTPRequestWithTelemetry(r, &opts, agentProf, transport.TransportMCP, "", s.wrapper.TelemetryHook())
+	res, err := transport.VerifyInboundHTTPRequest(r, &opts, agentProf)
+	if err != nil && errors.Is(err, signing.ErrKeyNotFound) && opts.Resolver == nil && opts.PublicKey == nil && agentURL != "" {
+		if refreshed, didRefresh, refreshErr := s.wrapper.RefreshAgentProfile(ctx, agentURL); refreshErr == nil && didRefresh && refreshed != nil {
+			agentProf = refreshed
+			res, err = transport.VerifyInboundHTTPRequest(r, &opts, agentProf)
+		}
+	}
 	if err != nil {
+		telemetry.RecordSignatureReject(ctx, s.wrapper.TelemetryHook(), telemetry.SignatureRejectEvent{
+			Transport:  string(transport.TransportMCP),
+			ReasonCode: signing.ErrorCode(err),
+			Err:        err,
+		})
 		return nil, ctx, err
 	}
 	var keyID string

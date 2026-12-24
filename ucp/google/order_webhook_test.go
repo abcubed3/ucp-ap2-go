@@ -149,7 +149,7 @@ func TestValidateOrderWebhook(t *testing.T) {
 		"checkout_id:required",
 		"line_items[0].status:status_mismatch",
 		"fulfillment.expectations[0].description:max_length",
-		"fulfillment.events[0].type:invalid_sequence",
+		"fulfillment.events[0].occurred_at:invalid_sequence",
 		"fulfillment.events[1].tracking_number:required",
 		"fulfillment.events[1].tracking_url:invalid_url",
 		"adjustments[0].type:invalid_enum",
@@ -472,5 +472,117 @@ func TestOrderWebhookClientNeverLeaksQueryAPIKeyOrLargeErrorBody(t *testing.T) {
 	}
 	if len(whErr.Body) > maxOrderWebhookErrBodyBytes {
 		t.Fatalf("error body length = %d, want <= %d", len(whErr.Body), maxOrderWebhookErrBodyBytes)
+	}
+}
+
+func TestOrderWebhookStrictRulesAndRetryEdges(t *testing.T) {
+	// 1. Omitted line-item status and "removed" with total=0 are valid.
+	ord := validTestOrder()
+	ord.LineItems[0].Status = ""
+	ord.LineItems = append(ord.LineItems, schema.OrderLineItem{
+		ID:       "li_removed",
+		Item:     schema.ItemRef{ID: "sku_rem", Title: "Removed Item", Price: 0},
+		Quantity: schema.OrderLineItemQuantity{Total: 0, Fulfilled: 0},
+		Status:   "removed",
+	})
+	if issues := ValidateOrderWebhook(ord); len(issues) != 0 {
+		t.Fatalf("expected omitted & removed line-item statuses valid, got %v", issues)
+	}
+
+	// 2. Missing status/currency/totals, duplicate line item IDs, invalid timestamps, bad adjustment fields.
+	bad := &schema.Order{
+		ID:         "ord_strict",
+		CheckoutID: "chk_1",
+		Status:     "bogus",
+		Currency:   "us",
+		LineItems: []schema.OrderLineItem{
+			{ID: "li_1", Item: schema.ItemRef{ID: "s1", Title: "A", Price: 100}, Quantity: schema.OrderLineItemQuantity{Total: 1}},
+			{ID: "li_1", Item: schema.ItemRef{ID: "s2", Title: "B", Price: 100}, Quantity: schema.OrderLineItemQuantity{Total: 1}},
+		},
+		Totals: []schema.Total{{Type: "subtotal", Amount: 200}},
+		Fulfillment: &schema.OrderFulfillment{
+			Options: []schema.FulfillmentOption{{ID: "o1", Title: "Ship", Description: strings.Repeat("d", 201)}},
+			Events: []schema.FulfillmentEvent{
+				{ID: "e1", Type: schema.FulfillmentEventShipped, TrackingNumber: "T1", TrackingURL: "https://track.example/1", OccurredAt: "not-a-time", LineItems: []schema.OrderLineItemRef{{ID: "li_1", Quantity: 1}}},
+			},
+		},
+		Adjustments: []schema.OrderAdjustment{
+			{ID: "", Type: "refund", Status: "weird", OccurredAt: ""},
+		},
+	}
+	issues := ValidateOrderWebhook(bad)
+	seen := make(map[string]bool)
+	for _, iss := range issues {
+		seen[iss.Field+":"+iss.Code] = true
+	}
+	for _, want := range []string{
+		"status:invalid_enum",
+		"currency:invalid_format",
+		"totals:missing_total",
+		"line_items[1].id:duplicate_id",
+		"fulfillment.options[0].description:max_length",
+		"fulfillment.events[0].occurred_at:invalid_format",
+		"adjustments[0].id:required",
+		"adjustments[0].status:invalid_enum",
+		"adjustments[0].occurred_at:required",
+	} {
+		if !seen[want] {
+			t.Errorf("missing expected issue %q in %v", want, issues)
+		}
+	}
+
+	// 3. ApplyTaxInclusiveTotals edge cases.
+	if got := ApplyTaxInclusiveTotals(nil); got != nil {
+		t.Fatalf("expected nil for nil totals, got %v", got)
+	}
+	noSub := ApplyTaxInclusiveTotals([]schema.Total{{Type: "tax", Amount: 100}, {Type: "total", Amount: 1100}})
+	if len(noSub) != 2 || noSub[0].Type != "subtotal" || noSub[0].Amount != 100 || !strings.Contains(noSub[0].DisplayText, "including taxes") || noSub[1].Type != "total" {
+		t.Fatalf("unexpected ApplyTaxInclusiveTotals(no subtotal): %+v", noSub)
+	}
+
+	// 4. Exhausted 5xx retries return ErrOrderWebhookFailed (with Retry-After respected), and 3xx returns ErrRedirectBlocked.
+	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	var attempts503 int
+	c503, err := NewOrderWebhookClient(OrderWebhookConfig{
+		PartnerID:            "p1",
+		APIKey:               "k",
+		KeyID:                "k1",
+		PrivateKey:           priv,
+		MaxAttempts:          2,
+		BackoffSchedule:      []time.Duration{0},
+		AllowPrivateNetworks: true,
+		HTTPClient: handlerHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts503++
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		})),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c503.SendOrder(t.Context(), validTestOrder(), "evt-503"); !errors.Is(err, ErrOrderWebhookFailed) {
+		t.Fatalf("expected ErrOrderWebhookFailed, got %v", err)
+	}
+	if attempts503 != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts503)
+	}
+
+	c302, err := NewOrderWebhookClient(OrderWebhookConfig{
+		PartnerID:            "p1",
+		APIKey:               "k",
+		KeyID:                "k1",
+		PrivateKey:           priv,
+		MaxAttempts:          2,
+		BackoffSchedule:      []time.Duration{0},
+		AllowPrivateNetworks: true,
+		HTTPClient: handlerHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://evil.example/hook", http.StatusFound)
+		})),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c302.SendOrder(t.Context(), validTestOrder(), "evt-302"); err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("expected redirect error, got %v", err)
 	}
 }

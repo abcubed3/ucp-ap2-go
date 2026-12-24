@@ -87,14 +87,28 @@ func TestBuildAndMarshalProfileVersions(t *testing.T) {
 		if !ok || ucpBlock["version"] != ver {
 			t.Fatalf("MarshalProfile(%s) ucp.version = %v", ver, ucpBlock["version"])
 		}
-		if ver == Version20260123 || ver == Version20260111 {
+		switch ver {
+		case Version20260111:
 			if _, hasSigningKeys := doc["signing_keys"]; !hasSigningKeys {
 				t.Errorf("MarshalProfile(%s): expected top-level signing_keys", ver)
 			}
 			if _, isArr := ucpBlock["capabilities"].([]any); !isArr {
 				t.Errorf("MarshalProfile(%s): expected array capabilities", ver)
 			}
-		} else {
+		case Version20260123:
+			if _, hasSigningKeys := doc["signing_keys"]; !hasSigningKeys {
+				t.Errorf("MarshalProfile(%s): expected top-level signing_keys", ver)
+			}
+			if _, hasKeys := doc["keys"]; !hasKeys {
+				t.Errorf("MarshalProfile(%s): expected top-level keys retained alongside signing_keys", ver)
+			}
+			if _, isMap := ucpBlock["capabilities"].(map[string]any); !isMap {
+				t.Errorf("MarshalProfile(%s): expected map capabilities", ver)
+			}
+			if _, isMap := ucpBlock["payment_handlers"].(map[string]any); !isMap {
+				t.Errorf("MarshalProfile(%s): expected map payment_handlers", ver)
+			}
+		default:
 			if _, hasKeys := doc["keys"]; !hasKeys {
 				t.Errorf("MarshalProfile(%s): expected top-level keys", ver)
 			}
@@ -414,7 +428,7 @@ func TestMerchantServerMCPMounted(t *testing.T) {
 	}
 
 	// MCP endpoint protected by API key.
-	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "http://127.0.0.1:8080/mcp", bytes.NewReader([]byte(`{}`)))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:8080/mcp", bytes.NewReader([]byte(`{}`)))
 	rec := httptest.NewRecorder()
 	ms.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
@@ -605,5 +619,233 @@ func TestMerchantMuxLegacy20260408NegotiationAndAP2GooglePay(t *testing.T) {
 	}
 	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(&priv.PublicKey, rawAP2Bytes); err != nil {
 		t.Fatalf("VerifyMerchantAuthorizationRaw failed after GooglePay injection: %v", err)
+	}
+}
+
+func TestMerchantMuxRealAgentFetcherKeyRotationAnd20260123(t *testing.T) {
+	merchantPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentPriv1, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentPriv2, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwk1, err := signing.ECDSAPublicKeyToJWK("agent-k1", &agentPriv1.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwk2, err := signing.ECDSAPublicKeyToJWK("agent-k2", &agentPriv2.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		servedKeys = []schema.SigningKey{jwk1}
+		fetchCount int
+	)
+	agentSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetchCount++
+		prof := map[string]any{
+			"ucp": map[string]any{
+				"version":  Version20260123,
+				"services": map[string]any{},
+				"capabilities": map[string]any{
+					schema.CapabilityCheckoutID: []map[string]any{
+						{"version": Version20260123, "spec": "https://ucp.dev/2026-01-23/specification/checkout", "schema": "https://ucp.dev/2026-01-23/schemas/shopping/checkout.json"},
+					},
+				},
+				"payment_handlers": map[string]any{},
+			},
+			"signing_keys": servedKeys,
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "max-age=3600")
+		_ = json.NewEncoder(w).Encode(prof)
+	}))
+	defer agentSrv.Close()
+
+	sharedStore := transport.NewMemoryCheckoutSessionStore(64, 0, nil)
+	refMerchant := ucpcheck.NewMerchant("http://127.0.0.1:8080", nil)
+	ms, err := NewMerchantMux(MerchantConfig{
+		BaseURL:               "http://127.0.0.1:8080",
+		Mode:                  ModeNativeCheckout,
+		Version:               Version20260825,
+		RESTBasePath:          "/",
+		Handlers:              transport.Handlers{Checkout: refMerchant},
+		GooglePay:             testGooglePayHandler(GooglePayEnvTest),
+		SigningKeyID:          "m-k1",
+		SigningKey:            merchantPriv,
+		SignResponses:         true,
+		RequireSignatures:     true,
+		CheckoutSessionStore:  sharedStore,
+		AllowInsecureLoopback: true,
+		OAuthMetadata: &identity.AuthorizationServerMetadata{
+			Issuer:                "http://127.0.0.1:8080/oauth",
+			AuthorizationEndpoint: "http://127.0.0.1:8080/oauth/authorize",
+			TokenEndpoint:         "http://127.0.0.1:8080/oauth/token",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMerchantMux: %v", err)
+	}
+
+	// HEAD /.well-known/ucp works publicly.
+	headReq := httptest.NewRequestWithContext(t.Context(), http.MethodHead, "http://127.0.0.1:8080/.well-known/ucp", nil)
+	headRec := httptest.NewRecorder()
+	ms.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK {
+		t.Fatalf("HEAD /.well-known/ucp status = %d, want 200", headRec.Code)
+	}
+
+	// OAuth metadata mounted at RFC 8414 issuer-path URL.
+	oauthReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080/.well-known/oauth-authorization-server/oauth", nil)
+	oauthRec := httptest.NewRecorder()
+	ms.ServeHTTP(oauthRec, oauthReq)
+	if oauthRec.Code != http.StatusOK {
+		t.Fatalf("GET issuer-path OAuth metadata status = %d, want 200", oauthRec.Code)
+	}
+
+	merchantSrv := httptest.NewServer(ms)
+	defer merchantSrv.Close()
+	client := &http.Client{}
+
+	makeSignedPost := func(kid string, key *ecdsa.PrivateKey) *http.Request {
+		body := []byte(`{"currency":"USD","line_items":[{"item":{"id":"sku_espresso"},"quantity":1}]}`)
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, merchantSrv.URL+"/checkout-sessions", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("UCP-Agent", `profile="`+agentSrv.URL+`"`)
+		if err := signing.SignRequest(req, signing.SignOptions{KeyID: kid, PrivateKey: key}); err != nil {
+			t.Fatalf("SignRequest(%s): %v", kid, err)
+		}
+		return req
+	}
+
+	// 1. Signed 2026-01-23 request succeeds using real NewGoogleAgentFetcher + legacy codec.
+	resp1, err := client.Do(makeSignedPost("agent-k1", agentPriv1))
+	if err != nil {
+		t.Fatalf("POST k1: %v", err)
+	}
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusCreated {
+		t.Fatalf("POST k1 status = %d, want 201", resp1.StatusCode)
+	}
+	if resp1.Header.Get("Signature") == "" || resp1.Header.Get("Signature-Input") == "" {
+		t.Fatal("expected RFC 9421 response signature headers when SignResponses is true")
+	}
+	if fetchCount != 1 {
+		t.Fatalf("expected 1 agent profile fetch, got %d", fetchCount)
+	}
+
+	// 2. Rotate key to agent-k2 while cached profile still has only agent-k1:
+	//    rest middleware automatically refreshes on ErrKeyNotFound and verifies k2!
+	servedKeys = []schema.SigningKey{jwk1, jwk2}
+	resp2, err := client.Do(makeSignedPost("agent-k2", agentPriv2))
+	if err != nil {
+		t.Fatalf("POST k2: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusCreated {
+		t.Fatalf("POST k2 after key rotation status = %d, want 201", resp2.StatusCode)
+	}
+	if fetchCount != 2 {
+		t.Fatalf("expected automatic refresh fetch (count=2), got %d", fetchCount)
+	}
+
+	// 3. Unknown key k3 within cooldown window does NOT trigger a third fetch.
+	agentPriv3, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	resp3, err := client.Do(makeSignedPost("agent-k3", agentPriv3))
+	if err != nil {
+		t.Fatalf("POST k3: %v", err)
+	}
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("POST unknown k3 status = %d, want 401", resp3.StatusCode)
+	}
+	if fetchCount != 2 {
+		t.Fatalf("expected cooldown to block extra refresh (count=2), got %d", fetchCount)
+	}
+}
+
+func TestValidateProfileAndSmokeHardening(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwk, _ := signing.ECDSAPublicKeyToJWK("dup-k1", &priv.PublicKey)
+
+	// Duplicate kid & unsupported alg rejected by checkSigningKeys.
+	badAlgJWK := jwk
+	badAlgJWK.Kid = "rs-k1"
+	badAlgJWK.Alg = "RS256"
+	prof, err := BuildProfile(MerchantConfig{
+		BaseURL:     "https://shop.example.com",
+		Mode:        ModeNativeCheckout,
+		Version:     Version20260825,
+		Handlers:    transport.Handlers{Checkout: ucpcheck.NewMerchant("https://shop.example.com", nil)},
+		GooglePay:   testGooglePayHandler(GooglePayEnvProduction),
+		SigningKeys: []schema.SigningKey{jwk, jwk, badAlgJWK},
+	})
+	if err != nil {
+		t.Fatalf("BuildProfile: %v", err)
+	}
+	rep := ValidateProfile(prof, WithValidateMode(ModeNativeCheckout))
+	if rep.OK() {
+		t.Fatal("expected signing_keys failure for duplicate kid and RS256 alg")
+	}
+
+	// Down-level 2026-04-08 profile with missing required schema fields is rejected.
+	invalidDownLevel := []byte(`{"ucp":{"version":"2026-04-08","services":{"dev.ucp.shopping":"not-an-array"}}}`)
+	if r := ValidateProfileJSON(invalidDownLevel); r.OK() {
+		t.Fatal("expected invalid 2026-04-08 profile schema validation failure")
+	}
+
+	// Live --smoke on 2026-04-08 actually probes REST endpoint and fails on 503.
+	rawProfile := []byte(`{
+		"ucp": {
+			"version": "2026-04-08",
+			"services": {
+				"dev.ucp.shopping": [
+					{"version":"2026-04-08","transport":"rest","endpoint":"http://127.0.0.1:0/ucp/v1","spec":"https://ucp.dev/2026-04-08/services/shopping/openapi.json"}
+				]
+			},
+			"capabilities": {
+				"dev.ucp.shopping.checkout": [{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/checkout"}],
+				"dev.ucp.shopping.order": [{"version":"2026-04-08","spec":"https://ucp.dev/2026-04-08/specification/order"}]
+			},
+			"payment_handlers": {}
+		},
+		"keys": []
+	}`)
+	var probed bool
+	srv503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == discovery.WellKnownPath {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(bytes.ReplaceAll(rawProfile, []byte("http://127.0.0.1:0"), []byte("http://"+r.Host)))
+			return
+		}
+		probed = true
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv503.Close()
+	smokeRep, err := ValidateEndpoint(t.Context(), srv503.URL, WithValidateAllowInsecureLoopback(true), WithSmokeTest(true))
+	if err != nil {
+		t.Fatalf("ValidateEndpoint: %v", err)
+	}
+	if !probed {
+		t.Fatal("expected ValidateEndpoint --smoke on 2026-04-08 to actually probe REST endpoint")
+	}
+	var sawSmokeFail bool
+	for _, c := range smokeRep.Checks {
+		if c.Name == "live_smoke" && c.Severity == SeverityFail {
+			sawSmokeFail = true
+		}
+	}
+	if !sawSmokeFail {
+		t.Fatalf("expected live_smoke FAIL on 503, got %+v", smokeRep.Checks)
 	}
 }

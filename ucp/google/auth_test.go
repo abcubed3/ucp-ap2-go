@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -15,6 +16,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 )
 
 func generateTestRootCAPEM(t *testing.T) ([]byte, *x509.Certificate) {
@@ -185,6 +189,17 @@ func TestGenerateNGINXMTLSConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateNGINXMTLSConfig: %v", err)
 	}
+	cfg.MCPPath = "/mcp"
+	outWithMCP, err := GenerateNGINXMTLSConfig(cfg)
+	if err != nil {
+		t.Fatalf("GenerateNGINXMTLSConfig(MCP): %v", err)
+	}
+	for _, want := range []string{"location = /mcp {", "proxy_http_version 1.1;", "proxy_buffering off;", "if ($ssl_client_verify != SUCCESS)"} {
+		if !strings.Contains(outWithMCP, want) {
+			t.Errorf("NGINX MCP config missing %q:\n%s", want, outWithMCP)
+		}
+	}
+	cfg.MCPPath = ""
 	for _, want := range []string{
 		"listen 443 ssl http2;",
 		"server_name shop.example.com;",
@@ -216,6 +231,8 @@ func TestGenerateNGINXMTLSConfig(t *testing.T) {
 		{"userinfo in upstream", func(c *NGINXMTLSConfig) { c.UpstreamURL = "http://admin:pass@127.0.0.1:8080" }},
 		{"bad port", func(c *NGINXMTLSConfig) { c.ListenPort = 70000 }},
 		{"traversal in ucp base path", func(c *NGINXMTLSConfig) { c.UCPBasePath = "/ucp/../admin" }},
+		{"traversal in mcp path", func(c *NGINXMTLSConfig) { c.MCPPath = "/mcp/../admin" }},
+		{"semicolon in mcp path", func(c *NGINXMTLSConfig) { c.MCPPath = "/mcp;return 200" }},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -229,8 +246,103 @@ func TestGenerateNGINXMTLSConfig(t *testing.T) {
 }
 
 func TestNewGoogleAgentFetcher(t *testing.T) {
-	f := NewGoogleAgentFetcher()
-	if f == nil {
-		t.Fatal("NewGoogleAgentFetcher returned nil")
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwk, err := signing.ECDSAPublicKeyToJWK("g-k1", &priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/2026-04-08":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ucp": map[string]any{
+					"version":          Version20260408,
+					"services":         map[string]any{},
+					"capabilities":     map[string]any{},
+					"payment_handlers": map[string]any{},
+				},
+				"signing_keys": []any{jwk},
+			})
+		case "/2026-01-23":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ucp": map[string]any{
+					"version":          Version20260123,
+					"services":         map[string]any{},
+					"capabilities":     map[string]any{},
+					"payment_handlers": map[string]any{},
+				},
+				"signing_keys": []any{jwk},
+			})
+		case "/redirect":
+			http.Redirect(w, r, srvURL+"/2026-04-08", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	f := NewGoogleAgentFetcher(discovery.WithAllowInsecureLoopback(true))
+	for _, p := range []string{"/2026-04-08", "/2026-01-23"} {
+		prof, err := f.FetchProfileURL(t.Context(), srv.URL+p)
+		if err != nil {
+			t.Fatalf("FetchProfileURL(%s): %v", p, err)
+		}
+		if len(prof.Keys) != 1 || prof.Keys[0].Kid != "g-k1" {
+			t.Fatalf("unexpected keys for %s: %+v", p, prof.Keys)
+		}
+	}
+	if _, err := f.FetchProfileURL(t.Context(), srv.URL+"/redirect"); !errors.Is(err, discovery.ErrRedirectBlocked) {
+		t.Fatalf("expected ErrRedirectBlocked, got %v", err)
+	}
+
+	// Default fetcher (no loopback opt-in) blocks loopback SSRF.
+	strictFetcher := NewGoogleAgentFetcher()
+	if _, err := strictFetcher.FetchProfileURL(t.Context(), srv.URL+"/2026-04-08"); err == nil {
+		t.Fatal("expected strict NewGoogleAgentFetcher to reject plain HTTP loopback URL")
+	}
+}
+
+func TestRequireMTLSMiddleware(t *testing.T) {
+	handler := RequireMTLSMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Public /.well-known/ucp passes without TLS client cert.
+	wkReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://shop.example.com/.well-known/ucp", nil)
+	wkRec := httptest.NewRecorder()
+	handler.ServeHTTP(wkRec, wkReq)
+	if wkRec.Code != http.StatusOK {
+		t.Fatalf("/.well-known/ucp status = %d, want 200", wkRec.Code)
+	}
+
+	// API route without verified chain is rejected with 403.
+	apiReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://shop.example.com/ucp/v1/checkout-sessions", nil)
+	apiRec := httptest.NewRecorder()
+	handler.ServeHTTP(apiRec, apiReq)
+	if apiRec.Code != http.StatusForbidden {
+		t.Fatalf("API without client cert status = %d, want 403", apiRec.Code)
+	}
+
+	// Traversal path cannot bypass mTLS requirement.
+	travReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://shop.example.com/.well-known/../ucp/v1/checkout-sessions", nil)
+	travRec := httptest.NewRecorder()
+	handler.ServeHTTP(travRec, travReq)
+	if travRec.Code != http.StatusForbidden {
+		t.Fatalf("traversal path status = %d, want 403", travRec.Code)
+	}
+
+	// API route with verified chain succeeds.
+	okReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://shop.example.com/ucp/v1/checkout-sessions", nil)
+	okReq.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{&x509.Certificate{}}}}
+	okRec := httptest.NewRecorder()
+	handler.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("API with verified client cert status = %d, want 200", okRec.Code)
 	}
 }

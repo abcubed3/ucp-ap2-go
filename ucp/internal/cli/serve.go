@@ -25,7 +25,7 @@ import (
 const envMerchantAPIKey = "UCP_API_KEY" // #nosec G101 -- environment variable name, not a secret
 
 func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ucp serve", stderr, func(w io.Writer) {
+	usage := func(w io.Writer) {
 		_, _ = fmt.Fprint(w, `Usage:
   ucp serve [flags]
 
@@ -48,7 +48,8 @@ Flags:
   --key <path>                     Optional ECDSA P-256 private key PEM (auto-generates ephemeral key if omitted)
   --kid <id>                       Signing key ID (default "local-dev-key-1")
 `)
-	})
+	}
+	fs := newFlagSet("ucp serve")
 
 	addr := fs.String("addr", "127.0.0.1:8080", "Listen address")
 	baseURLFlag := fs.String("base-url", "", "Public base URL (defaults to http://<addr>)")
@@ -64,7 +65,7 @@ Flags:
 	keyPath := fs.String("key", "", "Optional ECDSA P-256 private key PEM file")
 	kidFlag := fs.String("kid", "local-dev-key-1", "Signing key ID")
 
-	if code, done := parseFlags(fs, args); done {
+	if code, done := parseFlags(fs, args, stdout, stderr, usage); done {
 		return code
 	}
 	if fs.NArg() > 0 {

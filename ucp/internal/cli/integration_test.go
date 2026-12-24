@@ -231,12 +231,81 @@ func TestWebhookValidateDryRunAndLiveSignedSend(t *testing.T) {
 	}
 
 	mu.Lock()
-	defer mu.Unlock()
 	if verifyErr != nil {
+		mu.Unlock()
 		t.Fatalf("server RFC 9421 signature verification failed: %v", verifyErr)
 	}
 	if verifiedKid != "wh-key-1" || gotAPIKey != secretAPIKey || gotEventID != "evt-live-1" {
+		mu.Unlock()
 		t.Fatalf("unexpected server observations: kid=%q apiKeyMatch=%v eventID=%q", verifiedKid, gotAPIKey == secretAPIKey, gotEventID)
+	}
+	mu.Unlock()
+
+	// 5. Live --use-query-key verifying RFC 9421 @query component + 400 error redaction.
+	var (
+		qVerifyErr error
+		gotQueryKey string
+		force400    bool
+	)
+	qts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		gotQueryKey = r.URL.Query().Get("key")
+		_, qVerifyErr = signing.VerifyRequest(r, signing.VerifyOptions{
+			PublicKey:            pubKey,
+			RequireContentDigest: true,
+			RequiredComponents:   []string{"@method", "@authority", "@path", "@query", "content-digest"},
+		})
+		if force400 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"bad order"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"accepted"}`))
+	}))
+	defer qts.Close()
+
+	code, stdout, stderr = runCLI(t, []string{
+		"webhook", "send",
+		"--endpoint", qts.URL + "/v1/webhooks/partners/p1/events/order",
+		"--allow-insecure-loopback",
+		"--use-query-key",
+		"--key", keyPath,
+		"--kid", "wh-key-1",
+		"--agent-profile", qts.URL + "/.well-known/ucp",
+		"--order", orderPath,
+		"--webhook-id", "evt-query-1",
+		"--json",
+	}, "")
+	if code != cli.ExitOK {
+		t.Fatalf("webhook send --use-query-key exit=%d stderr=%s stdout=%s", code, stderr, stdout)
+	}
+	if strings.Contains(stdout, secretAPIKey) || strings.Contains(stderr, secretAPIKey) {
+		t.Fatalf("RAW API KEY LEAKED in --use-query-key output!")
+	}
+	mu.Lock()
+	if qVerifyErr != nil || gotQueryKey != secretAPIKey {
+		t.Fatalf("query-key verify failed: err=%v keyMatch=%v", qVerifyErr, gotQueryKey == secretAPIKey)
+	}
+	force400 = true
+	mu.Unlock()
+
+	code, stdout, stderr = runCLI(t, []string{
+		"webhook", "send",
+		"--endpoint", qts.URL + "/v1/webhooks/partners/p1/events/order",
+		"--allow-insecure-loopback",
+		"--use-query-key",
+		"--key", keyPath,
+		"--kid", "wh-key-1",
+		"--order", orderPath,
+		"--webhook-id", "evt-query-400",
+	}, "")
+	if code != cli.ExitError {
+		t.Fatalf("expected ExitError on 400 webhook rejection, got %d", code)
+	}
+	if strings.Contains(stdout, secretAPIKey) || strings.Contains(stderr, secretAPIKey) {
+		t.Fatalf("RAW API KEY LEAKED in 400 error output: stdout=%s stderr=%s", stdout, stderr)
 	}
 }
 
@@ -348,6 +417,22 @@ func TestServeAndValidateEndpointSmokeE2E(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		cancel()
 		t.Fatalf("unauthenticated REST status = %d, want 401", resp.StatusCode)
+	}
+
+	// Authenticated MCP tools/list request succeeds with X-API-Key.
+	mcpReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpReq.Header.Set("Accept", "application/json, text/event-stream")
+	mcpReq.Header.Set("X-API-Key", "dev-sandbox-secret")
+	mcpResp, err := httpClient.Do(mcpReq)
+	if err != nil {
+		cancel()
+		t.Fatalf("POST /mcp (auth): %v", err)
+	}
+	_ = mcpResp.Body.Close()
+	if mcpResp.StatusCode != http.StatusOK {
+		cancel()
+		t.Fatalf("authenticated MCP status = %d, want 200", mcpResp.StatusCode)
 	}
 
 	// Trigger graceful shutdown via ctx cancel and assert exit 0.

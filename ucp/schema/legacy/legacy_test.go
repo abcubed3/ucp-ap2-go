@@ -594,3 +594,33 @@ func TestGoogleFulfillmentDestinationsAndAddressNormalization(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyMessagesContentTranslation(t *testing.T) {
+	codecs := []schema.RawVersionCodec{
+		legacy.Codec20260408{},
+		legacy.Codec20260123{},
+		legacy.Codec20260111{},
+	}
+	canonical := []byte(`{"id":"chk_1","status":"incomplete","messages":[{"type":"error","code":"out_of_stock","severity":"recoverable","message":"Item out of stock"}]}`)
+	legacyWire := []byte(`{"id":"chk_1","status":"incomplete","messages":[{"type":"error","code":"out_of_stock","severity":"recoverable","content":"Item out of stock"}]}`)
+
+	for _, c := range codecs {
+		t.Run(c.Version(), func(t *testing.T) {
+			down, err := c.DownconvertResponseJSON(transport.OpCreateCheckout, canonical)
+			if err != nil {
+				t.Fatalf("DownconvertResponseJSON: %v", err)
+			}
+			if !bytes.Contains(down, []byte(`"content":"Item out of stock"`)) || bytes.Contains(down, []byte(`"message":`)) {
+				t.Fatalf("expected message->content translation, got %s", down)
+			}
+
+			norm, err := c.NormalizeRequestJSON(transport.OpCreateCheckout, legacyWire)
+			if err != nil {
+				t.Fatalf("NormalizeRequestJSON: %v", err)
+			}
+			if !bytes.Contains(norm, []byte(`"message":"Item out of stock"`)) || bytes.Contains(norm, []byte(`"content":`)) {
+				t.Fatalf("expected content->message translation, got %s", norm)
+			}
+		})
+	}
+}

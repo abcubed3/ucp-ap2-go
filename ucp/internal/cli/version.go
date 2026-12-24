@@ -18,7 +18,7 @@ type versionOutput struct {
 }
 
 func runVersion(args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ucp version", stderr, func(w io.Writer) {
+	usage := func(w io.Writer) {
 		_, _ = fmt.Fprint(w, `Usage:
   ucp version [--json]
 
@@ -28,10 +28,11 @@ Google UCP profile versions.
 Flags:
   --json  Emit structured JSON output
 `)
-	})
+	}
+	fs := newFlagSet("ucp version")
 
 	jsonOut := fs.Bool("json", false, "Emit structured JSON output")
-	if code, done := parseFlags(fs, args); done {
+	if code, done := parseFlags(fs, args, stdout, stderr, usage); done {
 		return code
 	}
 	if fs.NArg() > 0 {

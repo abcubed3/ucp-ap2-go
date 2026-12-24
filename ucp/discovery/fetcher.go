@@ -52,6 +52,9 @@ const (
 	DefaultNegativeCacheMaxEntries = 256
 	// DefaultNegativeCacheTTL is the default TTL for cached discovery errors.
 	DefaultNegativeCacheTTL = 15 * time.Second
+	// DefaultRefreshCooldown is the minimum interval between forced profile
+	// refreshes for the same URL (e.g. on unrecognized signing key ID).
+	DefaultRefreshCooldown = 30 * time.Second
 )
 
 var (
@@ -318,6 +321,10 @@ type Fetcher struct {
 
 	inflightMu sync.Mutex
 	inflight   map[string]*inflightFetch
+
+	refreshMu       sync.Mutex
+	lastRefresh     map[string]time.Time
+	refreshCooldown time.Duration
 }
 
 // NewFetcher constructs an SSRF-hardened /.well-known/ucp discovery fetcher.
@@ -335,6 +342,8 @@ func NewFetcher(opts ...Option) *Fetcher {
 		hook:                 telemetry.Nop(),
 		specRegistry:         spec.DefaultRegistry(),
 		inflight:             make(map[string]*inflightFetch),
+		lastRefresh:          make(map[string]time.Time),
+		refreshCooldown:      DefaultRefreshCooldown,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -494,22 +503,73 @@ func (f *Fetcher) CacheLen() int {
 	return f.cache.len()
 }
 
-// FetchProfile fetches, verifies, and optionally caches the /.well-known/ucp profile
-// for baseURL, coalescing concurrent misses/revalidations for the same URL.
-func (f *Fetcher) FetchProfile(ctx context.Context, baseURL string) (*Profile, error) {
-	return f.fetchProfileResolved(ctx, baseURL, EndpointURLWithOptions)
-}
-
 // FetchProfileURL fetches, verifies, and optionally caches a profile hosted at
 // the exact profileURL without rewriting its path to /.well-known/ucp.
 func (f *Fetcher) FetchProfileURL(ctx context.Context, profileURL string) (*Profile, error) {
-	return f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions)
+	return f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false)
+}
+
+// RefreshProfileURL forces a cooldown-bounded singleflight refresh of
+// profileURL (for example, after encountering an unrecognized signing key ID
+// during key rotation). If a forced refresh was already attempted within the
+// cooldown window, it returns the normal cached/fetched profile without
+// forcing an extra upstream request.
+func (f *Fetcher) RefreshProfileURL(ctx context.Context, profileURL string) (*Profile, bool, error) {
+	if f == nil {
+		return nil, false, fmt.Errorf("%w: nil discovery fetcher", ErrInvalidURL)
+	}
+	endpointURL, err := ValidateProfileURLWithOptions(profileURL, f.urlValidationOpts())
+	if err != nil {
+		return nil, false, err
+	}
+	cacheKey := endpointURL.String()
+	now := f.clock()
+
+	allowed := false
+	f.refreshMu.Lock()
+	cooldown := f.refreshCooldown
+	if cooldown <= 0 {
+		cooldown = DefaultRefreshCooldown
+	}
+	if prev, ok := f.lastRefresh[cacheKey]; !ok || !now.Before(prev.Add(cooldown)) {
+		maxRefreshEntries := f.cacheMaxEntries
+		if maxRefreshEntries <= 0 {
+			maxRefreshEntries = DefaultCacheMaxEntries
+		}
+		if len(f.lastRefresh) >= maxRefreshEntries {
+			for k, ts := range f.lastRefresh {
+				if !now.Before(ts.Add(cooldown)) {
+					delete(f.lastRefresh, k)
+				}
+			}
+			if len(f.lastRefresh) >= maxRefreshEntries {
+				clear(f.lastRefresh)
+			}
+		}
+		f.lastRefresh[cacheKey] = now
+		allowed = true
+	}
+	f.refreshMu.Unlock()
+
+	if !allowed {
+		prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false)
+		return prof, false, fetchErr
+	}
+	prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, true)
+	return prof, true, fetchErr
+}
+
+// FetchProfile fetches, verifies, and optionally caches the /.well-known/ucp profile
+// for baseURL, coalescing concurrent misses/revalidations for the same URL.
+func (f *Fetcher) FetchProfile(ctx context.Context, baseURL string) (*Profile, error) {
+	return f.fetchProfileResolved(ctx, baseURL, EndpointURLWithOptions, false)
 }
 
 func (f *Fetcher) fetchProfileResolved(
 	ctx context.Context,
 	rawTarget string,
 	resolve func(string, URLValidationOptions) (*url.URL, error),
+	forceRefresh bool,
 ) (*Profile, error) {
 	start := f.clock()
 	scrubbedBase := ScrubURLForTelemetry(rawTarget)
@@ -543,7 +603,7 @@ func (f *Fetcher) fetchProfileResolved(
 	var staleProfile *Profile
 	if f.cache != nil {
 		if ent, fresh, found := f.cache.get(cacheKey); found {
-			if fresh {
+			if fresh && !forceRefresh {
 				ev.CacheHit = true
 				ev.StatusCode = http.StatusOK
 				ev.CacheOutcome = telemetry.CacheOutcomeHit
@@ -557,7 +617,7 @@ func (f *Fetcher) fetchProfileResolved(
 		}
 	}
 
-	if f.negCache != nil {
+	if f.negCache != nil && !forceRefresh {
 		if negStatus, hit, negErr := f.negCache.get(cacheKey); hit {
 			ev.StatusCode = negStatus
 			ev.Err = negErr

@@ -1,6 +1,11 @@
 package google
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"strings"
 	"testing"
 
@@ -42,7 +47,7 @@ func TestConstantsAndURLBuilders(t *testing.T) {
 	if whURL != wantWH {
 		t.Fatalf("OrderWebhookURL = %q, want %q", whURL, wantWH)
 	}
-	for _, badPartner := range []string{"", "a/b", "a?b", "a#b", "a b", "a\nb"} {
+	for _, badPartner := range []string{"", ".", "..", "a/b", "a?b", "a#b", "a b", "a\nb"} {
 		if _, err := OrderWebhookURL(badPartner); err == nil {
 			t.Errorf("OrderWebhookURL(%q) unexpectedly succeeded", badPartner)
 		}
@@ -95,9 +100,43 @@ func TestGooglePayHandlerGatewayDirectAndEWallet(t *testing.T) {
 		t.Fatalf("unexpected PaymentHandlerRef: %+v", ref)
 	}
 
-	direct := NewDirectGooglePayHandler("gp_direct", GooglePayEnvProduction, merchant, "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest", []string{"VISA", "AMEX", "ELO_DEBIT"})
+	directPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	spkiDER, err := x509.MarshalPKIXPublicKey(&directPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("MarshalPKIXPublicKey: %v", err)
+	}
+	spkiB64 := base64.StdEncoding.EncodeToString(spkiDER)
+
+	direct := NewDirectGooglePayHandler("gp_direct", GooglePayEnvProduction, merchant, spkiB64, []string{"VISA", "AMEX", "ELO_DEBIT"})
 	if err := direct.Validate(); err != nil {
-		t.Fatalf("direct Validate: %v", err)
+		t.Fatalf("direct SPKI Validate: %v", err)
+	}
+
+	// Uncompressed 65-byte P-256 point is also accepted.
+	ecdhPub, err := directPriv.PublicKey.ECDH()
+	if err != nil {
+		t.Fatalf("ECDH: %v", err)
+	}
+	uncompressedB64 := base64.StdEncoding.EncodeToString(ecdhPub.Bytes())
+	directPoint := NewDirectGooglePayHandler("gp_direct_pt", GooglePayEnvProduction, merchant, uncompressedB64, nil)
+	if err := directPoint.Validate(); err != nil {
+		t.Fatalf("direct uncompressed point Validate: %v", err)
+	}
+
+	// Optional merchant_origin and CRYPTOGRAM_3DS alongside PAN_ONLY are accepted.
+	optOrigin := NewGatewayGooglePayHandler("gp_opt", GooglePayEnvTest, GooglePayMerchantInfo{
+		MerchantID:   "m_opt",
+		MerchantName: "Opt Origin Shop",
+	}, "stripe", "acct_opt", []string{"VISA"})
+	optOrigin.Config.AllowedPaymentMethods[0].Parameters.AllowedAuthMethods = []string{
+		GooglePayAuthMethodPANOnly,
+		GooglePayAuthMethodCryptogram3DS,
+	}
+	if err := optOrigin.Validate(); err != nil {
+		t.Fatalf("optional merchant_origin + CRYPTOGRAM_3DS Validate: %v", err)
 	}
 
 	prepaid := false
@@ -167,9 +206,51 @@ func TestGooglePayHandlerValidationRejections(t *testing.T) {
 		{"bad merchant_origin", func(h *GooglePayHandler) { h.Config.MerchantInfo.MerchantOrigin = "user@shop.example.com" }, "merchant_origin: invalid"},
 		{"no payment methods", func(h *GooglePayHandler) { h.Config.AllowedPaymentMethods = nil }, "allowed_payment_methods"},
 		{"unsupported method type", func(h *GooglePayHandler) { h.Config.AllowedPaymentMethods[0].Type = "CRYPTO" }, "CARD"},
-		{"cryptogram_3ds rejected", func(h *GooglePayHandler) {
+		{"cryptogram_3ds without pan_only rejected", func(h *GooglePayHandler) {
 			h.Config.AllowedPaymentMethods[0].Parameters.AllowedAuthMethods = []string{"CRYPTOGRAM_3DS"}
 		}, "PAN_ONLY"},
+		{"unknown auth method rejected", func(h *GooglePayHandler) {
+			h.Config.AllowedPaymentMethods[0].Parameters.AllowedAuthMethods = []string{"PAN_ONLY", "MAGIC"}
+		}, "unsupported value"},
+		{"direct invalid base64 publicKey", func(h *GooglePayHandler) {
+			h.Config.AllowedPaymentMethods[0].TokenizationSpecification = &GooglePayTokenizationSpec{
+				Type:       GooglePayTokenizationDirect,
+				Parameters: map[string]string{"protocolVersion": "ECv2", "publicKey": "not-base64!!!"},
+			}
+		}, "valid base64"},
+		{"card with processing_specification", func(h *GooglePayHandler) {
+			h.Config.AllowedPaymentMethods[0].ProcessingSpecification = &GooglePayProcessingSpec{
+				Type: GooglePayProcessingShopeePay,
+			}
+		}, "not permitted for CARD"},
+		{"ewallet with parameters", func(h *GooglePayHandler) {
+			h.Config.AllowedPaymentMethods = []GooglePayPaymentMethod{{
+				Type:       GooglePayMethodEWallet,
+				Parameters: &GooglePayCardParameters{},
+				ProcessingSpecification: &GooglePayProcessingSpec{
+					Type: GooglePayProcessingTouchNGo,
+					Parameters: map[string]string{
+						"ewallet_merchant_name":    "Shop",
+						"ewallet_merchant_account": "acct_1",
+					},
+				},
+			}}
+		}, "not permitted for EWALLET"},
+		{"ewallet with tokenization_specification", func(h *GooglePayHandler) {
+			h.Config.AllowedPaymentMethods = []GooglePayPaymentMethod{{
+				Type: GooglePayMethodEWallet,
+				TokenizationSpecification: &GooglePayTokenizationSpec{
+					Type: GooglePayTokenizationGateway,
+				},
+				ProcessingSpecification: &GooglePayProcessingSpec{
+					Type: GooglePayProcessingTouchNGo,
+					Parameters: map[string]string{
+						"ewallet_merchant_name":    "Shop",
+						"ewallet_merchant_account": "acct_1",
+					},
+				},
+			}}
+		}, "not permitted for EWALLET"},
 		{"unknown card network", func(h *GooglePayHandler) {
 			h.Config.AllowedPaymentMethods[0].Parameters.AllowedCardNetworks = []string{"DINERS"}
 		}, "unsupported card network"},
@@ -216,7 +297,17 @@ func TestGooglePayHandlerValidationRejections(t *testing.T) {
 		})
 	}
 
+	var nilHandler *GooglePayHandler
+	if err := nilHandler.Validate(); err == nil {
+		t.Fatal("expected error for nil GooglePayHandler.Validate()")
+	}
 	if _, err := ParseGooglePayHandler(schema.PaymentHandlerEntry{ID: "gp_1", Version: GooglePaySpecVersion}); err == nil {
 		t.Fatal("expected error for missing config in ParseGooglePayHandler")
+	}
+	if _, err := ParseGooglePayHandler(schema.PaymentHandlerEntry{ID: "gp_1", Version: GooglePaySpecVersion, Config: []byte("null")}); err == nil {
+		t.Fatal("expected error for null config in ParseGooglePayHandler")
+	}
+	if _, err := ParseGooglePayHandler(schema.PaymentHandlerEntry{ID: "gp_1", Version: GooglePaySpecVersion, Config: []byte("{bad")}); err == nil {
+		t.Fatal("expected error for malformed JSON config in ParseGooglePayHandler")
 	}
 }

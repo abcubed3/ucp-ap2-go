@@ -184,4 +184,62 @@ func TestParseAndExtractRiskSignals(t *testing.T) {
 	if empty := ExtractCheckoutRiskSignals(nil); empty.IPAddress != "" || len(empty.Raw) != 0 {
 		t.Fatalf("expected empty RiskSignals for nil request, got %+v", empty)
 	}
+
+	// All 10 unprefixed 2026-01-23 risk signal keys map cleanly.
+	unprefixed := ParseRiskSignals(map[string]any{
+		SignalLegacyIPAddress:        "198.51.100.42",
+		SignalLegacySessionStartTime: json.Number("1744129999"),
+		SignalLegacyDeviceType:       "TABLET",
+		SignalLegacyDeviceTimezone:   "UTC",
+		SignalLegacyUserCountry:      "US",
+		SignalLegacyUserState:        "NY",
+		SignalLegacyUserAgent:        "TestAgent/1.0",
+		SignalLegacyLocale:           "en-US",
+		SignalLegacyViewportHeightPx: json.Number("900"),
+		SignalLegacyViewportWidthPx:  json.Number("1440"),
+	})
+	if unprefixed.IPAddress != "198.51.100.42" || unprefixed.SessionStartTime != 1744129999 ||
+		unprefixed.DeviceType != "TABLET" || unprefixed.DeviceTimezone != "UTC" ||
+		unprefixed.UserCountry != "US" || unprefixed.UserState != "NY" ||
+		unprefixed.UserAgent != "TestAgent/1.0" || unprefixed.Locale != "en-US" ||
+		unprefixed.ViewportHeightPx != 900 || unprefixed.ViewportWidthPx != 1440 {
+		t.Fatalf("unprefixed 2026-01-23 risk signals mismatch: %+v", unprefixed)
+	}
+
+	// json.Number overflowing int64 yields 0 safely.
+	overflow := ParseRiskSignals(map[string]any{
+		SignalGoogleSessionStartTime: json.Number("99999999999999999999999999"),
+	})
+	if overflow.SessionStartTime != 0 {
+		t.Fatalf("expected 0 on int64 overflow, got %d", overflow.SessionStartTime)
+	}
+
+	// Create/Update checkout request helpers.
+	var createReq schema.CreateCheckoutRequest
+	if err := json.Unmarshal([]byte(`{"currency":"USD","signals":{"com.google.device_type":"MOBILE"}}`), &createReq); err != nil {
+		t.Fatal(err)
+	}
+	if ExtractCreateCheckoutRiskSignals(&createReq).DeviceType != "MOBILE" {
+		t.Fatal("ExtractCreateCheckoutRiskSignals failed")
+	}
+	var updateReq schema.UpdateCheckoutRequest
+	if err := json.Unmarshal([]byte(`{"signals":{"com.google.locale":"fr-FR"}}`), &updateReq); err != nil {
+		t.Fatal(err)
+	}
+	if ExtractUpdateCheckoutRiskSignals(&updateReq).Locale != "fr-FR" {
+		t.Fatal("ExtractUpdateCheckoutRiskSignals failed")
+	}
+
+	// Escalation error URL safety checks.
+	safeEsc := NewEscalationError(ErrCodeAddressUnverifiable, "verify", "$.fulfillment", "javascript:alert(1)")
+	if safeEsc.ContinueURL != "" {
+		t.Fatalf("expected invalid escalation continue_url dropped, got %q", safeEsc.ContinueURL)
+	}
+	if _, err := NewEscalationErrorChecked(ErrCodeAddressUnverifiable, "verify", "$.fulfillment", "http://insecure.example/x"); err == nil {
+		t.Fatal("expected NewEscalationErrorChecked to reject non-HTTPS URL")
+	}
+	checked, err := NewEscalationErrorChecked(ErrCodeAddressUnverifiable, "verify", "$.fulfillment", "https://shop.example.com/verify")
+	if err != nil || checked.ContinueURL != "https://shop.example.com/verify" {
+		t.Fatalf("unexpected checked escalation error: %+v err=%v", checked, err)
+	}
 }

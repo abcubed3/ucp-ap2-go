@@ -107,7 +107,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 func runHelpSubcommand(ctx context.Context, sub string, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch sub {
 	case "keygen", "init", "validate", "webhook", "feed", "mtls", "serve", "version":
-		return Run(ctx, []string{sub, "--help"}, stdin, stdout, stdout)
+		return Run(ctx, []string{sub, "--help"}, stdin, stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stderr, "ucp: unknown help topic %q\n\n", sub)
 		printRootUsage(stderr)
@@ -135,22 +135,24 @@ Run "ucp <command> --help" for command-specific flags and examples.
 `)
 }
 
-func newFlagSet(name string, out io.Writer, usage func(io.Writer)) *flag.FlagSet {
+func newFlagSet(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(out)
-	fs.Usage = func() {
-		usage(out)
-	}
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
 	return fs
 }
 
-// parseFlags parses args using fs, returning (ExitOK, true) if --help/-h was
-// requested, (ExitUsage, true) on flag parse failure, or (ExitOK, false) to continue.
-func parseFlags(fs *flag.FlagSet, args []string) (code int, done bool) {
+// parseFlags parses args using fs, writing usage to stdout on --help/-h
+// (returning ExitOK, true) or diagnostics + usage to stderr on parse errors
+// (returning ExitUsage, true).
+func parseFlags(fs *flag.FlagSet, args []string, stdout, stderr io.Writer, usage func(io.Writer)) (code int, done bool) {
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			usage(stdout)
 			return ExitOK, true
 		}
+		_, _ = fmt.Fprintf(stderr, "%s: %v\n\n", fs.Name(), err)
+		usage(stderr)
 		return ExitUsage, true
 	}
 	return ExitOK, false

@@ -116,4 +116,26 @@ func TestFeedValidationAndInjectionRejection(t *testing.T) {
 	if _, _, err := ParseNativeCommerceFeedTSV(strings.NewReader("")); err == nil {
 		t.Fatal("expected error for empty feed")
 	}
+	if _, _, err := ParseNativeCommerceFeedTSV(nil); err == nil {
+		t.Fatal("expected error for nil reader")
+	}
+	if err := WriteNativeCommerceFeedTSV(nil, nil); err == nil {
+		t.Fatal("expected error for nil writer")
+	}
+	var emptyBuf strings.Builder
+	if err := WriteNativeCommerceFeedTSV(&emptyBuf, nil); err != nil {
+		t.Fatalf("empty rows should still write header: %v", err)
+	}
+	if !strings.Contains(emptyBuf.String(), FeedColumnNativeCommerce) {
+		t.Fatalf("expected header in empty feed output, got %q", emptyBuf.String())
+	}
+	if err := WriteNativeCommerceFeedTSV(&emptyBuf, []FeedEligibilityRow{{ID: " bad "}}); err == nil {
+		t.Fatal("expected error for leading/trailing whitespace in ID")
+	}
+	if err := WriteNativeCommerceFeedTSV(&emptyBuf, []FeedEligibilityRow{{ID: "bad\x7fid"}}); err == nil {
+		t.Fatal("expected error for DEL control char in ID")
+	}
+	if _, _, err := ParseNativeCommerceFeedTSV(strings.NewReader("id\tid\tnative_commerce(checkout_eligibility:cart_eligibility)\n1\t2\tTRUE:TRUE\n")); err == nil {
+		t.Fatal("expected error for duplicate header columns")
+	}
 }

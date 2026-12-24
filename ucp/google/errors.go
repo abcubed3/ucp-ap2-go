@@ -1,8 +1,10 @@
 package google
 
 import (
+	"fmt"
 	"strings"
 
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 )
@@ -12,8 +14,11 @@ import (
 // Note: UCP 2026-08-25's checkout.schema.json enumerates only
 // [SeverityRecoverable], [SeverityRequiresBuyerInput], and
 // [SeverityRequiresBuyerReview] on CheckoutMessage.severity. Merchants emitting
-// Google's [SeverityUnrecoverable] through [NewMerchantMux] should configure
-// transport.WithWireValidationMode(transport.WireValidationRequestOnly).
+// Google's [SeverityUnrecoverable] through [NewMerchantMux] should set
+// [MerchantConfig.WireValidationMode] to transport.WireValidationRequestOnly
+// (or pass transport.WithWireValidationMode(transport.WireValidationRequestOnly)).
+// Down-level legacy codecs (2026-04-08, 2026-01-23, 2026-01-11) automatically
+// translate messages[].message to Google's messages[].content on the wire.
 const (
 	SeverityRecoverable         = "recoverable"
 	SeverityUnrecoverable       = "unrecoverable"
@@ -142,20 +147,43 @@ func NewRecoverableError(code, content, path string) schema.Message {
 //
 // Because UCP 2026-08-25 strict outbound wire validation only enumerates
 // recoverable, requires_buyer_input, and requires_buyer_review on
-// CheckoutMessage.severity, pass
-// transport.WithWireValidationMode(transport.WireValidationRequestOnly) on
-// [NewMerchantMux] when returning SeverityUnrecoverable in checkout.messages.
+// CheckoutMessage.severity, set [MerchantConfig.WireValidationMode] to
+// transport.WireValidationRequestOnly on [NewMerchantMux] when returning
+// SeverityUnrecoverable in checkout.messages. Down-level legacy codecs
+// automatically translate messages[].message <-> messages[].content.
 func NewUnrecoverableError(code, content, path string) schema.Message {
 	return NewErrorMessage(code, SeverityUnrecoverable, content, path)
 }
 
 // NewEscalationError builds a PII-sanitized error [schema.Message] with
-// severity [SeverityRequiresBuyerInput] and an optional continueURL for buyer
-// handoff/escalation.
+// severity [SeverityRequiresBuyerInput] and an optional HTTPS continueURL for
+// buyer handoff/escalation. If continueURL is non-empty and fails
+// [discovery.ValidateHTTPSURL] (e.g. http://, javascript:, or userinfo), it is
+// omitted fail-safe. Prefer [NewEscalationErrorChecked] to surface invalid URL
+// errors explicitly.
 func NewEscalationError(code, content, path, continueURL string) schema.Message {
 	m := NewErrorMessage(code, SeverityRequiresBuyerInput, content, path)
-	m.ContinueURL = strings.TrimSpace(continueURL)
+	if trimmed := strings.TrimSpace(continueURL); trimmed != "" {
+		if u, err := discovery.ValidateHTTPSURL(trimmed); err == nil {
+			m.ContinueURL = u.String()
+		}
+	}
 	return m
+}
+
+// NewEscalationErrorChecked builds a PII-sanitized error [schema.Message] with
+// severity [SeverityRequiresBuyerInput], validating that any non-empty
+// continueURL is a valid HTTPS URL without userinfo.
+func NewEscalationErrorChecked(code, content, path, continueURL string) (schema.Message, error) {
+	m := NewErrorMessage(code, SeverityRequiresBuyerInput, content, path)
+	if trimmed := strings.TrimSpace(continueURL); trimmed != "" {
+		u, err := discovery.ValidateHTTPSURL(trimmed)
+		if err != nil {
+			return schema.Message{}, fmt.Errorf("google: invalid escalation continue_url: %w", err)
+		}
+		m.ContinueURL = u.String()
+	}
+	return m, nil
 }
 
 // NewDiscountWarning builds a PII-sanitized warning [schema.Message] for a

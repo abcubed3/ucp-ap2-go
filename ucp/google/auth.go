@@ -137,15 +137,61 @@ func matchesPathPrefix(cleanPath, prefix string) bool {
 
 // NewGoogleAgentFetcher constructs an SSRF-hardened [*discovery.Fetcher]
 // configured with Google-appropriate defaults (10s request timeout, 5m default
-// cache TTL honoring Cache-Control headers, and bounded LRU/negative caching).
+// cache TTL honoring Cache-Control headers, down-level 2026-04-08 / 2026-01-23 /
+// 2026-01-11 legacy codec support, and bounded LRU/negative caching).
 // Callers may override defaults via [discovery.Option] arguments.
 func NewGoogleAgentFetcher(opts ...discovery.Option) *discovery.Fetcher {
 	baseOpts := []discovery.Option{
 		discovery.WithRequestTimeout(10 * time.Second),
 		discovery.WithCacheDefaultTTL(5 * time.Minute),
+		discovery.WithLegacyCodecs(),
 	}
 	baseOpts = append(baseOpts, opts...)
 	return discovery.NewFetcher(baseOpts...)
+}
+
+// RequireMTLSMiddleware rejects non-exempt requests with HTTP 403 unless the
+// TLS connection completed client certificate verification against the server's
+// ClientCAs (r.TLS != nil && len(r.TLS.VerifiedChains) > 0).
+//
+// Like [APIKeyMiddleware], requests targeting "/.well-known/" paths are always
+// exempt so Google's discovery crawler can fetch public metadata without mTLS.
+// Use this middleware when terminating both public /.well-known/ routes and
+// mTLS-protected UCP API routes on a single Go TLS listener configured with
+// [NewMTLSConfig](rootCAPEM, tls.VerifyClientCertIfGiven).
+func RequireMTLSMiddleware(opts ...APIKeyOption) func(http.Handler) http.Handler {
+	cfg := apiKeyConfig{
+		skipPrefixes: []string{"/.well-known/"},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return func(next http.Handler) http.Handler {
+		if next == nil {
+			next = http.NotFoundHandler()
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL != nil {
+				cleanPath := canonicalRequestPath(r.URL.Path)
+				for _, prefix := range cfg.skipPrefixes {
+					if matchesPathPrefix(cleanPath, prefix) {
+						next.ServeHTTP(w, r)
+						return
+					}
+				}
+			}
+			if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":"mtls_required","message":"verified client certificate required"}`))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 // CertSHA256Fingerprint formats cert's raw DER SHA-256 digest as uppercase
@@ -219,8 +265,7 @@ func decodeSHA256Fingerprint(raw string) ([]byte, error) {
 // If clientAuth is tls.NoClientCert (the zero value), it defaults fail-closed
 // to tls.RequireAndVerifyClientCert. Callers terminating both public
 // /.well-known/ discovery and mTLS API routes on the same TLS listener may pass
-// tls.VerifyClientCertIfGiven and enforce r.TLS.VerifiedChains on protected
-// routes.
+// tls.VerifyClientCertIfGiven and wrap the handler with [RequireMTLSMiddleware].
 func NewMTLSConfig(rootCAPEM []byte, clientAuth tls.ClientAuthType) (*tls.Config, error) {
 	if len(rootCAPEM) == 0 {
 		return nil, fmt.Errorf("%w: root CA PEM is required", ErrInvalidRootCACert)
@@ -255,6 +300,10 @@ type NGINXMTLSConfig struct {
 	UpstreamURL string
 	// UCPBasePath is the protected UCP API path prefix (default "/ucp/").
 	UCPBasePath string
+	// MCPPath optionally configures a protected MCP Streamable HTTP endpoint
+	// location block (e.g. "/mcp") with mTLS enforcement and SSE-friendly
+	// proxy settings (HTTP/1.1, proxy_buffering off).
+	MCPPath string
 }
 
 // GenerateNGINXMTLSConfig renders an NGINX server configuration block that
@@ -319,6 +368,17 @@ func GenerateNGINXMTLSConfig(cfg NGINXMTLSConfig) (string, error) {
 		ucpPath += "/"
 	}
 
+	var mcpPath string
+	if rawMCP := strings.TrimSpace(cfg.MCPPath); rawMCP != "" {
+		if err := validateNGINXToken("mcp_path", rawMCP); err != nil {
+			return "", err
+		}
+		if !strings.HasPrefix(rawMCP, "/") || strings.Contains(rawMCP, "..") {
+			return "", fmt.Errorf("google: invalid nginx mcp_path %q", cfg.MCPPath)
+		}
+		mcpPath = rawMCP
+	}
+
 	var b strings.Builder
 	fmt.Fprintf(&b, "server {\n")
 	fmt.Fprintf(&b, "    listen %d ssl http2;\n", port)
@@ -348,6 +408,25 @@ func GenerateNGINXMTLSConfig(cfg NGINXMTLSConfig) (string, error) {
 	fmt.Fprintf(&b, "        proxy_set_header X-SSL-Client-Verify $ssl_client_verify;\n")
 	fmt.Fprintf(&b, "        proxy_set_header X-SSL-Client-S-DN $ssl_client_s_dn;\n")
 	fmt.Fprintf(&b, "    }\n")
+	if mcpPath != "" {
+		locModifier := "="
+		if strings.HasSuffix(mcpPath, "/") {
+			locModifier = "^~"
+		}
+		fmt.Fprintf(&b, "\n    # Protected UCP MCP endpoint (require verified Google client cert).\n")
+		fmt.Fprintf(&b, "    location %s %s {\n", locModifier, mcpPath)
+		fmt.Fprintf(&b, "        if ($ssl_client_verify != SUCCESS) {\n")
+		fmt.Fprintf(&b, "            return 403;\n")
+		fmt.Fprintf(&b, "        }\n")
+		fmt.Fprintf(&b, "        proxy_pass %s;\n", upstream)
+		fmt.Fprintf(&b, "        proxy_http_version 1.1;\n")
+		fmt.Fprintf(&b, "        proxy_buffering off;\n")
+		fmt.Fprintf(&b, "        proxy_set_header Host $host;\n")
+		fmt.Fprintf(&b, "        proxy_set_header X-Forwarded-Proto https;\n")
+		fmt.Fprintf(&b, "        proxy_set_header X-SSL-Client-Verify $ssl_client_verify;\n")
+		fmt.Fprintf(&b, "        proxy_set_header X-SSL-Client-S-DN $ssl_client_s_dn;\n")
+		fmt.Fprintf(&b, "    }\n")
+	}
 	fmt.Fprintf(&b, "}\n")
 	return b.String(), nil
 }

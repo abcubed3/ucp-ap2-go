@@ -2,6 +2,11 @@ package google
 
 import (
 	"bytes"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,7 +32,8 @@ const (
 	GooglePayMethodCard    = "CARD"
 	GooglePayMethodEWallet = "EWALLET"
 
-	GooglePayAuthMethodPANOnly = "PAN_ONLY"
+	GooglePayAuthMethodPANOnly       = "PAN_ONLY"
+	GooglePayAuthMethodCryptogram3DS = "CRYPTOGRAM_3DS"
 
 	GooglePayTokenizationGateway = "PAYMENT_GATEWAY"
 	GooglePayTokenizationDirect  = "DIRECT"
@@ -65,7 +71,7 @@ var defaultGooglePayCardNetworks = []string{
 type GooglePayMerchantInfo struct { //nolint:revive // Google Pay is a proper product name
 	MerchantID     string `json:"merchant_id"`
 	MerchantName   string `json:"merchant_name"`
-	MerchantOrigin string `json:"merchant_origin"`
+	MerchantOrigin string `json:"merchant_origin,omitzero"`
 	AuthJWT        string `json:"auth_jwt,omitzero"`
 }
 
@@ -285,9 +291,7 @@ func validateGooglePayMerchantInfo(m GooglePayMerchantInfo) error {
 		errs = append(errs, errors.New("merchant_name: required"))
 	}
 	origin := strings.TrimSpace(m.MerchantOrigin)
-	if origin == "" {
-		errs = append(errs, errors.New("merchant_origin: required"))
-	} else if strings.ContainsAny(origin, " \t\r\n@") {
+	if origin != "" && strings.ContainsAny(origin, " \t\r\n@") {
 		errs = append(errs, fmt.Errorf("merchant_origin: invalid origin %q", m.MerchantOrigin))
 	}
 	return errors.Join(errs...)
@@ -314,6 +318,9 @@ func validateGooglePayPaymentMethod(pm *GooglePayPaymentMethod) error {
 
 	case GooglePayMethodEWallet:
 		var errs []error
+		if pm.Parameters != nil {
+			errs = append(errs, errors.New("parameters: not permitted for EWALLET payment method"))
+		}
 		if pm.ProcessingSpecification == nil {
 			errs = append(errs, errors.New("processing_specification: required for EWALLET payment method"))
 		} else if err := validateGooglePayProcessing(pm.ProcessingSpecification); err != nil {
@@ -336,10 +343,12 @@ func validateGooglePayCardParams(p *GooglePayCardParameters) error {
 	} else {
 		hasPANOnly := false
 		for i, method := range p.AllowedAuthMethods {
-			if method != GooglePayAuthMethodPANOnly {
-				errs = append(errs, fmt.Errorf("allowed_auth_methods[%d]: unsupported value %q (UCP Google Pay requires PAN_ONLY)", i, method))
-			} else {
+			switch method {
+			case GooglePayAuthMethodPANOnly:
 				hasPANOnly = true
+			case GooglePayAuthMethodCryptogram3DS:
+			default:
+				errs = append(errs, fmt.Errorf("allowed_auth_methods[%d]: unsupported value %q (supported: PAN_ONLY, CRYPTOGRAM_3DS)", i, method))
 			}
 		}
 		if !hasPANOnly {
@@ -400,8 +409,8 @@ func validateGooglePayTokenization(t *GooglePayTokenizationSpec) error {
 		if pv := t.Parameters["protocolVersion"]; pv != GooglePayDirectProtocolECv2 {
 			errs = append(errs, fmt.Errorf("parameters.protocolVersion: must be %q (got %q)", GooglePayDirectProtocolECv2, pv))
 		}
-		if strings.TrimSpace(t.Parameters["publicKey"]) == "" {
-			errs = append(errs, errors.New("parameters.publicKey: required for DIRECT tokenization"))
+		if err := validateGooglePayDirectPublicKey(t.Parameters["publicKey"]); err != nil {
+			errs = append(errs, fmt.Errorf("parameters.publicKey: %w", err))
 		}
 		return errors.Join(errs...)
 
@@ -417,12 +426,41 @@ func validateGooglePayProcessing(p *GooglePayProcessingSpec) error {
 	default:
 		errs = append(errs, fmt.Errorf("type: must be %q or %q (got %q)", GooglePayProcessingShopeePay, GooglePayProcessingTouchNGo, p.Type))
 	}
-	for _, key := range []string{"ewallet_merchant_name", "ewallet_merchant_account", "psp_transaction_reference"} {
+	for _, key := range []string{"ewallet_merchant_name", "ewallet_merchant_account"} {
 		if strings.TrimSpace(p.Parameters[key]) == "" {
 			errs = append(errs, fmt.Errorf("parameters.%s: required for EWALLET processing", key))
 		}
 	}
+	if ref, exists := p.Parameters["psp_transaction_reference"]; exists && strings.TrimSpace(ref) == "" {
+		errs = append(errs, errors.New("parameters.psp_transaction_reference: must not be empty when specified"))
+	}
 	return errors.Join(errs...)
+}
+
+func validateGooglePayDirectPublicKey(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("required for DIRECT tokenization")
+	}
+	var decoded []byte
+	var err error
+	if decoded, err = base64.StdEncoding.DecodeString(trimmed); err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(trimmed)
+	}
+	if err != nil {
+		return errors.New("must be valid base64-encoded EC P-256 public key (SPKI or uncompressed point)")
+	}
+	if pub, parseErr := x509.ParsePKIXPublicKey(decoded); parseErr == nil {
+		ecPub, ok := pub.(*ecdsa.PublicKey)
+		if !ok || ecPub.Curve != elliptic.P256() {
+			return errors.New("SPKI public key must be ECDSA P-256")
+		}
+		return nil
+	}
+	if _, ecdhErr := ecdh.P256().NewPublicKey(decoded); ecdhErr == nil && len(decoded) == 65 {
+		return nil
+	}
+	return errors.New("must decode to a valid EC P-256 SPKI public key or 65-byte uncompressed P-256 point")
 }
 
 // ToSchemaHandler validates h and converts it into a [schema.PaymentHandlerEntry]

@@ -12,7 +12,7 @@ import (
 )
 
 func runValidate(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ucp validate", stderr, func(w io.Writer) {
+	usage := func(w io.Writer) {
 		_, _ = fmt.Fprint(w, `Usage:
   ucp validate --profile <path|-> [--mode <mode>] [--allow-insecure-loopback] [--json]
   ucp validate --url <baseURL> [--mode <mode>] [--smoke] [--allow-insecure-loopback] [--timeout 15s] [--json]
@@ -30,7 +30,8 @@ Flags:
   --timeout <duration>       HTTP request timeout for live validation (default 15s)
   --json                     Emit machine-readable JSON ValidationReport
 `)
-	})
+	}
+	fs := newFlagSet("ucp validate")
 
 	profilePath := fs.String("profile", "", "Local /.well-known/ucp JSON file (or \"-\" for stdin)")
 	targetURL := fs.String("url", "", "Live merchant base URL")
@@ -40,7 +41,7 @@ Flags:
 	timeout := fs.Duration("timeout", 15*time.Second, "HTTP request timeout")
 	jsonOut := fs.Bool("json", false, "Emit JSON ValidationReport")
 
-	if code, done := parseFlags(fs, args); done {
+	if code, done := parseFlags(fs, args, stdout, stderr, usage); done {
 		return code
 	}
 	if fs.NArg() > 0 {

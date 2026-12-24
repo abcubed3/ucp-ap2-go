@@ -42,7 +42,7 @@ type initJSONOutput struct {
 }
 
 func runInit(args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ucp init", stderr, func(w io.Writer) {
+	usage := func(w io.Writer) {
 		_, _ = fmt.Fprint(w, `Usage:
   ucp init --domain <host|url> [flags]
 
@@ -69,7 +69,8 @@ Flags:
   --force                          Overwrite existing files in --out-dir
   --json                           Emit structured JSON output
 `)
-	})
+	}
+	fs := newFlagSet("ucp init")
 
 	outDir := fs.String("out-dir", "./ucp-config", "Output directory")
 	domain := fs.String("domain", "", "Public merchant domain or HTTPS origin")
@@ -89,7 +90,7 @@ Flags:
 	force := fs.Bool("force", false, "Overwrite existing files")
 	jsonOut := fs.Bool("json", false, "Emit structured JSON output")
 
-	if code, done := parseFlags(fs, args); done {
+	if code, done := parseFlags(fs, args, stdout, stderr, usage); done {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -310,6 +311,7 @@ Flags:
 			ClientCAPath: "/etc/ssl/certs/google_ucp_root_ca.crt",
 			UpstreamURL:  "http://127.0.0.1:8080",
 			UCPBasePath:  cleanREST,
+			MCPPath:      cleanMCP,
 		})
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "ucp init: generating NGINX mTLS config: %v\n", err)

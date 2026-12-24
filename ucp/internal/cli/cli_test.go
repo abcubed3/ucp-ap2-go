@@ -61,9 +61,9 @@ func TestRootHelpAndUsageErrors(t *testing.T) {
 		if code != cli.ExitOK || !strings.Contains(stdout, "Usage:") {
 			t.Fatalf("help %s failed: code=%d stdout=%q", sub, code, stdout)
 		}
-		code, _, _ = runCLI(t, []string{sub, "--help"}, "")
-		if code != cli.ExitOK {
-			t.Fatalf("%s --help exit = %d, want 0", sub, code)
+		code, stdout, stderr = runCLI(t, []string{sub, "--help"}, "")
+		if code != cli.ExitOK || !strings.Contains(stdout, "Usage:") || stderr != "" {
+			t.Fatalf("%s --help failed: code=%d stdout=%q stderr=%q", sub, code, stdout, stderr)
 		}
 	}
 
@@ -640,5 +640,51 @@ func TestReviewerHardeningRegressions(t *testing.T) {
 	}, "{}")
 	if code != cli.ExitError || !strings.Contains(stderr, "stdin") {
 		t.Fatalf("expected stdin key rejection, got code=%d stderr=%s", code, stderr)
+	}
+
+	// 6. keygen rejects "-" and identical --out-key / --out-jwk paths.
+	if code, _, stderr = runCLI(t, []string{"keygen", "--out-key", "-"}, ""); code != cli.ExitUsage || !strings.Contains(stderr, `"-"`) {
+		t.Fatalf("expected keygen --out-key - rejection, got code=%d stderr=%s", code, stderr)
+	}
+	samePath := filepath.Join(tmp, "same.pem")
+	if code, _, stderr = runCLI(t, []string{"keygen", "--out-key", samePath, "--out-jwk", "-"}, ""); code != cli.ExitUsage || !strings.Contains(stderr, `"-"`) {
+		t.Fatalf("expected keygen --out-jwk - rejection, got code=%d stderr=%s", code, stderr)
+	}
+	if code, _, stderr = runCLI(t, []string{"keygen", "--out-key", samePath, "--out-jwk", samePath}, ""); code != cli.ExitUsage || !strings.Contains(stderr, "different paths") {
+		t.Fatalf("expected keygen identical path rejection, got code=%d stderr=%s", code, stderr)
+	}
+
+	// 7. feed generate rejects missing booleans and unknown fields in JSON, and handles UTF-8 BOM on JSON/CSV stdin.
+	if code, _, stderr = runCLI(t, []string{"feed", "generate", "--in", "-"}, `[{"id":"sku-1","checkout":true}]`); code != cli.ExitError {
+		t.Fatalf("expected error for unknown JSON field, got code=%d stderr=%s", code, stderr)
+	}
+	if code, _, stderr = runCLI(t, []string{"feed", "generate", "--in", "-"}, `[{"id":"sku-1","checkout_eligibility":true}]`); code != cli.ExitError || !strings.Contains(stderr, "cart_eligibility") {
+		t.Fatalf("expected missing cart_eligibility error, got code=%d stderr=%s", code, stderr)
+	}
+	code, stdout, stderr = runCLI(t, []string{"feed", "generate", "--in", "-"}, "\uFEFF"+`[{"id":"sku-bom","checkout_eligibility":true,"cart_eligibility":false}]`)
+	if code != cli.ExitOK || !strings.Contains(stdout, "TRUE:FALSE") {
+		t.Fatalf("BOM JSON feed failed: code=%d stdout=%q stderr=%s", code, stdout, stderr)
+	}
+
+	// 8. init --mcp-path --with-nginx-mtls and mtls nginx --mcp-path include protected MCP location block.
+	initDir := filepath.Join(tmp, "init-mcp")
+	code, _, stderr = runCLI(t, []string{
+		"init", "--domain", "shop.example.com", "--out-dir", initDir, "--mcp-path", "/mcp", "--with-nginx-mtls",
+	}, "")
+	if code != cli.ExitOK {
+		t.Fatalf("init --mcp-path --with-nginx-mtls failed: code=%d stderr=%s", code, stderr)
+	}
+	nginxBytes, err := os.ReadFile(filepath.Join(initDir, "nginx-mtls.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(nginxBytes), "location = /mcp {") || !strings.Contains(string(nginxBytes), "location ^~ /ucp/v1/ {") {
+		t.Fatalf("generated nginx-mtls.conf missing MCP or REST location:\n%s", nginxBytes)
+	}
+	code, stdout, stderr = runCLI(t, []string{
+		"mtls", "nginx", "--domain", "shop.example.com", "--cert", "/c.crt", "--key", "/k.key", "--root-ca", "/ca.crt", "--upstream", "http://127.0.0.1:8080", "--mcp-path", "/mcp",
+	}, "")
+	if code != cli.ExitOK || !strings.Contains(stdout, "location ^~ /ucp/v1/ {") || !strings.Contains(stdout, "location = /mcp {") {
+		t.Fatalf("mtls nginx failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
@@ -20,7 +21,7 @@ type keygenOutput struct {
 }
 
 func runKeygen(args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ucp keygen", stderr, func(w io.Writer) {
+	usage := func(w io.Writer) {
 		_, _ = fmt.Fprint(w, `Usage:
   ucp keygen --out-key <path> [--out-jwk <path>] [--kid <id>] [--force] [--json]
 
@@ -34,7 +35,8 @@ Flags:
   --force           Overwrite existing key/JWK files if present
   --json            Print structured JSON summary to stdout
 `)
-	})
+	}
+	fs := newFlagSet("ucp keygen")
 
 	kid := fs.String("kid", "merchant-key-1", "Key ID (kid) for the public JWK")
 	outKey := fs.String("out-key", "", "Output path for PKCS#8 PEM private key (0600)")
@@ -42,7 +44,7 @@ Flags:
 	force := fs.Bool("force", false, "Overwrite existing files")
 	jsonOut := fs.Bool("json", false, "Emit structured JSON output")
 
-	if code, done := parseFlags(fs, args); done {
+	if code, done := parseFlags(fs, args, stdout, stderr, usage); done {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -60,7 +62,19 @@ Flags:
 		_, _ = fmt.Fprintln(stderr, "ucp keygen: --out-key is required (private keys are never printed to stdout)")
 		return ExitUsage
 	}
+	if keyPath == "-" {
+		_, _ = fmt.Fprintln(stderr, `ucp keygen: "-" is not supported for --out-key (private keys are never printed to stdout)`)
+		return ExitUsage
+	}
 	jwkPath := strings.TrimSpace(*outJWK)
+	if jwkPath == "-" {
+		_, _ = fmt.Fprintln(stderr, `ucp keygen: "-" is not supported for --out-jwk (omit --out-jwk to print the public JWK to stdout)`)
+		return ExitUsage
+	}
+	if jwkPath != "" && filepath.Clean(keyPath) == filepath.Clean(jwkPath) {
+		_, _ = fmt.Fprintln(stderr, "ucp keygen: --out-key and --out-jwk must be different paths")
+		return ExitUsage
+	}
 
 	// Check destination files before writing anything so we never leave partial output.
 	if err := ensureCanWrite(keyPath, *force); err != nil {

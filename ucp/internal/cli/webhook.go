@@ -79,7 +79,7 @@ Run "ucp webhook <subcommand> --help" for subcommand flags.
 }
 
 func runWebhookValidate(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ucp webhook validate", stderr, func(w io.Writer) {
+	usage := func(w io.Writer) {
 		_, _ = fmt.Fprint(w, `Usage:
   ucp webhook validate --order <path|-> [--tax-inclusive] [--json]
 
@@ -91,13 +91,14 @@ Flags:
   --tax-inclusive   Enforce Google's tax-inclusive totals rules
   --json            Emit structured JSON output
 `)
-	})
+	}
+	fs := newFlagSet("ucp webhook validate")
 
 	orderPath := fs.String("order", "", "Order JSON file path or \"-\" for stdin")
 	taxInclusive := fs.Bool("tax-inclusive", false, "Enforce tax-inclusive totals rules")
 	jsonOut := fs.Bool("json", false, "Emit structured JSON output")
 
-	if code, done := parseFlags(fs, args); done {
+	if code, done := parseFlags(fs, args, stdout, stderr, usage); done {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -151,7 +152,7 @@ Flags:
 }
 
 func runWebhookSend(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	fs := newFlagSet("ucp webhook send", stderr, func(w io.Writer) {
+	usage := func(w io.Writer) {
 		_, _ = fmt.Fprint(w, `Usage:
   ucp webhook send --partner-id <id> --key <private.pem> --kid <kid> --order <path|-> [flags]
 
@@ -175,7 +176,8 @@ Flags:
   --max-retries <n>          Maximum retry attempts on transient 5xx/network errors (default 3)
   --json                     Emit structured JSON output
 `)
-	})
+	}
+	fs := newFlagSet("ucp webhook send")
 
 	partnerID := fs.String("partner-id", "", "Google Shopping partner ID")
 	apiKeyFlag := fs.String("api-key", "", "Google webhook API key (or UCP_GOOGLE_WEBHOOK_API_KEY env)")
@@ -193,7 +195,7 @@ Flags:
 	maxRetries := fs.Int("max-retries", 3, "Maximum retries on transient 5xx/network errors")
 	jsonOut := fs.Bool("json", false, "Emit structured JSON output")
 
-	if code, done := parseFlags(fs, args); done {
+	if code, done := parseFlags(fs, args, stdout, stderr, usage); done {
 		return code
 	}
 	if fs.NArg() > 0 {

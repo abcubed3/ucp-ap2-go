@@ -94,6 +94,13 @@ type MerchantConfig struct {
 	DeclareOrderCapability bool
 	// ProfileCacheMaxAge sets Cache-Control max-age on /.well-known/ucp (default 5m).
 	ProfileCacheMaxAge time.Duration
+	// WireValidationMode overrides outbound/inbound wire schema validation on the
+	// shared ServiceWrapper (e.g. transport.WireValidationRequestOnly when emitting
+	// Google's "unrecoverable" error severity against 2026-08-25 schemas).
+	WireValidationMode transport.WireValidationMode
+	// CheckoutSessionStore, when non-nil, is shared between the ServiceWrapper
+	// and ap2bridge.WrapCheckoutService (when AP2Config is enabled).
+	CheckoutSessionStore transport.CheckoutSessionStore
 	// WrapperOptions appends extra transport.WrapperOption values to the shared ServiceWrapper.
 	WrapperOptions []transport.WrapperOption
 	// RESTOptions appends extra rest.ServerOption values to the REST handler.
@@ -260,9 +267,10 @@ func BuildProfile(cfg MerchantConfig) (*schema.Profile, error) {
 }
 
 // MarshalProfile encodes profile into UCP discovery JSON formatted for version
-// (defaulting to profile.UCP.Version). For 2026-08-25 and 2026-04-08, it emits
-// map-shaped services/capabilities/payment_handlers and keys; for 2026-01-23
-// and 2026-01-11, it down-converts to array-shaped capabilities/payment_handlers
+// (defaulting to profile.UCP.Version). For 2026-08-25, 2026-04-08, and
+// 2026-01-23, it emits map-shaped services/capabilities/payment_handlers (with
+// signing_keys mirrored alongside keys for 2026-04-08 and 2026-01-23); for
+// 2026-01-11, it down-converts to array-shaped capabilities/payment_handlers
 // and signing_keys via [legacy.Codec20260111].
 func MarshalProfile(profile *schema.Profile, version string) ([]byte, error) {
 	if profile == nil {
@@ -285,14 +293,10 @@ func MarshalProfile(profile *schema.Profile, version string) ([]byte, error) {
 		return raw, nil
 	case Version20260408:
 		return legacy.Codec20260408{}.DownconvertResponseJSON("profile", raw)
+	case Version20260123:
+		return legacy.Codec20260123{}.DownconvertResponseJSON("profile", raw)
 	case Version20260111:
 		return legacy.Codec20260111{}.DownconvertResponseJSON("profile", raw)
-	case Version20260123:
-		down, err := legacy.Codec20260111{}.DownconvertResponseJSON("profile", raw)
-		if err != nil {
-			return nil, err
-		}
-		return spliceUCPVersion(down, Version20260123)
 	default:
 		return raw, nil
 	}
@@ -353,26 +357,6 @@ func cloneProfileForVersion(profile *schema.Profile, targetVer string) *schema.P
 	return cp
 }
 
-func spliceUCPVersion(raw []byte, ver string) ([]byte, error) {
-	top, err := schema.ParseTopLevelEnvelope(raw)
-	if err != nil {
-		return nil, err
-	}
-	rawUCP, ok := top["ucp"]
-	if !ok {
-		return raw, nil
-	}
-	verJSON, err := json.Marshal(ver)
-	if err != nil {
-		return nil, err
-	}
-	updatedUCP, err := schema.SpliceTopLevelFields(rawUCP, map[string]json.RawMessage{"version": verJSON})
-	if err != nil {
-		return nil, err
-	}
-	return schema.SpliceTopLevelFields(raw, map[string]json.RawMessage{"ucp": updatedUCP})
-}
-
 // NewMerchantMux wires a complete Google UCP merchant [*MerchantServer] with:
 //   - Public /.well-known/ucp discovery (supporting ?version= selection, ETag,
 //     304 If-None-Match, Cache-Control, GET/HEAD, and 405 Method Not Allowed).
@@ -410,6 +394,12 @@ func NewMerchantMux(cfg MerchantConfig) (*MerchantServer, error) {
 		if ap2Cfg.MerchantProfile == nil {
 			ap2Cfg.MerchantProfile = profile
 		}
+		if ap2Cfg.ExpectedMerchantID == "" && ap2Cfg.TenantID == "" {
+			ap2Cfg.ExpectedMerchantID = strings.TrimSpace(cfg.BaseURL)
+		}
+		if ap2Cfg.CheckoutSessionStore == nil && cfg.CheckoutSessionStore != nil {
+			ap2Cfg.CheckoutSessionStore = cfg.CheckoutSessionStore
+		}
 		wrappedCheckout, err := ap2bridge.WrapCheckoutService(handlers.Checkout, ap2Cfg)
 		if err != nil {
 			return nil, fmt.Errorf("google: wrapping checkout service with AP2 bridge: %w", err)
@@ -429,6 +419,12 @@ func NewMerchantMux(cfg MerchantConfig) (*MerchantServer, error) {
 		transport.WithProfileFetcher(fetcher),
 		transport.WithLegacyCodecs(),
 		transport.WithAllowInsecureLoopback(cfg.AllowInsecureLoopback),
+	}
+	if cfg.CheckoutSessionStore != nil {
+		wrapperOpts = append(wrapperOpts, transport.WithCheckoutSessionStore(cfg.CheckoutSessionStore))
+	}
+	if cfg.WireValidationMode != 0 {
+		wrapperOpts = append(wrapperOpts, transport.WithWireValidationMode(cfg.WireValidationMode))
 	}
 	if cfg.TokenVerifier != nil {
 		wrapperOpts = append(wrapperOpts, transport.WithTokenVerifier(cfg.TokenVerifier))
@@ -481,7 +477,13 @@ func NewMerchantMux(cfg MerchantConfig) (*MerchantServer, error) {
 	mux := http.NewServeMux()
 	mux.Handle(discovery.WellKnownPath, wellKnownHandler)
 	if cfg.OAuthMetadata != nil {
-		mux.Handle(identity.WellKnownOAuthPath, identity.NewMetadataHandler(*cfg.OAuthMetadata))
+		oauthPath := identity.WellKnownOAuthPath
+		if strings.TrimSpace(cfg.OAuthMetadata.Issuer) != "" {
+			if metaURL, mErr := identity.MetadataURLWithOptions(cfg.OAuthMetadata.Issuer, discovery.URLValidationOptions{AllowInsecureLoopback: cfg.AllowInsecureLoopback}); mErr == nil && metaURL.Path != "" {
+				oauthPath = metaURL.Path
+			}
+		}
+		mux.Handle(oauthPath, identity.NewMetadataHandler(*cfg.OAuthMetadata))
 	}
 	if restBasePath != "" {
 		mux.Handle(restBasePath+"/", restHandler)
@@ -513,7 +515,7 @@ func buildNegotiableServerProfiles(primary *schema.Profile) []*discovery.Profile
 	seen := map[string]struct{}{
 		primary.UCP.Version: {},
 	}
-	for _, ver := range []string{Version20260825, Version20260408, Version20260111} {
+	for _, ver := range []string{Version20260825, Version20260408, Version20260123, Version20260111} {
 		if _, ok := seen[ver]; ok {
 			continue
 		}

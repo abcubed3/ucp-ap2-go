@@ -70,6 +70,10 @@ func (v ValidationIssue) String() string {
 	return fmt.Sprintf("[%s]: %s", v.Code, v.Message)
 }
 
+// googleAllowedAdjustmentTypes enumerates the adjustment types accepted by
+// Google's Order Lifecycle webhook guide. Note that "credit" and
+// "price_adjustment" are Google extensions beyond
+// schema.OrderAdjustment.Validate()'s canonical UCP enum set.
 var googleAllowedAdjustmentTypes = map[string]struct{}{
 	"refund":           {},
 	"return":           {},
@@ -77,6 +81,20 @@ var googleAllowedAdjustmentTypes = map[string]struct{}{
 	"price_adjustment": {},
 	"dispute":          {},
 	"cancellation":     {},
+}
+
+var googleAllowedOrderStatuses = map[string]struct{}{
+	"confirmed":  {},
+	"processing": {},
+	"fulfilled":  {},
+	"canceled":   {},
+	"refunded":   {},
+}
+
+var googleAllowedAdjustmentStatuses = map[string]struct{}{
+	"pending":   {},
+	"completed": {},
+	"failed":    {},
 }
 
 type orderValidationConfig struct {
@@ -126,6 +144,33 @@ func ValidateOrderWebhook(order *schema.Order, opts ...OrderValidationOption) []
 		add("checkout_id", "required", "checkout_id is required")
 	}
 
+	if strings.TrimSpace(order.Status) == "" {
+		add("status", "required", "order status is required")
+	} else if _, ok := googleAllowedOrderStatuses[order.Status]; !ok {
+		add("status", "invalid_enum", fmt.Sprintf("unsupported order status %q", order.Status))
+	}
+
+	if strings.TrimSpace(order.Currency) == "" {
+		add("currency", "required", "order currency is required")
+	} else if !isISO4217Currency(order.Currency) {
+		add("currency", "invalid_format", fmt.Sprintf("currency %q must be a 3-letter uppercase ISO 4217 code", order.Currency))
+	}
+
+	if len(order.Totals) == 0 {
+		add("totals", "required", "at least one total entry is required")
+	} else {
+		hasTotal := false
+		for _, t := range order.Totals {
+			if t.Type == "total" {
+				hasTotal = true
+				break
+			}
+		}
+		if !hasTotal {
+			add("totals", "missing_total", `totals must include an entry with type "total"`)
+		}
+	}
+
 	if len(order.LineItems) == 0 {
 		add("line_items", "required", "at least one line item is required")
 	}
@@ -135,6 +180,8 @@ func ValidateOrderWebhook(order *schema.Order, opts ...OrderValidationOption) []
 		prefix := fmt.Sprintf("line_items[%d]", i)
 		if strings.TrimSpace(li.ID) == "" {
 			add(prefix+".id", "required", "line item id is required")
+		} else if _, dup := lineItemIDs[li.ID]; dup {
+			add(prefix+".id", "duplicate_id", fmt.Sprintf("duplicate line item id %q", li.ID))
 		} else {
 			lineItemIDs[li.ID] = struct{}{}
 		}
@@ -156,9 +203,12 @@ func ValidateOrderWebhook(order *schema.Order, opts ...OrderValidationOption) []
 		if li.Quantity.Total >= 0 && li.Quantity.Fulfilled > li.Quantity.Total {
 			add(prefix+".quantity.fulfilled", "exceeds_total", fmt.Sprintf("quantity.fulfilled (%d) exceeds quantity.total (%d)", li.Quantity.Fulfilled, li.Quantity.Total))
 		}
-		expectedStatus := li.Quantity.FulfillmentStatus()
-		if li.Status != expectedStatus {
-			add(prefix+".status", "status_mismatch", fmt.Sprintf("status %q inconsistent with quantity total=%d fulfilled=%d (expected %q)", li.Status, li.Quantity.Total, li.Quantity.Fulfilled, expectedStatus))
+		if li.Status != "" {
+			expectedStatus := li.Quantity.FulfillmentStatus()
+			allowedRemoved := li.Status == "removed" && li.Quantity.Total == 0
+			if li.Status != expectedStatus && !allowedRemoved {
+				add(prefix+".status", "status_mismatch", fmt.Sprintf("status %q inconsistent with quantity total=%d fulfilled=%d (expected %q)", li.Status, li.Quantity.Total, li.Quantity.Fulfilled, expectedStatus))
+			}
 		}
 	}
 
@@ -180,7 +230,12 @@ func ValidateOrderWebhook(order *schema.Order, opts ...OrderValidationOption) []
 			hasShipTime      bool
 			shippedItemTimes = make(map[string]time.Time)
 			shippedItems     = make(map[string]bool)
+			evTimes          = make([]time.Time, len(order.Fulfillment.Events))
+			evHasTime        = make([]bool, len(order.Fulfillment.Events))
 		)
+
+		// Pass 1: validate event fields, timestamps, line-item references, and index all shipped events
+		// so delivered-before-shipped checks do not depend on slice ordering.
 		for i := range order.Fulfillment.Events {
 			ev := &order.Fulfillment.Events[i]
 			prefix := fmt.Sprintf("fulfillment.events[%d]", i)
@@ -188,13 +243,19 @@ func ValidateOrderWebhook(order *schema.Order, opts ...OrderValidationOption) []
 				add(prefix+".description", "max_length", fmt.Sprintf("shipping event description exceeds %d characters", maxShippingDescRuneCount))
 			}
 
-			evTime, hasEvTime := parseRFC3339Time(ev.OccurredAt)
+			if strings.TrimSpace(ev.OccurredAt) == "" {
+				add(prefix+".occurred_at", "required", "fulfillment event occurred_at is required")
+			} else if t, ok := parseRFC3339Time(ev.OccurredAt); ok {
+				evTimes[i] = t
+				evHasTime[i] = true
+			} else {
+				add(prefix+".occurred_at", "invalid_format", fmt.Sprintf("fulfillment event occurred_at %q must be RFC 3339", ev.OccurredAt))
+			}
 
-			switch ev.Type {
-			case schema.FulfillmentEventShipped:
+			if ev.Type == schema.FulfillmentEventShipped {
 				hasShipped = true
-				if hasEvTime && (!hasShipTime || evTime.Before(earliestShipTime)) {
-					earliestShipTime = evTime
+				if evHasTime[i] && (!hasShipTime || evTimes[i].Before(earliestShipTime)) {
+					earliestShipTime = evTimes[i]
 					hasShipTime = true
 				}
 				if strings.TrimSpace(ev.TrackingNumber) == "" {
@@ -207,26 +268,10 @@ func ValidateOrderWebhook(order *schema.Order, opts ...OrderValidationOption) []
 				}
 				for _, ref := range ev.LineItems {
 					shippedItems[ref.ID] = true
-					if hasEvTime {
+					if evHasTime[i] {
 						prev, ok := shippedItemTimes[ref.ID]
-						if !ok || evTime.Before(prev) {
-							shippedItemTimes[ref.ID] = evTime
-						}
-					}
-				}
-
-			case schema.FulfillmentEventDelivered:
-				if !hasShipped {
-					add(prefix+".type", "invalid_sequence", "delivered event must be preceded by a shipped event")
-				} else {
-					if hasEvTime && hasShipTime && evTime.Before(earliestShipTime) {
-						add(prefix+".occurred_at", "invalid_sequence", "delivered event timestamp precedes shipped event")
-					}
-					for _, ref := range ev.LineItems {
-						if len(shippedItems) > 0 && !shippedItems[ref.ID] {
-							add(prefix+".line_items", "invalid_sequence", fmt.Sprintf("delivered line item %q was not previously marked shipped", ref.ID))
-						} else if st, ok := shippedItemTimes[ref.ID]; ok && hasEvTime && evTime.Before(st) {
-							add(prefix+".occurred_at", "invalid_sequence", fmt.Sprintf("delivered timestamp for line item %q precedes shipped timestamp", ref.ID))
+						if !ok || evTimes[i].Before(prev) {
+							shippedItemTimes[ref.ID] = evTimes[i]
 						}
 					}
 				}
@@ -240,12 +285,49 @@ func ValidateOrderWebhook(order *schema.Order, opts ...OrderValidationOption) []
 				}
 			}
 		}
+
+		// Pass 2: validate delivered events against indexed shipped events.
+		for i := range order.Fulfillment.Events {
+			ev := &order.Fulfillment.Events[i]
+			if ev.Type != schema.FulfillmentEventDelivered {
+				continue
+			}
+			prefix := fmt.Sprintf("fulfillment.events[%d]", i)
+			if !hasShipped {
+				add(prefix+".type", "invalid_sequence", "delivered event must be preceded by a shipped event")
+				continue
+			}
+			if evHasTime[i] && hasShipTime && evTimes[i].Before(earliestShipTime) {
+				add(prefix+".occurred_at", "invalid_sequence", "delivered event timestamp precedes shipped event")
+			}
+			for _, ref := range ev.LineItems {
+				if len(shippedItems) > 0 && !shippedItems[ref.ID] {
+					add(prefix+".line_items", "invalid_sequence", fmt.Sprintf("delivered line item %q was not previously marked shipped", ref.ID))
+				} else if st, ok := shippedItemTimes[ref.ID]; ok && evHasTime[i] && evTimes[i].Before(st) {
+					add(prefix+".occurred_at", "invalid_sequence", fmt.Sprintf("delivered timestamp for line item %q precedes shipped timestamp", ref.ID))
+				}
+			}
+		}
 	}
 
 	for i := range order.Adjustments {
 		adj := &order.Adjustments[i]
+		prefix := fmt.Sprintf("adjustments[%d]", i)
+		if strings.TrimSpace(adj.ID) == "" {
+			add(prefix+".id", "required", "adjustment id is required")
+		}
 		if _, ok := googleAllowedAdjustmentTypes[adj.Type]; !ok {
-			add(fmt.Sprintf("adjustments[%d].type", i), "invalid_enum", fmt.Sprintf("unsupported adjustment type %q", adj.Type))
+			add(prefix+".type", "invalid_enum", fmt.Sprintf("unsupported adjustment type %q", adj.Type))
+		}
+		if strings.TrimSpace(adj.Status) == "" {
+			add(prefix+".status", "required", "adjustment status is required")
+		} else if _, ok := googleAllowedAdjustmentStatuses[adj.Status]; !ok {
+			add(prefix+".status", "invalid_enum", fmt.Sprintf("unsupported adjustment status %q", adj.Status))
+		}
+		if strings.TrimSpace(adj.OccurredAt) == "" {
+			add(prefix+".occurred_at", "required", "adjustment occurred_at is required")
+		} else if _, ok := parseRFC3339Time(adj.OccurredAt); !ok {
+			add(prefix+".occurred_at", "invalid_format", fmt.Sprintf("adjustment occurred_at %q must be RFC 3339", adj.OccurredAt))
 		}
 	}
 
@@ -737,6 +819,18 @@ func parseRFC3339Time(raw string) (time.Time, bool) {
 		return t, true
 	}
 	return time.Time{}, false
+}
+
+func isISO4217Currency(raw string) bool {
+	if len(raw) != 3 {
+		return false
+	}
+	for i := range 3 {
+		if raw[i] < 'A' || raw[i] > 'Z' {
+			return false
+		}
+	}
+	return true
 }
 
 func generateWebhookEventID() (string, error) {

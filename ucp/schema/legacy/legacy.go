@@ -303,6 +303,16 @@ func normalizeLegacyPayload(version, _ string, raw []byte) ([]byte, error) {
 		}
 	}
 
+	if rawMsgs, hasMsgs := top["messages"]; hasMsgs && isNonNull(rawMsgs) {
+		normMsgs, changed, err := normalizeMessages(rawMsgs)
+		if err != nil {
+			return nil, fmt.Errorf("legacy(%s): normalizing messages: %w", version, err)
+		}
+		if changed {
+			updates["messages"] = normMsgs
+		}
+	}
+
 	if len(updates) == 0 && len(deletes) == 0 {
 		return slices.Clone(trimmed), nil
 	}
@@ -361,6 +371,16 @@ func downconvertPayload(version string, canonicalRaw []byte) ([]byte, error) {
 			if changed {
 				updates["line_items"] = downItems
 			}
+		}
+	}
+
+	if rawMsgs, hasMsgs := top["messages"]; hasMsgs && isNonNull(rawMsgs) {
+		downMsgs, changed, err := downconvertMessages(rawMsgs)
+		if err != nil {
+			return nil, fmt.Errorf("legacy(%s): down-converting messages: %w", version, err)
+		}
+		if changed {
+			updates["messages"] = downMsgs
 		}
 	}
 
@@ -1673,4 +1693,48 @@ func collapseSingleExtendsInMap(rawMap []byte) (json.RawMessage, bool, error) {
 	}
 	b, err := marshalSortedRawMap(out)
 	return b, true, err
+}
+
+func normalizeMessages(raw json.RawMessage) (json.RawMessage, bool, error) {
+	return renameMessageFieldInArray(raw, "content", "message")
+}
+
+func downconvertMessages(raw json.RawMessage) (json.RawMessage, bool, error) {
+	return renameMessageFieldInArray(raw, "message", "content")
+}
+
+func renameMessageFieldInArray(raw json.RawMessage, fromKey, toKey string) (json.RawMessage, bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return raw, false, nil
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &elems); err != nil {
+		return nil, false, err
+	}
+	changed := false
+	for i, elem := range elems {
+		obj, err := schema.ParseTopLevelEnvelope(elem)
+		if err != nil {
+			continue
+		}
+		fromVal, hasFrom := obj[fromKey]
+		if !hasFrom {
+			continue
+		}
+		if _, hasTo := obj[toKey]; hasTo {
+			continue
+		}
+		spliced, err := applyTopLevelEdits(elem, map[string]json.RawMessage{toKey: fromVal}, map[string]struct{}{fromKey: {}})
+		if err != nil {
+			return nil, false, err
+		}
+		elems[i] = spliced
+		changed = true
+	}
+	if !changed {
+		return raw, false, nil
+	}
+	out, err := json.Marshal(elems)
+	return out, true, err
 }

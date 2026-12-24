@@ -184,10 +184,13 @@ ucp mtls nginx \
   --key /etc/ssl/private/shop.example.com.key \
   --root-ca /etc/ssl/certs/google_ucp_root_ca.crt \
   --upstream http://127.0.0.1:8080 \
-  --rest-path /ucp/v1/ \
+  --rest-path /ucp/v1 \
+  --mcp-path /mcp \
   --port 443 \
   --out ./nginx-mtls.conf
 ```
+
+`--rest-path` defaults to `/ucp/v1` (matching `ucp init` and `ucp serve`); pass `--mcp-path` whenever MCP is enabled so the MCP endpoint also enforces mTLS with SSE-friendly proxy settings (`proxy_http_version 1.1`, `proxy_buffering off`).
 
 ### 8. Inspect versions (`version`)
 
@@ -267,9 +270,14 @@ if err != nil {
 
 // Always serve merchantSrv directly (not merchantSrv.Mux) so top-level
 // middleware such as APIKeyMiddleware runs on non-well-known routes.
+// If mtlsCfg uses tls.VerifyClientCertIfGiven on a single listener serving
+// both public /.well-known/* and mTLS API routes, wrap with
+// google.RequireMTLSMiddleware() so non-well-known routes require a verified
+// client certificate chain.
+handler := google.RequireMTLSMiddleware()(merchantSrv)
 srv := &http.Server{
 	Addr:              ":443",
-	Handler:           merchantSrv,
+	Handler:           handler,
 	TLSConfig:         mtlsCfg,
 	ReadHeaderTimeout: 10 * time.Second,
 }
@@ -306,18 +314,18 @@ chk.Messages = append(chk.Messages,
 
 Available helpers and constants in `ucp/google`:
 
-- Constructors: `NewErrorMessage`, `NewRecoverableError`, `NewUnrecoverableError`, `NewEscalationError`, `NewWarningMessage`, `NewDiscountWarning`.
+- Constructors: `NewErrorMessage`, `NewRecoverableError`, `NewUnrecoverableError`, `NewEscalationError`, `NewEscalationErrorChecked`, `NewWarningMessage`, `NewDiscountWarning`.
 - Classification helpers: `IsCanonicalErrorCode`, `IsWarningCode`.
 - Severities: `SeverityRecoverable`, `SeverityUnrecoverable`, `SeverityRequiresBuyerInput`, `SeverityRequiresBuyerReview`.
 - Canonical error codes (`ErrCode*`): `ErrCodeOutOfStock`, `ErrCodeItemUnavailable`, `ErrCodeItemIneligible`, `ErrCodeQuantityInvalidLimitExceeded`, `ErrCodeQuantityInvalidMinimumNotMet`, `ErrCodeTotalsInvalidMinimumNotMet`, `ErrCodeMissingBuyerInfo`, `ErrCodeAddressUndeliverable`, `ErrCodeAddressUnverifiable`, `ErrCodeMissingFulfillmentInfo`, `ErrCodeEligibilityInvalid`, `ErrCodeMissingBillingInfo`, `ErrCodeIdentityRequired` (REST 401), `ErrCodeInsufficientScope` (REST 403), `ErrCodePaymentDeclined`, `ErrCodePaymentFailed`, `ErrCodePaymentIneligible`, `ErrCodeRejectedForFraud`.
 - Canonical warning codes (`WarnCode*`): `WarnCodeTotalsChanged`, `WarnCodeDiscountCodeInvalid`, `WarnCodeDiscountCodeExpired`, `WarnCodeDiscountCodeAlreadyApplied`, `WarnCodeDiscountCodeCombinationDisallowed`, `WarnCodeDiscountCodeUserNotLoggedIn`, `WarnCodeDiscountCodeUserIneligible`.
 
 > [!NOTE]
-> UCP `2026-08-25` strict outbound schema validation enumerates `recoverable`, `requires_buyer_input`, and `requires_buyer_review` on `CheckoutMessage.severity`. If you emit `google.SeverityUnrecoverable` (`google.NewUnrecoverableError`) through `NewMerchantMux`, pass `transport.WithWireValidationMode(transport.WireValidationRequestOnly)` in `MerchantConfig.WrapperOptions`.
+> UCP `2026-08-25` strict outbound schema validation enumerates `recoverable`, `requires_buyer_input`, and `requires_buyer_review` on `CheckoutMessage.severity`. If you emit `google.SeverityUnrecoverable` (`google.NewUnrecoverableError`) through `NewMerchantMux`, set `MerchantConfig.WireValidationMode: transport.WireValidationRequestOnly`. For down-level `2026-04-08`, `2026-01-23`, and `2026-01-11` Google agents, `ucp/schema/legacy` automatically translates `messages[].message` to Google's `messages[].content` on the wire.
 
 ### 4. Extract Checkout Risk Signals (`ExtractCheckoutRiskSignals`)
 
-Read fraud/risk signals in `CompleteCheckout` across both `2026-04-08+` (`com.google.*` / `dev.ucp.*` in `req.Signals`) and legacy `2026-01-23` (`req.Extensions["risk_signals"]` with unprefixed `user_country` / `user_state`). Unknown keys are ignored safely and preserved in `signals.Raw`:
+Read fraud/risk signals across `CreateCheckout`, `UpdateCheckout`, and `CompleteCheckout` (`ExtractCreateCheckoutRiskSignals`, `ExtractUpdateCheckoutRiskSignals`, `ExtractCheckoutRiskSignals`) supporting both `2026-04-08+` (`com.google.*` / `dev.ucp.*` in `req.Signals`) and legacy `2026-01-23` (`req.Extensions["risk_signals"]` with unprefixed keys). Unknown keys are ignored safely and preserved in `signals.Raw`:
 
 ```go
 func (s *myCheckoutSvc) CompleteCheckout(ctx context.Context, id string, req *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
@@ -383,16 +391,18 @@ if _, err := google.VerifyRootCACert(rootCAPEM); err != nil {
 }
 
 // If the same listener serves both public /.well-known/ucp and protected API
-// routes, use tls.VerifyClientCertIfGiven and enforce len(r.TLS.VerifiedChains) > 0
-// on API routes. Passing tls.NoClientCert defaults fail-closed to
-// tls.RequireAndVerifyClientCert (suitable for a dedicated API listener).
+// routes, use tls.VerifyClientCertIfGiven and wrap the handler with
+// google.RequireMTLSMiddleware() (exempts /.well-known/* and rejects other
+// routes unless len(r.TLS.VerifiedChains) > 0). Passing tls.NoClientCert
+// defaults fail-closed to tls.RequireAndVerifyClientCert (dedicated API listener).
 mtlsCfg, err := google.NewMTLSConfig(rootCAPEM, tls.VerifyClientCertIfGiven)
 if err != nil {
 	return err
 }
+handler := google.RequireMTLSMiddleware()(merchantSrv)
 ```
 
-To terminate mTLS at NGINX instead of Go, call `google.GenerateNGINXMTLSConfig(google.NGINXMTLSConfig{...})`.
+To terminate mTLS at NGINX instead of Go, call `google.GenerateNGINXMTLSConfig(google.NGINXMTLSConfig{..., MCPPath: "/mcp"})`.
 
 ### 7. Generate Merchant Center Supplemental Feeds (`WriteNativeCommerceFeedTSV`)
 
@@ -419,7 +429,7 @@ Before promoting your integration from sandbox to production in **Google Merchan
 - [ ] **TLS 1.3 & mTLS on API routes:** Verify `google_ucp_root_ca.crt` matches SHA-256 `6E:B1:D7:72:57:86:32:42:8B:8C:FF:F3:4F:76:60:D6:3A:FA:62:E6:FC:F2:DA:F7:4D:CA:9A:A7:7D:F3:D0:93` (`CN=Google UCP Root CA, O=Google LLC`) via `ucp mtls verify` or `google.VerifyRootCACert`, and enforce mTLS only on UCP API paths (never `/.well-known/*`).
 - [ ] **Production Google Pay configuration:** Switch `com.google.pay` from `environment: "TEST"` to `environment: "PRODUCTION"` with your live Google Pay & Wallet Console `merchant_id`, registered `merchant_origin`, and `PAN_ONLY` enabled on your payment gateway.
 - [ ] **Separate sandbox and production credentials:** Use distinct ECDSA P-256 signing keys, `X-API-Key` secrets, OAuth credentials, and `UCP_GOOGLE_WEBHOOK_API_KEY` values between sandbox and production. Keep private keys in a secret manager or KMS (see [Signing Keys & Cloud KMS](kms-signing.md)).
-- [ ] **RFC 9421 key rotation hygiene:** Allowlist all signing keys published in Google's agent profile (including incubated keys), honor `Cache-Control`, and re-fetch on unrecognized `kid` (handled automatically by `google.NewGoogleAgentFetcher` + `ucp/signing`).
+- [ ] **RFC 9421 key rotation hygiene:** Allowlist all signing keys published in Google's agent profile (including incubated keys), honor `Cache-Control`, and perform a cooldown-bounded refresh on unrecognized `kid` (`discovery.Fetcher.RefreshProfileURL`, invoked once automatically by `ucp/transport/rest` and `ucp/transport/mcp` signature verification middleware when using `google.NewGoogleAgentFetcher`).
 - [ ] **HTTP `200 OK` business errors without PII:** Return business failures (`out_of_stock`, `payment_declined`, etc.) in HTTP `200 OK` `messages[]` using `google.NewRecoverableError` / `google.NewDiscountWarning`; never expose buyer PII/SPII.
 - [ ] **Sequential Order Lifecycle webhooks:** Deliver updates strictly in order: `processing` (order created) → `shipped` (**`tracking_number` and HTTPS `tracking_url` mandatory**) → `delivered`. Keep `Webhook-Id` and `Idempotency-Key` identical across retries and never retry `4xx`.
 - [ ] **Merchant Center account & feed prerequisites:** Verify Free Listings standing, configured return policy and customer support contacts, and a supplemental `native_commerce` feed marking ineligible products (subscriptions, pre-orders, personalized/final-sale/used items) with `checkout_eligibility=FALSE`.

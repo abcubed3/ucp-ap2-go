@@ -648,6 +648,16 @@ func (w *ServiceWrapper) ResolveAgentProfileWithVersion(ctx context.Context, met
 	return w.engine.resolveAgentProfile(ctx, meta)
 }
 
+// RefreshAgentProfile forces a cooldown-bounded refresh of agentURL using the
+// wrapper's configured discovery fetcher (for key rotation on unrecognized kid).
+// Returns (nil, false, nil) when no fetcher is configured.
+func (w *ServiceWrapper) RefreshAgentProfile(ctx context.Context, agentURL string) (*discovery.Profile, bool, error) {
+	if w == nil || w.engine == nil || w.engine.cfg.fetcher == nil || strings.TrimSpace(agentURL) == "" {
+		return nil, false, nil
+	}
+	return w.engine.cfg.fetcher.RefreshProfileURL(ctx, agentURL)
+}
+
 // SearchCatalog wraps [CatalogService.SearchCatalog].
 func (w *ServiceWrapper) SearchCatalog(ctx context.Context, meta RequestMeta, req *schema.CatalogSearchRequest) (*CallResult[schema.CatalogSearchResponse], error) {
 	if req == nil {
