@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+GORELEASE_VERSION="v0.0.0-20261221221335-b60be12c2001"
+MODULE_ROOT="github.com/abcubed3/ucp-ap2-go"
+
+usage() {
+  cat <<EOF
+Usage: ./scripts/check-gorelease.sh [v0.x.y]
+
+Runs gorelease API compatibility checks across ./ap2, ./ucp, and ./otel using
+an ephemeral local GOPROXY archive for unreleased inter-module dependencies.
+
+Fails if:
+  - gorelease reports errors for the target VERSION
+  - VERSION matches an already-published module tag while incompatible API
+    changes exist on the current branch
+  - a v0.x patch bump contains incompatible API changes
+EOF
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  usage
+  exit 0
+fi
+
+if [ "$#" -gt 1 ]; then
+  usage >&2
+  exit 2
+fi
+
+ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
+cd "$ROOT_DIR"
+
+VERSION="${1:-}"
+if [ -z "$VERSION" ] && [ -f VERSION ]; then
+  VERSION="$(tr -d '[:space:]' < VERSION)"
+fi
+if [ -z "$VERSION" ]; then
+  echo "ERROR: version argument is required (or set ./VERSION)" >&2
+  exit 2
+fi
+if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+  echo "ERROR: invalid version '$VERSION' (expected semver with leading 'v', e.g. v0.2.0)" >&2
+  exit 2
+fi
+
+GO_BIN="$(go env GOROOT)/bin/go"
+if [ ! -x "$GO_BIN" ]; then
+  GO_BIN="go"
+fi
+ACTIVE_GOTOOLCHAIN="$("$GO_BIN" env GOVERSION)"
+PROXY_URL="${GOPROXY_PUBLIC:-https://proxy.golang.org}"
+PROXY_URL="${PROXY_URL%/}"
+
+find_gorelease() {
+  if command -v gorelease >/dev/null 2>&1; then
+    command -v gorelease
+    return 0
+  fi
+  local gopath_bin
+  gopath_bin="$("$GO_BIN" env GOPATH)/bin/gorelease"
+  if [ -x "$gopath_bin" ]; then
+    printf '%s\n' "$gopath_bin"
+    return 0
+  fi
+  return 1
+}
+
+GORELEASE_BIN="$(find_gorelease || true)"
+if [ -z "$GORELEASE_BIN" ]; then
+  echo "ERROR: gorelease not found; install with: go install golang.org/x/exp/cmd/gorelease@${GORELEASE_VERSION}" >&2
+  exit 1
+fi
+
+TMP_DIR="$(mktemp -d)"
+cleanup() {
+  if [ -d "$TMP_DIR" ]; then
+    chmod -R u+w "$TMP_DIR" 2>/dev/null || true
+    rm -rf "$TMP_DIR"
+  fi
+}
+trap cleanup EXIT
+
+PRE_PROXY_DIR="$TMP_DIR/proxy"
+mkdir -p "$PRE_PROXY_DIR"
+./scripts/verify-standalone.sh --write-proxy-dir "$PRE_PROXY_DIR" --version "$VERSION" >/dev/null
+
+# Parse major.minor from semver string vX.Y.Z...
+semver_major_minor() {
+  local core="${1#v}"
+  core="${core%%-*}"
+  printf '%s\n' "${core%.*}"
+}
+
+semver_major() {
+  local core="${1#v}"
+  core="${core%%-*}"
+  printf '%s\n' "${core%%.*}"
+}
+
+echo "=== Running gorelease API compatibility checks (${VERSION}) ==="
+fail=0
+
+for mod in ap2 ucp otel; do
+  latest_tag="$(git tag -l "${mod}/v*" --sort=-v:refname | head -n 1 || true)"
+  prev_tag="$(git tag -l "${mod}/v*" --sort=-v:refname | grep -Fxv "${mod}/${VERSION}" | head -n 1 || true)"
+
+  scratch_mod="$TMP_DIR/src/$mod"
+  mkdir -p "$TMP_DIR/src"
+  cp -R "$ROOT_DIR/$mod" "$scratch_mod"
+  rm -rf "$scratch_mod/.git"
+
+  # Point inter-module requirements in the scratch copy to $VERSION so ucp and
+  # otel compile against the local working-tree APIs in PRE_PROXY_DIR.
+  (
+    cd "$scratch_mod"
+    if [ "$mod" = "ucp" ]; then
+      GOWORK=off "$GO_BIN" mod edit -require="${MODULE_ROOT}/ap2@${VERSION}"
+      GOWORK=off GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" GOSUMDB=off \
+        GOPROXY="file://${PRE_PROXY_DIR},${PROXY_URL},direct" \
+        "$GO_BIN" mod tidy
+    elif [ "$mod" = "otel" ]; then
+      GOWORK=off "$GO_BIN" mod edit \
+        -require="${MODULE_ROOT}/ap2@${VERSION}" \
+        -require="${MODULE_ROOT}/ucp@${VERSION}"
+      GOWORK=off GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" GOSUMDB=off \
+        GOPROXY="file://${PRE_PROXY_DIR},${PROXY_URL},direct" \
+        "$GO_BIN" mod tidy
+    fi
+  )
+
+  out_file="$TMP_DIR/gorelease-${mod}.out"
+
+  if [ -n "$latest_tag" ] && [ "$latest_tag" = "${mod}/${VERSION}" ]; then
+    # VERSION is still pinned to an already-published tag. Check whether HEAD
+    # introduced incompatible API changes relative to that published tag.
+    echo "Checking ${mod} against published tag ${mod}/${VERSION} (VERSION unchanged)..."
+    rc=0
+    (
+      cd "$scratch_mod"
+      GOWORK=off \
+      GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" \
+      GOSUMDB=off \
+      GOPROXY="${PROXY_URL}|file://${PRE_PROXY_DIR},direct" \
+        "$GORELEASE_BIN" -base="$VERSION"
+    ) >"$out_file" 2>&1 || rc=$?
+    if grep -Fq '## incompatible changes' "$out_file"; then
+      cat "$out_file"
+      echo "ERROR: ${mod} has incompatible API changes relative to published ${mod}/${VERSION}, but VERSION is still ${VERSION}." >&2
+      echo "       Bump VERSION (at least a minor bump for v0.x breaking changes), sync READMEs, and update CHANGELOG.md." >&2
+      fail=1
+      continue
+    fi
+    echo "OK: ${mod} has no incompatible API changes relative to published ${mod}/${VERSION}."
+    continue
+  fi
+
+  if [ -n "$prev_tag" ]; then
+    base_ver="${prev_tag#${mod}/}"
+  else
+    base_ver="none"
+  fi
+
+  echo "Checking ${mod} with gorelease -base=${base_ver} -version=${VERSION}..."
+  rc=0
+  (
+    cd "$scratch_mod"
+    GOWORK=off \
+    GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" \
+    GOSUMDB=off \
+    GOPROXY="${PROXY_URL}|file://${PRE_PROXY_DIR},direct" \
+      "$GORELEASE_BIN" -base="$base_ver" -version="$VERSION"
+  ) >"$out_file" 2>&1 || rc=$?
+
+  if [ "$rc" -ne 0 ]; then
+    cat "$out_file"
+    echo "ERROR: gorelease failed for ${mod} (-base=${base_ver} -version=${VERSION}, exit ${rc})" >&2
+    fail=1
+    continue
+  fi
+
+  if [ "$base_ver" != "none" ] && grep -Fq '## incompatible changes' "$out_file"; then
+    base_major="$(semver_major "$base_ver")"
+    target_major="$(semver_major "$VERSION")"
+    base_mm="$(semver_major_minor "$base_ver")"
+    target_mm="$(semver_major_minor "$VERSION")"
+    if [ "$base_major" = "0" ] && [ "$target_major" = "0" ] && [ "$base_mm" = "$target_mm" ]; then
+      cat "$out_file"
+      echo "ERROR: ${mod} has incompatible API changes relative to ${base_ver}; a v0.x patch bump (${VERSION}) is not allowed. Bump at least the minor version." >&2
+      fail=1
+      continue
+    fi
+  fi
+
+  echo "OK: ${mod} passed gorelease (-base=${base_ver} -version=${VERSION})."
+done
+
+if [ "$fail" -ne 0 ]; then
+  exit 1
+fi
+
+echo "=== All gorelease compatibility checks passed (${VERSION}) ==="

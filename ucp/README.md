@@ -9,7 +9,7 @@ Pure-Go SDK for the **Universal Commerce Protocol (UCP `2026-08-25`)**, includin
 Requires **Go 1.27+**:
 
 ```sh
-go get github.com/abcubed3/ucp-ap2-go/ucp@v0.1.3
+go get github.com/abcubed3/ucp-ap2-go/ucp@v0.2.0
 ```
 
 Direct dependencies of `github.com/abcubed3/ucp-ap2-go/ucp`:
@@ -23,15 +23,20 @@ Direct dependencies of `github.com/abcubed3/ucp-ap2-go/ucp`:
 | `github.com/abcubed3/ucp-ap2-go/ucp` | Exports `SpecVersion = "2026-08-25"` and `SupportedSpecVersions()` |
 | `github.com/abcubed3/ucp-ap2-go/ucp/spec` | Versioned embedded JSON Schema Draft 2020-12 snapshots (`2026-08-25/`) and `Registry` (`DefaultRegistry()`, `ValidateOperationRequest`, `ValidateOperationResponse`) |
 | `github.com/abcubed3/ucp-ap2-go/ucp/schema` | Generated canonical UCP structs (`Catalog`, `Location`, `Cart`, `Checkout`, `Order`, `Discounts`, `Loyalty`, `RecoverableError`), `WireJSON`/`SetWireJSON`/`ClearWireJSON`, `SpliceTopLevelFields`, and `VersionCodec` / `CodecRegistry` |
+| `github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy` | Deterministic `VersionCodec` and `RawVersionCodec` adapters (`Codec20260408`, `Codec20260111`) translating down-level `"2026-04-08"` and `"2026-01-11"` UCP wire formats to/from canonical `"2026-08-25"` structs while preserving extensions |
 | `github.com/abcubed3/ucp-ap2-go/ucp/discovery` | SSRF-hardened `/.well-known/ucp` `Fetcher` (256-entry ETag/TTL LRU cache, singleflight, `64`-slot semaphore, `256`-entry `15s` negative cache), IDNA Punycode `VerifyAuthority`, and `ScrubURLForTelemetry` |
 | `github.com/abcubed3/ucp-ap2-go/ucp/negotiate` | Ordered multi-version `IntersectMultiContext` indexed by `CapabilityKey{Name, Version}`, cycle-checked DAG extension resolution, and fail-closed AP2 session locking |
 | `github.com/abcubed3/ucp-ap2-go/ucp/payment` | Completion instrument extraction (`ExtractCompletionInstruments`), terms & split validation (`ResolvePaymentTerms`, `ValidateSplitInstruments`), `payment.authentication` action lookup (`FindAuthenticationActions`), and raw-PAN Luhn rejection (`ContainsRawPAN`, `ValidateRawJSONNoPAN`) |
-| `github.com/abcubed3/ucp-ap2-go/ucp/signing` | RFC 8941 `UCP-Agent` (`ParseUCPAgentWithOptions`, `FormatUCPAgentWithVersion`), RFC 9421 `ecdsa-p256-sha256` signatures, RFC 9530 `Content-Digest`, mTLS, and `ValidateP256Signer` (`CachedP256Signer`) |
-| `github.com/abcubed3/ucp-ap2-go/ucp/transport` | Inverted raw-JSON `EnvelopeEngine`, `ServiceWrapper`, capability-split `Handlers`, `BuildMerchantProfile`, `CheckoutSessionStore` & `IdempotencyStore` SPIs, `HTTPStatusForError`, and `SanitizeMessage` |
+| `github.com/abcubed3/ucp-ap2-go/ucp/signing` | RFC 8941 `UCP-Agent` (`ParseUCPAgentWithOptions`, `FormatUCPAgentWithVersion`), RFC 9421 `ecdsa-p256-sha256` request & response signing (`SignResponse`, `NewResponseSigningMiddleware`), RFC 9530 `Content-Digest`, mTLS, and `ValidateP256Signer` (`CachedP256Signer`) |
+| `github.com/abcubed3/ucp-ap2-go/ucp/transport` | Inverted raw-JSON `EnvelopeEngine`, `ServiceWrapper`, capability-split `Handlers` (`CatalogSearch`, `CatalogLookup`, `Location`, `Ask`, `Cart`, `Checkout`, `Order`), `CheckoutWireFinalizer`, `BuildMerchantProfile`, `CheckoutSessionStore` & `IdempotencyStore` SPIs, `HTTPStatusForError`, and `SanitizeMessage` |
 | `github.com/abcubed3/ucp-ap2-go/ucp/transport/rest` | UCP REST `Client` and dynamic route-filtering `http.Handler` (`NewHandlerFromHandlers`, `NewHandlerFromWrapper`) |
 | `github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp` | Official `go-sdk` MCP Streamable HTTP `Client`, `NewHandlerFromHandlers`, `NewServerWithOptions` (`WithOmitDuplicateTextContent`), and `mcp.SessionStore` (`Stateless: true` mode) |
+| `github.com/abcubed3/ucp-ap2-go/ucp/transport/a2a` | UCP Agent2Agent (`A2A` v1.0) transport binding: SSRF-hardened `AgentCard` discovery & publishing (`BuildAgentCard`, `AgentCardHandler`), bidirectional `a2a.ucp.*` / AP2 `DataPart` marshaling, inbound JSON-RPC 2.0 server (`NewHandlerFromWrapper`), and outbound `Client` |
 | `github.com/abcubed3/ucp-ap2-go/ucp/transport/embedded` | UCP Embedded Action Protocol (`ActionHostSession`, `NewActionHostSession`, `HandleFrameContext`, `ReconcileActionOutcome`, `BuildActionCSPFrameSrc`) over JSON-RPC 2.0 `postMessage` frames (`action.ready`, `action.done`, `action.error`) |
 | `github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy` | HTTP, MCP, and `http.Flusher`-preserving SSE reverse-proxy handlers (`NewRESTProxyHandler`, `NewMCPProxyHandler`) |
+| `github.com/abcubed3/ucp-ap2-go/ucp/identity` | UCP `dev.ucp.common.identity_linking` OAuth 2.0 client & server helpers (RFC 8414 metadata, RFC 7636 PKCE S256, RFC 7523 `private_key_jwt`, RFC 7009 revocation, RFC 7591 dynamic registration, and Accelerated IdP Chaining) |
+| `github.com/abcubed3/ucp-ap2-go/ucp/permalink` | UCP `dev.ucp.shopping.permalink` deterministic browser intent URL construction (`BuildURL`, `BuildEndpointURL`), parsing (`ParseRequest`), and GET-only storefront redirect handler (`NewRedirectHandler`) |
+| `github.com/abcubed3/ucp-ap2-go/ucp/catalogfeed` | UCP `dev.ucp.shopping.catalog.feed` discovery (`ExtractFeedConfigs`), SSRF-hardened streaming retrieval (`FeedFetcher`), SHA-256 verification, and gzipped JSONL streaming (`StreamJSONL`, `WriteJSONL`) |
 | `github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge` | `WrapCheckoutService`, `WrapEnvelopeHandler`, `SignCheckout` / `SignCheckoutRaw`, `VerifyCompletion`, `AttachReceipts` / `AttachReceiptsRaw`, `VerifyReceipts` / `VerifyReceiptsRaw`, `RedemptionStore` / `RedemptionGuard`, all 7 normative UCP AP2 error codes, and `ucp` ↔ `ap2` converters |
 | `github.com/abcubed3/ucp-ap2-go/ucp/webhooks` | RFC 9421 signed Order Lifecycle `Sender` (`4` attempts) and `NewReceiverHandler` with `DeduplicationStore` |
 | `github.com/abcubed3/ucp-ap2-go/ucp/google` | Google UCP merchant integration SDK (`NewMerchantMux`, `NewGatewayGooglePayHandler` / `NewDirectGooglePayHandler`, `APIKeyMiddleware`, `OrderWebhookClient` & `ValidateOrderWebhook`, canonical error/warning helpers, `ExtractCheckoutRiskSignals`, `VerifyRootCACert` / `NewMTLSConfig`, `ValidateEndpoint`, and `WriteNativeCommerceFeedTSV`) |

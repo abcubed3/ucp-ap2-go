@@ -614,6 +614,10 @@ func main() {
 		failures = append(failures, docFailures...)
 	}
 
+	// 3. Verify every non-internal public package in ap2 and ucp is referenced in
+	// <module>/README.md, <module>/doc.go, and AGENTS.md.
+	failures = append(failures, checkPublicPackageDocs(root, sortedPaths, pkgs)...)
+
 	if len(failures) > 0 {
 		for _, f := range failures {
 			fmt.Fprintf(os.Stderr, "ERROR: %s\n", f)
@@ -878,6 +882,144 @@ func checkDocFile(docFile string, info *pkgInfo, pkgs map[string]*pkgInfo) ([]st
 
 	checkBlocks(doc.Content)
 	return failures, nil
+}
+
+func checkPublicPackageDocs(root string, sortedPaths []string, pkgs map[string]*pkgInfo) []string {
+	var failures []string
+
+	agentsBytes, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		return []string{fmt.Sprintf("read AGENTS.md: %v", err)}
+	}
+	agentsText := string(agentsBytes)
+
+	for _, mod := range []string{"ap2", "ucp"} {
+		readmePath := filepath.Join(root, mod, "README.md")
+		readmeBytes, err := os.ReadFile(readmePath)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("read %s/README.md: %v", mod, err))
+			continue
+		}
+		readmeText := string(readmeBytes)
+
+		docPath := filepath.Join(root, mod, "doc.go")
+		hasRootDoc, docLinks, err := collectDocFilePackageLinks(docPath, pkgs[repoModuleRoot+"/"+mod])
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("parse %s/doc.go: %v", mod, err))
+			continue
+		}
+
+		modBulletLine := findAgentsModuleLine(agentsText, mod)
+		modRootIP := repoModuleRoot + "/" + mod
+
+		for _, ip := range sortedPaths {
+			if ip != modRootIP && !strings.HasPrefix(ip, modRootIP+"/") {
+				continue
+			}
+			if hasInternalSegment(ip) {
+				continue
+			}
+
+			if !containsExactImportPath(readmeText, ip) {
+				failures = append(failures, fmt.Sprintf("public package %s is not referenced in %s/README.md", ip, mod))
+			}
+
+			if ip == modRootIP {
+				if !hasRootDoc {
+					failures = append(failures, fmt.Sprintf("public package %s is missing package doc comment in %s/doc.go", ip, mod))
+				}
+				if modBulletLine == "" && !containsExactImportPath(agentsText, ip) {
+					failures = append(failures, fmt.Sprintf("public package %s is not referenced in AGENTS.md", ip))
+				}
+			} else {
+				if !docLinks[ip] {
+					failures = append(failures, fmt.Sprintf("public package %s is not linked in %s/doc.go", ip, mod))
+				}
+				subpkg := strings.TrimPrefix(ip, modRootIP+"/")
+				inBullet := modBulletLine != "" && strings.Contains(modBulletLine, "`"+subpkg+"`")
+				inFull := containsExactImportPath(agentsText, ip) || strings.Contains(agentsText, "`"+mod+"/"+subpkg+"`")
+				if !inBullet && !inFull {
+					failures = append(failures, fmt.Sprintf("public package %s is not referenced in AGENTS.md", ip))
+				}
+			}
+		}
+	}
+
+	return failures
+}
+
+func containsExactImportPath(text, importPath string) bool {
+	re := regexp.MustCompile(`(?:^|[^A-Za-z0-9_/-])` + regexp.QuoteMeta(importPath) + `(?:$|[^A-Za-z0-9_/-])`)
+	return re.MatchString(text)
+}
+
+func findAgentsModuleLine(agentsText, mod string) string {
+	prefix := "- **`" + mod + "/`**:"
+	for line := range strings.SplitSeq(agentsText, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+			return line
+		}
+	}
+	return ""
+}
+
+func collectDocFilePackageLinks(docFile string, info *pkgInfo) (bool, map[string]bool, error) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, docFile, nil, parser.ParseComments)
+	if err != nil {
+		return false, nil, err
+	}
+	if f.Doc == nil || strings.TrimSpace(f.Doc.Text()) == "" {
+		return false, map[string]bool{}, nil
+	}
+
+	var p comment.Parser
+	if info != nil {
+		p.LookupPackage = func(name string) (string, bool) {
+			ip, ok := info.imports[name]
+			return ip, ok
+		}
+		p.LookupSym = func(recv, name string) bool {
+			if recv != "" {
+				return info.symbols[recv+"."+name]
+			}
+			return info.symbols[name]
+		}
+	}
+
+	doc := p.Parse(f.Doc.Text())
+	links := make(map[string]bool)
+
+	var scanText func(texts []comment.Text)
+	scanText = func(texts []comment.Text) {
+		for _, t := range texts {
+			switch v := t.(type) {
+			case *comment.DocLink:
+				if v.ImportPath != "" {
+					links[v.ImportPath] = true
+				}
+			case *comment.Link:
+				scanText(v.Text)
+			}
+		}
+	}
+	var scanBlocks func(blocks []comment.Block)
+	scanBlocks = func(blocks []comment.Block) {
+		for _, b := range blocks {
+			switch v := b.(type) {
+			case *comment.Paragraph:
+				scanText(v.Text)
+			case *comment.Heading:
+				scanText(v.Text)
+			case *comment.List:
+				for _, item := range v.Items {
+					scanBlocks(item.Content)
+				}
+			}
+		}
+	}
+	scanBlocks(doc.Content)
+	return true, links, nil
 }
 EOF
 

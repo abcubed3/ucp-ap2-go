@@ -12,10 +12,10 @@ Requires **Go 1.27+**. Install only the module(s) you need:
 
 ```sh
 # Standalone AP2 v0.2 mandates, verification, receipts, and A2A envelopes (stdlib-only)
-go get github.com/abcubed3/ucp-ap2-go/ap2@v0.1.3
+go get github.com/abcubed3/ucp-ap2-go/ap2@v0.2.0
 
 # Full UCP 2026-08-25 client, merchant server, REST/MCP/SSE reverse proxy, and AP2 bridge
-go get github.com/abcubed3/ucp-ap2-go/ucp@v0.1.3
+go get github.com/abcubed3/ucp-ap2-go/ucp@v0.2.0
 
 # Optional OpenTelemetry API adapters (lockstep version with ucp; zero otel/sdk dependency)
 go get github.com/abcubed3/ucp-ap2-go/otel@v0.1.3
@@ -143,6 +143,7 @@ To run a self-contained AP2 `v0.2` offline multi-role demo — OpenID4VP `com.em
   - [docs/merchant-server-guide.md](docs/merchant-server-guide.md) — Building a Go merchant server step by step
   - [docs/google-ucp-integration.md](docs/google-ucp-integration.md) — Integrating a merchant with Google UCP using the `ucp` CLI (`ucp/cmd/ucp`) and `ucp/google` SDK
   - [docs/gateway-proxy-guide.md](docs/gateway-proxy-guide.md) — Deploying a UCP + AP2 reverse-proxy gateway in front of non-Go backends
+  - [docs/ap2-roles-guide.md](docs/ap2-roles-guide.md) — Coordinating AP2 v0.2 Shopping Agent, Credential Provider, Processor, and OpenID4VP delegation
   - [docs/state-stores.md](docs/state-stores.md) — Scaling across replicas with Redis, PostgreSQL, or Cloud Spanner
   - [docs/kms-signing.md](docs/kms-signing.md) — Choosing signing keys, caching Cloud KMS signers, and sizing quota
 - **Governance & Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) · [Taskfile.yml](Taskfile.yml) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · [LICENSE](LICENSE)
