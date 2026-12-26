@@ -117,6 +117,7 @@ done
 ### Conformance & Live Integration Tests
 - **Offline golden vectors** run automatically during `go test` (`ap2/conformance_vectors_test.go`, `ucp/conformance_vectors_test.go`).
 - **Upstream bidirectional Docker conformance**: `./scripts/run-upstream-conformance.sh` (set `SKIP_DOCKER_CONFORMANCE=1` locally only when Docker is intentionally unavailable; CI leaves it unset).
+- **Upstream drift check**: `./scripts/check-upstream-drift.sh` inspects all six targets in `conformance/upstream-lock.json` against upstream GitHub releases and branches (supports `--format json`, `--json-out`, `--markdown-out`, `--fail-on-drift`, and `GITHUB_TOKEN` to avoid unauthenticated API rate limits).
 - **Live integration tests** (`ucp/ucpcheck/live_integration_test.go`) are gated by `//go:build integration` and env vars (`UCP_SMOKE_URL`, `UCP_LIVE_PROXY_UPSTREAM`, `UCP_LIVE_ALLOW_LOOPBACK`).
 
 ---

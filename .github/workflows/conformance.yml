@@ -73,6 +73,16 @@ jobs:
         with:
           go-version-file: go.work
 
+      - name: Resolve ucp-schema version from upstream lockfile
+        id: ucp_schema
+        run: |
+          version="$(python3 -c 'import json; print(json.load(open("conformance/upstream-lock.json"))["targets"]["ucp_schema"]["spec_version"].strip())')"
+          if [ -z "$version" ]; then
+            echo "ERROR: targets.ucp_schema.spec_version is missing in conformance/upstream-lock.json" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
       - name: Cache Cargo registry and ucp-schema binary
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -80,10 +90,167 @@ jobs:
             ~/.cargo/bin/ucp-schema
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-          key: ${{ runner.os }}-ucp-schema-2.2.0
+          key: ${{ runner.os }}-ucp-schema-${{ steps.ucp_schema.outputs.version }}
 
       - name: Lint UCP schemas and validate golden vectors with ucp-schema
         env:
           INSTALL_UCP_SCHEMA: "1"
-          UCP_SCHEMA_VERSION: "2.2.0"
+          UCP_SCHEMA_VERSION: ${{ steps.ucp_schema.outputs.version }}
         run: ./scripts/check-ucp-schema.sh
+
+  upstream-drift:
+    name: Upstream Lockfile Drift Check
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Check upstream repositories for drift
+        id: drift_check
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ./scripts/check-upstream-drift.sh \
+            --json-out /tmp/upstream-drift.json \
+            --markdown-out /tmp/upstream-drift.md
+
+      - name: Write drift report to step summary
+        if: always()
+        run: |
+          if [ -f /tmp/upstream-drift.md ]; then
+            cat /tmp/upstream-drift.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "## Upstream Drift Report"
+              echo ""
+              echo "Drift check did not produce a report. Inspect workflow logs for details."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Sync deduplicated upstream-drift tracking issue
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const label = 'upstream-drift';
+            const issueTitle = 'Upstream conformance targets have drifted';
+            const marker = '<!-- upstream-drift-tracker -->';
+
+            if (!fs.existsSync('/tmp/upstream-drift.json') || !fs.existsSync('/tmp/upstream-drift.md')) {
+              core.warning('Drift report files are missing; skipping issue updates to preserve issue state.');
+              return;
+            }
+
+            const report = JSON.parse(fs.readFileSync('/tmp/upstream-drift.json', 'utf8'));
+            const markdown = fs.readFileSync('/tmp/upstream-drift.md', 'utf8').trim();
+            const summary = report.summary || {};
+
+            if (summary.has_errors || (summary.errors || 0) > 0) {
+              core.warning(
+                `Upstream drift check encountered ${summary.errors || 'one or more'} API/network error(s); ` +
+                'skipping issue updates to avoid corrupting issue state.'
+              );
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+
+            const existingResp = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              labels: label,
+              state: 'open',
+              per_page: 100,
+            });
+            const openIssues = existingResp.data
+              .filter((item) => !item.pull_request)
+              .sort((a, b) => a.number - b.number);
+
+            if (summary.has_drift) {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name: label });
+              } catch (err) {
+                if (err.status === 404) {
+                  try {
+                    await github.rest.issues.createLabel({
+                      owner,
+                      repo,
+                      name: label,
+                      color: 'd93f0b',
+                      description: 'Tracks upstream UCP/AP2 conformance lockfile drift',
+                    });
+                  } catch (createErr) {
+                    if (createErr.status !== 422) {
+                      throw createErr;
+                    }
+                  }
+                } else {
+                  throw err;
+                }
+              }
+
+              const body = [
+                marker,
+                markdown,
+                '',
+                `Workflow run: ${runUrl}`,
+                '',
+                'This tracking issue is automatically updated on scheduled drift checks and closed once all six targets in `conformance/upstream-lock.json` match upstream.',
+              ].join('\n');
+
+              if (openIssues.length > 0) {
+                const primary = openIssues[0];
+                await github.rest.issues.update({
+                  owner,
+                  repo,
+                  issue_number: primary.number,
+                  title: issueTitle,
+                  body,
+                });
+                core.info(`Updated existing upstream-drift issue #${primary.number}.`);
+              } else {
+                const created = await github.rest.issues.create({
+                  owner,
+                  repo,
+                  title: issueTitle,
+                  body,
+                  labels: [label],
+                });
+                core.info(`Created upstream-drift issue #${created.data.number}.`);
+              }
+            } else if (openIssues.length > 0) {
+              const note = [
+                'All six targets in `conformance/upstream-lock.json` are now synced with upstream.',
+                '',
+                markdown,
+                '',
+                `Workflow run: ${runUrl}`,
+              ].join('\n');
+
+              for (const issue of openIssues) {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  body: note,
+                });
+                await github.rest.issues.update({
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  state: 'closed',
+                  state_reason: 'completed',
+                });
+                core.info(`Closed synced upstream-drift issue #${issue.number}.`);
+              }
+            } else {
+              core.info('All six upstream targets are synced and no open tracking issue exists.');
+            }

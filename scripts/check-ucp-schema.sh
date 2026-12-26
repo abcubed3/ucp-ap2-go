@@ -4,7 +4,26 @@ set -euo pipefail
 ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
 cd "$ROOT_DIR"
 
-UCP_SCHEMA_VERSION="${UCP_SCHEMA_VERSION:-2.2.0}"
+LOCKFILE="${ROOT_DIR}/conformance/upstream-lock.json"
+if [ -z "${UCP_SCHEMA_VERSION:-}" ]; then
+  if [ ! -f "$LOCKFILE" ]; then
+    echo "ERROR: upstream lockfile not found at $LOCKFILE" >&2
+    exit 1
+  fi
+  UCP_SCHEMA_VERSION="$(python3 - "$LOCKFILE" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+
+version = doc.get("targets", {}).get("ucp_schema", {}).get("spec_version", "").strip()
+if not version:
+    raise SystemExit(f"ERROR: missing targets.ucp_schema.spec_version in {sys.argv[1]}")
+print(version)
+PY
+)"
+fi
 UCP_SPEC_VERSION="${UCP_SPEC_VERSION:-2026-08-25}"
 SCHEMAS_DIR="${ROOT_DIR}/ucp/spec/${UCP_SPEC_VERSION}/schemas"
 VECTORS_FILE="${ROOT_DIR}/ucp/testdata/vectors/ucp_checkout_vectors.json"
