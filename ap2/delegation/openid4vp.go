@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -16,7 +15,7 @@ import (
 // Credentials API (`navigator.credentials.get`) mediation.
 type DPCRequest struct {
 	Protocol string               `json:"protocol"`
-	Request  AuthorizationRequest `json:"request"`
+	Request  AuthorizationRequest `json:"data"`
 }
 
 // AuthorizationRequest models an unsigned or signed OpenID4VP request targeting `dc_api`.
@@ -30,10 +29,14 @@ type AuthorizationRequest struct {
 	ClientID        string          `json:"client_id,omitzero"`
 }
 
-// ClientMetadata declares the relying party `client_id_scheme` and supported `vp_formats`.
+// ClientMetadata declares the relying party's supported presentation formats.
 type ClientMetadata struct {
+	// ClientIDScheme is a legacy OpenID4VP draft field removed in OpenID4VP 1.0.
+	//
+	// Deprecated: OpenID4VP 1.0 removed client_id_scheme; unsigned dc_api
+	// requests omit client_id_scheme.
 	ClientIDScheme string             `json:"client_id_scheme,omitzero"`
-	VPFormats      VPFormatsSupported `json:"vp_formats"`
+	VPFormats      VPFormatsSupported `json:"vp_formats_supported"`
 }
 
 // VPFormatsSupported declares OpenID4VP `dc+sd-jwt` format algorithm capabilities.
@@ -59,6 +62,9 @@ func (r DPCRequest) Validate() error {
 	if r.Request.ResponseMode != ResponseModeDCAPI {
 		return fmt.Errorf("%w: response_mode %q, want %q", ErrInvalidRequest, r.Request.ResponseMode, ResponseModeDCAPI)
 	}
+	if r.Protocol == ProtocolOpenID4VPUnsigned && r.Request.ClientID != "" {
+		return fmt.Errorf("%w: client_id must not be set on %s requests", ErrInvalidRequest, ProtocolOpenID4VPUnsigned)
+	}
 	if !hasSufficientNonceEntropy(r.Request.Nonce) {
 		return fmt.Errorf("%w: nonce requires at least 128 bits of entropy (>=16 decoded bytes or >=22 url-safe chars)", ErrInvalidRequest)
 	}
@@ -66,7 +72,7 @@ func (r DPCRequest) Validate() error {
 		return err
 	}
 	if r.Request.ClientMetadata == nil || r.Request.ClientMetadata.VPFormats.DCSDJWT == nil {
-		return fmt.Errorf("%w: client_metadata.vp_formats[dc+sd-jwt] is required", ErrInvalidRequest)
+		return fmt.Errorf("%w: client_metadata.vp_formats_supported[dc+sd-jwt] is required", ErrInvalidRequest)
 	}
 	fmts := r.Request.ClientMetadata.VPFormats.DCSDJWT
 	if len(fmts.SDJWTAlgValues) == 0 || len(fmts.KBJWTAlgValues) == 0 {
@@ -97,6 +103,11 @@ func (r DPCRequest) Validate() error {
 func (r DPCRequest) MarshalJSON() ([]byte, error) {
 	if err := r.Validate(); err != nil {
 		return nil, err
+	}
+	if r.Protocol == ProtocolOpenID4VPUnsigned && r.Request.ClientMetadata != nil && r.Request.ClientMetadata.ClientIDScheme != "" {
+		cm := *r.Request.ClientMetadata
+		cm.ClientIDScheme = ""
+		r.Request.ClientMetadata = &cm
 	}
 	type alias DPCRequest
 	return json.Marshal(alias(r))
@@ -140,7 +151,7 @@ type DPCRequestBuilder struct {
 }
 
 // NewDPCRequestBuilder initializes a [DPCRequestBuilder] configured for
-// `openid4vp-v1-unsigned`, `vp_token`, `dc_api`, `x509_san_dns`, and AP2 `dc+sd-jwt` algorithms.
+// `openid4vp-v1-unsigned`, `vp_token`, `dc_api`, and AP2 `dc+sd-jwt` algorithms.
 func NewDPCRequestBuilder() *DPCRequestBuilder {
 	return &DPCRequestBuilder{
 		req: DPCRequest{
@@ -149,7 +160,6 @@ func NewDPCRequestBuilder() *DPCRequestBuilder {
 				ResponseType: ResponseTypeVPToken,
 				ResponseMode: ResponseModeDCAPI,
 				ClientMetadata: &ClientMetadata{
-					ClientIDScheme: ClientIDSchemeX509SANDNS,
 					VPFormats: VPFormatsSupported{
 						DCSDJWT: &SDJWTFormatsSupported{
 							SDJWTAlgValues: []string{vdc.AlgES256, vdc.AlgES384, vdc.AlgEdDSA},
@@ -174,8 +184,14 @@ func (b *DPCRequestBuilder) ClientID(clientID string) *DPCRequestBuilder {
 	return b
 }
 
-// ClientIDScheme sets client_metadata.client_id_scheme (default `x509_san_dns`).
+// ClientIDScheme sets client_metadata.client_id_scheme.
+//
+// Deprecated: OpenID4VP 1.0 removed client_id_scheme; unsigned dc_api
+// requests omit client_id_scheme.
 func (b *DPCRequestBuilder) ClientIDScheme(scheme string) *DPCRequestBuilder {
+	if b.req.Request.ClientMetadata == nil {
+		b.req.Request.ClientMetadata = &ClientMetadata{}
+	}
 	b.req.Request.ClientMetadata.ClientIDScheme = scheme
 	return b
 }
@@ -212,7 +228,7 @@ func (b *DPCRequestBuilder) Build() (DPCRequest, error) {
 		}
 		out.Request.Nonce = n
 	}
-	if err := out.Validate(); err != nil && errors.Is(err, ErrInvalidRequest) {
+	if err := out.Validate(); err != nil {
 		return DPCRequest{}, err
 	}
 	return out, nil

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -55,22 +56,66 @@ type DelegateTransactionData struct {
 	TransactionDataHashesAlg []string          `json:"transaction_data_hashes_alg"`
 }
 
-// FormatDisplayAmount formats integer minor-unit [mandate.Amount] using 2 decimal
-// places (e.g., `"USD 15.00"`) without floating-point arithmetic.
-func FormatDisplayAmount(a mandate.Amount) string {
-	neg := ""
-	v := a.Amount
-	if v < 0 {
-		neg = "-"
-		v = -v
+// currencyMinorUnitExponent returns the ISO 4217 minor-unit decimal exponent
+// for currency (0 for zero-decimal currencies like JPY/KRW, 3 for three-decimal
+// currencies like KWD/BHD/OMR, and 2 for all other ISO 4217 currencies).
+func currencyMinorUnitExponent(currency string) int {
+	switch strings.ToUpper(currency) {
+	case "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW",
+		"PYG", "RWF", "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF":
+		return 0
+	case "BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND":
+		return 3
+	default:
+		return 2
 	}
-	whole := v / 100
-	frac := v % 100
-	return fmt.Sprintf("%s %s%d.%02d", strings.ToUpper(a.Currency), neg, whole, frac)
 }
 
-// ParseDisplayAmount parses `"USD 15.00"` (or `"USD 15"`) deterministically
-// into an integer minor-unit [mandate.Amount] without float rounding.
+func pow10Int64(exp int) int64 {
+	scale := int64(1)
+	for range exp {
+		scale *= 10
+	}
+	return scale
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// FormatDisplayAmount formats integer minor-unit [mandate.Amount] using the
+// ISO 4217 minor-unit exponent for the currency (e.g., `"JPY 1500"`,
+// `"USD 15.00"`, `"KWD 15.000"`) without floating-point arithmetic.
+func FormatDisplayAmount(a mandate.Amount) string {
+	cur := strings.ToUpper(a.Currency)
+	exp := currencyMinorUnitExponent(cur)
+	v := a.Amount
+	if exp == 0 {
+		return fmt.Sprintf("%s %d", cur, v)
+	}
+	scale := pow10Int64(exp)
+	neg := ""
+	whole := v / scale
+	frac := v % scale
+	if v < 0 {
+		neg = "-"
+		whole = -whole
+		frac = -frac
+	}
+	return fmt.Sprintf("%s %s%d.%0*d", cur, neg, whole, exp, frac)
+}
+
+// ParseDisplayAmount parses an ISO 4217 display amount (such as `"JPY 1500"`,
+// `"USD 15.00"`, `"USD 15"`, or `"KWD 15.000"`) deterministically into an
+// integer minor-unit [mandate.Amount] without float rounding.
 func ParseDisplayAmount(s string) (mandate.Amount, error) {
 	fields := strings.Fields(strings.TrimSpace(s))
 	if len(fields) != 2 {
@@ -82,31 +127,36 @@ func ParseDisplayAmount(s string) (mandate.Amount, error) {
 		return mandate.Amount{}, fmt.Errorf("%w: negative display amount %q", ErrTransactionDataMismatch, s)
 	}
 	intPart, fracPart, hasDot := strings.Cut(rawNum, ".")
-	if intPart == "" {
+	if !isASCIIDigits(intPart) {
 		return mandate.Amount{}, fmt.Errorf("%w: invalid display number %q", ErrTransactionDataMismatch, rawNum)
 	}
 	whole, err := strconv.ParseInt(intPart, 10, 64)
 	if err != nil {
 		return mandate.Amount{}, fmt.Errorf("%w: invalid whole amount %q: %w", ErrTransactionDataMismatch, rawNum, err)
 	}
-	var cents int64
+	exp := currencyMinorUnitExponent(cur)
+	var frac int64
 	if hasDot {
-		switch len(fracPart) {
-		case 1:
-			fracPart += "0"
-		case 2:
-		default:
-			return mandate.Amount{}, fmt.Errorf("%w: display amount fractional precision must be 1 or 2 digits, got %q", ErrTransactionDataMismatch, rawNum)
+		if exp == 0 {
+			return mandate.Amount{}, fmt.Errorf("%w: currency %s does not allow fractional digits, got %q", ErrTransactionDataMismatch, cur, rawNum)
 		}
-		c, err := strconv.ParseInt(fracPart, 10, 64)
-		if err != nil || c < 0 {
+		if len(fracPart) == 0 || len(fracPart) > exp || !isASCIIDigits(fracPart) {
+			return mandate.Amount{}, fmt.Errorf("%w: display amount fractional precision for %s must be 1 to %d digits, got %q", ErrTransactionDataMismatch, cur, exp, rawNum)
+		}
+		padded := fracPart + strings.Repeat("0", exp-len(fracPart))
+		f, err := strconv.ParseInt(padded, 10, 64)
+		if err != nil || f < 0 {
 			return mandate.Amount{}, fmt.Errorf("%w: invalid fractional amount %q", ErrTransactionDataMismatch, rawNum)
 		}
-		cents = c
+		frac = f
+	}
+	scale := pow10Int64(exp)
+	if whole > (math.MaxInt64-frac)/scale {
+		return mandate.Amount{}, fmt.Errorf("%w: display amount overflows int64: %q", ErrTransactionDataMismatch, rawNum)
 	}
 	out := mandate.Amount{
 		Currency: cur,
-		Amount:   whole*100 + cents,
+		Amount:   whole*scale + frac,
 	}
 	if err := out.Validate(); err != nil {
 		return mandate.Amount{}, fmt.Errorf("%w: %w", ErrTransactionDataMismatch, err)
