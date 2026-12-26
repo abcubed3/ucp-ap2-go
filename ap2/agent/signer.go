@@ -491,6 +491,7 @@ func (s *MandateSigner) signClosedPayment(ctx context.Context, id MandateHandleI
 		MerchantName:    in.Payee.Name,
 		MerchantWebsite: in.Payee.Website,
 		InstrumentID:    in.PaymentInstrument.ID,
+		InstrumentType:  in.PaymentInstrument.Type,
 	}); mErr == nil {
 		parentToken = minAttempt
 	}

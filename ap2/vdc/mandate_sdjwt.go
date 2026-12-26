@@ -101,6 +101,9 @@ func IssueOpenCheckoutMandateV2(signer crypto.Signer, m *mandate.OpenCheckoutMan
 	if err := m.Validate(); err != nil {
 		return "", err
 	}
+	if err := validateOpenCheckoutIssuance(m); err != nil {
+		return "", err
+	}
 	claims, err := ClaimsMap(m)
 	if err != nil {
 		return "", err
@@ -274,6 +277,9 @@ func DelegateMandate(prevChainToken string, holderSigner crypto.Signer, opts Del
 			if err = v.Validate(); err != nil {
 				return "", err
 			}
+			if err = validateOpenCheckoutIssuance(v); err != nil {
+				return "", err
+			}
 			cm, err = ClaimsMap(v)
 			spec = OpenCheckoutMandateDisclosureSpec(v)
 		case *mandate.PaymentMandate:
@@ -358,6 +364,7 @@ type MandateDisclosureFilter struct {
 	MerchantName    string
 	MerchantWebsite string
 	InstrumentID    string
+	InstrumentType  string
 	SKUs            []string
 	HideCheckoutJWT bool
 }
@@ -393,9 +400,15 @@ func SelectMinimalMandateDisclosures(tokenOrChain string, hopIndex int, filter M
 				return true
 			}
 			// Discriminate between Merchant/Payee (`name`) and PaymentInstrument (`type`).
-			if _, hasType := m["type"]; hasType && filter.InstrumentID != "" {
+			if instType, hasType := m["type"].(string); hasType && (filter.InstrumentID != "" || filter.InstrumentType != "") {
 				id, _ := m["id"].(string)
-				return id == filter.InstrumentID
+				if filter.InstrumentID != "" && id != filter.InstrumentID {
+					return false
+				}
+				if filter.InstrumentType != "" && instType != filter.InstrumentType {
+					return false
+				}
+				return true
 			}
 			if _, hasName := m["name"]; hasName && (filter.MerchantID != "" || filter.MerchantName != "") {
 				id, _ := m["id"].(string)
@@ -426,4 +439,19 @@ func SelectMinimalMandateDisclosures(tokenOrChain string, hopIndex int, filter M
 		return SelectDisclosuresTree(tokenOrChain, predicate)
 	}
 	return PresentChain(tokenOrChain, hopIndex, predicate)
+}
+
+func validateOpenCheckoutIssuance(m *mandate.OpenCheckoutMandate) error {
+	for _, c := range m.TypedConstraints {
+		li, ok := c.(mandate.CheckoutLineItemsConstraint)
+		if !ok {
+			continue
+		}
+		for i, item := range li.Items {
+			if len(item.AcceptableItems) == 0 {
+				return fmt.Errorf("%w: %s.items[%d] (%q) acceptable_items must be non-empty", mandate.ErrInvalidMandate, mandate.ConstraintCheckoutLineItems, i, item.ID)
+			}
+		}
+	}
+	return nil
 }

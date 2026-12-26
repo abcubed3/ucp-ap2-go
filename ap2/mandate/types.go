@@ -167,15 +167,20 @@ type LineItemRequirements struct {
 	Quantity        int64  `json:"quantity"`
 }
 
-// Validate checks LineItemRequirements invariants. An empty AcceptableItems slice
-// is permitted (representing a wildcard slot), provided it is non-nil or
-// normalized cleanly on serialization.
+// Validate checks LineItemRequirements structural invariants. A non-nil empty
+// AcceptableItems slice is permitted during verification-time decoding of
+// redacted SD-JWTs (where undisclosed array elements are omitted and fail
+// closed during constraint evaluation); mandate builders and issuers enforce
+// at least one acceptable item.
 func (r LineItemRequirements) Validate() error {
 	if r.ID == "" {
 		return fmt.Errorf("%w: line item requirement id is required", ErrInvalidMandate)
 	}
 	if r.Quantity <= 0 {
 		return fmt.Errorf("%w: line item requirement %q quantity must be positive", ErrInvalidMandate, r.ID)
+	}
+	if r.AcceptableItems == nil {
+		return fmt.Errorf("%w: line item requirement %q acceptable_items is required", ErrInvalidMandate, r.ID)
 	}
 	for i := range r.AcceptableItems {
 		if err := r.AcceptableItems[i].Validate(); err != nil {

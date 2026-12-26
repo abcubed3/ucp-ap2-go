@@ -1,6 +1,9 @@
 package mandate
 
-import "slices"
+import (
+	"fmt"
+	"slices"
+)
 
 // CheckoutMandateBuilder constructs and validates an AP2 v0.2 [CheckoutMandate].
 type CheckoutMandateBuilder struct {
@@ -91,6 +94,17 @@ func (b *OpenCheckoutMandateV2Builder) Build() (*OpenCheckoutMandate, error) {
 	out.TypedConstraints = slices.Clone(b.m.TypedConstraints)
 	if err := out.Validate(); err != nil {
 		return nil, err
+	}
+	for _, c := range out.TypedConstraints {
+		li, ok := c.(CheckoutLineItemsConstraint)
+		if !ok {
+			continue
+		}
+		for i, item := range li.Items {
+			if len(item.AcceptableItems) == 0 {
+				return nil, fmt.Errorf("%w: %s.items[%d] (%q) acceptable_items must be non-empty", ErrInvalidMandate, ConstraintCheckoutLineItems, i, item.ID)
+			}
+		}
 	}
 	return &out, nil
 }

@@ -384,3 +384,99 @@ func TestVerifyPaymentMandateChainOpenPaymentSDHashInvariantAcrossDisclosures(t 
 		}
 	}
 }
+
+func TestVerifyCheckoutMandateChainRejectsWithheldAcceptableItemsDisclosures(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	merchPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentJWK, _ := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+
+	// Issue a restricted OpenCheckoutMandate allowing only sku_good.
+	ocRoot, err := mandate.NewOpenCheckoutMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.CheckoutAllowedMerchantsConstraint{
+			Allowed: []mandate.Merchant{{ID: "merch_1", Name: "Acme Store", Website: "https://acme.example"}},
+		}).
+		AddConstraint(mandate.CheckoutLineItemsConstraint{
+			Items: []mandate.LineItemRequirements{{
+				ID:              "req_1",
+				AcceptableItems: []mandate.Item{{ID: "sku_good", Title: "Authorized Widget", Price: 1000}},
+				Quantity:        1,
+			}},
+		}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(1 * time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenCheckout Build: %v", err)
+	}
+	ocToken, err := vdc.IssueOpenCheckoutMandateV2(userPriv, ocRoot, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenCheckoutMandateV2: %v", err)
+	}
+
+	// Strip all acceptable_items disclosures by filtering for an unrelated SKU.
+	redactedOC, err := vdc.SelectMinimalMandateDisclosures(ocToken, 0, vdc.MandateDisclosureFilter{
+		MerchantID: "merch_1",
+		SKUs:       []string{"sku_evil"},
+	})
+	if err != nil {
+		t.Fatalf("SelectMinimalMandateDisclosures: %v", err)
+	}
+
+	// Checkout cart contains unauthorized sku_evil.
+	evilPayload := map[string]any{
+		"id":       "chk_evil_1",
+		"currency": "USD",
+		"merchant": map[string]any{
+			"id":      "merch_1",
+			"name":    "Acme Store",
+			"website": "https://acme.example",
+		},
+		"totals": []map[string]any{{"type": "total", "amount": 1000}},
+		"line_items": []map[string]any{
+			{
+				"item":     map[string]any{"id": "sku_evil", "title": "Unauthorized Item", "price": 1000},
+				"quantity": 1,
+			},
+		},
+	}
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, evilPayload, vdc.CheckoutJWTConfig{KeyID: "merch-k1"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT: %v", err)
+	}
+	closedChk, err := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(chkJWT).
+		CheckoutHash(chkHash).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("CheckoutMandate Build: %v", err)
+	}
+	chkChain, err := vdc.DelegateMandate(redactedOC, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://acme.example",
+		Nonce:    "nonce-redact-1",
+		IssuedAt: now.Unix(),
+		HashMode: vdc.HashModeSDHash,
+	}, closedChk)
+	if err != nil {
+		t.Fatalf("DelegateMandate: %v", err)
+	}
+
+	_, err = verify.VerifyCheckoutMandateChain(t.Context(), chkChain, verify.ChainVerifyOptions{
+		RootKey:           &userPriv.PublicKey,
+		MerchantPublicKey: &merchPriv.PublicKey,
+		Clock:             fixedClock,
+		ExpectedAudience:  "https://acme.example",
+		ExpectedNonce:     "nonce-redact-1",
+	})
+	if !errors.Is(err, verify.ErrUnresolvedConstraint) {
+		t.Fatalf("VerifyCheckoutMandateChain with stripped acceptable_items: got %v, want ErrUnresolvedConstraint", err)
+	}
+}

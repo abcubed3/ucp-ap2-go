@@ -29,7 +29,7 @@ func TestV2SuccessAndRejectionReceiptsWithChainReference(t *testing.T) {
 	ocm, _ := mandate.NewOpenCheckoutMandateV2Builder().
 		CNF(map[string]any{"jwk": agentJWK}).
 		AddConstraint(mandate.CheckoutLineItemsConstraint{
-			Items: []mandate.LineItemRequirements{{ID: "r1", AcceptableItems: []mandate.Item{}, Quantity: 1}},
+			Items: []mandate.LineItemRequirements{{ID: "r1", AcceptableItems: []mandate.Item{{ID: "sku_1", Title: "Widget", Price: 100}}, Quantity: 1}},
 		}).
 		IssuedAt(now.Unix()).
 		ExpiresAt(now.Add(1 * time.Hour).Unix()).
