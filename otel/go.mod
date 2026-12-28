@@ -3,8 +3,8 @@ module github.com/abcubed3/ucp-ap2-go/otel
 go 1.27
 
 require (
-	github.com/abcubed3/ucp-ap2-go/ap2 v0.1.3
-	github.com/abcubed3/ucp-ap2-go/ucp v0.1.3
+	github.com/abcubed3/ucp-ap2-go/ap2 v0.1.5
+	github.com/abcubed3/ucp-ap2-go/ucp v0.1.5
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
