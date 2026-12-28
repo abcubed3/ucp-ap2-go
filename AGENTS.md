@@ -80,7 +80,7 @@ The repository uses a single **Go `1.27+`** `go.work` workspace at the repo root
 - Edit `ucp/internal/cmd/ucpgen` or `ucp/spec/<version>/schemas/*.schema.json`, update SHA-256 hashes in `ucp/spec/<version>/lock.json` (or `ap2/spec/lock.json`), regenerate, and assert zero drift:
 
 ```sh
-(cd ucp && GOWORK=off go generate ./schema/... && git diff --exit-code -- schema)
+(cd ucp && GOWORK=off go generate ./schema/... && test -z "$(jj --no-pager diff --summary -- schema)")
 (cd ucp && GOWORK=off go test -run TestGenerateIdempotent ./schema)
 ```
 
@@ -96,7 +96,7 @@ Use Go `1.27` standard library idioms (`t.Context()`, `testing/synctest` for det
 task release:verify
 
 # Or individually:
-(cd ucp && GOWORK=off go generate ./schema/... && git diff --exit-code -- schema)
+(cd ucp && GOWORK=off go generate ./schema/... && test -z "$(jj --no-pager diff --summary -- schema)")
 go test -race ./ap2/... ./ucp/... ./otel/... ./examples/...
 ./scripts/verify-standalone.sh
 
@@ -127,8 +127,10 @@ done
 
 ---
 
-## 7. Commits, Versioning & Releases
+## 7. Version Control (Jujutsu / `jj`), Commits & Releases
 
+- **Always use Jujutsu (`jj`) instead of raw `git`** for all version control operations (`status`, `diff`, `log`, `commit`/`describe`/`new`, `bookmark`, `rebase`, `tag`, `git fetch`, `git push`), always passing `--no-pager` (e.g., `jj --no-pager status`, `jj --no-pager diff`, `jj --no-pager git push --bookmark main`). Default to the `main` bookmark (never `master`). In a clone without `.jj/`, do not silently fall back to `git` — ask whether to colocate with `jj git init --colocate`.
+- **Colocated `.jj/` + `.git/` scripts**: `Taskfile.yml` uses `jj --no-pager` directly (including `task release:prepare COMMIT=true`, which commits via `jj --no-pager commit`), and `scripts/release.sh` / helper scripts automatically use `jj --no-pager` in `.jj/` workspaces (falling back to `git` only in non-`jj` CI runners such as GitHub Actions; override in `scripts/release.sh` with `VCS_BACKEND=jj|git`).
 - Use **Conventional Commits** (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `ci:`, `chore:`) so `task changelog:add` sorts entries into `Added` / `Fixed` / `Changed` accurately.
 - **Never** delete, overwrite, or force-push published `ap2/v*`, `ucp/v*`, or `otel/v*` tags (`sum.golang.org` caches immutable checksums). Fix regressions with a forward patch release and `retract` directives in `go.mod`.
 - For full versioning, changelog generation, two-wave tagging (`ap2` -> `ucp` -> `otel`), proxy smoke testing, and GitHub Releases, follow the workspace skill `.agents/skills/ucp-ap2-go-release/SKILL.md`.

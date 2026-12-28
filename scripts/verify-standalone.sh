@@ -76,7 +76,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
+ROOT_DIR="$(jj --no-pager root 2>/dev/null || git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
 cd "$ROOT_DIR"
 
 GO_VERSION="$(awk '/^go[[:space:]]+/ { print $2; exit }' go.work 2>/dev/null || true)"
@@ -261,7 +261,7 @@ func writeModuleZip(zipPath, modDir, modPath, version string) error {
 			return nil
 		}
 		if d.IsDir() {
-			if d.Name() == ".git" {
+			if d.Name() == ".git" || d.Name() == ".jj" {
 				return filepath.SkipDir
 			}
 			if _, statErr := os.Stat(filepath.Join(path, "go.mod")); statErr == nil {
@@ -649,7 +649,7 @@ func indexPackages(root string, modules []string) (map[string]*pkgInfo, error) {
 				return nil
 			}
 			name := d.Name()
-			if name == ".git" || name == "testdata" {
+			if name == ".git" || name == ".jj" || name == "testdata" {
 				return filepath.SkipDir
 			}
 
@@ -1067,7 +1067,7 @@ mkdir -p "$SCRATCH_ROOT"
 for mod in ap2 ucp otel; do
   echo "=== Verifying standalone ${mod} (GOWORK=off) ==="
   cp -R "$ROOT_DIR/$mod" "$SCRATCH_ROOT/$mod"
-  rm -rf "$SCRATCH_ROOT/$mod/.git"
+  rm -rf "$SCRATCH_ROOT/$mod/.git" "$SCRATCH_ROOT/$mod/.jj"
 
   (
     cd "$SCRATCH_ROOT/$mod"
@@ -1103,7 +1103,7 @@ done
 
 echo "=== Verifying standalone examples (GOWORK=off) ==="
 cp -R "$ROOT_DIR/examples" "$SCRATCH_ROOT/examples"
-rm -rf "$SCRATCH_ROOT/examples/.git"
+rm -rf "$SCRATCH_ROOT/examples/.git" "$SCRATCH_ROOT/examples/.jj"
 
 (
   cd "$SCRATCH_ROOT/examples"

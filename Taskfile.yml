@@ -44,13 +44,34 @@ tasks:
       - ./scripts/release.sh --stage "$STAGE" "$VERSION"
 
   version:show:
-    desc: Show current version from VERSION file, CHANGELOG.md, and latest git tags
+    desc: Show current version from VERSION file, CHANGELOG.md, and latest tags
     silent: true
     env:
       MODULES: '{{.MODULES}}'
     cmds:
       - |
         set -euo pipefail
+        sort_tags_desc() {
+          awk '
+            NF {
+              tag = $0
+              ver = tag
+              sub(/^[^\/]*\//, "", ver)
+              sub(/^v/, "", ver)
+              pre = ""
+              if (index(ver, "-") > 0) {
+                pre = substr(ver, index(ver, "-") + 1)
+                ver = substr(ver, 1, index(ver, "-") - 1)
+                is_final = 0
+              } else {
+                is_final = 1
+              }
+              split(ver, p, ".")
+              printf "%010d.%010d.%010d.%d.%s\t%s\n", p[1] + 0, p[2] + 0, p[3] + 0, is_final, pre, tag
+            }
+          ' | LC_ALL=C sort -r | cut -f2-
+        }
+
         file_ver=""
         if [ -f VERSION ]; then
           file_ver="$(tr -d '[:space:]' < VERSION)"
@@ -73,11 +94,11 @@ tasks:
         fi
         printf '%-16s %s\n' "CHANGELOG.md:" "${changelog_ver:-(none)}"
 
-        echo "Latest git tags:"
-        root_latest="$(git tag -l 'v*' --sort=-v:refname | head -n 1 || true)"
+        echo "Latest tags:"
+        root_latest="$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' 'glob:v*' 2>/dev/null | sort_tags_desc | head -n 1 || true)"
         printf '  %-8s %s\n' "root:" "${root_latest:-(none)}"
         for mod in $MODULES; do
-          latest="$(git tag -l "${mod}/v*" --sort=-v:refname | head -n 1 || true)"
+          latest="$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "glob:${mod}/v*" 2>/dev/null | sort_tags_desc | head -n 1 || true)"
           printf '  %-8s %s\n' "${mod}:" "${latest:-(none)}"
         done
 
@@ -132,9 +153,9 @@ tasks:
         if [ -z "$current" ]; then
           current="$(
             {
-              git tag -l 'v*' || true
+              jj --no-pager tag list -T 'if(!remote, name ++ "\n")' 'glob:v*' 2>/dev/null || true
               for mod in $MODULES; do
-                git tag -l "${mod}/v*" | sed "s|^${mod}/||" || true
+                jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "glob:${mod}/v*" 2>/dev/null | sed "s|^${mod}/||" || true
               done
             } | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' | awk '
               function cmp(a, b,    pa, pb, sa, sb, i) {
@@ -182,33 +203,53 @@ tasks:
         fi
 
   tag:list:
-    desc: List existing git tags across root, ap2, ucp, and otel
+    desc: List existing tags across root, ap2, ucp, and otel
     silent: true
     env:
       MODULES: '{{.MODULES}}'
     cmds:
       - |
         set -euo pipefail
+        sort_tags_desc() {
+          awk '
+            NF {
+              tag = $0
+              ver = tag
+              sub(/^[^\/]*\//, "", ver)
+              sub(/^v/, "", ver)
+              pre = ""
+              if (index(ver, "-") > 0) {
+                pre = substr(ver, index(ver, "-") + 1)
+                ver = substr(ver, 1, index(ver, "-") - 1)
+                is_final = 0
+              } else {
+                is_final = 1
+              }
+              split(ver, p, ".")
+              printf "%010d.%010d.%010d.%d.%s\t%s\n", p[1] + 0, p[2] + 0, p[3] + 0, is_final, pre, tag
+            }
+          ' | LC_ALL=C sort -r | cut -f2-
+        }
         for mod in root $MODULES; do
           pattern="${mod}/v*"
           [ "$mod" = "root" ] && pattern="v*"
-          tags="$(git tag -l "$pattern" --sort=-v:refname || true)"
+          tags="$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "glob:${pattern}" 2>/dev/null | sort_tags_desc || true)"
           if [ -n "$tags" ]; then
             printf '%s\n' "$tags"
           fi
         done
 
   tag:add:
-    desc: Create annotated git tag(s) (MOD=root|ap2|ucp|otel|all, PUSH=true to push)
+    desc: Create tag(s) with jj (MOD=root|ap2|ucp|otel|all, PUSH=true to push, REV=<revset>)
     vars:
       MOD: '{{.MOD | default "root"}}'
       PUSH: '{{.PUSH | default "false"}}'
-      MSG: '{{.MSG | default ""}}'
+      REV: '{{.REV | default ""}}'
     env:
       VERSION: '{{.VERSION}}'
       MOD: '{{.MOD}}'
       PUSH: '{{.PUSH}}'
-      MSG: '{{.MSG}}'
+      REV: '{{.REV}}'
       REMOTE: '{{.REMOTE}}'
     cmds:
       - task: _validate:version
@@ -234,31 +275,43 @@ tasks:
             ;;
         esac
 
+        target_rev="$REV"
+        if [ -z "$target_rev" ]; then
+          if [ "$(jj --no-pager log --no-graph -r '@' -T 'if(empty && description == "", "empty")')" = "empty" ]; then
+            target_rev="@-"
+          else
+            target_rev="@"
+          fi
+        fi
+
         for tag in $tags; do
-          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+          if [ -n "$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "exact:${tag}" 2>/dev/null)" ]; then
             echo "ERROR: local tag ${tag} already exists (never overwrite published Go module tags)." >&2
             exit 1
           fi
           if [ "$PUSH" = "true" ]; then
-            rc=0
-            git ls-remote --exit-code --tags "$REMOTE" "refs/tags/${tag}" >/dev/null 2>&1 || rc=$?
-            case "$rc" in
-              0) echo "ERROR: remote tag ${tag} already exists on ${REMOTE}." >&2; exit 1 ;;
-              2) ;;
-              *) echo "ERROR: failed to query remote '${REMOTE}' for ${tag} (exit ${rc})." >&2; exit 1 ;;
-            esac
+            if ! jj --no-pager git fetch --remote "exact:${REMOTE}" --tag "exact:${tag}"; then
+              echo "ERROR: failed to query remote '${REMOTE}' for ${tag}." >&2
+              exit 1
+            fi
+            if [ -n "$(jj --no-pager tag list --remote "exact:${REMOTE}" -T "if(remote == \"${REMOTE}\", name ++ \"\\n\")" "exact:${tag}" 2>/dev/null)" ]; then
+              echo "ERROR: remote tag ${tag} already exists on ${REMOTE}." >&2
+              exit 1
+            fi
           fi
         done
 
+        push_args=()
         for tag in $tags; do
-          git tag -a "$tag" -m "${MSG:-$tag}"
-          echo "Created annotated tag ${tag}"
+          jj --no-pager tag set "$tag" -r "$target_rev"
+          echo "Created tag ${tag} at ${target_rev}"
+          push_args+=(--tag "exact:${tag}")
           if [ "$PUSH" = "true" ]; then
-            git push "$REMOTE" "$tag"
+            jj --no-pager git push --remote "exact:${REMOTE}" --tag "exact:${tag}"
           fi
         done
         if [ "$PUSH" != "true" ]; then
-          echo "Push when ready with: git push ${REMOTE} ${tags}"
+          echo "Push when ready with: jj --no-pager git push --remote ${REMOTE} ${push_args[*]}"
         fi
 
   tag:release:
@@ -277,7 +330,7 @@ tasks:
           STAGE: '{{.STAGE}}'
 
   changelog:add:
-    desc: Generate and prepend a CHANGELOG.md section for VERSION from git commits (DRY_RUN=true to preview)
+    desc: Generate and prepend a CHANGELOG.md section for VERSION from jj commits (DRY_RUN=true to preview)
     vars:
       DRY_RUN: '{{.DRY_RUN | default "false"}}'
       FROM: '{{.FROM | default ""}}'
@@ -314,12 +367,21 @@ tasks:
         work_dir="$(mktemp -d)"
         trap 'rm -rf "$work_dir"' EXIT
 
-        from_ref="$FROM"
-        if [ -z "$from_ref" ]; then
-          from_ref="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+        if [ "$(jj --no-pager log --no-graph -r '@' -T 'if(empty && description == "", "empty")')" = "empty" ]; then
+          head_rev="@-"
+        else
+          head_rev="@"
         fi
-        range="HEAD"
-        [ -n "$from_ref" ] && range="${from_ref}..HEAD"
+
+        if [ -n "$FROM" ]; then
+          if jj --no-pager log --no-graph -r "\"${FROM}\"" -T 'commit_id' >/dev/null 2>&1; then
+            range="\"${FROM}\"..${head_rev}"
+          else
+            range="(${FROM})..${head_rev}"
+          fi
+        else
+          range="(heads(::${head_rev} & tags()))..${head_rev}"
+        fi
 
         added_file="$work_dir/added"
         changed_file="$work_dir/changed"
@@ -328,7 +390,7 @@ tasks:
         : > "$changed_file"
         : > "$fixed_file"
 
-        git log --no-merges --pretty=format:'%s (%h)' "$range" | while IFS= read -r msg || [ -n "$msg" ]; do
+        jj --no-pager log --no-graph -r "(${range}) & ~merges() & ~root()" -T 'if(description.first_line() != "", description.first_line() ++ " (" ++ commit_id.short(7) ++ ")\n")' | while IFS= read -r msg || [ -n "$msg" ]; do
           [ -z "$msg" ] && continue
           if printf '%s\n' "$msg" | grep -Eq '^chore\((ucp|otel)\): pin |^chore\(release\): prepare '; then
             continue
@@ -438,7 +500,7 @@ tasks:
           tagged=0
           if [ -n "$current" ]; then
             for t in "$current" "ap2/${current}" "ucp/${current}" "otel/${current}"; do
-              if git rev-parse -q --verify "refs/tags/${t}" >/dev/null 2>&1; then
+              if [ -n "$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "exact:${t}" 2>/dev/null)" ]; then
                 tagged=1
                 break
               fi
@@ -472,9 +534,9 @@ tasks:
         task release:verify
 
         if [ "$INPUT_COMMIT" = "true" ]; then
-          git add VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum
-          if ! git diff --cached --quiet -- VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum; then
-            git commit -m "chore(release): prepare ${next_ver}"
+          release_paths=(VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum)
+          if [ -n "$(jj --no-pager diff --summary -- "${release_paths[@]}")" ]; then
+            jj --no-pager commit -m "chore(release): prepare ${next_ver}" "${release_paths[@]}"
           else
             echo "No release preparation changes to commit."
           fi
@@ -487,10 +549,11 @@ tasks:
     cmds:
       - |
         set -euo pipefail
-        (cd ucp && GOWORK=off go generate ./schema/... && git diff --exit-code -- schema)
-        if [ -n "$(git status --porcelain -- ucp/schema)" ]; then
+        (cd ucp && GOWORK=off go generate ./schema/...)
+        schema_diff="$(jj --no-pager diff --summary -- ucp/schema)"
+        if [ -n "$schema_diff" ]; then
           echo "ERROR: ucp/schema codegen produced untracked or modified files:" >&2
-          git status --short -- ucp/schema >&2
+          printf '%s\n' "$schema_diff" >&2
           exit 1
         fi
       - ./scripts/verify-standalone.sh
@@ -617,13 +680,14 @@ tasks:
         set -euo pipefail
         for mod in $MODULES; do
           tag="${mod}/${VERSION}"
-          rc=0
-          git ls-remote --exit-code --tags "$REMOTE" "refs/tags/${tag}" >/dev/null 2>&1 || rc=$?
-          case "$rc" in
-            0) ;;
-            2) echo "ERROR: remote tag ${tag} does not exist on ${REMOTE}; tag and push first." >&2; exit 1 ;;
-            *) echo "ERROR: failed to query remote '${REMOTE}' for ${tag} (exit ${rc})." >&2; exit 1 ;;
-          esac
+          if ! jj --no-pager git fetch --remote "exact:${REMOTE}" --tag "exact:${tag}"; then
+            echo "ERROR: failed to query remote '${REMOTE}' for ${tag}." >&2
+            exit 1
+          fi
+          if [ -z "$(jj --no-pager tag list --remote "exact:${REMOTE}" -T "if(remote == \"${REMOTE}\", name ++ \"\\n\")" "exact:${tag}" 2>/dev/null)" ]; then
+            echo "ERROR: remote tag ${tag} does not exist on ${REMOTE}; tag and push first." >&2
+            exit 1
+          fi
         done
 
         notes_file="$(mktemp)"

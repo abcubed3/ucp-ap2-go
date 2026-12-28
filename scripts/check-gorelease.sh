@@ -29,8 +29,13 @@ if [ "$#" -gt 1 ]; then
   exit 2
 fi
 
-ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
+ROOT_DIR="$(jj --no-pager root 2>/dev/null || git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
 cd "$ROOT_DIR"
+
+USE_JJ=0
+if command -v jj >/dev/null 2>&1 && [ -d "${ROOT_DIR}/.jj" ]; then
+  USE_JJ=1
+fi
 
 VERSION="${1:-}"
 if [ -z "$VERSION" ] && [ -f VERSION ]; then
@@ -99,17 +104,47 @@ semver_major() {
   printf '%s\n' "${core%%.*}"
 }
 
+sort_tags_desc() {
+  awk '
+    NF {
+      tag = $0
+      ver = tag
+      sub(/^[^\/]*\//, "", ver)
+      sub(/^v/, "", ver)
+      pre = ""
+      if (index(ver, "-") > 0) {
+        pre = substr(ver, index(ver, "-") + 1)
+        ver = substr(ver, 1, index(ver, "-") - 1)
+        is_final = 0
+      } else {
+        is_final = 1
+      }
+      split(ver, p, ".")
+      printf "%010d.%010d.%010d.%d.%s\t%s\n", p[1] + 0, p[2] + 0, p[3] + 0, is_final, pre, tag
+    }
+  ' | LC_ALL=C sort -r | cut -f2-
+}
+
+list_mod_tags_desc() {
+  local mod="$1"
+  if [ "$USE_JJ" -eq 1 ]; then
+    jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "glob:${mod}/v*" 2>/dev/null | sort_tags_desc || true
+  else
+    git tag -l "${mod}/v*" --sort=-v:refname || true
+  fi
+}
+
 echo "=== Running gorelease API compatibility checks (${VERSION}) ==="
 fail=0
 
 for mod in ap2 ucp otel; do
-  latest_tag="$(git tag -l "${mod}/v*" --sort=-v:refname | head -n 1 || true)"
-  prev_tag="$(git tag -l "${mod}/v*" --sort=-v:refname | grep -Fxv "${mod}/${VERSION}" | head -n 1 || true)"
+  latest_tag="$(list_mod_tags_desc "$mod" | head -n 1 || true)"
+  prev_tag="$(list_mod_tags_desc "$mod" | grep -Fxv "${mod}/${VERSION}" | head -n 1 || true)"
 
   scratch_mod="$TMP_DIR/src/$mod"
   mkdir -p "$TMP_DIR/src"
   cp -R "$ROOT_DIR/$mod" "$scratch_mod"
-  rm -rf "$scratch_mod/.git"
+  rm -rf "$scratch_mod/.git" "$scratch_mod/.jj"
 
   # Point inter-module requirements in the scratch copy to $VERSION so ucp and
   # otel compile against the local working-tree APIs in PRE_PROXY_DIR.

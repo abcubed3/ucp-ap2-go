@@ -31,8 +31,9 @@ Arguments:
   v0.x.y            Target semver tag (defaults to ./VERSION if omitted)
 
 Environment overrides:
-  RELEASE_REMOTE       Git remote to push PR branches and tags to (default: origin)
-  DEFAULT_BRANCH       Protected default branch that must never be pushed to directly (default: main)
+  RELEASE_REMOTE       VCS remote to push PR branches/bookmarks and tags to (default: origin)
+  DEFAULT_BRANCH       Protected default branch/bookmark that must never be pushed to directly (default: main)
+  VCS_BACKEND          Optional override: jj or git (defaults to jj when .jj/ and jj are available, else git)
   GOPROXY_PUBLIC       Public Go module proxy URL (default: https://proxy.golang.org)
   PROXY_POLL_ATTEMPTS  Max proxy polling attempts per module (default: 60)
   PROXY_POLL_INTERVAL  Seconds between proxy poll attempts (default: 5)
@@ -106,8 +107,37 @@ if [ -z "$STAGE" ]; then
   exit 2
 fi
 
-ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
+ROOT_DIR="$(jj --no-pager root 2>/dev/null || git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
 cd "$ROOT_DIR"
+
+VCS_BACKEND="${VCS_BACKEND:-}"
+case "$VCS_BACKEND" in
+  "")
+    if command -v jj >/dev/null 2>&1 && [ -d "${ROOT_DIR}/.jj" ]; then
+      USE_JJ=1
+    else
+      USE_JJ=0
+    fi
+    ;;
+  jj)
+    if ! command -v jj >/dev/null 2>&1; then
+      echo "ERROR: VCS_BACKEND=jj requested, but 'jj' is not installed on PATH." >&2
+      exit 2
+    fi
+    if [ ! -d "${ROOT_DIR}/.jj" ]; then
+      echo "ERROR: VCS_BACKEND=jj requested, but no .jj/ directory exists in ${ROOT_DIR}." >&2
+      exit 2
+    fi
+    USE_JJ=1
+    ;;
+  git)
+    USE_JJ=0
+    ;;
+  *)
+    echo "ERROR: invalid VCS_BACKEND '${VCS_BACKEND}' (expected 'jj' or 'git')." >&2
+    exit 2
+    ;;
+esac
 
 VERSION="${POSITIONAL[0]:-}"
 if [ -z "$VERSION" ] && [ -f VERSION ]; then
@@ -144,11 +174,41 @@ find_gorelease() {
   return 1
 }
 
+jj_target_rev() {
+  if [ "$(jj --no-pager log --no-graph -r '@' -T 'if(empty && description == "", "empty")')" = "empty" ]; then
+    printf '%s\n' "@-"
+  else
+    printf '%s\n' "@"
+  fi
+}
+
 assert_clean_tree() {
-  if [ -n "$(git status --porcelain)" ]; then
+  if [ "$USE_JJ" -eq 1 ]; then
+    if [ -n "$(jj --no-pager diff --summary)" ]; then
+      echo "ERROR: jj working copy is not clean; commit or abandon changes before releasing." >&2
+      jj --no-pager status >&2
+      exit 1
+    fi
+  elif [ -n "$(git status --porcelain)" ]; then
     echo "ERROR: git working tree is not clean; commit or stash changes before releasing." >&2
     git status --short >&2
     exit 1
+  fi
+}
+
+paths_dirty() {
+  if [ "$USE_JJ" -eq 1 ]; then
+    [ -n "$(jj --no-pager diff --summary -- "$@")" ]
+  else
+    [ -n "$(git status --porcelain -- "$@")" ]
+  fi
+}
+
+show_paths_status() {
+  if [ "$USE_JJ" -eq 1 ]; then
+    jj --no-pager diff --summary -- "$@" >&2
+  else
+    git status --short -- "$@" >&2
   fi
 }
 
@@ -171,13 +231,28 @@ assert_module_invariants() {
 
 assert_tag_absent() {
   local tag="$1"
-  if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
-    echo "ERROR: local tag ${tag} already exists (never overwrite published Go module tags)." >&2
-    exit 1
-  fi
-  if git ls-remote --exit-code --tags "$REMOTE" "refs/tags/${tag}" >/dev/null 2>&1; then
-    echo "ERROR: remote tag ${tag} already exists on ${REMOTE} (never overwrite published Go module tags)." >&2
-    exit 1
+  if [ "$USE_JJ" -eq 1 ]; then
+    if [ -n "$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "exact:${tag}" 2>/dev/null)" ]; then
+      echo "ERROR: local tag ${tag} already exists (never overwrite published Go module tags)." >&2
+      exit 1
+    fi
+    if ! jj --no-pager git fetch --remote "exact:${REMOTE}" --tag "exact:${tag}"; then
+      echo "ERROR: failed to query remote '${REMOTE}' for tag ${tag}." >&2
+      exit 1
+    fi
+    if [ -n "$(jj --no-pager tag list --remote "exact:${REMOTE}" -T "if(remote == \"${REMOTE}\", name ++ \"\\n\")" "exact:${tag}" 2>/dev/null)" ]; then
+      echo "ERROR: remote tag ${tag} already exists on ${REMOTE} (never overwrite published Go module tags)." >&2
+      exit 1
+    fi
+  else
+    if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+      echo "ERROR: local tag ${tag} already exists (never overwrite published Go module tags)." >&2
+      exit 1
+    fi
+    if git ls-remote --exit-code --tags "$REMOTE" "refs/tags/${tag}" >/dev/null 2>&1; then
+      echo "ERROR: remote tag ${tag} already exists on ${REMOTE} (never overwrite published Go module tags)." >&2
+      exit 1
+    fi
   fi
 }
 
@@ -214,13 +289,39 @@ poll_proxy() {
   exit 1
 }
 
-checkout_pr_branch() {
+prepare_pr_branch() {
   local branch="$1"
   if [ "$branch" = "$DEFAULT_BRANCH" ] || [ "$branch" = "main" ] || [ "$branch" = "master" ]; then
     echo "ERROR: refusing to use protected branch '${branch}' as a release PR branch." >&2
     exit 1
   fi
-  git checkout -B "$branch"
+  if [ "$USE_JJ" -eq 1 ]; then
+    if [ "$(jj --no-pager log --no-graph -r '@' -T 'if(description != "", "described")')" = "described" ]; then
+      jj --no-pager new
+    fi
+  else
+    git checkout -B "$branch"
+  fi
+}
+
+commit_pr_paths() {
+  local branch="$1"
+  local msg="$2"
+  shift 2
+  if paths_dirty "$@"; then
+    if [ "$USE_JJ" -eq 1 ]; then
+      jj --no-pager commit -m "$msg" "$@"
+      jj --no-pager bookmark set "$branch" -r '@-'
+    else
+      git add "$@"
+      git commit -m "$msg"
+    fi
+    return 0
+  fi
+  if [ "$USE_JJ" -eq 1 ]; then
+    jj --no-pager bookmark set "$branch" -r "$(jj_target_rev)"
+  fi
+  return 1
 }
 
 push_pr_branch() {
@@ -229,7 +330,24 @@ push_pr_branch() {
     echo "ERROR: refusing to push commits directly to protected branch '${branch}'." >&2
     exit 1
   fi
-  git push -u "$REMOTE" "$branch"
+  if [ "$USE_JJ" -eq 1 ]; then
+    jj --no-pager git push --remote "exact:${REMOTE}" --bookmark "exact:${branch}"
+  else
+    git push -u "$REMOTE" "$branch"
+  fi
+}
+
+create_and_push_tag() {
+  local tag="$1"
+  if [ "$USE_JJ" -eq 1 ]; then
+    local target_rev
+    target_rev="$(jj_target_rev)"
+    jj --no-pager tag set "$tag" -r "$target_rev"
+    jj --no-pager git push --remote "exact:${REMOTE}" --tag "exact:${tag}"
+  else
+    git tag -a "$tag" -m "$tag"
+    git push "$REMOTE" "$tag"
+  fi
 }
 
 run_preflight() {
@@ -255,9 +373,9 @@ run_preflight() {
     cd examples
     GOWORK=off go mod tidy
   )
-  if [ -n "$(git status --porcelain -- README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum)" ]; then
+  if paths_dirty README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum; then
     echo "ERROR: READMEs or examples/go.mod were out of sync with ${VERSION}; run './scripts/sync-version.sh ${VERSION}' and commit via PR before releasing." >&2
-    git status --short -- README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum >&2
+    show_paths_status README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum
     exit 1
   fi
 
@@ -277,7 +395,7 @@ case "$STAGE" in
     echo "=== Preparing release PR branch for ${VERSION} ==="
     assert_clean_tree
     branch="${PR_BRANCH:-release/${VERSION}}"
-    checkout_pr_branch "$branch"
+    prepare_pr_branch "$branch"
     printf '%s\n' "$VERSION" > VERSION
     ./scripts/sync-version.sh "$VERSION"
     (
@@ -286,10 +404,7 @@ case "$STAGE" in
     )
     ./scripts/check-changelog.sh "$VERSION"
     assert_module_invariants
-    if [ -n "$(git status --porcelain -- VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum)" ]; then
-      git add VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum
-      git commit -m "chore(release): prepare ${VERSION}"
-    else
+    if ! commit_pr_paths "$branch" "chore(release): prepare ${VERSION}" VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum; then
       echo "No release preparation changes to commit on ${branch}."
     fi
     if [ "$PUSH_BRANCH" -eq 1 ]; then
@@ -307,8 +422,7 @@ case "$STAGE" in
       assert_tag_absent "ap2/${VERSION}"
     fi
     echo "=== Wave 1: Tagging and pushing ap2/${VERSION} ==="
-    git tag -a "ap2/${VERSION}" -m "ap2/${VERSION}"
-    git push "$REMOTE" "ap2/${VERSION}"
+    create_and_push_tag "ap2/${VERSION}"
     poll_proxy "ap2"
     ;;
 
@@ -317,7 +431,7 @@ case "$STAGE" in
     assert_clean_tree
     poll_proxy "ap2"
     branch="${PR_BRANCH:-release/${VERSION}-wave2a-ucp}"
-    checkout_pr_branch "$branch"
+    prepare_pr_branch "$branch"
     (
       cd ucp
       unset GOSUMDB
@@ -326,10 +440,7 @@ case "$STAGE" in
       GOWORK=off go test ./...
     )
     assert_module_invariants
-    if [ -n "$(git status --porcelain -- ucp/go.mod ucp/go.sum)" ]; then
-      git add ucp/go.mod ucp/go.sum
-      git commit -m "chore(ucp): pin ap2@${VERSION}"
-    else
+    if ! commit_pr_paths "$branch" "chore(ucp): pin ap2@${VERSION}" ucp/go.mod ucp/go.sum; then
       echo "ucp/go.mod and ucp/go.sum already pin ap2@${VERSION}."
     fi
     if [ "$PUSH_BRANCH" -eq 1 ]; then
@@ -347,8 +458,7 @@ case "$STAGE" in
       cd ucp
       GOWORK=off go test ./...
     )
-    git tag -a "ucp/${VERSION}" -m "ucp/${VERSION}"
-    git push "$REMOTE" "ucp/${VERSION}"
+    create_and_push_tag "ucp/${VERSION}"
     poll_proxy "ucp"
     ;;
 
@@ -358,7 +468,7 @@ case "$STAGE" in
     poll_proxy "ap2"
     poll_proxy "ucp"
     branch="${PR_BRANCH:-release/${VERSION}-wave2b-otel}"
-    checkout_pr_branch "$branch"
+    prepare_pr_branch "$branch"
     (
       cd otel
       unset GOSUMDB
@@ -367,10 +477,7 @@ case "$STAGE" in
       GOWORK=off go test ./...
     )
     assert_module_invariants
-    if [ -n "$(git status --porcelain -- otel/go.mod otel/go.sum)" ]; then
-      git add otel/go.mod otel/go.sum
-      git commit -m "chore(otel): pin ap2@${VERSION} and ucp@${VERSION}"
-    else
+    if ! commit_pr_paths "$branch" "chore(otel): pin ap2@${VERSION} and ucp@${VERSION}" otel/go.mod otel/go.sum; then
       echo "otel/go.mod and otel/go.sum already pin ap2@${VERSION} and ucp@${VERSION}."
     fi
     if [ "$PUSH_BRANCH" -eq 1 ]; then
@@ -389,8 +496,7 @@ case "$STAGE" in
       cd otel
       GOWORK=off go test ./...
     )
-    git tag -a "otel/${VERSION}" -m "otel/${VERSION}"
-    git push "$REMOTE" "otel/${VERSION}"
+    create_and_push_tag "otel/${VERSION}"
     poll_proxy "otel"
     ;;
 
