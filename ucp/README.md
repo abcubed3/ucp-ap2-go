@@ -174,6 +174,22 @@ See [Google UCP Integration Guide](https://github.com/abcubed3/ucp-ap2-go/blob/m
 
 ---
 
+## Security & Benchmarks
+
+Key security hardening guarantees across `ucp` (see [SECURITY.md](https://github.com/abcubed3/ucp-ap2-go/blob/main/SECURITY.md)):
+* **Strict JSON decoding (`encoding/json/v2`):** Rejects duplicate keys and case-insensitive collisions across `schema`, `spec`, `payment`, `webhooks`, `transport/mcp`, `transport/a2a`, and `transport/proxy` (including case-folding duplicate JSON-RPC protocol keys).
+* **SSRF & decompression bounds:** Preserves `SSRFDialControl` even for `http.DefaultTransport.Clone()` custom clients and enforces bounded gzip decompression in `catalogfeed`.
+* **AP2 fail-closed verification:** Enforces unconditional payment amount binding, `ExpectedSKUs` verification, and rejects unverified raw JSON / `~` mandate chains when `CredentialProviderPublicKey` is configured.
+* **Transport & session isolation:** Validates resource and idempotency IDs, binds MCP/A2A sessions to authenticated owners (including `sub:<iss>|<sub>`), pins descriptor-configured `embedded.HostRouter` lifecycle state to `defaultSessionID`, strips spoofable forwarding/identity headers in `transport/proxy`, and sets `X-Content-Type-Options: nosniff` on error responses.
+
+Run all UCP benchmarks:
+
+```sh
+(cd ucp && GOWORK=off go test -run=^$ -bench=. -benchmem ./...)
+```
+
+---
+
 ## Links
 
 - [Repository](https://github.com/abcubed3/ucp-ap2-go)
