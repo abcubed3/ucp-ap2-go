@@ -176,7 +176,7 @@ cp, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
 	Issuer:          "https://cp.example.com",
 	Signer:          cpPriv,
 	KeyID:           "cp-p256-k1",
-	TokenStore:      cpTokenStore, // optional durable provider.PaymentTokenStore for multi-replica deployments
+	Store:           cpTokenStore, // optional durable provider.PaymentTokenStore for multi-replica deployments; defaults to MemoryPaymentTokenStore (NewMemoryPaymentTokenStoreWithClock)
 	ChainVerifyBase: chainVerifyBase,
 	Observer:        ap2Observer,
 })
@@ -203,7 +203,7 @@ if err != nil {
 ## Step 4: Merchant Verification & Processor Settlement (`ap2/processor`)
 
 1. **Merchant** verifies both `CheckoutMandate` and `PaymentMandate` chains with `verify.VerifyAutonomousV2Context` and signs a `CheckoutReceipt` (`receipt.IssueCheckoutSuccessReceipt`).
-2. **Merchant Payment Processor (MPP)** (`ap2/processor.Processor`) verifies the Credential Provider's `PaymentToken` signature and embedded `PaymentMandate` chain against `checkout_jwt`, invokes the PSP/network `Authorizer` callback, and signs a `PaymentReceipt` (`ap2-payment-receipt+jwt`):
+2. **Merchant Payment Processor (MPP)** (`ap2/processor.Processor`) verifies the Credential Provider's `PaymentToken` signature and embedded `PaymentMandate` chain against `checkout_jwt`, guards against replay and concurrent double-settlement via `processor.SettlementStore`, invokes the PSP/network `Authorizer` callback, and signs a `PaymentReceipt` (`ap2-payment-receipt+jwt`):
 
 ```go
 mpp, err := processor.New(processor.Config{
@@ -211,6 +211,7 @@ mpp, err := processor.New(processor.Config{
 	Signer:          processorPriv,
 	KeyID:           "proc-ed-k1",
 	CPPublicKey:     cpPubKey,
+	SettlementStore: settlementStore, // optional durable processor.SettlementStore; defaults to bounded MemorySettlementStore
 	ChainVerifyBase: chainVerifyBase,
 	Observer:        ap2Observer,
 })
@@ -245,7 +246,7 @@ if err != nil {
 Deliver the signed `PaymentReceipt` and `CheckoutReceipt` back to the Credential Provider and Shopping Agent so both settle their leases and commit (or release) reserved budgets:
 
 ```go
-// 1. Credential Provider commits (Success) or releases (Error) its budget reservation.
+// 1. Credential Provider commits (Success; via optional CommitAt using provider Clock) or releases (Error) its budget reservation.
 if _, err := cp.RecordPaymentReceipt(ctx, processorPubKey, settleRes.PaymentReceipt, nil); err != nil {
 	return err
 }

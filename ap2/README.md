@@ -30,10 +30,10 @@ go get github.com/abcubed3/ucp-ap2-go/ap2@v0.1.5
 | `github.com/abcubed3/ucp-ap2-go/ap2/receipt` | Signed Success and Rejection (`Error`) `CheckoutReceipt` (`ap2-checkout-receipt+jwt`) and `PaymentReceipt` (`ap2-payment-receipt+jwt`) JWS issuance (`IssueCheckoutSuccessReceipt`, `IssueCheckoutErrorReceipt`, `IssuePaymentSuccessReceipt`, `IssuePaymentErrorReceipt`) and verification |
 | `github.com/abcubed3/ucp-ap2-go/ap2/delegation` | OpenID4VP `com.emvco.dpc` delegation verification (`VerifyDPCDelegationResponse`), RFC 8785 transaction-data digests, high-entropy nonces, and Agent ↔ Credential Provider delegation proofs |
 | `github.com/abcubed3/ucp-ap2-go/ap2/agent` | Shopping Agent `MandateSigner` with constraint-matching (`EscalationRequiredError`), atomic anti-double-spend `MandateStore` leases, and `unresolved_constraint` Rejection Receipt handle unlock |
-| `github.com/abcubed3/ucp-ap2-go/ap2/provider` | Credential Provider `CredentialProvider` (`IssuePaymentCredential`, `RecordPaymentReceipt`) binding `composite_jws` / `opaque` payment credentials to mandates |
-| `github.com/abcubed3/ucp-ap2-go/ap2/processor` | Merchant Payment Processor (`Processor`) mandate verification, settlement, and signed `PaymentReceipt` issuance |
+| `github.com/abcubed3/ucp-ap2-go/ap2/provider` | Credential Provider `CredentialProvider` (`IssuePaymentCredential`, `RecordPaymentReceipt`), `PaymentTokenStore` (`NewMemoryPaymentTokenStoreWithClock`, `CommitAt`), atomic budget/use reservation, and `composite_jws` / `opaque` payment credentials |
+| `github.com/abcubed3/ucp-ap2-go/ap2/processor` | Merchant Payment Processor (`Processor`) mandate verification, `SettlementStore` SPI (`NewMemorySettlementStore`) for atomic replay and concurrent double-settlement protection, authorization dispatch, and signed `PaymentReceipt` issuance |
 | `github.com/abcubed3/ucp-ap2-go/ap2/a2a` | Agent2Agent (`A2A` v1) `DataPart` helpers (`EncodeV1MandateDataParts`, `ExtractMandatesFromDataParts`, `EncodeV1ReceiptDataPart`, `ExtractReceiptFromDataPart`) |
-| `github.com/abcubed3/ucp-ap2-go/ap2/telemetry` | Zero-dependency `Observer`, active `SpanObserver`, and v0.2 `RoleObserver` (`StartVerify`, `StartRoleOp`, `Nop`, `Safe`) |
+| `github.com/abcubed3/ucp-ap2-go/ap2/telemetry` | Zero-dependency `Observer`, active `SpanObserver`, v0.2 `RoleObserver` (`StartVerify`, `StartRoleOp`, `Nop`, `Safe`), `MultiObserver`, and `SlogObserver` (redacting JWTs, PANs, emails, auth headers, URL userinfo, and CRLF before 512-byte truncation) |
 
 ---
 
@@ -241,6 +241,7 @@ cp, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
 	Issuer:          "https://cp.example.com",
 	Signer:          cpPriv,
 	KeyID:           "cp-p256-k1",
+	Store:           cpTokenStore, // optional durable provider.PaymentTokenStore; defaults to MemoryPaymentTokenStore (NewMemoryPaymentTokenStoreWithClock for deterministic CommitAt)
 	ChainVerifyBase: chainVerifyBase,
 })
 issued, rejectionReceipt, err := cp.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
@@ -250,7 +251,7 @@ issued, rejectionReceipt, err := cp.IssuePaymentCredential(ctx, provider.IssueCr
 	ExpectedTransactionID:    checkoutHash,
 	ExpectedOpenCheckoutHash: openCheckoutSDHash,
 })
-// After MPP settlement, commit or release the reservation from the signed PaymentReceipt:
+// After MPP settlement, commit (via optional CommitAt using provider Clock) or release the reservation from the signed PaymentReceipt:
 settledReceipt, err := cp.RecordPaymentReceipt(ctx, processorPub, paymentReceiptJWT, nil)
 ```
 
@@ -264,6 +265,7 @@ mpp, err := processor.New(processor.Config{
 	Signer:          processorPriv,
 	KeyID:           "proc-ed-k1",
 	CPPublicKey:     cpPub,
+	SettlementStore: settlementStore, // optional durable processor.SettlementStore; defaults to bounded processor.NewMemorySettlementStore()
 	ChainVerifyBase: chainVerifyBase,
 })
 res, err := mpp.VerifyAndSettlePayment(ctx, processor.SettleRequest{
@@ -298,6 +300,32 @@ extractedReceipt, err := a2a.ExtractReceiptFromDataPart(receiptPart, a2a.DataKey
 ```
 
 For a complete end-to-end roles walkthrough and runnable CLI demonstration, see [AP2 Roles Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/ap2-roles-guide.md), [ap2-autonomous-flow](https://github.com/abcubed3/ucp-ap2-go/blob/main/examples/ap2-autonomous-flow/main.go), and [ap2/example_test.go](example_test.go).
+
+---
+
+## Benchmarks
+
+Every active `ap2` package ships a `bench_test.go` suite reporting allocations (`b.ReportAllocs()`). Run the full suite standalone:
+
+```sh
+(cd ap2 && GOWORK=off go test -run=^$ -bench=. -benchmem ./...)
+```
+
+Reference timings (Apple M2 Max, `-benchtime=200ms`):
+
+| Package | Benchmark | Time | Allocs |
+| --- | --- | --- | --- |
+| `jcs` | `CanonicalizeSmall` / `CanonicalizeLarge` | 801 ns / 219 µs | 1 / 33 |
+| `vdc` | `ECDSAP1363ToDER_P256` / `JWKThumbprint_EdDSA` | 29.2 ns / 261 ns | 1 / 4 |
+| `vdc` | `VerifyChain_1Hop_ES256` / `VerifyChain_2Hop_ES256` / `VerifyChain_3Hop_Mixed` | 187 µs / 195 µs / 310 µs | 419 / 531 / 823 |
+| `verify` | `EvaluatePaymentConstraints` / `MaxFlowSmall` / `MaxFlowLarge` | 358 ns / 1.50 µs / 302 µs | 0 / 34 / 1,033 |
+| `verify` | `VerifyDirectContext` / `VerifyAutonomousContext` | 508 µs / 523 µs | 655 / 1,034 |
+| `delegation` | `VerifyDPCDelegationResponse` / `VerifyAgentProviderDelegation` | 533 µs / 292 µs | 1,202 / 511 |
+| `receipt` | `IssueAndVerifyRejectionReceipt` | 96.3 µs | 72 |
+| `agent` | `SignAndRecordCheckout` / `MemoryMandateStoreGetParallel` | 266 µs / 176 ns | 821 / 1 |
+| `provider` | `CredentialProviderIssueAndCommit` / `MemoryPaymentTokenStoreLookupParallel` | 394 µs / 161 ns | 675 / 0 |
+| `processor` | `VerifyAndSettlePayment` / `VerifyAndSettlePaymentPreVerifiedRejection` | 475 µs / 250 µs | 698 / 213 |
+| `telemetry` | `SlogObserverOnVerifyClean` / `SlogObserverRoleOp` | 366 ns / 701 ns | 0 / 2 |
 
 ---
 

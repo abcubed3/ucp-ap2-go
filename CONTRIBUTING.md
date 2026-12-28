@@ -92,6 +92,16 @@ Go fuzzing requires targeting a **single package** per invocation (`go test -run
 
 ---
 
+## Benchmarks (`ap2`)
+
+All active `ap2` packages include `bench_test.go` suites reporting allocations (`b.ReportAllocs()`):
+
+```sh
+(cd ap2 && GOWORK=off go test -run=^$ -bench=. -benchmem ./...)
+```
+
+---
+
 ## Updating Upstream Conformance Vectors & Schemas
 
 Cross-language wire compatibility is verified at two tiers:

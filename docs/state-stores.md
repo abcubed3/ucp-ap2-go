@@ -18,7 +18,10 @@ When running **multiple replicas** behind a load balancer—or when state must s
 
 > **Capacity planning note for `CheckoutSessionStore`:** Each `CheckoutSessionRecord` embeds `*negotiate.NegotiatedSession` (containing `Capabilities`, `CapabilityMap`, `ActiveCapabilities`, and `ActiveExtensions` alongside checkout digest, total, currency, `CompleteInProgress`, and line-item SKUs). Budget **~1–2 KB** per active checkout record (plus backend key/index overhead) rather than a minimal hash-only entry.
 >
-> **Autonomous agent state (`ap2/agent.MandateStore`):** On the Shopping Agent side, `ap2/agent.NewMandateSigner` uses `agent.MandateStore` (defaulting to `agent.MemoryMandateStore` for single-process agents) to acquire exclusive anti-double-spend leases per Open Mandate handle before issuing closed chains and to unlock handles upon verified `unresolved_constraint` Rejection Receipts.
+> **AP2 role storage SPIs (`ap2/agent`, `ap2/provider`, `ap2/processor`):**
+> - **`ap2/agent.MandateStore`** (default: bounded `agent.MemoryMandateStore`) — acquires exclusive anti-double-spend leases per Open Mandate handle before issuing closed chains and unlocks handles upon verified `unresolved_constraint` Rejection Receipts.
+> - **`ap2/provider.PaymentTokenStore`** (default: bounded `provider.MemoryPaymentTokenStore` / `provider.NewMemoryPaymentTokenStoreWithClock`) — enforces atomic cumulative budget and `max_occurrences` reservation across concurrent token issuances; implements optional `CommitAt(ctx, ref, now)` so `CredentialProvider.RecordPaymentReceipt` stamps `lastUsed` deterministically from the provider `Clock`.
+> - **`ap2/processor.SettlementStore`** (default: bounded `processor.MemorySettlementStore`) — enforces atomic `BeginSettlement` / `FinishSettlement` replay and concurrent double-settlement protection keyed by `ClosedPaymentReference` across MPP replicas (`FinishSettlement` runs with `context.WithoutCancel(ctx)` so mid-flight client disconnects cannot strand in-flight locks).
 
 ---
 
