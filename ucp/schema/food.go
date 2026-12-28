@@ -553,6 +553,7 @@ func ValidateFoodTipTotals(totals []Total, currency string, tip *FoodTipExtensio
 	var totalAmount int64
 	hasTotal := false
 
+	totalRowCount := 0
 	for _, t := range totals {
 		switch t.Type {
 		case TotalTypeTip:
@@ -562,9 +563,16 @@ func ValidateFoodTipTotals(totals []Total, currency string, tip *FoodTipExtensio
 			tipRowCount++
 			tipRowAmount = t.Amount
 		case "total":
+			if t.Amount < 0 {
+				return fmt.Errorf("%w: negative total amount %d", ErrFoodTipInvalid, t.Amount)
+			}
+			totalRowCount++
 			totalAmount = t.Amount
 			hasTotal = true
 		}
+	}
+	if totalRowCount > 1 {
+		return fmt.Errorf("%w: multiple total lines (%d) are not permitted", ErrFoodTipMismatch, totalRowCount)
 	}
 	if tipRowCount > 1 {
 		return fmt.Errorf("%w: multiple tip total lines (%d) are not permitted", ErrFoodTipMismatch, tipRowCount)
@@ -622,7 +630,8 @@ func ValidateFoodCheckoutRaw(raw []byte) error {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil
 	}
-	if !bytes.Contains(trimmed, []byte(FoodTipExtensionID)) &&
+	if !bytes.Contains(trimmed, []byte(`\u`)) &&
+		!bytes.Contains(trimmed, []byte(FoodTipExtensionID)) &&
 		!bytes.Contains(trimmed, []byte(foodTipShortKey)) &&
 		!bytes.Contains(trimmed, []byte(`"`+TotalTypeTip+`"`)) {
 		return nil
@@ -630,7 +639,7 @@ func ValidateFoodCheckoutRaw(raw []byte) error {
 
 	top, err := ParseTopLevelEnvelope(trimmed)
 	if err != nil {
-		return nil
+		return fmt.Errorf("%w: parsing checkout envelope: %w", ErrFoodTipInvalid, err)
 	}
 
 	var tip *FoodTipExtension
@@ -678,7 +687,9 @@ func ValidateFoodCheckoutRaw(raw []byte) error {
 
 	var currency string
 	if rawCurr, ok := top["currency"]; ok && len(bytes.TrimSpace(rawCurr)) > 0 && !bytes.Equal(bytes.TrimSpace(rawCurr), []byte("null")) {
-		_ = json.Unmarshal(rawCurr, &currency)
+		if err := json.Unmarshal(rawCurr, &currency); err != nil {
+			return fmt.Errorf("%w: decoding currency: %w", ErrFoodTipInvalid, err)
+		}
 	}
 
 	return ValidateFoodTipTotals(totals, currency, tip)
@@ -712,9 +723,14 @@ func validateKnownFoodExtensions(ext map[string]json.RawMessage) error {
 	}
 
 	checkObj(FoodServiceID, &FoodExtension{})
+	checkObj(foodShortKey, &FoodExtension{})
 	checkObj(FoodCheckoutExtensionID, &FoodCheckoutExtension{})
+	checkObj(foodCheckoutShortKey, &FoodCheckoutExtension{})
 	checkObj(FoodFulfillmentExtensionID, &FoodFulfillmentExtension{})
+	checkObj(foodFulfillmentShortKey, &FoodFulfillmentExtension{})
 	checkObj(FoodTipExtensionID, &FoodTipExtension{})
+	checkObj(foodTipShortKey, &FoodTipExtension{})
 	checkObj(FoodMenuExtensionID, &FoodMenuItemMetadata{})
+	checkObj(foodMenuShortKey, &FoodMenuItemMetadata{})
 	return errors.Join(errs...)
 }

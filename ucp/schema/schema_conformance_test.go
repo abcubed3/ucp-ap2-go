@@ -843,13 +843,11 @@ func TestExtensionsAndCodecEdgeCases(t *testing.T) {
 			t.Fatalf("SpliceTopLevelFields(%q) expected error", bad)
 		}
 	}
-	noop, err := schema.SpliceTopLevelFields([]byte(`{"a":1,"a":2}`), nil)
-	if err != nil || string(noop) != `{"a":1,"a":2}` {
-		t.Fatalf("SpliceTopLevelFields noop = (%s, %v)", noop, err)
+	if _, err := schema.SpliceTopLevelFields([]byte(`{"a":1,"a":2}`), nil); err == nil {
+		t.Fatal("SpliceTopLevelFields noop expected duplicate key error")
 	}
-	dupSpliced, err := schema.SpliceTopLevelFields([]byte(`{"a":1,"a":2}`), map[string]json.RawMessage{"b": json.RawMessage(`3`)})
-	if err != nil || string(dupSpliced) != `{"a":2,"b":3}` {
-		t.Fatalf("SpliceTopLevelFields duplicate key = (%s, %v)", dupSpliced, err)
+	if _, err := schema.SpliceTopLevelFields([]byte(`{"a":1,"a":2}`), map[string]json.RawMessage{"b": json.RawMessage(`3`)}); err == nil {
+		t.Fatal("SpliceTopLevelFields duplicate key expected error")
 	}
 
 	// Extension getters/setters across Cart, Checkout, Order, CreateCheckoutRequest.

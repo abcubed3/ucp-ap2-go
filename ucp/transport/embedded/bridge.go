@@ -54,13 +54,20 @@ func EnvelopeCheckoutFetcher(engine *transport.EnvelopeEngine, meta transport.Re
 		if err != nil {
 			return nil, err
 		}
-		if res == nil || len(bytes.TrimSpace(res.RawBody)) == 0 {
+		if res == nil {
+			return nil, fmt.Errorf("%w: empty checkout response from EnvelopeEngine", ErrCompletionNotVerified)
+		}
+		if res.Recoverable != nil {
+			return nil, transport.NewRecoverableError(res.Recoverable)
+		}
+		if len(bytes.TrimSpace(res.RawBody)) == 0 {
 			return nil, fmt.Errorf("%w: empty checkout response from EnvelopeEngine", ErrCompletionNotVerified)
 		}
 		var chk schema.Checkout
 		if err := json.Unmarshal(res.RawBody, &chk); err != nil {
 			return nil, fmt.Errorf("%w: decoding checkout response: %w", ErrCompletionNotVerified, err)
 		}
+		chk.SetWireJSON(bytes.Clone(res.RawBody))
 		return &chk, nil
 	})
 }
@@ -220,7 +227,7 @@ func VerifyEmbeddedCompletion(ctx context.Context, in CompletionVerificationInpu
 	ev.StatusCode = http.StatusOK
 	return &CompletionVerificationResult{
 		Checkout:  chk,
-		OrderID:   cmp.Or(authOrderID, complete.OrderID),
+		OrderID:   authOrderID,
 		AP2Locked: ap2Locked,
 		Verified:  true,
 	}, nil
@@ -250,6 +257,9 @@ func verifyAP2CompletedCheckout(chk *schema.Checkout, in CompletionVerificationI
 	if !hasServerReceipts && !hasMandates && !hasMerchantAuth {
 		return fmt.Errorf("%w: completed checkout %q has empty ap2 proof", negotiate.ErrAP2SessionLockViolation, chk.ID)
 	}
+	if in.MerchantPublicKey != nil && !hasMerchantAuth && !hasServerReceipts {
+		return fmt.Errorf("%w: completed AP2 checkout %q lacks merchant_authorization or server checkout_receipt", negotiate.ErrAP2SessionLockViolation, chk.ID)
+	}
 	if hasMerchantAuth && in.MerchantPublicKey != nil {
 		if _, err := ap2bridge.VerifyMerchantAuthorization(in.MerchantPublicKey, chk); err != nil {
 			return fmt.Errorf("%w: verifying AP2 merchant_authorization: %w", negotiate.ErrAP2SessionLockViolation, err)
@@ -257,21 +267,19 @@ func verifyAP2CompletedCheckout(chk *schema.Checkout, in CompletionVerificationI
 	}
 
 	var receiptBlock *ap2bridge.AP2CheckoutBlock
-	fromFrame := false
 	switch {
 	case hasServerReceipts:
 		receiptBlock = block
 	case hasFrameReceipts:
 		receiptBlock = in.Complete.AP2
-		fromFrame = true
 	}
 
 	if in.RequireAP2Receipts {
 		if receiptBlock == nil {
 			return fmt.Errorf("%w: completed checkout %q missing signed AP2 receipts", negotiate.ErrAP2SessionLockViolation, chk.ID)
 		}
-		if fromFrame && (in.MerchantPublicKey == nil || in.ProcessorPublicKey == nil) {
-			return fmt.Errorf("%w: frame AP2 receipts require merchant and processor public keys for verification", negotiate.ErrAP2SessionLockViolation)
+		if in.MerchantPublicKey == nil || in.ProcessorPublicKey == nil {
+			return fmt.Errorf("%w: AP2 receipt verification requires both merchant and processor public keys", negotiate.ErrAP2SessionLockViolation)
 		}
 	}
 	if receiptBlock != nil && in.MerchantPublicKey != nil && in.ProcessorPublicKey != nil {
@@ -530,6 +538,12 @@ func (b *MerchantBridge) GetCart(ctx context.Context, params CartGetParams, meta
 	if err != nil {
 		return nil, err
 	}
+	if res == nil {
+		return nil, fmt.Errorf("%w: empty cart response from EnvelopeEngine", transport.ErrInvalidResponse)
+	}
+	if res.Recoverable != nil {
+		return nil, transport.NewRecoverableError(res.Recoverable)
+	}
 	var cart schema.Cart
 	if err := json.Unmarshal(res.RawBody, &cart); err != nil {
 		return nil, fmt.Errorf("embedded: decoding cart response: %w", err)
@@ -565,6 +579,12 @@ func (b *MerchantBridge) UpdateCart(ctx context.Context, params CartUpdateParams
 	})
 	if err != nil {
 		return nil, err
+	}
+	if res == nil {
+		return nil, fmt.Errorf("%w: empty cart response from EnvelopeEngine", transport.ErrInvalidResponse)
+	}
+	if res.Recoverable != nil {
+		return nil, transport.NewRecoverableError(res.Recoverable)
 	}
 	var cart schema.Cart
 	if err := json.Unmarshal(res.RawBody, &cart); err != nil {

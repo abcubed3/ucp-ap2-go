@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+
+	"github.com/abcubed3/ucp-ap2-go/ucp/internal/schematest"
 )
 
 func TestValidateSessionOperationBuiltinExtensions(t *testing.T) {
@@ -292,13 +294,30 @@ func TestCompositionCacheBoundsPurgeAndConcurrency(t *testing.T) {
 	}
 	localReg.bundles[ver] = b
 
+	// Unknown extensions must not thrash or inflate the composition cache.
 	for i := range defaultCompositionCacheCapacity + 100 {
 		ext := fmt.Sprintf("com.example.ext_%d", i)
 		if err := localReg.ValidateSessionOperationRequest(ver, "create_checkout", []string{ext}, validReq); err != nil {
 			t.Fatalf("ValidateSessionOperationRequest(%d): %v", i, err)
 		}
 	}
-	if got := localReg.compositionCache().len(); got != defaultCompositionCacheCapacity {
+	if got := localReg.compositionCache().len(); got != 1 {
+		t.Fatalf("compositionCache len with unknown extensions = %d, want 1", got)
+	}
+
+	// Directly verify bounded LRU eviction at defaultCompositionCacheCapacity.
+	dummy, err := schematest.Compile([]byte(`{"type":"object"}`))
+	if err != nil {
+		t.Fatalf("Compile dummy: %v", err)
+	}
+	cache := localReg.compositionCache()
+	for i := range defaultCompositionCacheCapacity + 100 {
+		cache.put(compositionCacheKey{
+			version: ver,
+			op:      fmt.Sprintf("synthetic_op_%d", i),
+		}, dummy)
+	}
+	if got := cache.len(); got != defaultCompositionCacheCapacity {
 		t.Fatalf("compositionCache len = %d, want bounded capacity %d", got, defaultCompositionCacheCapacity)
 	}
 

@@ -174,7 +174,7 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 		mode = "direct"
 	}
 
-	canonPayload, hasPayload, err := resolveOptionalCompletionPayload(in)
+	canonPayload, _, err := resolveOptionalCompletionPayload(in)
 	if err != nil {
 		return nil, err
 	}
@@ -203,11 +203,6 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 	embeddedRaw, err := verifyEmbeddedCheckoutBinding(spanCtx, in, chkOpts, chkChain, canonPayload)
 	if err != nil {
 		return nil, err
-	}
-	if !hasPayload && len(embeddedRaw) > 0 {
-		if _, cErr := CanonicalCheckoutWithoutAP2(embeddedRaw); cErr != nil {
-			return nil, cErr
-		}
 	}
 
 	payExt, err := ExtractPaymentMandateFromRequest(in, block, now)
@@ -240,12 +235,22 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 				return nil, fmt.Errorf("%w: composite token closed_payment_reference != payment mandate reference", ErrMandateScopeMismatch)
 			}
 		}
-		if effectiveExpectedTotal != nil && (payChain.ClosedMandate.PaymentAmount.Amount != effectiveExpectedTotal.Amount ||
-			payChain.ClosedMandate.PaymentAmount.Currency != effectiveExpectedTotal.Currency) {
+		boundAmount := effectiveExpectedTotal
+		if boundAmount == nil {
+			boundAmount = effectiveCommitment
+		}
+		if boundAmount == nil && chkChain.Checkout != nil && chkChain.Checkout.Currency != "" {
+			boundAmount = &mandate.Amount{
+				Amount:   chkChain.Checkout.TotalAmount,
+				Currency: chkChain.Checkout.Currency,
+			}
+		}
+		if boundAmount != nil && (payChain.ClosedMandate.PaymentAmount.Amount != boundAmount.Amount ||
+			payChain.ClosedMandate.PaymentAmount.Currency != boundAmount.Currency) {
 			return nil, fmt.Errorf("%w: payment mandate amount %d %s != expected %d %s",
 				ErrMandateScopeMismatch,
 				payChain.ClosedMandate.PaymentAmount.Amount, payChain.ClosedMandate.PaymentAmount.Currency,
-				effectiveExpectedTotal.Amount, effectiveExpectedTotal.Currency)
+				boundAmount.Amount, boundAmount.Currency)
 		}
 		if chkChain.Checkout != nil && chkChain.Checkout.Merchant != nil &&
 			!verify.MerchantMatches(payChain.ClosedMandate.Payee, *chkChain.Checkout.Merchant) {
@@ -1527,6 +1532,9 @@ func mandateLeafRef(tok string) string {
 	if tok == "" {
 		return ""
 	}
+	if ref, err := receipt.MandateReference(tok); err == nil && ref != "" {
+		return ref
+	}
 	if leaf, err := vdc.ClosedMandateJWT(tok); err == nil && leaf != "" {
 		return vdc.DigestToken(leaf)
 	}
@@ -1748,8 +1756,9 @@ type CheckoutMiddlewareConfig struct {
 const maxPendingAuthLeaseTTL = 15 * time.Minute
 
 type pendingAuthLease struct {
-	lease   RedemptionLease
-	summary *VerifiedSummary
+	lease     RedemptionLease
+	summary   *VerifiedSummary
+	expiresAt time.Time
 }
 
 type middlewareState struct {
@@ -1792,19 +1801,51 @@ func (m *middlewareState) pendingLeaseKey(checkoutID string) string {
 	return m.tenantID() + "\x00" + checkoutID
 }
 
-func (m *middlewareState) holdPendingLease(checkoutID string, lease RedemptionLease, summary *VerifiedSummary) {
+func (m *middlewareState) holdPendingLease(ctx context.Context, checkoutID string, lease RedemptionLease, summary *VerifiedSummary, expiresAt time.Time) error {
 	if m == nil || checkoutID == "" || lease == nil {
-		return
+		return nil
 	}
+	now := m.now()
+	if expiresAt.IsZero() {
+		expiresAt = now.Add(m.cfg.LeaseTTL)
+	}
+	key := m.pendingLeaseKey(checkoutID)
+	var evicted []RedemptionLease
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.pendingLeases == nil {
 		m.pendingLeases = make(map[string]pendingAuthLease)
 	}
-	m.pendingLeases[m.pendingLeaseKey(checkoutID)] = pendingAuthLease{
-		lease:   lease,
-		summary: summary,
+	for k, ent := range m.pendingLeases {
+		if !ent.expiresAt.IsZero() && !now.Before(ent.expiresAt) {
+			evicted = append(evicted, ent.lease)
+			delete(m.pendingLeases, k)
+		}
 	}
+	if prev, exists := m.pendingLeases[key]; exists {
+		evicted = append(evicted, prev.lease)
+		delete(m.pendingLeases, key)
+	}
+	if len(m.pendingLeases) >= DefaultMaxRedemptions {
+		m.mu.Unlock()
+		for _, el := range evicted {
+			if el != nil {
+				_ = el.Release(context.WithoutCancel(ctx))
+			}
+		}
+		return fmt.Errorf("%w: pending auth lease table reached limit %d", transport.ErrCapacityExceeded, DefaultMaxRedemptions)
+	}
+	m.pendingLeases[key] = pendingAuthLease{
+		lease:     lease,
+		summary:   summary,
+		expiresAt: expiresAt,
+	}
+	m.mu.Unlock()
+	for _, el := range evicted {
+		if el != nil {
+			_ = el.Release(context.WithoutCancel(ctx))
+		}
+	}
+	return nil
 }
 
 func (m *middlewareState) peekPendingLease(checkoutID string) (pendingAuthLease, bool) {
@@ -1972,7 +2013,12 @@ func (m *middlewareState) saveSession(ctx context.Context, checkoutID string, ra
 	expiresAt := m.now().Add(transport.DefaultSessionTTL)
 	if expiresAtStr != "" {
 		if parsedExp, pErr := time.Parse(time.RFC3339Nano, expiresAtStr); pErr == nil {
-			expiresAt = parsedExp
+			maxExp := m.now().Add(7 * 24 * time.Hour)
+			if parsedExp.After(maxExp) {
+				expiresAt = maxExp
+			} else {
+				expiresAt = parsedExp
+			}
 		}
 	}
 	key := transport.SessionKey{
@@ -2029,7 +2075,7 @@ func (m *middlewareState) sessionKeys(checkoutID string) []transport.SessionKey 
 	if m.cfg.ExpectedMerchantID != "" {
 		add(m.cfg.ExpectedMerchantID)
 	}
-	if m.cfg.TenantID == "" {
+	if m.cfg.TenantID == "" && m.cfg.ExpectedMerchantID == "" {
 		add("")
 	}
 	return keys
@@ -2125,6 +2171,13 @@ func (w *wrappedCheckoutService) CreateCheckout(ctx context.Context, req *schema
 
 func (w *wrappedCheckoutService) GetCheckout(ctx context.Context, id string) (*schema.Checkout, error) {
 	session := sessionFromCtx(ctx)
+	if rec, found, lErr := w.state.lookupSession(ctx, id); lErr != nil {
+		return nil, MapVerificationError(lErr)
+	} else if found {
+		if err := negotiate.EnforceSessionLock(previousSessionFromRecord(rec, found), session); err != nil {
+			return nil, MapVerificationError(err)
+		}
+	}
 	chk, err := w.svc.GetCheckout(ctx, id)
 	if err != nil {
 		return nil, err
@@ -2174,6 +2227,9 @@ func (w *wrappedCheckoutService) UpdateCheckout(ctx context.Context, id string, 
 	}
 
 	session := sessionFromCtx(ctx)
+	if err := negotiate.EnforceSessionLock(previousSessionFromRecord(rec, found), session); err != nil {
+		return nil, MapVerificationError(err)
+	}
 	if !isAP2Session(session) {
 		if req != nil && hasAP2InExtensions(req.Extensions) {
 			return nil, MapVerificationError(fmt.Errorf("%w: unsolicited ap2 block in UpdateCheckout", ErrAP2NotNegotiated))
@@ -2201,6 +2257,9 @@ func (w *wrappedCheckoutService) CompleteCheckout(ctx context.Context, id string
 	}
 
 	session := sessionFromCtx(ctx)
+	if err := negotiate.EnforceSessionLock(previousSessionFromRecord(rec, found), session); err != nil {
+		return nil, MapVerificationError(err)
+	}
 	if !isAP2Session(session) {
 		if completeRequestHasAP2(req) {
 			return nil, MapVerificationError(fmt.Errorf("%w: unsolicited ap2 block in CompleteCheckout", ErrAP2NotNegotiated))
@@ -2282,7 +2341,10 @@ func (w *wrappedCheckoutService) CompleteCheckout(ctx context.Context, id string
 	}
 	resolvedID := cmp.Or(chk.ID, id)
 	if chk.Status == "complete_in_progress" {
-		w.state.holdPendingLease(resolvedID, lease, summary)
+		if err := w.state.holdPendingLease(ctx, resolvedID, lease, summary, w.state.now().Add(w.state.leaseTTLForExpiry(leaseExpiresAt))); err != nil {
+			_ = lease.Release(context.WithoutCancel(ctx))
+			return nil, MapVerificationError(err)
+		}
 		if err := w.signAndSaveCheckout(ctx, chk, session); err != nil {
 			w.state.releasePendingLease(context.WithoutCancel(ctx), resolvedID)
 			return nil, err
@@ -2527,12 +2589,15 @@ func (w *wrappedEnvelopeHandler) HandleEnvelope(ctx context.Context, env *transp
 	}
 
 	checkoutID := cmp.Or(env.ResourceID, env.Meta.ResourceID)
-	if op == transport.OpUpdateCheckout {
+	if op == transport.OpGetCheckout || op == transport.OpUpdateCheckout || op == transport.OpCompleteCheckout {
 		rec, found, lErr := w.state.lookupSession(ctx, checkoutID)
 		if lErr != nil {
 			return nil, MapVerificationError(lErr)
 		}
-		if found && isSessionCompleteInProgress(rec) {
+		if err := negotiate.EnforceSessionLock(previousSessionFromRecord(rec, found), session); err != nil {
+			return nil, MapVerificationError(err)
+		}
+		if op == transport.OpUpdateCheckout && found && isSessionCompleteInProgress(rec) {
 			return nil, fmt.Errorf("%w: checkout %q is complete_in_progress and cannot be modified", transport.ErrConflict, checkoutID)
 		}
 	}
@@ -2781,7 +2846,10 @@ func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env
 		resolvedID = cmp.Or(decodeJSONString(top["id"]), checkoutID)
 	}
 	if st == "complete_in_progress" {
-		w.state.holdPendingLease(resolvedID, lease, summary)
+		if err := w.state.holdPendingLease(ctx, resolvedID, lease, summary, w.state.now().Add(w.state.leaseTTLForExpiry(leaseExpiresAt))); err != nil {
+			_ = lease.Release(context.WithoutCancel(ctx))
+			return nil, MapVerificationError(err)
+		}
 		if err := w.spliceUCPAndSignRaw(ctx, resolvedID, res, session); err != nil {
 			w.state.releasePendingLease(context.WithoutCancel(ctx), resolvedID)
 			return nil, err
@@ -3011,12 +3079,15 @@ func extractCheckoutAmountsFromRaw(rawTotals, rawPayment json.RawMessage, curren
 	var totals []schema.Total
 	if isNonNullJSON(rawTotals) {
 		if uErr := json.Unmarshal(rawTotals, &totals); uErr != nil {
-			return 0, 0, nil, nil
+			return 0, 0, nil, fmt.Errorf("invalid checkout totals JSON: %w", uErr)
 		}
 	}
 	if isNonNullJSON(rawPayment) {
 		var pb schema.PaymentBlock
-		if uErr := json.Unmarshal(rawPayment, &pb); uErr == nil && pb.Terms != nil {
+		if uErr := json.Unmarshal(rawPayment, &pb); uErr != nil {
+			return 0, 0, nil, fmt.Errorf("invalid checkout payment JSON: %w", uErr)
+		}
+		if pb.Terms != nil {
 			terms = pb.Terms
 		}
 	}
@@ -3085,6 +3156,9 @@ func resolveCompletionFinancials(in CompletionInput) (expectedTotal *mandate.Amo
 				)
 			}
 			return derivedAuthorized, derivedCommitment, effectiveTerms, nil
+		}
+		if in.ExpectedTotal == nil {
+			return derivedCommitment, derivedCommitment, nil, nil
 		}
 		return in.ExpectedTotal, derivedCommitment, nil, nil
 	}
@@ -3155,9 +3229,10 @@ func verifyCompletionInstruments(in CompletionInput, summary *VerifiedSummary, t
 	}
 	if len(instruments) == 0 && len(bytes.TrimSpace(in.CompleteRequestPayload)) > 0 {
 		var req schema.CompleteCheckoutRequest
-		if err := json.Unmarshal(in.CompleteRequestPayload, &req); err == nil {
-			instruments = payment.ExtractCompletionInstruments(&req)
+		if err := json.Unmarshal(in.CompleteRequestPayload, &req); err != nil {
+			return fmt.Errorf("%w: decoding completion request instruments: %w", verify.ErrPaymentBindingMismatch, err)
 		}
+		instruments = payment.ExtractCompletionInstruments(&req)
 	}
 	if len(instruments) == 0 {
 		return nil

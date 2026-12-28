@@ -476,6 +476,10 @@ func (a *evalAnnotations) merge(other evalAnnotations) {
 }
 
 func (s *Schema) validateSubschema(path *pathStack, sub any, val any, depth int, collectAnnotations bool) (evalAnnotations, error) {
+	return s.validateSubschemaMode(path, sub, val, depth, collectAnnotations, false)
+}
+
+func (s *Schema) validateSubschemaMode(path *pathStack, sub any, val any, depth int, collectAnnotations, deterministic bool) (evalAnnotations, error) {
 	switch typed := sub.(type) {
 	case bool:
 		if !typed {
@@ -483,13 +487,17 @@ func (s *Schema) validateSubschema(path *pathStack, sub any, val any, depth int,
 		}
 		return evalAnnotations{}, nil
 	case map[string]any:
-		return s.validateNode(path, typed, val, depth, collectAnnotations)
+		return s.validateNodeMode(path, typed, val, depth, collectAnnotations, deterministic)
 	default:
 		return evalAnnotations{}, nil
 	}
 }
 
 func (s *Schema) validateNode(path *pathStack, schema map[string]any, val any, depth int, collectAnnotations bool) (evalAnnotations, error) {
+	return s.validateNodeMode(path, schema, val, depth, collectAnnotations, false)
+}
+
+func (s *Schema) validateNodeMode(path *pathStack, schema map[string]any, val any, depth int, collectAnnotations, deterministic bool) (evalAnnotations, error) {
 	if depth > maxRefDepth {
 		return evalAnnotations{}, fmt.Errorf("%s: schema $ref recursion limit exceeded", path.format())
 	}
@@ -513,7 +521,7 @@ func (s *Schema) validateNode(path *pathStack, schema map[string]any, val any, d
 				return evalAnnotations{}, fmt.Errorf("%s: %w", path.format(), err)
 			}
 		}
-		refAnn, err := targetDoc.validateSubschema(path, targetNode, val, depth+1, needAnn)
+		refAnn, err := targetDoc.validateSubschemaMode(path, targetNode, val, depth+1, needAnn, deterministic)
 		if err != nil {
 			return evalAnnotations{}, err
 		}
@@ -522,7 +530,7 @@ func (s *Schema) validateNode(path *pathStack, schema map[string]any, val any, d
 		}
 	}
 
-	combAnn, err := s.validateCombinators(path, schema, val, depth, needAnn)
+	combAnn, err := s.validateCombinatorsMode(path, schema, val, depth, needAnn, deterministic)
 	if err != nil {
 		return evalAnnotations{}, err
 	}
@@ -530,7 +538,7 @@ func (s *Schema) validateNode(path *pathStack, schema map[string]any, val any, d
 		ann.merge(combAnn)
 	}
 
-	condAnn, err := s.validateConditionals(path, schema, val, depth, needAnn)
+	condAnn, err := s.validateConditionalsMode(path, schema, val, depth, needAnn, deterministic)
 	if err != nil {
 		return evalAnnotations{}, err
 	}
@@ -555,11 +563,11 @@ func (s *Schema) validateNode(path *pathStack, schema map[string]any, val any, d
 			return evalAnnotations{}, err
 		}
 	case []any:
-		if err := s.validateArray(path, schema, typed, depth); err != nil {
+		if err := s.validateArrayMode(path, schema, typed, depth, deterministic); err != nil {
 			return evalAnnotations{}, err
 		}
 	case map[string]any:
-		objAnn, err := s.validateObject(path, schema, typed, depth, &ann, needAnn)
+		objAnn, err := s.validateObjectMode(path, schema, typed, depth, &ann, needAnn, deterministic)
 		if err != nil {
 			return evalAnnotations{}, err
 		}
@@ -653,7 +661,7 @@ func resolveJSONPointer(root map[string]any, fragment, fullRef string) (any, err
 	}
 }
 
-func (s *Schema) validateCombinators(path *pathStack, schema map[string]any, val any, depth int, collectAnnotations bool) (evalAnnotations, error) {
+func (s *Schema) validateCombinatorsMode(path *pathStack, schema map[string]any, val any, depth int, collectAnnotations, deterministic bool) (evalAnnotations, error) {
 	var ann evalAnnotations
 	if allOf, ok := schema["allOf"].([]any); ok {
 		for _, sub := range allOf {
@@ -662,7 +670,7 @@ func (s *Schema) validateCombinators(path *pathStack, schema map[string]any, val
 					continue
 				}
 			}
-			subAnn, err := s.validateSubschema(path, sub, val, depth+1, collectAnnotations)
+			subAnn, err := s.validateSubschemaMode(path, sub, val, depth+1, collectAnnotations, deterministic)
 			if err != nil {
 				return evalAnnotations{}, err
 			}
@@ -679,7 +687,7 @@ func (s *Schema) validateCombinators(path *pathStack, schema map[string]any, val
 					continue
 				}
 			}
-			if subAnn, err := s.validateSubschema(path, sub, val, depth+1, collectAnnotations); err == nil {
+			if subAnn, err := s.validateSubschemaMode(path, sub, val, depth+1, collectAnnotations, deterministic); err == nil {
 				matched = true
 				if collectAnnotations {
 					ann.merge(subAnn)
@@ -699,7 +707,7 @@ func (s *Schema) validateCombinators(path *pathStack, schema map[string]any, val
 					continue
 				}
 			}
-			if subAnn, err := s.validateSubschema(path, sub, val, depth+1, collectAnnotations); err == nil {
+			if subAnn, err := s.validateSubschemaMode(path, sub, val, depth+1, collectAnnotations, deterministic); err == nil {
 				matches++
 				if collectAnnotations {
 					matchedAnn = subAnn
@@ -715,7 +723,7 @@ func (s *Schema) validateCombinators(path *pathStack, schema map[string]any, val
 	}
 	if notRaw, exists := schema["not"]; exists {
 		if _, isMap := notRaw.(map[string]any); isMap {
-			if _, err := s.validateSubschema(path, notRaw, val, depth+1, false); err == nil {
+			if _, err := s.validateSubschemaMode(path, notRaw, val, depth+1, false, deterministic); err == nil {
 				return evalAnnotations{}, fmt.Errorf("%s: value matched disallowed 'not' schema", path.format())
 			}
 		} else if b, isBool := notRaw.(bool); isBool {
@@ -727,19 +735,19 @@ func (s *Schema) validateCombinators(path *pathStack, schema map[string]any, val
 	return ann, nil
 }
 
-func (s *Schema) validateConditionals(path *pathStack, schema map[string]any, val any, depth int, collectAnnotations bool) (evalAnnotations, error) {
+func (s *Schema) validateConditionalsMode(path *pathStack, schema map[string]any, val any, depth int, collectAnnotations, deterministic bool) (evalAnnotations, error) {
 	ifRaw, hasIf := schema["if"]
 	if !hasIf {
 		return evalAnnotations{}, nil
 	}
 	var ann evalAnnotations
-	ifAnn, ifErr := s.validateSubschema(path, ifRaw, val, depth+1, collectAnnotations)
+	ifAnn, ifErr := s.validateSubschemaMode(path, ifRaw, val, depth+1, collectAnnotations, deterministic)
 	if ifErr == nil {
 		if collectAnnotations {
 			ann.merge(ifAnn)
 		}
 		if thenRaw, hasThen := schema["then"]; hasThen {
-			thenAnn, err := s.validateSubschema(path, thenRaw, val, depth+1, collectAnnotations)
+			thenAnn, err := s.validateSubschemaMode(path, thenRaw, val, depth+1, collectAnnotations, deterministic)
 			if err != nil {
 				return evalAnnotations{}, err
 			}
@@ -749,7 +757,7 @@ func (s *Schema) validateConditionals(path *pathStack, schema map[string]any, va
 		}
 	} else {
 		if elseRaw, hasElse := schema["else"]; hasElse {
-			elseAnn, err := s.validateSubschema(path, elseRaw, val, depth+1, collectAnnotations)
+			elseAnn, err := s.validateSubschemaMode(path, elseRaw, val, depth+1, collectAnnotations, deterministic)
 			if err != nil {
 				return evalAnnotations{}, err
 			}
@@ -831,11 +839,7 @@ func matchesType(want string, val any) bool {
 		if !ok {
 			return false
 		}
-		if _, err := strconv.ParseInt(num.String(), 10, 64); err == nil {
-			return true
-		}
-		f, err := num.Float64()
-		return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f
+		return isJSONInteger(num.String())
 	default:
 		return false
 	}
@@ -873,6 +877,9 @@ func (s *Schema) validateString(path *pathStack, schema map[string]any, val stri
 func validateFormat(path *pathStack, formatName, val string) error {
 	switch formatName {
 	case "uri":
+		if strings.ContainsAny(val, " \t\r\n<>\"{}|\\^`") {
+			return fmt.Errorf("%s: invalid uri %q", path.format(), val)
+		}
 		u, err := url.Parse(val)
 		if err != nil || u.Scheme == "" {
 			return fmt.Errorf("%s: invalid uri %q", path.format(), val)
@@ -885,7 +892,8 @@ func validateFormat(path *pathStack, formatName, val string) error {
 			return fmt.Errorf("%s: invalid uri-reference %q", path.format(), val)
 		}
 	case "email":
-		if _, err := mail.ParseAddress(val); err != nil {
+		addr, err := mail.ParseAddress(val)
+		if err != nil || addr.Name != "" || addr.Address != val || strings.ContainsAny(val, "<> \t\r\n") {
 			return fmt.Errorf("%s: invalid email %q", path.format(), val)
 		}
 	case "date-time":
@@ -932,40 +940,60 @@ func isValidUUID(s string) bool {
 }
 
 func validateNumber(path *pathStack, schema map[string]any, num json.Number) error {
-	val, err := num.Float64()
-	if err != nil {
-		return fmt.Errorf("%s: invalid number %q", path.format(), num.String())
+	raw := num.String()
+	dec, ok := parseJSONDecimal(raw)
+	if !ok {
+		return fmt.Errorf("%s: invalid number %q", path.format(), raw)
 	}
-	if minVal, ok := toFloat(schema["minimum"]); ok && val < minVal {
-		return fmt.Errorf("%s: %v < minimum %v", path.format(), val, minVal)
+	if minNum, ok := schema["minimum"].(json.Number); ok {
+		if minDec, ok := parseJSONDecimal(minNum.String()); ok && compareJSONDecimals(dec, minDec) < 0 {
+			return fmt.Errorf("%s: %s < minimum %s", path.format(), raw, minNum.String())
+		}
 	}
-	if maxVal, ok := toFloat(schema["maximum"]); ok && val > maxVal {
-		return fmt.Errorf("%s: %v > maximum %v", path.format(), val, maxVal)
+	if maxNum, ok := schema["maximum"].(json.Number); ok {
+		if maxDec, ok := parseJSONDecimal(maxNum.String()); ok && compareJSONDecimals(dec, maxDec) > 0 {
+			return fmt.Errorf("%s: %s > maximum %s", path.format(), raw, maxNum.String())
+		}
 	}
-	if exMin, ok := toFloat(schema["exclusiveMinimum"]); ok && val <= exMin {
-		return fmt.Errorf("%s: %v <= exclusiveMinimum %v", path.format(), val, exMin)
+	if exMinNum, ok := schema["exclusiveMinimum"].(json.Number); ok {
+		if exMinDec, ok := parseJSONDecimal(exMinNum.String()); ok && compareJSONDecimals(dec, exMinDec) <= 0 {
+			return fmt.Errorf("%s: %s <= exclusiveMinimum %s", path.format(), raw, exMinNum.String())
+		}
 	}
-	if exMax, ok := toFloat(schema["exclusiveMaximum"]); ok && val >= exMax {
-		return fmt.Errorf("%s: %v >= exclusiveMaximum %v", path.format(), val, exMax)
+	if exMaxNum, ok := schema["exclusiveMaximum"].(json.Number); ok {
+		if exMaxDec, ok := parseJSONDecimal(exMaxNum.String()); ok && compareJSONDecimals(dec, exMaxDec) >= 0 {
+			return fmt.Errorf("%s: %s >= exclusiveMaximum %s", path.format(), raw, exMaxNum.String())
+		}
 	}
 	if multRaw, exists := schema["multipleOf"]; exists {
 		multNum, ok := multRaw.(json.Number)
 		if ok {
-			valRat, ok1 := new(big.Rat).SetString(num.String())
+			multDec, okM := parseJSONDecimal(multNum.String())
+			if !okM || multDec.neg || len(multDec.sig) == 0 {
+				return fmt.Errorf("%s: invalid multipleOf %q", path.format(), multNum.String())
+			}
+			// Guard big.Rat against CPU/OOM DoS from giant scientific exponents.
+			const maxMultipleOfExp = 1000
+			if len(raw) > 1024 || len(multNum.String()) > 1024 ||
+				dec.exp > maxMultipleOfExp || dec.exp < -maxMultipleOfExp ||
+				multDec.exp > maxMultipleOfExp || multDec.exp < -maxMultipleOfExp {
+				return fmt.Errorf("%s: number exponent out of bounds for multipleOf", path.format())
+			}
+			valRat, ok1 := new(big.Rat).SetString(raw)
 			multRat, ok2 := new(big.Rat).SetString(multNum.String())
 			if !ok1 || !ok2 || multRat.Sign() <= 0 {
 				return fmt.Errorf("%s: invalid multipleOf %q", path.format(), multNum.String())
 			}
 			quot := new(big.Rat).Quo(valRat, multRat)
 			if !quot.IsInt() {
-				return fmt.Errorf("%s: %s is not a multipleOf %s", path.format(), num.String(), multNum.String())
+				return fmt.Errorf("%s: %s is not a multipleOf %s", path.format(), raw, multNum.String())
 			}
 		}
 	}
 	return nil
 }
 
-func (s *Schema) validateArray(path *pathStack, schema map[string]any, arr []any, depth int) error {
+func (s *Schema) validateArrayMode(path *pathStack, schema map[string]any, arr []any, depth int, deterministic bool) error {
 	if minItems, ok := toInt(schema["minItems"]); ok && len(arr) < minItems {
 		return fmt.Errorf("%s: array length %d < minItems %d", path.format(), len(arr), minItems)
 	}
@@ -973,12 +1001,8 @@ func (s *Schema) validateArray(path *pathStack, schema map[string]any, arr []any
 		return fmt.Errorf("%s: array length %d > maxItems %d", path.format(), len(arr), maxItems)
 	}
 	if unique, ok := schema["uniqueItems"].(bool); ok && unique {
-		for i := range arr {
-			for j := i + 1; j < len(arr); j++ {
-				if jsonEqual(arr[i], arr[j]) {
-					return fmt.Errorf("%s: duplicate array items at indices %d and %d", path.format(), i, j)
-				}
-			}
+		if err := checkUniqueItems(path, arr); err != nil {
+			return err
 		}
 	}
 
@@ -987,7 +1011,7 @@ func (s *Schema) validateArray(path *pathStack, schema map[string]any, arr []any
 		prefixCount = len(prefixItems)
 		for i := 0; i < len(prefixItems) && i < len(arr); i++ {
 			path.pushIndex(i)
-			_, err := s.validateSubschema(path, prefixItems[i], arr[i], depth+1, false)
+			_, err := s.validateSubschemaMode(path, prefixItems[i], arr[i], depth+1, false, deterministic)
 			path.pop()
 			if err != nil {
 				return err
@@ -995,10 +1019,12 @@ func (s *Schema) validateArray(path *pathStack, schema map[string]any, arr []any
 		}
 	}
 
+	evaluatedAll := false
 	if itemSchema, exists := schema["items"]; exists {
+		evaluatedAll = true
 		for i := prefixCount; i < len(arr); i++ {
 			path.pushIndex(i)
-			_, err := s.validateSubschema(path, itemSchema, arr[i], depth+1, false)
+			_, err := s.validateSubschemaMode(path, itemSchema, arr[i], depth+1, false, deterministic)
 			path.pop()
 			if err != nil {
 				return err
@@ -1006,14 +1032,21 @@ func (s *Schema) validateArray(path *pathStack, schema map[string]any, arr []any
 		}
 	}
 
+	var matchedIndices []bool
 	if containsSchema, exists := schema["contains"]; exists {
 		matches := 0
 		for i, elem := range arr {
 			path.pushIndex(i)
-			_, err := s.validateSubschema(path, containsSchema, elem, depth+1, false)
+			_, err := s.validateSubschemaMode(path, containsSchema, elem, depth+1, false, deterministic)
 			path.pop()
 			if err == nil {
 				matches++
+				if _, hasUneval := schema["unevaluatedItems"]; hasUneval {
+					if matchedIndices == nil {
+						matchedIndices = make([]bool, len(arr))
+					}
+					matchedIndices[i] = true
+				}
 			}
 		}
 		minContains := 1
@@ -1027,11 +1060,107 @@ func (s *Schema) validateArray(path *pathStack, schema map[string]any, arr []any
 			return fmt.Errorf("%s: array contains %d matching item(s), want at most %d", path.format(), matches, maxContains)
 		}
 	}
+
+	if unevalItems, exists := schema["unevaluatedItems"]; exists && !evaluatedAll {
+		for i := prefixCount; i < len(arr); i++ {
+			if matchedIndices != nil && matchedIndices[i] {
+				continue
+			}
+			path.pushIndex(i)
+			_, err := s.validateSubschemaMode(path, unevalItems, arr[i], depth+1, false, deterministic)
+			path.pop()
+			if err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
-func (s *Schema) validateObject(path *pathStack, schema map[string]any, obj map[string]any, depth int, priorAnn *evalAnnotations, collectAnnotations bool) (evalAnnotations, error) {
+func checkUniqueItems(path *pathStack, arr []any) error {
+	if len(arr) <= 1 {
+		return nil
+	}
+	// Fast O(N) hash-set path when all items are primitives.
+	allPrim := true
+	for _, elem := range arr {
+		switch elem.(type) {
+		case nil, bool, string, json.Number:
+		default:
+			allPrim = false
+		}
+		if !allPrim {
+			break
+		}
+	}
+	if allPrim {
+		seenNull := -1
+		var seenTrue, seenFalse = -1, -1
+		var seenStr map[string]int
+		var seenNum map[jsonDecimalKey]int
+		for i, elem := range arr {
+			switch v := elem.(type) {
+			case nil:
+				if seenNull >= 0 {
+					return fmt.Errorf("%s: duplicate array items at indices %d and %d", path.format(), seenNull, i)
+				}
+				seenNull = i
+			case bool:
+				if v {
+					if seenTrue >= 0 {
+						return fmt.Errorf("%s: duplicate array items at indices %d and %d", path.format(), seenTrue, i)
+					}
+					seenTrue = i
+				} else {
+					if seenFalse >= 0 {
+						return fmt.Errorf("%s: duplicate array items at indices %d and %d", path.format(), seenFalse, i)
+					}
+					seenFalse = i
+				}
+			case string:
+				if seenStr == nil {
+					seenStr = make(map[string]int, len(arr))
+				}
+				if prev, dup := seenStr[v]; dup {
+					return fmt.Errorf("%s: duplicate array items at indices %d and %d", path.format(), prev, i)
+				}
+				seenStr[v] = i
+			case json.Number:
+				dec, ok := parseJSONDecimal(v.String())
+				if !ok {
+					continue
+				}
+				key := jsonDecimalKey(dec)
+				if seenNum == nil {
+					seenNum = make(map[jsonDecimalKey]int, len(arr))
+				}
+				if prev, dup := seenNum[key]; dup {
+					return fmt.Errorf("%s: duplicate array items at indices %d and %d", path.format(), prev, i)
+				}
+				seenNum[key] = i
+			}
+		}
+		return nil
+	}
+	for i := range arr {
+		for j := i + 1; j < len(arr); j++ {
+			if jsonEqual(arr[i], arr[j]) {
+				return fmt.Errorf("%s: duplicate array items at indices %d and %d", path.format(), i, j)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Schema) validateObjectMode(path *pathStack, schema map[string]any, obj map[string]any, depth int, priorAnn *evalAnnotations, collectAnnotations, deterministic bool) (evalAnnotations, error) {
 	var localAnn evalAnnotations
+
+	if minProps, ok := toInt(schema["minProperties"]); ok && len(obj) < minProps {
+		return evalAnnotations{}, fmt.Errorf("%s: object has %d properties < minProperties %d", path.format(), len(obj), minProps)
+	}
+	if maxProps, ok := toInt(schema["maxProperties"]); ok && len(obj) > maxProps {
+		return evalAnnotations{}, fmt.Errorf("%s: object has %d properties > maxProperties %d", path.format(), len(obj), maxProps)
+	}
 
 	if reqList, ok := schema["required"].([]any); ok {
 		for _, r := range reqList {
@@ -1051,47 +1180,97 @@ func (s *Schema) validateObject(path *pathStack, schema map[string]any, obj map[
 		}
 	}
 
+	if depSchemas, ok := schema["dependentSchemas"].(map[string]any); ok {
+		for _, trigger := range slices.Sorted(maps.Keys(depSchemas)) {
+			if _, present := obj[trigger]; !present {
+				continue
+			}
+			depAnn, err := s.validateSubschemaMode(path, depSchemas[trigger], obj, depth+1, collectAnnotations, deterministic)
+			if err != nil {
+				return evalAnnotations{}, err
+			}
+			if collectAnnotations {
+				localAnn.merge(depAnn)
+			}
+		}
+	}
+
+	if propNamesSchema, exists := schema["propertyNames"]; exists {
+		for k := range obj {
+			if _, err := s.validateSubschemaMode(path, propNamesSchema, k, depth+1, false, deterministic); err != nil {
+				return evalAnnotations{}, fmt.Errorf("%s: property name %q invalid: %w", path.format(), k, err)
+			}
+		}
+	}
+
 	props, _ := schema["properties"].(map[string]any)
 	patProps, _ := schema["patternProperties"].(map[string]any)
 	var sortedPatKeys []string
-	if len(patProps) > 0 {
+	var singlePatKey [1]string
+	switch len(patProps) {
+	case 0:
+	case 1:
+		for k := range patProps {
+			singlePatKey[0] = k
+		}
+		sortedPatKeys = singlePatKey[:]
+	default:
 		sortedPatKeys = slices.Sorted(maps.Keys(patProps))
 	}
 	addProp, hasAddProp := schema["additionalProperties"]
 
-	for k, v := range obj {
-		if err := s.validateObjectProperty(path, props, patProps, sortedPatKeys, addProp, hasAddProp, k, v, depth, collectAnnotations, &localAnn); err != nil {
-			if len(obj) <= 1 {
+	if deterministic {
+		for _, sk := range slices.Sorted(maps.Keys(obj)) {
+			if err := s.validateObjectPropertyMode(path, props, patProps, sortedPatKeys, addProp, hasAddProp, sk, obj[sk], depth, collectAnnotations, true, &localAnn); err != nil {
 				return evalAnnotations{}, err
 			}
-			for _, sk := range slices.Sorted(maps.Keys(obj)) {
-				if sortedErr := s.validateObjectProperty(path, props, patProps, sortedPatKeys, addProp, hasAddProp, sk, obj[sk], depth, false, nil); sortedErr != nil {
-					return evalAnnotations{}, sortedErr
+		}
+	} else {
+		for k, v := range obj {
+			if err := s.validateObjectPropertyMode(path, props, patProps, sortedPatKeys, addProp, hasAddProp, k, v, depth, collectAnnotations, false, &localAnn); err != nil {
+				if len(obj) <= 1 {
+					return evalAnnotations{}, err
 				}
+				for _, sk := range slices.Sorted(maps.Keys(obj)) {
+					if sortedErr := s.validateObjectPropertyMode(path, props, patProps, sortedPatKeys, addProp, hasAddProp, sk, obj[sk], depth, false, true, nil); sortedErr != nil {
+						return evalAnnotations{}, sortedErr
+					}
+				}
+				return evalAnnotations{}, err
 			}
-			return evalAnnotations{}, err
 		}
 	}
 
 	if s.hasUnevaluatedProps {
 		if uneval, exists := schema["unevaluatedProperties"]; exists {
-			for k, v := range obj {
-				if priorAnn.props[k] || localAnn.props[k] {
-					continue
-				}
-				if err := s.validateUnevaluatedProperty(path, uneval, k, v, depth, collectAnnotations, &localAnn); err != nil {
-					if len(obj) <= 1 {
+			if deterministic {
+				for _, sk := range slices.Sorted(maps.Keys(obj)) {
+					if priorAnn.props[sk] || localAnn.props[sk] {
+						continue
+					}
+					if err := s.validateUnevaluatedPropertyMode(path, uneval, sk, obj[sk], depth, collectAnnotations, true, &localAnn); err != nil {
 						return evalAnnotations{}, err
 					}
-					for _, sk := range slices.Sorted(maps.Keys(obj)) {
-						if priorAnn.props[sk] || localAnn.props[sk] {
-							continue
-						}
-						if sortedErr := s.validateUnevaluatedProperty(path, uneval, sk, obj[sk], depth, false, nil); sortedErr != nil {
-							return evalAnnotations{}, sortedErr
-						}
+				}
+			} else {
+				for k, v := range obj {
+					if priorAnn.props[k] || localAnn.props[k] {
+						continue
 					}
-					return evalAnnotations{}, err
+					if err := s.validateUnevaluatedPropertyMode(path, uneval, k, v, depth, collectAnnotations, false, &localAnn); err != nil {
+						if len(obj) <= 1 {
+							return evalAnnotations{}, err
+						}
+						for _, sk := range slices.Sorted(maps.Keys(obj)) {
+							if priorAnn.props[sk] || localAnn.props[sk] {
+								continue
+							}
+							if sortedErr := s.validateUnevaluatedPropertyMode(path, uneval, sk, obj[sk], depth, false, true, nil); sortedErr != nil {
+								return evalAnnotations{}, sortedErr
+							}
+						}
+						return evalAnnotations{}, err
+					}
 				}
 			}
 		}
@@ -1143,7 +1322,7 @@ func validateDependentRequired(path *pathStack, depReq, obj map[string]any) erro
 	return nil
 }
 
-func (s *Schema) validateObjectProperty(
+func (s *Schema) validateObjectPropertyMode(
 	path *pathStack,
 	props map[string]any,
 	patProps map[string]any,
@@ -1154,6 +1333,7 @@ func (s *Schema) validateObjectProperty(
 	v any,
 	depth int,
 	collectAnnotations bool,
+	deterministic bool,
 	localAnn *evalAnnotations,
 ) error {
 	matched := false
@@ -1162,7 +1342,7 @@ func (s *Schema) validateObjectProperty(
 		if pSchema, exists := props[k]; exists {
 			matched = true
 			path.pushKey(k)
-			_, err := s.validateSubschema(path, pSchema, v, depth+1, false)
+			_, err := s.validateSubschemaMode(path, pSchema, v, depth+1, false, deterministic)
 			path.pop()
 			if err != nil {
 				return err
@@ -1181,7 +1361,7 @@ func (s *Schema) validateObjectProperty(
 		if re.MatchString(k) {
 			matched = true
 			path.pushKey(k)
-			_, err := s.validateSubschema(path, patProps[pat], v, depth+1, false)
+			_, err := s.validateSubschemaMode(path, patProps[pat], v, depth+1, false, deterministic)
 			path.pop()
 			if err != nil {
 				return err
@@ -1203,7 +1383,7 @@ func (s *Schema) validateObjectProperty(
 			}
 		case map[string]any:
 			path.pushKey(k)
-			_, err := s.validateNode(path, ap, v, depth+1, false)
+			_, err := s.validateNodeMode(path, ap, v, depth+1, false, deterministic)
 			path.pop()
 			if err != nil {
 				return err
@@ -1217,13 +1397,14 @@ func (s *Schema) validateObjectProperty(
 	return nil
 }
 
-func (s *Schema) validateUnevaluatedProperty(
+func (s *Schema) validateUnevaluatedPropertyMode(
 	path *pathStack,
 	uneval any,
 	k string,
 	v any,
 	depth int,
 	collectAnnotations bool,
+	deterministic bool,
 	localAnn *evalAnnotations,
 ) error {
 	switch ue := uneval.(type) {
@@ -1236,7 +1417,7 @@ func (s *Schema) validateUnevaluatedProperty(
 		}
 	case map[string]any:
 		path.pushKey(k)
-		_, err := s.validateNode(path, ue, v, depth+1, false)
+		_, err := s.validateNodeMode(path, ue, v, depth+1, false, deterministic)
 		path.pop()
 		if err != nil {
 			return err
@@ -1260,16 +1441,187 @@ func toInt(v any) (int, bool) {
 	return n, true
 }
 
-func toFloat(v any) (float64, bool) {
-	num, ok := v.(json.Number)
+type jsonDecimal struct {
+	neg bool
+	sig string // significant digits without leading or trailing '0'; "" means zero
+	exp int64  // value = (-1)^neg * int(sig) * 10^exp
+}
+
+type jsonDecimalKey struct {
+	neg bool
+	sig string
+	exp int64
+}
+
+// parseJSONDecimal parses an RFC 8259 JSON number lexically into normalized
+// decimal form in O(len(s)) time and O(1) memory without big.Rat exponentiation.
+func parseJSONDecimal(s string) (jsonDecimal, bool) {
+	if len(s) == 0 {
+		return jsonDecimal{}, false
+	}
+	i := 0
+	neg := false
+	if s[i] == '-' {
+		neg = true
+		i++
+		if i >= len(s) {
+			return jsonDecimal{}, false
+		}
+	}
+	intStart := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	intEnd := i
+	if intEnd == intStart {
+		return jsonDecimal{}, false
+	}
+	fracStart, fracEnd := i, i
+	if i < len(s) && s[i] == '.' {
+		i++
+		fracStart = i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		fracEnd = i
+		if fracEnd == fracStart {
+			return jsonDecimal{}, false
+		}
+	}
+	var exp int64
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i >= len(s) {
+			return jsonDecimal{}, false
+		}
+		expNeg := false
+		switch s[i] {
+		case '-':
+			expNeg = true
+			i++
+		case '+':
+			i++
+		}
+		expStart := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == expStart {
+			return jsonDecimal{}, false
+		}
+		parsedExp, err := strconv.ParseInt(s[expStart:i], 10, 64)
+		if err != nil {
+			// Clamp huge exponents safely within int64 range while preserving sign.
+			parsedExp = math.MaxInt64 / 2
+		}
+		if expNeg {
+			exp = -parsedExp
+		} else {
+			exp = parsedExp
+		}
+	}
+	if i != len(s) {
+		return jsonDecimal{}, false
+	}
+
+	// Build trimmed significant digit string and adjust exp accordingly.
+	intPart := s[intStart:intEnd]
+	fracPart := s[fracStart:fracEnd]
+	// Fast-path: no fractional digits and no leading zero.
+	if len(fracPart) == 0 {
+		trimmed := strings.TrimLeft(intPart, "0")
+		if trimmed == "" {
+			return jsonDecimal{}, true
+		}
+		trimmedEnd := strings.TrimRight(trimmed, "0")
+		trailingZeros := int64(len(trimmed) - len(trimmedEnd))
+		return jsonDecimal{neg: neg, sig: trimmedEnd, exp: exp + trailingZeros}, true
+	}
+
+	combined := intPart + fracPart
+	firstNZ := 0
+	for firstNZ < len(combined) && combined[firstNZ] == '0' {
+		firstNZ++
+	}
+	if firstNZ == len(combined) {
+		return jsonDecimal{}, true
+	}
+	lastNZ := len(combined) - 1
+	for lastNZ > firstNZ && combined[lastNZ] == '0' {
+		lastNZ--
+	}
+	trailingZeros := int64(len(combined) - 1 - lastNZ)
+	return jsonDecimal{
+		neg: neg,
+		sig: combined[firstNZ : lastNZ+1],
+		exp: exp - int64(len(fracPart)) + trailingZeros,
+	}, true
+}
+
+func isJSONInteger(s string) bool {
+	dec, ok := parseJSONDecimal(s)
 	if !ok {
+		return false
+	}
+	if dec.sig == "" {
+		return true
+	}
+	return dec.exp >= 0
+}
+
+func compareJSONDecimals(a, b jsonDecimal) int {
+	aZero := a.sig == ""
+	bZero := b.sig == ""
+	if aZero && bZero {
+		return 0
+	}
+	if aZero {
+		if b.neg {
+			return 1
+		}
+		return -1
+	}
+	if bZero {
+		if a.neg {
+			return -1
+		}
+		return 1
+	}
+	if a.neg != b.neg {
+		if a.neg {
+			return -1
+		}
+		return 1
+	}
+	// Compare magnitudes using floor(log10(|x|)) = exp + len(sig) - 1.
+	aMag := a.exp + int64(len(a.sig)) - 1
+	bMag := b.exp + int64(len(b.sig)) - 1
+	cmp := 0
+	switch {
+	case aMag < bMag:
+		cmp = -1
+	case aMag > bMag:
+		cmp = 1
+	default:
+		// Same order of magnitude: lexicographic compare of normalized significant digits!
+		cmp = strings.Compare(a.sig, b.sig)
+	}
+	if a.neg {
+		return -cmp
+	}
+	return cmp
+}
+
+func compareJSONNumbers(a, b string) (int, bool) {
+	if a == b {
+		return 0, true
+	}
+	da, ok1 := parseJSONDecimal(a)
+	db, ok2 := parseJSONDecimal(b)
+	if !ok1 || !ok2 {
 		return 0, false
 	}
-	f, err := num.Float64()
-	if err != nil {
-		return 0, false
-	}
-	return f, true
+	return compareJSONDecimals(da, db), true
 }
 
 func jsonEqual(a, b any) bool {
@@ -1288,14 +1640,8 @@ func jsonEqual(a, b any) bool {
 		if !ok {
 			return false
 		}
-		ra, ok1 := new(big.Rat).SetString(va.String())
-		rb, ok2 := new(big.Rat).SetString(vb.String())
-		if ok1 && ok2 {
-			return ra.Cmp(rb) == 0
-		}
-		fa, err1 := va.Float64()
-		fb, err2 := vb.Float64()
-		return err1 == nil && err2 == nil && fa == fb
+		cmp, ok := compareJSONNumbers(va.String(), vb.String())
+		return ok && cmp == 0
 	case []any:
 		vb, ok := b.([]any)
 		if !ok || len(va) != len(vb) {

@@ -351,7 +351,7 @@ func ValidateStayPeriod(stay *StayPeriod) error {
 	if !checkOut.After(checkIn) {
 		return fmt.Errorf("%w: check_out (%s) must be after check_in (%s)", ErrInvalidStayDates, stay.CheckOut, stay.CheckIn)
 	}
-	expectedNights := int64(checkOut.Sub(checkIn) / (24 * time.Hour))
+	expectedNights := (checkOut.Unix() - checkIn.Unix()) / 86400
 	if stay.Nights < 0 {
 		return fmt.Errorf("%w: nights must be positive", ErrInvalidStayDates)
 	}
@@ -384,6 +384,9 @@ func ValidateGuestOccupancy(occ *GuestOccupancy) error {
 	}
 	if occ.Rooms < 0 {
 		return fmt.Errorf("%w: rooms must be >= 1", ErrInvalidOccupancy)
+	}
+	if occ.Children == 0 && len(occ.ChildrenAges) > 0 {
+		return fmt.Errorf("%w: children_ages provided when children is 0", ErrInvalidOccupancy)
 	}
 	if occ.Children > 0 && len(occ.ChildrenAges) > 0 && int64(len(occ.ChildrenAges)) != occ.Children {
 		return fmt.Errorf("%w: children_ages length (%d) does not match children (%d)", ErrInvalidOccupancy, len(occ.ChildrenAges), occ.Children)
@@ -630,6 +633,12 @@ func ExtractDisclosures(checkout *Checkout) ([]CheckoutDisclosure, error) {
 			return nil, fmt.Errorf("schema: marshaling disclosure message: %w", err)
 		}
 		appliesTo := cmp.Or(msg.Path, "$")
+		policyURL := msg.ContinueURL
+		if policyURL != "" {
+			if err := validateSafeLodgingHTTPSURL("messages[].continue_url", policyURL); err != nil {
+				policyURL = ""
+			}
+		}
 		out = append(out, CheckoutDisclosure{
 			Source:       "messages",
 			Presentation: MessagePresentationDisclosure,
@@ -637,7 +646,7 @@ func ExtractDisclosures(checkout *Checkout) ([]CheckoutDisclosure, error) {
 			LineItemID:   resolveLineItemID(checkout, appliesTo),
 			Code:         msg.Code,
 			Summary:      msg.Message,
-			PolicyURL:    msg.ContinueURL,
+			PolicyURL:    policyURL,
 			Raw:          raw,
 		})
 	}
@@ -743,6 +752,12 @@ func parseGenericDisclosureObject(checkout *Checkout, extKey string, raw []byte,
 		return CheckoutDisclosure{}, false
 	}
 	appliesTo := cmp.Or(env.AppliesTo, defaultAppliesTo)
+	policyURL := cmp.Or(env.PolicyURL, env.ContinueURL)
+	if policyURL != "" {
+		if err := validateSafeLodgingHTTPSURL(extKey+".policy_url", policyURL); err != nil {
+			policyURL = ""
+		}
+	}
 	return CheckoutDisclosure{
 		Source:       extKey,
 		Presentation: MessagePresentationDisclosure,
@@ -750,7 +765,7 @@ func parseGenericDisclosureObject(checkout *Checkout, extKey string, raw []byte,
 		LineItemID:   resolveLineItemID(checkout, appliesTo),
 		Code:         env.Code,
 		Summary:      cmp.Or(env.Summary, env.Message),
-		PolicyURL:    cmp.Or(env.PolicyURL, env.ContinueURL),
+		PolicyURL:    policyURL,
 		Raw:          bytes.Clone(raw),
 	}, true
 }
@@ -819,21 +834,51 @@ func FormatCancellationDisclosureSummary(policy *LodgingCancellationPolicy, defa
 // "$['line_items'][2]") and returns its non-negative array index.
 func ResolveLineItemIndex(appliesTo string) (int, bool) {
 	s := strings.TrimSpace(appliesTo)
-	var rest string
+	if !strings.HasPrefix(s, "$") {
+		return 0, false
+	}
+	rest := strings.TrimSpace(s[1:])
 	switch {
-	case strings.HasPrefix(s, "$.line_items["):
-		rest = strings.TrimPrefix(s, "$.line_items[")
-	case strings.HasPrefix(s, "$['line_items']["):
-		rest = strings.TrimPrefix(s, "$['line_items'][")
-	case strings.HasPrefix(s, `$["line_items"][`):
-		rest = strings.TrimPrefix(s, `$["line_items"][`)
+	case strings.HasPrefix(rest, "."):
+		rest = strings.TrimSpace(rest[1:])
+		if !strings.HasPrefix(rest, "line_items") {
+			return 0, false
+		}
+		rest = strings.TrimSpace(rest[len("line_items"):])
+		if !strings.HasPrefix(rest, "[") {
+			return 0, false
+		}
+		rest = rest[1:]
+	case strings.HasPrefix(rest, "["):
+		inner := strings.TrimSpace(rest[1:])
+		switch {
+		case strings.HasPrefix(inner, "'line_items'"):
+			inner = strings.TrimSpace(inner[len("'line_items'"):])
+		case strings.HasPrefix(inner, `"line_items"`):
+			inner = strings.TrimSpace(inner[len(`"line_items"`):])
+		default:
+			return 0, false
+		}
+		if !strings.HasPrefix(inner, "]") {
+			return 0, false
+		}
+		rest = strings.TrimSpace(inner[1:])
+		if !strings.HasPrefix(rest, "[") {
+			return 0, false
+		}
+		rest = rest[1:]
 	default:
 		return 0, false
 	}
-	idxStr, after, ok := strings.Cut(rest, "]")
-	if !ok || idxStr == "" {
+	idxRaw, after, ok := strings.Cut(rest, "]")
+	if !ok {
 		return 0, false
 	}
+	idxStr := strings.TrimSpace(idxRaw)
+	if idxStr == "" {
+		return 0, false
+	}
+	after = strings.TrimSpace(after)
 	if after != "" && !strings.HasPrefix(after, ".") && !strings.HasPrefix(after, "[") {
 		return 0, false
 	}
@@ -957,8 +1002,16 @@ func parseClockHHMM(raw string) (int, int, error) {
 }
 
 func validateSafeLodgingHTTPSURL(field, raw string) error {
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return fmt.Errorf("%w: %s must not contain whitespace or control characters", ErrInvalidPolicyURL, field)
+	}
+	for i := range len(raw) {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return fmt.Errorf("%w: %s must not contain control characters", ErrInvalidPolicyURL, field)
+		}
+	}
 	u, err := url.Parse(raw)
-	if err != nil || !u.IsAbs() || u.Host == "" {
+	if err != nil || !u.IsAbs() || u.Hostname() == "" {
 		return fmt.Errorf("%w: %s must be a valid absolute HTTPS URL", ErrInvalidPolicyURL, field)
 	}
 	if !strings.EqualFold(u.Scheme, "https") {

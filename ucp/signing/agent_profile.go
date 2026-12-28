@@ -167,9 +167,6 @@ func marshalValidatedAgentProfile(prof *discovery.Profile, urlOpts discovery.URL
 			return nil, "", fmt.Errorf("signing: invalid P-256 signing key at keys[%d]: %w", i, err)
 		}
 	}
-	if err := cp.Validate(); err != nil {
-		return nil, "", fmt.Errorf("signing: invalid agent profile: %w", err)
-	}
 	if err := discovery.VerifyProfileAuthoritiesWithOptions(cp, urlOpts); err != nil {
 		return nil, "", fmt.Errorf("signing: verifying agent profile authorities: %w", err)
 	}

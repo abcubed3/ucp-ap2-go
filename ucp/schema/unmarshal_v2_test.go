@@ -3,7 +3,6 @@ package schema_test
 import (
 	"bytes"
 	"encoding/json"
-	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"testing"
 
@@ -76,51 +75,23 @@ func TestUnmarshalV2DuplicateKeys(t *testing.T) {
 		"com.vendor.dup": 2
 	}`)
 
-	for _, tc := range []struct {
-		name      string
-		unmarshal func([]byte, any) error
-	}{
-		{"encoding/json", json.Unmarshal},
-		{"encoding/json/v2", func(b []byte, v any) error {
-			return jsonv2.Unmarshal(b, v, jsontext.AllowDuplicateNames(true))
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var chk schema.Checkout
-			if err := tc.unmarshal(raw, &chk); err != nil {
-				t.Fatalf("Unmarshal duplicate keys: %v", err)
-			}
-			if chk.ID != "chk_second" {
-				t.Fatalf("ID = %q, want chk_second", chk.ID)
-			}
-			if chk.Status != "completed" {
-				t.Fatalf("Status = %q, want completed", chk.Status)
-			}
-			if got := string(bytes.TrimSpace(chk.Extensions["com.vendor.dup"])); got != "2" {
-				t.Fatalf("Extensions[com.vendor.dup] = %q, want 2", got)
-			}
-		})
+	var chk schema.Checkout
+	if err := jsonv2.Unmarshal(raw, &chk); err == nil {
+		t.Fatal("jsonv2.Unmarshal accepted duplicate keys, want error")
+	}
+	if err := json.Unmarshal(raw, &chk); err == nil {
+		t.Fatal("json.Unmarshal accepted duplicate keys, want error")
 	}
 }
 
 func TestUnmarshalV2CaseInsensitiveFieldMatching(t *testing.T) {
 	raw := []byte(`{
-		"ID": "chk_ci",
-		"Status": "ready_for_complete",
-		"CURRENCY": "GBP",
-		"Line_Items": [
-			{
-				"ID": "li_1",
-				"Item": {
-					"ID": "item_1",
-					"Title": "Tea",
-					"Price": 500
-				},
-				"Quantity": 1,
-				"Totals": [{"Type": "total", "Amount": 500}]
-			}
-		],
-		"TOTALS": [{"Type": "total", "Amount": 500}]
+		"id": "chk_canon",
+		"status": "incomplete",
+		"currency": "USD",
+		"line_items": [],
+		"totals": [{"type": "total", "amount": 10000}],
+		"Totals": [{"type": "total", "amount": 1}]
 	}`)
 
 	for _, tc := range []struct {
@@ -133,19 +104,13 @@ func TestUnmarshalV2CaseInsensitiveFieldMatching(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var chk schema.Checkout
 			if err := tc.unmarshal(raw, &chk); err != nil {
-				t.Fatalf("Unmarshal case-insensitive: %v", err)
+				t.Fatalf("Unmarshal: %v", err)
 			}
-			if chk.ID != "chk_ci" || chk.Status != "ready_for_complete" || chk.Currency != "GBP" {
-				t.Fatalf("unexpected top-level fields: %+v", chk)
+			if len(chk.Totals) != 1 || chk.Totals[0].Amount != 10000 {
+				t.Fatalf("case-mismatched Totals overwrote canonical totals: %+v", chk.Totals)
 			}
-			if len(chk.LineItems) != 1 || chk.LineItems[0].ID != "li_1" || chk.LineItems[0].Item.ID != "item_1" {
-				t.Fatalf("unexpected LineItems: %+v", chk.LineItems)
-			}
-			if chk.Extensions != nil {
-				t.Fatalf("expected nil Extensions for case-insensitive known fields, got %v", chk.Extensions)
-			}
-			if chk.LineItems[0].Extensions != nil {
-				t.Fatalf("expected nil nested LineItem Extensions, got %v", chk.LineItems[0].Extensions)
+			if chk.Extensions["Totals"] == nil {
+				t.Fatalf("expected mismatched-case Totals to stay in Extensions, got %v", chk.Extensions)
 			}
 		})
 	}

@@ -211,7 +211,9 @@ Flags:
 	}
 
 	apiKey := strings.TrimSpace(*apiKeyFlag)
-	if apiKey == "" {
+	if apiKey != "" {
+		_, _ = fmt.Fprintf(stderr, "ucp webhook send: warning: --api-key exposes secrets in process listings; prefer %s environment variable\n", envGoogleWebhookAPIKey)
+	} else {
 		apiKey = strings.TrimSpace(os.Getenv(envGoogleWebhookAPIKey))
 	}
 	if apiKey == "" {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/internal/pii"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 )
 
@@ -147,17 +149,26 @@ func validatePaymentActionConfig(act *schema.PaymentAction, opts ...URLOption) e
 	if err != nil {
 		return fmt.Errorf("%w: config.url: %w", ErrInvalidAuthAction, err)
 	}
+	if !vCfg.urlOpts.AllowInsecureLoopback {
+		if addr, parseErr := netip.ParseAddr(u.Hostname()); parseErr == nil && discovery.IsBlockedAddr(addr) {
+			return fmt.Errorf("%w: config.url: %w: %s", ErrInvalidAuthAction, discovery.ErrSSRFBlocked, addr.Unmap())
+		}
+	}
 	if len(vCfg.allowedOrigins) > 0 {
 		if err := matchActionURLOrigins(u, vCfg.allowedOrigins, vCfg.urlOpts.AllowInsecureLoopback); err != nil {
 			return fmt.Errorf("%w: config.url: %w", ErrInvalidAuthAction, err)
 		}
 	}
-	raw, err := json.Marshal(act)
-	if err != nil {
-		return fmt.Errorf("%w: marshaling PaymentAction: %w", ErrInvalidAuthAction, err)
+	if pii.ContainsRawPAN(act.ID) || pii.ContainsRawPAN(act.Config.PaymentInstrumentID) || pii.ContainsRawPAN(act.Config.URL) {
+		return fmt.Errorf("%w: payment action field", ErrRawPANDetected)
 	}
-	if err := ValidateRawJSONNoPAN(raw); err != nil {
-		return err
+	for k, extRaw := range act.Extensions {
+		if pii.ContainsRawPAN(k) {
+			return fmt.Errorf("%w: payment action extension key", ErrRawPANDetected)
+		}
+		if err := ValidateRawJSONNoPAN(extRaw); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -197,7 +208,11 @@ func ValidateCheckoutAuthActions(
 		}
 		for i, act := range list {
 			actOpts := append([]URLOption(nil), opts...)
-			if origins := lookupInstrumentAllowedOrigins(handlerAllowedOrigins, instHandlers, act.Config.PaymentInstrumentID); len(origins) > 0 {
+			if handlerAllowedOrigins != nil {
+				origins := lookupInstrumentAllowedOrigins(handlerAllowedOrigins, instHandlers, act.Config.PaymentInstrumentID)
+				if len(origins) == 0 {
+					return fmt.Errorf("actions[%q][%d]: %w: missing allowed_origins for instrument %q", actionType, i, ErrInvalidAuthAction, act.Config.PaymentInstrumentID)
+				}
 				actOpts = append(actOpts, WithAllowedOrigins(origins...))
 			}
 			if err := ValidatePaymentAction(actionType, act, actOpts...); err != nil {
@@ -206,7 +221,7 @@ func ValidateCheckoutAuthActions(
 			if _, ok := instHandlers[act.Config.PaymentInstrumentID]; !ok {
 				return fmt.Errorf("%w: unknown payment_instrument_id %q", ErrInvalidAuthAction, act.Config.PaymentInstrumentID)
 			}
-			k := AuthActionKey{ActionType: actionType, ID: act.ID}
+			k := AuthActionKey{ActionType: strings.TrimSpace(actionType), ID: strings.TrimSpace(act.ID)}
 			if _, dup := seenKeys[k]; dup {
 				return fmt.Errorf("%w: duplicate occurrence (%s, %s)", ErrInvalidAuthAction, actionType, act.ID)
 			}
@@ -249,7 +264,11 @@ func AttachCheckoutAuthAction(
 	}
 
 	actOpts := append([]URLOption(nil), opts...)
-	if origins := lookupInstrumentAllowedOrigins(handlerAllowedOrigins, instHandlers, act.Config.PaymentInstrumentID); len(origins) > 0 {
+	if handlerAllowedOrigins != nil {
+		origins := lookupInstrumentAllowedOrigins(handlerAllowedOrigins, instHandlers, act.Config.PaymentInstrumentID)
+		if len(origins) == 0 {
+			return fmt.Errorf("%w: missing allowed_origins for instrument %q", ErrInvalidAuthAction, act.Config.PaymentInstrumentID)
+		}
 		actOpts = append(actOpts, WithAllowedOrigins(origins...))
 	}
 	if err := ValidatePaymentAction(actionType, act, actOpts...); err != nil {
@@ -278,9 +297,9 @@ func AttachCheckoutAuthAction(
 	return nil
 }
 
-// AdvanceInstrumentAuthAction retires a completed occurrence (prevActionType, prevID)
-// from chk.Actions, releases its active per-instrument slot while retaining the
-// retired occurrence ID in tracker, and attaches nextAct (e.g., DDC -> 3DS Challenge).
+// AdvanceInstrumentAuthAction atomically retires a completed occurrence
+// (prevActionType, prevID) belonging to nextAct.Config.PaymentInstrumentID and
+// attaches nextAct (e.g., DDC -> 3DS Challenge).
 func AdvanceInstrumentAuthAction(
 	chk *schema.Checkout,
 	prevActionType, prevID, nextActionType string,
@@ -293,16 +312,52 @@ func AdvanceInstrumentAuthAction(
 	if chk == nil {
 		return fmt.Errorf("%w: nil Checkout", ErrInvalidAuthAction)
 	}
-	instID := nextAct.Config.PaymentInstrumentID
-	if !removeCheckoutAction(chk, prevActionType, prevID) {
+	instID := strings.TrimSpace(nextAct.Config.PaymentInstrumentID)
+	if instID == "" {
+		return fmt.Errorf("%w: config.payment_instrument_id is required", ErrInvalidAuthAction)
+	}
+
+	// Stage removal + addition on a cloned actions map and validate everything
+	// BEFORE mutating chk.Actions or tracker state.
+	candidate := cloneActionsMap(chk.Actions)
+	list := candidate[prevActionType]
+	foundIdx := -1
+	for i, existing := range list {
+		if strings.TrimSpace(existing.ID) == strings.TrimSpace(prevID) {
+			if strings.TrimSpace(existing.Config.PaymentInstrumentID) != instID {
+				return fmt.Errorf("%w: active occurrence (%s, %s) belongs to different payment_instrument_id", ErrInvalidAuthAction, prevActionType, prevID)
+			}
+			foundIdx = i
+			break
+		}
+	}
+	if foundIdx < 0 {
 		return fmt.Errorf("%w: active occurrence (%s, %s) not found", ErrInvalidAuthAction, prevActionType, prevID)
 	}
-	if tracker != nil {
-		tracker.RetireActive(instID)
+	if len(list) == 1 {
+		delete(candidate, prevActionType)
+	} else {
+		candidate[prevActionType] = append(list[:foundIdx], list[foundIdx+1:]...)
 	}
-	if err := AttachCheckoutAuthAction(chk, nextActionType, nextAct, activeCapabilities, handlerAllowedOrigins, tracker, opts...); err != nil {
+
+	probe := *chk
+	probe.Actions = candidate
+	if err := AttachCheckoutAuthAction(&probe, nextActionType, nextAct, activeCapabilities, handlerAllowedOrigins, nil, opts...); err != nil {
 		return err
 	}
+	if tracker != nil {
+		nextKey := AuthActionKey{ActionType: strings.TrimSpace(nextActionType), ID: strings.TrimSpace(nextAct.ID)}
+		tracker.mu.Lock()
+		if _, used := tracker.seen[nextKey]; used {
+			tracker.mu.Unlock()
+			return fmt.Errorf("%w: occurrence id (%s, %s) already used in checkout", ErrInvalidAuthAction, nextActionType, nextAct.ID)
+		}
+		delete(tracker.active, instID)
+		tracker.seen[nextKey] = struct{}{}
+		tracker.active[instID] = nextKey
+		tracker.mu.Unlock()
+	}
+	chk.Actions = probe.Actions
 	return nil
 }
 
@@ -312,8 +367,8 @@ func (t *AuthActionTracker) Reserve(actionType string, act schema.PaymentAction)
 	if t == nil {
 		return nil
 	}
-	k := AuthActionKey{ActionType: actionType, ID: act.ID}
-	instID := act.Config.PaymentInstrumentID
+	k := AuthActionKey{ActionType: strings.TrimSpace(actionType), ID: strings.TrimSpace(act.ID)}
+	instID := strings.TrimSpace(act.Config.PaymentInstrumentID)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -466,6 +521,9 @@ func matchActionURLOrigins(u *url.URL, allowed []string, allowLoopbackHTTP bool)
 		if err != nil {
 			return fmt.Errorf("invalid allowed_origins[%d]: %w", i, err)
 		}
+		if (cu.Path != "" && cu.Path != "/") || cu.RawQuery != "" || cu.Fragment != "" {
+			return fmt.Errorf("invalid allowed_origins[%d]: origin must not include path, query, or fragment", i)
+		}
 		canonAllowed, err := canonicalActionOriginURL(cu, allowLoopbackHTTP)
 		if err != nil {
 			return fmt.Errorf("invalid allowed_origins[%d]: %w", i, err)
@@ -509,28 +567,6 @@ func canonicalActionOriginURL(u *url.URL, allowLoopbackHTTP bool) (string, error
 		return scheme + "://" + hostPart + ":" + port, nil
 	}
 	return scheme + "://" + hostPart, nil
-}
-
-func removeCheckoutAction(chk *schema.Checkout, actionType, id string) bool {
-	if chk == nil || len(chk.Actions) == 0 {
-		return false
-	}
-	list := chk.Actions[actionType]
-	for i := range list {
-		if list[i].ID == id {
-			remaining := slices.Delete(list, i, i+1)
-			if len(remaining) == 0 {
-				delete(chk.Actions, actionType)
-			} else {
-				chk.Actions[actionType] = remaining
-			}
-			if len(chk.Actions) == 0 {
-				chk.Actions = nil
-			}
-			return true
-		}
-	}
-	return false
 }
 
 func clonePaymentAction(act schema.PaymentAction) schema.PaymentAction {

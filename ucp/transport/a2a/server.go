@@ -8,9 +8,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -414,8 +415,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		var nextCtx context.Context
 		verifyRes, nextCtx, err = s.verifyRequest(r)
 		if err != nil {
-			reqID := peekRequestID(r, s.maxBodyBytes)
-			writeRPCError(w, transport.HTTPStatusForError(err), reqID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
+			writeRPCError(w, transport.HTTPStatusForError(err), nil, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
 			return
 		}
 		if nextCtx != r.Context() {
@@ -429,7 +429,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, http.StatusBadRequest, nil, CodeInvalidRequest, "empty request body", s.extensionURI)
 			return
 		}
-		body, err = io.ReadAll(io.LimitReader(r.Body, s.maxBodyBytes+1))
+		body, err = transport.ReadLimitedWithHint(r.Body, s.maxBodyBytes, r.ContentLength)
 		if err != nil {
 			writeRPCError(w, http.StatusBadRequest, nil, CodeParseError, "failed to read body", s.extensionURI)
 			return
@@ -446,10 +446,11 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req RPCRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := jsonv2.Unmarshal(body, &req, jsontext.AllowDuplicateNames(false), jsonv2.MatchCaseInsensitiveNames(false)); err != nil {
 		writeRPCError(w, http.StatusBadRequest, nil, CodeParseError, "invalid JSON-RPC payload", s.extensionURI)
 		return
 	}
+	req.ID = sanitizeRPCID(req.ID)
 	if req.JSONRPC != JSONRPCVersion || req.Method == "" {
 		writeRPCError(w, http.StatusBadRequest, req.ID, CodeInvalidRequest, "invalid JSON-RPC 2.0 envelope", s.extensionURI)
 		return
@@ -535,7 +536,7 @@ func (s *Server) handleMessageSend(w http.ResponseWriter, r *http.Request, req R
 		return
 	}
 
-	task, ap2Attached, err := s.buildTaskFromResult(action.Operation, action.ResourceID, params.Message, rawRes)
+	task, ap2Attached, entityID, err := s.buildTaskFromResult(action.Operation, action.ResourceID, params.Message, rawRes)
 	if err != nil {
 		writeRPCError(w, http.StatusOK, req.ID, CodeInternalError, err.Error(), s.extensionURI)
 		return
@@ -543,14 +544,17 @@ func (s *Server) handleMessageSend(w http.ResponseWriter, r *http.Request, req R
 
 	if s.taskStore != nil {
 		now := s.clock()().UTC()
-		_ = s.taskStore.Put(ctx, TaskRecord{
+		if putErr := s.taskStore.Put(ctx, TaskRecord{
 			Task:       *task,
 			Owner:      owner,
 			Operation:  action.Operation,
-			ResourceID: cmp.Or(extractEntityID(rawRes.RawBody), action.ResourceID),
+			ResourceID: cmp.Or(entityID, action.ResourceID),
 			UpdatedAt:  now,
 			ExpiresAt:  now.Add(s.taskTTL),
-		}, s.taskTTL)
+		}, s.taskTTL); errors.Is(putErr, transport.ErrUnauthorized) {
+			writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(putErr), putErr.Error(), s.extensionURI)
+			return
+		}
 	}
 
 	extHeader := s.extensionURI
@@ -606,7 +610,7 @@ func (s *Server) handleTasksGet(w http.ResponseWriter, r *http.Request, req RPCR
 			writeRPCError(w, http.StatusOK, req.ID, code, err.Error(), s.extensionURI)
 			return
 		}
-		task, ap2Attached, err := s.buildTaskFromResult(transport.OpGetCheckout, chkID, Message{TaskID: taskID, ContextID: chkID}, rawRes)
+		task, ap2Attached, _, err := s.buildTaskFromResult(transport.OpGetCheckout, chkID, Message{TaskID: taskID, ContextID: chkID}, rawRes)
 		if err != nil {
 			writeRPCError(w, http.StatusOK, req.ID, CodeInternalError, err.Error(), s.extensionURI)
 			return
@@ -668,39 +672,41 @@ func (s *Server) handleTasksCancel(w http.ResponseWriter, r *http.Request, req R
 		writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
 		return
 	}
-	task, _, err := s.buildTaskFromResult(transport.OpCancelCheckout, checkoutID, Message{TaskID: taskID, ContextID: checkoutID}, rawRes)
+	task, _, _, err := s.buildTaskFromResult(transport.OpCancelCheckout, checkoutID, Message{TaskID: taskID, ContextID: checkoutID}, rawRes)
 	if err != nil {
 		writeRPCError(w, http.StatusOK, req.ID, CodeInternalError, err.Error(), s.extensionURI)
 		return
 	}
 	if s.taskStore != nil {
 		now := s.clock()().UTC()
-		_ = s.taskStore.Put(r.Context(), TaskRecord{
+		if putErr := s.taskStore.Put(r.Context(), TaskRecord{
 			Task:       *task,
 			Owner:      owner,
 			Operation:  transport.OpCancelCheckout,
 			ResourceID: checkoutID,
 			UpdatedAt:  now,
 			ExpiresAt:  now.Add(s.taskTTL),
-		}, s.taskTTL)
+		}, s.taskTTL); errors.Is(putErr, transport.ErrUnauthorized) {
+			writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(putErr), putErr.Error(), s.extensionURI)
+			return
+		}
 	}
 	writeRPCResult(w, req.ID, task, s.extensionURI)
 }
 
-func (s *Server) buildTaskFromResult(op, resourceID string, inMsg Message, res *transport.RawCallResult) (*Task, bool, error) {
+func (s *Server) buildTaskFromResult(op, resourceID string, inMsg Message, res *transport.RawCallResult) (*Task, bool, string, error) {
 	nowStr := s.clock()().UTC().Format(time.RFC3339Nano)
-	entityID := cmp.Or(extractEntityID(res.RawBody), resourceID)
+	entityID, entityStatus := extractEntityMeta(res.RawBody)
+	entityID = cmp.Or(entityID, resourceID)
 
-	taskID := strings.TrimSpace(inMsg.TaskID)
-	if taskID == "" {
-		if isCheckoutOp(op) && entityID != "" {
-			taskID = taskIDForCheckout(entityID)
-		} else {
-			var err error
-			taskID, err = randomTaskID()
-			if err != nil {
-				return nil, false, err
-			}
+	var taskID string
+	if isCheckoutOp(op) && entityID != "" {
+		taskID = taskIDForCheckout(entityID)
+	} else {
+		var err error
+		taskID, err = randomTaskID()
+		if err != nil {
+			return nil, false, "", err
 		}
 	}
 	contextID := cmp.Or(strings.TrimSpace(inMsg.ContextID), entityID, taskID)
@@ -709,7 +715,7 @@ func (s *Server) buildTaskFromResult(op, resourceID string, inMsg Message, res *
 		sanitizedMsg := transport.SanitizeMessage(res.Recoverable.Message)
 		errPart, err := EncodeUCPDataPart(DataKeyError, res.RawBody, s.extensionURI)
 		if err != nil {
-			return nil, false, err
+			return nil, false, "", err
 		}
 		state := TaskStateInputRequired
 		if strings.EqualFold(res.Recoverable.Severity, "fatal") {
@@ -744,13 +750,13 @@ func (s *Server) buildTaskFromResult(op, resourceID string, inMsg Message, res *
 				"ucp_operation":   op,
 				"ucp_resource_id": entityID,
 			},
-		}, false, nil
+		}, false, entityID, nil
 	}
 
 	_, respKey := DataKeyForOperation(op)
 	dataPart, err := EncodeUCPDataPart(respKey, res.RawBody, s.extensionURI)
 	if err != nil {
-		return nil, false, err
+		return nil, false, "", err
 	}
 	parts := []Part{dataPart}
 
@@ -763,7 +769,7 @@ func (s *Server) buildTaskFromResult(op, resourceID string, inMsg Message, res *
 					PaymentReceipt:  block.PaymentReceipt,
 				})
 				if rErr != nil {
-					return nil, false, rErr
+					return nil, false, "", rErr
 				}
 				parts = append(parts, receiptPart)
 				ap2Attached = true
@@ -771,7 +777,7 @@ func (s *Server) buildTaskFromResult(op, resourceID string, inMsg Message, res *
 		}
 	}
 
-	state := taskStateForResult(op, res.RawBody)
+	state := taskStateForStatus(op, entityStatus)
 	return &Task{
 		Kind:      EntityKindTask,
 		ID:        taskID,
@@ -791,7 +797,7 @@ func (s *Server) buildTaskFromResult(op, resourceID string, inMsg Message, res *
 			"ucp_operation":   op,
 			"ucp_resource_id": entityID,
 		},
-	}, ap2Attached, nil
+	}, ap2Attached, entityID, nil
 }
 
 func (s *Server) verifyRequest(r *http.Request) (*signing.VerifyResult, context.Context, error) {
@@ -803,6 +809,15 @@ func (s *Server) verifyRequest(r *http.Request) (*signing.VerifyResult, context.
 	}
 	if s.verifyOpts != nil {
 		opts = *s.verifyOpts
+		if opts.MaxBodyBytes <= 0 || opts.MaxBodyBytes > s.maxBodyBytes {
+			opts.MaxBodyBytes = s.maxBodyBytes
+		}
+		if opts.Clock == nil {
+			opts.Clock = s.clock()
+		}
+		if !opts.RequireContentDigest && s.verifyOpts.RequireContentDigest {
+			opts.RequireContentDigest = true
+		}
 	}
 	var (
 		agentURL  string
@@ -874,8 +889,7 @@ func buildRequestMeta(headers http.Header, action *decodedActionRequest) (transp
 	}, nil
 }
 
-func taskStateForResult(op string, rawBody json.RawMessage) TaskState {
-	status := extractEntityStatus(rawBody)
+func taskStateForStatus(op, status string) TaskState {
 	switch {
 	case isCheckoutOp(op):
 		return MapCheckoutStatusToTaskState(status)
@@ -886,36 +900,20 @@ func taskStateForResult(op string, rawBody json.RawMessage) TaskState {
 	}
 }
 
-func extractEntityID(raw json.RawMessage) string {
+func extractEntityMeta(raw json.RawMessage) (id, status string) {
 	top, err := schema.ParseTopLevelEnvelope(raw)
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	rawID, ok := top["id"]
-	if !ok {
-		return ""
+	if rawID, ok := top["id"]; ok {
+		_ = json.Unmarshal(rawID, &id)
+		id = strings.TrimSpace(id)
 	}
-	var id string
-	if err := json.Unmarshal(rawID, &id); err != nil {
-		return ""
+	if rawStatus, ok := top["status"]; ok {
+		_ = json.Unmarshal(rawStatus, &status)
+		status = strings.TrimSpace(status)
 	}
-	return strings.TrimSpace(id)
-}
-
-func extractEntityStatus(raw json.RawMessage) string {
-	top, err := schema.ParseTopLevelEnvelope(raw)
-	if err != nil {
-		return ""
-	}
-	rawStatus, ok := top["status"]
-	if !ok {
-		return ""
-	}
-	var status string
-	if err := json.Unmarshal(rawStatus, &status); err != nil {
-		return ""
-	}
-	return strings.TrimSpace(status)
+	return id, status
 }
 
 func isCheckoutOp(op string) bool {
@@ -951,41 +949,45 @@ func headerHasExtension(h http.Header, extURI string) bool {
 }
 
 func taskOwner(r *http.Request, verifyRes *signing.VerifyResult) string {
-	if verifyRes == nil {
-		return ""
+	var parts []string
+	if verifyRes != nil {
+		if verifyRes.KeyID != "" {
+			parts = append(parts, "kid:"+verifyRes.KeyID)
+		}
+		var agent string
+		if r != nil {
+			if agentURL, _, _, _, ok := transport.VerifiedAgentFromContext(r.Context()); ok && agentURL != "" {
+				agent = agentURL
+			} else if slices.Contains(verifyRes.CoveredComponents, "ucp-agent") {
+				agent = strings.TrimSpace(r.Header.Get("UCP-Agent"))
+			}
+		}
+		if agent != "" {
+			parts = append(parts, "agent:"+agent)
+		}
 	}
-	var agent string
-	if r != nil && slices.Contains(verifyRes.CoveredComponents, "ucp-agent") {
-		agent = strings.TrimSpace(r.Header.Get("UCP-Agent"))
+	if r != nil {
+		if id, ok := identity.FromContext(r.Context()); ok && id != nil && id.Subject != "" {
+			parts = append(parts, "sub:"+id.Issuer+"|"+id.Subject)
+		}
 	}
-	switch {
-	case verifyRes.KeyID != "" && agent != "":
-		return "kid:" + verifyRes.KeyID + "|agent:" + agent
-	case verifyRes.KeyID != "":
-		return "kid:" + verifyRes.KeyID
-	case agent != "":
-		return "agent:" + agent
-	default:
-		return ""
-	}
+	return strings.Join(parts, "|")
 }
 
-func peekRequestID(r *http.Request, maxBodyBytes int64) json.RawMessage {
-	if r == nil || r.Body == nil || r.Body == http.NoBody {
+func sanitizeRPCID(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || len(trimmed) > 256 {
 		return nil
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
-	if err != nil || len(data) == 0 || int64(len(data)) > maxBodyBytes {
-		return nil
+	switch trimmed[0] {
+	case '"', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return trimmed
+	case 'n':
+		if bytes.Equal(trimmed, []byte("null")) {
+			return trimmed
+		}
 	}
-	r.Body = io.NopCloser(bytes.NewReader(data))
-	var probe struct {
-		ID json.RawMessage `json:"id"`
-	}
-	if err := json.Unmarshal(data, &probe); err != nil {
-		return nil
-	}
-	return probe.ID
+	return nil
 }
 
 func randomTaskID() (string, error) {
@@ -1029,7 +1031,11 @@ func mapTransportErrorToRPCCode(err error) int {
 }
 
 func writeRPCResult(w http.ResponseWriter, id json.RawMessage, result any, extHeader string) {
-	rawResult, err := json.Marshal(result)
+	body, err := json.Marshal(RPCResponse{
+		JSONRPC: JSONRPCVersion,
+		ID:      sanitizeRPCID(id),
+		Result:  mustMarshalRawResult(result),
+	})
 	if err != nil {
 		writeRPCError(w, http.StatusInternalServerError, id, CodeInternalError, "encoding task result", extHeader)
 		return
@@ -1038,12 +1044,20 @@ func writeRPCResult(w http.ResponseWriter, id json.RawMessage, result any, extHe
 		w.Header().Set(HeaderA2AExtensions, extHeader)
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(RPCResponse{
-		JSONRPC: JSONRPCVersion,
-		ID:      id,
-		Result:  rawResult,
-	})
+	_, _ = w.Write(body) // #nosec G705 -- JSON-RPC response with application/json and nosniff
+}
+
+func mustMarshalRawResult(v any) json.RawMessage {
+	if raw, ok := v.(json.RawMessage); ok {
+		return raw
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 func writeRPCError(w http.ResponseWriter, statusCode int, id json.RawMessage, code int, message, extHeader string) {
@@ -1051,10 +1065,11 @@ func writeRPCError(w http.ResponseWriter, statusCode int, id json.RawMessage, co
 		w.Header().Set(HeaderA2AExtensions, extHeader)
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(RPCResponse{
 		JSONRPC: JSONRPCVersion,
-		ID:      id,
+		ID:      sanitizeRPCID(id),
 		Error: &RPCError{
 			Code:    code,
 			Message: transport.SanitizeMessage(message),
@@ -1118,11 +1133,22 @@ func (s *memoryTaskStore) Put(ctx context.Context, rec TaskRecord, ttl time.Dura
 		return nil
 	}
 	if s.lru.Len() >= s.maxTasks {
-		if back := s.lru.Back(); back != nil {
-			if evicted, ok := back.Value.(*memoryTaskEntry); ok {
+		// Prefer evicting the oldest non-checkout task before active checkout tasks.
+		var victim *list.Element
+		for el := s.lru.Back(); el != nil; el = el.Prev() {
+			if e, ok := el.Value.(*memoryTaskEntry); ok && !isCheckoutOp(e.rec.Operation) {
+				victim = el
+				break
+			}
+		}
+		if victim == nil {
+			victim = s.lru.Back()
+		}
+		if victim != nil {
+			if evicted, ok := victim.Value.(*memoryTaskEntry); ok {
 				delete(s.tasks, evicted.rec.Task.ID)
 			}
-			s.lru.Remove(back)
+			s.lru.Remove(victim)
 		}
 	}
 	ent := &memoryTaskEntry{rec: rec}

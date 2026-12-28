@@ -297,15 +297,24 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 	var idemLease *IdempotencyLease
 	idemCommitted := false
 	if isMutatingOperation(op) && env.Meta.IdempotencyKey != "" {
+		if kErr := ValidateIdempotencyKey(env.Meta.IdempotencyKey); kErr != nil {
+			ev.StatusCode = HTTPStatusForError(kErr)
+			ev.Err = kErr
+			return nil, kErr
+		}
 		reqHash, hashErr := HashCanonicalRequest(env.RawRequest)
 		if hashErr != nil {
 			ev.StatusCode = HTTPStatusForError(hashErr)
 			ev.Err = hashErr
 			return nil, hashErr
 		}
+		agentScope := cmp.Or(agentURL, env.Meta.AgentProfileHeader)
+		if linkedID != nil && (linkedID.Issuer != "" || linkedID.Subject != "") {
+			agentScope = agentScope + "\x00" + linkedID.Issuer + "\x00" + linkedID.Subject
+		}
 		idemKey := IdempotencyKey{
 			MerchantID: merchantID,
-			AgentScope: cmp.Or(agentURL, env.Meta.AgentProfileHeader),
+			AgentScope: agentScope,
 			Operation:  op,
 			ResourceID: resID,
 			Key:        env.Meta.IdempotencyKey,
@@ -360,9 +369,11 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 			ev.RecoverableDecline = true
 			ev.DeclineCode = recRes.Recoverable.Code
 			if idemLease != nil {
-				if cErr := e.cfg.idempotencyStore.Complete(spanCtx, idemLease, cachedResponseFromRaw(recRes), e.cfg.idempotencyRecordTTL); cErr == nil {
+				cCtx, cCancel := context.WithTimeout(context.WithoutCancel(spanCtx), 5*time.Second)
+				if cErr := e.cfg.idempotencyStore.Complete(cCtx, idemLease, cachedResponseFromRaw(recRes), e.cfg.idempotencyRecordTTL); cErr == nil {
 					idemCommitted = true
 				}
+				cCancel()
 			}
 			return recRes, nil
 		}
@@ -410,9 +421,11 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		ev.RecoverableDecline = true
 		ev.DeclineCode = sanitized.Code
 		if idemLease != nil {
-			if cErr := e.cfg.idempotencyStore.Complete(spanCtx, idemLease, cachedResponseFromRaw(res), e.cfg.idempotencyRecordTTL); cErr == nil {
+			cCtx, cCancel := context.WithTimeout(context.WithoutCancel(spanCtx), 5*time.Second)
+			if cErr := e.cfg.idempotencyStore.Complete(cCtx, idemLease, cachedResponseFromRaw(res), e.cfg.idempotencyRecordTTL); cErr == nil {
 				idemCommitted = true
 			}
+			cCancel()
 		}
 		return res, nil
 	}
@@ -453,9 +466,11 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 	ev.StatusCode = status
 
 	if idemLease != nil {
-		if cErr := e.cfg.idempotencyStore.Complete(spanCtx, idemLease, cachedResponseFromRaw(res), e.cfg.idempotencyRecordTTL); cErr == nil {
+		cCtx, cCancel := context.WithTimeout(context.WithoutCancel(spanCtx), 5*time.Second)
+		if cErr := e.cfg.idempotencyStore.Complete(cCtx, idemLease, cachedResponseFromRaw(res), e.cfg.idempotencyRecordTTL); cErr == nil {
 			idemCommitted = true
 		}
+		cCancel()
 	}
 	return res, nil
 }
@@ -740,7 +755,7 @@ func (e *EnvelopeEngine) enforceCheckoutSessionLock(
 
 	// Fail closed on UpdateCheckout and CompleteCheckout cache misses when AP2 is active or present in payload.
 	if op == OpUpdateCheckout || op == OpCompleteCheckout {
-		if rawHasTopLevelKey(rawReq, "ap2") {
+		if rawHasAP2Payload(rawReq) {
 			return nil, fmt.Errorf("%w: prior session lock state unknown for AP2-enabled request", ErrAP2SessionStateUnknown)
 		}
 		if err := negotiate.EnforceSessionLockStrict(nil, false, session); err != nil {
@@ -893,7 +908,12 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 	expiresAt := now.Add(e.cfg.defaultSessionTTL)
 	if expiresAtStr != "" {
 		if parsedExp, pErr := time.Parse(time.RFC3339Nano, expiresAtStr); pErr == nil {
-			expiresAt = parsedExp.Add(e.cfg.sessionTTLSkew)
+			candidate := parsedExp.Add(e.cfg.sessionTTLSkew)
+			maxExp := now.Add(7 * 24 * time.Hour)
+			if candidate.After(maxExp) {
+				candidate = maxExp
+			}
+			expiresAt = candidate
 		}
 	}
 
@@ -1184,7 +1204,7 @@ func isMutatingOperation(op string) bool {
 	}
 }
 
-func rawHasTopLevelKey(raw json.RawMessage, key string) bool {
+func rawHasAP2Payload(raw json.RawMessage) bool {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return false
 	}
@@ -1192,8 +1212,52 @@ func rawHasTopLevelKey(raw json.RawMessage, key string) bool {
 	if err != nil {
 		return false
 	}
-	v, ok := top[key]
-	return ok && isNonNullJSON(v)
+	if v, ok := top["ap2"]; ok && isNonNullJSON(v) {
+		return true
+	}
+	if v, ok := top["payment_data"]; ok && rawObjectOrArrayHasKey(v, "ap2") {
+		return true
+	}
+	if v, ok := top["instruments"]; ok && rawObjectOrArrayHasKey(v, "ap2") {
+		return true
+	}
+	if payRaw, ok := top["payment"]; ok && isNonNullJSON(payRaw) {
+		if payObj, err := schema.ParseTopLevelEnvelope(payRaw); err == nil {
+			if instRaw, ok := payObj["instruments"]; ok && rawObjectOrArrayHasKey(instRaw, "ap2") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func rawObjectOrArrayHasKey(raw json.RawMessage, key string) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	if trimmed[0] == '{' {
+		obj, err := schema.ParseTopLevelEnvelope(trimmed)
+		if err != nil {
+			return false
+		}
+		v, ok := obj[key]
+		return ok && isNonNullJSON(v)
+	}
+	if trimmed[0] == '[' {
+		var elems []json.RawMessage
+		if err := json.Unmarshal(trimmed, &elems); err != nil {
+			return false
+		}
+		for _, el := range elems {
+			if obj, err := schema.ParseTopLevelEnvelope(el); err == nil {
+				if v, ok := obj[key]; ok && isNonNullJSON(v) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func isNonNullJSON(raw json.RawMessage) bool {
@@ -1216,12 +1280,15 @@ func extractCheckoutAmounts(rawTotals, rawPayment json.RawMessage, currency stri
 	var totals []schema.Total
 	if isNonNullJSON(rawTotals) {
 		if uErr := json.Unmarshal(rawTotals, &totals); uErr != nil {
-			return 0, 0, nil, nil
+			return 0, 0, nil, fmt.Errorf("%w: invalid checkout totals JSON: %w", ErrInvalidResponse, uErr)
 		}
 	}
 	if isNonNullJSON(rawPayment) {
 		var pb schema.PaymentBlock
-		if uErr := json.Unmarshal(rawPayment, &pb); uErr == nil && pb.Terms != nil {
+		if uErr := json.Unmarshal(rawPayment, &pb); uErr != nil {
+			return 0, 0, nil, fmt.Errorf("%w: invalid checkout payment block JSON: %w", ErrInvalidResponse, uErr)
+		}
+		if pb.Terms != nil {
 			terms = pb.Terms
 		}
 	}
@@ -1235,7 +1302,7 @@ func extractCheckoutAmounts(rawTotals, rawPayment json.RawMessage, currency stri
 func validateCompleteRequestPaymentRaw(raw []byte, rec *CheckoutSessionRecord) error {
 	var req schema.CompleteCheckoutRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		return nil
+		return fmt.Errorf("%w: invalid complete checkout payload: %w", ErrInvalidRequest, err)
 	}
 	instruments := payment.ExtractCompletionInstruments(&req)
 	if len(instruments) == 0 {

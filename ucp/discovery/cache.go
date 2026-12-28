@@ -29,7 +29,7 @@ type cacheEntry struct {
 }
 
 type profileCache struct {
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	maxEntries int
 	defaultTTL time.Duration
 	clock      func() time.Time
@@ -57,22 +57,29 @@ func newProfileCache(maxEntries int, defaultTTL time.Duration, clock func() time
 }
 
 func (c *profileCache) get(key string) (entry cacheEntry, fresh bool, found bool) {
-	c.mu.Lock()
+	c.mu.RLock()
 	elem, ok := c.items[key]
 	if !ok {
-		c.mu.Unlock()
+		c.mu.RUnlock()
 		return cacheEntry{}, false, false
 	}
 	ent, ok := elem.Value.(*cacheEntry)
 	if !ok {
-		c.mu.Unlock()
+		c.mu.RUnlock()
 		return cacheEntry{}, false, false
 	}
-	c.lru.MoveToFront(elem)
+	isFront := elem == c.lru.Front()
 	now := c.clock()
 	isFresh := now.Before(ent.expiresAt)
 	snapshot := *ent
-	c.mu.Unlock()
+	c.mu.RUnlock()
+	if !isFront {
+		c.mu.Lock()
+		if cur, ok := c.items[key]; ok {
+			c.lru.MoveToFront(cur)
+		}
+		c.mu.Unlock()
+	}
 
 	// Clone outside the mutex so concurrent lookups never block on deep copies.
 	snapshot.profile = cloneProfile(snapshot.profile)
@@ -152,8 +159,8 @@ func (c *profileCache) delete(key string) {
 }
 
 func (c *profileCache) len() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.lru.Len()
 }
 

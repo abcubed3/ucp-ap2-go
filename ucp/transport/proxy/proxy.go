@@ -16,11 +16,12 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
-	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -442,8 +443,8 @@ func buildResolvedProxy(upstreamURL string, upstreamHandler transport.EnvelopeHa
 		return nil, fmt.Errorf("proxy: wrapping upstream handler with AP2 middleware: %w", err)
 	}
 
-	engine := transport.NewEnvelopeEngine(wrappedUpstream, wrapperOpts...)
 	wrapper := transport.NewEnvelopeWrapper(wrappedUpstream, wrapperOpts...)
+	engine := wrapper.Engine()
 
 	var respSignOpts *signing.SignOptions
 	if cfg.ResponseSignOptions != nil {
@@ -469,7 +470,7 @@ func buildResolvedProxy(upstreamURL string, upstreamHandler transport.EnvelopeHa
 
 	mcpStore := cfg.MCPSessionStore
 	if cfg.RequireMCPSession && mcpStore == nil {
-		mcpStore = newMemoryMCPSessionStore(cfg.MaxSessions, clock)
+		mcpStore = mcp.NewMemorySessionStore(cfg.MaxSessions, clock)
 	}
 
 	return &resolvedProxy{
@@ -525,16 +526,17 @@ func NewRESTProxyHandler(upstreamURL string, opts ...Option) (http.Handler, erro
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqID := transport.ResolveOrGenerateRequestID(r.Context(), r.Header)
+		ctx := r.Context()
+		reqID := transport.ResolveOrGenerateRequestID(ctx, r.Header)
 		if reqID != "" {
 			w.Header().Set(transport.HeaderRequestID, reqID)
-			r = r.WithContext(transport.ContextWithRequestID(r.Context(), reqID))
+			ctx = transport.ContextWithRequestID(ctx, reqID)
 		}
-		ctx := telemetry.ExtractHTTP(r.Context(), resolved.hook, r.Header)
-		if ctx != r.Context() {
-			r = r.WithContext(ctx)
-		}
+		ctx = telemetry.ExtractHTTP(ctx, resolved.hook, r.Header)
 		if resolved.cfg.RequireSignatures || resolved.cfg.VerifyOptions != nil {
+			if ctx != r.Context() {
+				r = r.WithContext(ctx)
+			}
 			verifyRes, _, nextCtx, verifiedBody, err := verifyInboundRequest(
 				r,
 				resolved.cfg.MaxBodyBytes,
@@ -547,10 +549,13 @@ func NewRESTProxyHandler(upstreamURL string, opts ...Option) (http.Handler, erro
 				transport.WriteJSONError(w, err)
 				return
 			}
-			r = r.WithContext(context.WithValue(nextCtx, sigVerifiedKey{}, true))
+			ctx = context.WithValue(nextCtx, sigVerifiedKey{}, true)
 			if verifyRes != nil {
-				r = r.WithContext(context.WithValue(r.Context(), verifiedBodyKey{}, verifiedBody))
+				ctx = context.WithValue(ctx, verifiedBodyKey{}, verifiedBody)
 			}
+		}
+		if ctx != r.Context() {
+			r = r.WithContext(ctx)
 		}
 		handler.ServeHTTP(w, r)
 	}), nil
@@ -570,6 +575,14 @@ func (rp *restProxy) handleOp(op string, allowEmpty bool) http.HandlerFunc {
 			return
 		}
 		resID := r.PathValue("id")
+		if resID != "" {
+			if err := transport.ValidateResourceID(resID); err != nil {
+				transport.WriteJSONError(w, err)
+				return
+			}
+		}
+		hdrs := r.Header.Clone()
+		stripSpoofableMetaHeaders(hdrs)
 		env := &transport.OperationEnvelope{
 			Operation:  op,
 			ResourceID: resID,
@@ -581,7 +594,7 @@ func (rp *restProxy) handleOp(op string, allowEmpty bool) http.HandlerFunc {
 				AgentProfileHeader: r.Header.Get("UCP-Agent"),
 				IdempotencyKey:     r.Header.Get("Idempotency-Key"),
 				RawRequest:         rawBody,
-				Headers:            r.Header.Clone(),
+				Headers:            hdrs,
 			},
 			RawRequest: rawBody,
 		}
@@ -770,12 +783,13 @@ func NewMCPProxyHandler(upstreamURL string, opts ...Option) (http.Handler, error
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqID := transport.ResolveOrGenerateRequestID(r.Context(), r.Header)
+		ctx := r.Context()
+		reqID := transport.ResolveOrGenerateRequestID(ctx, r.Header)
 		if reqID != "" {
 			w.Header().Set(transport.HeaderRequestID, reqID)
-			r = r.WithContext(transport.ContextWithRequestID(r.Context(), reqID))
+			ctx = transport.ContextWithRequestID(ctx, reqID)
 		}
-		ctx := telemetry.ExtractHTTP(r.Context(), resolved.hook, r.Header)
+		ctx = telemetry.ExtractHTTP(ctx, resolved.hook, r.Header)
 		if resolved.cfg.BasePath != "" && r.URL != nil {
 			origURL := *r.URL
 			ctx = context.WithValue(ctx, origRequestURLKey{}, &origURL)
@@ -916,8 +930,7 @@ func (mp *mcpProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 			transport.TransportMCP,
 		)
 		if err != nil {
-			reqID := peekRPCRequestID(r, mp.p.cfg.MaxBodyBytes)
-			writeMCPRPCError(w, transport.HTTPStatusForError(err), reqID, mapTransportErrorToRPCCode(err), err.Error())
+			writeMCPRPCError(w, transport.HTTPStatusForError(err), nil, mapTransportErrorToRPCCode(err), err.Error())
 			return
 		}
 		r = r.WithContext(context.WithValue(nextCtx, sigVerifiedKey{}, true))
@@ -935,11 +948,16 @@ func (mp *mcpProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if err := rejectCaseFoldingDuplicateProtocolKeys(body, "jsonrpc", "id", "method", "params"); err != nil {
+		writeMCPRPCError(w, http.StatusBadRequest, nil, mcp.CodeInvalidRequest, err.Error())
+		return
+	}
 	var rpcReq mcp.RPCRequest
-	if err := json.Unmarshal(body, &rpcReq); err != nil {
+	if err := unmarshalStrictJSON(body, &rpcReq); err != nil {
 		writeMCPRPCError(w, http.StatusBadRequest, nil, mcp.CodeParseError, "invalid JSON-RPC payload")
 		return
 	}
+	rpcReq.ID = sanitizeRPCID(rpcReq.ID)
 	if rpcReq.JSONRPC != mcp.JSONRPCVersion || rpcReq.Method == "" {
 		writeMCPRPCError(w, http.StatusBadRequest, rpcReq.ID, mcp.CodeInvalidRequest, "invalid JSON-RPC 2.0 envelope")
 		return
@@ -961,13 +979,19 @@ func (mp *mcpProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if rpcReq.Method == mcp.MethodToolsCall {
+		if len(bytes.TrimSpace(rpcReq.Params)) > 0 {
+			if err := rejectCaseFoldingDuplicateProtocolKeys(rpcReq.Params, "name", "arguments", "_meta"); err != nil {
+				writeMCPRPCError(w, http.StatusBadRequest, rpcReq.ID, mcp.CodeInvalidParams, err.Error())
+				return
+			}
+		}
 		var params struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
 			Meta      map[string]any  `json:"_meta"`
 		}
 		if len(bytes.TrimSpace(rpcReq.Params)) > 0 {
-			if err := json.Unmarshal(rpcReq.Params, &params); err != nil {
+			if err := unmarshalStrictJSON(rpcReq.Params, &params); err != nil {
 				writeMCPRPCError(w, http.StatusBadRequest, rpcReq.ID, mcp.CodeInvalidParams, "invalid tools/call params")
 				return
 			}
@@ -1005,7 +1029,9 @@ func (mp *mcpProxy) handleUCPToolCall(
 	rawArgs json.RawMessage,
 	paramsMeta map[string]any,
 ) {
-	strippedArgs, meta, err := mcp.ResolveCallRequestMeta(rawArgs, paramsMeta, r.Header.Clone(), mp.p.cfg.AcceptLegacyMeta)
+	hdrs := r.Header.Clone()
+	stripSpoofableMetaHeaders(hdrs)
+	strippedArgs, meta, err := mcp.ResolveCallRequestMeta(rawArgs, paramsMeta, hdrs, mp.p.cfg.AcceptLegacyMeta)
 	if err != nil {
 		writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
 		return
@@ -1062,6 +1088,13 @@ func (mp *mcpProxy) handleUCPToolCall(
 		}
 		resID = id
 		opReq = reqBody
+	}
+
+	if resID != "" {
+		if err := transport.ValidateResourceID(resID); err != nil {
+			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
+			return
+		}
 	}
 
 	meta.Operation = op
@@ -1127,7 +1160,7 @@ func (mp *mcpProxy) handleUCPToolCall(
 			return
 		}
 		writeSSEEvent(w, flusher, sseState.eventMetaLines, wrappedFrame)
-		mp.drainRemainingSSEFrames(sseState, env)
+		mp.drainRemainingSSEFrames(r.Context(), sseState, env)
 		return
 	}
 
@@ -1273,7 +1306,7 @@ func (mp *mcpProxy) handleMCPSSEResponse(ctx context.Context, op string, resp *h
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ev, err := readNextSSEEvent(sseState.reader)
+		ev, err := readNextSSEEvent(sseState.reader, mp.p.cfg.MaxResponseBytes)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil, fmt.Errorf("%w: SSE stream ended without JSON-RPC result", errSSEStreamTerminated)
@@ -1315,47 +1348,36 @@ func (mp *mcpProxy) handleMCPSSEResponse(ctx context.Context, op string, resp *h
 	}
 }
 
-func (mp *mcpProxy) drainRemainingSSEFrames(sseState *mcpSSEState, env *transport.OperationEnvelope) {
+func (mp *mcpProxy) drainRemainingSSEFrames(ctx context.Context, sseState *mcpSSEState, env *transport.OperationEnvelope) {
 	if sseState == nil || sseState.reader == nil {
 		return
 	}
-	spliceCheckoutUCP := env != nil && isCheckoutOp(env.Operation) && env.Session != nil
 	for {
-		ev, err := readNextSSEEvent(sseState.reader)
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		ev, err := readNextSSEEvent(sseState.reader, mp.p.cfg.MaxResponseBytes)
 		if err != nil {
 			return
 		}
-		if !spliceCheckoutUCP || len(ev.data) == 0 || bytes.Equal(ev.data, []byte("[DONE]")) {
+		if len(ev.data) == 0 || bytes.Equal(ev.data, []byte("[DONE]")) {
 			writeRawSSEEvent(sseState.w, sseState.flusher, ev.rawLines)
 			continue
 		}
 		var rpcResp mcp.RPCResponse
-		if jsonErr := json.Unmarshal(ev.data, &rpcResp); jsonErr != nil || len(rpcResp.Result) == 0 {
+		if jsonErr := json.Unmarshal(ev.data, &rpcResp); jsonErr != nil {
 			writeRawSSEEvent(sseState.w, sseState.flusher, ev.rawLines)
 			continue
 		}
-		tpl, payload, _, ok := unwrapMCPToolResult(rpcResp.Result)
-		if !ok {
-			writeRawSSEEvent(sseState.w, sseState.flusher, ev.rawLines)
-			continue
-		}
-		splicedPayload := payload
-		if top, pErr := schema.ParseTopLevelEnvelope(payload); pErr == nil {
-			if _, hasUCP := top["ucp"]; !hasUCP {
-				chkID := cmp.Or(decodeJSONString(top["id"]), env.ResourceID)
-				if ucpBytes, mErr := json.Marshal(env.Session.ToUCPMeta(chkID)); mErr == nil {
-					if s, sErr := schema.SpliceTopLevelFields(payload, map[string]json.RawMessage{"ucp": ucpBytes}); sErr == nil {
-						splicedPayload = s
-					}
-				}
+		if len(rpcResp.Result) > 0 {
+			if isCheckoutOp(env.Operation) && bytes.Equal(bytes.TrimSpace(rpcResp.ID), bytes.TrimSpace(sseState.rpcReqID)) {
+				writeMCPSSEErrorFrame(sseState.w, sseState.flusher, sseState.rpcReqID, mcp.CodeInternalError, "unexpected duplicate result frame in SSE stream")
+				return
 			}
-		}
-		wrappedFrame, wErr := rewrapMCPToolResult(tpl, rpcResp.ID, splicedPayload)
-		if wErr != nil {
 			writeRawSSEEvent(sseState.w, sseState.flusher, ev.rawLines)
 			continue
 		}
-		writeSSEEvent(sseState.w, sseState.flusher, ev.metaLines, wrappedFrame)
+		writeRawSSEEvent(sseState.w, sseState.flusher, ev.rawLines)
 	}
 }
 
@@ -1430,6 +1452,9 @@ func (mp *mcpProxy) forwardPassthrough(w http.ResponseWriter, r *http.Request, b
 		transport.WriteJSONError(w, transport.NewStatusError(http.StatusBadGateway, "upstream_request_error", err.Error(), err))
 		return
 	}
+	if mintOnInit {
+		outReq.Header.Del(mcp.HeaderSessionID)
+	}
 	if bodyModified {
 		outReq.Header.Del("Content-Digest")
 	}
@@ -1455,7 +1480,7 @@ func (mp *mcpProxy) forwardPassthrough(w http.ResponseWriter, r *http.Request, b
 			ResponseWriter: w,
 			mint: func() (string, error) {
 				sid := strings.TrimSpace(w.Header().Get(mcp.HeaderSessionID))
-				if sid == "" {
+				if sid == "" || transport.ValidateResourceID(sid) != nil {
 					var mErr error
 					sid, mErr = randomMCPSessionID()
 					if mErr != nil {
@@ -1487,22 +1512,46 @@ func (mp *mcpProxy) forwardPassthrough(w http.ResponseWriter, r *http.Request, b
 		targetWriter = mw
 	}
 
+	if !isSSE && mp.p.respSignOpts != nil {
+		respBody, readErr := readLimitedResponse(resp.Body, mp.p.cfg.MaxResponseBytes)
+		if readErr != nil {
+			transport.WriteJSONError(w, readErr)
+			return
+		}
+		copyResponseHeaders(targetWriter.Header(), resp.Header, true)
+		if reqID := transport.RequestIDFromContext(r.Context()); reqID != "" {
+			targetWriter.Header().Set(transport.HeaderRequestID, reqID)
+		}
+		targetWriter.Header().Set("X-Content-Type-Options", "nosniff")
+		if err := signing.SignResponseHeaders(targetWriter.Header(), resp.StatusCode, respBody, r, *mp.p.respSignOpts); err != nil {
+			targetWriter.Header().Del("Content-Digest")
+			targetWriter.Header().Del("Signature")
+			targetWriter.Header().Del("Signature-Input")
+			transport.WriteJSONError(w, errors.New("proxy: failed to sign response"))
+			return
+		}
+		targetWriter.WriteHeader(resp.StatusCode)
+		if len(respBody) > 0 {
+			_, _ = targetWriter.Write(respBody) // #nosec G705 -- passthrough API response with nosniff
+		}
+		return
+	}
+
 	copyResponseHeaders(targetWriter.Header(), resp.Header, isSSE)
 	if reqID := transport.RequestIDFromContext(r.Context()); reqID != "" {
 		targetWriter.Header().Set(transport.HeaderRequestID, reqID)
 	}
 	targetWriter.WriteHeader(resp.StatusCode)
-	if flusher, ok := targetWriter.(http.Flusher); ok {
-		flusher.Flush()
-	}
-
 	if isSSE {
+		if flusher, ok := targetWriter.(http.Flusher); ok {
+			flusher.Flush()
+		}
 		streamBodyWithFlusher(targetWriter, resp.Body)
 		return
 	}
-
-	// Non-SSE passthrough still copies in chunks without buffering unbounded responses.
-	streamBodyWithFlusher(targetWriter, resp.Body)
+	bufPtr := copyBufPool.Get().(*[]byte)
+	_, _ = io.CopyBuffer(targetWriter, resp.Body, *bufPtr)
+	copyBufPool.Put(bufPtr)
 }
 
 func (mp *mcpProxy) validateSession(ctx context.Context, sid, owner string) error {
@@ -1551,6 +1600,12 @@ func verifyInboundRequest(
 	}
 	if verifyOpts != nil {
 		opts = *verifyOpts
+		if opts.MaxBodyBytes <= 0 || opts.MaxBodyBytes > maxBodyBytes {
+			opts.MaxBodyBytes = maxBodyBytes
+		}
+		if opts.Clock == nil {
+			opts.Clock = wrapper.Clock()
+		}
 		if !requireDigest && r.ContentLength <= 0 && r.Header.Get("Content-Digest") == "" {
 			opts.RequireContentDigest = false
 		}
@@ -1584,6 +1639,12 @@ func verifyInboundRequest(
 		verifyReq = cloned
 	}
 	res, err := transport.VerifyInboundHTTPRequestWithTelemetry(verifyReq, &opts, agentProf, kind, "", wrapper.TelemetryHook())
+	if err != nil && errors.Is(err, signing.ErrKeyNotFound) && opts.Resolver == nil && opts.PublicKey == nil && agentURL != "" {
+		if refreshed, didRefresh, refreshErr := wrapper.RefreshAgentProfile(ctx, agentURL); refreshErr == nil && didRefresh && refreshed != nil {
+			agentProf = refreshed
+			res, err = transport.VerifyInboundHTTPRequestWithTelemetry(verifyReq, &opts, agentProf, kind, "", wrapper.TelemetryHook())
+		}
+	}
 	if verifyReq != r {
 		r.Body = verifyReq.Body
 		r.GetBody = verifyReq.GetBody
@@ -1608,6 +1669,9 @@ func verifyInboundRequest(
 
 func readInboundBody(r *http.Request, maxBodyBytes int64, allowEmpty bool) ([]byte, error) {
 	if cached, ok := r.Context().Value(verifiedBodyKey{}).([]byte); ok {
+		if int64(len(cached)) > maxBodyBytes {
+			return nil, transport.NewStatusError(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds limit", transport.ErrInvalidRequest)
+		}
 		if len(bytes.TrimSpace(cached)) == 0 && !allowEmpty {
 			return nil, fmt.Errorf("%w: empty JSON body", transport.ErrInvalidRequest)
 		}
@@ -1619,7 +1683,7 @@ func readInboundBody(r *http.Request, maxBodyBytes int64, allowEmpty bool) ([]by
 		}
 		return nil, fmt.Errorf("%w: empty request body", transport.ErrInvalidRequest)
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	data, err := transport.ReadLimitedWithHint(r.Body, maxBodyBytes, r.ContentLength)
 	if err != nil {
 		return nil, fmt.Errorf("%w: reading request body: %w", transport.ErrInvalidRequest, err)
 	}
@@ -1674,10 +1738,10 @@ func buildUpstreamRequest(
 
 	sigVerified, _ := ctx.Value(sigVerifiedKey{}).(bool)
 	for k, vals := range inbound.Header {
-		if isHopByHopHeader(k) || strings.EqualFold(k, "Host") || strings.EqualFold(k, "Content-Length") {
+		if isHopByHopHeader(k) || strings.EqualFold(k, "Host") || strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Accept-Encoding") {
 			continue
 		}
-		if strings.EqualFold(k, headerNegotiatedVersion) || strings.EqualFold(k, headerSessionID) {
+		if strings.EqualFold(k, headerNegotiatedVersion) || strings.EqualFold(k, headerSessionID) || strings.EqualFold(k, "Forwarded") || strings.HasPrefix(strings.ToLower(k), "x-forwarded-") {
 			continue
 		}
 		if isProxyManagedIdentityHeader(k) {
@@ -1743,6 +1807,17 @@ func buildUpstreamRequest(
 	return req, nil
 }
 
+func stripSpoofableMetaHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for k := range h {
+		if strings.EqualFold(k, headerNegotiatedVersion) || strings.EqualFold(k, headerSessionID) || isProxyManagedIdentityHeader(k) {
+			delete(h, k)
+		}
+	}
+}
+
 func isProxyManagedIdentityHeader(k string) bool {
 	return strings.EqualFold(k, headerIdentitySubject) ||
 		strings.EqualFold(k, headerIdentityIssuer) ||
@@ -1774,19 +1849,29 @@ func resolveSessionHeaderID(ctx context.Context, env *transport.OperationEnvelop
 
 func joinUpstreamPath(base *url.URL, reqPath, rawQuery string) *url.URL {
 	u := *base
-	basePath := strings.TrimSuffix(u.Path, "/")
-	cleanReqPath := reqPath
-	if cleanReqPath != "" && !strings.HasPrefix(cleanReqPath, "/") {
-		cleanReqPath = "/" + cleanReqPath
+	baseRaw := strings.TrimSuffix(u.EscapedPath(), "/")
+	cleanReqRaw := reqPath
+	if cleanReqRaw != "" && !strings.HasPrefix(cleanReqRaw, "/") {
+		cleanReqRaw = "/" + cleanReqRaw
 	}
-	if cleanReqPath == "/" {
-		cleanReqPath = ""
+	if cleanReqRaw == "/" {
+		cleanReqRaw = ""
 	}
-	u.Path = basePath + cleanReqPath
-	if u.Path == "" {
-		u.Path = "/"
+	joinedRaw := baseRaw + cleanReqRaw
+	if joinedRaw == "" {
+		joinedRaw = "/"
 	}
-	u.RawPath = ""
+	if unescaped, err := url.PathUnescape(joinedRaw); err == nil {
+		u.Path = unescaped
+		if joinedRaw != unescaped {
+			u.RawPath = joinedRaw
+		} else {
+			u.RawPath = ""
+		}
+	} else {
+		u.Path = joinedRaw
+		u.RawPath = ""
+	}
 	u.RawQuery = rawQuery
 	return &u
 }
@@ -1845,13 +1930,19 @@ func clearInvalidatedHeaders(h http.Header) {
 	}
 	h.Del("Content-Length")
 	h.Del("Content-Digest")
+	h.Del("Content-Encoding")
 	h.Del("ETag")
+	h.Del("Signature")
+	h.Del("Signature-Input")
 }
 
 func isInvalidatedHeader(k string) bool {
 	return strings.EqualFold(k, "Content-Length") ||
 		strings.EqualFold(k, "Content-Digest") ||
-		strings.EqualFold(k, "ETag")
+		strings.EqualFold(k, "Content-Encoding") ||
+		strings.EqualFold(k, "ETag") ||
+		strings.EqualFold(k, "Signature") ||
+		strings.EqualFold(k, "Signature-Input")
 }
 
 func isHopByHopHeader(k string) bool {
@@ -2163,12 +2254,24 @@ type sseEvent struct {
 	data      []byte
 }
 
-func readNextSSEEvent(r *bufio.Reader) (sseEvent, error) {
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+func readNextSSEEvent(r *bufio.Reader, maxEventBytes int64) (sseEvent, error) {
 	var ev sseEvent
 	var dataLines []string
+	var totalBytes int64
 	for {
 		line, err := r.ReadString('\n')
 		if len(line) > 0 {
+			totalBytes += int64(len(line))
+			if maxEventBytes > 0 && totalBytes > maxEventBytes {
+				return sseEvent{}, fmt.Errorf("SSE event exceeds %d bytes", maxEventBytes)
+			}
 			trimmed := strings.TrimRight(line, "\r\n")
 			if trimmed == "" {
 				if len(ev.rawLines) > 0 {
@@ -2238,10 +2341,11 @@ func writeMCPSSEErrorFrame(w http.ResponseWriter, flusher http.Flusher, id json.
 func writeMCPRPCError(w http.ResponseWriter, statusCode int, id json.RawMessage, code int, message string) {
 	w.Header().Set(mcp.HeaderProtocolVersion, mcp.ProtocolVersion)
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(mcp.RPCResponse{
 		JSONRPC: mcp.JSONRPCVersion,
-		ID:      id,
+		ID:      sanitizeRPCID(id),
 		Error: &mcp.RPCError{
 			Code:    code,
 			Message: transport.SanitizeMessage(message),
@@ -2249,25 +2353,62 @@ func writeMCPRPCError(w http.ResponseWriter, statusCode int, id json.RawMessage,
 	})
 }
 
-func peekRPCRequestID(r *http.Request, maxBodyBytes int64) json.RawMessage {
-	if r == nil || r.Body == nil || r.Body == http.NoBody {
+func unmarshalStrictJSON(data []byte, dst any) error {
+	return jsonv2.Unmarshal(data, dst, jsontext.AllowDuplicateNames(false), jsonv2.MatchCaseInsensitiveNames(false))
+}
+
+func rejectCaseFoldingDuplicateProtocolKeys(raw []byte, keys ...string) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
-	if err != nil || len(data) == 0 || int64(len(data)) > maxBodyBytes {
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '{' {
+		return fmt.Errorf("%w: invalid JSON object", transport.ErrInvalidRequest)
+	}
+	seen := make(map[string]struct{}, len(keys))
+	for {
+		tok, err = dec.ReadToken()
+		if err != nil {
+			return fmt.Errorf("%w: invalid JSON object", transport.ErrInvalidRequest)
+		}
+		if tok.Kind() == '}' {
+			return nil
+		}
+		lower := strings.ToLower(tok.String())
+		if slices.Contains(keys, lower) {
+			if _, dup := seen[lower]; dup {
+				return fmt.Errorf("%w: duplicate protocol key %q", transport.ErrInvalidRequest, lower)
+			}
+			seen[lower] = struct{}{}
+		}
+		if err := dec.SkipValue(); err != nil {
+			return fmt.Errorf("%w: invalid JSON value", transport.ErrInvalidRequest)
+		}
+	}
+}
+
+func sanitizeRPCID(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || len(trimmed) > 256 {
 		return nil
 	}
-	r.Body = io.NopCloser(bytes.NewReader(data))
-	var probe struct {
-		ID json.RawMessage `json:"id"`
+	switch trimmed[0] {
+	case '"', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return trimmed
+	case 'n':
+		if bytes.Equal(trimmed, []byte("null")) {
+			return trimmed
+		}
 	}
-	if err := json.Unmarshal(data, &probe); err != nil {
-		return nil
-	}
-	return probe.ID
+	return nil
 }
 
 func injectRPCParamsMetaTrace(ctx context.Context, hook telemetry.Hook, rawBody []byte) []byte {
+	if _, ok := hook.(telemetry.PropagationHook); !ok {
+		return rawBody
+	}
 	injected := make(map[string]any, 2)
 	telemetry.InjectMeta(ctx, hook, injected)
 	if len(injected) == 0 {
@@ -2408,8 +2549,11 @@ func splitMCPIDAndBody(raw json.RawMessage) (string, []byte, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return "", nil, fmt.Errorf("%w: arguments object with id is required", transport.ErrInvalidRequest)
 	}
+	if err := rejectCaseFoldingDuplicateProtocolKeys(raw, "id", "cart", "checkout", "request"); err != nil {
+		return "", nil, err
+	}
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	if err := unmarshalStrictJSON(raw, &obj); err != nil {
 		return "", nil, fmt.Errorf("%w: invalid arguments JSON: %w", transport.ErrInvalidRequest, err)
 	}
 	rawID, ok := obj["id"]
@@ -2417,7 +2561,7 @@ func splitMCPIDAndBody(raw json.RawMessage) (string, []byte, error) {
 		return "", nil, fmt.Errorf("%w: missing required \"id\" argument", transport.ErrInvalidRequest)
 	}
 	var id string
-	if err := json.Unmarshal(rawID, &id); err != nil || id == "" {
+	if err := unmarshalStrictJSON(rawID, &id); err != nil || id == "" {
 		return "", nil, fmt.Errorf("%w: invalid \"id\" argument", transport.ErrInvalidRequest)
 	}
 	delete(obj, "id")
@@ -2437,8 +2581,11 @@ func splitMCPIDAndOrderBody(raw json.RawMessage) (string, []byte, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return "", nil, fmt.Errorf("%w: arguments object with id is required", transport.ErrInvalidRequest)
 	}
+	if err := rejectCaseFoldingDuplicateProtocolKeys(raw, "id", "order", "request"); err != nil {
+		return "", nil, err
+	}
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	if err := unmarshalStrictJSON(raw, &obj); err != nil {
 		return "", nil, fmt.Errorf("%w: invalid arguments JSON: %w", transport.ErrInvalidRequest, err)
 	}
 	rawID, ok := obj["id"]
@@ -2446,7 +2593,7 @@ func splitMCPIDAndOrderBody(raw json.RawMessage) (string, []byte, error) {
 		return "", nil, fmt.Errorf("%w: missing required \"id\" argument", transport.ErrInvalidRequest)
 	}
 	var id string
-	if err := json.Unmarshal(rawID, &id); err != nil || id == "" {
+	if err := unmarshalStrictJSON(rawID, &id); err != nil || id == "" {
 		return "", nil, fmt.Errorf("%w: invalid \"id\" argument", transport.ErrInvalidRequest)
 	}
 	if len(obj) == 2 {
@@ -2498,8 +2645,18 @@ func sessionOwner(r *http.Request, verifyRes *signing.VerifyResult) string {
 		return ""
 	}
 	var agent string
-	if r != nil && slices.Contains(verifyRes.CoveredComponents, "ucp-agent") {
-		agent = strings.TrimSpace(r.Header.Get("UCP-Agent"))
+	if r != nil {
+		if agentURL, _, keyID, _, ok := transport.VerifiedAgentFromContext(r.Context()); ok {
+			if agentURL != "" {
+				agent = agentURL
+			}
+			if verifyRes.KeyID == "" && keyID != "" {
+				return "kid:" + keyID + "|agent:" + agent
+			}
+		}
+		if agent == "" && slices.Contains(verifyRes.CoveredComponents, "ucp-agent") {
+			agent = strings.TrimSpace(r.Header.Get("UCP-Agent"))
+		}
 	}
 	switch {
 	case verifyRes.KeyID != "" && agent != "":
@@ -2574,120 +2731,4 @@ func (w *mcpSessionMintWriter) Flush() {
 
 func (w *mcpSessionMintWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
-}
-
-type memoryMCPSessionEntry struct {
-	rec     mcp.SessionRecord
-	lruElem *list.Element
-}
-
-type memoryMCPSessionStore struct {
-	mu          sync.Mutex
-	maxSessions int
-	clock       func() time.Time
-	sessions    map[string]*memoryMCPSessionEntry
-	lru         *list.List
-}
-
-func newMemoryMCPSessionStore(maxSessions int, clock func() time.Time) mcp.SessionStore {
-	if maxSessions <= 0 {
-		maxSessions = defaultMaxMCPSessions
-	}
-	if clock == nil {
-		clock = time.Now
-	}
-	return &memoryMCPSessionStore{
-		maxSessions: maxSessions,
-		clock:       clock,
-		sessions:    make(map[string]*memoryMCPSessionEntry),
-		lru:         list.New(),
-	}
-}
-
-func (s *memoryMCPSessionStore) Create(ctx context.Context, rec mcp.SessionRecord, ttl time.Duration) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if rec.ID == "" {
-		return fmt.Errorf("%w: empty MCP session ID", transport.ErrInvalidRequest)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := s.clock()
-	if rec.CreatedAt.IsZero() {
-		rec.CreatedAt = now
-	}
-	if ttl > 0 && rec.ExpiresAt.IsZero() {
-		rec.ExpiresAt = now.Add(ttl)
-	}
-	if ent, exists := s.sessions[rec.ID]; exists {
-		ent.rec = rec
-		s.lru.MoveToFront(ent.lruElem)
-		return nil
-	}
-	if s.lru.Len() >= s.maxSessions {
-		if back := s.lru.Back(); back != nil {
-			if evicted, ok := back.Value.(*memoryMCPSessionEntry); ok {
-				delete(s.sessions, evicted.rec.ID)
-			}
-			s.lru.Remove(back)
-		}
-	}
-	ent := &memoryMCPSessionEntry{rec: rec}
-	ent.lruElem = s.lru.PushFront(ent)
-	s.sessions[rec.ID] = ent
-	return nil
-}
-
-func (s *memoryMCPSessionStore) ValidateAndTouch(ctx context.Context, sessionID, owner string, ttl time.Duration) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	ent, ok := s.sessions[sessionID]
-	if !ok {
-		return fmt.Errorf("%w: unknown MCP session", transport.ErrNotFound)
-	}
-	now := s.clock()
-	if !ent.rec.ExpiresAt.IsZero() && !now.Before(ent.rec.ExpiresAt) {
-		delete(s.sessions, sessionID)
-		s.lru.Remove(ent.lruElem)
-		return fmt.Errorf("%w: expired MCP session", transport.ErrNotFound)
-	}
-	if ent.rec.Owner != "" && ent.rec.Owner != owner {
-		return fmt.Errorf("%w: MCP session belongs to another agent", transport.ErrUnauthorized)
-	}
-	if ttl > 0 {
-		ent.rec.ExpiresAt = now.Add(ttl)
-	}
-	s.lru.MoveToFront(ent.lruElem)
-	return nil
-}
-
-func (s *memoryMCPSessionStore) Delete(ctx context.Context, sessionID, owner string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	ent, ok := s.sessions[sessionID]
-	if !ok {
-		return fmt.Errorf("%w: unknown MCP session", transport.ErrNotFound)
-	}
-	now := s.clock()
-	if !ent.rec.ExpiresAt.IsZero() && !now.Before(ent.rec.ExpiresAt) {
-		delete(s.sessions, sessionID)
-		s.lru.Remove(ent.lruElem)
-		return fmt.Errorf("%w: expired MCP session", transport.ErrNotFound)
-	}
-	if ent.rec.Owner != "" && ent.rec.Owner != owner {
-		return fmt.Errorf("%w: MCP session belongs to another agent", transport.ErrUnauthorized)
-	}
-	delete(s.sessions, sessionID)
-	s.lru.Remove(ent.lruElem)
-	return nil
 }

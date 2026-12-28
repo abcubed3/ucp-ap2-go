@@ -3,7 +3,12 @@ package payment
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	"errors"
 	"fmt"
+	"io"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/internal/pii"
@@ -49,6 +54,15 @@ func (c *NetworkTokenCredential) Validate() error {
 	if pii.ContainsRawPAN(c.Cryptogram) {
 		return fmt.Errorf("%w: network_token_credential.cryptogram", ErrRawPANDetected)
 	}
+	if pii.ContainsRawPAN(c.ECI) {
+		return fmt.Errorf("%w: network_token_credential.eci", ErrRawPANDetected)
+	}
+	if pii.ContainsRawPAN(c.Brand) {
+		return fmt.Errorf("%w: network_token_credential.brand", ErrRawPANDetected)
+	}
+	if pii.ContainsRawPAN(c.TokenRequestorID) {
+		return fmt.Errorf("%w: network_token_credential.token_requestor_id", ErrRawPANDetected)
+	}
 	if c.ExpiryMonth < 1 || c.ExpiryMonth > 12 {
 		return fmt.Errorf("%w: expiry_month must be between 1 and 12", ErrInvalidCredential)
 	}
@@ -89,14 +103,20 @@ func (c *GooglePayCredential) Validate() error {
 	if !hasEnvelope && !hasToken {
 		return fmt.Errorf("%w: com.google.pay credential requires signedMessage envelope or payment_method_token", ErrInvalidCredential)
 	}
-	for field, val := range map[string]string{
-		"signature":            c.Signature,
-		"signedMessage":        c.SignedMessage,
-		"payment_method_token": c.PaymentMethodToken,
-	} {
-		if pii.ContainsRawPAN(val) {
-			return fmt.Errorf("%w: com.google.pay.%s", ErrRawPANDetected, field)
-		}
+	if pii.ContainsRawPAN(c.ProtocolVersion) {
+		return fmt.Errorf("%w: com.google.pay.protocolVersion", ErrRawPANDetected)
+	}
+	if pii.ContainsRawPAN(c.Signature) {
+		return fmt.Errorf("%w: com.google.pay.signature", ErrRawPANDetected)
+	}
+	if pii.ContainsRawPAN(c.SignedMessage) {
+		return fmt.Errorf("%w: com.google.pay.signedMessage", ErrRawPANDetected)
+	}
+	if pii.ContainsRawPAN(c.PaymentMethodToken) {
+		return fmt.Errorf("%w: com.google.pay.payment_method_token", ErrRawPANDetected)
+	}
+	if pii.ContainsRawPAN(c.CardNetwork) {
+		return fmt.Errorf("%w: com.google.pay.card_network", ErrRawPANDetected)
 	}
 	if len(bytes.TrimSpace(c.IntermediateSigningKey)) > 0 {
 		if err := ValidateRawJSONNoPAN(c.IntermediateSigningKey); err != nil {
@@ -134,14 +154,17 @@ func (c *ShopPayCredential) Validate() error {
 	if strings.TrimSpace(c.Token) == "" && strings.TrimSpace(c.SourceToken) == "" {
 		return fmt.Errorf("%w: shopify credential requires token or source_token", ErrInvalidCredential)
 	}
-	for field, val := range map[string]string{
-		"token":         c.Token,
-		"session_token": c.SessionToken,
-		"source_token":  c.SourceToken,
-	} {
-		if pii.ContainsRawPAN(val) {
-			return fmt.Errorf("%w: shopify.%s", ErrRawPANDetected, field)
-		}
+	if pii.ContainsRawPAN(c.Token) {
+		return fmt.Errorf("%w: shopify.token", ErrRawPANDetected)
+	}
+	if pii.ContainsRawPAN(c.SessionToken) {
+		return fmt.Errorf("%w: shopify.session_token", ErrRawPANDetected)
+	}
+	if pii.ContainsRawPAN(c.SourceToken) {
+		return fmt.Errorf("%w: shopify.source_token", ErrRawPANDetected)
+	}
+	if pii.ContainsRawPAN(c.Brand) {
+		return fmt.Errorf("%w: shopify.brand", ErrRawPANDetected)
 	}
 	if c.ExpiryMonth != 0 && (c.ExpiryMonth < 1 || c.ExpiryMonth > 12) {
 		return fmt.Errorf("%w: expiry_month must be between 1 and 12", ErrInvalidCredential)
@@ -302,47 +325,100 @@ func ContainsRawPAN(s string) bool {
 	return pii.ContainsRawPAN(s)
 }
 
-// ValidateRawJSONNoPAN parses raw JSON and inspects every string value for raw
-// 13-19 digit Luhn-valid card PANs, returning [ErrRawPANDetected] without
-// echoing any sensitive string content.
+// ValidateRawJSONNoPAN streams raw JSON tokens with duplicate-key and
+// trailing-token rejection, inspecting every object member name, string value,
+// and numeric token (including scientific notation) for raw 13-19 digit
+// Luhn-valid card PANs without echoing any sensitive string content.
 func ValidateRawJSONNoPAN(raw []byte) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil
 	}
-	var parsed any
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	if err := dec.Decode(&parsed); err != nil {
-		return fmt.Errorf("%w: invalid JSON credential: %w", ErrInvalidCredential, err)
-	}
-	return scanJSONValueForPAN(parsed, "$")
-}
-
-func scanJSONValueForPAN(v any, path string) error {
-	switch x := v.(type) {
-	case string:
-		if pii.ContainsRawPAN(x) {
-			return fmt.Errorf("%w: detected at %s", ErrRawPANDetected, path)
-		}
-	case json.Number:
-		if pii.ContainsRawPAN(x.String()) {
-			return fmt.Errorf("%w: detected at %s", ErrRawPANDetected, path)
-		}
-	case map[string]any:
-		for k, val := range x {
-			if err := scanJSONValueForPAN(val, path+"."+k); err != nil {
-				return err
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), jsontext.AllowDuplicateNames(false))
+	var depth int
+	const maxDepth = 128
+	for {
+		tok, err := dec.ReadToken()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
 			}
+			return fmt.Errorf("%w: invalid JSON credential: %w", ErrInvalidCredential, err)
 		}
-	case []any:
-		for i, elem := range x {
-			if err := scanJSONValueForPAN(elem, fmt.Sprintf("%s[%d]", path, i)); err != nil {
-				return err
+		switch tok.Kind() {
+		case '{', '[':
+			depth++
+			if depth > maxDepth {
+				return fmt.Errorf("%w: JSON credential nesting depth exceeded", ErrInvalidCredential)
+			}
+		case '}', ']':
+			depth--
+		case '"':
+			if pii.ContainsRawPAN(tok.String()) {
+				return fmt.Errorf("%w: detected in JSON credential", ErrRawPANDetected)
+			}
+		case '0':
+			numStr := tok.String()
+			if pii.ContainsRawPAN(numStr) {
+				return fmt.Errorf("%w: detected in JSON credential", ErrRawPANDetected)
+			}
+			if norm, ok := expandScientificInteger(numStr); ok && pii.ContainsRawPAN(norm) {
+				return fmt.Errorf("%w: detected in JSON credential", ErrRawPANDetected)
 			}
 		}
 	}
 	return nil
+}
+
+// expandScientificInteger converts a scientific-notation JSON number such as
+// "4.111111111111111e15" into its exact integer digit string if its value is a
+// 13..19 digit integer.
+func expandScientificInteger(s string) (string, bool) {
+	eIdx := strings.IndexAny(s, "eE")
+	if eIdx < 0 {
+		return "", false
+	}
+	mant := s[:eIdx]
+	expStr := s[eIdx+1:]
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || exp < -32 || exp > 32 {
+		return "", false
+	}
+	mant = strings.TrimPrefix(mant, "-")
+	dotIdx := strings.IndexByte(mant, '.')
+	var digits string
+	fracLen := int64(0)
+	if dotIdx >= 0 {
+		digits = mant[:dotIdx] + mant[dotIdx+1:]
+		fracLen = int64(len(mant) - dotIdx - 1)
+	} else {
+		digits = mant
+	}
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return "", false
+	}
+	shift := exp - fracLen
+	totalLen := int64(len(digits)) + shift
+	if totalLen < 13 || totalLen > 19 {
+		return "", false
+	}
+	if shift >= 0 {
+		if shift > math.MaxInt32 {
+			return "", false
+		}
+		return digits + strings.Repeat("0", int(shift)), true
+	}
+	cut := len(digits) + int(shift)
+	if cut <= 0 {
+		return "", false
+	}
+	for i := cut; i < len(digits); i++ {
+		if digits[i] != '0' {
+			return "", false
+		}
+	}
+	return digits[:cut], true
 }
 
 func isFourDigits(s string) bool {

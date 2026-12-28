@@ -222,23 +222,25 @@ func (s *memoryCheckoutSessionStore) UpsertAndLock(ctx context.Context, key Sess
 		return fmt.Errorf("%w: checkout id is required", ErrInvalidRequest)
 	}
 
+	cp := cloneSessionRecord(rec)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := s.clock()
-	if rec.ExpiresAt.IsZero() {
-		rec.ExpiresAt = now.Add(s.defaultTTL)
+	if cp.ExpiresAt.IsZero() {
+		cp.ExpiresAt = now.Add(s.defaultTTL)
 	}
 
 	if ent, ok := s.entries[key]; ok {
 		if isExpired(ent.rec.ExpiresAt, now) {
 			s.removeLocked(ent)
 		} else {
-			if ent.rec.AP2Locked && !rec.AP2Locked {
+			if ent.rec.AP2Locked && !cp.AP2Locked {
 				return fmt.Errorf("%w: capability %s cannot be dropped once locked", negotiate.ErrAP2SessionLockViolation, schema.AP2MandateExtensionID)
 			}
 			wasLocked := ent.rec.AP2Locked
-			ent.rec = cloneSessionRecord(rec)
+			ent.rec = cp
 			if wasLocked != ent.rec.AP2Locked {
 				if wasLocked {
 					s.lockedLRU.Remove(ent.lruElem)
@@ -264,7 +266,6 @@ func (s *memoryCheckoutSessionStore) UpsertAndLock(ctx context.Context, key Sess
 		}
 	}
 
-	cp := cloneSessionRecord(rec)
 	ent := &sessionEntry{
 		key:       key,
 		rec:       cp,
@@ -420,11 +421,6 @@ func (s *memoryIdempotencyStore) Acquire(ctx context.Context, key IdempotencyKey
 		requestJCSHash = sha256.Sum256(nil)
 	}
 
-	token, err := randomLeaseToken()
-	if err != nil {
-		return nil, nil, err
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -448,7 +444,11 @@ func (s *memoryIdempotencyStore) Acquire(ctx context.Context, key IdempotencyKey
 			if !isExpired(rec.leaseExpiresAt, now) {
 				return nil, nil, fmt.Errorf("%w: idempotency key %q is currently in flight", ErrConflict, key.Key)
 			}
-			// Expired in-flight lease: take over ownership atomically.
+			// Expired in-flight lease: generate token only on actual takeover.
+			token, err := randomLeaseToken()
+			if err != nil {
+				return nil, nil, err
+			}
 			rec.token = token
 			rec.leaseExpiresAt = now.Add(leaseTTL)
 			s.lru.MoveToFront(rec.lruElem)
@@ -461,7 +461,9 @@ func (s *memoryIdempotencyStore) Acquire(ctx context.Context, key IdempotencyKey
 	}
 
 	if len(s.entries) >= s.maxEntries {
-		s.evictExpiredLocked(now)
+		if !s.evictOldestCompletedLocked(now) {
+			s.evictExpiredLocked(now)
+		}
 	}
 	if len(s.entries) >= s.maxEntries {
 		if !s.evictOldestCompletedLocked(now) {
@@ -469,6 +471,10 @@ func (s *memoryIdempotencyStore) Acquire(ctx context.Context, key IdempotencyKey
 		}
 	}
 
+	token, err := randomLeaseToken()
+	if err != nil {
+		return nil, nil, err
+	}
 	leaseExp := now.Add(leaseTTL)
 	rec := &idempotencyRecord{
 		key:            key,

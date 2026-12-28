@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"math"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -66,14 +67,27 @@ type RiskSignals struct {
 // gracefully ignoring unknown keys or mismatched value types and preserving a
 // shallow copy in Raw.
 func ParseRiskSignals(raw map[string]any) RiskSignals {
+	return parseRiskSignals(raw, true)
+}
+
+func parseRiskSignals(raw map[string]any, clone bool) RiskSignals {
 	if len(raw) == 0 {
 		return RiskSignals{}
 	}
+	rsRaw := raw
+	if clone {
+		rsRaw = maps.Clone(raw)
+	}
 	rs := RiskSignals{
-		Raw: maps.Clone(raw),
+		Raw: rsRaw,
 	}
 
-	rs.IPAddress = firstSignalString(raw, SignalGoogleIPAddress, schema.SignalBuyerIPKey, SignalLegacyIPAddress)
+	rawIP := firstSignalString(raw, SignalGoogleIPAddress, schema.SignalBuyerIPKey, SignalLegacyIPAddress)
+	if rawIP != "" {
+		if addr, err := netip.ParseAddr(rawIP); err == nil {
+			rs.IPAddress = addr.String()
+		}
+	}
 	rs.SessionStartTime = signalInt64(raw, SignalGoogleSessionStartTime, SignalLegacySessionStartTime)
 	rs.DeviceType = firstSignalString(raw, SignalGoogleDeviceType, schema.SignalDeviceTypeKey, SignalLegacyDeviceType)
 	rs.DeviceTimezone = firstSignalString(raw, SignalGoogleDeviceTimezone, SignalLegacyDeviceTimezone)
@@ -81,8 +95,12 @@ func ParseRiskSignals(raw map[string]any) RiskSignals {
 	rs.UserState = firstSignalString(raw, SignalGoogleUserState, SignalLegacyUserState)
 	rs.UserAgent = firstSignalString(raw, SignalUserAgent, SignalGoogleUserAgent, SignalLegacyUserAgent)
 	rs.Locale = firstSignalString(raw, SignalGoogleLocale, SignalLegacyLocale)
-	rs.ViewportHeightPx = signalInt(raw, SignalGoogleViewportHeightPx, SignalLegacyViewportHeightPx)
-	rs.ViewportWidthPx = signalInt(raw, SignalGoogleViewportWidthPx, SignalLegacyViewportWidthPx)
+	if vh := signalInt(raw, SignalGoogleViewportHeightPx, SignalLegacyViewportHeightPx); vh >= 0 {
+		rs.ViewportHeightPx = vh
+	}
+	if vw := signalInt(raw, SignalGoogleViewportWidthPx, SignalLegacyViewportWidthPx); vw >= 0 {
+		rs.ViewportWidthPx = vw
+	}
 	rs.AVSFullResult = firstSignalString(raw, SignalGoogleAVSFullResult)
 	rs.CVVResult = firstSignalString(raw, SignalGoogleCVVResult)
 	rs.AuthenticationTriggered = signalBoolPtr(raw, SignalGoogleAuthenticationTriggered)
@@ -121,7 +139,10 @@ func ExtractUpdateCheckoutRiskSignals(req *schema.UpdateCheckoutRequest) RiskSig
 }
 
 func extractSignalsFromMaps(signals, extensions map[string]json.RawMessage) RiskSignals {
-	merged := make(map[string]any)
+	if len(signals) == 0 && len(extensions["risk_signals"]) == 0 {
+		return RiskSignals{}
+	}
+	merged := make(map[string]any, len(signals))
 
 	// Legacy 2026-01-23 / 2026-04-08 payloads may carry top-level "risk_signals".
 	if rawBlock, ok := extensions["risk_signals"]; ok {
@@ -141,15 +162,17 @@ func extractSignalsFromMaps(signals, extensions map[string]json.RawMessage) Risk
 		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 			continue
 		}
+		if trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9') {
+			merged[k] = json.Number(trimmed)
+			continue
+		}
 		var val any
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.UseNumber()
-		if err := dec.Decode(&val); err == nil {
+		if err := json.Unmarshal(trimmed, &val); err == nil {
 			merged[k] = val
 		}
 	}
 
-	return ParseRiskSignals(merged)
+	return parseRiskSignals(merged, false)
 }
 
 func firstSignalString(raw map[string]any, keys ...string) string {
@@ -160,6 +183,16 @@ func firstSignalString(raw map[string]any, keys ...string) string {
 		}
 		if s, ok := v.(string); ok {
 			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				hasCtrl := false
+				for i := range len(trimmed) {
+					if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+						hasCtrl = true
+						break
+					}
+				}
+				if hasCtrl {
+					continue
+				}
 				return trimmed
 			}
 		}

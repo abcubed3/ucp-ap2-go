@@ -135,8 +135,13 @@ Flags:
 	}
 
 	apiKey := strings.TrimSpace(*apiKeyFlag)
-	if apiKey == "" {
+	if apiKey != "" {
+		_, _ = fmt.Fprintf(stderr, "ucp serve: warning: --api-key exposes secrets in process listings; prefer %s environment variable\n", envMerchantAPIKey)
+	} else {
 		apiKey = strings.TrimSpace(os.Getenv(envMerchantAPIKey))
+	}
+	if apiKey == "" && !allowLoopback {
+		_, _ = fmt.Fprintf(stderr, "ucp serve: warning: listening on non-loopback address without an API key configured (%s)\n", envMerchantAPIKey)
 	}
 
 	merchant := ucpcheck.NewMerchant(cleanBaseURL, nil)

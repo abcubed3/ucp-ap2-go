@@ -276,6 +276,17 @@ func NewHostRouter(handlers Handlers, opts ...RouterOption) *HostRouter {
 	if cfg.sessionTTL <= 0 {
 		cfg.sessionTTL = DefaultSessionTTL
 	}
+	if len(cfg.allowedOrigins) > 0 {
+		canon := make([]string, 0, len(cfg.allowedOrigins))
+		for _, o := range cfg.allowedOrigins {
+			if c, err := CanonicalizeOrigin(o, cfg.originOpts); err == nil {
+				canon = append(canon, c)
+			} else {
+				canon = append(canon, o)
+			}
+		}
+		cfg.allowedOrigins = canon
+	}
 	return &HostRouter{
 		handlers: handlers,
 		cfg:      cfg,
@@ -621,12 +632,8 @@ func (r *HostRouter) executeMethod(ctx context.Context, req *Request) (any, erro
 			if verified != nil && verified.Checkout != nil {
 				handlerParams.Checkout = verified.Checkout
 				handlerParams.Status = verified.Checkout.Status
-				if verified.OrderID != "" {
-					handlerParams.OrderID = verified.OrderID
-				}
-				if verified.Checkout.Order != nil {
-					handlerParams.Order = verified.Checkout.Order
-				}
+				handlerParams.OrderID = verified.OrderID
+				handlerParams.Order = verified.Checkout.Order
 			}
 			res, err = r.handlers.OnComplete(ctx, handlerParams)
 			if err != nil {
@@ -664,6 +671,9 @@ func (r *HostRouter) executeMethod(ctx context.Context, req *Request) (any, erro
 		}
 		sanitized := params.Sanitize()
 		key := r.resolveSessionKey(sanitized.SessionID, sanitized.CheckoutID)
+		if err := r.checkLifecycle(key, MethodError); err != nil {
+			return nil, err
+		}
 		var res *ErrorResult
 		if r.handlers.OnError != nil {
 			var err error
@@ -842,7 +852,11 @@ func (r *HostRouter) executeMethod(ctx context.Context, req *Request) (any, erro
 }
 
 func (r *HostRouter) resolveSessionKey(sessionID, resourceID string) string {
-	return cmp.Or(strings.TrimSpace(sessionID), strings.TrimSpace(r.cfg.defaultSessionID), strings.TrimSpace(resourceID), "default")
+	// Bind to defaultSessionID when configured so untrusted frame session_id cannot fork lifecycle state.
+	if def := strings.TrimSpace(r.cfg.defaultSessionID); def != "" {
+		return def
+	}
+	return cmp.Or(strings.TrimSpace(sessionID), strings.TrimSpace(resourceID), "default")
 }
 
 func (r *HostRouter) checkLifecycle(sessionKey, method string) error {
@@ -965,6 +979,9 @@ func (r *HostRouter) isAP2Locked(ctx context.Context, checkoutID string, paramRe
 	})
 	if err != nil {
 		return false, fmt.Errorf("embedded: checking AP2 session lock: %w", err)
+	}
+	if !found && paramRequiresAP2 {
+		return true, nil
 	}
 	return found && rec.AP2Locked, nil
 }

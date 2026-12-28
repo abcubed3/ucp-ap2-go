@@ -214,14 +214,34 @@ func Safe(h Hook) Hook {
 	return h
 }
 
+var (
+	nopDiscoveryEnd     = func(DiscoveryEvent) {}
+	nopNegotiateEnd     = func(NegotiateEvent) {}
+	nopTransportEnd     = func(TransportEvent) {}
+	nopWebhookEnd       = func(WebhookEvent) {}
+	nopAP2BridgeEnd     = func(AP2BridgeEvent) {}
+	nopPaymentActionEnd = func(PaymentActionEvent) {}
+)
+
+func isNopHook(h Hook) bool {
+	if h == nil {
+		return true
+	}
+	_, ok := h.(NopHook)
+	return ok
+}
+
 // StartDiscovery starts an active discovery span when h implements [SpanHook],
 // or falls back to calling h.OnDiscovery when the returned callback is invoked.
 func StartDiscovery(ctx context.Context, h Hook, baseURL string) (context.Context, func(DiscoveryEvent)) {
+	if isNopHook(h) {
+		return ctx, nopDiscoveryEnd
+	}
 	safe := Safe(h)
 	if sh, ok := safe.(SpanHook); ok {
 		spanCtx, end := sh.StartDiscovery(ctx, baseURL)
 		if end == nil {
-			return spanCtx, func(DiscoveryEvent) {}
+			return spanCtx, nopDiscoveryEnd
 		}
 		return spanCtx, end
 	}
@@ -236,11 +256,14 @@ func StartDiscovery(ctx context.Context, h Hook, baseURL string) (context.Contex
 // StartNegotiate starts an active negotiation span when h implements [SpanHook],
 // or falls back to calling h.OnNegotiate when the returned callback is invoked.
 func StartNegotiate(ctx context.Context, h Hook, merchantURL, agentProfile string) (context.Context, func(NegotiateEvent)) {
+	if isNopHook(h) {
+		return ctx, nopNegotiateEnd
+	}
 	safe := Safe(h)
 	if sh, ok := safe.(SpanHook); ok {
 		spanCtx, end := sh.StartNegotiate(ctx, merchantURL, agentProfile)
 		if end == nil {
-			return spanCtx, func(NegotiateEvent) {}
+			return spanCtx, nopNegotiateEnd
 		}
 		return spanCtx, end
 	}
@@ -258,11 +281,14 @@ func StartNegotiate(ctx context.Context, h Hook, merchantURL, agentProfile strin
 // StartTransportCall starts an active transport span when h implements [SpanHook],
 // or falls back to calling h.OnTransportCall when the returned callback is invoked.
 func StartTransportCall(ctx context.Context, h Hook, role, transportName, op string) (context.Context, func(TransportEvent)) {
+	if isNopHook(h) {
+		return ctx, nopTransportEnd
+	}
 	safe := Safe(h)
 	if sh, ok := safe.(SpanHook); ok {
 		spanCtx, end := sh.StartTransportCall(ctx, role, transportName, op)
 		if end == nil {
-			return spanCtx, func(TransportEvent) {}
+			return spanCtx, nopTransportEnd
 		}
 		return spanCtx, end
 	}
@@ -283,11 +309,14 @@ func StartTransportCall(ctx context.Context, h Hook, role, transportName, op str
 // StartWebhook starts an active webhook span when h implements [SpanHook],
 // or falls back to calling h.OnWebhook when the returned callback is invoked.
 func StartWebhook(ctx context.Context, h Hook, direction, eventType string) (context.Context, func(WebhookEvent)) {
+	if isNopHook(h) {
+		return ctx, nopWebhookEnd
+	}
 	safe := Safe(h)
 	if sh, ok := safe.(SpanHook); ok {
 		spanCtx, end := sh.StartWebhook(ctx, direction, eventType)
 		if end == nil {
-			return spanCtx, func(WebhookEvent) {}
+			return spanCtx, nopWebhookEnd
 		}
 		return spanCtx, end
 	}
@@ -305,11 +334,14 @@ func StartWebhook(ctx context.Context, h Hook, direction, eventType string) (con
 // StartAP2Bridge starts an active AP2 bridge span when h implements [SpanHook],
 // or falls back to an optional OnAP2Bridge handler (or no-op) when invoked.
 func StartAP2Bridge(ctx context.Context, h Hook, op, mode string) (context.Context, func(AP2BridgeEvent)) {
+	if isNopHook(h) {
+		return ctx, nopAP2BridgeEnd
+	}
 	safe := Safe(h)
 	if sh, ok := safe.(SpanHook); ok {
 		spanCtx, end := sh.StartAP2Bridge(ctx, op, mode)
 		if end == nil {
-			return spanCtx, func(AP2BridgeEvent) {}
+			return spanCtx, nopAP2BridgeEnd
 		}
 		return spanCtx, end
 	}
@@ -398,11 +430,14 @@ func RecordAP2Bridge(ctx context.Context, h Hook, ev AP2BridgeEvent) {
 // implements [PaymentActionHook], or falls back to RecordPaymentAction when the
 // returned callback runs.
 func StartPaymentAction(ctx context.Context, h Hook, actionType, lifecycleEvent string) (context.Context, func(PaymentActionEvent)) {
+	if isNopHook(h) {
+		return ctx, nopPaymentActionEnd
+	}
 	safe := Safe(h)
 	if ph, ok := safe.(PaymentActionHook); ok {
 		spanCtx, end := ph.StartPaymentAction(ctx, actionType, lifecycleEvent)
 		if end == nil {
-			return spanCtx, func(PaymentActionEvent) {}
+			return spanCtx, nopPaymentActionEnd
 		}
 		return spanCtx, end
 	}

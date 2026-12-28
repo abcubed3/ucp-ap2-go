@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -147,6 +148,16 @@ func validateIssuerURL(raw string, opts discovery.URLValidationOptions) (*url.UR
 	}
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
 		return nil, discovery.ErrQueryOrFragmentDisallowed
+	}
+	esc := strings.ToLower(u.EscapedPath())
+	if strings.Contains(esc, "%2e") || strings.Contains(esc, "%2f") || strings.Contains(esc, "%5c") ||
+		strings.Contains(u.Path, "\\") || strings.Contains(u.Path, "//") {
+		return nil, fmt.Errorf("%w: disallowed path segment in issuer URL", discovery.ErrInvalidURL)
+	}
+	for seg := range strings.SplitSeq(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return nil, fmt.Errorf("%w: dot-segment disallowed in issuer URL", discovery.ErrInvalidURL)
+		}
 	}
 	return u, nil
 }
@@ -455,30 +466,60 @@ func (f *MetadataFetcher) Fetch(ctx context.Context, issuerURL string) (*Authori
 	f.inflight[cacheKey] = call
 	f.inflightMu.Unlock()
 
-	defer func() {
-		f.inflightMu.Lock()
-		delete(f.inflight, cacheKey)
-		f.inflightMu.Unlock()
-		close(call.done)
-	}()
-
-	meta, statusCode, revalidated, err := f.fetchNetwork(spanCtx, cacheKey, expectedIssuer, staleETag, staleMeta)
-	call.meta = meta
-	call.statusCode = statusCode
-	call.reval = revalidated
-	call.err = err
-
-	ev.StatusCode = statusCode
-	ev.Revalidated = revalidated
-	ev.CacheHit = revalidated
-	ev.Err = err
-	if err != nil {
-		if f.negCache != nil && spanCtx.Err() == nil {
-			f.negCache.put(cacheKey, statusCode, err)
-		}
-		return nil, err
+	fetchCtx := context.WithoutCancel(spanCtx)
+	if f.requestTimeout > 0 {
+		var cancel context.CancelFunc
+		fetchCtx, cancel = context.WithTimeout(fetchCtx, f.requestTimeout)
+		go func() {
+			defer cancel()
+			defer func() {
+				f.inflightMu.Lock()
+				delete(f.inflight, cacheKey)
+				f.inflightMu.Unlock()
+				close(call.done)
+			}()
+			meta, statusCode, revalidated, err := f.fetchNetwork(fetchCtx, cacheKey, expectedIssuer, staleETag, staleMeta)
+			call.meta = meta
+			call.statusCode = statusCode
+			call.reval = revalidated
+			call.err = err
+			if err != nil && f.negCache != nil && fetchCtx.Err() == nil {
+				f.negCache.put(cacheKey, statusCode, err)
+			}
+		}()
+	} else {
+		go func() {
+			defer func() {
+				f.inflightMu.Lock()
+				delete(f.inflight, cacheKey)
+				f.inflightMu.Unlock()
+				close(call.done)
+			}()
+			meta, statusCode, revalidated, err := f.fetchNetwork(fetchCtx, cacheKey, expectedIssuer, staleETag, staleMeta)
+			call.meta = meta
+			call.statusCode = statusCode
+			call.reval = revalidated
+			call.err = err
+			if err != nil && f.negCache != nil && fetchCtx.Err() == nil {
+				f.negCache.put(cacheKey, statusCode, err)
+			}
+		}()
 	}
-	return meta.Clone(), nil
+
+	select {
+	case <-spanCtx.Done():
+		ev.Err = spanCtx.Err()
+		return nil, spanCtx.Err()
+	case <-call.done:
+		ev.StatusCode = call.statusCode
+		ev.Revalidated = call.reval
+		ev.CacheHit = call.reval
+		ev.Err = call.err
+		if call.err != nil {
+			return nil, call.err
+		}
+		return call.meta.Clone(), nil
+	}
 }
 
 func (f *MetadataFetcher) fetchNetwork(
@@ -646,6 +687,26 @@ func etagMatches(ifNoneMatch, etag string) bool {
 	return false
 }
 
+var defaultTransportDialContextPtr = func() uintptr {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt.DialContext != nil {
+		return reflect.ValueOf(dt.DialContext).Pointer()
+	}
+	return 0
+}()
+
+func isDefaultTransportDialContext(tr *http.Transport) bool {
+	if tr == nil {
+		return true
+	}
+	if tr.DialContext == nil && tr.Dial == nil { //nolint:staticcheck // checking legacy Dial field for SSRF safety
+		return true
+	}
+	if tr.DialContext != nil && defaultTransportDialContextPtr != 0 {
+		return reflect.ValueOf(tr.DialContext).Pointer() == defaultTransportDialContextPtr
+	}
+	return false
+}
+
 func buildSafeHTTPClient(customClient *http.Client, allowPrivate, allowLoopback bool) *http.Client {
 	rejectRedirects := func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -679,9 +740,10 @@ func buildSafeHTTPClient(customClient *http.Client, allowPrivate, allowLoopback 
 			case nil:
 				cloned.Transport = defaultTransport
 			case *http.Transport:
-				if tr.DialContext == nil && tr.Dial == nil { //nolint:staticcheck // checking legacy Dial field for SSRF safety
+				if isDefaultTransportDialContext(tr) {
 					trClone := tr.Clone()
 					trClone.DialContext = dialer.DialContext
+					trClone.Dial = nil //nolint:staticcheck // clearing legacy Dial field for SSRF safety
 					if trClone.MaxIdleConnsPerHost == 0 {
 						trClone.MaxIdleConnsPerHost = 32
 					}

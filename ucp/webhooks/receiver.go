@@ -1,11 +1,13 @@
 package webhooks
 
 import (
+	"bytes"
 	"cmp"
 	"container/list"
 	"context"
 	"crypto/ecdsa"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"net/http"
@@ -234,7 +236,17 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	idemKey := req.Header.Get(HeaderIdempotencyKey)
+	idemVals := req.Header.Values(HeaderIdempotencyKey)
+	if len(idemVals) > 1 {
+		ev.StatusCode = http.StatusBadRequest
+		ev.Err = ErrInvalidEvent
+		writeErrorJSON(w, http.StatusBadRequest, "invalid_idempotency_key", "multiple Idempotency-Key headers are not allowed")
+		return
+	}
+	idemKey := ""
+	if len(idemVals) == 1 {
+		idemKey = idemVals[0]
+	}
 	if idemKey == "" {
 		ev.StatusCode = http.StatusBadRequest
 		ev.Err = ErrMissingIdempotencyKey
@@ -243,7 +255,8 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	ev.EventID = idemKey
 
-	ucpAgentHdr := strings.TrimSpace(req.Header.Get("UCP-Agent"))
+	ucpAgentVals := req.Header.Values("UCP-Agent")
+	ucpAgentHdr := strings.TrimSpace(strings.Join(ucpAgentVals, ", "))
 	if r.requireUCPAgent && ucpAgentHdr == "" {
 		ev.StatusCode = http.StatusBadRequest
 		ev.Err = ErrMissingUCPAgent
@@ -257,30 +270,34 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		resolver              = r.resolver
 		requireAgentComponent = r.requireUCPAgent
 	)
-	if ucpAgentHdr != "" {
+	if len(ucpAgentVals) > 0 {
+		// Whenever any UCP-Agent header is present, require strict parsing AND
+		// require "ucp-agent" to be cryptographically covered by the signature.
+		requireAgentComponent = true
 		parsed, err := signing.ParseUCPAgentWithOptions(ucpAgentHdr, r.allowLoopback)
 		if err != nil {
-			if r.requireUCPAgent || r.fetcher != nil {
-				ev.StatusCode = http.StatusBadRequest
-				ev.Err = err
-				writeErrorJSON(w, http.StatusBadRequest, "invalid_ucp_agent", err.Error())
-				return
-			}
-		} else {
-			parsedAgent = &parsed
-			if r.fetcher != nil {
-				prof, fErr := r.fetcher.FetchProfileURL(req.Context(), parsed.Profile)
-				if fErr != nil {
-					ev.StatusCode = http.StatusUnauthorized
-					ev.Err = fmt.Errorf("%w: fetching sender profile: %w", ErrInvalidWebhookSignature, fErr)
-					writeErrorJSON(w, http.StatusUnauthorized, "invalid_signature", ev.Err.Error())
-					return
+			ev.StatusCode = http.StatusBadRequest
+			ev.Err = err
+			writeErrorJSON(w, http.StatusBadRequest, "invalid_ucp_agent", err.Error())
+			return
+		}
+		parsedAgent = &parsed
+		// Defer outbound profile fetching into the lazy KeyResolver so signature
+		// syntax, required components, timestamps, and Content-Digest are all
+		// verified BEFORE any outbound network request is triggered.
+		if r.fetcher != nil && resolver == nil && r.publicKey == nil {
+			agentProfileURL := parsed.Profile
+			var cachedProfileResolver signing.KeyResolver
+			resolver = func(ctx context.Context, keyID string) (*ecdsa.PublicKey, error) {
+				if cachedProfileResolver == nil {
+					prof, fErr := r.fetcher.FetchProfileURL(ctx, agentProfileURL)
+					if fErr != nil {
+						return nil, fmt.Errorf("fetching sender profile: %w", fErr)
+					}
+					verifiedProf = prof
+					cachedProfileResolver = signing.ProfileKeyResolver(prof)
 				}
-				verifiedProf = prof
-				requireAgentComponent = true
-				if resolver == nil && r.publicKey == nil {
-					resolver = signing.ProfileKeyResolver(prof)
-				}
+				return cachedProfileResolver(ctx, keyID)
 			}
 		}
 	}
@@ -316,6 +333,14 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		ev.Err = fmt.Errorf("%w: %w", ErrInvalidWebhookSignature, err)
 		writeErrorJSON(w, status, code, ev.Err.Error())
 		return
+	}
+
+	// If fetcher is configured alongside an explicit resolver/publicKey, fetch
+	// the verified sender profile strictly POST-authentication.
+	if r.fetcher != nil && parsedAgent != nil && verifiedProf == nil {
+		if prof, fErr := r.fetcher.FetchProfileURL(req.Context(), parsedAgent.Profile); fErr == nil {
+			verifiedProf = prof
+		}
 	}
 
 	var verifiedAgentURL string
@@ -355,7 +380,12 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if r.dedupStore != nil {
 		var acquired bool
 		var err error
-		scope := cmp.Or(event.MerchantID, verifiedAgentURL)
+		var scope string
+		if verifiedAgentURL != "" && event.MerchantID != "" && verifiedAgentURL != event.MerchantID {
+			scope = verifiedAgentURL + "\x00" + event.MerchantID
+		} else {
+			scope = cmp.Or(verifiedAgentURL, event.MerchantID)
+		}
 		lease, acquired, err = r.dedupStore.TryAcquire(req.Context(), scope, event.EventID, r.dedupLeaseTTL)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -489,7 +519,21 @@ func (s *memoryDeduplicationStore) TryAcquire(ctx context.Context, scope, eventI
 				s.removeLocked(ent)
 			default:
 				ch := ent.done
+				waitDur := ent.leaseExpiresAt.Sub(now)
 				s.mu.Unlock()
+				if !ent.leaseExpiresAt.IsZero() && waitDur > 0 {
+					timer := time.NewTimer(waitDur)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return nil, false, ctx.Err()
+					case <-ch:
+						timer.Stop()
+						continue
+					case <-timer.C:
+						continue
+					}
+				}
 				select {
 				case <-ctx.Done():
 					return nil, false, ctx.Err()
@@ -499,8 +543,12 @@ func (s *memoryDeduplicationStore) TryAcquire(ctx context.Context, scope, eventI
 			}
 		}
 
+		// Evict oldest processed entry first (O(1) steady-state) before scanning
+		// all entries for expired leases.
 		if len(s.entries) >= s.maxEntries {
-			s.evictExpiredLocked(now)
+			if !s.evictOldestProcessedLocked(now) {
+				s.evictExpiredLocked(now)
+			}
 		}
 		if len(s.entries) >= s.maxEntries {
 			if !s.evictOldestProcessedLocked(now) {
@@ -611,15 +659,46 @@ func (l *memoryEventLease) Release(_ context.Context) error {
 }
 
 func parseInboundWebhookPayload(body []byte, idemKey string, now time.Time, verifiedAgentURL string) (Event, int, string, error) {
-	top, err := schema.ParseTopLevelEnvelope(body)
-	if err != nil {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return Event{}, http.StatusBadRequest, "invalid_json", fmt.Errorf("%w: expected top-level JSON object", ErrInvalidEvent)
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), jsontext.AllowDuplicateNames(false))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '{' {
+		if err == nil {
+			err = errors.New("expected top-level JSON object")
+		}
 		return Event{}, http.StatusBadRequest, "invalid_json", fmt.Errorf("%w: %w", ErrInvalidEvent, err)
 	}
-	_, hasEventID := top["event_id"]
-	_, hasEventType := top["event_type"]
-	_, hasID := top["id"]
-	_, hasLineItems := top["line_items"]
-	_, hasTotals := top["totals"]
+	var hasEventID, hasEventType, hasID, hasLineItems, hasTotals bool
+	for dec.PeekKind() != '}' {
+		kt, kErr := dec.ReadToken()
+		if kErr != nil || kt.Kind() != '"' {
+			return Event{}, http.StatusBadRequest, "invalid_json", fmt.Errorf("%w: invalid top-level JSON object", ErrInvalidEvent)
+		}
+		switch kt.String() {
+		case "event_id":
+			hasEventID = true
+		case "event_type":
+			hasEventType = true
+		case "id":
+			hasID = true
+		case "line_items":
+			hasLineItems = true
+		case "totals":
+			hasTotals = true
+		}
+		if sErr := dec.SkipValue(); sErr != nil {
+			return Event{}, http.StatusBadRequest, "invalid_json", fmt.Errorf("%w: %w", ErrInvalidEvent, sErr)
+		}
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return Event{}, http.StatusBadRequest, "invalid_json", fmt.Errorf("%w: %w", ErrInvalidEvent, err)
+	}
+	if dec.PeekKind() != 0 {
+		return Event{}, http.StatusBadRequest, "invalid_json", fmt.Errorf("%w: trailing JSON data", ErrInvalidEvent)
+	}
 
 	if !hasEventID && !hasEventType && (hasID || hasLineItems || hasTotals) {
 		var order schema.Order

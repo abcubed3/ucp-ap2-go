@@ -86,7 +86,8 @@ func (h *SlogHook) OnDiscovery(ctx context.Context, ev DiscoveryEvent) {
 	if !l.Enabled(ctx, level) {
 		return
 	}
-	attrs := make([]slog.Attr, 0, 8)
+	var buf [8]slog.Attr
+	attrs := buf[:0]
 	attrs = append(attrs,
 		slog.String("base_url", pii.ScrubURL(ev.BaseURL)),
 		slog.Int("status_code", ev.StatusCode),
@@ -123,7 +124,8 @@ func (h *SlogHook) OnNegotiate(ctx context.Context, ev NegotiateEvent) {
 	if !l.Enabled(ctx, level) {
 		return
 	}
-	attrs := make([]slog.Attr, 0, 9)
+	var buf [9]slog.Attr
+	attrs := buf[:0]
 	attrs = append(attrs,
 		slog.String("merchant_url", pii.ScrubURL(ev.MerchantURL)),
 		slog.String("agent_profile", pii.ScrubURL(ev.AgentProfile)),
@@ -166,7 +168,8 @@ func (h *SlogHook) OnTransportCall(ctx context.Context, ev TransportEvent) {
 	if !l.Enabled(ctx, level) {
 		return
 	}
-	attrs := make([]slog.Attr, 0, 12)
+	var buf [12]slog.Attr
+	attrs := buf[:0]
 	attrs = append(attrs,
 		slog.String("role", pii.SanitizeMessage(ev.Role)),
 		slog.String("transport", pii.SanitizeMessage(ev.Transport)),
@@ -215,7 +218,8 @@ func (h *SlogHook) OnWebhook(ctx context.Context, ev WebhookEvent) {
 	if !l.Enabled(ctx, level) {
 		return
 	}
-	attrs := make([]slog.Attr, 0, 8)
+	var buf [8]slog.Attr
+	attrs := buf[:0]
 	attrs = append(attrs,
 		slog.String("direction", pii.SanitizeMessage(ev.Direction)),
 		slog.String("event_type", pii.SanitizeMessage(ev.EventType)),
@@ -239,7 +243,8 @@ func (h *SlogHook) OnSignatureReject(ctx context.Context, ev SignatureRejectEven
 	if l == nil || !l.Enabled(ctx, slog.LevelError) {
 		return
 	}
-	attrs := make([]slog.Attr, 0, 5)
+	var buf [5]slog.Attr
+	attrs := buf[:0]
 	attrs = append(attrs,
 		slog.String("transport", pii.SanitizeMessage(ev.Transport)),
 		slog.String("operation", pii.SanitizeMessage(ev.Operation)),
@@ -270,7 +275,8 @@ func (h *SlogHook) OnMCPSession(ctx context.Context, ev MCPSessionEvent) {
 	if !l.Enabled(ctx, level) {
 		return
 	}
-	attrs := make([]slog.Attr, 0, 4)
+	var buf [4]slog.Attr
+	attrs := buf[:0]
 	attrs = append(attrs, slog.String("event", pii.SanitizeMessage(ev.Event)))
 	if ev.SessionID != "" {
 		attrs = append(attrs, slog.String("session_id", pii.SanitizeRequestID(ev.SessionID)))
@@ -300,7 +306,8 @@ func (h *SlogHook) OnAP2Bridge(ctx context.Context, ev AP2BridgeEvent) {
 	if !l.Enabled(ctx, level) {
 		return
 	}
-	attrs := make([]slog.Attr, 0, 6)
+	var buf [6]slog.Attr
+	attrs := buf[:0]
 	attrs = append(attrs,
 		slog.String("operation", pii.SanitizeMessage(ev.Operation)),
 		slog.String("mode", pii.SanitizeMessage(ev.Mode)),
@@ -334,7 +341,8 @@ func (h *SlogHook) OnPaymentAction(ctx context.Context, ev PaymentActionEvent) {
 	if !l.Enabled(ctx, level) {
 		return
 	}
-	attrs := make([]slog.Attr, 0, 7)
+	var buf [7]slog.Attr
+	attrs := buf[:0]
 	attrs = append(attrs,
 		slog.String("action_type", pii.SanitizeMessage(ev.ActionType)),
 		slog.String("lifecycle_event", pii.SanitizeMessage(ev.LifecycleEvent)),

@@ -230,3 +230,53 @@ func TestVerifyCompletionMissingCheckoutBindingWithoutMerchantKey(t *testing.T) 
 		t.Fatalf("expected ErrMissingCheckoutBinding when payload and merchant key omitted, got %v", err)
 	}
 }
+
+func TestExtractPaymentMandateRejectsUnverifiedRawWhenCPKeyConfigured(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	cpPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqRaw := &schema.CompleteCheckoutRequest{
+		Payment: &schema.PaymentBlock{
+			Instruments: []schema.PaymentInstrument{{
+				ID:         "card_1",
+				HandlerID:  "gpay",
+				Type:       "tokenized_card",
+				Credential: mustMarshalJSON(t, map[string]any{"token": "hdr.pay.sig~kb"}),
+			}},
+		},
+	}
+	if _, err := ap2bridge.ExtractPaymentMandateFromRequest(ap2bridge.CompletionInput{
+		CompleteRequest:             reqRaw,
+		CredentialProviderPublicKey: &cpPriv.PublicKey,
+	}, nil, now); !errors.Is(err, ap2bridge.ErrMandateInvalidSignature) {
+		t.Fatalf("expected ErrMandateInvalidSignature for raw chain with CP key, got %v", err)
+	}
+
+	reqJSONObj := &schema.CompleteCheckoutRequest{
+		Payment: &schema.PaymentBlock{
+			Instruments: []schema.PaymentInstrument{{
+				ID:         "card_1",
+				HandlerID:  "gpay",
+				Type:       "tokenized_card",
+				Credential: mustMarshalJSON(t, map[string]any{"payment_mandate_chain": "hdr.pay.sig~kb"}),
+			}},
+		},
+	}
+	if _, err := ap2bridge.ExtractPaymentMandateFromRequest(ap2bridge.CompletionInput{
+		CompleteRequest:             reqJSONObj,
+		CredentialProviderPublicKey: &cpPriv.PublicKey,
+	}, nil, now); !errors.Is(err, ap2bridge.ErrMandateInvalidSignature) {
+		t.Fatalf("expected ErrMandateInvalidSignature for JSON composite with CP key, got %v", err)
+	}
+
+	blk := &ap2bridge.AP2CheckoutBlock{PaymentMandate: "hdr.pay.sig~kb"}
+	ext, err := ap2bridge.ExtractPaymentMandateFromRequest(ap2bridge.CompletionInput{
+		CredentialProviderPublicKey: &cpPriv.PublicKey,
+	}, blk, now)
+	if err != nil || ext != nil {
+		t.Fatalf("expected legacy ap2.payment_mandate fallback disabled when CP key set, got (%+v, %v)", ext, err)
+	}
+}

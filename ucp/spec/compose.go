@@ -30,10 +30,17 @@ type compositionCacheEntry struct {
 // compositionCache is a concurrency-safe bounded LRU cache for dynamically
 // composed and directionally resolved Draft 2020-12 schemas.
 type compositionCache struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	capacity int
 	ll       *list.List
 	entries  map[compositionCacheKey]*list.Element
+	inflight map[compositionCacheKey]*compositionCall
+}
+
+type compositionCall struct {
+	mu     sync.Mutex
+	schema *schematest.Schema
+	err    error
 }
 
 func newCompositionCache(capacity int) *compositionCache {
@@ -48,13 +55,24 @@ func newCompositionCache(capacity int) *compositionCache {
 }
 
 func (c *compositionCache) get(key compositionCacheKey) (*schematest.Schema, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if elem, ok := c.entries[key]; ok {
-		c.ll.MoveToFront(elem)
-		return elem.Value.(*compositionCacheEntry).schema, true
+	c.mu.RLock()
+	elem, ok := c.entries[key]
+	if !ok {
+		c.mu.RUnlock()
+		return nil, false
 	}
-	return nil, false
+	s := elem.Value.(*compositionCacheEntry).schema
+	isFront := elem == c.ll.Front()
+	c.mu.RUnlock()
+	if isFront {
+		return s, true
+	}
+	c.mu.Lock()
+	if cur, ok := c.entries[key]; ok {
+		c.ll.MoveToFront(cur)
+	}
+	c.mu.Unlock()
+	return s, true
 }
 
 func (c *compositionCache) put(key compositionCacheKey, s *schematest.Schema) {
@@ -169,7 +187,7 @@ func (r *Registry) getOrComposeSchema(
 	dir schematest.Direction,
 	activeExtensions []string,
 ) (*schematest.Schema, error) {
-	sortedExts, extsKey := normalizeActiveExtensions(activeExtensions)
+	sortedExts, extsKey := filterAndNormalizeExtensions(b, op, activeExtensions)
 	key := compositionCacheKey{
 		version:   b.version,
 		op:        op,
@@ -182,12 +200,56 @@ func (r *Registry) getOrComposeSchema(
 		return cached, nil
 	}
 
+	cache.mu.Lock()
+	if elem, ok := cache.entries[key]; ok {
+		s := elem.Value.(*compositionCacheEntry).schema
+		cache.mu.Unlock()
+		return s, nil
+	}
+	if call, ok := cache.inflight[key]; ok {
+		cache.mu.Unlock()
+		call.mu.Lock()
+		s, err := call.schema, call.err
+		call.mu.Unlock()
+		return s, err
+	}
+	if cache.inflight == nil {
+		cache.inflight = make(map[compositionCacheKey]*compositionCall)
+	}
+	call := &compositionCall{}
+	call.mu.Lock()
+	cache.inflight[key] = call
+	cache.mu.Unlock()
+
 	composed, err := composeOperationSchema(b, op, baseSchemaRef, dir, sortedExts)
 	if err != nil {
-		return nil, fmt.Errorf("spec: composing %s schema for %s (%s): %w", b.version, op, dir, err)
+		err = fmt.Errorf("spec: composing %s schema for %s (%s): %w", b.version, op, dir, err)
 	}
-	cache.put(key, composed)
-	return composed, nil
+	call.schema = composed
+	call.err = err
+
+	cache.mu.Lock()
+	delete(cache.inflight, key)
+	if err == nil {
+		if elem, ok := cache.entries[key]; ok {
+			elem.Value.(*compositionCacheEntry).schema = composed
+			cache.ll.MoveToFront(elem)
+		} else {
+			elem := cache.ll.PushFront(&compositionCacheEntry{key: key, schema: composed})
+			cache.entries[key] = elem
+			for cache.ll.Len() > cache.capacity {
+				oldest := cache.ll.Back()
+				if oldest == nil {
+					break
+				}
+				cache.ll.Remove(oldest)
+				delete(cache.entries, oldest.Value.(*compositionCacheEntry).key)
+			}
+		}
+	}
+	cache.mu.Unlock()
+	call.mu.Unlock()
+	return composed, err
 }
 
 func composeOperationSchema(
@@ -273,6 +335,48 @@ func resolveConventionExtensionRef(bundle *schematest.Bundle, extID string) (str
 	return "", false
 }
 
+func filterAndNormalizeExtensions(b *compiledBundle, op string, raw []string) ([]string, string) {
+	if len(raw) == 0 {
+		return nil, ""
+	}
+	var stack [8]string
+	out := stack[:0]
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if ext, ok := b.extensions[trimmed]; ok {
+			if len(ext.Operations) > 0 && !slices.Contains(ext.Operations, op) {
+				continue
+			}
+			if ext.Schema == "" {
+				continue
+			}
+			out = append(out, trimmed)
+			continue
+		}
+		if _, ok := resolveConventionExtensionRef(b.bundle, trimmed); ok {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil, ""
+	}
+	if len(out) == 1 {
+		res := []string{out[0]}
+		return res, res[0]
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	res := make([]string, len(out))
+	copy(res, out)
+	if len(res) == 1 {
+		return res, res[0]
+	}
+	return res, strings.Join(res, ",")
+}
+
 func normalizeActiveExtensions(raw []string) ([]string, string) {
 	switch len(raw) {
 	case 0:
@@ -309,7 +413,7 @@ func (r *Registry) validateDraftExtensionsOnPayload(
 	activeExtensions []string,
 	raw []byte,
 ) error {
-	if primary == nil || primary.version == BuiltinVersionDraft || len(activeExtensions) == 0 {
+	if primary == nil || primary.version == BuiltinVersionDraft || len(activeExtensions) == 0 || !r.hasDraft.Load() {
 		return nil
 	}
 	draftBundle, err := r.lookupBundle(BuiltinVersionDraft)

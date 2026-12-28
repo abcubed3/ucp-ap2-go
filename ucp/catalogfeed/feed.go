@@ -19,6 +19,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -38,8 +39,11 @@ const (
 	// CompressionGzip indicates a gzip-compressed catalog feed.
 	CompressionGzip = "gzip"
 
-	// DefaultMaxFeedBytes caps downloaded feed streams at 100 MiB.
+	// DefaultMaxFeedBytes caps downloaded compressed feed streams at 100 MiB.
 	DefaultMaxFeedBytes int64 = 100 << 20
+	// DefaultMaxDecompressedBytes caps total decompressed bytes read from gzipped
+	// JSONL feeds at 500 MiB to prevent decompression-bomb DoS.
+	DefaultMaxDecompressedBytes int64 = 500 << 20
 	// DefaultMaxLineBytes caps individual JSONL lines at 1 MiB.
 	DefaultMaxLineBytes int = 1 << 20
 	// DefaultRequestTimeout caps feed download requests when ctx has no deadline.
@@ -100,7 +104,11 @@ func (c FeedConfig) IsGzipped() bool {
 	if comp == CompressionNone {
 		return false
 	}
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(c.URL)), ".gz")
+	rawURL := strings.TrimSpace(c.URL)
+	if u, err := url.Parse(rawURL); err == nil && u.Path != "" {
+		return strings.HasSuffix(strings.ToLower(u.Path), ".gz")
+	}
+	return strings.HasSuffix(strings.ToLower(rawURL), ".gz")
 }
 
 // Validate validates c using strict HTTPS URL rules.
@@ -159,7 +167,7 @@ func ExtractFeedConfigs(profile *discovery.Profile) ([]FeedConfig, error) {
 			var wrapper struct {
 				Feeds []FeedConfig `json:"feeds"`
 			}
-			if err := json.Unmarshal(raw, &wrapper); err == nil && len(wrapper.Feeds) > 0 {
+			if err := json.Unmarshal(raw, &wrapper); err == nil && wrapper.Feeds != nil {
 				out = append(out, wrapper.Feeds...)
 				continue
 			}
@@ -336,7 +344,17 @@ func (f *FeedFetcher) FetchJSONL(ctx context.Context, cfg FeedConfig, opts ...St
 		}
 		defer func() { _ = rc.Close() }()
 
-		for item, err := range StreamJSONLWithOptions(rc, cfg.IsGzipped(), opts...) {
+		streamOpts := opts
+		if f.maxFeedBytes > 0 {
+			defaultDecomp := min(f.maxFeedBytes*10, DefaultMaxDecompressedBytes)
+			if f.maxFeedBytes > DefaultMaxDecompressedBytes/10 {
+				defaultDecomp = DefaultMaxDecompressedBytes
+			}
+			streamOpts = make([]StreamOption, 0, len(opts)+1)
+			streamOpts = append(streamOpts, WithMaxDecompressedBytes(defaultDecomp))
+			streamOpts = append(streamOpts, opts...)
+		}
+		for item, err := range StreamJSONLWithOptions(rc, cfg.IsGzipped(), streamOpts...) {
 			if !yield(item, err) {
 				return
 			}
@@ -396,7 +414,7 @@ func (s *verifiedFeedStream) Read(p []byte) (int, error) {
 	}
 	if errors.Is(err, io.EOF) {
 		if vErr := s.verifyAtEOF(); vErr != nil {
-			return n, vErr
+			return 0, vErr
 		}
 	}
 	return n, err
@@ -429,7 +447,8 @@ func (s *verifiedFeedStream) Close() error {
 type StreamOption func(*streamConfig)
 
 type streamConfig struct {
-	maxLineBytes int
+	maxLineBytes         int
+	maxDecompressedBytes int64
 }
 
 // WithMaxLineBytes sets the maximum allowed length in bytes for a single JSONL
@@ -442,6 +461,43 @@ func WithMaxLineBytes(n int) StreamOption {
 	}
 }
 
+// WithMaxDecompressedBytes sets the maximum total decompressed bytes allowed
+// from a gzipped JSONL stream (default [DefaultMaxDecompressedBytes], 500 MiB).
+func WithMaxDecompressedBytes(n int64) StreamOption {
+	return func(c *streamConfig) {
+		if n > 0 {
+			c.maxDecompressedBytes = n
+		}
+	}
+}
+
+type boundedReader struct {
+	r     io.Reader
+	limit int64
+	read  int64
+}
+
+func (b *boundedReader) Read(p []byte) (int, error) {
+	if b.read >= b.limit {
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("%w: decompressed stream exceeded %d bytes", ErrFeedTooLarge, b.limit)
+		}
+		return 0, err
+	}
+	rem := b.limit - b.read
+	if int64(len(p)) > rem+1 {
+		p = p[:rem+1]
+	}
+	n, err := b.r.Read(p)
+	b.read += int64(n)
+	if b.read > b.limit {
+		return 0, fmt.Errorf("%w: decompressed stream exceeded %d bytes", ErrFeedTooLarge, b.limit)
+	}
+	return n, err
+}
+
 // StreamJSONL streams validated [*schema.CatalogItem] records from a plain or
 // gzip-compressed JSON Lines reader using [DefaultMaxLineBytes] (1 MiB) per line.
 func StreamJSONL(r io.Reader, gzipped bool) iter.Seq2[*schema.CatalogItem, error] {
@@ -451,13 +507,17 @@ func StreamJSONL(r io.Reader, gzipped bool) iter.Seq2[*schema.CatalogItem, error
 // StreamJSONLWithOptions streams validated [*schema.CatalogItem] records from a
 // plain or gzip-compressed JSON Lines reader with configurable line bounds.
 func StreamJSONLWithOptions(r io.Reader, gzipped bool, opts ...StreamOption) iter.Seq2[*schema.CatalogItem, error] {
-	cfg := streamConfig{maxLineBytes: DefaultMaxLineBytes}
+	cfg := streamConfig{
+		maxLineBytes:         DefaultMaxLineBytes,
+		maxDecompressedBytes: DefaultMaxDecompressedBytes,
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
 	cfg.maxLineBytes = cmp.Or(cfg.maxLineBytes, DefaultMaxLineBytes)
+	cfg.maxDecompressedBytes = cmp.Or(cfg.maxDecompressedBytes, DefaultMaxDecompressedBytes)
 
 	return func(yield func(*schema.CatalogItem, error) bool) {
 		if r == nil {
@@ -474,13 +534,14 @@ func StreamJSONLWithOptions(r io.Reader, gzipped bool, opts ...StreamOption) ite
 				return
 			}
 			defer func() { _ = gz.Close() }()
-			src = gz
+			src = &boundedReader{r: gz, limit: cfg.maxDecompressedBytes}
 		}
 
 		br := bufio.NewReaderSize(src, min(cfg.maxLineBytes, 64<<10))
+		var scratch []byte
 		lineNum := 0
 		for {
-			line, eof, err := readBoundedLine(br, cfg.maxLineBytes)
+			line, eof, err := readBoundedLine(br, cfg.maxLineBytes, &scratch)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -512,26 +573,16 @@ func StreamJSONLWithOptions(r io.Reader, gzipped bool, opts ...StreamOption) ite
 				return
 			}
 			// Drain underlying stream to EOF so streaming SHA-256 / size guards always finalize.
-			var drain [1]byte
-			for {
-				n, err := r.Read(drain[:])
-				if err != nil {
-					if errors.Is(err, io.EOF) {
-						break
-					}
-					yield(nil, err)
-					return
-				}
-				if n == 0 {
-					break
-				}
+			if _, err := io.Copy(io.Discard, r); err != nil {
+				yield(nil, err)
+				return
 			}
 		}
 	}
 }
 
-func readBoundedLine(br *bufio.Reader, maxLineBytes int) ([]byte, bool, error) {
-	var buf []byte
+func readBoundedLine(br *bufio.Reader, maxLineBytes int, scratch *[]byte) ([]byte, bool, error) {
+	buf := (*scratch)[:0]
 	for {
 		frag, err := br.ReadSlice('\n')
 		if len(frag) > 0 {
@@ -542,15 +593,21 @@ func readBoundedLine(br *bufio.Reader, maxLineBytes int) ([]byte, bool, error) {
 			if len(buf)+len(content) > maxLineBytes {
 				return nil, false, fmt.Errorf("%w: limit is %d bytes", ErrLineTooLong, maxLineBytes)
 			}
+			// Zero-copy fast path when the entire line fits in one bufio slice.
+			if len(buf) == 0 && (err == nil || errors.Is(err, io.EOF)) {
+				return content, errors.Is(err, io.EOF), nil
+			}
 			buf = append(buf, content...)
 		}
 		if err == nil {
+			*scratch = buf
 			return buf, false, nil
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
 		if errors.Is(err, io.EOF) {
+			*scratch = buf
 			return buf, true, nil
 		}
 		return nil, false, err
@@ -570,6 +627,7 @@ func WriteJSONL(w io.Writer, gzipped bool, items iter.Seq[*schema.CatalogItem]) 
 		dst = gz
 	}
 	bw := bufio.NewWriter(dst)
+	enc := json.NewEncoder(bw)
 
 	idx := 0
 	for item := range items {
@@ -580,15 +638,8 @@ func WriteJSONL(w io.Writer, gzipped bool, items iter.Seq[*schema.CatalogItem]) 
 		if err := item.Validate(); err != nil {
 			return fmt.Errorf("catalogfeed: item %d: %w", idx, err)
 		}
-		encoded, err := json.Marshal(item)
-		if err != nil {
-			return fmt.Errorf("catalogfeed: item %d: marshaling: %w", idx, err)
-		}
-		if _, err := bw.Write(encoded); err != nil {
+		if err := enc.Encode(item); err != nil {
 			return fmt.Errorf("catalogfeed: writing item %d: %w", idx, err)
-		}
-		if err := bw.WriteByte('\n'); err != nil {
-			return fmt.Errorf("catalogfeed: writing newline after item %d: %w", idx, err)
 		}
 	}
 	if err := bw.Flush(); err != nil {

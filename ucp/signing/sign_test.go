@@ -495,8 +495,20 @@ func TestMTLSLiveCertAndCARotation(t *testing.T) {
 		}()
 
 		tr := cliTr.Clone()
-		tr.DialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
-			return cliConn, nil
+		tr.DialTLSContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+			dialedHost, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				dialedHost = addr
+			}
+			connCfg := tr.TLSClientConfig.Clone()
+			if connCfg.ServerName == "" && net.ParseIP(dialedHost) == nil {
+				connCfg.ServerName = dialedHost
+			}
+			tlsConn := tls.Client(cliConn, connCfg)
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				return nil, err
+			}
+			return tlsConn, nil
 		}
 		client := &http.Client{Transport: tr}
 		resp, err := client.Get("https://merchant.example/ucp")

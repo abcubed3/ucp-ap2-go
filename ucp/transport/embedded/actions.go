@@ -255,7 +255,7 @@ func (s *ActionHostSession) HandleFrameContext(ctx context.Context, sourceFrameI
 	if strings.TrimSpace(sourceFrameID) != s.frameID {
 		return nil, false, nil
 	}
-	normOrigin, oErr := normalizeActionOrigin(sourceOrigin, s.urlOpts)
+	normOrigin, oErr := CanonicalizeOrigin(sourceOrigin, OriginOptions{AllowInsecureLoopback: s.urlOpts.AllowInsecureLoopback})
 	if oErr != nil {
 		telemetry.RecordPaymentAction(ctx, s.telemetryHook, telemetry.PaymentActionEvent{
 			ActionType:     s.actionType,
@@ -283,8 +283,21 @@ func (s *ActionHostSession) HandleFrameContext(ctx context.Context, sourceFrameI
 		return nil, true, err
 	}
 
+	var telEv *telemetry.PaymentActionEvent
+	defer func() {
+		if telEv != nil {
+			telemetry.RecordPaymentAction(ctx, s.telemetryHook, *telEv)
+		}
+	}()
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			s.mu.Unlock()
+			locked = false
+		}
+	}
+	defer unlock()
 
 	if s.state == ActionStateTerminated {
 		return nil, true, cmpErrorOr(s.unmountCause, ErrActionTerminated)
@@ -313,14 +326,14 @@ func (s *ActionHostSession) HandleFrameContext(ctx context.Context, sourceFrameI
 			if p.ID != s.actionID {
 				diag = "action_unavailable"
 			}
-			telemetry.RecordPaymentAction(ctx, s.telemetryHook, telemetry.PaymentActionEvent{
+			telEv = &telemetry.PaymentActionEvent{
 				ActionType:     s.actionType,
 				LifecycleEvent: telemetry.ActionEventError,
 				DiagnosticCode: diag,
 				ActionURL:      s.actionURL,
 				Outcome:        "failure",
 				Err:            s.unmountCause,
-			})
+			}
 			return nil, true, s.unmountCause
 		}
 		if req.IsNotification() {
@@ -333,12 +346,12 @@ func (s *ActionHostSession) HandleFrameContext(ctx context.Context, sourceFrameI
 			return nil, true, encErr
 		}
 		s.state = ActionStateActive
-		telemetry.RecordPaymentAction(ctx, s.telemetryHook, telemetry.PaymentActionEvent{
+		telEv = &telemetry.PaymentActionEvent{
 			ActionType:     s.actionType,
 			LifecycleEvent: telemetry.ActionEventReady,
 			ActionURL:      s.actionURL,
 			Outcome:        "success",
-		})
+		}
 		return respBytes, true, nil
 
 	case MethodActionDone:
@@ -361,12 +374,12 @@ func (s *ActionHostSession) HandleFrameContext(ctx context.Context, sourceFrameI
 		}
 		s.lastDone = &p
 		s.state = ActionStateReconcilingDone
-		telemetry.RecordPaymentAction(ctx, s.telemetryHook, telemetry.PaymentActionEvent{
+		telEv = &telemetry.PaymentActionEvent{
 			ActionType:     s.actionType,
 			LifecycleEvent: telemetry.ActionEventDone,
 			ActionURL:      s.actionURL,
 			Outcome:        "success",
-		})
+		}
 		return respBytes, true, nil
 
 	case MethodActionError:
@@ -393,13 +406,13 @@ func (s *ActionHostSession) HandleFrameContext(ctx context.Context, sourceFrameI
 		}
 		s.lastError = &p
 		s.state = ActionStateReconcilingError
-		telemetry.RecordPaymentAction(ctx, s.telemetryHook, telemetry.PaymentActionEvent{
+		telEv = &telemetry.PaymentActionEvent{
 			ActionType:     s.actionType,
 			LifecycleEvent: telemetry.ActionEventError,
 			DiagnosticCode: p.Code,
 			ActionURL:      s.actionURL,
 			Outcome:        "failure",
-		})
+		}
 		return respBytes, true, nil
 
 	default:

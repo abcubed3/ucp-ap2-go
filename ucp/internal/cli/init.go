@@ -189,6 +189,21 @@ Flags:
 			_, _ = fmt.Fprintf(stderr, "ucp init: %v\n", readErr)
 			return ExitError
 		}
+		var privProbe struct {
+			D json.RawMessage `json:"d"`
+			P json.RawMessage `json:"p"`
+			Q json.RawMessage `json:"q"`
+			K json.RawMessage `json:"k"`
+		}
+		if err := json.Unmarshal(rawJWK, &privProbe); err != nil {
+			_, _ = fmt.Fprintf(stderr, "ucp init: parsing --jwk %s: %v\n", jwkPath, err)
+			return ExitError
+		}
+		if len(bytes.TrimSpace(privProbe.D)) > 0 || len(bytes.TrimSpace(privProbe.P)) > 0 ||
+			len(bytes.TrimSpace(privProbe.Q)) > 0 || len(bytes.TrimSpace(privProbe.K)) > 0 {
+			_, _ = fmt.Fprintf(stderr, "ucp init: --jwk %s must be a public JWK (private key fields d/p/q/k are forbidden)\n", jwkPath)
+			return ExitError
+		}
 		if err := json.Unmarshal(rawJWK, &pubJWK); err != nil {
 			_, _ = fmt.Fprintf(stderr, "ucp init: parsing --jwk %s: %v\n", jwkPath, err)
 			return ExitError

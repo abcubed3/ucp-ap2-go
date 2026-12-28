@@ -98,25 +98,26 @@ func WriteNativeCommerceFeedTSV(w io.Writer, rows []FeedEligibilityRow) error {
 	}
 
 	bw := bufio.NewWriter(w)
+	var err error
 	if includeMerchantItemID {
-		if _, err := fmt.Fprintf(bw, "%s\t%s\t%s\n", FeedColumnID, FeedColumnMerchantItemID, FeedColumnNativeCommerce); err != nil {
-			return fmt.Errorf("google: writing feed header: %w", err)
-		}
+		_, err = bw.WriteString(FeedColumnID + "\t" + FeedColumnMerchantItemID + "\t" + FeedColumnNativeCommerce + "\n")
 	} else {
-		if _, err := fmt.Fprintf(bw, "%s\t%s\n", FeedColumnID, FeedColumnNativeCommerce); err != nil {
-			return fmt.Errorf("google: writing feed header: %w", err)
-		}
+		_, err = bw.WriteString(FeedColumnID + "\t" + FeedColumnNativeCommerce + "\n")
+	}
+	if err != nil {
+		return fmt.Errorf("google: writing feed header: %w", err)
 	}
 
 	for _, row := range rows {
 		nc := FormatNativeCommerceValue(row.CheckoutEligibility, row.CartEligibility)
-		var err error
+		_, _ = bw.WriteString(row.ID)
+		_ = bw.WriteByte('\t')
 		if includeMerchantItemID {
-			_, err = fmt.Fprintf(bw, "%s\t%s\t%s\n", row.ID, row.MerchantItemID, nc)
-		} else {
-			_, err = fmt.Fprintf(bw, "%s\t%s\n", row.ID, nc)
+			_, _ = bw.WriteString(row.MerchantItemID)
+			_ = bw.WriteByte('\t')
 		}
-		if err != nil {
+		_, _ = bw.WriteString(nc)
+		if err = bw.WriteByte('\n'); err != nil {
 			return fmt.Errorf("google: writing feed row %q: %w", row.ID, err)
 		}
 	}

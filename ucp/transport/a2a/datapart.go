@@ -321,11 +321,25 @@ func isAP2DataPart(p Part, dataKey string) bool {
 	if uri, ok := p.Metadata[MetadataExtensionKey].(string); ok && (uri == AP2ExtensionURI || uri == AP2ExtensionURIV1) {
 		return true
 	}
-	if _, hasURIKey := p.Metadata[AP2ExtensionURI]; hasURIKey {
+	if v, hasURIKey := p.Metadata[AP2ExtensionURI]; hasURIKey {
+		if v == nil {
+			return false
+		}
+		if b, isBool := v.(bool); isBool && !b {
+			return false
+		}
 		return true
 	}
-	_, hasV1Key := p.Metadata[AP2ExtensionURIV1]
-	return hasV1Key
+	if v, hasV1Key := p.Metadata[AP2ExtensionURIV1]; hasV1Key {
+		if v == nil {
+			return false
+		}
+		if b, isBool := v.(bool); isBool && !b {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 type decodedActionRequest struct {
@@ -350,8 +364,13 @@ func decodeInboundMessageAction(msg Message) (*decodedActionRequest, error) {
 			continue
 		}
 
-		// Check for AP2 v1 flat mandate DataParts.
-		if isAP2DataPart(part, ap2a2a.DataKeyCheckoutMandateSDJWT) || isAP2DataPart(part, ap2a2a.DataKeyPaymentMandateSDJWT) {
+		// Check for AP2 v1 flat mandate DataParts or mixed mandate_bundle + v1 keys in same Part.
+		hasV1 := isAP2DataPart(part, ap2a2a.DataKeyCheckoutMandateSDJWT) || isAP2DataPart(part, ap2a2a.DataKeyPaymentMandateSDJWT)
+		hasBundle := isAP2DataPart(part, "mandate_bundle")
+		if hasV1 && hasBundle {
+			return nil, fmt.Errorf("%w: mixed AP2 mandate_bundle and v1 mandate keys in same DataPart", transport.ErrInvalidRequest)
+		}
+		if hasV1 {
 			ap2Part, err := part.ToAP2DataPart()
 			if err != nil {
 				return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
@@ -360,8 +379,8 @@ func decodeInboundMessageAction(msg Message) (*decodedActionRequest, error) {
 			continue
 		}
 
-		// Check for AP2 mandate bundle part first.
-		if isAP2DataPart(part, "mandate_bundle") {
+		// Check for AP2 mandate bundle part.
+		if hasBundle {
 			if out.AP2Bundle != nil {
 				return nil, fmt.Errorf("%w: duplicate AP2 mandate_bundle DataPart", transport.ErrInvalidRequest)
 			}

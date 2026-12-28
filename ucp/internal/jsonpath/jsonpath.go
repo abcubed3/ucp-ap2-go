@@ -14,7 +14,16 @@ const (
 	// RFC 9535 Section 2.1 I-JSON integer bounds [-(2^53)+1, (2^53)-1].
 	jsonPathMaxInt int64 = (1 << 53) - 1
 	jsonPathMinInt int64 = -jsonPathMaxInt
+	maxJSONPathLen       = 4096
+	maxErrSnippet        = 128
 )
+
+func snippet(s string) string {
+	if len(s) <= maxErrSnippet {
+		return s
+	}
+	return s[:maxErrSnippet] + "..."
+}
 
 // Validate validates basic RFC 9535 JSONPath syntax: "$" root
 // identifier followed by zero or more child/descendant member, wildcard,
@@ -23,12 +32,15 @@ func Validate(expr string) error {
 	if expr == "" {
 		return errors.New("jsonpath: must not be empty")
 	}
+	if len(expr) > maxJSONPathLen {
+		return fmt.Errorf("jsonpath: expression length %d exceeds maximum %d", len(expr), maxJSONPathLen)
+	}
 	if !utf8.ValidString(expr) {
 		return errors.New("jsonpath: invalid UTF-8")
 	}
 	p := jsonPathParser{s: expr}
 	if err := p.parseQuery(); err != nil {
-		return fmt.Errorf("invalid jsonpath %q: %w", expr, err)
+		return fmt.Errorf("invalid jsonpath %q: %w", snippet(expr), err)
 	}
 	return nil
 }
@@ -389,6 +401,12 @@ func (p *jsonPathParser) parseFilterSelector() error {
 			}
 			p.pos++
 		default:
+			if c < 0x20 || c == 0x7f {
+				return fmt.Errorf("invalid control character 0x%02x in filter selector", c)
+			}
+			if c == ';' {
+				return errors.New("invalid character ';' in filter selector")
+			}
 			p.pos++
 		}
 	}

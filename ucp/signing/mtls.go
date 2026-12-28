@@ -1,6 +1,7 @@
 package signing
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -92,14 +93,25 @@ func NewMTLSTransport(cfg MTLSConfig) (*http.Transport, error) {
 		ServerName:           cfg.ServerName,
 		MinVersion:           minVer,
 	}
+	tr := &http.Transport{
+		DialContext:           dialer.DialContext,
+		TLSClientConfig:       tlsCfg,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
 	if cfg.RootCAsProvider != nil {
 		provider := cfg.RootCAsProvider
 		fallbackServerName := cfg.ServerName
 		// Standard crypto/tls pattern for dynamic RootCAs rotation: disable static
-		// verification so VerifyConnection performs full X.509 chain and hostname
+		// verification so VerifyConnection performs full X.509 chain and hostname/IP
 		// verification against the freshly loaded CA pool on every handshake.
-		tlsCfg.InsecureSkipVerify = true // #nosec G402 -- full X.509 chain & hostname verification performed in VerifyConnection via RootCAsProvider
-		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		tlsCfg.InsecureSkipVerify = true // #nosec G402 -- full X.509 chain & hostname/IP verification performed in VerifyConnection via RootCAsProvider
+		verifyPeer := func(cs tls.ConnectionState, dialedHost string) error {
 			if len(cs.PeerCertificates) == 0 {
 				return errors.New("signing: peer presented no TLS certificates")
 			}
@@ -114,6 +126,12 @@ func NewMTLSTransport(cfg MTLSConfig) (*http.Transport, error) {
 			if dnsName == "" {
 				dnsName = fallbackServerName
 			}
+			if dnsName == "" {
+				dnsName = dialedHost
+			}
+			if dnsName == "" {
+				return errors.New("signing: cannot verify peer certificate without server name or target host")
+			}
 			intermediates := x509.NewCertPool()
 			for _, cert := range cs.PeerCertificates[1:] {
 				intermediates.AddCert(cert)
@@ -122,22 +140,46 @@ func NewMTLSTransport(cfg MTLSConfig) (*http.Transport, error) {
 				DNSName:       dnsName,
 				Intermediates: intermediates,
 				Roots:         pool,
+				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 			})
 			return err
 		}
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			return verifyPeer(cs, "")
+		}
+		// Wire DialTLSContext so IP-literal destinations (where RFC 6066 omits SNI)
+		// still undergo strict IP SAN verification against the dialed host.
+		// Call tr.DialContext dynamically so callers replacing tr.DialContext work.
+		tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialFn := tr.DialContext
+			if dialFn == nil {
+				dialFn = dialer.DialContext
+			}
+			conn, err := dialFn(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			dialedHost, _, splitErr := net.SplitHostPort(addr)
+			if splitErr != nil {
+				dialedHost = addr
+			}
+			connCfg := tlsCfg.Clone()
+			if connCfg.ServerName == "" && net.ParseIP(dialedHost) == nil {
+				connCfg.ServerName = dialedHost
+			}
+			connCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+				return verifyPeer(cs, dialedHost)
+			}
+			tlsConn := tls.Client(conn, connCfg)
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return tlsConn, nil
+		}
 	}
 
-	return &http.Transport{
-		DialContext:           dialer.DialContext,
-		TLSClientConfig:       tlsCfg,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
-		MaxIdleConnsPerHost:   32,
-		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	}, nil
+	return tr, nil
 }
 
 // MTLSServerOption configures [NewMTLSServerTLSConfig].
@@ -224,6 +266,26 @@ func NewMTLSServerTLSConfig(clientCAs *x509.CertPool, serverCert tls.Certificate
 					return nil, errors.New("signing: client CA provider returned nil pool")
 				}
 				cloned.ClientCAs = pool
+				// Re-verify resumed TLS sessions against the fresh CA pool so
+				// revoked client CAs cannot authenticate via session tickets.
+				cloned.VerifyConnection = func(cs tls.ConnectionState) error {
+					if !cs.DidResume {
+						return nil
+					}
+					if len(cs.PeerCertificates) == 0 {
+						return errors.New("signing: resumed TLS session missing client certificate")
+					}
+					intermediates := x509.NewCertPool()
+					for _, cert := range cs.PeerCertificates[1:] {
+						intermediates.AddCert(cert)
+					}
+					_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{
+						Intermediates: intermediates,
+						Roots:         pool,
+						KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+					})
+					return err
+				}
 			}
 			if certProvider != nil {
 				cert, err := certProvider(hello)

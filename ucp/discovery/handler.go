@@ -186,7 +186,7 @@ func collectStaticProfiles(primary *Profile, rest []*Profile) []*Profile {
 }
 
 func requestedVersion(r *http.Request) string {
-	if r == nil || r.URL == nil {
+	if r == nil || r.URL == nil || r.URL.RawQuery == "" {
 		return ""
 	}
 	return strings.TrimSpace(r.URL.Query().Get("version"))
@@ -209,9 +209,6 @@ func prepareProfile(prof *Profile, urlOpts URLValidationOptions, codecReg *schem
 		return preparedProfile{}, errors.New("discovery: nil profile")
 	}
 	cp := CloneProfile(prof)
-	if err := cp.Validate(); err != nil {
-		return preparedProfile{}, fmt.Errorf("discovery: invalid profile: %w", err)
-	}
 	if err := VerifyProfileAuthoritiesWithOptions(cp, urlOpts); err != nil {
 		return preparedProfile{}, fmt.Errorf("discovery: verifying profile authorities: %w", err)
 	}

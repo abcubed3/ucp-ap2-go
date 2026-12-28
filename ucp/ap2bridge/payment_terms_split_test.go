@@ -450,6 +450,7 @@ func TestWrapCheckoutServiceDepositAndNonCompletedLeaseRelease(t *testing.T) {
 	}
 
 	req := f.buildClosedCompletionForCheckout(t, created, "jti_cc_mw_dep", "jti_cp_mw_dep", 2000, nbf, exp)
+	req.PaymentData = nil
 	req.Instruments = []schema.PaymentInstrument{
 		{ID: "i1", HandlerID: "card", Type: "card", Token: "tok_a", Amount: &schema.Money{Amount: 1200, Currency: "USD"}, ScheduleID: "sched_dep_mw"},
 		{ID: "i2", HandlerID: "gpay", Type: payment.HandlerGooglePay, Token: "tok_b", Amount: &schema.Money{Amount: 800, Currency: "USD"}, ScheduleID: "sched_dep_mw"},

@@ -238,6 +238,9 @@ func ValidateEndpoint(ctx context.Context, baseURL string, opts ...ValidateOptio
 	}
 
 	httpClient := transport.BuildSafeHTTPClientWithOptions(cfg.httpClient, cfg.allowPrivateNetworks, cfg.allowInsecureLoopback)
+	if cfg.httpClient == nil {
+		defer httpClient.CloseIdleConnections()
+	}
 	rawBody, statusCode, fetchErr := fetchPublicWellKnown(ctx, httpClient, endpointURL.String(), cfg.timeout)
 	if fetchErr != nil {
 		report.add("well_known_public", SeverityFail, "failed to fetch /.well-known/ucp without authentication", fetchErr.Error())
@@ -274,12 +277,12 @@ func ValidateEndpoint(ctx context.Context, baseURL string, opts ...ValidateOptio
 	// Optional OAuth 2.0 RFC 8414 check when dev.ucp.common.identity_linking is declared.
 	cleanBase := strings.TrimSpace(baseURL)
 	if idEntries := profile.UCP.Capabilities[schema.CapabilityIdentityLinkingID]; len(idEntries) > 0 {
-		checkOAuthMetadataEndpoint(ctx, report, cleanBase, idEntries[0], cfg)
+		checkOAuthMetadataEndpoint(ctx, report, cleanBase, idEntries[0], cfg, httpClient)
 	}
 
 	// Optional live smoke check.
 	if cfg.smokeTest {
-		runLiveSmokeCheck(ctx, report, cleanBase, profile, cfg)
+		runLiveSmokeCheck(ctx, report, cleanBase, profile, cfg, httpClient)
 	}
 
 	return report, nil
@@ -513,7 +516,7 @@ func checkGooglePayHandlers(report *ValidationReport, profile *schema.Profile) {
 	}
 }
 
-func checkOAuthMetadataEndpoint(ctx context.Context, report *ValidationReport, baseURL string, entry schema.CapabilityEntry, cfg validateOptions) {
+func checkOAuthMetadataEndpoint(ctx context.Context, report *ValidationReport, baseURL string, entry schema.CapabilityEntry, cfg validateOptions, httpClient *http.Client) {
 	issuer := strings.TrimSpace(baseURL)
 	if idCfg, err := schema.ParseIdentityLinkingConfig(entry); err == nil && strings.TrimSpace(idCfg.AuthorizationServer) != "" {
 		issuer = strings.TrimSpace(idCfg.AuthorizationServer)
@@ -522,9 +525,7 @@ func checkOAuthMetadataEndpoint(ctx context.Context, report *ValidationReport, b
 		identity.WithAllowInsecureLoopback(cfg.allowInsecureLoopback),
 		identity.WithAllowPrivateNetworks(cfg.allowPrivateNetworks),
 		identity.WithRequestTimeout(cfg.timeout),
-	}
-	if cfg.httpClient != nil {
-		fetcherOpts = append(fetcherOpts, identity.WithHTTPClient(cfg.httpClient))
+		identity.WithHTTPClient(httpClient),
 	}
 	mf := identity.NewMetadataFetcher(fetcherOpts...)
 	meta, err := mf.Fetch(ctx, issuer)
@@ -535,15 +536,13 @@ func checkOAuthMetadataEndpoint(ctx context.Context, report *ValidationReport, b
 	report.add("oauth_metadata", SeverityPass, "OAuth 2.0 Authorization Server metadata is publicly accessible and valid", meta.Issuer)
 }
 
-func runLiveSmokeCheck(ctx context.Context, report *ValidationReport, baseURL string, profile *schema.Profile, cfg validateOptions) {
+func runLiveSmokeCheck(ctx context.Context, report *ValidationReport, baseURL string, profile *schema.Profile, cfg validateOptions, httpClient *http.Client) {
 	if profile != nil && profile.UCP.Version == Version20260825 {
 		discOpts := []discovery.Option{
 			discovery.WithAllowInsecureLoopback(cfg.allowInsecureLoopback),
 			discovery.WithAllowPrivateNetworks(cfg.allowPrivateNetworks),
 			discovery.WithRequestTimeout(cfg.timeout),
-		}
-		if cfg.httpClient != nil {
-			discOpts = append(discOpts, discovery.WithHTTPClient(cfg.httpClient))
+			discovery.WithHTTPClient(httpClient),
 		}
 		if err := ucpcheck.RunLiveSmoke(ctx, baseURL, discOpts...); err != nil {
 			report.add("live_smoke", SeverityFail, "live discovery and transport binding smoke check failed", err.Error())
@@ -562,7 +561,6 @@ func runLiveSmokeCheck(ctx context.Context, report *ValidationReport, baseURL st
 		return
 	}
 
-	httpClient := transport.BuildSafeHTTPClientWithOptions(cfg.httpClient, cfg.allowPrivateNetworks, cfg.allowInsecureLoopback)
 	var (
 		probed   []string
 		probeErr []string
@@ -651,7 +649,7 @@ func probeSmokeEndpoint(ctx context.Context, client *http.Client, method, target
 
 	resp, err := client.Do(req) // #nosec G107,G704 -- URL validated via discovery bindings and client hardened by BuildSafeHTTPClientWithOptions
 	if err != nil {
-		return 0, sanitizeHTTPClientError(err)
+		return 0, sanitizeHTTPClientError(err, "")
 	}
 	defer func() {
 		_, _ = io.CopyN(io.Discard, resp.Body, 4096)

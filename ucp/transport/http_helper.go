@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -99,6 +100,21 @@ func BuildSafeHTTPClient(customClient *http.Client, allowPrivate bool) *http.Cli
 	return BuildSafeHTTPClientWithOptions(customClient, allowPrivate, false)
 }
 
+var defaultTransportDialContextPtr = func() uintptr {
+	tr, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || tr.DialContext == nil {
+		return 0
+	}
+	return reflect.ValueOf(tr.DialContext).Pointer()
+}()
+
+func isDefaultTransportDialContext(fn func(context.Context, string, string) (net.Conn, error)) bool {
+	if fn == nil {
+		return true
+	}
+	return defaultTransportDialContextPtr != 0 && reflect.ValueOf(fn).Pointer() == defaultTransportDialContextPtr
+}
+
 // BuildSafeHTTPClientWithOptions clones customClient (or creates a default
 // client) and enforces redirect blocking and SSRF dial controls. When
 // allowLoopback is true and allowPrivate is false, loopback IPs (127.0.0.1, ::1)
@@ -121,8 +137,8 @@ func BuildSafeHTTPClientWithOptions(customClient *http.Client, allowPrivate, all
 	defaultTransport := &http.Transport{
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
-		MaxIdleConnsPerHost:   32,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   128,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second,
@@ -136,11 +152,11 @@ func BuildSafeHTTPClientWithOptions(customClient *http.Client, allowPrivate, all
 			case nil:
 				cloned.Transport = defaultTransport
 			case *http.Transport:
-				if tr.DialContext == nil && tr.Dial == nil { //nolint:staticcheck // checking legacy Dial field for SSRF safety
+				if tr == http.DefaultTransport || (isDefaultTransportDialContext(tr.DialContext) && tr.Dial == nil) { //nolint:staticcheck // checking legacy Dial field for SSRF safety
 					trClone := tr.Clone()
 					trClone.DialContext = dialer.DialContext
 					if trClone.MaxIdleConnsPerHost == 0 {
-						trClone.MaxIdleConnsPerHost = 32
+						trClone.MaxIdleConnsPerHost = 128
 					}
 					if trClone.ResponseHeaderTimeout == 0 {
 						trClone.ResponseHeaderTimeout = 10 * time.Second
@@ -179,6 +195,73 @@ func IsRetryableStatus(statusCode int) bool {
 	default:
 		return false
 	}
+}
+
+const (
+	maxResourceIDLen     = 256
+	maxIdempotencyKeyLen = 256
+	maxSignatureKeyIDLen = 256
+)
+
+// ValidateResourceID rejects empty, oversized, path-traversal, percent-encoded,
+// query/fragment, whitespace, or control-character resource identifiers.
+func ValidateResourceID(id string) error {
+	if id == "" {
+		return fmt.Errorf("%w: resource id must not be empty", ErrInvalidRequest)
+	}
+	if len(id) > maxResourceIDLen {
+		return fmt.Errorf("%w: resource id exceeds %d bytes", ErrInvalidRequest, maxResourceIDLen)
+	}
+	if id == "." || id == ".." || strings.Contains(id, "..") {
+		return fmt.Errorf("%w: resource id must not contain path traversal", ErrInvalidRequest)
+	}
+	for i := range len(id) {
+		c := id[i]
+		if c <= 0x20 || c >= 0x7f {
+			return fmt.Errorf("%w: resource id contains disallowed control or whitespace character", ErrInvalidRequest)
+		}
+		switch c {
+		case '/', '\\', '%', '?', '#':
+			return fmt.Errorf("%w: resource id contains disallowed character %q", ErrInvalidRequest, c)
+		}
+	}
+	return nil
+}
+
+// ValidateIdempotencyKey validates an optional Idempotency-Key header value.
+// Empty keys are permitted; non-empty keys must be bounded printable ASCII
+// without whitespace or control characters.
+func ValidateIdempotencyKey(key string) error {
+	if key == "" {
+		return nil
+	}
+	if len(key) > maxIdempotencyKeyLen {
+		return fmt.Errorf("%w: idempotency key exceeds %d bytes", ErrInvalidRequest, maxIdempotencyKeyLen)
+	}
+	for i := range len(key) {
+		c := key[i]
+		if c <= 0x20 || c >= 0x7f {
+			return fmt.Errorf("%w: idempotency key contains disallowed control or whitespace character", ErrInvalidRequest)
+		}
+	}
+	return nil
+}
+
+// ReadLimitedWithHint reads up to limit+1 bytes from r, pre-sizing the buffer
+// from contentLength when it is positive and bounded by limit.
+func ReadLimitedWithHint(r io.Reader, limit, contentLength int64) ([]byte, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("%w: invalid read limit", ErrInvalidRequest)
+	}
+	var buf bytes.Buffer
+	if contentLength > 0 {
+		buf.Grow(int(min(contentLength, limit)))
+	}
+	lr := io.LimitReader(r, limit+1)
+	if _, err := buf.ReadFrom(lr); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // GenerateIdempotencyKey returns a cryptographically random hex token.
@@ -425,7 +508,7 @@ func doHTTPRequestLoop(
 
 		RecordResponseMeta(spanCtx, resp.StatusCode, resp.Header)
 
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, cfg.MaxResponseBytes+1))
+		body, readErr := ReadLimitedWithHint(resp.Body, cfg.MaxResponseBytes, resp.ContentLength)
 		_ = resp.Body.Close()
 		if cancel != nil {
 			cancel()
@@ -493,8 +576,10 @@ func ParseRetryAfter(header string, now time.Time) (time.Duration, bool) {
 		if secs <= 0 {
 			return 0, false
 		}
-		d := min(time.Duration(secs)*time.Second, maxRetryAfter)
-		return d, true
+		if secs >= int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter, true
+		}
+		return time.Duration(secs) * time.Second, true
 	}
 	if t, err := http.ParseTime(header); err == nil {
 		d := t.Sub(now)
@@ -823,17 +908,23 @@ func WriteJSONError(w http.ResponseWriter, err error) {
 		code = "invalid_request"
 	}
 	var stErr *StatusError
-	if errors.As(err, &stErr) && stErr.Code != "" {
+	isStatusErr := errors.As(err, &stErr)
+	if isStatusErr && stErr.Code != "" {
 		code = stErr.Code
+	}
+	msg := SanitizeMessage(err.Error())
+	if status == http.StatusInternalServerError && !isStatusErr {
+		msg = "internal server error"
 	}
 	body, _ := json.Marshal(struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	}{
 		Code:    code,
-		Message: SanitizeMessage(err.Error()),
+		Message: msg,
 	})
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }
@@ -897,7 +988,7 @@ func VerifyInboundHTTPRequestWithTelemetry(r *http.Request, verifyOpts *signing.
 		if verifyOpts != nil {
 			labelFilter = verifyOpts.Label
 		}
-		keyID := extractSignatureKeyID(r.Header, labelFilter, err)
+		keyID := capSignatureKeyID(extractSignatureKeyID(r.Header, labelFilter, err))
 		telemetry.RecordSignatureReject(r.Context(), hook, telemetry.SignatureRejectEvent{
 			Transport:  string(transportKind),
 			Operation:  op,
@@ -907,6 +998,17 @@ func VerifyInboundHTTPRequestWithTelemetry(r *http.Request, verifyOpts *signing.
 		})
 	}
 	return res, err
+}
+
+func capSignatureKeyID(id string) string {
+	if id == "" {
+		return ""
+	}
+	id = SanitizeMessage(id)
+	if len(id) > maxSignatureKeyIDLen {
+		return id[:maxSignatureKeyIDLen]
+	}
+	return id
 }
 
 func extractSignatureKeyID(h http.Header, labelFilter string, verifyErr error) string {

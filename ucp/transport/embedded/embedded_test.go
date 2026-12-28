@@ -999,17 +999,18 @@ func TestHostRouter3DS2InstrumentsCheckoutUpdateFatalErrorAndConcurrency(t *test
 		t.Fatalf("update after fatal error err = %v, want ErrInvalidLifecycleState", err)
 	}
 
-	// Concurrent multi-session safety under -race.
+	// Concurrent multi-session safety under -race (on a non-descriptor-pinned router).
+	concRouter := embedded.NewHostRouter(embedded.Handlers{}, embedded.WithAllowedOrigins("https://merchant.example"))
 	var wg sync.WaitGroup
 	for i := range 16 {
 		wg.Go(func() {
 			sid := "conc_" + string(rune('a'+i))
 			r1, _ := embedded.EncodeRequest(1, embedded.MethodReady, embedded.ReadyParams{SessionID: sid, CheckoutID: sid})
 			r2, _ := embedded.EncodeRequest(2, embedded.MethodStart, embedded.StartParams{SessionID: sid, CheckoutID: sid})
-			if _, dErr := router.Dispatch(ctx, "https://merchant.example", r1); dErr != nil {
+			if _, dErr := concRouter.Dispatch(ctx, "https://merchant.example", r1); dErr != nil {
 				t.Errorf("concurrent ready(%s): %v", sid, dErr)
 			}
-			if _, dErr := router.Dispatch(ctx, "https://merchant.example", r2); dErr != nil {
+			if _, dErr := concRouter.Dispatch(ctx, "https://merchant.example", r2); dErr != nil {
 				t.Errorf("concurrent start(%s): %v", sid, dErr)
 			}
 		})

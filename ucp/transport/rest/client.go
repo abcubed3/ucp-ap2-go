@@ -295,6 +295,9 @@ func (c *Client) GetProduct(ctx context.Context, req *schema.GetProductRequest) 
 	if req == nil || req.ID == "" {
 		return nil, fmt.Errorf("%w: product id is required", transport.ErrInvalidRequest)
 	}
+	if err := transport.ValidateResourceID(req.ID); err != nil {
+		return nil, err
+	}
 	if err := req.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 	}
@@ -333,8 +336,8 @@ func (c *Client) GetProduct(ctx context.Context, req *schema.GetProductRequest) 
 
 // LookupCatalogItem fetches a single catalog item via GET /catalog/items/{id}.
 func (c *Client) LookupCatalogItem(ctx context.Context, id string) (*schema.CatalogItem, error) {
-	if id == "" {
-		return nil, fmt.Errorf("%w: catalog item id is required", transport.ErrInvalidRequest)
+	if err := transport.ValidateResourceID(id); err != nil {
+		return nil, err
 	}
 	return doJSON[schema.CatalogItem](ctx, c, http.MethodGet, "/catalog/items/"+url.PathEscape(id), transport.OpLookupCatalogItem, nil, false)
 }
@@ -388,8 +391,8 @@ func (c *Client) SearchLocations(ctx context.Context, req *schema.LocationSearch
 
 // LookupLocation fetches a single location via GET /locations/{id}.
 func (c *Client) LookupLocation(ctx context.Context, id string) (*schema.Location, error) {
-	if id == "" {
-		return nil, fmt.Errorf("%w: location id is required", transport.ErrInvalidRequest)
+	if err := transport.ValidateResourceID(id); err != nil {
+		return nil, err
 	}
 	return doJSON[schema.Location](ctx, c, http.MethodGet, "/locations/"+url.PathEscape(id), transport.OpLookupLocation, nil, false)
 }
@@ -426,24 +429,27 @@ func (c *Client) CreateCart(ctx context.Context, req *schema.CreateCartRequest) 
 
 // GetCart retrieves a shopping cart via GET /carts/{id}.
 func (c *Client) GetCart(ctx context.Context, id string) (*schema.Cart, error) {
-	if id == "" {
-		return nil, fmt.Errorf("%w: cart id is required", transport.ErrInvalidRequest)
+	if err := transport.ValidateResourceID(id); err != nil {
+		return nil, err
 	}
 	return doJSON[schema.Cart](ctx, c, http.MethodGet, "/carts/"+url.PathEscape(id), transport.OpGetCart, nil, false)
 }
 
 // UpdateCart updates a shopping cart via PUT /carts/{id}.
 func (c *Client) UpdateCart(ctx context.Context, id string, req *schema.UpdateCartRequest) (*schema.Cart, error) {
-	if id == "" || req == nil {
-		return nil, fmt.Errorf("%w: cart id and request are required", transport.ErrInvalidRequest)
+	if req == nil {
+		return nil, fmt.Errorf("%w: cart request is required", transport.ErrInvalidRequest)
+	}
+	if err := transport.ValidateResourceID(id); err != nil {
+		return nil, err
 	}
 	return doJSON[schema.Cart](ctx, c, http.MethodPut, "/carts/"+url.PathEscape(id), transport.OpUpdateCart, req, true)
 }
 
 // CancelCart cancels a shopping cart via POST /carts/{id}/cancel.
 func (c *Client) CancelCart(ctx context.Context, id string) (*schema.Cart, error) {
-	if id == "" {
-		return nil, fmt.Errorf("%w: cart id is required", transport.ErrInvalidRequest)
+	if err := transport.ValidateResourceID(id); err != nil {
+		return nil, err
 	}
 	return doJSON[schema.Cart](ctx, c, http.MethodPost, "/carts/"+url.PathEscape(id)+"/cancel", transport.OpCancelCart, nil, true)
 }
@@ -458,24 +464,27 @@ func (c *Client) CreateCheckout(ctx context.Context, req *schema.CreateCheckoutR
 
 // GetCheckout retrieves a checkout session via GET /checkout-sessions/{id}.
 func (c *Client) GetCheckout(ctx context.Context, id string) (*schema.Checkout, error) {
-	if id == "" {
-		return nil, fmt.Errorf("%w: checkout id is required", transport.ErrInvalidRequest)
+	if err := transport.ValidateResourceID(id); err != nil {
+		return nil, err
 	}
 	return c.doCheckout(ctx, http.MethodGet, "/checkout-sessions/"+url.PathEscape(id), transport.OpGetCheckout, nil, false)
 }
 
 // UpdateCheckout updates a checkout session via PUT /checkout-sessions/{id}.
 func (c *Client) UpdateCheckout(ctx context.Context, id string, req *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
-	if id == "" || req == nil {
-		return nil, fmt.Errorf("%w: checkout id and request are required", transport.ErrInvalidRequest)
+	if req == nil {
+		return nil, fmt.Errorf("%w: checkout request is required", transport.ErrInvalidRequest)
+	}
+	if err := transport.ValidateResourceID(id); err != nil {
+		return nil, err
 	}
 	return c.doCheckout(ctx, http.MethodPut, "/checkout-sessions/"+url.PathEscape(id), transport.OpUpdateCheckout, req, true)
 }
 
 // CompleteCheckout completes a checkout session via POST /checkout-sessions/{id}/complete.
 func (c *Client) CompleteCheckout(ctx context.Context, id string, req *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
-	if id == "" {
-		return nil, fmt.Errorf("%w: checkout id is required", transport.ErrInvalidRequest)
+	if err := transport.ValidateResourceID(id); err != nil {
+		return nil, err
 	}
 	if req == nil {
 		req = &schema.CompleteCheckoutRequest{}
@@ -485,24 +494,27 @@ func (c *Client) CompleteCheckout(ctx context.Context, id string, req *schema.Co
 
 // CancelCheckout cancels a checkout session via POST /checkout-sessions/{id}/cancel.
 func (c *Client) CancelCheckout(ctx context.Context, id string) (*schema.Checkout, error) {
-	if id == "" {
-		return nil, fmt.Errorf("%w: checkout id is required", transport.ErrInvalidRequest)
+	if err := transport.ValidateResourceID(id); err != nil {
+		return nil, err
 	}
 	return c.doCheckout(ctx, http.MethodPost, "/checkout-sessions/"+url.PathEscape(id)+"/cancel", transport.OpCancelCheckout, nil, true)
 }
 
 // GetOrder retrieves an order via GET /orders/{id}.
 func (c *Client) GetOrder(ctx context.Context, id string) (*schema.Order, error) {
-	if id == "" {
-		return nil, fmt.Errorf("%w: order id is required", transport.ErrInvalidRequest)
+	if err := transport.ValidateResourceID(id); err != nil {
+		return nil, err
 	}
 	return doJSON[schema.Order](ctx, c, http.MethodGet, "/orders/"+url.PathEscape(id), transport.OpGetOrder, nil, false)
 }
 
 // UpdateOrder updates an order via PUT /orders/{id}.
 func (c *Client) UpdateOrder(ctx context.Context, id string, req *schema.Order) (*schema.Order, error) {
-	if id == "" || req == nil {
-		return nil, fmt.Errorf("%w: order id and request are required", transport.ErrInvalidRequest)
+	if req == nil {
+		return nil, fmt.Errorf("%w: order request is required", transport.ErrInvalidRequest)
+	}
+	if err := transport.ValidateResourceID(id); err != nil {
+		return nil, err
 	}
 	body := req
 	if body.ID == "" {
@@ -515,8 +527,8 @@ func (c *Client) UpdateOrder(ctx context.Context, id string, req *schema.Order) 
 
 // CancelOrder cancels an order via POST /orders/{id}/cancel.
 func (c *Client) CancelOrder(ctx context.Context, id string) (*schema.Order, error) {
-	if id == "" {
-		return nil, fmt.Errorf("%w: order id is required", transport.ErrInvalidRequest)
+	if err := transport.ValidateResourceID(id); err != nil {
+		return nil, err
 	}
 	return doJSON[schema.Order](ctx, c, http.MethodPost, "/orders/"+url.PathEscape(id)+"/cancel", transport.OpCancelOrder, nil, true)
 }

@@ -298,6 +298,10 @@ func ParseRequest(r *http.Request) (*PermalinkIntent, error) {
 // into a [*PermalinkIntent] under opts. Caller-supplied redirect_url query
 // parameters are never honored as redirect destinations.
 func ParseRequestWithOptions(r *http.Request, opts ...Option) (*PermalinkIntent, error) {
+	return parseRequestWithConfig(r, applyOptions(opts))
+}
+
+func parseRequestWithConfig(r *http.Request, o options) (*PermalinkIntent, error) {
 	if r == nil || r.URL == nil {
 		return nil, fmt.Errorf("%w: nil HTTP request", ErrInvalidIntent)
 	}
@@ -305,7 +309,6 @@ func ParseRequestWithOptions(r *http.Request, opts ...Option) (*PermalinkIntent,
 		return nil, fmt.Errorf("%w: got %s", ErrMethodNotAllowed, r.Method)
 	}
 
-	o := applyOptions(opts)
 	q := r.URL.Query()
 	intent := &PermalinkIntent{}
 
@@ -340,13 +343,15 @@ func ParseRequestWithOptions(r *http.Request, opts ...Option) (*PermalinkIntent,
 		intent.LocationID = locID
 	}
 
-	utmCount := 0
-	for _, key := range slices.Sorted(maps.Keys(q)) {
-		if !strings.HasPrefix(key, "utm_") {
-			continue
+	var utmKeys []string
+	for key := range q {
+		if strings.HasPrefix(key, "utm_") {
+			utmKeys = append(utmKeys, key)
 		}
-		utmCount++
-		if utmCount > maxUTMParams {
+	}
+	slices.Sort(utmKeys)
+	for i, key := range utmKeys {
+		if i >= maxUTMParams {
 			return nil, fmt.Errorf("%w: too many UTM parameters", ErrInvalidIntent)
 		}
 		if !isValidUTMKey(key) {
@@ -357,7 +362,7 @@ func ParseRequestWithOptions(r *http.Request, opts ...Option) (*PermalinkIntent,
 			return nil, fmt.Errorf("%w: invalid value for %q", ErrInvalidIntent, key)
 		}
 		if intent.UTM == nil {
-			intent.UTM = make(map[string]string)
+			intent.UTM = make(map[string]string, len(utmKeys))
 		}
 		intent.UTM[key] = val
 	}
@@ -416,7 +421,7 @@ func NewRedirectHandler(
 			return
 		}
 
-		intent, err := ParseRequestWithOptions(r, opts...)
+		intent, err := parseRequestWithConfig(r, cfg)
 		if err != nil {
 			http.Error(w, transport.SanitizeMessage(err.Error()), http.StatusBadRequest)
 			return
@@ -518,7 +523,7 @@ func validatePermalinkURL(raw string, cfg options) (*url.URL, error) {
 			if (!cfg.allowInsecureLoopback || !unmapped.IsLoopback()) && discovery.IsBlockedAddr(unmapped) {
 				return nil, fmt.Errorf("%w: blocked target IP %s", discovery.ErrSSRFBlocked, unmapped)
 			}
-		} else if host == "localhost" && !cfg.allowInsecureLoopback {
+		} else if (host == "localhost" || strings.HasSuffix(host, ".localhost")) && !cfg.allowInsecureLoopback {
 			return nil, fmt.Errorf("%w: localhost target blocked without WithAllowInsecureLoopback(true)", discovery.ErrSSRFBlocked)
 		}
 	}

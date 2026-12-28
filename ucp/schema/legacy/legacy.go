@@ -359,7 +359,13 @@ func downconvertPayload(version string, canonicalRaw []byte) ([]byte, error) {
 	if version == Version20260111 {
 		if rawKeys, hasKeys := top["keys"]; hasKeys && isNonNull(rawKeys) {
 			if _, hasSigningKeys := top["signing_keys"]; !hasSigningKeys {
-				updates["signing_keys"] = rawKeys
+				sigKeys, err := filterSigningKeys(rawKeys)
+				if err != nil {
+					return nil, fmt.Errorf("legacy(%s): filtering signing_keys: %w", version, err)
+				}
+				if len(sigKeys) > 0 {
+					updates["signing_keys"] = sigKeys
+				}
 				deletes["keys"] = struct{}{}
 			}
 		}
@@ -557,7 +563,7 @@ func normalizeExtends(raw json.RawMessage) (json.RawMessage, bool, error) {
 	if trimmed[0] == '[' {
 		var arr []string
 		if err := json.Unmarshal(trimmed, &arr); err != nil {
-			return raw, false, nil
+			return nil, false, err
 		}
 		changed := false
 		for i := range arr {
@@ -648,8 +654,7 @@ func normalizePaymentHandlers(raw json.RawMessage) (json.RawMessage, bool, error
 			for _, elem := range entries {
 				itemObj, err := schema.ParseTopLevelEnvelope(elem)
 				if err != nil {
-					out[lowerK] = append(out[lowerK], elem)
-					continue
+					return nil, false, err
 				}
 				itemUpdates := make(map[string]json.RawMessage)
 				itemDeletes := make(map[string]struct{})
@@ -1311,18 +1316,25 @@ func downconvertLineItems20260111(raw json.RawMessage) (json.RawMessage, bool, e
 			out[i] = el
 			continue
 		}
-		updates := make(map[string]json.RawMessage, 4)
-		if v, ok := itemObj["id"]; ok && isNonNull(v) {
-			updates["item_id"] = v
-		}
-		if v, ok := itemObj["title"]; ok && isNonNull(v) {
-			updates["title"] = v
-		}
-		if v, ok := itemObj["price"]; ok && isNonNull(v) {
-			updates["unit_price"] = v
-		}
-		if v, ok := itemObj["image_url"]; ok && isNonNull(v) {
-			updates["image_url"] = v
+		updates := make(map[string]json.RawMessage, len(itemObj)+4)
+		for k, v := range itemObj {
+			if !isNonNull(v) {
+				continue
+			}
+			switch k {
+			case "id":
+				updates["item_id"] = v
+			case "title":
+				updates["title"] = v
+			case "price":
+				updates["unit_price"] = v
+			case "image_url":
+				updates["image_url"] = v
+			default:
+				if _, exists := obj[k]; !exists {
+					updates[k] = v
+				}
+			}
 		}
 		edited, err := applyTopLevelEdits(el, updates, map[string]struct{}{"item": {}})
 		if err != nil {
@@ -1340,77 +1352,13 @@ func downconvertLineItems20260111(raw json.RawMessage) (json.RawMessage, bool, e
 
 func applyTopLevelEdits(raw []byte, updates map[string]json.RawMessage, deletes map[string]struct{}) ([]byte, error) {
 	if len(deletes) == 0 {
-		if len(updates) == 0 {
-			return slices.Clone(raw), nil
-		}
 		return schema.SpliceTopLevelFields(raw, updates)
 	}
-
-	// Preserve existing key order and untouched raw byte formatting while
-	// removing deleted keys and applying updates.
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, err
+	removals := make([]string, 0, len(deletes))
+	for k := range deletes {
+		removals = append(removals, k)
 	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return nil, errors.New("legacy: expected top-level JSON object")
-	}
-
-	type kv struct {
-		key string
-		val json.RawMessage
-	}
-	var ordered []kv
-	seen := make(map[string]struct{})
-	for dec.More() {
-		ktok, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		k, ok := ktok.(string)
-		if !ok {
-			return nil, errors.New("legacy: expected string object key")
-		}
-		var v json.RawMessage
-		if err := dec.Decode(&v); err != nil {
-			return nil, err
-		}
-		if _, del := deletes[k]; del {
-			continue
-		}
-		if upd, hasUpd := updates[k]; hasUpd {
-			v = upd
-		}
-		seen[k] = struct{}{}
-		ordered = append(ordered, kv{key: k, val: v})
-	}
-	for _, k := range slices.Sorted(maps.Keys(updates)) {
-		if _, already := seen[k]; already {
-			continue
-		}
-		if _, del := deletes[k]; del {
-			continue
-		}
-		ordered = append(ordered, kv{key: k, val: updates[k]})
-	}
-
-	var buf bytes.Buffer
-	buf.WriteByte('{')
-	for i, item := range ordered {
-		if i > 0 {
-			buf.WriteByte(',')
-		}
-		kb, err := json.Marshal(item.key)
-		if err != nil {
-			return nil, err
-		}
-		buf.Write(kb)
-		buf.WriteByte(':')
-		buf.Write(bytes.TrimSpace(item.val))
-	}
-	buf.WriteByte('}')
-	return buf.Bytes(), nil
+	return schema.SpliceTopLevelFields(raw, updates, removals...)
 }
 
 func marshalSortedRawMap(m map[string]json.RawMessage) (json.RawMessage, error) {
@@ -1485,29 +1433,42 @@ func mergeSigningKeysIntoKeys(rawKeys, rawSigningKeys json.RawMessage) (json.Raw
 	if err := json.Unmarshal(bytes.TrimSpace(rawSigningKeys), &sigKeys); err != nil {
 		return nil, false, err
 	}
-	seenKids := make(map[string]struct{}, len(keys))
+	type kidUse struct {
+		kid string
+		use string
+	}
+	seenKids := make(map[kidUse]struct{}, len(keys))
 	seenRaw := make(map[string]struct{}, len(keys))
 	for _, k := range keys {
 		trimmed := string(bytes.TrimSpace(k))
 		seenRaw[trimmed] = struct{}{}
 		if obj, err := schema.ParseTopLevelEnvelope(k); err == nil {
 			if kid := decodeJSONString(obj["kid"]); kid != "" {
-				seenKids[kid] = struct{}{}
+				use := decodeJSONString(obj["use"])
+				if use == "" {
+					use = "sig"
+				}
+				seenKids[kidUse{kid: kid, use: use}] = struct{}{}
 			}
 		}
 	}
 	merged := false
 	for _, sk := range sigKeys {
 		trimmed := string(bytes.TrimSpace(sk))
-		var kid string
+		var kid, use string
 		if obj, err := schema.ParseTopLevelEnvelope(sk); err == nil {
 			kid = decodeJSONString(obj["kid"])
+			use = decodeJSONString(obj["use"])
+		}
+		if use == "" {
+			use = "sig"
 		}
 		if kid != "" {
-			if _, exists := seenKids[kid]; exists {
+			key := kidUse{kid: kid, use: use}
+			if _, exists := seenKids[key]; exists {
 				continue
 			}
-			seenKids[kid] = struct{}{}
+			seenKids[key] = struct{}{}
 		} else {
 			if _, exists := seenRaw[trimmed]; exists {
 				continue

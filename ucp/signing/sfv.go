@@ -278,7 +278,10 @@ func parseDictionary(input string, allowDuplicates bool) (Dictionary, error) {
 
 	var members []SFVMember
 	byKey := make(map[string]SFVMember)
-	idxByKey := make(map[string]int)
+	var idxByKey map[string]int
+	if allowDuplicates {
+		idxByKey = make(map[string]int)
+	}
 
 	for {
 		key, err := p.parseKey()
@@ -318,14 +321,19 @@ func parseDictionary(input string, allowDuplicates bool) (Dictionary, error) {
 			mem.Params = params
 		}
 
-		if prevIdx, dup := idxByKey[key]; dup {
-			if !allowDuplicates {
+		if allowDuplicates {
+			if prevIdx, dup := idxByKey[key]; dup {
+				members[prevIdx] = mem
+				byKey[key] = mem
+			} else {
+				idxByKey[key] = len(members)
+				members = append(members, mem)
+				byKey[key] = mem
+			}
+		} else {
+			if _, dup := byKey[key]; dup {
 				return Dictionary{}, fmt.Errorf("%w: duplicate dictionary key %q", ErrMalformedSFV, key)
 			}
-			members[prevIdx] = mem
-			byKey[key] = mem
-		} else {
-			idxByKey[key] = len(members)
 			members = append(members, mem)
 			byKey[key] = mem
 		}
@@ -558,14 +566,25 @@ func (p *sfvParser) parseBareItem() (SFVItem, error) {
 
 func (p *sfvParser) parseString() (string, error) {
 	p.pos++ // skip opening '"'
+	start := p.pos
 	var out strings.Builder
+	escaped := false
 	for !p.eof() {
 		c := p.peek()
 		if c == '"' {
+			end := p.pos
 			p.pos++
+			if !escaped {
+				return p.s[start:end], nil
+			}
 			return out.String(), nil
 		}
 		if c == '\\' {
+			if !escaped {
+				out.Grow(len(p.s) - start)
+				out.WriteString(p.s[start:p.pos])
+				escaped = true
+			}
 			p.pos++
 			if p.eof() {
 				return "", fmt.Errorf("%w: dangling escape in string", ErrMalformedSFV)
@@ -581,7 +600,9 @@ func (p *sfvParser) parseString() (string, error) {
 		if c < 0x20 || c > 0x7e {
 			return "", fmt.Errorf("%w: invalid char 0x%02x in string", ErrMalformedSFV, c)
 		}
-		out.WriteByte(c)
+		if escaped {
+			out.WriteByte(c)
+		}
 		p.pos++
 	}
 	return "", fmt.Errorf("%w: unterminated string", ErrMalformedSFV)

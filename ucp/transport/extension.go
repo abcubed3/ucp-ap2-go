@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"net/url"
 	"slices"
 	"strconv"
@@ -312,15 +311,33 @@ func cloneAnyMap(m map[string]any) map[string]any {
 	if len(m) == 0 {
 		return nil
 	}
-	raw, err := json.Marshal(m)
-	if err != nil {
-		return maps.Clone(m)
-	}
-	var cp map[string]any
-	if err := json.Unmarshal(raw, &cp); err != nil {
-		return maps.Clone(m)
+	cp := make(map[string]any, len(m))
+	for k, v := range m {
+		cp[k] = cloneAnyValue(v)
 	}
 	return cp
+}
+
+func cloneAnyValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return cloneAnyMap(tv)
+	case []any:
+		if tv == nil {
+			return nil
+		}
+		cp := make([]any, len(tv))
+		for i, elem := range tv {
+			cp[i] = cloneAnyValue(elem)
+		}
+		return cp
+	case json.RawMessage:
+		return slices.Clone(tv)
+	case []byte:
+		return slices.Clone(tv)
+	default:
+		return v
+	}
 }
 
 // TransportAdapter connects a discovered [schema.ServiceBinding] to a UCP [CommerceClient].

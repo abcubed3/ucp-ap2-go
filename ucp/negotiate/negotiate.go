@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -324,10 +325,29 @@ func IntersectMultiContext(ctx context.Context, serverProfiles []*discovery.Prof
 	}
 
 	targetVersion := cmp.Or(cfg.requestedVersion, agent.UCP.Version)
-	if targetVersion == "" {
+	if targetVersion == "" || agent.UCP.Version == "" {
 		err := fmt.Errorf("%w: server=%v agent=%q requested=%q", ErrVersionMismatch, versions, agent.UCP.Version, cfg.requestedVersion)
 		ev.Err = err
 		return nil, err
+	}
+	if cfg.requestedVersion != "" && cfg.requestedVersion != agent.UCP.Version {
+		agentSupportsTarget := false
+		for _, entries := range agent.UCP.Capabilities {
+			for _, c := range entries {
+				if c.Version == targetVersion {
+					agentSupportsTarget = true
+					break
+				}
+			}
+			if agentSupportsTarget {
+				break
+			}
+		}
+		if !agentSupportsTarget {
+			err := fmt.Errorf("%w: agent version %q does not declare capabilities for requested version %q", ErrVersionMismatch, agent.UCP.Version, targetVersion)
+			ev.Err = err
+			return nil, err
+		}
 	}
 
 	var selected *discovery.Profile
@@ -370,15 +390,30 @@ func intersectProfiles(merchant, agent *discovery.Profile, cfg config, ev *telem
 	}
 
 	agentMap := make(map[CapabilityKey]discovery.CapabilityEntry, len(agent.UCP.Capabilities))
-	for name, entries := range agent.UCP.Capabilities {
+	for rawName, entries := range agent.UCP.Capabilities {
+		name := strings.ToLower(strings.TrimSpace(rawName))
+		if name == "" {
+			continue
+		}
 		for _, ac := range entries {
+			if ac.Version == "" {
+				continue
+			}
 			agentMap[CapabilityKey{Name: name, Version: ac.Version}] = ac
 		}
 	}
 
-	candidates := make(map[CapabilityKey]discovery.CapabilityEntry)
-	for name, entries := range merchant.UCP.Capabilities {
+	active := make(map[CapabilityKey]discovery.CapabilityEntry)
+	nameCount := make(map[string]int)
+	for rawName, entries := range merchant.UCP.Capabilities {
+		name := strings.ToLower(strings.TrimSpace(rawName))
+		if name == "" {
+			continue
+		}
 		for _, mc := range entries {
+			if mc.Version == "" {
+				continue
+			}
 			key := CapabilityKey{Name: name, Version: mc.Version}
 			ac, ok := agentMap[key]
 			if !ok {
@@ -391,28 +426,42 @@ func intersectProfiles(merchant, agent *discovery.Profile, cfg config, ev *telem
 				}
 				mc = intersected
 			}
-			candidates[key] = mc
+			if _, exists := active[key]; !exists {
+				nameCount[key.Name]++
+			}
+			active[key] = mc
 		}
 	}
 
-	// Prune any extension whose declared parents are not all active.
-	active := make(map[CapabilityKey]discovery.CapabilityEntry, len(candidates))
-	for k, v := range candidates {
-		active[k] = v
-	}
-	for {
-		changed := false
-		for key, c := range active {
-			for _, parent := range c.Extends {
-				if !hasActiveParent(active, parent, c.Version) {
-					delete(active, key)
-					changed = true
-					break
-				}
+	// O(V+E) reverse-adjacency worklist pruning for extensions with missing parents.
+	childrenByParent := make(map[string][]CapabilityKey)
+	var queue []CapabilityKey
+	for key, c := range active {
+		missing := false
+		for _, rawParent := range c.Extends {
+			parent := strings.ToLower(strings.TrimSpace(rawParent))
+			if parent == "" {
+				continue
+			}
+			childrenByParent[parent] = append(childrenByParent[parent], key)
+			if nameCount[parent] == 0 {
+				missing = true
 			}
 		}
-		if !changed {
-			break
+		if missing {
+			queue = append(queue, key)
+		}
+	}
+	for len(queue) > 0 {
+		key := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if _, exists := active[key]; !exists {
+			continue
+		}
+		delete(active, key)
+		nameCount[key.Name]--
+		if nameCount[key.Name] == 0 {
+			queue = append(queue, childrenByParent[key.Name]...)
 		}
 	}
 
@@ -428,8 +477,7 @@ func intersectProfiles(merchant, agent *discovery.Profile, cfg config, ev *telem
 	capMap := make(map[string]discovery.CapabilityEntry, len(activeKeys))
 	var rootCaps []string
 	var extCaps []string
-	seenRoot := make(map[string]struct{}, len(activeKeys))
-	seenExt := make(map[string]struct{}, len(activeKeys))
+	var lastRoot, lastExt string
 	for _, k := range activeKeys {
 		c := active[k]
 		c.Extends = slices.Clone(c.Extends)
@@ -441,19 +489,17 @@ func intersectProfiles(merchant, agent *discovery.Profile, cfg config, ev *telem
 			capMap[k.Name] = c
 		}
 		if len(c.Extends) == 0 {
-			if _, ok := seenRoot[k.Name]; !ok {
-				seenRoot[k.Name] = struct{}{}
+			if k.Name != lastRoot {
+				lastRoot = k.Name
 				rootCaps = append(rootCaps, k.Name)
 			}
 		} else {
-			if _, ok := seenExt[k.Name]; !ok {
-				seenExt[k.Name] = struct{}{}
+			if k.Name != lastExt {
+				lastExt = k.Name
 				extCaps = append(extCaps, k.Name)
 			}
 		}
 	}
-	slices.Sort(rootCaps)
-	slices.Sort(extCaps)
 
 	var activeServicesMap map[string][]discovery.ServiceBinding
 	var activeServices []string
@@ -511,28 +557,21 @@ func intersectProfiles(merchant, agent *discovery.Profile, cfg config, ev *telem
 	return session, nil
 }
 
-func hasActiveParent(active map[CapabilityKey]discovery.CapabilityEntry, parentName, childVersion string) bool {
-	if _, ok := active[CapabilityKey{Name: parentName, Version: childVersion}]; ok {
-		return true
-	}
-	for k := range active {
-		if k.Name == parentName {
-			return true
-		}
-	}
-	return false
-}
-
 func detectCycles(caps map[string][]discovery.CapabilityEntry) error {
 	graph := make(map[CapabilityKey][]string, len(caps))
 	byName := make(map[string][]CapabilityKey, len(caps))
 	var allKeys []CapabilityKey
-	for _, name := range slices.Sorted(maps.Keys(caps)) {
-		for _, c := range caps[name] {
+	for _, rawName := range slices.Sorted(maps.Keys(caps)) {
+		name := strings.ToLower(strings.TrimSpace(rawName))
+		for _, c := range caps[rawName] {
 			k := CapabilityKey{Name: name, Version: c.Version}
-			graph[k] = c.Extends
-			byName[name] = append(byName[name], k)
-			allKeys = append(allKeys, k)
+			if _, exists := graph[k]; !exists {
+				byName[name] = append(byName[name], k)
+				allKeys = append(allKeys, k)
+			}
+			for _, ext := range c.Extends {
+				graph[k] = append(graph[k], strings.ToLower(strings.TrimSpace(ext)))
+			}
 		}
 	}
 	slices.SortFunc(allKeys, func(a, b CapabilityKey) int {
@@ -540,14 +579,18 @@ func detectCycles(caps map[string][]discovery.CapabilityEntry) error {
 	})
 
 	const (
-		unvisited uint8 = 0
-		visiting  uint8 = 1
-		visited   uint8 = 2
+		unvisited   uint8 = 0
+		visiting    uint8 = 1
+		visited     uint8 = 2
+		maxDFSDepth       = 128
 	)
 	state := make(map[CapabilityKey]uint8, len(allKeys))
 
-	var dfs func(node CapabilityKey) error
-	dfs = func(node CapabilityKey) error {
+	var dfs func(node CapabilityKey, depth int) error
+	dfs = func(node CapabilityKey, depth int) error {
+		if depth > maxDFSDepth {
+			return fmt.Errorf("%w: extension graph depth limit exceeded at %q", ErrExtensionCycle, node.Name)
+		}
 		switch state[node] {
 		case visiting:
 			return fmt.Errorf("%w: cycle involving %q", ErrExtensionCycle, node.Name)
@@ -558,13 +601,13 @@ func detectCycles(caps map[string][]discovery.CapabilityEntry) error {
 		for _, parentName := range graph[node] {
 			exact := CapabilityKey{Name: parentName, Version: node.Version}
 			if _, ok := graph[exact]; ok {
-				if err := dfs(exact); err != nil {
+				if err := dfs(exact, depth+1); err != nil {
 					return err
 				}
 				continue
 			}
 			for _, pk := range byName[parentName] {
-				if err := dfs(pk); err != nil {
+				if err := dfs(pk, depth+1); err != nil {
 					return err
 				}
 			}
@@ -575,7 +618,7 @@ func detectCycles(caps map[string][]discovery.CapabilityEntry) error {
 
 	for _, k := range allKeys {
 		if state[k] == unvisited {
-			if err := dfs(k); err != nil {
+			if err := dfs(k, 0); err != nil {
 				return err
 			}
 		}
@@ -625,20 +668,107 @@ func ValidateAP2AgentKeys(agent *discovery.Profile) error {
 	return fmt.Errorf("%w: no usable sig verification key in keys[]", ErrAgentMissingKey)
 }
 
+func isValidB64URL(s string) bool {
+	if strings.TrimSpace(s) == "" {
+		return false
+	}
+	b, err := base64.RawURLEncoding.Strict().DecodeString(s)
+	return err == nil && len(b) > 0
+}
+
 func isUsableSigningKey(k discovery.SigningKey) bool {
 	if k.Use != "" && k.Use != "sig" {
 		return false
 	}
+	if k.Alg != "" {
+		upper := strings.ToUpper(k.Alg)
+		if upper == "NONE" ||
+			strings.HasPrefix(upper, "ECDH-ES") ||
+			strings.HasPrefix(upper, "RSA-OAEP") ||
+			strings.HasPrefix(upper, "A") && strings.HasSuffix(upper, "KW") {
+			return false
+		}
+	}
 	switch k.Kty {
 	case "EC":
-		return strings.TrimSpace(k.Crv) != "" && strings.TrimSpace(k.X) != "" && strings.TrimSpace(k.Y) != ""
+		switch k.Crv {
+		case "P-256", "P-384", "P-521":
+			return isValidB64URL(k.X) && isValidB64URL(k.Y)
+		default:
+			return false
+		}
 	case "OKP":
-		return strings.TrimSpace(k.Crv) != "" && strings.TrimSpace(k.X) != ""
+		switch k.Crv {
+		case "Ed25519", "Ed448":
+			return isValidB64URL(k.X)
+		default:
+			return false
+		}
 	case "RSA":
-		return strings.TrimSpace(k.N) != "" && strings.TrimSpace(k.E) != ""
+		return isValidB64URL(k.N) && isValidB64URL(k.E)
 	default:
 		return false
 	}
+}
+
+func intersectVPFormatAlgs(mRaw, aRaw json.RawMessage) (json.RawMessage, bool) {
+	mTrim := bytes.TrimSpace(mRaw)
+	aTrim := bytes.TrimSpace(aRaw)
+	if len(mTrim) == 0 || bytes.Equal(mTrim, []byte("null")) {
+		mTrim = json.RawMessage(`{}`)
+	}
+	if len(aTrim) == 0 || bytes.Equal(aTrim, []byte("null")) {
+		aTrim = json.RawMessage(`{}`)
+	}
+	if mTrim[0] != '{' || aTrim[0] != '{' {
+		return mTrim, true
+	}
+	var mObj, aObj map[string]json.RawMessage
+	if err := json.Unmarshal(mTrim, &mObj); err != nil {
+		return nil, false
+	}
+	if err := json.Unmarshal(aTrim, &aObj); err != nil {
+		return nil, false
+	}
+	changed := false
+	for _, algKey := range []string{"sd-jwt_alg_values", "kb-jwt_alg_values"} {
+		mListRaw, mHas := mObj[algKey]
+		aListRaw, aHas := aObj[algKey]
+		if !mHas || !aHas {
+			continue
+		}
+		var mAlgs, aAlgs []string
+		if json.Unmarshal(mListRaw, &mAlgs) != nil || json.Unmarshal(aListRaw, &aAlgs) != nil {
+			continue
+		}
+		aSet := make(map[string]struct{}, len(aAlgs))
+		for _, alg := range aAlgs {
+			aSet[alg] = struct{}{}
+		}
+		var shared []string
+		for _, alg := range mAlgs {
+			if _, ok := aSet[alg]; ok && !slices.Contains(shared, alg) {
+				shared = append(shared, alg)
+			}
+		}
+		if len(shared) == 0 {
+			return nil, false
+		}
+		b, err := json.Marshal(shared)
+		if err != nil {
+			return nil, false
+		}
+		mObj[algKey] = b
+		changed = true
+	}
+	if !changed {
+		return mTrim, true
+	}
+	out, err := json.Marshal(mObj)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
 }
 
 func intersectAP2Capability(mc, ac discovery.CapabilityEntry) (discovery.CapabilityEntry, bool) {
@@ -650,14 +780,15 @@ func intersectAP2Capability(mc, ac discovery.CapabilityEntry) (discovery.Capabil
 
 	common := make(map[string]json.RawMessage)
 	for _, formatName := range slices.Sorted(maps.Keys(mFormats)) {
-		if _, ok := aFormats[formatName]; !ok {
+		aVal, ok := aFormats[formatName]
+		if !ok {
 			continue
 		}
-		val := bytes.TrimSpace(mFormats[formatName])
-		if len(val) == 0 || bytes.Equal(val, []byte("null")) {
-			val = json.RawMessage(`{}`)
+		merged, match := intersectVPFormatAlgs(mFormats[formatName], aVal)
+		if !match {
+			continue
 		}
-		common[formatName] = val
+		common[formatName] = merged
 	}
 	if len(common) == 0 {
 		return discovery.CapabilityEntry{}, false
@@ -710,6 +841,20 @@ func EnforceSessionLockStrict(prev *NegotiatedSession, prevKnown bool, curr *Neg
 	if !prevKnown {
 		if curr != nil && (curr.AP2Locked || curr.HasCapability(schema.AP2MandateExtensionID)) {
 			return fmt.Errorf("%w: prior session lock state unknown for AP2-enabled request", ErrAP2SessionStateUnknown)
+		}
+		return nil
+	}
+	return EnforceSessionLock(prev, curr)
+}
+
+// EnforceSessionLockForMerchant enforces [EnforceSessionLock] when prevKnown is
+// true, and when prior session state is unknown (!prevKnown) fails closed with
+// [ErrAP2SessionStateUnknown] if the merchant supports AP2 (so an AP2 downgrade
+// cannot be masked by omitting AP2 after a cache miss) or if curr carries AP2.
+func EnforceSessionLockForMerchant(merchantSupportsAP2 bool, prev *NegotiatedSession, prevKnown bool, curr *NegotiatedSession) error {
+	if !prevKnown {
+		if merchantSupportsAP2 || (curr != nil && (curr.AP2Locked || curr.HasCapability(schema.AP2MandateExtensionID))) {
+			return fmt.Errorf("%w: prior session lock state unknown and AP2 cannot be ruled out", ErrAP2SessionStateUnknown)
 		}
 		return nil
 	}

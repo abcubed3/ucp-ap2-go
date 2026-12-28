@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net/http"
 	"net/url"
 	"slices"
@@ -155,42 +154,45 @@ func StaticKeyResolver(keyID string, pub *ecdsa.PublicKey) KeyResolver {
 
 // ProfileKeyResolver resolves EC P-256 verification keys from a merchant's
 // /.well-known/ucp keys JWK set. Keys with a non-empty "use" other than "sig"
-// are ignored, and an empty keyID is accepted only when the profile contains a
-// single valid signing key.
+// or non-empty "alg" other than "ES256" are ignored, and an empty keyID is
+// accepted only when the profile contains a single valid signing key.
 func ProfileKeyResolver(profile *discovery.Profile) KeyResolver {
-	return func(_ context.Context, keyID string) (*ecdsa.PublicKey, error) {
-		if profile == nil {
+	if profile == nil {
+		return func(_ context.Context, _ string) (*ecdsa.PublicKey, error) {
 			return nil, ErrKeyNotFound
 		}
-		if keyID == "" {
-			var match *ecdsa.PublicKey
-			count := 0
-			for _, k := range profile.Keys {
-				if k.Use != "" && k.Use != "sig" {
-					continue
-				}
-				pub, err := JWKToECDSAPublicKey(k)
-				if err == nil {
-					match = pub
-					count++
-				}
-			}
-			if count == 1 {
-				return match, nil
-			}
-			return nil, fmt.Errorf("%w: empty keyid with %d candidate keys", ErrKeyNotFound, count)
+	}
+	byKid := make(map[string]*ecdsa.PublicKey, len(profile.Keys))
+	var singleKey *ecdsa.PublicKey
+	validCount := 0
+	for _, k := range profile.Keys {
+		if k.Use != "" && k.Use != "sig" {
+			continue
 		}
-		for _, k := range profile.Keys {
-			if k.Kid != keyID {
-				continue
+		if k.Alg != "" && k.Alg != "ES256" {
+			continue
+		}
+		pub, err := JWKToECDSAPublicKey(k)
+		if err != nil {
+			continue
+		}
+		singleKey = pub
+		validCount++
+		if k.Kid != "" {
+			if _, exists := byKid[k.Kid]; !exists {
+				byKid[k.Kid] = pub
 			}
-			if k.Use != "" && k.Use != "sig" {
-				continue
+		}
+	}
+	return func(_ context.Context, keyID string) (*ecdsa.PublicKey, error) {
+		if keyID == "" {
+			if validCount == 1 {
+				return singleKey, nil
 			}
-			pub, err := JWKToECDSAPublicKey(k)
-			if err == nil {
-				return pub, nil
-			}
+			return nil, fmt.Errorf("%w: empty keyid with %d candidate keys", ErrKeyNotFound, validCount)
+		}
+		if pub, ok := byKid[keyID]; ok {
+			return pub, nil
 		}
 		return nil, fmt.Errorf("%w: %q", ErrKeyNotFound, keyID)
 	}
@@ -327,7 +329,7 @@ func SignRequest(req *http.Request, opts SignOptions) error {
 			components = append(components, "@query")
 		}
 		components = append(components, "content-digest")
-		if req.Header.Get("UCP-Agent") != "" {
+		if len(req.Header.Values("UCP-Agent")) > 0 {
 			components = append(components, "ucp-agent")
 		}
 	}
@@ -460,7 +462,7 @@ func NewResponseSigningMiddleware(opts SignOptions) (func(http.Handler) http.Han
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			bw := &responseSigningWriter{
 				dst:     w,
-				header:  make(http.Header),
+				header:  w.Header().Clone(),
 				maxBody: maxBody,
 			}
 			next.ServeHTTP(bw, r)
@@ -472,18 +474,20 @@ func NewResponseSigningMiddleware(opts SignOptions) (func(http.Handler) http.Han
 				status = http.StatusOK
 			}
 			body := bw.buf.Bytes()
-			dstHdr := w.Header()
+			signHdr := make(http.Header, len(bw.header)+3)
 			for k, vals := range bw.header {
-				dstHdr[k] = slices.Clone(vals)
+				signHdr[k] = slices.Clone(vals)
 			}
-			if err := SignResponseHeaders(dstHdr, status, body, r, signOpts); err != nil {
-				dstHdr.Del("Content-Digest")
-				dstHdr.Del("Signature")
-				dstHdr.Del("Signature-Input")
+			if err := SignResponseHeaders(signHdr, status, body, r, signOpts); err != nil {
+				dstHdr := w.Header()
 				dstHdr.Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = io.WriteString(w, `{"code":"response_signing_error","message":"failed to sign response"}`)
 				return
+			}
+			dstHdr := w.Header()
+			for k, vals := range signHdr {
+				dstHdr[k] = vals
 			}
 			dstHdr.Set("Content-Length", strconv.Itoa(len(body)))
 			w.WriteHeader(status)
@@ -561,6 +565,9 @@ func (w *responseSigningWriter) switchToPassthrough() {
 		return
 	}
 	w.passthrough = true
+	w.header.Del("Signature")
+	w.header.Del("Signature-Input")
+	w.header.Del("Content-Digest")
 	dstHdr := w.dst.Header()
 	for k, vals := range w.header {
 		dstHdr[k] = slices.Clone(vals)
@@ -662,17 +669,18 @@ func VerifyRequest(req *http.Request, opts VerifyOptions) (*VerifyResult, error)
 		if opts.RequireContentDigest || len(body) > 0 || cdHeader != "" {
 			requiredComps = append(requiredComps, "content-digest")
 		}
-		if strings.TrimSpace(req.Header.Get("UCP-Agent")) != "" {
+		if len(req.Header.Values("UCP-Agent")) > 0 {
 			requiredComps = append(requiredComps, "ucp-agent")
 		}
 	} else if opts.RequireContentDigest && len(body) > 0 && !slices.ContainsFunc(requiredComps, func(c string) bool { return strings.EqualFold(c, "content-digest") }) {
 		requiredComps = append(slices.Clone(requiredComps), "content-digest")
 	}
 
+	var digestCache digestMemo
 	var bestErr error
 	bestIsKeyNotFound := true
 	for _, cand := range candidates {
-		res, keyID, candErr := verifySignatureCandidate(req, cand.inMem, cand.sigMem, opts, body, cdHeader, requiredComps)
+		res, keyID, candErr := verifySignatureCandidate(req, cand.inMem, cand.sigMem, opts, body, cdHeader, requiredComps, &digestCache)
 		if candErr == nil {
 			return res, nil
 		}
@@ -751,10 +759,11 @@ func VerifyResponse(resp *http.Response, req *http.Request, opts VerifyOptions) 
 		ctx = req.Context()
 	}
 
+	var digestCache digestMemo
 	var bestErr error
 	bestIsKeyNotFound := true
 	for _, cand := range candidates {
-		res, keyID, candErr := verifyResponseSignatureCandidate(ctx, resp, req, cand.inMem, cand.sigMem, opts, body, cdHeader, requiredComps)
+		res, keyID, candErr := verifyResponseSignatureCandidate(ctx, resp, req, cand.inMem, cand.sigMem, opts, body, cdHeader, requiredComps, &digestCache)
 		if candErr == nil {
 			return res, nil
 		}
@@ -814,6 +823,22 @@ func matchSignatureLabels(inDict, sigDict Dictionary, labelFilter string) ([]sig
 	return candidates, nil
 }
 
+type digestMemo struct {
+	checked bool
+	err     error
+}
+
+func (m *digestMemo) verify(cdHeader string, body []byte) error {
+	if m == nil {
+		return VerifyContentDigest(cdHeader, body)
+	}
+	if !m.checked {
+		m.err = VerifyContentDigest(cdHeader, body)
+		m.checked = true
+	}
+	return m.err
+}
+
 func verifySignatureCandidate(
 	req *http.Request,
 	inMem, sigMem SFVMember,
@@ -821,6 +846,7 @@ func verifySignatureCandidate(
 	body []byte,
 	cdHeader string,
 	requiredComps []string,
+	digestCache *digestMemo,
 ) (*VerifyResult, string, error) {
 	if !inMem.IsInnerList {
 		return nil, "", fmt.Errorf("%w: Signature-Input member must be an inner list", ErrInvalidSignature)
@@ -848,40 +874,9 @@ func verifySignatureCandidate(
 		return nil, params.keyID, fmt.Errorf("%w: got %q, want %q", ErrUnsupportedAlgorithm, params.alg, AlgECDSAP256SHA256)
 	}
 
-	clock := opts.Clock
-	if clock == nil {
-		clock = time.Now
-	}
-	var skew time.Duration
-	if !opts.DisableClockSkew {
-		skew = opts.ClockSkew
-		if skew <= 0 {
-			skew = DefaultClockSkew
-		}
-	}
-	maxAge := opts.MaxAge
-	if maxAge == 0 {
-		maxAge = DefaultMaxSignatureAge
-	}
-
-	now := clock().UTC()
-	var createdTime time.Time
-	if params.hasCreated {
-		createdTime = time.Unix(params.created, 0).UTC()
-		if createdTime.After(now.Add(skew)) {
-			return nil, params.keyID, fmt.Errorf("%w: created timestamp %s is in the future", ErrSignatureExpired, createdTime)
-		}
-		if maxAge > 0 && now.Sub(createdTime) > maxAge+skew {
-			return nil, params.keyID, fmt.Errorf("%w: signature age exceeds %s", ErrSignatureExpired, maxAge)
-		}
-	} else if maxAge > 0 {
-		return nil, params.keyID, fmt.Errorf("%w: missing required created parameter", ErrSignatureExpired)
-	}
-	if params.hasExpires {
-		expTime := time.Unix(params.expires, 0).UTC()
-		if now.After(expTime.Add(skew)) {
-			return nil, params.keyID, fmt.Errorf("%w: signature expired at %s", ErrSignatureExpired, expTime)
-		}
+	createdTime, err := validateSignatureTimestamps(params, opts)
+	if err != nil {
+		return nil, params.keyID, err
 	}
 
 	for _, reqComp := range requiredComps {
@@ -894,7 +889,7 @@ func verifySignatureCandidate(
 		return strings.EqualFold(c.name, "content-digest")
 	})
 	if cdHeader != "" || coversContentDigest || (opts.RequireContentDigest && len(body) > 0) {
-		if err := VerifyContentDigest(cdHeader, body); err != nil {
+		if err := digestCache.verify(cdHeader, body); err != nil {
 			return nil, params.keyID, err
 		}
 	}
@@ -947,6 +942,7 @@ func verifyResponseSignatureCandidate(
 	body []byte,
 	cdHeader string,
 	requiredComps []string,
+	digestCache *digestMemo,
 ) (*VerifyResult, string, error) {
 	if !inMem.IsInnerList {
 		return nil, "", fmt.Errorf("%w: Signature-Input member must be an inner list", ErrInvalidSignature)
@@ -987,7 +983,7 @@ func verifyResponseSignatureCandidate(
 
 	coversContentDigest := slices.ContainsFunc(components, isResponseContentDigestComponent)
 	if cdHeader != "" || coversContentDigest || (opts.RequireContentDigest && len(body) > 0) {
-		if err := VerifyContentDigest(cdHeader, body); err != nil {
+		if err := digestCache.verify(cdHeader, body); err != nil {
 			return nil, params.keyID, err
 		}
 	}
@@ -1058,6 +1054,9 @@ func validateSignatureTimestamps(params sigParams, opts VerifyOptions) (time.Tim
 		return time.Time{}, fmt.Errorf("%w: missing required created parameter", ErrSignatureExpired)
 	}
 	if params.hasExpires {
+		if params.hasCreated && params.expires < params.created {
+			return time.Time{}, fmt.Errorf("%w: expires (%d) precedes created (%d)", ErrSignatureExpired, params.expires, params.created)
+		}
 		expTime := time.Unix(params.expires, 0).UTC()
 		if now.After(expTime.Add(skew)) {
 			return time.Time{}, fmt.Errorf("%w: signature expired at %s", ErrSignatureExpired, expTime)
@@ -1152,6 +1151,14 @@ func parseCoveredComponentItem(item SFVItem) (coveredComponent, error) {
 	if item.Kind != KindString {
 		return coveredComponent{}, fmt.Errorf("%w: component identifier must be string", ErrInvalidSignature)
 	}
+	if item.Str == "" {
+		return coveredComponent{}, fmt.Errorf("%w: empty component identifier", ErrInvalidSignature)
+	}
+	for i := range len(item.Str) {
+		if item.Str[i] >= 'A' && item.Str[i] <= 'Z' {
+			return coveredComponent{}, fmt.Errorf("%w: component identifier %q must be lowercase", ErrInvalidSignature, item.Str)
+		}
+	}
 	id, err := serializeSFVItem(item)
 	if err != nil {
 		return coveredComponent{}, fmt.Errorf("%w: invalid component identifier: %w", ErrInvalidSignature, err)
@@ -1208,6 +1215,15 @@ func coveredComponentDisplay(c coveredComponent) string {
 }
 
 func hasCoveredComponent(comps []coveredComponent, reqSpec string) bool {
+	// Fast-path unparameterized component names (99%+ of calls, 0 allocs).
+	if len(reqSpec) > 0 && reqSpec[0] != '"' && !strings.ContainsRune(reqSpec, ';') {
+		for _, c := range comps {
+			if len(c.params) == 0 && strings.EqualFold(c.name, reqSpec) {
+				return true
+			}
+		}
+		return false
+	}
 	reqComp, err := parseCoveredComponentSpec(reqSpec)
 	if err != nil {
 		return false
@@ -1743,6 +1759,33 @@ func signECDSAP256(signer crypto.Signer, base []byte) ([]byte, error) {
 	return transcodeDERToP1363P256(derSig)
 }
 
+// p256Order is the NIST P-256 curve order N in big-endian bytes.
+var p256Order = [32]byte{
+	0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+	0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+}
+
+func isValidP256Scalar(b []byte) bool {
+	var padded [32]byte
+	if len(b) == 0 || len(b) > 32 {
+		return false
+	}
+	copy(padded[32-len(b):], b)
+	nonZero := false
+	for _, v := range padded {
+		if v != 0 {
+			nonZero = true
+			break
+		}
+	}
+	if !nonZero {
+		return false
+	}
+	return bytes.Compare(padded[:], p256Order[:]) < 0
+}
+
 func transcodeDERToP1363P256(der []byte) ([]byte, error) {
 	if len(der) < 8 || len(der) > 72 || der[0] != 0x30 {
 		return nil, fmt.Errorf("%w: invalid ASN.1 DER ECDSA signature header", ErrInvalidSignature)
@@ -1762,15 +1805,12 @@ func transcodeDERToP1363P256(der []byte) ([]byte, error) {
 	if len(rest) != 0 {
 		return nil, fmt.Errorf("%w: trailing bytes in ASN.1 DER ECDSA signature", ErrInvalidSignature)
 	}
-	n := elliptic.P256().Params().N
-	r := new(big.Int).SetBytes(rBytes)
-	s := new(big.Int).SetBytes(sBytes)
-	if r.Sign() <= 0 || r.Cmp(n) >= 0 || s.Sign() <= 0 || s.Cmp(n) >= 0 {
+	if !isValidP256Scalar(rBytes) || !isValidP256Scalar(sBytes) {
 		return nil, fmt.Errorf("%w: ECDSA signature scalar out of P-256 range", ErrInvalidSignature)
 	}
 	var out [64]byte
-	r.FillBytes(out[:32])
-	s.FillBytes(out[32:])
+	copy(out[32-len(rBytes):32], rBytes)
+	copy(out[64-len(sBytes):64], sBytes)
 	return out[:], nil
 }
 
@@ -1805,6 +1845,23 @@ func parseDERUint256(in []byte) ([]byte, []byte, error) {
 	return val, body[length:], nil // #nosec G602 -- length verified in [1, 33] and <= len(body)
 }
 
+func encodeDERUint256(dst, v []byte) int {
+	for len(v) > 1 && v[0] == 0 {
+		v = v[1:]
+	}
+	pad := 0
+	if v[0]&0x80 != 0 {
+		pad = 1
+	}
+	dst[0] = 0x02
+	dst[1] = byte(len(v) + pad) // #nosec G115 -- P-256 scalar component length + sign pad is at most 33 bytes
+	if pad == 1 {
+		dst[2] = 0x00
+	}
+	copy(dst[2+pad:], v)
+	return 2 + pad + len(v)
+}
+
 func verifyECDSAP256(pub *ecdsa.PublicKey, base, sig []byte) error {
 	if pub == nil || pub.Curve != elliptic.P256() {
 		return fmt.Errorf("%w: P-256 public key required", ErrUnsupportedAlgorithm)
@@ -1812,13 +1869,16 @@ func verifyECDSAP256(pub *ecdsa.PublicKey, base, sig []byte) error {
 	if len(sig) != 64 {
 		return fmt.Errorf("%w: expected 64-byte P1363 signature, got %d", ErrInvalidSignature, len(sig))
 	}
-	r := new(big.Int).SetBytes(sig[:32])
-	s := new(big.Int).SetBytes(sig[32:])
-	if r.Sign() <= 0 || s.Sign() <= 0 {
-		return fmt.Errorf("%w: zero signature scalar", ErrInvalidSignature)
+	if !isValidP256Scalar(sig[:32]) || !isValidP256Scalar(sig[32:]) {
+		return fmt.Errorf("%w: invalid signature scalar", ErrInvalidSignature)
 	}
+	var der [72]byte
+	n := encodeDERUint256(der[2:], sig[:32])
+	n += encodeDERUint256(der[2+n:], sig[32:])
+	der[0] = 0x30
+	der[1] = byte(n) // #nosec G115 -- P-256 ASN.1 DER sequence body is at most 70 bytes
 	digest := sha256.Sum256(base)
-	if !ecdsa.Verify(pub, digest[:], r, s) {
+	if !ecdsa.VerifyASN1(pub, digest[:], der[:2+n]) {
 		return ErrInvalidSignature
 	}
 	return nil

@@ -6,6 +6,7 @@ import (
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/a2a"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
 	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
 	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
@@ -50,6 +51,13 @@ func TestBuiltinStoreContracts(t *testing.T) {
 		t.Parallel()
 		ucpcheck.RunMCPSessionStoreSuite(t, func(_ *testing.T, maxSessions int, clock func() time.Time) mcp.SessionStore {
 			return mcp.NewMemorySessionStore(maxSessions, clock)
+		})
+	})
+
+	t.Run("A2ATaskStore", func(t *testing.T) {
+		t.Parallel()
+		ucpcheck.RunA2ATaskStoreSuite(t, func(_ *testing.T, maxTasks int, clock func() time.Time) a2a.TaskStore {
+			return a2a.NewMemoryTaskStore(maxTasks, clock)
 		})
 	})
 }

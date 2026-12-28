@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1089,8 +1090,19 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 
 		transport.RecordResponseMeta(ctx, resp.StatusCode, resp.Header)
 
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, rt.cfg.MaxResponseBytes+1))
-		_, _ = io.CopyN(io.Discard, resp.Body, 4096)
+		if attemptReq.Method == http.MethodGet && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			ev.StatusCode = resp.StatusCode
+			if cancel != nil {
+				origRespBody := resp.Body
+				resp.Body = &cancelOnCloseReadCloser{ReadCloser: origRespBody, cancel: cancel}
+			}
+			return resp, nil
+		}
+
+		respBody, readErr := transport.ReadLimitedWithHint(resp.Body, rt.cfg.MaxResponseBytes, resp.ContentLength)
+		if int64(len(respBody)) <= rt.cfg.MaxResponseBytes {
+			_, _ = io.CopyN(io.Discard, resp.Body, 4096)
+		}
 		_ = resp.Body.Close()
 		if cancel != nil {
 			cancel()
@@ -1172,6 +1184,19 @@ func peekRPCMethod(body []byte, fallback string) string {
 		return env.Method
 	}
 	return fallback
+}
+
+type cancelOnCloseReadCloser struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnCloseReadCloser) Close() error {
+	err := c.ReadCloser.Close()
+	if c.cancel != nil {
+		c.cancel()
+	}
+	return err
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {

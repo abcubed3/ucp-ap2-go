@@ -67,6 +67,13 @@ type CachingTokenSource struct {
 	mu           sync.RWMutex
 	token        *TokenResponse
 	refreshToken string
+	inflight     *inflightTokenRefresh
+}
+
+type inflightTokenRefresh struct {
+	done  chan struct{}
+	token string
+	err   error
 }
 
 var _ TokenSource = (*CachingTokenSource)(nil)
@@ -185,28 +192,72 @@ func (s *CachingTokenSource) AccessToken(ctx context.Context) (string, error) {
 	}
 	s.mu.RUnlock()
 
-	// Slow path: acquire exclusive lock and double-check in case another
-	// goroutine completed a refresh while we waited.
+	// Slow path: singleflight-coalesce concurrent refreshes without holding
+	// s.mu across network I/O or onRefresh persistence callbacks.
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if s.isTokenValidLocked(s.clock()) {
-		return s.token.AccessToken, nil
+		tok := s.token.AccessToken
+		s.mu.Unlock()
+		return tok, nil
 	}
 	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
 		return "", err
 	}
-
+	if call := s.inflight; call != nil {
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-call.done:
+			return call.token, call.err
+		}
+	}
+	call := &inflightTokenRefresh{done: make(chan struct{})}
+	s.inflight = call
 	prevRefreshToken := s.refreshToken
 	refreshReq := s.req
 	refreshReq.RefreshToken = prevRefreshToken
+	s.mu.Unlock()
+
+	refreshCtx := context.WithoutCancel(ctx)
+	if s.client != nil && s.client.requestTimeout > 0 {
+		var cancel context.CancelFunc
+		refreshCtx, cancel = context.WithTimeout(refreshCtx, s.client.requestTimeout)
+		go func() {
+			defer cancel()
+			s.runRefresh(refreshCtx, call, prevRefreshToken, refreshReq)
+		}()
+	} else {
+		go s.runRefresh(refreshCtx, call, prevRefreshToken, refreshReq)
+	}
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-call.done:
+		return call.token, call.err
+	}
+}
+
+func (s *CachingTokenSource) runRefresh(ctx context.Context, call *inflightTokenRefresh, prevRefreshToken string, refreshReq RefreshRequest) {
+	defer func() {
+		s.mu.Lock()
+		if s.inflight == call {
+			s.inflight = nil
+		}
+		s.mu.Unlock()
+		close(call.done)
+	}()
 
 	refreshed, err := s.client.RefreshToken(ctx, s.meta, refreshReq)
 	if err != nil {
-		return "", err
+		call.err = err
+		return
 	}
 	if refreshed == nil || strings.TrimSpace(refreshed.AccessToken) == "" {
-		return "", fmt.Errorf("%w: token response missing access_token", ErrOAuthError)
+		call.err = fmt.Errorf("%w: token response missing access_token", ErrOAuthError)
+		return
 	}
 	refreshed.AccessToken = strings.TrimSpace(refreshed.AccessToken)
 
@@ -222,11 +273,13 @@ func (s *CachingTokenSource) AccessToken(ctx context.Context) (string, error) {
 
 	// Update stored refresh token before running OnRefresh so a rotated
 	// single-use refresh token is not lost if persistence fails transiently.
+	s.mu.Lock()
 	s.refreshToken = nextRefreshToken
+	s.mu.Unlock()
 
 	if s.onRefresh != nil {
 		if cbErr := s.onRefresh(ctx, refreshed.Clone()); cbErr != nil {
-			return "", &scrubbedError{
+			call.err = &scrubbedError{
 				msg: fmt.Sprintf("identity: persist refreshed token: %s", ScrubSecrets(
 					cbErr.Error(),
 					refreshed.AccessToken,
@@ -237,11 +290,14 @@ func (s *CachingTokenSource) AccessToken(ctx context.Context) (string, error) {
 				)),
 				err: cbErr,
 			}
+			return
 		}
 	}
 
+	s.mu.Lock()
 	s.token = refreshed
-	return refreshed.AccessToken, nil
+	s.mu.Unlock()
+	call.token = refreshed.AccessToken
 }
 
 // Token returns a read-only shallow copy of the currently cached

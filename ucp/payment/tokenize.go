@@ -154,6 +154,18 @@ func ValidateInstrument(inst *schema.PaymentInstrument) error {
 	if err := inst.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidCredential, err)
 	}
+	if pii.ContainsRawPAN(inst.ID) {
+		return fmt.Errorf("%w: payment instrument id", ErrRawPANDetected)
+	}
+	if pii.ContainsRawPAN(inst.HandlerID) {
+		return fmt.Errorf("%w: payment instrument handler_id", ErrRawPANDetected)
+	}
+	if pii.ContainsRawPAN(inst.Type) {
+		return fmt.Errorf("%w: payment instrument type", ErrRawPANDetected)
+	}
+	if pii.ContainsRawPAN(inst.ScheduleID) {
+		return fmt.Errorf("%w: payment instrument schedule_id", ErrRawPANDetected)
+	}
 	if pii.ContainsRawPAN(inst.Token) {
 		return fmt.Errorf("%w: payment instrument token", ErrRawPANDetected)
 	}
@@ -163,8 +175,11 @@ func ValidateInstrument(inst *schema.PaymentInstrument) error {
 		}
 	}
 	for k, raw := range inst.Extensions {
+		if pii.ContainsRawPAN(k) {
+			return fmt.Errorf("%w: extension key", ErrRawPANDetected)
+		}
 		if err := ValidateRawJSONNoPAN(raw); err != nil {
-			return fmt.Errorf("%w: extension %q", ErrRawPANDetected, k)
+			return fmt.Errorf("%w: extension value", ErrRawPANDetected)
 		}
 	}
 	return nil

@@ -6,9 +6,11 @@ package spec
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -17,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/internal/schematest"
 )
@@ -106,9 +109,10 @@ type compiledBundle struct {
 // Registry stores compiled UCP specification bundles keyed by version and
 // validates wire payloads and operation requests/responses concurrently.
 type Registry struct {
-	mu      sync.RWMutex
-	bundles map[string]*compiledBundle
-	cache   *compositionCache
+	mu       sync.RWMutex
+	bundles  map[string]*compiledBundle
+	cache    *compositionCache
+	hasDraft atomic.Bool
 }
 
 var (
@@ -327,7 +331,7 @@ func (r *Registry) Register(bundle Bundle) error {
 	}
 
 	if len(bundle.LockJSON) > 0 {
-		if err := verifyLockJSON(version, bundle.LockJSON, bundle.Schemas, bundle.Services); err != nil {
+		if err := verifyLockJSON(version, bundle.LockJSON, bundle.OperationsJSON, bundle.Schemas, bundle.Services); err != nil {
 			return err
 		}
 	}
@@ -386,6 +390,9 @@ func (r *Registry) Register(bundle Bundle) error {
 		extensions:   exts,
 		openRPCTools: openRPCTools,
 	}
+	if version == BuiltinVersionDraft {
+		r.hasDraft.Store(len(exts) > 0)
+	}
 	cache := r.cache
 	r.mu.Unlock()
 	cache.purgeVersion(version)
@@ -442,9 +449,43 @@ func schemaStemFromRel(rel string) string {
 	return strings.TrimSuffix(clean, ".json")
 }
 
-func verifyLockJSON(version string, lockBytes []byte, schemas, services map[string][]byte) error {
+func verifyLockDigest(relPath string, raw []byte, wantRaw string) error {
+	want := strings.ToLower(strings.TrimSpace(wantRaw))
+	if want == "" {
+		return fmt.Errorf("spec: lock.json missing sha256 for %q", relPath)
+	}
+	if len(want) != 64 {
+		return fmt.Errorf("spec: lock.json invalid sha256 length for %q", relPath)
+	}
+	if _, err := hex.DecodeString(want); err != nil {
+		return fmt.Errorf("spec: lock.json invalid sha256 hex for %q", relPath)
+	}
+	sum := sha256.Sum256(raw)
+	got := hex.EncodeToString(sum[:])
+	if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+		return fmt.Errorf("spec: sha256 mismatch for %s: got %s, want %s", relPath, got, want)
+	}
+	return nil
+}
+
+func isSafeLockRelPath(relPath string) bool {
+	if relPath == "" || strings.HasPrefix(relPath, "/") || strings.Contains(relPath, "\\") {
+		return false
+	}
+	if path.Clean(relPath) != relPath {
+		return false
+	}
+	for seg := range strings.SplitSeq(relPath, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyLockJSON(version string, lockBytes, opsBytes []byte, schemas, services map[string][]byte) error {
 	var lock lockFile
-	if err := json.Unmarshal(lockBytes, &lock); err != nil {
+	if err := jsonv2.Unmarshal(lockBytes, &lock); err != nil {
 		return fmt.Errorf("spec: parsing %s lock.json: %w", version, err)
 	}
 	if lock.Spec != "" && lock.Spec != "UCP" {
@@ -453,52 +494,75 @@ func verifyLockJSON(version string, lockBytes []byte, schemas, services map[stri
 	if lock.Version != "" && lock.Version != version {
 		return fmt.Errorf("spec: lock.json version %q does not match bundle version %q", lock.Version, version)
 	}
+	verifiedSchemas := make(map[string]struct{}, len(schemas))
+	verifiedServices := make(map[string]struct{}, len(services))
 	schemaEntries := 0
 	for _, relPath := range slices.Sorted(maps.Keys(lock.Files)) {
+		if !isSafeLockRelPath(relPath) {
+			return fmt.Errorf("spec: lock.json contains unsafe path %q", relPath)
+		}
 		switch {
+		case relPath == "operations.json":
+			if len(bytes.TrimSpace(opsBytes)) == 0 {
+				return fmt.Errorf("spec: lock.json references missing operations.json")
+			}
+			if err := verifyLockDigest(relPath, opsBytes, lock.Files[relPath].SHA256); err != nil {
+				return err
+			}
 		case isSchemaLockPath(relPath):
 			schemaEntries++
 			rel := strings.TrimPrefix(relPath, "schemas/")
 			stem := schemaStemFromRel(rel)
-			raw, ok := schemas[stem]
-			if !ok {
-				raw, ok = schemas[rel]
-			}
-			if !ok {
-				raw, ok = schemas[relPath]
+			matchedKey := ""
+			var raw []byte
+			var ok bool
+			if raw, ok = schemas[stem]; ok {
+				matchedKey = stem
+			} else if raw, ok = schemas[rel]; ok {
+				matchedKey = rel
+			} else if raw, ok = schemas[relPath]; ok {
+				matchedKey = relPath
 			}
 			if !ok {
 				return fmt.Errorf("spec: lock.json references missing schema %q", relPath)
 			}
-			want := strings.ToLower(strings.TrimSpace(lock.Files[relPath].SHA256))
-			if want == "" {
-				return fmt.Errorf("spec: lock.json missing sha256 for %q", relPath)
+			if err := verifyLockDigest(relPath, raw, lock.Files[relPath].SHA256); err != nil {
+				return err
 			}
-			sum := sha256.Sum256(raw)
-			if got := hex.EncodeToString(sum[:]); got != want {
-				return fmt.Errorf("spec: sha256 mismatch for %s: got %s, want %s", relPath, got, want)
-			}
+			verifiedSchemas[matchedKey] = struct{}{}
 		case isServiceLockPath(relPath):
 			rel := strings.TrimPrefix(relPath, "services/")
-			raw, ok := services[rel]
-			if !ok {
-				raw, ok = services[relPath]
+			matchedKey := ""
+			var raw []byte
+			var ok bool
+			if raw, ok = services[rel]; ok {
+				matchedKey = rel
+			} else if raw, ok = services[relPath]; ok {
+				matchedKey = relPath
 			}
 			if !ok {
 				return fmt.Errorf("spec: lock.json references missing service manifest %q", relPath)
 			}
-			want := strings.ToLower(strings.TrimSpace(lock.Files[relPath].SHA256))
-			if want == "" {
-				return fmt.Errorf("spec: lock.json missing sha256 for %q", relPath)
+			if err := verifyLockDigest(relPath, raw, lock.Files[relPath].SHA256); err != nil {
+				return err
 			}
-			sum := sha256.Sum256(raw)
-			if got := hex.EncodeToString(sum[:]); got != want {
-				return fmt.Errorf("spec: sha256 mismatch for %s: got %s, want %s", relPath, got, want)
-			}
+			verifiedServices[matchedKey] = struct{}{}
+		default:
+			return fmt.Errorf("spec: lock.json contains unrecognized path %q", relPath)
 		}
 	}
 	if schemaEntries == 0 {
 		return fmt.Errorf("spec: %s lock.json contains no schemas/*.json entries", version)
+	}
+	for _, k := range slices.Sorted(maps.Keys(schemas)) {
+		if _, ok := verifiedSchemas[k]; !ok {
+			return fmt.Errorf("spec: bundle contains unverified schema %q missing from lock.json", k)
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(services)) {
+		if _, ok := verifiedServices[k]; !ok {
+			return fmt.Errorf("spec: bundle contains unverified service manifest %q missing from lock.json", k)
+		}
 	}
 	return nil
 }

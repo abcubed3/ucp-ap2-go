@@ -1,6 +1,8 @@
 package payment
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -40,18 +42,32 @@ func ResolvePaymentTerms(totals []schema.Total, terms *schema.PaymentTerms, curr
 	var depositRow int64
 	var hasDepositRow bool
 
+	totalCount := 0
 	for _, t := range totals {
 		switch t.Type {
 		case "total":
+			if t.Amount < 0 {
+				return TermsResolution{}, fmt.Errorf("%w: negative checkout total %d", ErrInvalidSplitAllocation, t.Amount)
+			}
+			totalCount++
 			res.FullTotal = t.Amount
 			res.HasTotal = true
 		case "due_now":
+			if t.Amount < 0 {
+				return TermsResolution{}, fmt.Errorf("%w: negative due_now total %d", ErrInvalidSplitAllocation, t.Amount)
+			}
 			dueNowRow = t.Amount
 			hasDueNowRow = true
 		case "deposit":
+			if t.Amount < 0 {
+				return TermsResolution{}, fmt.Errorf("%w: negative deposit total %d", ErrInvalidSplitAllocation, t.Amount)
+			}
 			depositRow = t.Amount
 			hasDepositRow = true
 		}
+	}
+	if totalCount > 1 {
+		return TermsResolution{}, fmt.Errorf("%w: multiple total lines (%d) are not permitted", ErrInvalidSplitAllocation, totalCount)
 	}
 
 	if terms == nil {
@@ -134,6 +150,9 @@ func ResolvePaymentTerms(totals []schema.Total, terms *schema.PaymentTerms, curr
 		if terms.Deposit != nil && terms.DueNow != nil && terms.Deposit.Amount != terms.DueNow.Amount {
 			return TermsResolution{}, fmt.Errorf("%w: deposit %d does not match due_now %d", ErrInvalidSplitAllocation, terms.Deposit.Amount, terms.DueNow.Amount)
 		}
+		if terms.Deposit != nil && hasDepositRow && terms.Deposit.Amount != depositRow {
+			return TermsResolution{}, fmt.Errorf("%w: deposit %d does not match totals[type=deposit] %d", ErrInvalidSplitAllocation, terms.Deposit.Amount, depositRow)
+		}
 		res.AuthorizedAmount = dep
 		return res, nil
 
@@ -164,6 +183,9 @@ func ResolvePaymentTerms(totals []schema.Total, terms *schema.PaymentTerms, curr
 			res.FullTotal = sum
 			res.HasTotal = true
 		}
+		if terms.Deposit != nil && terms.DueNow != nil && terms.Deposit.Amount != terms.DueNow.Amount {
+			return TermsResolution{}, fmt.Errorf("%w: installments deposit %d does not match due_now %d", ErrInvalidSplitAllocation, terms.Deposit.Amount, terms.DueNow.Amount)
+		}
 		switch {
 		case terms.DueNow != nil && terms.DueNow.Amount > 0:
 			res.AuthorizedAmount = terms.DueNow.Amount
@@ -181,26 +203,42 @@ func ResolvePaymentTerms(totals []schema.Total, terms *schema.PaymentTerms, curr
 
 // ExtractCompletionInstruments collects all payment instruments submitted on a
 // [schema.CompleteCheckoutRequest] across req.Instruments, req.Payment.Instruments,
-// and req.PaymentData (preserving submission order without duplicating an
-// identical single instrument).
+// and req.PaymentData (preserving submission order without duplicating
+// byte-identical instruments).
 func ExtractCompletionInstruments(req *schema.CompleteCheckoutRequest) []schema.PaymentInstrument {
 	if req == nil {
 		return nil
 	}
-	if len(req.Instruments) > 0 {
-		out := make([]schema.PaymentInstrument, len(req.Instruments))
-		copy(out, req.Instruments)
-		return out
+	var out []schema.PaymentInstrument
+	var seen map[string]struct{}
+	add := func(inst schema.PaymentInstrument) {
+		raw, err := json.Marshal(&inst)
+		if err == nil {
+			key := string(bytes.TrimSpace(raw))
+			if len(out) == 0 {
+				out = append(out, inst)
+				seen = map[string]struct{}{key: {}}
+				return
+			}
+			if _, dup := seen[key]; dup {
+				return
+			}
+			seen[key] = struct{}{}
+		}
+		out = append(out, inst)
 	}
-	if req.Payment != nil && len(req.Payment.Instruments) > 0 {
-		out := make([]schema.PaymentInstrument, len(req.Payment.Instruments))
-		copy(out, req.Payment.Instruments)
-		return out
+	for _, inst := range req.Instruments {
+		add(inst)
+	}
+	if req.Payment != nil {
+		for _, inst := range req.Payment.Instruments {
+			add(inst)
+		}
 	}
 	if req.PaymentData != nil {
-		return []schema.PaymentInstrument{*req.PaymentData}
+		add(*req.PaymentData)
 	}
-	return nil
+	return out
 }
 
 // ValidateSplitInstruments validates PCI safety and monetary allocations across
@@ -227,6 +265,7 @@ func ValidateSplitInstruments(
 	var sum int64
 	hasExplicitAmounts := false
 
+	expectedCurrency := currency
 	for i := range instruments {
 		inst := &instruments[i]
 		if err := ValidateInstrument(inst); err != nil {
@@ -245,8 +284,11 @@ func ValidateSplitInstruments(
 		if inst.Amount.Amount <= 0 {
 			return fmt.Errorf("%w: instruments[%d] amount must be positive, got %d", ErrInvalidSplitAllocation, i, inst.Amount.Amount)
 		}
-		if currency != "" && inst.Amount.Currency != currency {
-			return fmt.Errorf("%w: instruments[%d] currency %q != expected %q", ErrInvalidSplitAllocation, i, inst.Amount.Currency, currency)
+		if expectedCurrency == "" && inst.Amount.Currency != "" {
+			expectedCurrency = inst.Amount.Currency
+		}
+		if expectedCurrency != "" && inst.Amount.Currency != expectedCurrency {
+			return fmt.Errorf("%w: instruments[%d] currency %q != expected %q", ErrInvalidSplitAllocation, i, inst.Amount.Currency, expectedCurrency)
 		}
 		if sum > math.MaxInt64-inst.Amount.Amount {
 			return fmt.Errorf("%w: split payment allocation overflow", ErrInvalidSplitAllocation)

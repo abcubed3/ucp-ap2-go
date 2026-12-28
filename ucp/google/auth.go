@@ -88,23 +88,23 @@ func APIKeyMiddleware(expectedKey string, opts ...APIKeyOption) func(http.Handle
 		}
 	}
 	expectedBytes := []byte(expectedKey)
+	headerKey := http.CanonicalHeaderKey(cfg.header)
+	skipPrefixes := compileSkipPrefixes(cfg.skipPrefixes)
 
 	return func(next http.Handler) http.Handler {
 		if next == nil {
 			next = http.NotFoundHandler()
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL != nil {
-				cleanPath := canonicalRequestPath(r.URL.Path)
-				for _, prefix := range cfg.skipPrefixes {
-					if matchesPathPrefix(cleanPath, prefix) {
-						next.ServeHTTP(w, r)
-						return
-					}
-				}
+			if r.URL != nil && matchesAnySkipPrefix(canonicalRequestPath(r.URL.Path), skipPrefixes) {
+				next.ServeHTTP(w, r)
+				return
 			}
 
-			got := r.Header.Get(cfg.header)
+			var got string
+			if vals := r.Header[headerKey]; len(vals) > 0 {
+				got = vals[0]
+			}
 			if len(expectedBytes) == 0 || subtle.ConstantTimeCompare([]byte(got), expectedBytes) != 1 {
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -117,6 +117,36 @@ func APIKeyMiddleware(expectedKey string, opts ...APIKeyOption) func(http.Handle
 	}
 }
 
+type compiledPrefix struct {
+	exact           string
+	prefixWithSlash string
+}
+
+func compileSkipPrefixes(raw []string) []compiledPrefix {
+	out := make([]compiledPrefix, 0, len(raw))
+	for _, p := range raw {
+		trimmed := strings.TrimSuffix(p, "/")
+		if trimmed == "" {
+			out = append(out, compiledPrefix{exact: "/"})
+			continue
+		}
+		out = append(out, compiledPrefix{
+			exact:           trimmed,
+			prefixWithSlash: trimmed + "/",
+		})
+	}
+	return out
+}
+
+func matchesAnySkipPrefix(cleanPath string, prefixes []compiledPrefix) bool {
+	for _, p := range prefixes {
+		if cleanPath == p.exact || (p.prefixWithSlash != "" && strings.HasPrefix(cleanPath, p.prefixWithSlash)) {
+			return true
+		}
+	}
+	return false
+}
+
 func canonicalRequestPath(rawPath string) string {
 	if rawPath == "" {
 		return "/"
@@ -125,14 +155,6 @@ func canonicalRequestPath(rawPath string) string {
 		rawPath = "/" + rawPath
 	}
 	return path.Clean(rawPath)
-}
-
-func matchesPathPrefix(cleanPath, prefix string) bool {
-	trimmed := strings.TrimSuffix(prefix, "/")
-	if trimmed == "" {
-		return cleanPath == "/"
-	}
-	return cleanPath == trimmed || strings.HasPrefix(cleanPath, trimmed+"/")
 }
 
 // NewGoogleAgentFetcher constructs an SSRF-hardened [*discovery.Fetcher]
@@ -168,19 +190,15 @@ func RequireMTLSMiddleware(opts ...APIKeyOption) func(http.Handler) http.Handler
 			opt(&cfg)
 		}
 	}
+	skipPrefixes := compileSkipPrefixes(cfg.skipPrefixes)
 	return func(next http.Handler) http.Handler {
 		if next == nil {
 			next = http.NotFoundHandler()
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL != nil {
-				cleanPath := canonicalRequestPath(r.URL.Path)
-				for _, prefix := range cfg.skipPrefixes {
-					if matchesPathPrefix(cleanPath, prefix) {
-						next.ServeHTTP(w, r)
-						return
-					}
-				}
+			if r.URL != nil && matchesAnySkipPrefix(canonicalRequestPath(r.URL.Path), skipPrefixes) {
+				next.ServeHTTP(w, r)
+				return
 			}
 			if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
 				w.Header().Set("Content-Type", "application/json")
@@ -396,6 +414,8 @@ func GenerateNGINXMTLSConfig(cfg NGINXMTLSConfig) (string, error) {
 	fmt.Fprintf(&b, "        proxy_pass %s;\n", upstream)
 	fmt.Fprintf(&b, "        proxy_set_header Host $host;\n")
 	fmt.Fprintf(&b, "        proxy_set_header X-Forwarded-Proto https;\n")
+	fmt.Fprintf(&b, "        proxy_set_header X-SSL-Client-Verify \"\";\n")
+	fmt.Fprintf(&b, "        proxy_set_header X-SSL-Client-S-DN \"\";\n")
 	fmt.Fprintf(&b, "    }\n\n")
 	fmt.Fprintf(&b, "    # Protected UCP merchant endpoints (require verified Google client cert).\n")
 	fmt.Fprintf(&b, "    location ^~ %s {\n", ucpPath)
@@ -425,6 +445,12 @@ func GenerateNGINXMTLSConfig(cfg NGINXMTLSConfig) (string, error) {
 		fmt.Fprintf(&b, "        proxy_set_header X-Forwarded-Proto https;\n")
 		fmt.Fprintf(&b, "        proxy_set_header X-SSL-Client-Verify $ssl_client_verify;\n")
 		fmt.Fprintf(&b, "        proxy_set_header X-SSL-Client-S-DN $ssl_client_s_dn;\n")
+		fmt.Fprintf(&b, "    }\n")
+	}
+	if ucpPath != "/" {
+		fmt.Fprintf(&b, "\n    # Default deny all unmatched paths.\n")
+		fmt.Fprintf(&b, "    location / {\n")
+		fmt.Fprintf(&b, "        return 404;\n")
 		fmt.Fprintf(&b, "    }\n")
 	}
 	fmt.Fprintf(&b, "}\n")

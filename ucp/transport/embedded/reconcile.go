@@ -10,6 +10,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 )
 
 const (
@@ -118,6 +119,9 @@ func ReconcileActionOutcome(
 	if getCheckout == nil || strings.TrimSpace(checkoutID) == "" {
 		return nil, fmt.Errorf("%w: checkout getter and checkout_id are required", ErrInvalidReconcileInput)
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cfg = cfg.normalized()
 	start := cfg.Clock()
 	spanCtx, endAction := telemetry.StartPaymentAction(ctx, cfg.Telemetry, cfg.ActionType, telemetry.ActionEventReconciled)
@@ -175,11 +179,16 @@ func reconcileActionOutcomeLoop(
 		if chk == nil {
 			return nil, fmt.Errorf("%w: nil checkout returned", ErrInvalidReconcileInput)
 		}
+		if chk.ID != "" && chk.ID != checkoutID {
+			return nil, fmt.Errorf("%w: returned checkout id %q does not match %q", ErrInvalidReconcileInput, chk.ID, checkoutID)
+		}
 		nextActions := payment.FindAuthenticationActions(chk.Actions)
 		completed := chk.Status == "completed"
 		fallback := ""
-		if !completed {
-			fallback = chk.ContinueURL
+		if !completed && chk.ContinueURL != "" {
+			if _, vErr := transport.ValidateContinueURL(chk.ContinueURL); vErr == nil {
+				fallback = chk.ContinueURL
+			}
 		}
 		return &ReconcileOutcome{
 			Checkout:            chk,
@@ -203,14 +212,19 @@ func reconcileActionOutcomeLoop(
 			if chk == nil {
 				return nil, fmt.Errorf("%w: nil checkout returned", ErrInvalidReconcileInput)
 			}
+			if chk.ID != "" && chk.ID != checkoutID {
+				return nil, fmt.Errorf("%w: returned checkout id %q does not match %q", ErrInvalidReconcileInput, chk.ID, checkoutID)
+			}
 			polls++
 
 			nextActions := payment.FindAuthenticationActions(chk.Actions)
 			completed := chk.Status == "completed"
 			if chk.Status != "complete_in_progress" || hasNextAuthenticationAction(nextActions, currentActionID) {
 				fallback := ""
-				if !completed && chk.Status != "complete_in_progress" {
-					fallback = chk.ContinueURL
+				if !completed && chk.Status != "complete_in_progress" && chk.ContinueURL != "" {
+					if _, vErr := transport.ValidateContinueURL(chk.ContinueURL); vErr == nil {
+						fallback = chk.ContinueURL
+					}
 				}
 				return &ReconcileOutcome{
 					Checkout:            chk,

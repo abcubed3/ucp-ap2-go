@@ -596,7 +596,7 @@ func (r *directionalResolver) peekPropertyVisibility(doc *Schema, propNode any) 
 
 	curDoc := doc
 	curMap := propMap
-	visited := make(map[string]bool)
+	var visited map[string]bool
 	for range maxRefDepth {
 		refStr, ok := curMap["$ref"].(string)
 		if !ok || strings.TrimSpace(refStr) == "" {
@@ -606,6 +606,9 @@ func (r *directionalResolver) peekPropertyVisibility(doc *Schema, propNode any) 
 		if err != nil {
 			// Surface actual $ref error during full node transformation.
 			return visibilityInherit, nil
+		}
+		if visited == nil {
+			visited = make(map[string]bool, 4)
 		}
 		visitKey := nextDoc.canonicalKey() + "#" + nextPtr
 		if visited[visitKey] {

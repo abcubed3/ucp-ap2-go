@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -68,28 +70,59 @@ var (
 	ErrUnexpectedStatus = errors.New("discovery: unexpected HTTP status")
 )
 
+var defaultTransportDialContextPtr = func() uintptr {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt.DialContext != nil {
+		return reflect.ValueOf(dt.DialContext).Pointer()
+	}
+	return 0
+}()
+
+// isDefaultTransportDialContext reports whether tr has no custom dialer or
+// still points at http.DefaultTransport's DialContext (e.g. via Clone()).
+func isDefaultTransportDialContext(tr *http.Transport) bool {
+	if tr == nil {
+		return true
+	}
+	if tr.DialContext == nil && tr.Dial == nil { //nolint:staticcheck // checking legacy Dial field for SSRF safety
+		return true
+	}
+	if tr.DialContext != nil && defaultTransportDialContextPtr != 0 {
+		return reflect.ValueOf(tr.DialContext).Pointer() == defaultTransportDialContextPtr
+	}
+	return false
+}
+
 var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
 	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT
 	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
 	netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+	netip.MustParsePrefix("192.88.99.0/24"),  // RFC 7526 6to4 relay anycast
 	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
 	netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
 	netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
 	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved & broadcast
+	netip.MustParsePrefix("::/96"),           // Deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 2765 SIIT IPv4-translated
 	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 well-known prefix
 	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 local-use prefix
 	netip.MustParsePrefix("100::/64"),        // RFC 6666 discard-only
 	netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo
+	netip.MustParsePrefix("2001:2::/48"),     // RFC 5180 benchmarking
+	netip.MustParsePrefix("2001:10::/28"),    // RFC 4843 ORCHID
+	netip.MustParsePrefix("2001:20::/28"),    // RFC 7343 ORCHIDv2
 	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 documentation
 	netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4
+	netip.MustParsePrefix("3fff::/20"),       // RFC 9637 documentation
+	netip.MustParsePrefix("5f00::/16"),       // RFC 9602 SRv6 SIDs
+	netip.MustParsePrefix("fec0::/10"),       // RFC 3879 deprecated site-local
 }
 
 // IsBlockedAddr reports whether addr is non-global, loopback, private (RFC 1918 / ULA fc00::/7),
 // link-local (169.254.0.0/16 / fe80::/10), CGNAT, NAT64/6to4/Teredo, multicast,
-// reserved, or unspecified.
+// reserved, unspecified, or carries an IPv6 zone identifier.
 func IsBlockedAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	a := addr.Unmap()
@@ -473,9 +506,10 @@ func (f *Fetcher) buildHTTPClient() *http.Client {
 			case nil:
 				cloned.Transport = defaultTransport
 			case *http.Transport:
-				if tr.DialContext == nil && tr.Dial == nil { //nolint:staticcheck // checking legacy Dial field for SSRF safety
+				if isDefaultTransportDialContext(tr) {
 					trClone := tr.Clone()
 					trClone.DialContext = dialer.DialContext
+					trClone.Dial = nil //nolint:staticcheck // clearing legacy Dial field for SSRF safety
 					if trClone.MaxIdleConnsPerHost == 0 {
 						trClone.MaxIdleConnsPerHost = 32
 					}
@@ -543,7 +577,26 @@ func (f *Fetcher) RefreshProfileURL(ctx context.Context, profileURL string) (*Pr
 				}
 			}
 			if len(f.lastRefresh) >= maxRefreshEntries {
-				clear(f.lastRefresh)
+				// Evict only the single oldest entry rather than clearing all active cooldowns.
+				var oldestKey string
+				var oldestTime time.Time
+				first := true
+				for k, ts := range f.lastRefresh {
+					if first || ts.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = ts
+						first = false
+					}
+				}
+				if !first {
+					// Fail closed if the oldest entry is still inside the cooldown window.
+					if now.Before(oldestTime.Add(cooldown)) {
+						f.refreshMu.Unlock()
+						prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false)
+						return prof, false, fetchErr
+					}
+					delete(f.lastRefresh, oldestKey)
+				}
 			}
 		}
 		f.lastRefresh[cacheKey] = now
@@ -651,33 +704,65 @@ func (f *Fetcher) fetchProfileResolved(
 	f.inflight[cacheKey] = call
 	f.inflightMu.Unlock()
 
-	defer func() {
-		f.inflightMu.Lock()
-		delete(f.inflight, cacheKey)
-		f.inflightMu.Unlock()
-		close(call.done)
-	}()
-
-	prof, statusCode, revalidated, err := f.fetchNetwork(ctx, cacheKey, staleETag, staleProfile)
-	call.profile = prof
-	call.statusCode = statusCode
-	call.reval = revalidated
-	call.err = err
-
-	ev.StatusCode = statusCode
-	ev.Revalidated = revalidated
-	ev.CacheHit = revalidated
-	ev.Err = err
-	if prof != nil {
-		ev.SpecVersion = prof.UCP.Version
+	// Run network fetch detached from the leader's cancellation so a single
+	// caller aborting/timing out never poisons coalesced waiters.
+	fetchCtx := context.WithoutCancel(ctx)
+	if f.requestTimeout > 0 {
+		var cancel context.CancelFunc
+		fetchCtx, cancel = context.WithTimeout(fetchCtx, f.requestTimeout)
+		go func() {
+			defer cancel()
+			defer func() {
+				f.inflightMu.Lock()
+				delete(f.inflight, cacheKey)
+				f.inflightMu.Unlock()
+				close(call.done)
+			}()
+			prof, statusCode, revalidated, err := f.fetchNetwork(fetchCtx, cacheKey, staleETag, staleProfile)
+			call.profile = prof
+			call.statusCode = statusCode
+			call.reval = revalidated
+			call.err = err
+			if err != nil && f.negCache != nil && fetchCtx.Err() == nil {
+				f.negCache.put(cacheKey, statusCode, err)
+			}
+		}()
+	} else {
+		go func() {
+			defer func() {
+				f.inflightMu.Lock()
+				delete(f.inflight, cacheKey)
+				f.inflightMu.Unlock()
+				close(call.done)
+			}()
+			prof, statusCode, revalidated, err := f.fetchNetwork(fetchCtx, cacheKey, staleETag, staleProfile)
+			call.profile = prof
+			call.statusCode = statusCode
+			call.reval = revalidated
+			call.err = err
+			if err != nil && f.negCache != nil && fetchCtx.Err() == nil {
+				f.negCache.put(cacheKey, statusCode, err)
+			}
+		}()
 	}
-	if err != nil {
-		if f.negCache != nil && ctx.Err() == nil {
-			f.negCache.put(cacheKey, statusCode, err)
+
+	select {
+	case <-ctx.Done():
+		ev.Err = ctx.Err()
+		return nil, ctx.Err()
+	case <-call.done:
+		ev.StatusCode = call.statusCode
+		ev.Revalidated = call.reval
+		ev.CacheHit = call.reval
+		ev.Err = call.err
+		if call.profile != nil {
+			ev.SpecVersion = call.profile.UCP.Version
 		}
-		return nil, err
+		if call.err != nil {
+			return nil, call.err
+		}
+		return cloneProfile(call.profile), nil
 	}
-	return cloneProfile(prof), nil
 }
 
 func (f *Fetcher) fetchNetwork(ctx context.Context, cacheKey, staleETag string, staleProfile *Profile) (*Profile, int, bool, error) {
@@ -720,10 +805,13 @@ func (f *Fetcher) fetchNetwork(ctx context.Context, cacheKey, staleETag string, 
 		return nil, resp.StatusCode, false, fmt.Errorf("%w: HTTP %d", ErrRedirectBlocked, resp.StatusCode)
 	}
 
-	cc := parseCacheControl(resp.Header.Get("Cache-Control"))
+	cc := parseCacheControl(strings.Join(resp.Header.Values("Cache-Control"), ", "))
 	newETag := resp.Header.Get("ETag")
 
 	if resp.StatusCode == http.StatusNotModified {
+		if f.negCache != nil {
+			f.negCache.delete(cacheKey)
+		}
 		if f.cache != nil && staleProfile != nil {
 			if cc.noStore {
 				f.cache.delete(cacheKey)
@@ -752,37 +840,43 @@ func (f *Fetcher) fetchNetwork(ctx context.Context, cacheKey, staleETag string, 
 		return nil, resp.StatusCode, false, fmt.Errorf("%w: exceeded %d bytes", ErrResponseTooLarge, f.maxBodyBytes)
 	}
 
-	var probe struct {
-		UCP struct {
-			Version string `json:"version"`
-		} `json:"ucp"`
-	}
-	if err := json.Unmarshal(body, &probe); err != nil {
-		return nil, resp.StatusCode, false, fmt.Errorf("discovery: decoding profile: %w", err)
-	}
 	reg := f.specRegistry
 	if reg == nil {
 		reg = spec.DefaultRegistry()
 	}
 	decodeBody := body
 	validateBody := body
-	valVersion := probe.UCP.Version
-	if probe.UCP.Version != "" && !slices.Contains(reg.SupportedVersions(), probe.UCP.Version) && f.codecRegistry != nil {
-		if c, ok := f.codecRegistry.Codec(probe.UCP.Version); ok {
-			if rc, isRaw := c.(schema.RawVersionCodec); isRaw && rc != nil {
-				normalized, normErr := rc.NormalizeRequestJSON("profile", body)
-				if normErr != nil {
-					return nil, resp.StatusCode, false, fmt.Errorf("discovery: normalizing %s profile: %w", probe.UCP.Version, normErr)
+	var valVersion string
+	if f.codecRegistry != nil {
+		var probe struct {
+			UCP struct {
+				Version string `json:"version"`
+			} `json:"ucp"`
+		}
+		if err := json.Unmarshal(body, &probe); err != nil {
+			return nil, resp.StatusCode, false, fmt.Errorf("discovery: decoding profile: %w", err)
+		}
+		valVersion = probe.UCP.Version
+		if probe.UCP.Version != "" && !slices.Contains(reg.SupportedVersions(), probe.UCP.Version) {
+			if c, ok := f.codecRegistry.Codec(probe.UCP.Version); ok {
+				if rc, isRaw := c.(schema.RawVersionCodec); isRaw && rc != nil {
+					normalized, normErr := rc.NormalizeRequestJSON("profile", body)
+					if normErr != nil {
+						return nil, resp.StatusCode, false, fmt.Errorf("discovery: normalizing %s profile: %w", probe.UCP.Version, normErr)
+					}
+					decodeBody = normalized
+					validateBody = normalized
+					valVersion = schema.SpecVersion
 				}
-				decodeBody = normalized
-				validateBody = normalized
-				valVersion = schema.SpecVersion
 			}
 		}
 	}
 	var profile Profile
 	if err := json.Unmarshal(decodeBody, &profile); err != nil {
 		return nil, resp.StatusCode, false, fmt.Errorf("discovery: decoding profile: %w", err)
+	}
+	if valVersion == "" {
+		valVersion = profile.UCP.Version
 	}
 	if err := reg.ValidateWirePayload(valVersion, "profile", validateBody); err != nil {
 		return nil, resp.StatusCode, false, fmt.Errorf("discovery: validating profile schema: %w", err)
@@ -791,6 +885,9 @@ func (f *Fetcher) fetchNetwork(ctx context.Context, cacheKey, staleETag string, 
 		return nil, resp.StatusCode, false, err
 	}
 
+	if f.negCache != nil {
+		f.negCache.delete(cacheKey)
+	}
 	if f.cache != nil {
 		if cc.noStore {
 			f.cache.delete(cacheKey)
@@ -960,4 +1057,14 @@ func (c *negativeCache) put(key string, statusCode int, err error) {
 	}
 	c.index[key] = c.head
 	c.head = (c.head + 1) % len(c.entries)
+}
+
+func (c *negativeCache) delete(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if idx, ok := c.index[key]; ok {
+		delete(c.index, key)
+		c.entries[idx] = negCacheEntry{}
+	}
 }

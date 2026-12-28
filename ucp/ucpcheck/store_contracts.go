@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"github.com/abcubed3/ucp-ap2-go/ucp/transport/a2a"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
 	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
 )
@@ -44,6 +46,10 @@ type DeduplicationStoreFactory func(t *testing.T, maxEntries int, clock func() t
 // MCPSessionStoreFactory constructs a fresh [mcp.SessionStore] bounded to
 // maxSessions and using clock for sliding idle-timeout expiration checks.
 type MCPSessionStoreFactory func(t *testing.T, maxSessions int, clock func() time.Time) mcp.SessionStore
+
+// A2ATaskStoreFactory constructs a fresh [a2a.TaskStore] bounded to maxTasks
+// and using clock for task TTL expiration checks.
+type A2ATaskStoreFactory func(t *testing.T, maxTasks int, clock func() time.Time) a2a.TaskStore
 
 type controllableClock struct {
 	nanos atomic.Int64
@@ -209,6 +215,45 @@ func RunCheckoutSessionStoreSuite(t *testing.T, factory CheckoutSessionStoreFact
 		clk.Advance(25 * time.Second)
 		if _, found, err := store.Get(ctx, k3); err != nil || found {
 			t.Fatalf("Get(expired k3) = (found=%v, err=%v), want (false, nil)", found, err)
+		}
+	})
+
+	t.Run("CallerMutationIsolation", func(t *testing.T) {
+		ctx := t.Context()
+		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		store := factory(t, 4, 5*time.Minute, clk.Now)
+
+		key := transport.SessionKey{MerchantID: "m-iso", CheckoutID: "chk-iso"}
+		in := transport.CheckoutSessionRecord{
+			AP2Locked:    true,
+			CheckoutHash: "hash-orig",
+			Currency:     "USD",
+			LineItemSKUs: []string{"sku-1"},
+			PaymentTerms: &schema.PaymentTerms{Mode: "deposit", Deposit: &schema.Money{Amount: 500, Currency: "USD"}},
+		}
+		if err := store.UpsertAndLock(ctx, key, in); err != nil {
+			t.Fatalf("UpsertAndLock: %v", err)
+		}
+		in.LineItemSKUs[0] = "sku-mutated"
+		in.PaymentTerms.Mode = "mutated"
+
+		got, found, err := store.Get(ctx, key)
+		if err != nil || !found {
+			t.Fatalf("Get = (found=%v, err=%v), want (true, nil)", found, err)
+		}
+		if len(got.LineItemSKUs) != 1 || got.LineItemSKUs[0] != "sku-1" {
+			t.Fatalf("stored LineItemSKUs mutated by caller: %v", got.LineItemSKUs)
+		}
+		if got.PaymentTerms == nil || got.PaymentTerms.Mode != "deposit" {
+			t.Fatalf("stored PaymentTerms mutated by caller: %+v", got.PaymentTerms)
+		}
+		got.LineItemSKUs[0] = "sku-mutated-2"
+		got2, _, err := store.Get(ctx, key)
+		if err != nil {
+			t.Fatalf("Get(2): %v", err)
+		}
+		if got2.LineItemSKUs[0] != "sku-1" {
+			t.Fatalf("stored LineItemSKUs mutated via Get return value: %v", got2.LineItemSKUs)
 		}
 	})
 
@@ -753,6 +798,69 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 			t.Fatalf("concurrent budget wins = %d, want 5", budgetWins.Load())
 		}
 	})
+
+	t.Run("SecurityNegativeOverflowAndLeaseExpiry", func(t *testing.T) {
+		ctx := t.Context()
+		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		store := factory(t, 4, 30*time.Second, clk.Now)
+
+		// Negative cumulative payment amount must be rejected.
+		if _, err := store.Reserve(ctx, "t-sec", &ap2bridge.VerifiedSummary{
+			ClosedCheckoutJTI:    "neg_jti",
+			OpenPaymentSDHash:    "open_sec",
+			OpenPaymentMaxAmount: mandate.Amount{Amount: 5000, Currency: "USD"},
+			Amount:               mandate.Amount{Amount: -100, Currency: "USD"},
+		}, 10*time.Second); !errors.Is(err, ap2bridge.ErrCumulativeBudgetExceeded) {
+			t.Fatalf("negative amount Reserve err = %v, want ErrCumulativeBudgetExceeded", err)
+		}
+
+		// Overflowing cumulative amount (committed + MaxInt64) must be rejected.
+		l1, err := store.Reserve(ctx, "t-sec", &ap2bridge.VerifiedSummary{
+			ClosedCheckoutJTI:    "ovf_jti_1",
+			OpenPaymentSDHash:    "open_ovf",
+			OpenPaymentMaxAmount: mandate.Amount{Amount: math.MaxInt64, Currency: "USD"},
+			Amount:               mandate.Amount{Amount: 1000, Currency: "USD"},
+		}, 10*time.Second)
+		if err != nil {
+			t.Fatalf("Reserve(ovf_1): %v", err)
+		}
+		if err := l1.Commit(ctx); err != nil {
+			t.Fatalf("Commit(ovf_1): %v", err)
+		}
+		if _, err := store.Reserve(ctx, "t-sec", &ap2bridge.VerifiedSummary{
+			ClosedCheckoutJTI:    "ovf_jti_2",
+			OpenPaymentSDHash:    "open_ovf",
+			OpenPaymentMaxAmount: mandate.Amount{Amount: math.MaxInt64, Currency: "USD"},
+			Amount:               mandate.Amount{Amount: math.MaxInt64, Currency: "USD"},
+		}, 10*time.Second); !errors.Is(err, ap2bridge.ErrCumulativeBudgetExceeded) {
+			t.Fatalf("overflow Reserve err = %v, want ErrCumulativeBudgetExceeded", err)
+		}
+
+		// Expired lease frees capacity and allows re-reservation.
+		lExp, err := store.Reserve(ctx, "t-sec", &ap2bridge.VerifiedSummary{
+			ClosedCheckoutJTI:    "exp_reclaim_jti",
+			OpenPaymentSDHash:    "open_exp",
+			OpenPaymentMaxAmount: mandate.Amount{Amount: 1000, Currency: "USD"},
+			Amount:               mandate.Amount{Amount: 1000, Currency: "USD"},
+		}, 5*time.Second)
+		if err != nil {
+			t.Fatalf("Reserve(exp_reclaim): %v", err)
+		}
+		_ = lExp
+		clk.Advance(6 * time.Second)
+		lRe, err := store.Reserve(ctx, "t-sec", &ap2bridge.VerifiedSummary{
+			ClosedCheckoutJTI:    "exp_reclaim_jti",
+			OpenPaymentSDHash:    "open_exp",
+			OpenPaymentMaxAmount: mandate.Amount{Amount: 1000, Currency: "USD"},
+			Amount:               mandate.Amount{Amount: 1000, Currency: "USD"},
+		}, 5*time.Second)
+		if err != nil {
+			t.Fatalf("re-Reserve after lease expiry failed: %v", err)
+		}
+		if err := lRe.Release(ctx); err != nil {
+			t.Fatalf("Release(re-reserved): %v", err)
+		}
+	})
 }
 
 // RunDeduplicationStoreSuite verifies that a [webhooks.DeduplicationStore]
@@ -1015,6 +1123,15 @@ func RunMCPSessionStoreSuite(t *testing.T, factory MCPSessionStoreFactory) {
 		if err := store.Delete(ctx, "sess-anon", "https://any-agent.example"); err != nil {
 			t.Fatalf("Delete(anon): %v", err)
 		}
+
+		// Colliding Create on an active session owned by another owner returns ErrConflict.
+		if err := store.Create(ctx, mcp.SessionRecord{ID: "sess-collide", Owner: "https://agent-a.example"}, time.Minute); err != nil {
+			t.Fatalf("Create(sess-collide): %v", err)
+		}
+		if err := store.Create(ctx, mcp.SessionRecord{ID: "sess-collide", Owner: "https://agent-b.example"}, time.Minute); !errors.Is(err, transport.ErrConflict) {
+			t.Fatalf("colliding Create(other owner) err = %v, want transport.ErrConflict", err)
+		}
+		_ = store.Delete(ctx, "sess-collide", "https://agent-a.example")
 	})
 
 	t.Run("SlidingTTLAndLRUEviction", func(t *testing.T) {
@@ -1111,6 +1228,116 @@ func RunMCPSessionStoreSuite(t *testing.T, factory MCPSessionStoreFactory) {
 					}
 					if err := store.Delete(ctx, sid, owner); err != nil {
 						t.Errorf("Delete(%s): %v", sid, err)
+					}
+				}
+			}(i)
+		}
+		wg.Wait()
+	})
+}
+
+// RunA2ATaskStoreSuite verifies that an [a2a.TaskStore] implementation satisfies
+// task ID validation, owner isolation (transport.ErrUnauthorized), TTL expiry,
+// bounded LRU eviction, context cancellation, and concurrent access under -race.
+func RunA2ATaskStoreSuite(t *testing.T, factory A2ATaskStoreFactory) {
+	t.Helper()
+	if factory == nil {
+		t.Fatal("RunA2ATaskStoreSuite: factory is nil")
+	}
+
+	t.Run("ValidationAndOwnerIsolation", func(t *testing.T) {
+		ctx := t.Context()
+		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		store := factory(t, 8, clk.Now)
+
+		if err := store.Put(ctx, a2a.TaskRecord{Owner: "agent-a"}, time.Minute); !errors.Is(err, transport.ErrInvalidRequest) {
+			t.Fatalf("Put(empty ID) err = %v, want transport.ErrInvalidRequest", err)
+		}
+		if _, err := store.Get(ctx, "missing", "agent-a"); !errors.Is(err, a2a.ErrTaskNotFound) {
+			t.Fatalf("Get(missing) err = %v, want a2a.ErrTaskNotFound", err)
+		}
+
+		rec := a2a.TaskRecord{
+			Task:      a2a.Task{ID: "task-1", ContextID: "ctx-1", Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
+			Owner:     "agent-a",
+			Operation: transport.OpLookupCatalogItem,
+		}
+		if err := store.Put(ctx, rec, time.Minute); err != nil {
+			t.Fatalf("Put(task-1): %v", err)
+		}
+		if _, err := store.Get(ctx, "task-1", "agent-b"); !errors.Is(err, transport.ErrUnauthorized) {
+			t.Fatalf("Get(wrong owner) err = %v, want transport.ErrUnauthorized", err)
+		}
+		if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: "task-1"}, Owner: "agent-b"}, time.Minute); !errors.Is(err, transport.ErrUnauthorized) {
+			t.Fatalf("Put(overwrite by wrong owner) err = %v, want transport.ErrUnauthorized", err)
+		}
+		got, err := store.Get(ctx, "task-1", "agent-a")
+		if err != nil || got == nil || got.Task.ID != "task-1" {
+			t.Fatalf("Get(correct owner) = (%+v, %v), want task-1", got, err)
+		}
+	})
+
+	t.Run("TTLExpiryAndEviction", func(t *testing.T) {
+		ctx := t.Context()
+		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		store := factory(t, 2, clk.Now)
+
+		if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: "t-exp"}, Owner: "a"}, 10*time.Second); err != nil {
+			t.Fatalf("Put(t-exp): %v", err)
+		}
+		clk.Advance(11 * time.Second)
+		if _, err := store.Get(ctx, "t-exp", "a"); !errors.Is(err, a2a.ErrTaskNotFound) {
+			t.Fatalf("Get(expired) err = %v, want a2a.ErrTaskNotFound", err)
+		}
+
+		// With maxTasks=2, adding a 3rd task evicts the non-checkout task before active checkout tasks.
+		if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: "t-chk"}, Owner: "a", Operation: transport.OpCreateCheckout}, time.Minute); err != nil {
+			t.Fatalf("Put(t-chk): %v", err)
+		}
+		if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: "t-cat"}, Owner: "a", Operation: transport.OpSearchCatalog}, time.Minute); err != nil {
+			t.Fatalf("Put(t-cat): %v", err)
+		}
+		if _, err := store.Get(ctx, "t-chk", "a"); err != nil {
+			t.Fatalf("Get(t-chk): %v", err)
+		}
+		if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: "t-new"}, Owner: "a", Operation: transport.OpSearchCatalog}, time.Minute); err != nil {
+			t.Fatalf("Put(t-new): %v", err)
+		}
+		if _, err := store.Get(ctx, "t-cat", "a"); !errors.Is(err, a2a.ErrTaskNotFound) {
+			t.Fatalf("expected non-checkout task t-cat to be evicted, got err = %v", err)
+		}
+		if _, err := store.Get(ctx, "t-chk", "a"); err != nil {
+			t.Fatalf("expected checkout task t-chk to survive eviction, got err = %v", err)
+		}
+	})
+
+	t.Run("ContextCancellationAndConcurrency", func(t *testing.T) {
+		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		store := factory(t, 64, clk.Now)
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		if err := store.Put(canceledCtx, a2a.TaskRecord{Task: a2a.Task{ID: "t-cancel"}}, time.Minute); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Put(canceled) err = %v, want context.Canceled", err)
+		}
+		if _, err := store.Get(canceledCtx, "t-cancel", ""); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Get(canceled) err = %v, want context.Canceled", err)
+		}
+
+		ctx := t.Context()
+		var wg sync.WaitGroup
+		for i := range 16 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				tid := fmt.Sprintf("task-%d", id)
+				owner := fmt.Sprintf("agent-%d", id)
+				for range 20 {
+					if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: tid}, Owner: owner}, time.Minute); err != nil {
+						t.Errorf("Put(%s): %v", tid, err)
+					}
+					if _, err := store.Get(ctx, tid, owner); err != nil {
+						t.Errorf("Get(%s): %v", tid, err)
 					}
 				}
 			}(i)

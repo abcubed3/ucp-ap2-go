@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -81,6 +82,10 @@ func ValidateURLWithOptions(raw string, opts URLValidationOptions) (*url.URL, er
 		u.Scheme = "https"
 	}
 	if port := u.Port(); port != "" {
+		portNum, pErr := strconv.Atoi(port)
+		if pErr != nil || portNum < 1 || portNum > 65535 {
+			return nil, fmt.Errorf("%w: invalid port %q", ErrInvalidURL, port)
+		}
 		if strings.Contains(normHost, ":") {
 			u.Host = "[" + normHost + "]:" + port
 		} else {
@@ -213,17 +218,66 @@ func ScrubURLForTelemetry(raw string) string {
 	return scrubbed[:cut]
 }
 
+var unicodeDotReplacer = strings.NewReplacer("\u3002", ".", "\uFF0E", ".", "\uFF61", ".")
+
+func isCanonicalLowerASCIIHost(s string) bool {
+	if len(s) == 0 || len(s) > 253 {
+		return false
+	}
+	labelLen := 0
+	var prev byte
+	for i := range len(s) {
+		b := s[i]
+		if b == '.' {
+			if labelLen == 0 || labelLen > 63 || prev == '-' {
+				return false
+			}
+			labelLen = 0
+			prev = b
+			continue
+		}
+		if labelLen == 0 && b == '-' {
+			return false
+		}
+		if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' {
+			labelLen++
+			if labelLen > 63 {
+				return false
+			}
+			prev = b
+			continue
+		}
+		return false
+	}
+	return labelLen > 0 && labelLen <= 63 && prev != '-'
+}
+
 // NormalizeHostASCII converts a domain name (or IP literal) to canonical
 // lowercase ASCII Punycode (IDNA A-labels).
 func NormalizeHostASCII(host string) (string, error) {
 	if host == "" {
 		return "", fmt.Errorf("%w: empty host", ErrInvalidHostname)
 	}
+	// Fast-path canonical lowercase ASCII hostnames (0 allocs).
+	if isCanonicalLowerASCIIHost(host) {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			if addr.Zone() != "" {
+				return "", fmt.Errorf("%w: IPv6 zone identifier disallowed", ErrInvalidHostname)
+			}
+			return addr.Unmap().String(), nil
+		}
+		return host, nil
+	}
 	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return "", fmt.Errorf("%w: IPv6 zone identifier disallowed", ErrInvalidHostname)
+		}
 		return addr.Unmap().String(), nil
 	}
-	// Normalize RFC 3490/UTS #46 Unicode label separators to ASCII dot.
-	host = strings.NewReplacer("\u3002", ".", "\uFF0E", ".", "\uFF61", ".").Replace(host)
+	if !isASCII(host) {
+		// Normalize RFC 3490/UTS #46 Unicode label separators to ASCII dot.
+		host = unicodeDotReplacer.Replace(host)
+	}
 	host = strings.TrimSuffix(host, ".")
 	if host == "" || len(host) > 253 {
 		return "", fmt.Errorf("%w: length out of bounds", ErrInvalidHostname)

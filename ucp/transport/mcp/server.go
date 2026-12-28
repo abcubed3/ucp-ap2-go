@@ -7,8 +7,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"net/http"
@@ -351,12 +354,13 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig, opts []Serv
 }
 
 func (s *mcpServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	reqID := transport.ResolveOrGenerateRequestID(r.Context(), r.Header)
+	ctx := r.Context()
+	reqID := transport.ResolveOrGenerateRequestID(ctx, r.Header)
 	if reqID != "" {
 		w.Header().Set(transport.HeaderRequestID, reqID)
-		r = r.WithContext(transport.ContextWithRequestID(r.Context(), reqID))
+		ctx = transport.ContextWithRequestID(ctx, reqID)
 	}
-	ctx := telemetry.ExtractHTTP(r.Context(), s.wrapper.TelemetryHook(), r.Header)
+	ctx = telemetry.ExtractHTTP(ctx, s.wrapper.TelemetryHook(), r.Header)
 	if ctx != r.Context() {
 		r = r.WithContext(ctx)
 	}
@@ -463,8 +467,7 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 		var nextCtx context.Context
 		verifyRes, nextCtx, err = s.verifyRequest(r, true)
 		if err != nil {
-			reqID := peekRequestID(r, s.maxBodyBytes)
-			writeRPCError(w, transport.HTTPStatusForError(err), reqID, mapTransportErrorToRPCCode(err), err.Error())
+			writeRPCError(w, transport.HTTPStatusForError(err), nil, mapTransportErrorToRPCCode(err), err.Error())
 			return
 		}
 		if nextCtx != r.Context() {
@@ -479,7 +482,7 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, http.StatusBadRequest, nil, CodeInvalidRequest, "empty request body")
 			return
 		}
-		body, err = io.ReadAll(io.LimitReader(r.Body, s.maxBodyBytes+1))
+		body, err = transport.ReadLimitedWithHint(r.Body, s.maxBodyBytes, r.ContentLength)
 		if err != nil {
 			writeRPCError(w, http.StatusBadRequest, nil, CodeParseError, "failed to read body")
 			return
@@ -495,14 +498,25 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := rejectCaseFoldingDuplicateProtocolKeys(body, "jsonrpc", "id", "method", "params"); err != nil {
+		writeRPCError(w, http.StatusBadRequest, nil, CodeInvalidRequest, err.Error())
+		return
+	}
 	var req RPCRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := unmarshalStrictJSON(body, &req); err != nil {
 		writeRPCError(w, http.StatusBadRequest, nil, CodeParseError, "invalid JSON-RPC payload")
 		return
 	}
+	req.ID = sanitizeRPCID(req.ID)
 	if req.JSONRPC != JSONRPCVersion || req.Method == "" {
 		writeRPCError(w, http.StatusBadRequest, req.ID, CodeInvalidRequest, "invalid JSON-RPC 2.0 envelope")
 		return
+	}
+	if req.Method == MethodToolsCall && len(bytes.TrimSpace(req.Params)) > 0 {
+		if err := rejectCaseFoldingDuplicateProtocolKeys(req.Params, "name", "arguments", "_meta"); err != nil {
+			writeRPCError(w, http.StatusBadRequest, req.ID, CodeInvalidParams, err.Error())
+			return
+		}
 	}
 
 	cloned := cloneRequestWithoutSessionHeader(r, body)
@@ -571,6 +585,12 @@ func (s *mcpServer) verifyRequest(r *http.Request, requireDigest bool) (*signing
 	}
 	if s.verifyOpts != nil {
 		opts = *s.verifyOpts
+		if opts.MaxBodyBytes <= 0 || opts.MaxBodyBytes > s.maxBodyBytes {
+			opts.MaxBodyBytes = s.maxBodyBytes
+		}
+		if opts.Clock == nil {
+			opts.Clock = s.wrapper.Clock()
+		}
 		if !requireDigest && r.ContentLength <= 0 && r.Header.Get("Content-Digest") == "" {
 			opts.RequireContentDigest = false
 		}
@@ -663,22 +683,57 @@ func cloneRequestWithoutSessionHeader(r *http.Request, body []byte) *http.Reques
 	return cloned
 }
 
-func peekRequestID(r *http.Request, maxBodyBytes int64) json.RawMessage {
-	if r == nil || r.Body == nil || r.Body == http.NoBody {
+func unmarshalStrictJSON(data []byte, dst any) error {
+	return jsonv2.Unmarshal(data, dst, jsontext.AllowDuplicateNames(false), jsonv2.MatchCaseInsensitiveNames(false))
+}
+
+func rejectCaseFoldingDuplicateProtocolKeys(raw []byte, keys ...string) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
-	if err != nil || len(data) == 0 || int64(len(data)) > maxBodyBytes {
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '{' {
+		return fmt.Errorf("%w: invalid JSON object", transport.ErrInvalidRequest)
+	}
+	seen := make(map[string]struct{}, len(keys))
+	for {
+		tok, err = dec.ReadToken()
+		if err != nil {
+			return fmt.Errorf("%w: invalid JSON object", transport.ErrInvalidRequest)
+		}
+		if tok.Kind() == '}' {
+			return nil
+		}
+		name := tok.String()
+		lower := strings.ToLower(name)
+		if slices.Contains(keys, lower) {
+			if _, dup := seen[lower]; dup {
+				return fmt.Errorf("%w: duplicate protocol key %q", transport.ErrInvalidRequest, lower)
+			}
+			seen[lower] = struct{}{}
+		}
+		if err := dec.SkipValue(); err != nil {
+			return fmt.Errorf("%w: invalid JSON value", transport.ErrInvalidRequest)
+		}
+	}
+}
+
+func sanitizeRPCID(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || len(trimmed) > 256 {
 		return nil
 	}
-	r.Body = io.NopCloser(bytes.NewReader(data))
-	var probe struct {
-		ID json.RawMessage `json:"id"`
+	switch trimmed[0] {
+	case '"', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return trimmed
+	case 'n':
+		if bytes.Equal(trimmed, []byte("null")) {
+			return trimmed
+		}
 	}
-	if err := json.Unmarshal(data, &probe); err != nil {
-		return nil
-	}
-	return probe.ID
+	return nil
 }
 
 func sessionOwner(r *http.Request, verifyRes *signing.VerifyResult) string {
@@ -686,8 +741,18 @@ func sessionOwner(r *http.Request, verifyRes *signing.VerifyResult) string {
 		return ""
 	}
 	var agent string
-	if r != nil && slices.Contains(verifyRes.CoveredComponents, "ucp-agent") {
-		agent = strings.TrimSpace(r.Header.Get("UCP-Agent"))
+	if r != nil {
+		if agentURL, _, keyID, _, ok := transport.VerifiedAgentFromContext(r.Context()); ok {
+			if agentURL != "" {
+				agent = agentURL
+			}
+			if verifyRes.KeyID == "" && keyID != "" {
+				return "kid:" + keyID + "|agent:" + agent
+			}
+		}
+		if agent == "" && slices.Contains(verifyRes.CoveredComponents, "ucp-agent") {
+			agent = strings.TrimSpace(r.Header.Get("UCP-Agent"))
+		}
 	}
 	switch {
 	case verifyRes.KeyID != "" && agent != "":
@@ -713,6 +778,7 @@ type sessionMintWriter struct {
 	http.ResponseWriter
 	mint       func() (string, error)
 	minted     bool
+	failed     bool
 	statusCode int
 }
 
@@ -722,15 +788,23 @@ func (w *sessionMintWriter) ensureMinted(statusCode int) {
 	}
 	w.minted = true
 	if statusCode >= 200 && statusCode < 300 && w.mint != nil {
-		if sid, err := w.mint(); err == nil && sid != "" {
-			w.Header().Set(HeaderSessionID, sid)
+		sid, err := w.mint()
+		if err != nil || sid == "" {
+			w.failed = true
+			w.Header().Del(HeaderSessionID)
+			writeRPCError(w.ResponseWriter, http.StatusServiceUnavailable, nil, CodeAppCapacityExceeded, "session creation failed")
+			return
 		}
+		w.Header().Set(HeaderSessionID, sid)
 	}
 }
 
 func (w *sessionMintWriter) WriteHeader(statusCode int) {
 	w.statusCode = statusCode
 	w.ensureMinted(statusCode)
+	if w.failed {
+		return
+	}
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
@@ -739,6 +813,9 @@ func (w *sessionMintWriter) Write(p []byte) (int, error) {
 		w.statusCode = http.StatusOK
 	}
 	w.ensureMinted(w.statusCode)
+	if w.failed {
+		return len(p), nil
+	}
 	return w.ResponseWriter.Write(p)
 }
 
@@ -748,17 +825,27 @@ func (w *sessionMintWriter) Flush() {
 	}
 }
 
+const numSessionShards = 32
+
 type memorySessionEntry struct {
 	rec     SessionRecord
 	lruElem *list.Element
 }
 
+type sessionShard struct {
+	mu       sync.Mutex
+	sessions map[string]*memorySessionEntry
+	lru      *list.List
+}
+
 type memorySessionStore struct {
-	mu          sync.Mutex
-	maxSessions int
+	shards      []sessionShard
+	maxPerShard int
+	maxPerOwner int
 	clock       func() time.Time
-	sessions    map[string]*memorySessionEntry
-	lru         *list.List
+
+	ownerMu     sync.Mutex
+	ownerCounts map[string]int
 }
 
 // NewMemorySessionStore constructs a bounded, concurrency-safe in-memory
@@ -774,12 +861,65 @@ func newMemorySessionStore(maxSessions int, clock func() time.Time) SessionStore
 	if clock == nil {
 		clock = time.Now
 	}
-	return &memorySessionStore{
-		maxSessions: maxSessions,
-		clock:       clock,
-		sessions:    make(map[string]*memorySessionEntry),
-		lru:         list.New(),
+	numShards := 1
+	if maxSessions >= 64 {
+		numShards = numSessionShards
 	}
+	maxPerShard := (maxSessions + numShards - 1) / numShards
+	if maxPerShard < 1 {
+		maxPerShard = 1
+	}
+	maxPerOwner := 0
+	if maxSessions >= 16 {
+		maxPerOwner = min(64, max(4, maxSessions/4))
+	}
+	s := &memorySessionStore{
+		shards:      make([]sessionShard, numShards),
+		maxPerShard: maxPerShard,
+		maxPerOwner: maxPerOwner,
+		clock:       clock,
+		ownerCounts: make(map[string]int),
+	}
+	for i := range s.shards {
+		s.shards[i].sessions = make(map[string]*memorySessionEntry)
+		s.shards[i].lru = list.New()
+	}
+	return s
+}
+
+func (s *memorySessionStore) shardFor(sessionID string) *sessionShard {
+	if len(s.shards) == 1 {
+		return &s.shards[0]
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(sessionID))
+	return &s.shards[h.Sum32()&(numSessionShards-1)]
+}
+
+func (s *memorySessionStore) decOwner(owner string) {
+	if owner == "" {
+		return
+	}
+	s.ownerMu.Lock()
+	if c := s.ownerCounts[owner]; c <= 1 {
+		delete(s.ownerCounts, owner)
+	} else {
+		s.ownerCounts[owner] = c - 1
+	}
+	s.ownerMu.Unlock()
+}
+
+func (s *memorySessionStore) incOwnerBounded(owner string) bool {
+	if owner == "" || s.maxPerOwner <= 0 {
+		return true
+	}
+	s.ownerMu.Lock()
+	defer s.ownerMu.Unlock()
+	if s.ownerCounts[owner] >= s.maxPerOwner {
+		return false
+	}
+	s.ownerCounts[owner]++
+	return true
 }
 
 func (s *memorySessionStore) Create(ctx context.Context, rec SessionRecord, ttl time.Duration) error {
@@ -789,8 +929,9 @@ func (s *memorySessionStore) Create(ctx context.Context, rec SessionRecord, ttl 
 	if rec.ID == "" {
 		return fmt.Errorf("%w: empty MCP session ID", transport.ErrInvalidRequest)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	sh := s.shardFor(rec.ID)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
 	now := s.clock()
 	if rec.CreatedAt.IsZero() {
@@ -800,24 +941,32 @@ func (s *memorySessionStore) Create(ctx context.Context, rec SessionRecord, ttl 
 		rec.ExpiresAt = now.Add(ttl)
 	}
 
-	if ent, exists := s.sessions[rec.ID]; exists {
-		ent.rec = rec
-		s.lru.MoveToFront(ent.lruElem)
-		return nil
+	if ent, exists := sh.sessions[rec.ID]; exists {
+		if ent.rec.ExpiresAt.IsZero() || now.Before(ent.rec.ExpiresAt) {
+			return fmt.Errorf("%w: MCP session ID already exists", transport.ErrConflict)
+		}
+		delete(sh.sessions, rec.ID)
+		sh.lru.Remove(ent.lruElem)
+		s.decOwner(ent.rec.Owner)
 	}
 
-	if s.lru.Len() >= s.maxSessions {
-		if back := s.lru.Back(); back != nil {
+	if !s.incOwnerBounded(rec.Owner) {
+		return fmt.Errorf("%w: per-owner MCP session limit reached", transport.ErrCapacityExceeded)
+	}
+
+	if sh.lru.Len() >= s.maxPerShard {
+		if back := sh.lru.Back(); back != nil {
 			if evicted, ok := back.Value.(*memorySessionEntry); ok {
-				delete(s.sessions, evicted.rec.ID)
+				delete(sh.sessions, evicted.rec.ID)
+				s.decOwner(evicted.rec.Owner)
 			}
-			s.lru.Remove(back)
+			sh.lru.Remove(back)
 		}
 	}
 
 	ent := &memorySessionEntry{rec: rec}
-	ent.lruElem = s.lru.PushFront(ent)
-	s.sessions[rec.ID] = ent
+	ent.lruElem = sh.lru.PushFront(ent)
+	sh.sessions[rec.ID] = ent
 	return nil
 }
 
@@ -825,17 +974,19 @@ func (s *memorySessionStore) ValidateAndTouch(ctx context.Context, sessionID, ow
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	sh := s.shardFor(sessionID)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
-	ent, ok := s.sessions[sessionID]
+	ent, ok := sh.sessions[sessionID]
 	if !ok {
 		return fmt.Errorf("%w: unknown MCP session", transport.ErrNotFound)
 	}
 	now := s.clock()
 	if !ent.rec.ExpiresAt.IsZero() && !now.Before(ent.rec.ExpiresAt) {
-		delete(s.sessions, sessionID)
-		s.lru.Remove(ent.lruElem)
+		delete(sh.sessions, sessionID)
+		sh.lru.Remove(ent.lruElem)
+		s.decOwner(ent.rec.Owner)
 		return fmt.Errorf("%w: expired MCP session", transport.ErrNotFound)
 	}
 	if ent.rec.Owner != "" && ent.rec.Owner != owner {
@@ -844,7 +995,9 @@ func (s *memorySessionStore) ValidateAndTouch(ctx context.Context, sessionID, ow
 	if ttl > 0 {
 		ent.rec.ExpiresAt = now.Add(ttl)
 	}
-	s.lru.MoveToFront(ent.lruElem)
+	if sh.lru.Front() != ent.lruElem {
+		sh.lru.MoveToFront(ent.lruElem)
+	}
 	return nil
 }
 
@@ -852,24 +1005,27 @@ func (s *memorySessionStore) Delete(ctx context.Context, sessionID, owner string
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	sh := s.shardFor(sessionID)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
-	ent, ok := s.sessions[sessionID]
+	ent, ok := sh.sessions[sessionID]
 	if !ok {
 		return fmt.Errorf("%w: unknown MCP session", transport.ErrNotFound)
 	}
 	now := s.clock()
 	if !ent.rec.ExpiresAt.IsZero() && !now.Before(ent.rec.ExpiresAt) {
-		delete(s.sessions, sessionID)
-		s.lru.Remove(ent.lruElem)
+		delete(sh.sessions, sessionID)
+		sh.lru.Remove(ent.lruElem)
+		s.decOwner(ent.rec.Owner)
 		return fmt.Errorf("%w: expired MCP session", transport.ErrNotFound)
 	}
 	if ent.rec.Owner != "" && ent.rec.Owner != owner {
 		return fmt.Errorf("%w: MCP session belongs to another agent", transport.ErrUnauthorized)
 	}
-	delete(s.sessions, sessionID)
-	s.lru.Remove(ent.lruElem)
+	delete(sh.sessions, sessionID)
+	sh.lru.Remove(ent.lruElem)
+	s.decOwner(ent.rec.Owner)
 	return nil
 }
 
@@ -908,12 +1064,12 @@ func dispatchTool(ctx context.Context, wrapper *transport.ServiceWrapper, meta t
 		op, body = transport.OpGetProduct, rawArgs
 	case ToolLookupCatalogItem:
 		op = transport.OpLookupCatalogItem
-		resID, _, err = splitIDAndBody(rawArgs)
+		resID, err = extractRequiredID(rawArgs)
 	case ToolSearchLocations:
 		op, body = transport.OpSearchLocations, rawArgs
 	case ToolLookupLocation:
 		op = transport.OpLookupLocation
-		resID, _, err = splitIDAndBody(rawArgs)
+		resID, err = extractRequiredID(rawArgs)
 	case ToolLookupLocations:
 		op, body = transport.OpLookupLocations, rawArgs
 	case ToolAsk:
@@ -922,18 +1078,18 @@ func dispatchTool(ctx context.Context, wrapper *transport.ServiceWrapper, meta t
 		op, body = transport.OpCreateCart, rawArgs
 	case ToolGetCart:
 		op = transport.OpGetCart
-		resID, _, err = splitIDAndBody(rawArgs)
+		resID, err = extractRequiredID(rawArgs)
 	case ToolUpdateCart:
 		op = transport.OpUpdateCart
 		resID, body, err = splitIDAndBody(rawArgs)
 	case ToolCancelCart:
 		op = transport.OpCancelCart
-		resID, _, err = splitIDAndBody(rawArgs)
+		resID, err = extractRequiredID(rawArgs)
 	case ToolCreateCheckout:
 		op, body = transport.OpCreateCheckout, rawArgs
 	case ToolGetCheckout:
 		op = transport.OpGetCheckout
-		resID, _, err = splitIDAndBody(rawArgs)
+		resID, err = extractRequiredID(rawArgs)
 	case ToolUpdateCheckout:
 		op = transport.OpUpdateCheckout
 		resID, body, err = splitIDAndBody(rawArgs)
@@ -942,21 +1098,26 @@ func dispatchTool(ctx context.Context, wrapper *transport.ServiceWrapper, meta t
 		resID, body, err = splitIDAndBody(rawArgs)
 	case ToolCancelCheckout:
 		op = transport.OpCancelCheckout
-		resID, _, err = splitIDAndBody(rawArgs)
+		resID, err = extractRequiredID(rawArgs)
 	case ToolGetOrder:
 		op = transport.OpGetOrder
-		resID, _, err = splitIDAndBody(rawArgs)
+		resID, err = extractRequiredID(rawArgs)
 	case ToolUpdateOrder:
 		op = transport.OpUpdateOrder
 		resID, body, err = splitIDAndOrderBody(rawArgs)
 	case ToolCancelOrder:
 		op = transport.OpCancelOrder
-		resID, _, err = splitIDAndBody(rawArgs)
+		resID, err = extractRequiredID(rawArgs)
 	default:
 		return nil, fmt.Errorf("%w: unknown MCP tool %q", transport.ErrInvalidRequest, toolName)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if resID != "" {
+		if err := transport.ValidateResourceID(resID); err != nil {
+			return nil, err
+		}
 	}
 	meta.Operation = op
 	meta.ResourceID = resID
@@ -973,12 +1134,34 @@ func dispatchTool(ctx context.Context, wrapper *transport.ServiceWrapper, meta t
 	return res.RawBody, nil
 }
 
+func extractRequiredID(raw json.RawMessage) (string, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "", fmt.Errorf("%w: arguments object with id is required", transport.ErrInvalidRequest)
+	}
+	if err := rejectCaseFoldingDuplicateProtocolKeys(raw, "id"); err != nil {
+		return "", err
+	}
+	var obj struct {
+		ID string `json:"id"`
+	}
+	if err := unmarshalStrictJSON(raw, &obj); err != nil {
+		return "", fmt.Errorf("%w: invalid arguments JSON: %w", transport.ErrInvalidRequest, err)
+	}
+	if obj.ID == "" {
+		return "", fmt.Errorf("%w: missing required \"id\" argument", transport.ErrInvalidRequest)
+	}
+	return obj.ID, nil
+}
+
 func splitIDAndBody(raw json.RawMessage) (string, []byte, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return "", nil, fmt.Errorf("%w: arguments object with id is required", transport.ErrInvalidRequest)
 	}
+	if err := rejectCaseFoldingDuplicateProtocolKeys(raw, "id", "cart", "checkout", "request"); err != nil {
+		return "", nil, err
+	}
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	if err := unmarshalStrictJSON(raw, &obj); err != nil {
 		return "", nil, fmt.Errorf("%w: invalid arguments JSON: %w", transport.ErrInvalidRequest, err)
 	}
 	rawID, ok := obj["id"]
@@ -986,7 +1169,7 @@ func splitIDAndBody(raw json.RawMessage) (string, []byte, error) {
 		return "", nil, fmt.Errorf("%w: missing required \"id\" argument", transport.ErrInvalidRequest)
 	}
 	var id string
-	if err := json.Unmarshal(rawID, &id); err != nil || id == "" {
+	if err := unmarshalStrictJSON(rawID, &id); err != nil || id == "" {
 		return "", nil, fmt.Errorf("%w: invalid \"id\" argument", transport.ErrInvalidRequest)
 	}
 	delete(obj, "id")
@@ -1006,8 +1189,11 @@ func splitIDAndOrderBody(raw json.RawMessage) (string, []byte, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return "", nil, fmt.Errorf("%w: arguments object with id is required", transport.ErrInvalidRequest)
 	}
+	if err := rejectCaseFoldingDuplicateProtocolKeys(raw, "id", "order", "request"); err != nil {
+		return "", nil, err
+	}
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	if err := unmarshalStrictJSON(raw, &obj); err != nil {
 		return "", nil, fmt.Errorf("%w: invalid arguments JSON: %w", transport.ErrInvalidRequest, err)
 	}
 	rawID, ok := obj["id"]
@@ -1015,7 +1201,7 @@ func splitIDAndOrderBody(raw json.RawMessage) (string, []byte, error) {
 		return "", nil, fmt.Errorf("%w: missing required \"id\" argument", transport.ErrInvalidRequest)
 	}
 	var id string
-	if err := json.Unmarshal(rawID, &id); err != nil || id == "" {
+	if err := unmarshalStrictJSON(rawID, &id); err != nil || id == "" {
 		return "", nil, fmt.Errorf("%w: invalid \"id\" argument", transport.ErrInvalidRequest)
 	}
 	if len(obj) == 2 {
@@ -1065,10 +1251,11 @@ func mapTransportErrorToRPCCode(err error) int {
 func writeRPCError(w http.ResponseWriter, statusCode int, id json.RawMessage, code int, message string) {
 	w.Header().Set(HeaderProtocolVersion, ProtocolVersion)
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(RPCResponse{
 		JSONRPC: JSONRPCVersion,
-		ID:      id,
+		ID:      sanitizeRPCID(id),
 		Error: &RPCError{
 			Code:    code,
 			Message: transport.SanitizeMessage(message),

@@ -1162,8 +1162,8 @@ func TestMCPPartialToolsListOmitDuplicateTextContentAndErrorParity(t *testing.T)
 	var sigRPC mcp.RPCResponse
 	_ = json.NewDecoder(unsignedResp.Body).Decode(&sigRPC)
 	_ = unsignedResp.Body.Close()
-	if unsignedResp.StatusCode != http.StatusUnauthorized || sigRPC.JSONRPC != "2.0" || string(sigRPC.ID) != "42" || sigRPC.Error == nil || sigRPC.Error.Code != mcp.CodeAppUnauthorized {
-		t.Fatalf("unsigned POST /mcp = (status=%d, rpc=%+v), want 401 JSON-RPC CodeAppUnauthorized id=42", unsignedResp.StatusCode, sigRPC)
+	if unsignedResp.StatusCode != http.StatusUnauthorized || sigRPC.JSONRPC != "2.0" || (len(sigRPC.ID) != 0 && string(sigRPC.ID) != "null") || sigRPC.Error == nil || sigRPC.Error.Code != mcp.CodeAppUnauthorized {
+		t.Fatalf("unsigned POST /mcp = (status=%d, rpc=%+v), want 401 JSON-RPC CodeAppUnauthorized id=null", unsignedResp.StatusCode, sigRPC)
 	}
 
 	// Signed loopback client verifies tools/list filtering, AP2 hint, omitted duplicate TextContent, and AP2 error parity.

@@ -297,6 +297,11 @@ func VerifyMerchantAuthorization(pub crypto.PublicKey, checkout *schema.Checkout
 // VerifyMerchantAuthorizationRaw verifies ap2.merchant_authorization inside
 // rawCheckout over RFC 8785 JCS(rawCheckout without "ap2").
 func VerifyMerchantAuthorizationRaw(pub crypto.PublicKey, rawCheckout []byte, opts ...VerifyAuthOption) (*vdc.ParsedJWS, error) {
+	parsed, _, err := verifyMerchantAuthorizationRawCanon(pub, rawCheckout, opts...)
+	return parsed, err
+}
+
+func verifyMerchantAuthorizationRawCanon(pub crypto.PublicKey, rawCheckout []byte, opts ...VerifyAuthOption) (*vdc.ParsedJWS, []byte, error) {
 	var cfg verifyAuthConfig
 	for _, opt := range opts {
 		if opt != nil {
@@ -306,25 +311,25 @@ func VerifyMerchantAuthorizationRaw(pub crypto.PublicKey, rawCheckout []byte, op
 
 	block, ok, err := ExtractAP2BlockFromJSON(rawCheckout)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !ok {
-		return nil, ErrMissingAP2Block
+		return nil, nil, ErrMissingAP2Block
 	}
 	if block.MerchantAuthorization == "" {
-		return nil, ErrMerchantAuthorizationMissing
+		return nil, nil, ErrMerchantAuthorizationMissing
 	}
 
 	canon, err := CanonicalCheckoutWithoutAP2(rawCheckout)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	verifyPub := pub
 	if verifyPub == nil {
 		verifyPub, err = resolveAuthKey(block.MerchantAuthorization, cfg)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrMerchantAuthorizationInvalid, err)
+			return nil, nil, fmt.Errorf("%w: %w", ErrMerchantAuthorizationInvalid, err)
 		}
 	}
 
@@ -338,9 +343,9 @@ func VerifyMerchantAuthorizationRaw(pub crypto.PublicKey, rawCheckout []byte, op
 		ExpectedTyp:   cfg.expectedTyp,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrMerchantAuthorizationInvalid, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrMerchantAuthorizationInvalid, err)
 	}
-	return parsed, nil
+	return parsed, canon, nil
 }
 
 // ReconstructCheckoutJWTFromMerchantAuth reconstructs a standard compact JWS

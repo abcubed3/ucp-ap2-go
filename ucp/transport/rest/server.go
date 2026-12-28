@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"strings"
 
@@ -221,7 +221,10 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 	}
 	innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if respSignInitErr != nil {
-			transport.WriteJSONError(w, respSignInitErr)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":"internal_error","message":"internal server error"}`))
 			return
 		}
 		verifiedBody, hasVerifiedBody, nextCtx, err := s.verifyRequest(r)
@@ -229,11 +232,11 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 			transport.WriteJSONError(w, err)
 			return
 		}
+		if hasVerifiedBody {
+			nextCtx = context.WithValue(nextCtx, verifiedBodyKey{}, verifiedBody)
+		}
 		if nextCtx != r.Context() {
 			r = r.WithContext(nextCtx)
-		}
-		if hasVerifiedBody {
-			r = r.WithContext(context.WithValue(r.Context(), verifiedBodyKey{}, verifiedBody))
 		}
 		handler.ServeHTTP(w, r)
 	})
@@ -242,13 +245,13 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 		serveHandler = respSignMW(innerHandler)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqID := transport.ResolveOrGenerateRequestID(r.Context(), r.Header)
+		ctx := r.Context()
+		reqID := transport.ResolveOrGenerateRequestID(ctx, r.Header)
 		if reqID != "" {
 			w.Header().Set(transport.HeaderRequestID, reqID)
-			r = r.WithContext(transport.ContextWithRequestID(r.Context(), reqID))
+			ctx = transport.ContextWithRequestID(ctx, reqID)
 		}
-		hook := s.wrapper.TelemetryHook()
-		ctx := telemetry.ExtractHTTP(r.Context(), hook, r.Header)
+		ctx = telemetry.ExtractHTTP(ctx, s.wrapper.TelemetryHook(), r.Header)
 		if ctx != r.Context() {
 			r = r.WithContext(ctx)
 		}
@@ -268,6 +271,12 @@ func (s *restServer) verifyRequest(r *http.Request) ([]byte, bool, context.Conte
 	}
 	if s.verifyOpts != nil {
 		opts = *s.verifyOpts
+		if opts.MaxBodyBytes <= 0 || opts.MaxBodyBytes > s.maxBodyBytes {
+			opts.MaxBodyBytes = s.maxBodyBytes
+		}
+		if opts.Clock == nil {
+			opts.Clock = s.wrapper.Clock()
+		}
 	}
 	var (
 		agentURL  string
@@ -333,6 +342,9 @@ func (s *restServer) meta(r *http.Request, rawBody []byte) transport.RequestMeta
 func (s *restServer) decodeBody(r *http.Request, dst any, allowEmpty bool) ([]byte, error) {
 	var data []byte
 	if cached, ok := r.Context().Value(verifiedBodyKey{}).([]byte); ok {
+		if int64(len(cached)) > s.maxBodyBytes {
+			return nil, transport.NewStatusError(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds limit", transport.ErrInvalidRequest)
+		}
 		data = cached
 	} else {
 		if r.Body == nil || r.Body == http.NoBody {
@@ -342,7 +354,7 @@ func (s *restServer) decodeBody(r *http.Request, dst any, allowEmpty bool) ([]by
 			return nil, fmt.Errorf("%w: empty request body", transport.ErrInvalidRequest)
 		}
 		var err error
-		data, err = io.ReadAll(io.LimitReader(r.Body, s.maxBodyBytes+1))
+		data, err = transport.ReadLimitedWithHint(r.Body, s.maxBodyBytes, r.ContentLength)
 		if err != nil {
 			return nil, fmt.Errorf("%w: reading request body: %w", transport.ErrInvalidRequest, err)
 		}
@@ -355,6 +367,11 @@ func (s *restServer) decodeBody(r *http.Request, dst any, allowEmpty bool) ([]by
 			return nil, nil
 		}
 		return nil, fmt.Errorf("%w: empty JSON body", transport.ErrInvalidRequest)
+	}
+	if ct := r.Header.Get("Content-Type"); ct != "" {
+		if mt, _, err := mime.ParseMediaType(ct); err != nil || (mt != "application/json" && !strings.HasSuffix(mt, "+json")) {
+			return nil, transport.NewStatusError(http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json", transport.ErrInvalidRequest)
+		}
 	}
 	if dst != nil {
 		if err := json.Unmarshal(data, dst); err != nil {
@@ -379,7 +396,34 @@ func writeCallResult[T any](w http.ResponseWriter, createdStatus int, res *trans
 	_, _ = w.Write(res.RawBody) // #nosec G705 -- JSON API response with application/json and nosniff headers
 }
 
+func validateIdempotencyHeader(h http.Header) (string, error) {
+	vals := h.Values("Idempotency-Key")
+	if len(vals) == 0 {
+		return "", nil
+	}
+	first := vals[0]
+	for _, v := range vals[1:] {
+		if v != first {
+			return "", fmt.Errorf("%w: conflicting Idempotency-Key headers", transport.ErrInvalidRequest)
+		}
+	}
+	if err := transport.ValidateIdempotencyKey(first); err != nil {
+		return "", err
+	}
+	return first, nil
+}
+
 func (s *restServer) dispatchEnvelope(w http.ResponseWriter, r *http.Request, op, resID string, allowEmpty bool, defaultStatus int) {
+	if resID != "" {
+		if err := transport.ValidateResourceID(resID); err != nil {
+			transport.WriteJSONError(w, err)
+			return
+		}
+	}
+	if _, err := validateIdempotencyHeader(r.Header); err != nil {
+		transport.WriteJSONError(w, err)
+		return
+	}
 	raw, err := s.decodeBody(r, nil, allowEmpty)
 	if err != nil {
 		transport.WriteJSONError(w, err)
@@ -420,8 +464,13 @@ func (s *restServer) handleLookupCatalog(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *restServer) handleGetProduct(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := transport.ValidateResourceID(id); err != nil {
+		transport.WriteJSONError(w, err)
+		return
+	}
 	req := schema.GetProductRequest{
-		ID: r.PathValue("id"),
+		ID: id,
 	}
 	q := r.URL.Query()
 	for k, vals := range q {

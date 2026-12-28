@@ -583,7 +583,7 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 	urlOpts := discovery.URLValidationOptions{AllowInsecureLoopback: cfg.allowInsecureLoopback}
 	if strings.TrimSpace(baseURL) != "" {
 		if _, err := discovery.ValidateURLWithOptions(baseURL, urlOpts); err != nil {
-			return nil, fmt.Errorf("transport: invalid baseURL %q: %w", baseURL, err)
+			return nil, fmt.Errorf("transport: invalid baseURL %q: %w", discovery.ScrubURLForTelemetry(baseURL), err)
 		}
 	}
 
@@ -591,7 +591,7 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 	if cfg.restEndpoint != "" {
 		u, err := discovery.ValidateEndpointURLWithOptions(cfg.restEndpoint, urlOpts)
 		if err != nil {
-			return nil, fmt.Errorf("transport: invalid REST endpoint %q: %w", cfg.restEndpoint, err)
+			return nil, fmt.Errorf("transport: invalid REST endpoint %q: %w", discovery.ScrubURLForTelemetry(cfg.restEndpoint), err)
 		}
 		shoppingBindings = append(shoppingBindings, discovery.ServiceBinding{
 			Version:   ver,
@@ -604,7 +604,7 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 	if cfg.mcpEndpoint != "" {
 		u, err := discovery.ValidateEndpointURLWithOptions(cfg.mcpEndpoint, urlOpts)
 		if err != nil {
-			return nil, fmt.Errorf("transport: invalid MCP endpoint %q: %w", cfg.mcpEndpoint, err)
+			return nil, fmt.Errorf("transport: invalid MCP endpoint %q: %w", discovery.ScrubURLForTelemetry(cfg.mcpEndpoint), err)
 		}
 		shoppingBindings = append(shoppingBindings, discovery.ServiceBinding{
 			Version:   ver,
@@ -617,7 +617,7 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 	if cfg.a2aEndpoint != "" {
 		u, err := discovery.ValidateEndpointURLWithOptions(cfg.a2aEndpoint, urlOpts)
 		if err != nil {
-			return nil, fmt.Errorf("transport: invalid A2A endpoint %q: %w", cfg.a2aEndpoint, err)
+			return nil, fmt.Errorf("transport: invalid A2A endpoint %q: %w", discovery.ScrubURLForTelemetry(cfg.a2aEndpoint), err)
 		}
 		shoppingBindings = append(shoppingBindings, discovery.ServiceBinding{
 			Version:   ver,

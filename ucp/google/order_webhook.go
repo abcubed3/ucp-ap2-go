@@ -177,37 +177,36 @@ func ValidateOrderWebhook(order *schema.Order, opts ...OrderValidationOption) []
 	lineItemIDs := make(map[string]struct{}, len(order.LineItems))
 	for i := range order.LineItems {
 		li := &order.LineItems[i]
-		prefix := fmt.Sprintf("line_items[%d]", i)
 		if strings.TrimSpace(li.ID) == "" {
-			add(prefix+".id", "required", "line item id is required")
+			add(fmt.Sprintf("line_items[%d].id", i), "required", "line item id is required")
 		} else if _, dup := lineItemIDs[li.ID]; dup {
-			add(prefix+".id", "duplicate_id", fmt.Sprintf("duplicate line item id %q", li.ID))
+			add(fmt.Sprintf("line_items[%d].id", i), "duplicate_id", fmt.Sprintf("duplicate line item id %q", li.ID))
 		} else {
 			lineItemIDs[li.ID] = struct{}{}
 		}
 		if strings.TrimSpace(li.Item.ID) == "" {
-			add(prefix+".item.id", "required", "line item item.id is required")
+			add(fmt.Sprintf("line_items[%d].item.id", i), "required", "line item item.id is required")
 		}
 		if strings.TrimSpace(li.Item.Title) == "" {
-			add(prefix+".item.title", "required", "line item item.title is required")
+			add(fmt.Sprintf("line_items[%d].item.title", i), "required", "line item item.title is required")
 		}
 		if li.Item.Price < 0 {
-			add(prefix+".item.price", "min_value", "line item item.price must be >= 0")
+			add(fmt.Sprintf("line_items[%d].item.price", i), "min_value", "line item item.price must be >= 0")
 		}
 		if li.Quantity.Total < 0 {
-			add(prefix+".quantity.total", "min_value", "quantity.total must be >= 0")
+			add(fmt.Sprintf("line_items[%d].quantity.total", i), "min_value", "quantity.total must be >= 0")
 		}
 		if li.Quantity.Fulfilled < 0 {
-			add(prefix+".quantity.fulfilled", "min_value", "quantity.fulfilled must be >= 0")
+			add(fmt.Sprintf("line_items[%d].quantity.fulfilled", i), "min_value", "quantity.fulfilled must be >= 0")
 		}
 		if li.Quantity.Total >= 0 && li.Quantity.Fulfilled > li.Quantity.Total {
-			add(prefix+".quantity.fulfilled", "exceeds_total", fmt.Sprintf("quantity.fulfilled (%d) exceeds quantity.total (%d)", li.Quantity.Fulfilled, li.Quantity.Total))
+			add(fmt.Sprintf("line_items[%d].quantity.fulfilled", i), "exceeds_total", fmt.Sprintf("quantity.fulfilled (%d) exceeds quantity.total (%d)", li.Quantity.Fulfilled, li.Quantity.Total))
 		}
 		if li.Status != "" {
 			expectedStatus := li.Quantity.FulfillmentStatus()
 			allowedRemoved := li.Status == "removed" && li.Quantity.Total == 0
 			if li.Status != expectedStatus && !allowedRemoved {
-				add(prefix+".status", "status_mismatch", fmt.Sprintf("status %q inconsistent with quantity total=%d fulfilled=%d (expected %q)", li.Status, li.Quantity.Total, li.Quantity.Fulfilled, expectedStatus))
+				add(fmt.Sprintf("line_items[%d].status", i), "status_mismatch", fmt.Sprintf("status %q inconsistent with quantity total=%d fulfilled=%d (expected %q)", li.Status, li.Quantity.Total, li.Quantity.Fulfilled, expectedStatus))
 			}
 		}
 	}
@@ -224,87 +223,91 @@ func ValidateOrderWebhook(order *schema.Order, opts ...OrderValidationOption) []
 			}
 		}
 
-		var (
-			hasShipped       bool
-			earliestShipTime time.Time
-			hasShipTime      bool
-			shippedItemTimes = make(map[string]time.Time)
-			shippedItems     = make(map[string]bool)
-			evTimes          = make([]time.Time, len(order.Fulfillment.Events))
-			evHasTime        = make([]bool, len(order.Fulfillment.Events))
-		)
+		if len(order.Fulfillment.Events) > 0 {
+			var (
+				hasShipped       bool
+				earliestShipTime time.Time
+				hasShipTime      bool
+				shippedItemTimes map[string]time.Time
+				shippedItems     map[string]bool
+				evTimes          = make([]time.Time, len(order.Fulfillment.Events))
+				evHasTime        = make([]bool, len(order.Fulfillment.Events))
+			)
 
-		// Pass 1: validate event fields, timestamps, line-item references, and index all shipped events
-		// so delivered-before-shipped checks do not depend on slice ordering.
-		for i := range order.Fulfillment.Events {
-			ev := &order.Fulfillment.Events[i]
-			prefix := fmt.Sprintf("fulfillment.events[%d]", i)
-			if utf8.RuneCountInString(ev.Description) > maxShippingDescRuneCount {
-				add(prefix+".description", "max_length", fmt.Sprintf("shipping event description exceeds %d characters", maxShippingDescRuneCount))
-			}
+			// Pass 1: validate event fields, timestamps, line-item references, and index all shipped events
+			// so delivered-before-shipped checks do not depend on slice ordering.
+			for i := range order.Fulfillment.Events {
+				ev := &order.Fulfillment.Events[i]
+				if utf8.RuneCountInString(ev.Description) > maxShippingDescRuneCount {
+					add(fmt.Sprintf("fulfillment.events[%d].description", i), "max_length", fmt.Sprintf("shipping event description exceeds %d characters", maxShippingDescRuneCount))
+				}
 
-			if strings.TrimSpace(ev.OccurredAt) == "" {
-				add(prefix+".occurred_at", "required", "fulfillment event occurred_at is required")
-			} else if t, ok := parseRFC3339Time(ev.OccurredAt); ok {
-				evTimes[i] = t
-				evHasTime[i] = true
-			} else {
-				add(prefix+".occurred_at", "invalid_format", fmt.Sprintf("fulfillment event occurred_at %q must be RFC 3339", ev.OccurredAt))
-			}
+				if strings.TrimSpace(ev.OccurredAt) == "" {
+					add(fmt.Sprintf("fulfillment.events[%d].occurred_at", i), "required", "fulfillment event occurred_at is required")
+				} else if t, ok := parseRFC3339Time(ev.OccurredAt); ok {
+					evTimes[i] = t
+					evHasTime[i] = true
+				} else {
+					add(fmt.Sprintf("fulfillment.events[%d].occurred_at", i), "invalid_format", fmt.Sprintf("fulfillment event occurred_at %q must be RFC 3339", ev.OccurredAt))
+				}
 
-			if ev.Type == schema.FulfillmentEventShipped {
-				hasShipped = true
-				if evHasTime[i] && (!hasShipTime || evTimes[i].Before(earliestShipTime)) {
-					earliestShipTime = evTimes[i]
-					hasShipTime = true
+				if ev.Type == schema.FulfillmentEventShipped {
+					hasShipped = true
+					if evHasTime[i] && (!hasShipTime || evTimes[i].Before(earliestShipTime)) {
+						earliestShipTime = evTimes[i]
+						hasShipTime = true
+					}
+					if strings.TrimSpace(ev.TrackingNumber) == "" {
+						add(fmt.Sprintf("fulfillment.events[%d].tracking_number", i), "required", "shipped fulfillment event requires tracking_number")
+					}
+					if strings.TrimSpace(ev.TrackingURL) == "" {
+						add(fmt.Sprintf("fulfillment.events[%d].tracking_url", i), "required", "shipped fulfillment event requires tracking_url")
+					} else if _, err := discovery.ValidateHTTPSURL(ev.TrackingURL); err != nil {
+						add(fmt.Sprintf("fulfillment.events[%d].tracking_url", i), "invalid_url", fmt.Sprintf("tracking_url must be a valid HTTPS URL: %v", err))
+					}
+					if len(ev.LineItems) > 0 && shippedItems == nil {
+						shippedItems = make(map[string]bool, len(ev.LineItems))
+						shippedItemTimes = make(map[string]time.Time, len(ev.LineItems))
+					}
+					for _, ref := range ev.LineItems {
+						shippedItems[ref.ID] = true
+						if evHasTime[i] {
+							prev, ok := shippedItemTimes[ref.ID]
+							if !ok || evTimes[i].Before(prev) {
+								shippedItemTimes[ref.ID] = evTimes[i]
+							}
+						}
+					}
 				}
-				if strings.TrimSpace(ev.TrackingNumber) == "" {
-					add(prefix+".tracking_number", "required", "shipped fulfillment event requires tracking_number")
-				}
-				if strings.TrimSpace(ev.TrackingURL) == "" {
-					add(prefix+".tracking_url", "required", "shipped fulfillment event requires tracking_url")
-				} else if _, err := discovery.ValidateHTTPSURL(ev.TrackingURL); err != nil {
-					add(prefix+".tracking_url", "invalid_url", fmt.Sprintf("tracking_url must be a valid HTTPS URL: %v", err))
-				}
-				for _, ref := range ev.LineItems {
-					shippedItems[ref.ID] = true
-					if evHasTime[i] {
-						prev, ok := shippedItemTimes[ref.ID]
-						if !ok || evTimes[i].Before(prev) {
-							shippedItemTimes[ref.ID] = evTimes[i]
+
+				for j, ref := range ev.LineItems {
+					if len(lineItemIDs) > 0 {
+						if _, exists := lineItemIDs[ref.ID]; !exists {
+							add(fmt.Sprintf("fulfillment.events[%d].line_items[%d].id", i, j), "unknown_line_item", fmt.Sprintf("event references unknown line item %q", ref.ID))
 						}
 					}
 				}
 			}
 
-			for j, ref := range ev.LineItems {
-				if len(lineItemIDs) > 0 {
-					if _, exists := lineItemIDs[ref.ID]; !exists {
-						add(fmt.Sprintf("%s.line_items[%d].id", prefix, j), "unknown_line_item", fmt.Sprintf("event references unknown line item %q", ref.ID))
-					}
+			// Pass 2: validate delivered events against indexed shipped events.
+			for i := range order.Fulfillment.Events {
+				ev := &order.Fulfillment.Events[i]
+				if ev.Type != schema.FulfillmentEventDelivered {
+					continue
 				}
-			}
-		}
-
-		// Pass 2: validate delivered events against indexed shipped events.
-		for i := range order.Fulfillment.Events {
-			ev := &order.Fulfillment.Events[i]
-			if ev.Type != schema.FulfillmentEventDelivered {
-				continue
-			}
-			prefix := fmt.Sprintf("fulfillment.events[%d]", i)
-			if !hasShipped {
-				add(prefix+".type", "invalid_sequence", "delivered event must be preceded by a shipped event")
-				continue
-			}
-			if evHasTime[i] && hasShipTime && evTimes[i].Before(earliestShipTime) {
-				add(prefix+".occurred_at", "invalid_sequence", "delivered event timestamp precedes shipped event")
-			}
-			for _, ref := range ev.LineItems {
-				if len(shippedItems) > 0 && !shippedItems[ref.ID] {
-					add(prefix+".line_items", "invalid_sequence", fmt.Sprintf("delivered line item %q was not previously marked shipped", ref.ID))
-				} else if st, ok := shippedItemTimes[ref.ID]; ok && evHasTime[i] && evTimes[i].Before(st) {
-					add(prefix+".occurred_at", "invalid_sequence", fmt.Sprintf("delivered timestamp for line item %q precedes shipped timestamp", ref.ID))
+				if !hasShipped {
+					add(fmt.Sprintf("fulfillment.events[%d].type", i), "invalid_sequence", "delivered event must be preceded by a shipped event")
+					continue
+				}
+				if evHasTime[i] && hasShipTime && evTimes[i].Before(earliestShipTime) {
+					add(fmt.Sprintf("fulfillment.events[%d].occurred_at", i), "invalid_sequence", "delivered event timestamp precedes shipped event")
+				}
+				for _, ref := range ev.LineItems {
+					if len(shippedItems) > 0 && !shippedItems[ref.ID] {
+						add(fmt.Sprintf("fulfillment.events[%d].line_items", i), "invalid_sequence", fmt.Sprintf("delivered line item %q was not previously marked shipped", ref.ID))
+					} else if st, ok := shippedItemTimes[ref.ID]; ok && evHasTime[i] && evTimes[i].Before(st) {
+						add(fmt.Sprintf("fulfillment.events[%d].occurred_at", i), "invalid_sequence", fmt.Sprintf("delivered timestamp for line item %q precedes shipped timestamp", ref.ID))
+					}
 				}
 			}
 		}
@@ -660,7 +663,7 @@ func (c *OrderWebhookClient) buildSignedPayloadRequest(ctx context.Context, payl
 	if c.apiKeyInQuery {
 		u, err := url.Parse(target)
 		if err != nil {
-			return nil, fmt.Errorf("google: parsing endpoint URL: %w", err)
+			return nil, fmt.Errorf("google: parsing endpoint URL: %s", scrubAPIKey(err.Error(), c.apiKey))
 		}
 		q := u.Query()
 		q.Set("key", c.apiKey)
@@ -670,7 +673,7 @@ func (c *OrderWebhookClient) buildSignedPayloadRequest(ctx context.Context, payl
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("google: building order webhook request: %w", err)
+		return nil, fmt.Errorf("google: building order webhook request: %s", scrubAPIKey(err.Error(), c.apiKey))
 	}
 	req.Host = req.URL.Host
 	req.Header.Set("Content-Type", "application/json")
@@ -705,7 +708,7 @@ func (c *OrderWebhookClient) buildSignedPayloadRequest(ctx context.Context, payl
 		Clock:             c.clock,
 		CoveredComponents: covered,
 	}); err != nil {
-		return nil, fmt.Errorf("google: signing order webhook request: %w", err)
+		return nil, fmt.Errorf("google: signing order webhook request: %s", scrubAPIKey(err.Error(), c.apiKey))
 	}
 	return req, nil
 }
@@ -725,7 +728,7 @@ func (c *OrderWebhookClient) deliverOnce(ctx context.Context, payload []byte, ev
 
 	resp, err := c.client.Do(req) // #nosec G107,G704 -- URL validated via discovery.ValidateURLWithOptions and dialer hardened by SSRFDialControl
 	if err != nil {
-		safeErr := sanitizeHTTPClientError(err)
+		safeErr := sanitizeHTTPClientError(err, c.apiKey)
 		if errors.Is(err, discovery.ErrSSRFBlocked) {
 			return nil, false, 0, safeErr
 		}
@@ -745,7 +748,7 @@ func (c *OrderWebhookClient) deliverOnce(ctx context.Context, payload []byte, ev
 		if ctx.Err() != nil {
 			return nil, false, 0, ctx.Err()
 		}
-		return nil, true, 0, fmt.Errorf("google: reading order webhook response: %w", readErr)
+		return nil, true, 0, fmt.Errorf("google: reading order webhook response: %s", scrubAPIKey(readErr.Error(), c.apiKey))
 	}
 	if int64(len(body)) > c.maxRespBytes {
 		return nil, false, 0, fmt.Errorf("google: order webhook response exceeds %d bytes", c.maxRespBytes)
@@ -762,7 +765,7 @@ func (c *OrderWebhookClient) deliverOnce(ctx context.Context, payload []byte, ev
 		}, false, 0, nil
 	}
 
-	snippet := truncateUTF8(transport.SanitizeMessage(string(body)), maxOrderWebhookErrBodyBytes)
+	snippet := truncateUTF8(transport.SanitizeMessage(scrubAPIKey(string(body), c.apiKey)), maxOrderWebhookErrBodyBytes)
 	// Retry strictly on 5xx; NEVER retry any 4xx response.
 	if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
 		retryAfter, _ := transport.ParseRetryAfter(resp.Header.Get("Retry-After"), c.clock())
@@ -859,7 +862,18 @@ func scrubWebhookURL(raw string) string {
 	return scrubbed
 }
 
-func sanitizeHTTPClientError(err error) error {
+func scrubAPIKey(s, apiKey string) string {
+	if apiKey == "" || s == "" {
+		return s
+	}
+	s = strings.ReplaceAll(s, apiKey, "[REDACTED]")
+	if esc := url.QueryEscape(apiKey); esc != apiKey {
+		s = strings.ReplaceAll(s, esc, "[REDACTED]")
+	}
+	return s
+}
+
+func sanitizeHTTPClientError(err error, apiKey string) error {
 	if err == nil {
 		return nil
 	}
@@ -867,7 +881,13 @@ func sanitizeHTTPClientError(err error) error {
 	if errors.As(err, &urlErr) {
 		cp := *urlErr
 		cp.URL = scrubWebhookURL(urlErr.URL)
+		if cp.Err != nil && apiKey != "" {
+			cp.Err = errors.New(scrubAPIKey(cp.Err.Error(), apiKey))
+		}
 		return &cp
+	}
+	if apiKey != "" {
+		return errors.New(scrubAPIKey(err.Error(), apiKey))
 	}
 	return err
 }

@@ -2214,8 +2214,9 @@ func (m *Merchant) CreateCart(_ context.Context, req *schema.CreateCartRequest) 
 		Loyalty:    loyalty,
 		ExpiresAt:  m.clock().UTC().Add(24 * time.Hour).Format(time.RFC3339),
 	}
-	m.carts[cart.ID] = cart
-	return &cart, nil
+	m.carts[cart.ID] = cloneCartValue(cart)
+	out := cloneCartValue(cart)
+	return &out, nil
 }
 
 // GetCart implements [transport.MerchantService].
@@ -2226,7 +2227,8 @@ func (m *Merchant) GetCart(_ context.Context, id string) (*schema.Cart, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: cart %q", transport.ErrNotFound, id)
 	}
-	return &c, nil
+	out := cloneCartValue(c)
+	return &out, nil
 }
 
 // UpdateCart implements [transport.MerchantService].
@@ -2237,6 +2239,7 @@ func (m *Merchant) UpdateCart(_ context.Context, id string, req *schema.UpdateCa
 	if !ok {
 		return nil, fmt.Errorf("%w: cart %q", transport.ErrNotFound, id)
 	}
+	c = cloneCartValue(c)
 	if c.Status != "active" {
 		return nil, fmt.Errorf("%w: cart %q is %s", transport.ErrConflict, id, c.Status)
 	}
@@ -2279,8 +2282,9 @@ func (m *Merchant) UpdateCart(_ context.Context, id string, req *schema.UpdateCa
 	c.Discounts = discounts
 	c.Loyalty = loyalty
 	c.Totals = computeTotals(subtotal, discountAmt+loyaltyDiscount, 0)
-	m.carts[id] = c
-	return &c, nil
+	m.carts[id] = cloneCartValue(c)
+	out := cloneCartValue(c)
+	return &out, nil
 }
 
 // CancelCart implements [transport.MerchantService].
@@ -2291,9 +2295,11 @@ func (m *Merchant) CancelCart(_ context.Context, id string) (*schema.Cart, error
 	if !ok {
 		return nil, fmt.Errorf("%w: cart %q", transport.ErrNotFound, id)
 	}
+	c = cloneCartValue(c)
 	c.Status = "canceled"
-	m.carts[id] = c
-	return &c, nil
+	m.carts[id] = cloneCartValue(c)
+	out := cloneCartValue(c)
+	return &out, nil
 }
 
 // CreateCheckout implements [transport.MerchantService].
@@ -2316,13 +2322,14 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 		if cart.Status == "canceled" || cart.Status == "expired" {
 			return nil, fmt.Errorf("%w: cart %q is %s", transport.ErrConflict, req.CartID, cart.Status)
 		}
+		cart = cloneCartValue(cart)
 		currency = cart.Currency
-		lineItems = slices.Clone(cart.LineItems)
-		discIn = cart.Discounts
-		loyIn = cart.Loyalty
-		cartBuyer = cart.Buyer
+		lineItems = cloneLineItems(cart.LineItems)
+		discIn = cloneDiscountsExtension(cart.Discounts)
+		loyIn = cloneLoyaltyExtension(cart.Loyalty)
+		cartBuyer = cloneBuyer(cart.Buyer)
 		cart.Status = "converted"
-		m.carts[req.CartID] = cart
+		m.carts[req.CartID] = cloneCartValue(cart)
 	}
 
 	if len(req.LineItems) > 0 {
@@ -2397,8 +2404,9 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 		m.markRequiresEscalation(&chk)
 	}
 
-	m.checkouts[chk.ID] = chk
-	return &chk, nil
+	m.checkouts[chk.ID] = cloneCheckoutValue(chk)
+	out := cloneCheckoutValue(chk)
+	return &out, nil
 }
 
 // GetCheckout implements [transport.MerchantService].
@@ -2410,7 +2418,8 @@ func (m *Merchant) GetCheckout(ctx context.Context, id string) (*schema.Checkout
 	if !ok {
 		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
 	}
-	return &chk, nil
+	out := cloneCheckoutValue(chk)
+	return &out, nil
 }
 
 // UpdateCheckout implements [transport.MerchantService].
@@ -2422,6 +2431,7 @@ func (m *Merchant) UpdateCheckout(ctx context.Context, id string, req *schema.Up
 	if !ok {
 		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
 	}
+	chk = cloneCheckoutValue(chk)
 	if chk.Status == "completed" || chk.Status == "canceled" || chk.Status == "complete_in_progress" {
 		return nil, fmt.Errorf("%w: checkout %q is %s", transport.ErrConflict, id, chk.Status)
 	}
@@ -2487,8 +2497,9 @@ func (m *Merchant) UpdateCheckout(ctx context.Context, id string, req *schema.Up
 		chk.Messages = nil
 	}
 
-	m.checkouts[id] = chk
-	return &chk, nil
+	m.checkouts[id] = cloneCheckoutValue(chk)
+	out := cloneCheckoutValue(chk)
+	return &out, nil
 }
 
 // CompleteCheckout implements [transport.MerchantService].
@@ -2501,6 +2512,7 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 	if !ok {
 		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
 	}
+	chk = cloneCheckoutValue(chk)
 	if chk.Status == "canceled" || chk.Status == "complete_in_progress" {
 		return nil, fmt.Errorf("%w: checkout %q is %s", transport.ErrConflict, id, chk.Status)
 	}
@@ -2585,23 +2597,27 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 		if err := m.markRequires3DSDeviceData(&chk, primaryInstrumentID); err != nil {
 			return nil, err
 		}
-		m.checkouts[id] = chk
-		return &chk, nil
+		m.checkouts[id] = cloneCheckoutValue(chk)
+		out := cloneCheckoutValue(chk)
+		return &out, nil
 	case Token3DSChallenge:
 		if err := m.markRequires3DSChallenge(&chk, primaryInstrumentID); err != nil {
 			return nil, err
 		}
-		m.checkouts[id] = chk
-		return &chk, nil
+		m.checkouts[id] = cloneCheckoutValue(chk)
+		out := cloneCheckoutValue(chk)
+		return &out, nil
 	case TokenRequiresEscalation:
 		m.markRequiresEscalation(&chk)
-		m.checkouts[id] = chk
-		return &chk, nil
+		m.checkouts[id] = cloneCheckoutValue(chk)
+		out := cloneCheckoutValue(chk)
+		return &out, nil
 	}
 
 	m.finalizeCheckoutLocked(ctx, &chk)
-	m.checkouts[id] = chk
-	return &chk, nil
+	m.checkouts[id] = cloneCheckoutValue(chk)
+	out := cloneCheckoutValue(chk)
+	return &out, nil
 }
 
 // SimulateThreeDSAction resolves or advances an in-progress out-of-band 3DS2
@@ -2614,6 +2630,7 @@ func (m *Merchant) SimulateThreeDSAction(ctx context.Context, id, outcome string
 	if !ok {
 		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
 	}
+	chk = cloneCheckoutValue(chk)
 	if chk.Status != "complete_in_progress" {
 		return nil, fmt.Errorf("%w: checkout %q is %s, expected complete_in_progress", transport.ErrConflict, id, chk.Status)
 	}
@@ -2643,8 +2660,9 @@ func (m *Merchant) SimulateThreeDSAction(ctx context.Context, id, outcome string
 	default:
 		return nil, fmt.Errorf("%w: unsupported 3DS action outcome %q", transport.ErrInvalidRequest, outcome)
 	}
-	m.checkouts[id] = chk
-	return &chk, nil
+	m.checkouts[id] = cloneCheckoutValue(chk)
+	out := cloneCheckoutValue(chk)
+	return &out, nil
 }
 
 func (m *Merchant) finalizeCheckoutLocked(ctx context.Context, chk *schema.Checkout) {
@@ -2736,8 +2754,9 @@ func (m *Merchant) CancelCheckout(_ context.Context, id string) (*schema.Checkou
 	chk.ContinueURL = ""
 	chk.Actions = nil
 	chk.Messages = nil
-	m.checkouts[id] = chk
-	return &chk, nil
+	m.checkouts[id] = cloneCheckoutValue(chk)
+	out := cloneCheckoutValue(chk)
+	return &out, nil
 }
 
 // GetOrder implements [transport.OrderService], enforcing caller ownership
@@ -3067,16 +3086,355 @@ func allOrderLineItemsFulfilled(items []schema.OrderLineItem) bool {
 	return hasActive
 }
 
-func cloneOrderValue(ord schema.Order) schema.Order {
-	raw, err := json.Marshal(ord)
-	if err != nil {
-		return ord
+func cloneMoneyPtr(m *schema.Money) *schema.Money {
+	if m == nil {
+		return nil
 	}
-	var cp schema.Order
-	if err := json.Unmarshal(raw, &cp); err != nil {
-		return ord
+	cp := *m
+	return &cp
+}
+
+func cloneRawJSON(r json.RawMessage) json.RawMessage {
+	if r == nil {
+		return nil
+	}
+	return slices.Clone(r)
+}
+
+func cloneUCPMeta(meta *schema.UCPMeta) *schema.UCPMeta {
+	if meta == nil {
+		return nil
+	}
+	cp := *meta
+	if meta.Services != nil {
+		cp.Services = make(map[string][]schema.ServiceBinding, len(meta.Services))
+		for k, s := range meta.Services {
+			cloned := make([]schema.ServiceBinding, len(s))
+			for i, b := range s {
+				b.AllowedOrigins = slices.Clone(b.AllowedOrigins)
+				b.Config = cloneRawJSON(b.Config)
+				cloned[i] = b
+			}
+			cp.Services[k] = cloned
+		}
+	}
+	if meta.Capabilities != nil {
+		cp.Capabilities = make(map[string][]schema.CapabilityEntry, len(meta.Capabilities))
+		for k, s := range meta.Capabilities {
+			cloned := make([]schema.CapabilityEntry, len(s))
+			for i, c := range s {
+				c.Extends = slices.Clone(c.Extends)
+				c.Config = cloneRawJSON(c.Config)
+				c.Extensions = schema.CloneExtensions(c.Extensions)
+				cloned[i] = c
+			}
+			cp.Capabilities[k] = cloned
+		}
+	}
+	if meta.PaymentHandlers != nil {
+		cp.PaymentHandlers = make(map[string][]schema.PaymentHandlerEntry, len(meta.PaymentHandlers))
+		for k, s := range meta.PaymentHandlers {
+			cloned := make([]schema.PaymentHandlerEntry, len(s))
+			for i, h := range s {
+				h.Config = cloneRawJSON(h.Config)
+				cloned[i] = h
+			}
+			cp.PaymentHandlers[k] = cloned
+		}
+	}
+	if meta.MapOrder != nil {
+		cp.MapOrder = make(map[string][]string, len(meta.MapOrder))
+		for k, s := range meta.MapOrder {
+			cp.MapOrder[k] = slices.Clone(s)
+		}
+	}
+	cp.Extensions = schema.CloneExtensions(meta.Extensions)
+	return &cp
+}
+
+func cloneBuyer(b *schema.Buyer) *schema.Buyer {
+	if b == nil {
+		return nil
+	}
+	cp := *b
+	if b.Consent != nil {
+		c := *b.Consent
+		c.Links = slices.Clone(b.Consent.Links)
+		if b.Consent.Segments != nil {
+			c.Segments = make(map[string]schema.ConsentSegmentState, len(b.Consent.Segments))
+			for k, seg := range b.Consent.Segments {
+				seg.Links = slices.Clone(seg.Links)
+				seg.Extensions = schema.CloneExtensions(seg.Extensions)
+				c.Segments[k] = seg
+			}
+		}
+		if b.Consent.Entries != nil {
+			c.Entries = make([]schema.ConsentEntry, len(b.Consent.Entries))
+			for i, ent := range b.Consent.Entries {
+				ent.Links = slices.Clone(ent.Links)
+				if ent.Segments != nil {
+					segs := make(map[string]schema.ConsentSegmentState, len(ent.Segments))
+					for k, seg := range ent.Segments {
+						seg.Links = slices.Clone(seg.Links)
+						seg.Extensions = schema.CloneExtensions(seg.Extensions)
+						segs[k] = seg
+					}
+					ent.Segments = segs
+				}
+				ent.Extensions = schema.CloneExtensions(ent.Extensions)
+				c.Entries[i] = ent
+			}
+		}
+		c.Extensions = schema.CloneExtensions(b.Consent.Extensions)
+		cp.Consent = &c
+	}
+	return &cp
+}
+
+func cloneLineItems(items []schema.LineItem) []schema.LineItem {
+	if items == nil {
+		return nil
+	}
+	cp := make([]schema.LineItem, len(items))
+	for i, it := range items {
+		it.Item.Extensions = schema.CloneExtensions(it.Item.Extensions)
+		it.Totals = slices.Clone(it.Totals)
+		it.Extensions = schema.CloneExtensions(it.Extensions)
+		cp[i] = it
 	}
 	return cp
+}
+
+func cloneOrderLineItems(items []schema.OrderLineItem) []schema.OrderLineItem {
+	if items == nil {
+		return nil
+	}
+	cp := make([]schema.OrderLineItem, len(items))
+	for i, it := range items {
+		it.Item.Extensions = schema.CloneExtensions(it.Item.Extensions)
+		it.Totals = slices.Clone(it.Totals)
+		it.Extensions = schema.CloneExtensions(it.Extensions)
+		cp[i] = it
+	}
+	return cp
+}
+
+func cloneDiscountsExtension(d *schema.DiscountsExtension) *schema.DiscountsExtension {
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	cp.Codes = slices.Clone(d.Codes)
+	if d.Applied != nil {
+		cp.Applied = make([]schema.AppliedDiscount, len(d.Applied))
+		for i, a := range d.Applied {
+			a.Allocations = slices.Clone(a.Allocations)
+			cp.Applied[i] = a
+		}
+	}
+	cp.Extensions = schema.CloneExtensions(d.Extensions)
+	return &cp
+}
+
+func clonePostalAddressPtr(a *schema.PostalAddress) *schema.PostalAddress {
+	if a == nil {
+		return nil
+	}
+	cp := *a
+	return &cp
+}
+
+func cloneTimeWindowPtr(tw *schema.FulfillmentTimeWindow) *schema.FulfillmentTimeWindow {
+	if tw == nil {
+		return nil
+	}
+	cp := *tw
+	return &cp
+}
+
+func cloneFulfillmentOptions(opts []schema.FulfillmentOption) []schema.FulfillmentOption {
+	if opts == nil {
+		return nil
+	}
+	cp := make([]schema.FulfillmentOption, len(opts))
+	for i, o := range opts {
+		o.TimeWindow = cloneTimeWindowPtr(o.TimeWindow)
+		cp[i] = o
+	}
+	return cp
+}
+
+func cloneFulfillmentGroups(groups []schema.FulfillmentGroup) []schema.FulfillmentGroup {
+	if groups == nil {
+		return nil
+	}
+	cp := make([]schema.FulfillmentGroup, len(groups))
+	for i, g := range groups {
+		g.LineItemIDs = slices.Clone(g.LineItemIDs)
+		g.Options = cloneFulfillmentOptions(g.Options)
+		g.Destination = clonePostalAddressPtr(g.Destination)
+		g.TimeWindow = cloneTimeWindowPtr(g.TimeWindow)
+		g.Extensions = schema.CloneExtensions(g.Extensions)
+		cp[i] = g
+	}
+	return cp
+}
+
+func cloneFulfillment(f *schema.Fulfillment) *schema.Fulfillment {
+	if f == nil {
+		return nil
+	}
+	cp := *f
+	cp.Methods = slices.Clone(f.Methods)
+	cp.Options = cloneFulfillmentOptions(f.Options)
+	cp.Destination = clonePostalAddressPtr(f.Destination)
+	cp.TimeWindow = cloneTimeWindowPtr(f.TimeWindow)
+	cp.Groups = cloneFulfillmentGroups(f.Groups)
+	cp.Extensions = schema.CloneExtensions(f.Extensions)
+	return &cp
+}
+
+func cloneOrderFulfillment(f *schema.OrderFulfillment) *schema.OrderFulfillment {
+	if f == nil {
+		return nil
+	}
+	cp := *f
+	cp.Methods = slices.Clone(f.Methods)
+	cp.Options = cloneFulfillmentOptions(f.Options)
+	cp.Destination = clonePostalAddressPtr(f.Destination)
+	cp.TimeWindow = cloneTimeWindowPtr(f.TimeWindow)
+	cp.Groups = cloneFulfillmentGroups(f.Groups)
+	if f.Expectations != nil {
+		cp.Expectations = make([]schema.FulfillmentExpectation, len(f.Expectations))
+		for i, ex := range f.Expectations {
+			ex.LineItems = slices.Clone(ex.LineItems)
+			ex.Destination = clonePostalAddressPtr(ex.Destination)
+			ex.Extensions = schema.CloneExtensions(ex.Extensions)
+			cp.Expectations[i] = ex
+		}
+	}
+	if f.Events != nil {
+		cp.Events = make([]schema.FulfillmentEvent, len(f.Events))
+		for i, ev := range f.Events {
+			ev.LineItems = slices.Clone(ev.LineItems)
+			ev.Extensions = schema.CloneExtensions(ev.Extensions)
+			cp.Events[i] = ev
+		}
+	}
+	cp.Extensions = schema.CloneExtensions(f.Extensions)
+	return &cp
+}
+
+func clonePaymentBlock(p *schema.PaymentBlock) *schema.PaymentBlock {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if p.Handlers != nil {
+		cp.Handlers = make([]schema.PaymentHandlerRef, len(p.Handlers))
+		for i, h := range p.Handlers {
+			h.Config = cloneRawJSON(h.Config)
+			cp.Handlers[i] = h
+		}
+	}
+	if p.Instruments != nil {
+		cp.Instruments = make([]schema.PaymentInstrument, len(p.Instruments))
+		for i, inst := range p.Instruments {
+			inst.Credential = cloneRawJSON(inst.Credential)
+			inst.Amount = cloneMoneyPtr(inst.Amount)
+			inst.Extensions = schema.CloneExtensions(inst.Extensions)
+			cp.Instruments[i] = inst
+		}
+	}
+	if p.Terms != nil {
+		t := *p.Terms
+		t.Deposit = cloneMoneyPtr(p.Terms.Deposit)
+		t.DueNow = cloneMoneyPtr(p.Terms.DueNow)
+		t.Installments = slices.Clone(p.Terms.Installments)
+		t.Extensions = schema.CloneExtensions(p.Terms.Extensions)
+		cp.Terms = &t
+	}
+	cp.Schedules = slices.Clone(p.Schedules)
+	return &cp
+}
+
+func clonePaymentActions(actions map[string][]schema.PaymentAction) map[string][]schema.PaymentAction {
+	if actions == nil {
+		return nil
+	}
+	cp := make(map[string][]schema.PaymentAction, len(actions))
+	for k, list := range actions {
+		cloned := make([]schema.PaymentAction, len(list))
+		for i, a := range list {
+			a.Config.Extensions = schema.CloneExtensions(a.Config.Extensions)
+			a.Extensions = schema.CloneExtensions(a.Extensions)
+			cloned[i] = a
+		}
+		cp[k] = cloned
+	}
+	return cp
+}
+
+func cloneCartValue(c schema.Cart) schema.Cart {
+	c.UCP = cloneUCPMeta(c.UCP)
+	c.LineItems = cloneLineItems(c.LineItems)
+	c.Totals = slices.Clone(c.Totals)
+	c.Buyer = cloneBuyer(c.Buyer)
+	c.Discounts = cloneDiscountsExtension(c.Discounts)
+	c.Loyalty = cloneLoyaltyExtension(c.Loyalty)
+	if c.Actions != nil {
+		actions := make([]schema.Action, len(c.Actions))
+		for i, a := range c.Actions {
+			a.Config = cloneRawJSON(a.Config)
+			a.Extensions = schema.CloneExtensions(a.Extensions)
+			actions[i] = a
+		}
+		c.Actions = actions
+	}
+	c.Extensions = schema.CloneExtensions(c.Extensions)
+	return c
+}
+
+func cloneCheckoutValue(chk schema.Checkout) schema.Checkout {
+	chk.UCP = cloneUCPMeta(chk.UCP)
+	chk.LineItems = cloneLineItems(chk.LineItems)
+	chk.Totals = slices.Clone(chk.Totals)
+	chk.Buyer = cloneBuyer(chk.Buyer)
+	chk.Fulfillment = cloneFulfillment(chk.Fulfillment)
+	chk.Payment = clonePaymentBlock(chk.Payment)
+	chk.Discounts = cloneDiscountsExtension(chk.Discounts)
+	chk.Loyalty = cloneLoyaltyExtension(chk.Loyalty)
+	if chk.Order != nil {
+		ord := cloneOrderValue(*chk.Order)
+		chk.Order = &ord
+	}
+	chk.Messages = slices.Clone(chk.Messages)
+	chk.Actions = clonePaymentActions(chk.Actions)
+	chk.Extensions = schema.CloneExtensions(chk.Extensions)
+	chk.ClearWireJSON()
+	return chk
+}
+
+func cloneOrderValue(ord schema.Order) schema.Order {
+	ord.UCP = cloneUCPMeta(ord.UCP)
+	ord.LineItems = cloneOrderLineItems(ord.LineItems)
+	ord.Totals = slices.Clone(ord.Totals)
+	ord.Fulfillment = cloneOrderFulfillment(ord.Fulfillment)
+	if ord.Adjustments != nil {
+		adjs := make([]schema.OrderAdjustment, len(ord.Adjustments))
+		for i, a := range ord.Adjustments {
+			a.Amount = cloneMoneyPtr(a.Amount)
+			a.LineItems = slices.Clone(a.LineItems)
+			a.Extensions = schema.CloneExtensions(a.Extensions)
+			adjs[i] = a
+		}
+		ord.Adjustments = adjs
+	}
+	ord.Payment = clonePaymentBlock(ord.Payment)
+	ord.Discounts = cloneDiscountsExtension(ord.Discounts)
+	ord.Loyalty = cloneLoyaltyExtension(ord.Loyalty)
+	ord.Extensions = schema.CloneExtensions(ord.Extensions)
+	return ord
 }
 
 func (m *Merchant) markRequiresEscalation(chk *schema.Checkout) {

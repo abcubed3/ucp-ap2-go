@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -276,7 +277,7 @@ var (
 	emailSecretPattern      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	panSecretPattern        = regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`)
 	phoneSecretPattern      = regexp.MustCompile(`(?:\+\d{1,3}[\s.-]?(?:\(\d{3}\)|\d{3})[\s.-]?\d{3}[\s.-]?\d{4}|\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}|\b\d{10})\b`)
-	urlUserinfoPattern      = regexp.MustCompile(`https?://[^/\s@]+@`)
+	urlUserinfoPattern      = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^\s/]+@`)
 )
 
 // ScrubSecrets redacts explicit secret strings, Bearer/Basic credentials, URL
@@ -290,10 +291,13 @@ func ScrubSecrets(s string, secrets ...string) string {
 	for _, secret := range secrets {
 		if secret != "" {
 			s = strings.ReplaceAll(s, secret, "[REDACTED]")
+			if esc := url.QueryEscape(secret); esc != secret {
+				s = strings.ReplaceAll(s, esc, "[REDACTED]")
+			}
 		}
 	}
 	s = authHeaderSecretPattern.ReplaceAllString(s, "$1 [REDACTED]")
-	s = urlUserinfoPattern.ReplaceAllString(s, "https://[REDACTED]@")
+	s = urlUserinfoPattern.ReplaceAllString(s, "${1}[REDACTED]@")
 	s = emailSecretPattern.ReplaceAllString(s, "[REDACTED]")
 	s = panSecretPattern.ReplaceAllStringFunc(s, func(m string) string {
 		if passesLuhn(m) {

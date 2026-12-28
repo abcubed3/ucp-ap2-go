@@ -135,6 +135,9 @@ func parseBundleOpenRPCTools(version string, services map[string][]byte) (map[st
 		if dir == "." || dir == "" {
 			return nil, fmt.Errorf("spec: %s OpenRPC file %q must be nested under a service directory", version, relPath)
 		}
+		if _, dup := out[dir]; dup {
+			return nil, fmt.Errorf("spec: %s duplicate OpenRPC manifest for service directory %q", version, dir)
+		}
 		tools, err := parseOpenRPCDocument(version, clean, services[relPath])
 		if err != nil {
 			return nil, err
@@ -190,8 +193,18 @@ func buildMethodInputSchema(m openRPCMethod, comps *openRPCComponents) (json.Raw
 	var required []string
 	seenParams := make(map[string]struct{}, len(m.Params))
 
+	const (
+		maxOpenRPCRefDepth = 64
+		maxOpenRPCNodes    = 10000
+		maxOpenRPCBytes    = 2 << 20
+	)
+	budget := &openRPCBudget{
+		maxDepth: maxOpenRPCRefDepth,
+		maxNodes: maxOpenRPCNodes,
+		parsed:   make(map[string]any),
+	}
 	for i, p := range m.Params {
-		resolved, err := resolveOpenRPCParam(p, comps, nil)
+		resolved, err := resolveOpenRPCParam(p, comps, nil, 0)
 		if err != nil {
 			return nil, fmt.Errorf("param[%d]: %w", i, err)
 		}
@@ -208,9 +221,13 @@ func buildMethodInputSchema(m openRPCMethod, comps *openRPCComponents) (json.Raw
 		if len(schemaBytes) == 0 {
 			schemaBytes = []byte(`{}`)
 		}
-		inlined, err := inlineOpenRPCSchemaRefs(schemaBytes, comps, nil)
+		inlined, err := inlineOpenRPCSchemaRefs(schemaBytes, comps, nil, budget)
 		if err != nil {
 			return nil, fmt.Errorf("param %q schema: %w", paramName, err)
+		}
+		budget.bytes += len(inlined)
+		if budget.bytes > maxOpenRPCBytes {
+			return nil, fmt.Errorf("param %q schema: expanded OpenRPC schema exceeds %d bytes", paramName, maxOpenRPCBytes)
 		}
 		props[paramName] = inlined
 		if resolved.Required {
@@ -230,9 +247,20 @@ func buildMethodInputSchema(m openRPCMethod, comps *openRPCComponents) (json.Raw
 	return encoded, nil
 }
 
-func resolveOpenRPCParam(p openRPCParam, comps *openRPCComponents, visited map[string]bool) (openRPCParam, error) {
+type openRPCBudget struct {
+	maxDepth int
+	maxNodes int
+	nodes    int
+	bytes    int
+	parsed   map[string]any
+}
+
+func resolveOpenRPCParam(p openRPCParam, comps *openRPCComponents, visited map[string]bool, depth int) (openRPCParam, error) {
 	if p.Ref == "" {
 		return p, nil
+	}
+	if depth > 64 {
+		return openRPCParam{}, errors.New("contentDescriptor $ref recursion limit exceeded")
 	}
 	const prefix = "#/components/contentDescriptors/"
 	refName, ok := strings.CutPrefix(p.Ref, prefix)
@@ -254,10 +282,10 @@ func resolveOpenRPCParam(p openRPCParam, comps *openRPCComponents, visited map[s
 		nextVisited = make(map[string]bool, 1)
 	}
 	nextVisited[refName] = true
-	return resolveOpenRPCParam(target, comps, nextVisited)
+	return resolveOpenRPCParam(target, comps, nextVisited, depth+1)
 }
 
-func inlineOpenRPCSchemaRefs(raw []byte, comps *openRPCComponents, visited map[string]bool) (json.RawMessage, error) {
+func inlineOpenRPCSchemaRefs(raw []byte, comps *openRPCComponents, visited map[string]bool, budget *openRPCBudget) (json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, errors.New("empty schema")
@@ -266,7 +294,7 @@ func inlineOpenRPCSchemaRefs(raw []byte, comps *openRPCComponents, visited map[s
 	if err := json.Unmarshal(trimmed, &node); err != nil {
 		return nil, fmt.Errorf("invalid schema JSON: %w", err)
 	}
-	resolved, err := resolveSchemaNode(node, comps, visited)
+	resolved, err := resolveSchemaNode(node, comps, visited, budget, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +305,16 @@ func inlineOpenRPCSchemaRefs(raw []byte, comps *openRPCComponents, visited map[s
 	return out, nil
 }
 
-func resolveSchemaNode(node any, comps *openRPCComponents, visited map[string]bool) (any, error) {
+func resolveSchemaNode(node any, comps *openRPCComponents, visited map[string]bool, budget *openRPCBudget, depth int) (any, error) {
+	if budget != nil {
+		if depth > budget.maxDepth {
+			return nil, errors.New("OpenRPC schema $ref depth limit exceeded")
+		}
+		budget.nodes++
+		if budget.nodes > budget.maxNodes {
+			return nil, errors.New("OpenRPC schema expansion node limit exceeded")
+		}
+	}
 	switch v := node.(type) {
 	case map[string]any:
 		if refStr, ok := v["$ref"].(string); ok && refStr != "" {
@@ -297,15 +334,25 @@ func resolveSchemaNode(node any, comps *openRPCComponents, visited map[string]bo
 				return nil, fmt.Errorf("unresolved schema $ref %q", refStr)
 			}
 			var targetNode any
-			if err := json.Unmarshal(targetRaw, &targetNode); err != nil {
-				return nil, fmt.Errorf("invalid referenced schema %q: %w", schemaName, err)
+			if budget != nil {
+				if cached, ok := budget.parsed[schemaName]; ok {
+					targetNode = cached
+				}
+			}
+			if targetNode == nil {
+				if err := json.Unmarshal(targetRaw, &targetNode); err != nil {
+					return nil, fmt.Errorf("invalid referenced schema %q: %w", schemaName, err)
+				}
+				if budget != nil {
+					budget.parsed[schemaName] = targetNode
+				}
 			}
 			nextVisited := maps.Clone(visited)
 			if nextVisited == nil {
 				nextVisited = make(map[string]bool, 1)
 			}
 			nextVisited[schemaName] = true
-			resolvedTarget, err := resolveSchemaNode(targetNode, comps, nextVisited)
+			resolvedTarget, err := resolveSchemaNode(targetNode, comps, nextVisited, budget, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -317,7 +364,7 @@ func resolveSchemaNode(node any, comps *openRPCComponents, visited map[string]bo
 						if k == "$ref" {
 							continue
 						}
-						resolvedSibling, err := resolveSchemaNode(sv, comps, visited)
+						resolvedSibling, err := resolveSchemaNode(sv, comps, visited, budget, depth+1)
 						if err != nil {
 							return nil, err
 						}
@@ -331,7 +378,7 @@ func resolveSchemaNode(node any, comps *openRPCComponents, visited map[string]bo
 
 		out := make(map[string]any, len(v))
 		for k, val := range v {
-			resolvedVal, err := resolveSchemaNode(val, comps, visited)
+			resolvedVal, err := resolveSchemaNode(val, comps, visited, budget, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -342,7 +389,7 @@ func resolveSchemaNode(node any, comps *openRPCComponents, visited map[string]bo
 	case []any:
 		out := make([]any, len(v))
 		for i, item := range v {
-			resolvedItem, err := resolveSchemaNode(item, comps, visited)
+			resolvedItem, err := resolveSchemaNode(item, comps, visited, budget, depth+1)
 			if err != nil {
 				return nil, err
 			}

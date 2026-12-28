@@ -185,3 +185,58 @@ func BenchmarkValidateSearchCatalogResponse(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkValidateSessionOperation_Parallel(b *testing.B) {
+	reg := DefaultRegistry()
+	payload := buildCreateCheckoutResponsePayload(b, 5)
+	if err := reg.ValidateSessionOperationResponse(BuiltinVersion20260825, "create_checkout", []string{"dev.ucp.shopping.discount"}, payload); err != nil {
+		b.Fatalf("warmup: %v", err)
+	}
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if err := reg.ValidateSessionOperationResponse(BuiltinVersion20260825, "create_checkout", []string{"dev.ucp.shopping.discount"}, payload); err != nil {
+				b.Fatalf("validate: %v", err)
+			}
+		}
+	})
+}
+
+func BenchmarkValidateSessionOperation_UnknownExtensions(b *testing.B) {
+	reg := DefaultRegistry()
+	payload := buildCreateCheckoutResponsePayload(b, 5)
+	exts := []string{"com.vendor.unknown_a", "com.vendor.unknown_b", "com.vendor.unknown_c"}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := reg.ValidateSessionOperationResponse(BuiltinVersion20260825, "create_checkout", exts, payload); err != nil {
+			b.Fatalf("validate: %v", err)
+		}
+	}
+}
+
+func BenchmarkVerifyLockJSON(b *testing.B) {
+	bundle, err := LoadEmbeddedBundle(BuiltinVersion20260825)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := verifyLockJSON(bundle.Version, bundle.LockJSON, bundle.OperationsJSON, bundle.Schemas, bundle.Services); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkParseOpenRPCDocument(b *testing.B) {
+	bundle, err := LoadEmbeddedBundle(BuiltinVersion20260825)
+	if err != nil {
+		b.Fatal(err)
+	}
+	raw := bundle.Services["shopping/mcp.openrpc.json"]
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := parseOpenRPCDocument(bundle.Version, "shopping/mcp.openrpc.json", raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -259,6 +259,14 @@ func loadPrivateKeyPEM(path string) (*ecdsa.PrivateKey, error) {
 	if cleanPath == "." {
 		return nil, errors.New("private key path is required")
 	}
+	if info, statErr := os.Stat(cleanPath); statErr == nil {
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("private key path %s must be a regular file", cleanPath)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			return nil, fmt.Errorf("private key file %s permissions %#o are too permissive (expected 0600)", cleanPath, info.Mode().Perm())
+		}
+	}
 	pemBytes, err := readInputBytesBounded(cleanPath, nil, maxKeyFileBytes)
 	if err != nil {
 		return nil, fmt.Errorf("reading private key %s: %w", cleanPath, err)

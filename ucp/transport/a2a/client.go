@@ -815,6 +815,14 @@ func (c *Client) callActionRaw(ctx context.Context, op, resourceID string, paylo
 
 	if !isRecoverable && receipts != nil && isCheckoutOp(op) {
 		if existing, ok, bErr := ap2bridge.ExtractAP2BlockFromJSON(rawBody); bErr == nil {
+			if ok && existing != nil {
+				if receipts.CheckoutReceipt != "" && existing.CheckoutReceipt != "" && existing.CheckoutReceipt != receipts.CheckoutReceipt {
+					return nil, task, fmt.Errorf("%w: conflicting checkout_receipt between payload and A2A receipt_bundle", transport.ErrInvalidResponse)
+				}
+				if receipts.PaymentReceipt != "" && existing.PaymentReceipt != "" && existing.PaymentReceipt != receipts.PaymentReceipt {
+					return nil, task, fmt.Errorf("%w: conflicting payment_receipt between payload and A2A receipt_bundle", transport.ErrInvalidResponse)
+				}
+			}
 			needsAttach := !ok || existing == nil ||
 				(receipts.CheckoutReceipt != "" && existing.CheckoutReceipt == "") ||
 				(receipts.PaymentReceipt != "" && existing.PaymentReceipt == "")
@@ -968,6 +976,9 @@ func normalizeRPCError(rpcErr *RPCError, httpStatus int, header http.Header) err
 }
 
 func classifyA2ADeclineJSON(body []byte, opts discovery.URLValidationOptions) (bool, string) {
+	if !bytes.Contains(body, []byte(DataKeyError)) {
+		return false, ""
+	}
 	var rpcResp RPCResponse
 	if err := json.Unmarshal(body, &rpcResp); err != nil || len(rpcResp.Result) == 0 {
 		return false, ""

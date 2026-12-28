@@ -543,18 +543,22 @@ func (c *Client) RevokeToken(ctx context.Context, meta *AuthorizationServerMetad
 	}
 	aud := cmp.Or(strings.TrimSpace(req.Audience), endpoint.String())
 	headers := make(http.Header)
-	if err := c.applyClientAuth(headers, form, req.ClientAuth, aud); err != nil {
+	authSecrets, err := c.applyClientAuth(headers, form, req.ClientAuth, aud)
+	if err != nil {
 		return err
 	}
 	headers.Set("Content-Type", "application/x-www-form-urlencoded")
 	headers.Set("Accept", "application/json")
 
-	status, body, err := c.doPost(ctx, endpoint.String(), headers, []byte(form.Encode()), req.Token, req.ClientSecret)
+	secrets := make([]string, 0, 2+len(authSecrets))
+	secrets = append(secrets, req.Token, req.ClientSecret)
+	secrets = append(secrets, authSecrets...)
+	status, body, err := c.doPost(ctx, endpoint.String(), headers, []byte(form.Encode()), secrets...)
 	if err != nil {
 		return err
 	}
 	if status != http.StatusOK && status != http.StatusNoContent {
-		return decodeOAuthError(status, body, req.Token, req.ClientSecret)
+		return decodeOAuthError(status, body, secrets...)
 	}
 	return nil
 }
@@ -700,8 +704,15 @@ func (c *Client) doTokenRequest(
 	secrets ...string,
 ) (*TokenResponse, error) {
 	headers := make(http.Header)
-	if err := c.applyClientAuth(headers, form, auth, audience); err != nil {
+	authSecrets, err := c.applyClientAuth(headers, form, auth, audience)
+	if err != nil {
 		return nil, err
+	}
+	if len(authSecrets) > 0 {
+		combined := make([]string, 0, len(secrets)+len(authSecrets))
+		combined = append(combined, secrets...)
+		combined = append(combined, authSecrets...)
+		secrets = combined
 	}
 	headers.Set("Content-Type", "application/x-www-form-urlencoded")
 	headers.Set("Accept", "application/json")
@@ -728,9 +739,9 @@ func (c *Client) doTokenRequest(
 	return &out, nil
 }
 
-func (c *Client) applyClientAuth(headers http.Header, form url.Values, auth ClientAuth, audience string) error {
+func (c *Client) applyClientAuth(headers http.Header, form url.Values, auth ClientAuth, audience string) ([]string, error) {
 	if strings.TrimSpace(auth.ClientID) == "" {
-		return fmt.Errorf("%w: client_id is required", ErrOAuthRequest)
+		return nil, fmt.Errorf("%w: client_id is required", ErrOAuthRequest)
 	}
 	method := strings.TrimSpace(auth.Method)
 	if method == "" {
@@ -747,32 +758,33 @@ func (c *Client) applyClientAuth(headers http.Header, form url.Values, auth Clie
 	switch method {
 	case AuthMethodClientSecretBasic:
 		if auth.ClientSecret == "" {
-			return fmt.Errorf("%w: client_secret is required for client_secret_basic", ErrOAuthRequest)
+			return nil, fmt.Errorf("%w: client_secret is required for client_secret_basic", ErrOAuthRequest)
 		}
 		// RFC 6749 §2.3.1: form-URL-encode client_id and client_secret before Basic base64 encoding.
 		creds := url.QueryEscape(auth.ClientID) + ":" + url.QueryEscape(auth.ClientSecret)
-		headers.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(creds)))
-		return nil
+		encoded := base64.StdEncoding.EncodeToString([]byte(creds))
+		headers.Set("Authorization", "Basic "+encoded)
+		return []string{auth.ClientSecret, encoded}, nil
 
 	case AuthMethodPrivateKeyJWT:
 		if auth.Signer == nil {
-			return fmt.Errorf("%w: signer is required for private_key_jwt", ErrOAuthRequest)
+			return nil, fmt.Errorf("%w: signer is required for private_key_jwt", ErrOAuthRequest)
 		}
 		assertion, err := SignClientAssertion(auth.Signer, auth.KeyID, auth.ClientID, audience, c.clock(), auth.AssertionLifetime)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		form.Set("client_id", auth.ClientID)
 		form.Set("client_assertion_type", ClientAssertionTypeJWT)
 		form.Set("client_assertion", assertion)
-		return nil
+		return []string{assertion}, nil
 
 	case AuthMethodNone:
 		form.Set("client_id", auth.ClientID)
-		return nil
+		return nil, nil
 
 	default:
-		return fmt.Errorf("%w: unsupported client authentication method %q", ErrOAuthRequest, method)
+		return nil, fmt.Errorf("%w: unsupported client authentication method %q", ErrOAuthRequest, method)
 	}
 }
 

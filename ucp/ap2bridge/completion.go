@@ -94,15 +94,9 @@ func ExtractPaymentMandateFromRequest(
 	}
 
 	// 3. Opt-in / fallback legacy ap2.payment_mandate field.
-	if block != nil && strings.TrimSpace(block.PaymentMandate) != "" {
-		if in.AllowLegacyAP2PaymentMandate || !in.VerifyPaymentMandateInProcess {
-			return &PaymentMandateExtraction{
-				Token:  strings.TrimSpace(block.PaymentMandate),
-				Source: "ap2.payment_mandate",
-			}, nil
-		}
-		// Allow explicit ap2.payment_mandate even in strict mode unless forbidden,
-		// so direct unit fixtures and A2A DataPart splices continue to work cleanly.
+	// When a CredentialProviderPublicKey is configured, payment mandates must come
+	// from a CP-verified composite token rather than an unverified legacy field.
+	if block != nil && strings.TrimSpace(block.PaymentMandate) != "" && in.CredentialProviderPublicKey == nil {
 		return &PaymentMandateExtraction{
 			Token:  strings.TrimSpace(block.PaymentMandate),
 			Source: "ap2.payment_mandate",
@@ -193,6 +187,9 @@ func parseCandidatePaymentToken(
 
 	// JSON composite object carrying payment_mandate_chain or payment_mandate.
 	if strings.HasPrefix(trimmed, "{") {
+		if cpPub != nil {
+			return nil, true, fmt.Errorf("%w: unsigned JSON payment token rejected when CredentialProviderPublicKey is configured", ErrMandateInvalidSignature)
+		}
 		var obj struct {
 			PaymentMandateChain string `json:"payment_mandate_chain"`
 			PaymentMandate      string `json:"payment_mandate"`
@@ -209,6 +206,9 @@ func parseCandidatePaymentToken(
 
 	// Raw SD-JWT / dSD-JWT chain contains '~'.
 	if strings.Contains(trimmed, "~") && strings.Contains(trimmed, ".") {
+		if cpPub != nil {
+			return nil, true, fmt.Errorf("%w: raw payment mandate chain rejected when CredentialProviderPublicKey is configured", ErrMandateInvalidSignature)
+		}
 		return &PaymentMandateExtraction{Token: trimmed, Source: source}, true, nil
 	}
 
@@ -265,6 +265,11 @@ func verifyEmbeddedCheckoutBinding(
 		if in.RequireEmbeddedCheckout {
 			return nil, fmt.Errorf("%w: ap2.checkout_mandate does not embed signed checkout object", ErrMandateScopeMismatch)
 		}
+		if len(in.ExpectedSKUs) > 0 && chkChain != nil && chkChain.Checkout != nil {
+			if err := verifyExpectedSKUsMatch(chkChain.Checkout.LineItems, in.ExpectedSKUs); err != nil {
+				return nil, err
+			}
+		}
 		return nil, nil
 	}
 
@@ -290,8 +295,10 @@ func verifyEmbeddedCheckoutBinding(
 	}
 	authOpts = append(authOpts, WithAuthContext(ctx))
 
+	var canonEmbedded []byte
 	if merchPub != nil || in.MerchantProfile != nil || in.MerchantKeyResolver != nil {
-		if _, err := VerifyMerchantAuthorizationRaw(merchPub, embeddedRaw, authOpts...); err != nil {
+		_, canonEmbedded, err = verifyMerchantAuthorizationRawCanon(merchPub, embeddedRaw, authOpts...)
+		if err != nil {
 			return nil, err
 		}
 	} else {
@@ -303,22 +310,28 @@ func verifyEmbeddedCheckoutBinding(
 		if !ok || blk.MerchantAuthorization == "" {
 			return nil, ErrMerchantAuthorizationMissing
 		}
+		canonEmbedded, err = CanonicalCheckoutWithoutAP2(embeddedRaw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: canonicalizing embedded checkout: %w", ErrMandateScopeMismatch, err)
+		}
 	}
 
-	canonEmbedded, err := CanonicalCheckoutWithoutAP2(embeddedRaw)
-	if err != nil {
-		return nil, fmt.Errorf("%w: canonicalizing embedded checkout: %w", ErrMandateScopeMismatch, err)
-	}
-
-	if len(canonSessionPayload) > 0 {
+	switch {
+	case len(canonSessionPayload) > 0:
 		if subtle.ConstantTimeCompare(canonEmbedded, canonSessionPayload) != 1 {
 			return nil, fmt.Errorf("%w: embedded checkout differs from authoritative checkout payload", ErrMandateScopeMismatch)
 		}
-	} else if in.ExpectedCheckoutDigest != "" {
+	case in.ExpectedCheckoutDigest != "":
 		sum := sha256.Sum256(canonEmbedded)
 		digest := base64.RawURLEncoding.EncodeToString(sum[:])
 		if subtle.ConstantTimeCompare([]byte(digest), []byte(in.ExpectedCheckoutDigest)) != 1 {
 			return nil, fmt.Errorf("%w: embedded checkout digest %q != session digest %q", ErrMandateScopeMismatch, digest, in.ExpectedCheckoutDigest)
+		}
+	case chkChain != nil && len(chkChain.CheckoutPayload) > 0:
+		if canonChk, cErr := CanonicalCheckoutWithoutAP2(chkChain.CheckoutPayload); cErr == nil {
+			if subtle.ConstantTimeCompare(canonEmbedded, canonChk) != 1 {
+				return nil, fmt.Errorf("%w: embedded checkout differs from signed checkout payload", ErrMandateScopeMismatch)
+			}
 		}
 	}
 
@@ -392,24 +405,31 @@ func verifyEmbeddedCheckoutTerms(embeddedRaw []byte, in CompletionInput) error {
 		if embCtx.Currency != "" && embCtx.Currency != expectedCommitment.Currency {
 			return fmt.Errorf("%w: embedded currency %q != expected %q", ErrMandateScopeMismatch, embCtx.Currency, expectedCommitment.Currency)
 		}
-		if embCtx.TotalAmount > 0 && in.ExpectedCommitmentTotal != nil && embCtx.TotalAmount != in.ExpectedCommitmentTotal.Amount {
+		if in.ExpectedCommitmentTotal != nil && embCtx.TotalAmount != in.ExpectedCommitmentTotal.Amount {
 			return fmt.Errorf("%w: embedded total %d != expected %d", ErrMandateScopeMismatch, embCtx.TotalAmount, in.ExpectedCommitmentTotal.Amount)
 		}
 	}
 
 	if len(in.ExpectedSKUs) > 0 {
-		embSKUs := make([]string, 0, len(embCtx.LineItems))
-		for _, li := range embCtx.LineItems {
-			if li.ID != "" {
-				embSKUs = append(embSKUs, li.ID)
-			}
+		if err := verifyExpectedSKUsMatch(embCtx.LineItems, in.ExpectedSKUs); err != nil {
+			return err
 		}
-		slices.Sort(embSKUs)
-		wantSKUs := slices.Clone(in.ExpectedSKUs)
-		slices.Sort(wantSKUs)
-		if !slices.Equal(embSKUs, wantSKUs) {
-			return fmt.Errorf("%w: embedded line_items %v != session line_items %v", ErrMandateScopeMismatch, embSKUs, wantSKUs)
+	}
+	return nil
+}
+
+func verifyExpectedSKUsMatch(items []verify.CartLineItem, expectedSKUs []string) error {
+	embSKUs := make([]string, 0, len(items))
+	for _, li := range items {
+		if li.ID != "" {
+			embSKUs = append(embSKUs, li.ID)
 		}
+	}
+	slices.Sort(embSKUs)
+	wantSKUs := slices.Clone(expectedSKUs)
+	slices.Sort(wantSKUs)
+	if !slices.Equal(embSKUs, wantSKUs) {
+		return fmt.Errorf("%w: embedded line_items %v != session line_items %v", ErrMandateScopeMismatch, embSKUs, wantSKUs)
 	}
 	return nil
 }
