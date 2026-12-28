@@ -394,7 +394,7 @@ assert_module_hygiene() {
     echo "ERROR: root LICENSE must exist as a regular file (not a symlink)" >&2
     exit 1
   fi
-  local expected_apache2_terms_sha256="1facd615721ce56c5eaca91bd149607deba508c88cf23b54b9b3d272c5499585"
+  local expected_apache2_terms_sha256="a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
   local actual_apache2_terms_sha256
   actual_apache2_terms_sha256="$(head -n 176 LICENSE | sha256_stdin)"
   if [ "$actual_apache2_terms_sha256" != "$expected_apache2_terms_sha256" ]; then

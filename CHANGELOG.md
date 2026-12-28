@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-28
+
+### Fixed
+
+- Restored verbatim canonical Apache License 2.0 text across root `LICENSE`, `ap2/LICENSE`, `ucp/LICENSE`, and `otel/LICENSE` (fixing 4 wording deviations in Sections 4(d) and 9) so `pkg.go.dev` (`github.com/google/licensecheck`) detects `Apache-2.0` (`100.00%` coverage, redistributable) and displays module READMEs, GoDoc documentation, and subpackage synopses.
+- Updated `scripts/verify-standalone.sh` canonical Apache-2.0 terms SHA-256 check to match the official Apache License 2.0 text.
+- Restored two-wave inter-module version pinning (`ucp/go.mod` → `ap2@v0.1.5`, `otel/go.mod` → `ap2@v0.1.5` and `ucp@v0.1.5`) so standalone consumers build cleanly against `v0.1.5`.
+- Added missing `ucp/google` and `ucp/cmd/ucp` package references in `ucp/doc.go` and `AGENTS.md`.
+- Synchronized module version references across READMEs and `examples/go.mod`, updated `ucp/README.md` `github.com/modelcontextprotocol/go-sdk` version to `v1.9.1`, converted parent-relative README links to absolute GitHub URLs, and added `## Links` sections for `pkg.go.dev`.
+
 ## [0.2.0] - 2026-12-23
 
 AP2 `v0.2` protocol parity, UCP `2026-08-25` capability expansion, and PR-gated two-wave release automation.

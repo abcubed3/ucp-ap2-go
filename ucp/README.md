@@ -9,12 +9,12 @@ Pure-Go SDK for the **Universal Commerce Protocol (UCP `2026-08-25`)**, includin
 Requires **Go 1.27+**:
 
 ```sh
-go get github.com/abcubed3/ucp-ap2-go/ucp@v0.2.0
+go get github.com/abcubed3/ucp-ap2-go/ucp@v0.1.5
 ```
 
 Direct dependencies of `github.com/abcubed3/ucp-ap2-go/ucp`:
-* `github.com/abcubed3/ucp-ap2-go/ap2 v0.1.3` (stdlib-only)
-* `github.com/modelcontextprotocol/go-sdk v1.9.0`
+* `github.com/abcubed3/ucp-ap2-go/ap2 v0.1.5` (stdlib-only)
+* `github.com/modelcontextprotocol/go-sdk v1.9.1`
 
 ## Package Map
 
@@ -83,7 +83,7 @@ Both `rest.NewHandlerFromHandlers` / `rest.NewHandlerFromWrapper` and `mcp.NewHa
 * Unimplemented MCP tools are omitted from `tools/list`.
 * `mcp.WithOmitDuplicateTextContent(true)` avoids duplicating large JSON strings in `TextContent` when `StructuredContent` is returned.
 
-See [../docs/merchant-server-guide.md](../docs/merchant-server-guide.md) for the full server guide.
+See [Merchant Server Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/merchant-server-guide.md) for the full server guide.
 
 ---
 
@@ -126,7 +126,7 @@ Key proxy behaviors:
 * Injects `UCP-Negotiated-Version`, `UCP-Session-Id`, and W3C `traceparent`/`tracestate` headers upstream.
 * Splices `"ucp"` and `"ap2"` onto checkout JSON (and MCP `structuredContent` or SSE `data:` frames) while preserving custom upstream JSON fields byte-for-byte, and strips invalidated upstream `Content-Length`, `Content-Digest`, and `ETag` headers.
 
-See [../docs/gateway-proxy-guide.md](../docs/gateway-proxy-guide.md) for full proxy deployment details.
+See [Gateway Proxy Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/gateway-proxy-guide.md) for full proxy deployment details.
 
 ---
 
@@ -170,4 +170,16 @@ Install the companion `ucp` CLI to scaffold profiles, run a local sandbox server
 go install github.com/abcubed3/ucp-ap2-go/ucp/cmd/ucp@latest
 ```
 
-See [../docs/google-ucp-integration.md](../docs/google-ucp-integration.md) for the complete CLI and SDK guide.
+See [Google UCP Integration Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/google-ucp-integration.md) for the complete CLI and SDK guide.
+
+---
+
+## Links
+
+- [Repository](https://github.com/abcubed3/ucp-ap2-go)
+- [Merchant Server Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/merchant-server-guide.md)
+- [Google UCP Integration Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/google-ucp-integration.md)
+- [Gateway Proxy Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/gateway-proxy-guide.md)
+- [Changelog](https://github.com/abcubed3/ucp-ap2-go/blob/main/CHANGELOG.md)
+- [Security Policy](https://github.com/abcubed3/ucp-ap2-go/blob/main/SECURITY.md)
+- [Issue Tracker](https://github.com/abcubed3/ucp-ap2-go/issues)

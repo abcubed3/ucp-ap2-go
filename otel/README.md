@@ -9,7 +9,7 @@ OpenTelemetry tracing, metrics, and W3C Trace Context propagation adapters for `
 `otel` is released in **lockstep semver** with `ucp`:
 
 ```sh
-go get github.com/abcubed3/ucp-ap2-go/otel@v0.2.0
+go get github.com/abcubed3/ucp-ap2-go/otel@v0.1.5
 ```
 
 ## Zero-`otel/sdk` Dependency Guarantee
@@ -49,7 +49,7 @@ func wireObservability(tp *sdktrace.TracerProvider, mp *sdkmetric.MeterProvider)
 	ap2Obs := ap2otel.NewObserver(
 		ap2otel.WithTracerProvider(tp),
 		ap2otel.WithMeterProvider(mp),
-		ap2otel.WithInstrumentationVersion("0.2.0"),
+		ap2otel.WithInstrumentationVersion("0.1.5"),
 	)
 
 	ucpHook := ucpotel.NewHook(
@@ -59,7 +59,7 @@ func wireObservability(tp *sdktrace.TracerProvider, mp *sdkmetric.MeterProvider)
 			propagation.TraceContext{},
 			propagation.Baggage{},
 		)),
-		ucpotel.WithInstrumentationVersion("0.2.0"),
+		ucpotel.WithInstrumentationVersion("0.1.5"),
 	)
 
 	fetcher := discovery.NewFetcher(discovery.WithTelemetryHook(ucpHook))
@@ -139,4 +139,14 @@ Bounded `ap2.operation` values: `sign_closed_checkout`, `sign_closed_payment`, `
 | `ucp.ap2bridge.completions` (`MetricAP2BridgeCompletions`) | `Int64Counter` | `{completion}` | `ucp.outcome` (`success`, `failure`, `error`, `other`), `ucp.reason` (bounded AP2 error code including `mandate_required`, `agent_missing_key`, `mandate_invalid_signature`, `mandate_expired`, `mandate_scope_mismatch`, `merchant_authorization_invalid`, `merchant_authorization_missing`) |
 | `ucp.payment.actions` (`MetricPaymentActions`) | `Int64Counter` | `{action}` | `ucp.payment.action_type`, `ucp.payment.lifecycle_event`, `ucp.payment.diagnostic_code`, `ucp.outcome` |
 
-For full end-to-end OpenTelemetry SDK verification tests (using `tracetest.InMemoryExporter` and `sdkmetric.ManualReader`), see [../examples/otel_sdk_test.go](../examples/otel_sdk_test.go).
+For full end-to-end OpenTelemetry SDK verification tests (using `tracetest.InMemoryExporter` and `sdkmetric.ManualReader`), see [examples/otel_sdk_test.go](https://github.com/abcubed3/ucp-ap2-go/blob/main/examples/otel_sdk_test.go).
+
+---
+
+## Links
+
+- [Repository](https://github.com/abcubed3/ucp-ap2-go)
+- [OpenTelemetry SDK Integration Tests](https://github.com/abcubed3/ucp-ap2-go/blob/main/examples/otel_sdk_test.go)
+- [Changelog](https://github.com/abcubed3/ucp-ap2-go/blob/main/CHANGELOG.md)
+- [Security Policy](https://github.com/abcubed3/ucp-ap2-go/blob/main/SECURITY.md)
+- [Issue Tracker](https://github.com/abcubed3/ucp-ap2-go/issues)

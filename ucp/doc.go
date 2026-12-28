@@ -56,6 +56,13 @@
 //     receipt attachment middleware.
 //   - [github.com/abcubed3/ucp-ap2-go/ucp/webhooks]: RFC 9421 signed Order
 //     Lifecycle webhook sender and deduplicating receiver handler.
+//   - [github.com/abcubed3/ucp-ap2-go/ucp/google]: Google UCP merchant
+//     integration SDK (NewMerchantMux, Google Pay handlers, API key and mTLS
+//     helpers, signed order webhooks, readiness validation, and Merchant Center
+//     supplemental feeds).
+//   - [github.com/abcubed3/ucp-ap2-go/ucp/cmd/ucp]: Standalone Google UCP
+//     merchant integration CLI (keygen, init, serve, validate, webhook, feed,
+//     mtls, version).
 //   - [github.com/abcubed3/ucp-ap2-go/ucp/telemetry]: Zero-dependency span,
 //     propagation, event, and payment-action telemetry hooks.
 //   - [github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck]: In-memory reference

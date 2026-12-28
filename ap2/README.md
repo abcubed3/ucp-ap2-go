@@ -9,7 +9,7 @@ Pure-Go implementation of the **Agent Payments Protocol (AP2 `v0.2`)** using **o
 Requires **Go 1.27+**:
 
 ```sh
-go get github.com/abcubed3/ucp-ap2-go/ap2@v0.2.0
+go get github.com/abcubed3/ucp-ap2-go/ap2@v0.1.5
 ```
 
 ## Zero-Dependency Guarantee
@@ -138,7 +138,7 @@ summary, err := verify.VerifyDirectContext(ctx, verify.DirectV2Input{
 If neither `CheckoutPayload` nor both `ExpectedCheckoutDigest` and `ExpectedTotal` are supplied, `verify` fails closed with `verify.ErrMissingCheckoutBinding` unless `ChainVerifyOptions.AllowMissingCheckoutPayload` is explicitly set (for decoupled payment processors).
 
 > [!IMPORTANT]
-> `ap2/verify` is intentionally **pure and stateless**. Production merchants and processors must pair it with a durable anti-replay and cumulative-budget store (keyed by closed-mandate digests/`jti` for replay protection and the immutable issuer-signed `OpenPaymentIssuerHash`—not the presentation-dependent `OpenPaymentMandateHash`—for cumulative open-payment budget tracking)—see [../docs/state-stores.md](../docs/state-stores.md) and [../SECURITY.md](../SECURITY.md).
+> `ap2/verify` is intentionally **pure and stateless**. Production merchants and processors must pair it with a durable anti-replay and cumulative-budget store (keyed by closed-mandate digests/`jti` for replay protection and the immutable issuer-signed `OpenPaymentIssuerHash`—not the presentation-dependent `OpenPaymentMandateHash`—for cumulative open-payment budget tracking)—see [State Stores Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/state-stores.md) and [Security Policy](https://github.com/abcubed3/ucp-ap2-go/blob/main/SECURITY.md).
 
 ---
 
@@ -172,7 +172,7 @@ verifiedPay, err := receipt.VerifyPaymentReceipt(processorSigner.Public(), payRe
 
 ## Multi-Role AP2 v0.2 Services
 
-For an end-to-end walkthrough of how the four AP2 v0.2 role packages coordinate across User Wallet, Shopping Agent, Credential Provider, Merchant, and Merchant Payment Processor, see [../docs/ap2-roles-guide.md](../docs/ap2-roles-guide.md).
+For an end-to-end walkthrough of how the four AP2 v0.2 role packages coordinate across User Wallet, Shopping Agent, Credential Provider, Merchant, and Merchant Payment Processor, see [AP2 Roles Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/ap2-roles-guide.md).
 
 ### OpenID4VP Delegation Verification (`ap2/delegation`)
 
@@ -297,4 +297,15 @@ receiptPart, err := a2a.EncodeV1ReceiptDataPart(payReceiptJWS, a2a.DataKeyPaymen
 extractedReceipt, err := a2a.ExtractReceiptFromDataPart(receiptPart, a2a.DataKeyPaymentReceipt)
 ```
 
-For a complete end-to-end roles walkthrough and runnable CLI demonstration, see [../docs/ap2-roles-guide.md](../docs/ap2-roles-guide.md), [../examples/ap2-autonomous-flow/main.go](../examples/ap2-autonomous-flow/main.go), and [ap2/example_test.go](example_test.go).
+For a complete end-to-end roles walkthrough and runnable CLI demonstration, see [AP2 Roles Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/ap2-roles-guide.md), [ap2-autonomous-flow](https://github.com/abcubed3/ucp-ap2-go/blob/main/examples/ap2-autonomous-flow/main.go), and [ap2/example_test.go](example_test.go).
+
+---
+
+## Links
+
+- [Repository](https://github.com/abcubed3/ucp-ap2-go)
+- [AP2 Roles Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/ap2-roles-guide.md)
+- [State Stores Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/state-stores.md)
+- [Changelog](https://github.com/abcubed3/ucp-ap2-go/blob/main/CHANGELOG.md)
+- [Security Policy](https://github.com/abcubed3/ucp-ap2-go/blob/main/SECURITY.md)
+- [Issue Tracker](https://github.com/abcubed3/ucp-ap2-go/issues)
