@@ -6,6 +6,7 @@ import (
 	"container/heap"
 	"context"
 	"crypto"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -229,9 +230,15 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 		if err != nil {
 			return nil, err
 		}
-		if payExt.Composite != nil && payExt.Composite.TransactionID != "" &&
-			payExt.Composite.TransactionID != payChain.ClosedMandate.TransactionID {
-			return nil, fmt.Errorf("%w: composite token transaction_id != payment mandate transaction_id", ErrMandateScopeMismatch)
+		if payExt.Composite != nil {
+			if payExt.Composite.TransactionID != "" &&
+				subtle.ConstantTimeCompare([]byte(payExt.Composite.TransactionID), []byte(payChain.ClosedMandate.TransactionID)) != 1 {
+				return nil, fmt.Errorf("%w: composite token transaction_id != payment mandate transaction_id", ErrMandateScopeMismatch)
+			}
+			if payExt.Composite.ClosedPaymentReference != "" &&
+				subtle.ConstantTimeCompare([]byte(payExt.Composite.ClosedPaymentReference), []byte(payChain.ClosedPaymentReference)) != 1 {
+				return nil, fmt.Errorf("%w: composite token closed_payment_reference != payment mandate reference", ErrMandateScopeMismatch)
+			}
 		}
 		if effectiveExpectedTotal != nil && (payChain.ClosedMandate.PaymentAmount.Amount != effectiveExpectedTotal.Amount ||
 			payChain.ClosedMandate.PaymentAmount.Currency != effectiveExpectedTotal.Currency) {
@@ -506,11 +513,6 @@ func buildCompletionChainOpts(
 			}
 			return in.MerchantPublicKey, nil
 		})
-	}
-	if len(canonPayload) > 0 && opts.MerchantPublicKey == nil && opts.MerchantKeyProvider == nil {
-		// CheckoutPayload digest matches verified checkout_jwt; allow checkout_jwt signature
-		// verification using embedded JWK or detached payload check on the UCP side.
-		opts.AllowMissingCheckoutPayload = opts.AllowMissingCheckoutPayload || len(canonPayload) > 0
 	}
 	_ = ctx
 	return opts, nil

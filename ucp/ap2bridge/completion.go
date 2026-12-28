@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
 	"github.com/abcubed3/ucp-ap2-go/ap2/provider"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
@@ -24,8 +25,11 @@ import (
 // optional credential provider composite token metadata extracted from a
 // UCP CompleteCheckoutRequest.
 type PaymentMandateExtraction struct {
-	Token     string
-	Source    string
+	Token  string
+	Source string
+	// Composite is populated only when CredentialProviderPublicKey is configured
+	// and the composite JWS signature is cryptographically verified via
+	// provider.ParseCompositePaymentToken.
 	Composite *provider.CompositePaymentToken
 }
 
@@ -223,17 +227,23 @@ func parseCandidatePaymentToken(
 					Composite: comp,
 				}, true, nil
 			}
-			// Without CP key configured, extract the signed dSD-JWT chain inside the payload so
-			// AP2 VerifyPaymentMandateChain still verifies all cryptographic user/delegation signatures.
+			// Without CP key configured, extract only the inner dSD-JWT chain so AP2
+			// VerifyPaymentMandateChain still verifies all cryptographic user/delegation
+			// signatures, leaving Composite nil so unverified outer fields are never trusted.
 			parts := strings.Split(trimmed, ".")
-			if raw, dErr := base64.RawURLEncoding.Strict().DecodeString(parts[1]); dErr == nil {
-				var comp provider.CompositePaymentToken
-				if json.Unmarshal(raw, &comp) == nil && comp.PaymentMandateChain != "" {
-					return &PaymentMandateExtraction{
-						Token:     comp.PaymentMandateChain,
-						Source:    source,
-						Composite: &comp,
-					}, true, nil
+			if len(parts) == 3 && parts[1] != "" && !strings.ContainsAny(parts[1], "\r\n= \t+/") {
+				if raw, dErr := base64.RawURLEncoding.Strict().DecodeString(parts[1]); dErr == nil {
+					if canon, cErr := jcs.Canonicalize(raw); cErr == nil {
+						var comp struct {
+							PaymentMandateChain string `json:"payment_mandate_chain"`
+						}
+						if json.Unmarshal(canon, &comp) == nil && comp.PaymentMandateChain != "" {
+							return &PaymentMandateExtraction{
+								Token:  comp.PaymentMandateChain,
+								Source: source,
+							}, true, nil
+						}
+					}
 				}
 			}
 		}

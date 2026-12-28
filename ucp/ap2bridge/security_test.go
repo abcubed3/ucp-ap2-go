@@ -1,0 +1,232 @@
+package ap2bridge_test
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"github.com/abcubed3/ucp-ap2-go/ap2/provider"
+	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+)
+
+func TestExtractCompositeWithoutCPKeyLeavesCompositeNil(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	iat := now.Unix()
+	exp := now.Add(30 * time.Minute).Unix()
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	cpPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(cp): %v", err)
+	}
+	otherPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(other): %v", err)
+	}
+
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID("chk_hash_123").
+		Payee(mandate.Merchant{ID: "https://merchant.example", Name: "Shop"}).
+		PaymentAmount(mandate.Amount{Amount: 1500, Currency: "USD"}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_1", Type: "tokenized_card"}).
+		IssuedAt(iat).ExpiresAt(exp).Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build: %v", err)
+	}
+	pmChain, err := vdc.IssueDirectPaymentMandate(userPriv, pm, vdc.MandateIssueOptions{
+		JTI: "pm_1",
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "https://merchant.example",
+			Nonce:        "chk_1",
+			IssuedAt:     iat,
+		},
+	})
+	if err != nil {
+		t.Fatalf("IssueDirectPaymentMandate: %v", err)
+	}
+
+	// Build a composite token with a forged outer transaction_id signed by an attacker key.
+	forgedPayload, err := json.Marshal(provider.CompositePaymentToken{
+		TokenID:                "tok_forged",
+		ISS:                    "https://evil.example",
+		PaymentMandateChain:    pmChain,
+		TransactionID:          "forged_txn_id",
+		ClosedPaymentReference: "forged_ref",
+		IAT:                    iat,
+		EXP:                    exp,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	forgedTok, err := vdc.SignJWS(otherPriv, vdc.JWSHeader{Typ: provider.TypCompositePaymentToken}, forgedPayload)
+	if err != nil {
+		t.Fatalf("SignJWS: %v", err)
+	}
+
+	req := &schema.CompleteCheckoutRequest{
+		Payment: &schema.PaymentBlock{
+			Instruments: []schema.PaymentInstrument{{
+				ID:         "card_1",
+				HandlerID:  "gpay",
+				Type:       "tokenized_card",
+				Credential: mustMarshalJSON(t, map[string]any{"token": forgedTok}),
+			}},
+		},
+	}
+
+	// 1. Without CP public key: extracts only inner dSD-JWT chain; Composite MUST stay nil.
+	ext, err := ap2bridge.ExtractPaymentMandateFromRequest(ap2bridge.CompletionInput{
+		CompleteRequest: req,
+	}, nil, now)
+	if err != nil {
+		t.Fatalf("ExtractPaymentMandateFromRequest(no cpPub): %v", err)
+	}
+	if ext == nil || ext.Token != pmChain {
+		t.Fatalf("expected inner pmChain to be extracted, got %+v", ext)
+	}
+	if ext.Composite != nil {
+		t.Fatalf("expected Composite to be nil when CP key is absent, got %+v", ext.Composite)
+	}
+
+	// 2. Duplicate JSON keys inside unverified composite wrapper must not extract.
+	dupHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES256","typ":"` + provider.TypCompositePaymentToken + `"}`))
+	dupPay := base64.RawURLEncoding.EncodeToString([]byte(`{"payment_mandate_chain":"` + pmChain + `","payment_mandate_chain":"evil"}`))
+	dupSig := base64.RawURLEncoding.EncodeToString([]byte("sig"))
+	dupReq := &schema.CompleteCheckoutRequest{
+		Payment: &schema.PaymentBlock{
+			Instruments: []schema.PaymentInstrument{{
+				ID:         "card_1",
+				HandlerID:  "gpay",
+				Type:       "tokenized_card",
+				Credential: mustMarshalJSON(t, map[string]any{"token": dupHdr + "." + dupPay + "." + dupSig}),
+			}},
+		},
+	}
+	dupExt, err := ap2bridge.ExtractPaymentMandateFromRequest(ap2bridge.CompletionInput{
+		CompleteRequest: dupReq,
+	}, nil, now)
+	if err != nil || dupExt != nil {
+		t.Fatalf("expected duplicate-key unverified wrapper to be ignored, got (%+v, %v)", dupExt, err)
+	}
+
+	// 3. With CP public key: forged composite JWS signature MUST fail closed.
+	_, err = ap2bridge.ExtractPaymentMandateFromRequest(ap2bridge.CompletionInput{
+		CompleteRequest:             req,
+		CredentialProviderPublicKey: &cpPriv.PublicKey,
+	}, nil, now)
+	if !errors.Is(err, ap2bridge.ErrMandateInvalidSignature) {
+		t.Fatalf("expected ErrMandateInvalidSignature for forged composite token, got %v", err)
+	}
+	_ = ctx
+}
+
+func TestVerifyCompletionMissingCheckoutBindingWithoutMerchantKey(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	iat := now.Unix()
+	exp := now.Add(30 * time.Minute).Unix()
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	userJWK, err := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+
+	chk := &schema.Checkout{
+		ID:       "chk_bind_1",
+		Status:   "ready_for_complete",
+		Currency: "USD",
+		LineItems: []schema.LineItem{{
+			ID:       "li_1",
+			Item:     schema.ItemRef{ID: "sku_1", Title: "Coffee", Price: 1200},
+			Quantity: 1,
+			Totals:   []schema.Total{{Type: "total", Amount: 1200}},
+		}},
+		Totals: []schema.Total{{Type: "total", Amount: 1200}},
+	}
+	if _, err := ap2bridge.SignCheckout(merchPriv, chk, ap2bridge.WithKeyID("m1")); err != nil {
+		t.Fatalf("SignCheckout: %v", err)
+	}
+	chkJWT, chkHash, err := ap2bridge.ReconstructCheckoutJWTFromMerchantAuth(chk.WireJSON(), vdc.HashAlgSHA256)
+	if err != nil {
+		t.Fatalf("ReconstructCheckoutJWTFromMerchantAuth: %v", err)
+	}
+	cm, err := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(chkJWT).
+		CheckoutHash(chkHash).
+		IssuedAt(iat).ExpiresAt(exp).Build()
+	if err != nil {
+		t.Fatalf("CheckoutMandate Build: %v", err)
+	}
+	ccTok, err := vdc.IssueDirectCheckoutMandate(userPriv, cm, vdc.MandateIssueOptions{
+		JTI: "cc_bind_1",
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "https://merchant.example",
+			Nonce:        chk.ID,
+			IssuedAt:     iat,
+		},
+	})
+	if err != nil {
+		t.Fatalf("IssueDirectCheckoutMandate: %v", err)
+	}
+
+	req := &schema.CompleteCheckoutRequest{}
+	if err := schema.EncodeExtension(&req.Extensions, ap2bridge.AP2BlockKey, ap2bridge.AP2CheckoutBlock{
+		CheckoutMandate: ccTok,
+	}); err != nil {
+		t.Fatalf("EncodeExtension: %v", err)
+	}
+
+	// 1. Supplying CheckoutPayload without a merchant key succeeds by binding the payload (without AllowMissingCheckoutPayload).
+	sum, err := ap2bridge.VerifyCompletion(ctx, ap2bridge.CompletionInput{
+		AllowUnnegotiatedSession: true,
+		CheckoutPayload:          chk.WireJSON(),
+		CompleteRequest:          req,
+		UserPublicKey:            userJWK,
+		ExpectedAudience:         "https://merchant.example",
+		ExpectedNonce:            chk.ID,
+		VerifyOptions:            verify.ChainVerifyOptions{Clock: func() time.Time { return now.Add(time.Minute) }},
+	})
+	if err != nil || sum == nil {
+		t.Fatalf("VerifyCompletion with CheckoutPayload failed: sum=%+v err=%v", sum, err)
+	}
+
+	// 2. Omitting CheckoutPayload, MerchantPublicKey, and ExpectedCheckoutDigest+ExpectedTotal fails closed with ErrMissingCheckoutBinding.
+	_, err = ap2bridge.VerifyCompletion(ctx, ap2bridge.CompletionInput{
+		AllowUnnegotiatedSession: true,
+		CompleteRequest:          req,
+		UserPublicKey:            userJWK,
+		ExpectedAudience:         "https://merchant.example",
+		ExpectedNonce:            chk.ID,
+		VerifyOptions:            verify.ChainVerifyOptions{Clock: func() time.Time { return now.Add(time.Minute) }},
+	})
+	if !errors.Is(err, verify.ErrMissingCheckoutBinding) {
+		t.Fatalf("expected ErrMissingCheckoutBinding when payload and merchant key omitted, got %v", err)
+	}
+}
