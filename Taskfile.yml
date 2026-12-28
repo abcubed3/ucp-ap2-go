@@ -82,7 +82,7 @@ tasks:
         done
 
   version:sync:
-    desc: Sync READMEs and examples/go.mod to VERSION (usage: task version:sync [VERSION=v0.1.3])
+    desc: 'Sync READMEs and examples/go.mod to VERSION (usage: task version:sync [VERSION=v0.1.3])'
     env:
       VERSION: '{{.VERSION}}'
     cmds:
