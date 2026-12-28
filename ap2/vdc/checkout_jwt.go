@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
 	"strings"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
@@ -45,13 +46,17 @@ func SignCheckoutJWT(signer crypto.Signer, checkoutPayload any, cfg CheckoutJWTC
 		return "", "", fmt.Errorf("%w: canonicalizing checkout_jwt payload: %w", ErrSignatureInvalid, err)
 	}
 
-	jwk, err := JWKFromPublicKey(signer.Public())
-	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", ErrAlgDisallowed, err)
-	}
-	alg, err := jwk.Algorithm()
-	if err != nil {
-		return "", "", fmt.Errorf("%w: %w", ErrAlgDisallowed, err)
+	var alg string
+	if cached, ok := signer.(*CachedPublicKeySigner); ok {
+		if cached == nil || cached.signer == nil {
+			return "", "", fmt.Errorf("%w: nil checkout signer", ErrSignatureInvalid)
+		}
+		alg = cached.alg
+	} else {
+		alg, err = algFromPublicKey(signer.Public())
+		if err != nil {
+			return "", "", fmt.Errorf("%w: %w", ErrAlgDisallowed, err)
+		}
 	}
 	if alg == AlgEdDSA {
 		if err := enforceEdDSACheckoutEntropy(canon, cfg); err != nil {
@@ -98,7 +103,11 @@ func VerifyCheckoutJWT(pub crypto.PublicKey, checkoutJWT, expectedHash, sdAlg st
 		return nil, err
 	}
 	if parsed.Header.Alg == AlgEdDSA {
-		if err := enforceEdDSACheckoutEntropy(parsed.Payload, cfg); err != nil {
+		canon, err := jcs.Canonicalize(parsed.Payload)
+		if err != nil {
+			return nil, fmt.Errorf("%w: malformed checkout_jwt payload JSON: %w", ErrSignatureInvalid, err)
+		}
+		if err := enforceEdDSACheckoutEntropy(canon, cfg); err != nil {
 			return nil, err
 		}
 	}
@@ -176,11 +185,12 @@ func estimatedEntropyBytes(s string) int {
 		return 0
 	}
 	// Reject low-diversity / repetitive strings (e.g., "aaaaaaaaaaaaaaaaaaaaaa").
-	distinct := make(map[byte]struct{}, 16)
+	var seen [4]uint64
 	for i := range len(noHyphen) {
-		distinct[noHyphen[i]] = struct{}{}
+		c := noHyphen[i]
+		seen[c>>6] |= 1 << (c & 63)
 	}
-	if len(distinct) < 8 {
+	if bits.OnesCount64(seen[0])+bits.OnesCount64(seen[1])+bits.OnesCount64(seen[2])+bits.OnesCount64(seen[3]) < 8 {
 		return 0
 	}
 	if isHexString(noHyphen) {

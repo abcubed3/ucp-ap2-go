@@ -1,0 +1,449 @@
+package processor_test
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"github.com/abcubed3/ucp-ap2-go/ap2/processor"
+	"github.com/abcubed3/ucp-ap2-go/ap2/provider"
+	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+)
+
+func TestProcessorReplayDoubleSettlementZeroTotalAndAllowedAlgs(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+	merchEdPub, merchEdPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	cpPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(cp): %v", err)
+	}
+	mppPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(mpp): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "oc_sec"}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 5000}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(24 * time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPayment Build: %v", err)
+	}
+	opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+
+	cp, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
+		Issuer: "https://cp.example",
+		Signer: cpPriv,
+		KeyID:  "cp-sec",
+		Clock:  fixedClock,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+			CheckoutJWTConfig: vdc.CheckoutJWTConfig{
+				AllowEdDSACheckoutJWT: true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCredentialProvider: %v", err)
+	}
+
+	mpp, err := processor.New(processor.Config{
+		Issuer:      "https://mpp.example",
+		Signer:      mppPriv,
+		KeyID:       "mpp-sec",
+		CPPublicKey: &cpPriv.PublicKey,
+		Clock:       fixedClock,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+			CheckoutJWTConfig: vdc.CheckoutJWTConfig{
+				AllowEdDSACheckoutJWT: true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("processor.New: %v", err)
+	}
+
+	issueForCheckout := func(t *testing.T, chkHash string, amount int64, nonce string) string {
+		t.Helper()
+		pm, err := mandate.NewPaymentMandateBuilder().
+			TransactionID(chkHash).
+			Payee(mandate.Merchant{ID: "merch_s", Name: "Sec Store"}).
+			PaymentAmount(mandate.Amount{Currency: "USD", Amount: amount}).
+			PaymentInstrument(mandate.PaymentInstrument{ID: "pm_card", Type: "card"}).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(15 * time.Minute).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("PaymentMandate Build: %v", err)
+		}
+		chain, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+			Audience: "https://cp.example",
+			Nonce:    nonce,
+			IssuedAt: now.Unix(),
+		}, pm)
+		if err != nil {
+			t.Fatalf("DelegateMandate: %v", err)
+		}
+		cred, rej, err := cp.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+			PaymentMandateChain:      chain,
+			ExpectedOpenCheckoutHash: "oc_sec",
+		})
+		if err != nil || rej != "" {
+			t.Fatalf("IssuePaymentCredential: err=%v rej=%q", err, rej)
+		}
+		return cred.Token
+	}
+
+	// 1. Concurrent & sequential replay guard: Authorizer called strictly ONCE.
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, map[string]any{
+		"id":       "chk_replay",
+		"currency": "USD",
+		"merchant": map[string]any{"id": "merch_s", "name": "Sec Store"},
+		"totals":   []map[string]any{{"type": "total", "amount": 1500}},
+	}, vdc.CheckoutJWTConfig{KeyID: "merch-1"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT: %v", err)
+	}
+	tok1 := issueForCheckout(t, chkHash, 1500, "n_replay")
+
+	var authCalls atomic.Int32
+	var wg sync.WaitGroup
+	const workers = 6
+	wg.Add(workers)
+	var approved atomic.Int32
+	for range workers {
+		go func() {
+			defer wg.Done()
+			res, err := mpp.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+				PaymentToken:       tok1,
+				CheckoutJWT:        chkJWT,
+				OpenCheckoutSDHash: "oc_sec",
+				MerchantPublicKey:  &merchPriv.PublicKey,
+				Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+					authCalls.Add(1)
+					return processor.AuthorizeDecision{
+						Approved:              true,
+						PaymentID:             "pay_once",
+						PSPConfirmationID:     "psp_1",
+						NetworkConfirmationID: "net_1",
+					}, nil
+				},
+			})
+			if err == nil && res != nil && res.Approved {
+				approved.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if authCalls.Load() != 1 || approved.Load() != 1 {
+		t.Fatalf("expected exactly 1 authorize call and 1 approval, got authCalls=%d approved=%d", authCalls.Load(), approved.Load())
+	}
+
+	// Sequential replay after approval must fail closed before Authorizer.
+	replayRes, err := mpp.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+		PaymentToken:       tok1,
+		CheckoutJWT:        chkJWT,
+		OpenCheckoutSDHash: "oc_sec",
+		MerchantPublicKey:  &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			t.Fatal("Authorizer must NOT be called on replay")
+			return processor.AuthorizeDecision{}, nil
+		},
+	})
+	if !errors.Is(err, verify.ErrPaymentBindingMismatch) || replayRes == nil || replayRes.PaymentReceipt == "" {
+		t.Fatalf("expected replay ErrPaymentBindingMismatch with signed rejection receipt, got err=%v", err)
+	}
+
+	// 2. Zero-total checkout must reject non-zero payment amount.
+	zeroJWT, zeroHash, err := vdc.SignCheckoutJWT(merchPriv, map[string]any{
+		"id":       "chk_zero",
+		"currency": "USD",
+		"merchant": map[string]any{"id": "merch_s", "name": "Sec Store"},
+		"totals":   []map[string]any{{"type": "total", "amount": 0}},
+	}, vdc.CheckoutJWTConfig{KeyID: "merch-1"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT(zero): %v", err)
+	}
+	tokZero := issueForCheckout(t, zeroHash, 500, "n_zero")
+	if _, err := mpp.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+		PaymentToken:       tokZero,
+		CheckoutJWT:        zeroJWT,
+		OpenCheckoutSDHash: "oc_sec",
+		MerchantPublicKey:  &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			t.Fatal("Authorizer must NOT be called for amount mismatch against $0.00 checkout")
+			return processor.AuthorizeDecision{}, nil
+		},
+	}); !errors.Is(err, verify.ErrPaymentBindingMismatch) {
+		t.Fatalf("expected ErrPaymentBindingMismatch for $5 vs $0 checkout, got %v", err)
+	}
+
+	// 3. AllowedCheckoutJWTAlgs must be enforced.
+	edJWT, edHash, err := vdc.SignCheckoutJWT(merchEdPriv, map[string]any{
+		"id":       "chk_ed",
+		"nonce":    "0123456789abcdef0123456789abcdef",
+		"currency": "USD",
+		"merchant": map[string]any{"id": "merch_s", "name": "Sec Store"},
+		"totals":   []map[string]any{{"type": "total", "amount": 1500}},
+	}, vdc.CheckoutJWTConfig{KeyID: "merch-ed", AllowEdDSACheckoutJWT: true})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT(ed): %v", err)
+	}
+	tokEd := issueForCheckout(t, edHash, 1500, "n_ed")
+	if _, err := mpp.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+		PaymentToken:           tokEd,
+		CheckoutJWT:            edJWT,
+		OpenCheckoutSDHash:     "oc_sec",
+		MerchantPublicKey:      merchEdPub,
+		AllowedCheckoutJWTAlgs: []string{"ES256"},
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			t.Fatal("Authorizer must NOT be called when checkout JWT alg is disallowed")
+			return processor.AuthorizeDecision{}, nil
+		},
+	}); !errors.Is(err, verify.ErrCheckoutDigestMismatch) {
+		t.Fatalf("expected ErrCheckoutDigestMismatch for disallowed checkout JWT alg, got %v", err)
+	}
+}
+
+type failingSettlementStore struct {
+	err error
+}
+
+func (f failingSettlementStore) BeginSettlement(context.Context, string) error {
+	return f.err
+}
+
+func (f failingSettlementStore) FinishSettlement(context.Context, string, bool) error {
+	return nil
+}
+
+func TestProcessorSharedSettlementStoreAcrossReplicas(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+	cpPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(cp): %v", err)
+	}
+	mppPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(mpp): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "oc_rep"}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 5000}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(24 * time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPayment Build: %v", err)
+	}
+	opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+	cp, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
+		Issuer: "https://cp.example",
+		Signer: cpPriv,
+		KeyID:  "cp-rep",
+		Clock:  fixedClock,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCredentialProvider: %v", err)
+	}
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, map[string]any{
+		"id":       "chk_rep",
+		"currency": "USD",
+		"merchant": map[string]any{"id": "merch_r", "name": "Rep Store"},
+		"totals":   []map[string]any{{"type": "total", "amount": 1500}},
+	}, vdc.CheckoutJWTConfig{KeyID: "merch-1"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT: %v", err)
+	}
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: "merch_r", Name: "Rep Store"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 1500}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_card", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build: %v", err)
+	}
+	chain, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://cp.example",
+		Nonce:    "n_rep",
+		IssuedAt: now.Unix(),
+	}, pm)
+	if err != nil {
+		t.Fatalf("DelegateMandate: %v", err)
+	}
+	cred, rej, err := cp.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+		PaymentMandateChain:      chain,
+		ExpectedOpenCheckoutHash: "oc_rep",
+	})
+	if err != nil || rej != "" {
+		t.Fatalf("IssuePaymentCredential: err=%v rej=%q", err, rej)
+	}
+
+	shared := processor.NewMemorySettlementStore()
+	baseCfg := func(store processor.SettlementStore) processor.Config {
+		return processor.Config{
+			Issuer:          "https://mpp.example",
+			Signer:          mppPriv,
+			KeyID:           "mpp-rep",
+			CPPublicKey:     &cpPriv.PublicKey,
+			SettlementStore: store,
+			Clock:           fixedClock,
+			ChainVerifyBase: verify.ChainVerifyOptions{
+				RootKey:                      &userPriv.PublicKey,
+				AllowMissingExpectedAudNonce: true,
+			},
+		}
+	}
+	mpp1, err := processor.New(baseCfg(shared))
+	if err != nil {
+		t.Fatalf("processor.New(1): %v", err)
+	}
+	mpp2, err := processor.New(baseCfg(shared))
+	if err != nil {
+		t.Fatalf("processor.New(2): %v", err)
+	}
+
+	// 1. Concurrent settlement across two replicas sharing SettlementStore allows strictly one authorizer call.
+	var authCalls atomic.Int32
+	var okCalls atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for _, p := range []*processor.Processor{mpp1, mpp2} {
+		go func(proc *processor.Processor) {
+			defer wg.Done()
+			res, sErr := proc.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+				PaymentToken:       cred.Token,
+				CheckoutJWT:        chkJWT,
+				OpenCheckoutSDHash: "oc_rep",
+				MerchantPublicKey:  &merchPriv.PublicKey,
+				Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+					authCalls.Add(1)
+					time.Sleep(10 * time.Millisecond)
+					return processor.AuthorizeDecision{
+						Approved:              true,
+						PaymentID:             "pay_rep",
+						PSPConfirmationID:     "psp_rep",
+						NetworkConfirmationID: "net_rep",
+					}, nil
+				},
+			})
+			if sErr == nil && res != nil && res.Approved {
+				okCalls.Add(1)
+			}
+		}(p)
+	}
+	wg.Wait()
+	if authCalls.Load() != 1 || okCalls.Load() != 1 {
+		t.Fatalf("expected strictly 1 authorization/approval across replicas, got auth=%d ok=%d", authCalls.Load(), okCalls.Load())
+	}
+
+	// 2. Subsequent replay on replica 2 is rejected.
+	if _, err := mpp2.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+		PaymentToken:       cred.Token,
+		CheckoutJWT:        chkJWT,
+		OpenCheckoutSDHash: "oc_rep",
+		MerchantPublicKey:  &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			t.Fatal("Authorizer must NOT be called on replay against replica 2")
+			return processor.AuthorizeDecision{}, nil
+		},
+	}); !errors.Is(err, verify.ErrPaymentBindingMismatch) {
+		t.Fatalf("expected ErrPaymentBindingMismatch on replay, got %v", err)
+	}
+
+	// 3. BeginSettlement error fails closed with a signed rejection receipt.
+	storeErr := errors.New("settlement store unavailable")
+	mppFail, err := processor.New(baseCfg(failingSettlementStore{err: storeErr}))
+	if err != nil {
+		t.Fatalf("processor.New(fail): %v", err)
+	}
+	res, err := mppFail.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+		PaymentToken:       cred.Token,
+		CheckoutJWT:        chkJWT,
+		OpenCheckoutSDHash: "oc_rep",
+		MerchantPublicKey:  &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			t.Fatal("Authorizer must NOT be called when SettlementStore.BeginSettlement fails")
+			return processor.AuthorizeDecision{}, nil
+		},
+	})
+	if !errors.Is(err, storeErr) {
+		t.Fatalf("expected %v, got %v", storeErr, err)
+	}
+	if res == nil || res.Approved || res.PaymentReceipt == "" {
+		t.Fatalf("expected signed rejection receipt on store error, got %+v", res)
+	}
+}

@@ -6,12 +6,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
 )
+
+const defaultMaxTokenEntries = 100_000
 
 // TokenStatus tracks the lifecycle of an issued Credential Provider payment token.
 type TokenStatus string
@@ -70,15 +73,18 @@ type PaymentTokenStore interface {
 }
 
 type budgetLedger struct {
-	reserved  int64
-	committed int64
-	uses      int64
-	lastUsed  *time.Time
+	currency     string
+	reserved     int64
+	committed    int64
+	reservedUses int64
+	uses         int64
+	lastUsed     *time.Time
 }
 
 // MemoryPaymentTokenStore is a concurrency-safe in-memory implementation of [PaymentTokenStore].
 type MemoryPaymentTokenStore struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
+	clock   func() time.Time
 	byRef   map[string]*TokenRecord
 	byToken map[string]string
 	budgets map[string]*budgetLedger
@@ -86,11 +92,28 @@ type MemoryPaymentTokenStore struct {
 
 // NewMemoryPaymentTokenStore creates an empty [MemoryPaymentTokenStore].
 func NewMemoryPaymentTokenStore() *MemoryPaymentTokenStore {
+	return NewMemoryPaymentTokenStoreWithClock(nil)
+}
+
+// NewMemoryPaymentTokenStoreWithClock creates an empty [MemoryPaymentTokenStore]
+// that stamps Commit timestamps using clock (defaulting to time.Now().UTC()).
+func NewMemoryPaymentTokenStoreWithClock(clock func() time.Time) *MemoryPaymentTokenStore {
+	if clock == nil {
+		clock = func() time.Time { return time.Now().UTC() }
+	}
 	return &MemoryPaymentTokenStore{
+		clock:   clock,
 		byRef:   make(map[string]*TokenRecord),
 		byToken: make(map[string]string),
 		budgets: make(map[string]*budgetLedger),
 	}
+}
+
+func (s *MemoryPaymentTokenStore) now() time.Time {
+	if s.clock == nil {
+		return time.Now().UTC()
+	}
+	return s.clock().UTC()
 }
 
 // Reserve atomically verifies budget headroom (when BudgetMax > 0) and records a
@@ -121,6 +144,9 @@ func (s *MemoryPaymentTokenStore) Reserve(ctx context.Context, req BudgetReserve
 	if _, dup := s.byRef[rec.ClosedPaymentReference]; dup {
 		return TokenRecord{}, ErrDuplicateReference
 	}
+	if len(s.byRef) >= defaultMaxTokenEntries {
+		return TokenRecord{}, fmt.Errorf("%w: token store capacity reached", ErrInvalidConfig)
+	}
 	if rec.TokenID == "" {
 		gen, err := randomID("tok_")
 		if err != nil {
@@ -139,10 +165,33 @@ func (s *MemoryPaymentTokenStore) Reserve(ctx context.Context, req BudgetReserve
 		ledger := s.budgets[rec.BudgetKey]
 		var used int64
 		if ledger != nil {
-			used = ledger.reserved + ledger.committed
+			if req.BudgetCurrency == "" && ledger.currency != "" && rec.Amount.Currency != "" && rec.Amount.Currency != ledger.currency {
+				return TokenRecord{}, fmt.Errorf("%w: budget currency %q != %q", verify.ErrBudgetExceeded, rec.Amount.Currency, ledger.currency)
+			}
+			var ok bool
+			used, ok = addInt64Checked(ledger.reserved, ledger.committed)
+			if !ok {
+				return TokenRecord{}, fmt.Errorf("%w: ledger total overflow", verify.ErrBudgetExceeded)
+			}
 		}
-		if rec.Amount.Amount > req.BudgetMax-used {
+		if used > req.BudgetMax || rec.Amount.Amount > req.BudgetMax-used {
 			return TokenRecord{}, fmt.Errorf("%w: amount %d + active/committed %d exceeds budget max %d", verify.ErrBudgetExceeded, rec.Amount.Amount, used, req.BudgetMax)
+		}
+	}
+
+	if rec.BudgetKey != "" {
+		ledger := s.budgets[rec.BudgetKey]
+		if ledger != nil {
+			if _, ok := addInt64Checked(ledger.reserved, rec.Amount.Amount); !ok {
+				return TokenRecord{}, fmt.Errorf("%w: reserved spend overflow", verify.ErrBudgetExceeded)
+			}
+			if _, ok := addInt64Checked(ledger.reserved, ledger.committed); !ok {
+				return TokenRecord{}, fmt.Errorf("%w: ledger total overflow", verify.ErrBudgetExceeded)
+			}
+			newReserved, _ := addInt64Checked(ledger.reserved, rec.Amount.Amount)
+			if _, ok := addInt64Checked(newReserved, ledger.committed); !ok {
+				return TokenRecord{}, fmt.Errorf("%w: ledger total overflow", verify.ErrBudgetExceeded)
+			}
 		}
 	}
 
@@ -157,10 +206,15 @@ func (s *MemoryPaymentTokenStore) Reserve(ctx context.Context, req BudgetReserve
 	if rec.BudgetKey != "" {
 		ledger := s.budgets[rec.BudgetKey]
 		if ledger == nil {
-			ledger = &budgetLedger{}
+			ledger = &budgetLedger{currency: rec.Amount.Currency}
 			s.budgets[rec.BudgetKey] = ledger
+		} else if ledger.currency == "" && rec.Amount.Currency != "" {
+			ledger.currency = rec.Amount.Currency
 		}
 		ledger.reserved += rec.Amount.Amount
+		if ledger.reservedUses < math.MaxInt64 {
+			ledger.reservedUses++
+		}
 	}
 
 	return cp, nil
@@ -168,11 +222,22 @@ func (s *MemoryPaymentTokenStore) Reserve(ctx context.Context, req BudgetReserve
 
 // Commit finalizes a reserved token on a verified Success PaymentReceipt.
 func (s *MemoryPaymentTokenStore) Commit(ctx context.Context, closedPaymentReference string) (TokenRecord, error) {
+	return s.CommitAt(ctx, closedPaymentReference, s.now())
+}
+
+// CommitAt finalizes a reserved token on a verified Success PaymentReceipt,
+// stamping the ledger's lastUsed timestamp with now (or the store clock when zero).
+func (s *MemoryPaymentTokenStore) CommitAt(ctx context.Context, closedPaymentReference string, now time.Time) (TokenRecord, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return TokenRecord{}, err
 		}
 	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	ts := now.UTC()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -186,10 +251,22 @@ func (s *MemoryPaymentTokenStore) Commit(ctx context.Context, closedPaymentRefer
 	rec.Status = TokenStatusCommitted
 	if rec.BudgetKey != "" {
 		if ledger := s.budgets[rec.BudgetKey]; ledger != nil {
-			ledger.reserved -= rec.Amount.Amount
-			ledger.committed += rec.Amount.Amount
-			ledger.uses++
-			ts := time.Now().UTC()
+			if ledger.reserved >= rec.Amount.Amount {
+				ledger.reserved -= rec.Amount.Amount
+			} else {
+				ledger.reserved = 0
+			}
+			if next, ok := addInt64Checked(ledger.committed, rec.Amount.Amount); ok {
+				ledger.committed = next
+			} else {
+				ledger.committed = math.MaxInt64
+			}
+			if ledger.reservedUses > 0 {
+				ledger.reservedUses--
+			}
+			if ledger.uses < math.MaxInt64 {
+				ledger.uses++
+			}
 			ledger.lastUsed = &ts
 		}
 	}
@@ -218,7 +295,14 @@ func (s *MemoryPaymentTokenStore) Release(ctx context.Context, closedPaymentRefe
 	rec.RevokeReason = reason
 	if rec.BudgetKey != "" {
 		if ledger := s.budgets[rec.BudgetKey]; ledger != nil {
-			ledger.reserved -= rec.Amount.Amount
+			if ledger.reserved >= rec.Amount.Amount {
+				ledger.reserved -= rec.Amount.Amount
+			} else {
+				ledger.reserved = 0
+			}
+			if ledger.reservedUses > 0 {
+				ledger.reservedUses--
+			}
 		}
 	}
 	return *rec, nil
@@ -231,25 +315,27 @@ func (s *MemoryPaymentTokenStore) LookupByTokenID(ctx context.Context, tokenID s
 			return TokenRecord{}, false, err
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	s.mu.RLock()
 	ref, ok := s.byToken[tokenID]
 	if !ok {
+		s.mu.RUnlock()
 		return TokenRecord{}, false, nil
 	}
 	rec, ok := s.byRef[ref]
 	if !ok {
+		s.mu.RUnlock()
 		return TokenRecord{}, false, nil
 	}
-	return *rec, true, nil
+	cp := *rec
+	s.mu.RUnlock()
+	return cp, true, nil
 }
 
 // HasReference implements `receipt.VerifyOptions.HasReferenceInStore`.
 func (s *MemoryPaymentTokenStore) HasReference(closedPaymentReference string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	_, ok := s.byRef[closedPaymentReference]
+	s.mu.RUnlock()
 	return ok
 }
 
@@ -260,11 +346,10 @@ func (s *MemoryPaymentTokenStore) CommittedAndReservedSpend(ctx context.Context,
 			return 0, 0, nil, err
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	s.mu.RLock()
 	ledger := s.budgets[budgetKey]
 	if ledger == nil {
+		s.mu.RUnlock()
 		return 0, 0, nil, nil
 	}
 	var last *time.Time
@@ -272,13 +357,35 @@ func (s *MemoryPaymentTokenStore) CommittedAndReservedSpend(ctx context.Context,
 		t := *ledger.lastUsed
 		last = &t
 	}
-	return ledger.reserved + ledger.committed, ledger.uses, last, nil
+	totalSpend, ok := addInt64Checked(ledger.reserved, ledger.committed)
+	if !ok {
+		totalSpend = math.MaxInt64
+	}
+	totalUses, ok := addInt64Checked(ledger.uses, ledger.reservedUses)
+	if !ok {
+		totalUses = math.MaxInt64
+	}
+	s.mu.RUnlock()
+	return totalSpend, totalUses, last, nil
+}
+
+func addInt64Checked(a, b int64) (int64, bool) {
+	if b > 0 && a > math.MaxInt64-b {
+		return 0, false
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return 0, false
+	}
+	return a + b, true
 }
 
 func randomID(prefix string) (string, error) {
-	var b [12]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
 	}
-	return prefix + hex.EncodeToString(b[:]), nil
+	buf := make([]byte, len(prefix)+24)
+	copy(buf, prefix)
+	hex.Encode(buf[len(prefix):], raw[:])
+	return string(buf), nil
 }

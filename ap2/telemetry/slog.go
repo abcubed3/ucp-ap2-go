@@ -5,22 +5,153 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"unicode/utf8"
+)
+
+const (
+	maxAP2LogMessageBytes  = 512
+	maxAP2SanitizeScanBytes = 8192
 )
 
 var (
 	ap2AuthHeaderPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*`)
 	ap2EmailPattern      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	ap2URLUserinfoRegexp = regexp.MustCompile(`https?://[^/\s@]+@`)
+	ap2URLUserinfoRegexp = regexp.MustCompile(`(https?)://[^/\s@]+@`)
+	ap2JWTPattern        = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_~.-]*`)
+	ap2DigitSeqPattern   = regexp.MustCompile(`\b\d(?:[ -]?\d){12,18}\b`)
 )
+
+func hasPossibleSensitiveToken(s string) bool {
+	digits := 0
+	for i := range len(s) {
+		c := s[i]
+		switch c {
+		case '@', ' ', '\t', '\r', '\n':
+			return true
+		case ':':
+			if i+2 < len(s) && s[i+1] == '/' && s[i+2] == '/' {
+				return true
+			}
+		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			digits++
+			if digits >= 13 {
+				return true
+			}
+		}
+	}
+	return strings.Contains(s, "eyJ")
+}
+
+func isLuhnValid(s string) bool {
+	var sum int
+	var count int
+	double := false
+	for i := len(s) - 1; i >= 0; i-- {
+		c := s[i]
+		if c == ' ' || c == '-' {
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+		d := int(c - '0')
+		if double {
+			d *= 2
+			if d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+		double = !double
+		count++
+	}
+	return count >= 13 && count <= 19 && sum%10 == 0
+}
+
+func isPotentialTokenOrPANByte(b byte) bool {
+	return (b >= '0' && b <= '9') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		b == '-' || b == '_' || b == '.' || b == '@' ||
+		b == '/' || b == '+' || b == '=' || b == ':' || b == ' '
+}
+
+func truncateRedactedLogMessage(s string, maxBytes int) (string, bool) {
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	if lastOpen := strings.LastIndexByte(s[:cut], '['); lastOpen >= 0 && strings.IndexByte(s[lastOpen:cut], ']') < 0 {
+		frag := s[lastOpen:cut]
+		if isTruncatedRedactionMarker(frag) || strings.HasPrefix(frag, "[REDACTED") {
+			cut = lastOpen
+		}
+	}
+	return s[:cut], true
+}
+
+func isTruncatedRedactionMarker(frag string) bool {
+	for _, marker := range [...]string{"[REDACTED]", "[REDACTED_JWT]", "[REDACTED_PAN]"} {
+		if len(frag) <= len(marker) && marker[:len(frag)] == frag {
+			return true
+		}
+	}
+	return false
+}
 
 func sanitizeAP2LogMessage(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
 	}
-	s = ap2AuthHeaderPattern.ReplaceAllString(s, "$1 [REDACTED]")
-	s = ap2URLUserinfoRegexp.ReplaceAllString(s, "https://[REDACTED]@")
-	s = ap2EmailPattern.ReplaceAllString(s, "[REDACTED]")
+	if len(s) <= maxAP2LogMessageBytes && !hasPossibleSensitiveToken(s) {
+		return s
+	}
+	truncated := false
+	if len(s) > maxAP2SanitizeScanBytes {
+		cut := maxAP2SanitizeScanBytes
+		minCut := maxAP2SanitizeScanBytes - 64
+		for cut > minCut && isPotentialTokenOrPANByte(s[cut-1]) {
+			cut--
+		}
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
+		truncated = true
+	}
+	if hasPossibleSensitiveToken(s) {
+		if strings.ContainsAny(s, "\r\n") {
+			s = strings.ReplaceAll(s, "\r", " ")
+			s = strings.ReplaceAll(s, "\n", " ")
+		}
+		if strings.Contains(s, " ") || strings.Contains(s, "\t") {
+			s = ap2AuthHeaderPattern.ReplaceAllString(s, "$1 [REDACTED]")
+		}
+		if strings.Contains(s, "://") && strings.Contains(s, "@") {
+			s = ap2URLUserinfoRegexp.ReplaceAllString(s, "$1://[REDACTED]@")
+		}
+		if strings.Contains(s, "@") {
+			s = ap2EmailPattern.ReplaceAllString(s, "[REDACTED]")
+		}
+		if strings.Contains(s, "eyJ") {
+			s = ap2JWTPattern.ReplaceAllString(s, "[REDACTED_JWT]")
+		}
+		s = ap2DigitSeqPattern.ReplaceAllStringFunc(s, func(m string) string {
+			if isLuhnValid(m) {
+				return "[REDACTED_PAN]"
+			}
+			return m
+		})
+	}
+	var cutMore bool
+	s, cutMore = truncateRedactedLogMessage(s, maxAP2LogMessageBytes)
+	if truncated || cutMore {
+		return s + "..."
+	}
 	return s
 }
 
@@ -86,7 +217,8 @@ func (o *SlogObserver) OnVerify(ctx context.Context, ev VerifyEvent) {
 	if !l.Enabled(ctx, level) {
 		return
 	}
-	attrs := make([]slog.Attr, 0, 10)
+	var attrBuf [10]slog.Attr
+	attrs := attrBuf[:0]
 	attrs = append(attrs,
 		slog.String("mode", sanitizeAP2LogMessage(ev.Mode)),
 		slog.String("outcome", sanitizeAP2LogMessage(ev.Outcome)),
@@ -141,7 +273,8 @@ func (o *SlogObserver) onRoleOp(ctx context.Context, ev RoleEvent) {
 	if !l.Enabled(ctx, level) {
 		return
 	}
-	attrs := make([]slog.Attr, 0, 11)
+	var attrBuf [11]slog.Attr
+	attrs := attrBuf[:0]
 	attrs = append(attrs,
 		slog.String("role", sanitizeAP2LogMessage(ev.Role)),
 		slog.String("operation", sanitizeAP2LogMessage(ev.Operation)),

@@ -48,7 +48,10 @@ func EvaluateLineItemsMaxFlow(cartItems []CartLineItem, requirements []mandate.L
 		if li.ID == "" {
 			return fmt.Errorf("%w: cart line item missing id", ErrUnresolvedConstraint)
 		}
-		if li.Quantity <= 0 {
+		if li.Quantity < 0 {
+			return fmt.Errorf("%w: cart line item %q has negative quantity %d", ErrUnresolvedConstraint, li.ID, li.Quantity)
+		}
+		if li.Quantity == 0 {
 			continue
 		}
 		hasPositive = true
@@ -79,8 +82,10 @@ func EvaluateLineItemsMaxFlow(cartItems []CartLineItem, requirements []mandate.L
 	}
 
 	reqCandidates := make([][]int, len(requirements))
+	skuReqs := make([][]int, len(skuList))
 	reqQty := make([]int64, len(requirements))
-	allAcceptable := make(map[string]bool)
+	skuSeen := make([]bool, len(skuList))
+	seenStamp := make([]int, len(skuList))
 	var totalReqQty int64
 
 	for j, req := range requirements {
@@ -96,28 +101,35 @@ func EvaluateLineItemsMaxFlow(cartItems []CartLineItem, requirements []mandate.L
 		if len(req.AcceptableItems) == 0 {
 			return fmt.Errorf("%w: line item requirement %q has no revealed acceptable_items", ErrUnresolvedConstraint, req.ID)
 		}
-		seen := make(map[string]bool, len(req.AcceptableItems))
+		stamp := j + 1
+		hasNonEmpty := false
 		var cands []int
 		for _, item := range req.AcceptableItems {
-			if item.ID == "" || seen[item.ID] {
+			if item.ID == "" {
 				continue
 			}
-			seen[item.ID] = true
-			allAcceptable[item.ID] = true
-			if sIdx, ok := skuIndex[item.ID]; ok {
+			hasNonEmpty = true
+			if sIdx, ok := skuIndex[item.ID]; ok && seenStamp[sIdx] != stamp {
+				seenStamp[sIdx] = stamp
+				skuSeen[sIdx] = true
 				cands = append(cands, sIdx)
 			}
 		}
-		if len(seen) == 0 {
+		if !hasNonEmpty {
 			return fmt.Errorf("%w: line item requirement %q has no revealed acceptable_items", ErrUnresolvedConstraint, req.ID)
 		}
-		slices.Sort(cands)
+		if len(cands) > 1 {
+			slices.Sort(cands)
+		}
 		reqCandidates[j] = cands
+		for _, sIdx := range cands {
+			skuReqs[sIdx] = append(skuReqs[sIdx], j)
+		}
 	}
 
-	for _, sku := range skuList {
-		if !allAcceptable[sku] {
-			return fmt.Errorf("%w: item %q not in any requirement's acceptable_items", ErrUnresolvedConstraint, sku)
+	for sIdx, ok := range skuSeen {
+		if !ok {
+			return fmt.Errorf("%w: item %q not in any requirement's acceptable_items", ErrUnresolvedConstraint, skuList[sIdx])
 		}
 	}
 
@@ -129,6 +141,7 @@ func EvaluateLineItemsMaxFlow(cartItems []CartLineItem, requirements []mandate.L
 	// exact-quantity SKU elimination.
 	assigned := make([]bool, len(requirements))
 	assignedCount := 0
+	var eligReqs []int
 
 	for {
 		progressed := false
@@ -164,15 +177,13 @@ func EvaluateLineItemsMaxFlow(cartItems []CartLineItem, requirements []mandate.L
 				continue
 			}
 			var maxSupply int64
-			var eligReqs []int
-			for j := range requirements {
+			eligReqs = eligReqs[:0]
+			for _, j := range skuReqs[s] {
 				if assigned[j] || reqQty[j] > remQty[s] {
 					continue
 				}
-				if slices.Contains(reqCandidates[j], s) {
-					maxSupply += reqQty[j]
-					eligReqs = append(eligReqs, j)
-				}
+				maxSupply += reqQty[j]
+				eligReqs = append(eligReqs, j)
 			}
 			if maxSupply < remQty[s] {
 				return fmt.Errorf("%w: cannot assign remaining %d units of SKU %q to acceptable requirements", ErrUnresolvedConstraint, remQty[s], skuList[s])

@@ -6,12 +6,16 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
-	"maps"
-	"slices"
+	"math"
 	"sync"
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+)
+
+const (
+	defaultMaxMandateEntries = 100_000
+	defaultMaxUsedPeriods    = 10_000
 )
 
 type storeRecord struct {
@@ -23,7 +27,7 @@ type storeRecord struct {
 // implementation of [MandateStore] enforcing atomic leases, TTL expiry, and
 // recurrence-window deduplication.
 type MemoryMandateStore struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	records map[MandateHandleID]*storeRecord
 	order   []MandateHandleID
 }
@@ -66,6 +70,9 @@ func (s *MemoryMandateStore) Register(ctx context.Context, entry StoredMandate) 
 	if _, exists := s.records[id]; exists {
 		return "", fmt.Errorf("%w: duplicate handle id %q", ErrInvalidHandle, id)
 	}
+	if len(s.records) >= defaultMaxMandateEntries {
+		return "", fmt.Errorf("%w: store capacity reached", ErrInvalidHandle)
+	}
 
 	cp := cloneStoredMandate(entry)
 	cp.ID = id
@@ -91,14 +98,14 @@ func (s *MemoryMandateStore) Get(ctx context.Context, id MandateHandleID) (*Stor
 			return nil, err
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+	s.mu.RLock()
 	rec, ok := s.records[id]
 	if !ok {
+		s.mu.RUnlock()
 		return nil, ErrHandleNotFound
 	}
 	cp := cloneStoredMandate(rec.data)
+	s.mu.RUnlock()
 	return &cp, nil
 }
 
@@ -112,6 +119,37 @@ func (s *MemoryMandateStore) ListActive(ctx context.Context, now time.Time) ([]H
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	// Fast path: scan under RLock; upgrade to write lock only if an active record is due to expire.
+	s.mu.RLock()
+	needsExpire := false
+	for _, id := range s.order {
+		rec := s.records[id]
+		if rec.data.Status == StatusActive && !rec.data.ExpiresAt.IsZero() && !rec.data.ExpiresAt.After(now) {
+			needsExpire = true
+			break
+		}
+	}
+	if !needsExpire {
+		out := make([]HandleSummary, 0, len(s.order))
+		for _, id := range s.order {
+			rec := s.records[id]
+			if rec.data.Status == StatusActive || rec.data.Status == StatusInFlight {
+				out = append(out, HandleSummary{
+					ID:        rec.data.ID,
+					Kind:      rec.data.Kind,
+					Status:    rec.data.Status,
+					OneShot:   rec.data.OneShot,
+					ExpiresAt: rec.data.ExpiresAt,
+					Usage:     cloneUsageStats(rec.data.Usage),
+					InFlight:  rec.data.ActiveLease != nil,
+				})
+			}
+		}
+		s.mu.RUnlock()
+		return out, nil
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -187,9 +225,18 @@ func (s *MemoryMandateStore) AcquireSignLease(ctx context.Context, id MandateHan
 	if rec.data.ActiveLease != nil {
 		return "", ErrDoubleSpendInFlight
 	}
+	if amount.Amount < 0 {
+		return "", fmt.Errorf("%w: amount must be non-negative", ErrInvalidHandle)
+	}
+	if rec.data.Usage.Currency != "" && amount.Currency != "" && amount.Amount > 0 && amount.Currency != rec.data.Usage.Currency {
+		return "", fmt.Errorf("%w: currency %q does not match handle currency %q", ErrInvalidHandle, amount.Currency, rec.data.Usage.Currency)
+	}
 	if periodKey != "" {
 		if _, used := rec.usedPeriods[periodKey]; used {
 			return "", fmt.Errorf("%w: period %q already executed", ErrDoubleSpendBlocked, periodKey)
+		}
+		if len(rec.usedPeriods) >= defaultMaxUsedPeriods {
+			return "", fmt.Errorf("%w: recurrence period history capacity reached", ErrInvalidHandle)
 		}
 	}
 
@@ -224,7 +271,10 @@ func (s *MemoryMandateStore) AttachLeaseReference(ctx context.Context, id Mandat
 	if !ok {
 		return ErrHandleNotFound
 	}
-	if rec.data.ActiveLease == nil || rec.data.ActiveLease.LeaseID != leaseID {
+	if rec.data.ActiveLease == nil || subtle.ConstantTimeCompare([]byte(rec.data.ActiveLease.LeaseID), []byte(leaseID)) != 1 {
+		return ErrLeaseMismatch
+	}
+	if rec.data.ActiveLease.ClosedReference != "" && subtle.ConstantTimeCompare([]byte(rec.data.ActiveLease.ClosedReference), []byte(closedReference)) != 1 {
 		return ErrLeaseMismatch
 	}
 	rec.data.ActiveLease.ClosedReference = closedReference
@@ -246,7 +296,10 @@ func (s *MemoryMandateStore) ReleaseLeaseOnSignError(ctx context.Context, id Man
 	if !ok {
 		return ErrHandleNotFound
 	}
-	if rec.data.ActiveLease == nil || rec.data.ActiveLease.LeaseID != leaseID {
+	if rec.data.ActiveLease == nil || subtle.ConstantTimeCompare([]byte(rec.data.ActiveLease.LeaseID), []byte(leaseID)) != 1 {
+		return ErrLeaseMismatch
+	}
+	if rec.data.ActiveLease.ClosedReference != "" {
 		return ErrLeaseMismatch
 	}
 	rec.data.ActiveLease = nil
@@ -280,7 +333,7 @@ func (s *MemoryMandateStore) RecordReceipt(ctx context.Context, id MandateHandle
 		return ErrLeaseMismatch
 	}
 	if subtle.ConstantTimeCompare([]byte(lease.ClosedReference), []byte(closedReference)) != 1 {
-		return fmt.Errorf("%w: got %q, want %q", ErrLeaseMismatch, closedReference, lease.ClosedReference)
+		return ErrLeaseMismatch
 	}
 
 	rec.data.ActiveLease = nil
@@ -292,11 +345,17 @@ func (s *MemoryMandateStore) RecordReceipt(ctx context.Context, id MandateHandle
 		return nil
 	}
 
-	rec.data.Usage.TotalUses++
+	if rec.data.Usage.TotalUses < math.MaxInt64 {
+		rec.data.Usage.TotalUses++
+	}
 	if lease.Amount.Amount > 0 {
-		rec.data.Usage.PastSpend += lease.Amount.Amount
 		if rec.data.Usage.Currency == "" {
 			rec.data.Usage.Currency = lease.Amount.Currency
+		}
+		if rec.data.Usage.PastSpend > math.MaxInt64-lease.Amount.Amount {
+			rec.data.Usage.PastSpend = math.MaxInt64
+		} else {
+			rec.data.Usage.PastSpend += lease.Amount.Amount
 		}
 	}
 	ts := now
@@ -354,6 +413,14 @@ func cloneStoredMandate(m StoredMandate) StoredMandate {
 		l := *m.ActiveLease
 		cp.ActiveLease = &l
 	}
+	if m.OpenCheckout != nil {
+		oc := *m.OpenCheckout
+		cp.OpenCheckout = &oc
+	}
+	if m.OpenPayment != nil {
+		op := *m.OpenPayment
+		cp.OpenPayment = &op
+	}
 	return cp
 }
 
@@ -367,14 +434,12 @@ func cloneUsageStats(u UsageStats) UsageStats {
 }
 
 func randomHexID(prefix string) (string, error) {
-	var b [12]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
 	}
-	return prefix + hex.EncodeToString(b[:]), nil
+	buf := make([]byte, len(prefix)+24)
+	copy(buf, prefix)
+	hex.Encode(buf[len(prefix):], raw[:])
+	return string(buf), nil
 }
-
-var (
-	_ = maps.Clone[map[string]struct{}, string, struct{}]
-	_ = slices.Clone[[]MandateHandleID, MandateHandleID]
-)

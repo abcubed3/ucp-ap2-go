@@ -203,47 +203,52 @@ func (s *CachedPublicKeySigner) JWK() *JWK {
 // SignJWS signs payload as an RFC 7515 compact JWS using ES256, ES384, ES512, or EdDSA.
 // If header.Alg is empty, it is inferred from signer.Public().
 func SignJWS(signer crypto.Signer, header JWSHeader, payload []byte) (string, error) {
-	encodedHeader, encodedPayload, sig, err := signRawJWS(signer, header, payload, false)
+	signingInput, sig, err := signRawJWS(signer, header, payload, false)
 	if err != nil {
 		return "", err
 	}
-	return encodedHeader + "." + encodedPayload + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
 // SignDetachedJWS signs payload as an RFC 7515 Appendix F detached JWS (`<header>..<sig>`).
 func SignDetachedJWS(signer crypto.Signer, header JWSHeader, payload []byte) (string, error) {
-	encodedHeader, _, sig, err := signRawJWS(signer, header, payload, true)
+	encodedHeader, sig, err := signRawJWS(signer, header, payload, true)
 	if err != nil {
 		return "", err
 	}
 	return encodedHeader + ".." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
-func signRawJWS(signer crypto.Signer, header JWSHeader, payload []byte, detached bool) (string, string, []byte, error) {
+func signRawJWS(signer crypto.Signer, header JWSHeader, payload []byte, detached bool) (string, []byte, error) {
 	if signer == nil {
-		return "", "", nil, fmt.Errorf("%w: nil signer", ErrSignatureInvalid)
+		return "", nil, fmt.Errorf("%w: nil signer", ErrSignatureInvalid)
 	}
-	pubJWK, err := JWKFromPublicKey(signer.Public())
-	if err != nil {
-		return "", "", nil, fmt.Errorf("%w: %w", ErrAlgDisallowed, err)
-	}
-	keyAlg, err := pubJWK.Algorithm()
-	if err != nil {
-		return "", "", nil, fmt.Errorf("%w: %w", ErrAlgDisallowed, err)
+	var keyAlg string
+	var err error
+	if cached, ok := signer.(*CachedPublicKeySigner); ok {
+		if cached == nil || cached.signer == nil {
+			return "", nil, fmt.Errorf("%w: nil signer", ErrSignatureInvalid)
+		}
+		keyAlg = cached.alg
+	} else {
+		keyAlg, err = algFromPublicKey(signer.Public())
+		if err != nil {
+			return "", nil, fmt.Errorf("%w: %w", ErrAlgDisallowed, err)
+		}
 	}
 	if header.Alg == "" {
 		header.Alg = keyAlg
 	} else if header.Alg != keyAlg {
-		return "", "", nil, fmt.Errorf("%w: header alg %q incompatible with key alg %q", ErrAlgDisallowed, header.Alg, keyAlg)
+		return "", nil, fmt.Errorf("%w: header alg %q incompatible with key alg %q", ErrAlgDisallowed, header.Alg, keyAlg)
 	}
 
 	hdrBytes, err := json.Marshal(header)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("marshaling JWS header: %w", err)
+		return "", nil, fmt.Errorf("marshaling JWS header: %w", err)
 	}
 	canonHdr, err := jcs.Canonicalize(hdrBytes)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("canonicalizing JWS header: %w", err)
+		return "", nil, fmt.Errorf("canonicalizing JWS header: %w", err)
 	}
 
 	encodedHeader := base64.RawURLEncoding.EncodeToString(canonHdr)
@@ -255,28 +260,28 @@ func signRawJWS(signer crypto.Signer, header JWSHeader, payload []byte, detached
 		digest := spec.sum([]byte(signingInput))
 		derSig, err := signer.Sign(rand.Reader, digest, spec.hash)
 		if err != nil {
-			return "", "", nil, fmt.Errorf("signing %s: %w", header.Alg, err)
+			return "", nil, fmt.Errorf("signing %s: %w", header.Alg, err)
 		}
 		sig, err = ECDSADERToP1363(derSig, spec.coordLen)
 		if err != nil {
-			return "", "", nil, fmt.Errorf("transcoding %s signature: %w", header.Alg, err)
+			return "", nil, fmt.Errorf("transcoding %s signature: %w", header.Alg, err)
 		}
 	} else if header.Alg == AlgEdDSA {
 		sig, err = signer.Sign(rand.Reader, []byte(signingInput), crypto.Hash(0))
 		if err != nil {
-			return "", "", nil, fmt.Errorf("signing EdDSA: %w", err)
+			return "", nil, fmt.Errorf("signing EdDSA: %w", err)
 		}
 		if len(sig) != ed25519.SignatureSize {
-			return "", "", nil, fmt.Errorf("%w: unexpected EdDSA signature length %d", ErrSignatureInvalid, len(sig))
+			return "", nil, fmt.Errorf("%w: unexpected EdDSA signature length %d", ErrSignatureInvalid, len(sig))
 		}
 	} else {
-		return "", "", nil, fmt.Errorf("%w: %q", ErrAlgDisallowed, header.Alg)
+		return "", nil, fmt.Errorf("%w: %q", ErrAlgDisallowed, header.Alg)
 	}
 
 	if detached {
-		return encodedHeader, "", sig, nil
+		return encodedHeader, sig, nil
 	}
-	return encodedHeader, encodedPayload, sig, nil
+	return signingInput, sig, nil
 }
 
 // VerifyJWS verifies a compact JWS (`header.payload.signature`) against pub.
@@ -411,8 +416,8 @@ func decodeAndValidateJWSHeader(encHdr string, opts JWSVerifyOptions) (JWSHeader
 		return JWSHeader{}, nil, fmt.Errorf("%w: decoding header map: %w", ErrSignatureInvalid, err)
 	}
 
-	var header JWSHeader
-	if err := json.Unmarshal(hdrBytes, &header); err != nil {
+	header, err := decodeJWSHeaderFields(rawHeader)
+	if err != nil {
 		return JWSHeader{}, nil, fmt.Errorf("%w: decoding JWS header: %w", ErrSignatureInvalid, err)
 	}
 
@@ -420,6 +425,56 @@ func decodeAndValidateJWSHeader(encHdr string, opts JWSVerifyOptions) (JWSHeader
 		return JWSHeader{}, nil, err
 	}
 	return header, rawHeader, nil
+}
+
+func decodeJWSHeaderFields(raw map[string]json.RawMessage) (JWSHeader, error) {
+	var header JWSHeader
+	if v, ok := raw["alg"]; ok {
+		if err := json.Unmarshal(v, &header.Alg); err != nil {
+			return JWSHeader{}, err
+		}
+	}
+	if v, ok := raw["typ"]; ok {
+		if err := json.Unmarshal(v, &header.Typ); err != nil {
+			return JWSHeader{}, err
+		}
+	}
+	if v, ok := raw["kid"]; ok {
+		if err := json.Unmarshal(v, &header.Kid); err != nil {
+			return JWSHeader{}, err
+		}
+	}
+	if v, ok := raw["crit"]; ok {
+		if err := json.Unmarshal(v, &header.Crit); err != nil {
+			return JWSHeader{}, err
+		}
+	}
+	if v, ok := raw["jwk"]; ok {
+		if err := json.Unmarshal(v, &header.JWK); err != nil {
+			return JWSHeader{}, err
+		}
+	}
+	if v, ok := raw["x5u"]; ok {
+		if err := json.Unmarshal(v, &header.X5U); err != nil {
+			return JWSHeader{}, err
+		}
+	}
+	if v, ok := raw["x5c"]; ok {
+		if err := json.Unmarshal(v, &header.X5C); err != nil {
+			return JWSHeader{}, err
+		}
+	}
+	if v, ok := raw["x5t"]; ok {
+		if err := json.Unmarshal(v, &header.X5T); err != nil {
+			return JWSHeader{}, err
+		}
+	}
+	if v, ok := raw["x5t#S256"]; ok {
+		if err := json.Unmarshal(v, &header.X5TS256); err != nil {
+			return JWSHeader{}, err
+		}
+	}
+	return header, nil
 }
 
 // ParseUnverifiedJWSHeader decodes and validates the structure of a compact JWS
@@ -453,6 +508,15 @@ func isSupportedJWSAlg(alg string) bool {
 	}
 }
 
+func isStandardJOSEHeaderParam(name string) bool {
+	switch name {
+	case "alg", "jku", "jwk", "kid", "x5u", "x5c", "x5t", "x5t#S256", "typ", "cty", "crit":
+		return true
+	default:
+		return false
+	}
+}
+
 func validateHeader(header JWSHeader, rawHeader map[string]json.RawMessage, opts JWSVerifyOptions) error {
 	if header.Alg == "" || strings.EqualFold(header.Alg, AlgNone) {
 		return fmt.Errorf("%w: alg %q is forbidden", ErrAlgDisallowed, header.Alg)
@@ -470,14 +534,22 @@ func validateHeader(header JWSHeader, rawHeader map[string]json.RawMessage, opts
 		return fmt.Errorf("%w: unexpected typ %q, want %q", ErrSignatureInvalid, header.Typ, opts.ExpectedTyp)
 	}
 
-	// RFC 7515 §4.1.11: crit MUST NOT be an empty array if present, and every
-	// entry MUST appear in the header and be understood by the verifier.
+	// RFC 7515 §4.1.11: crit MUST NOT be empty or contain duplicates or standard
+	// JOSE parameter names; every entry MUST appear in the header and be understood.
 	if _, hasCrit := rawHeader["crit"]; hasCrit {
 		if len(header.Crit) == 0 {
 			return fmt.Errorf("%w: crit header must be a non-empty array of strings", ErrCritUnsupported)
 		}
-		for _, ext := range header.Crit {
-			if ext == "" || !slices.Contains(opts.SupportedCrit, ext) {
+		for i, ext := range header.Crit {
+			if ext == "" || isStandardJOSEHeaderParam(ext) {
+				return fmt.Errorf("%w: invalid critical extension %q", ErrCritUnsupported, ext)
+			}
+			for j := range i {
+				if header.Crit[j] == ext {
+					return fmt.Errorf("%w: duplicate critical extension %q", ErrCritUnsupported, ext)
+				}
+			}
+			if !slices.Contains(opts.SupportedCrit, ext) {
 				return fmt.Errorf("%w: critical extension %q not supported", ErrCritUnsupported, ext)
 			}
 			if _, ok := rawHeader[ext]; !ok {
@@ -591,20 +663,23 @@ func ECDSAP1363ToDER(p1363 []byte, coordLen int) ([]byte, error) {
 	if len(p1363) != 2*coordLen {
 		return nil, fmt.Errorf("%w: expected %d-byte P1363 signature, got %d", ErrSignatureInvalid, 2*coordLen, len(p1363))
 	}
-	rEnc, err := encodeDERIntN(p1363[:coordLen], coordLen)
+	rTrim, rPad, err := derIntBounds(p1363[:coordLen], coordLen)
 	if err != nil {
 		return nil, err
 	}
-	sEnc, err := encodeDERIntN(p1363[coordLen:], coordLen)
+	sTrim, sPad, err := derIntBounds(p1363[coordLen:], coordLen)
 	if err != nil {
 		return nil, err
 	}
 
-	totalLen := len(rEnc) + len(sEnc)
+	rLen := 2 + rPad + len(rTrim)
+	sLen := 2 + sPad + len(sTrim)
+	totalLen := rLen + sLen
 	var out []byte
 	switch {
 	case totalLen <= 127:
 		out = make([]byte, 0, 2+totalLen)
+		//nolint:gosec // totalLen is bounded to [0, 127] by the case guard.
 		out = append(out, 0x30, byte(totalLen))
 	case totalLen <= 255:
 		out = make([]byte, 0, 3+totalLen)
@@ -612,18 +687,18 @@ func ECDSAP1363ToDER(p1363 []byte, coordLen int) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("%w: invalid DER sequence length %d", ErrSignatureInvalid, totalLen)
 	}
-	out = append(out, rEnc...)
-	out = append(out, sEnc...)
+	out = appendDERInt(out, rTrim, rPad)
+	out = appendDERInt(out, sTrim, sPad)
 	return out, nil
 }
 
-func encodeDERIntN(b []byte, coordLen int) ([]byte, error) {
+func derIntBounds(b []byte, coordLen int) ([]byte, int, error) {
 	i := 0
 	for i < len(b) && b[i] == 0x00 {
 		i++
 	}
 	if i == len(b) {
-		return nil, fmt.Errorf("%w: zero ECDSA signature component", ErrSignatureInvalid)
+		return nil, 0, fmt.Errorf("%w: zero ECDSA signature component", ErrSignatureInvalid)
 	}
 	trimmed := b[i:]
 	pad := 0
@@ -632,14 +707,19 @@ func encodeDERIntN(b []byte, coordLen int) ([]byte, error) {
 	}
 	n := pad + len(trimmed)
 	if n < 1 || n > coordLen+1 {
-		return nil, fmt.Errorf("%w: invalid DER integer length %d", ErrSignatureInvalid, n)
+		return nil, 0, fmt.Errorf("%w: invalid DER integer length %d", ErrSignatureInvalid, n)
 	}
-	out := make([]byte, 2+n)
-	out[0] = 0x02
-	//nolint:gosec // n is bounded in [1, coordLen+1] <= 67 and fits safely in one byte.
-	out[1] = byte(n)
-	copy(out[2+pad:], trimmed)
-	return out, nil
+	return trimmed, pad, nil
+}
+
+func appendDERInt(dst, trimmed []byte, pad int) []byte {
+	n := pad + len(trimmed)
+	//nolint:gosec // n is validated by derIntBounds to be in [1, coordLen+1] <= 67.
+	dst = append(dst, 0x02, byte(n))
+	if pad != 0 {
+		dst = append(dst, 0x00)
+	}
+	return append(dst, trimmed...)
 }
 
 func isAllZero(b []byte) bool {

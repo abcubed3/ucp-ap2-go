@@ -1,7 +1,9 @@
 package spec
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +15,8 @@ import (
 	"sync"
 
 	"embed"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
 )
 
 // Official AP2 v0.2 embedded schema names relative to schemas/.
@@ -60,7 +64,8 @@ type LockFile struct {
 type Registry struct {
 	lock    LockFile
 	schemas map[string][]byte
-	parsed  map[string]map[string]any
+	ids     map[string]string
+	names   []string
 }
 
 var (
@@ -91,6 +96,9 @@ func LoadFromFS(fsys fs.FS) (*Registry, error) {
 	lockRaw, err := fs.ReadFile(fsys, "lock.json")
 	if err != nil {
 		return nil, fmt.Errorf("%w: reading lock.json: %w", ErrLockMismatch, err)
+	}
+	if _, err := jcs.Canonicalize(lockRaw); err != nil {
+		return nil, fmt.Errorf("%w: invalid lock.json: %w", ErrLockMismatch, err)
 	}
 	var lock LockFile
 	if err := json.Unmarshal(lockRaw, &lock); err != nil {
@@ -129,8 +137,9 @@ func LoadFromFS(fsys fs.FS) (*Registry, error) {
 		}
 	}
 
-	schemas := make(map[string][]byte)
-	parsed := make(map[string]map[string]any)
+	schemas := make(map[string][]byte, len(lock.Files))
+	ids := make(map[string]string, len(lock.Files))
+	names := make([]string, 0, len(lock.Files))
 	for _, relPath := range slices.Sorted(maps.Keys(lock.Files)) {
 		entry := lock.Files[relPath]
 		raw, ok := actualFiles[relPath]
@@ -139,25 +148,33 @@ func LoadFromFS(fsys fs.FS) (*Registry, error) {
 		}
 		sum := sha256.Sum256(raw)
 		actualHex := hex.EncodeToString(sum[:])
-		if actualHex != entry.SHA256 {
+		if len(entry.SHA256) != len(actualHex) || subtle.ConstantTimeCompare([]byte(actualHex), []byte(entry.SHA256)) != 1 {
 			return nil, fmt.Errorf("%w: sha256 mismatch for %q (got %s, want %s)", ErrLockMismatch, relPath, actualHex, entry.SHA256)
 		}
 
 		if len(relPath) > len("schemas/") && relPath[:len("schemas/")] == "schemas/" {
 			shortName := relPath[len("schemas/"):]
-			var doc map[string]any
-			if err := json.Unmarshal(raw, &doc); err != nil {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) == 0 || trimmed[0] != '{' {
+				return nil, fmt.Errorf("%w: invalid JSON object in %q", ErrLockMismatch, relPath)
+			}
+			var meta struct {
+				ID string `json:"$id"`
+			}
+			if err := json.Unmarshal(trimmed, &meta); err != nil {
 				return nil, fmt.Errorf("%w: invalid JSON in %q: %w", ErrLockMismatch, relPath, err)
 			}
-			schemas[shortName] = slices.Clone(raw)
-			parsed[shortName] = doc
+			schemas[shortName] = raw
+			ids[shortName] = meta.ID
+			names = append(names, shortName)
 		}
 	}
 
 	return &Registry{
 		lock:    lock,
 		schemas: schemas,
-		parsed:  parsed,
+		ids:     ids,
+		names:   names,
 	}, nil
 }
 
@@ -189,7 +206,7 @@ func (r *Registry) Names() []string {
 	if r == nil {
 		return nil
 	}
-	return slices.Sorted(maps.Keys(r.schemas))
+	return slices.Clone(r.names)
 }
 
 // SchemaID returns the `$id` URI of schema name.
@@ -197,10 +214,9 @@ func (r *Registry) SchemaID(name string) (string, error) {
 	if r == nil {
 		return "", ErrSchemaNotFound
 	}
-	doc, ok := r.parsed[name]
+	id, ok := r.ids[name]
 	if !ok {
 		return "", fmt.Errorf("%w: %q", ErrSchemaNotFound, name)
 	}
-	id, _ := doc["$id"].(string)
 	return id, nil
 }

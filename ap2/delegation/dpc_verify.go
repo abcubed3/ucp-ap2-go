@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
@@ -123,8 +124,8 @@ func verifyDPCDelegationResponse(ctx context.Context, vpToken string, opts DPCVe
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrDPCRootInvalid, err)
 	}
-	if len(parsed.Hops) < 2 {
-		return nil, fmt.Errorf("%w: DPC delegation response requires at least 2 hops (DPC root + wallet delegation)", ErrDPCRootInvalid)
+	if len(parsed.Hops) != 2 {
+		return nil, fmt.Errorf("%w: DPC delegation response requires exactly 2 hops (DPC root + wallet delegation), got %d", ErrDPCRootInvalid, len(parsed.Hops))
 	}
 	root := parsed.Hops[0]
 	vct, _ := root.Claims["vct"].(string)
@@ -148,7 +149,43 @@ func verifyDPCDelegationResponse(ctx context.Context, vpToken string, opts DPCVe
 	if err := extractAndVerifyDelegatedMandates(res, walletHop, opts.ExpectedAgentJWK); err != nil {
 		return nil, err
 	}
+	if err := verifyWalletMandatesMatchTransactionData(res, decodedTD); err != nil {
+		return nil, err
+	}
 	return res, nil
+}
+
+func verifyWalletMandatesMatchTransactionData(res *VerifiedDPCDelegation, decodedTD *DecodedTransactionData) error {
+	if decodedTD == nil || len(decodedTD.PaymentCards) == 0 {
+		return nil
+	}
+	for _, card := range decodedTD.PaymentCards {
+		cardAmt, err := ParseDisplayAmount(card.Amount)
+		if err != nil {
+			return err
+		}
+		if res.PaymentMandate != nil {
+			if res.PaymentMandate.PaymentAmount.Currency != cardAmt.Currency || res.PaymentMandate.PaymentAmount.Amount != cardAmt.Amount {
+				return fmt.Errorf("%w: payment_card amount (%s %d) != signed PaymentMandate payment_amount (%s %d)",
+					ErrTransactionDataMismatch, cardAmt.Currency, cardAmt.Amount, res.PaymentMandate.PaymentAmount.Currency, res.PaymentMandate.PaymentAmount.Amount)
+			}
+			if !strings.EqualFold(strings.TrimSpace(res.PaymentMandate.Payee.Name), strings.TrimSpace(card.MerchantName)) {
+				return fmt.Errorf("%w: payment_card merchant_name %q != signed PaymentMandate payee.name %q",
+					ErrTransactionDataMismatch, card.MerchantName, res.PaymentMandate.Payee.Name)
+			}
+		}
+		if res.OpenPaymentMandate != nil {
+			if err := checkOpenPaymentParity(res.OpenPaymentMandate, card, cardAmt); err != nil {
+				return err
+			}
+		}
+		if res.OpenCheckoutMandate != nil {
+			if err := checkOpenCheckoutParity(res.OpenCheckoutMandate, card); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func extractAndVerifyDelegatedMandates(res *VerifiedDPCDelegation, walletHop vdc.ChainHop, expectedAgentJWK *vdc.JWK) error {
@@ -165,10 +202,33 @@ func extractAndVerifyDelegatedMandates(res *VerifiedDPCDelegation, walletHop vdc
 		}
 	}
 
+	firstAgentThumb := ""
+	recordAgentJWK := func(jwk *vdc.JWK) error {
+		if jwk == nil {
+			return nil
+		}
+		thumb, err := jwk.Thumbprint()
+		if err != nil {
+			return fmt.Errorf("%w: computing cnf.jwk thumbprint: %w", ErrAgentKeyBindingMismatch, err)
+		}
+		if firstAgentThumb == "" {
+			firstAgentThumb = thumb
+			res.AgentJWK = jwk
+			return nil
+		}
+		if subtle.ConstantTimeCompare([]byte(thumb), []byte(firstAgentThumb)) != 1 {
+			return fmt.Errorf("%w: conflicting cnf.jwk thumbprints across delegated open mandates", ErrAgentKeyBindingMismatch)
+		}
+		return nil
+	}
+
 	for _, item := range items {
 		itemVCT, _ := item["vct"].(string)
 		switch itemVCT {
 		case mandate.VCTOpenCheckoutMandate:
+			if res.OpenCheckoutMandate != nil {
+				return fmt.Errorf("%w: duplicate delegated mandate vct %q", ErrDPCRootInvalid, itemVCT)
+			}
 			var ocm mandate.OpenCheckoutMandate
 			if err := decodeMapToStruct(item, &ocm); err != nil {
 				return fmt.Errorf("%w: OpenCheckoutMandate: %w", ErrDPCRootInvalid, err)
@@ -180,11 +240,14 @@ func extractAndVerifyDelegatedMandates(res *VerifiedDPCDelegation, walletHop vdc
 			if err != nil {
 				return err
 			}
-			if res.AgentJWK == nil {
-				res.AgentJWK = agentJWK
+			if err := recordAgentJWK(agentJWK); err != nil {
+				return err
 			}
 			res.OpenCheckoutMandate = &ocm
 		case mandate.VCTOpenPaymentMandate:
+			if res.OpenPaymentMandate != nil {
+				return fmt.Errorf("%w: duplicate delegated mandate vct %q", ErrDPCRootInvalid, itemVCT)
+			}
 			var opm mandate.OpenPaymentMandate
 			if err := decodeMapToStruct(item, &opm); err != nil {
 				return fmt.Errorf("%w: OpenPaymentMandate: %w", ErrDPCRootInvalid, err)
@@ -196,11 +259,14 @@ func extractAndVerifyDelegatedMandates(res *VerifiedDPCDelegation, walletHop vdc
 			if err != nil {
 				return err
 			}
-			if res.AgentJWK == nil {
-				res.AgentJWK = agentJWK
+			if err := recordAgentJWK(agentJWK); err != nil {
+				return err
 			}
 			res.OpenPaymentMandate = &opm
 		case mandate.VCTCheckoutMandate:
+			if res.CheckoutMandate != nil {
+				return fmt.Errorf("%w: duplicate delegated mandate vct %q", ErrDPCRootInvalid, itemVCT)
+			}
 			var cm mandate.CheckoutMandate
 			if err := decodeMapToStruct(item, &cm); err != nil {
 				return fmt.Errorf("%w: CheckoutMandate: %w", ErrDPCRootInvalid, err)
@@ -210,6 +276,9 @@ func extractAndVerifyDelegatedMandates(res *VerifiedDPCDelegation, walletHop vdc
 			}
 			res.CheckoutMandate = &cm
 		case mandate.VCTPaymentMandate:
+			if res.PaymentMandate != nil {
+				return fmt.Errorf("%w: duplicate delegated mandate vct %q", ErrDPCRootInvalid, itemVCT)
+			}
 			var pm mandate.PaymentMandate
 			if err := decodeMapToStruct(item, &pm); err != nil {
 				return fmt.Errorf("%w: PaymentMandate: %w", ErrDPCRootInvalid, err)
@@ -261,9 +330,13 @@ func verifyTransactionDataHashesClaim(claims map[string]any, encodedTD []string,
 	if !ok || len(rawHashes) != len(encodedTD) {
 		return fmt.Errorf("%w: missing or mismatched transaction_data_hashes claim count", ErrTransactionDataMismatch)
 	}
-	alg, _ := claims["transaction_data_hashes_alg"].(string)
-	if alg == "" {
-		alg = vdc.HashAlgSHA256
+	alg := vdc.HashAlgSHA256
+	if rawAlg, hasAlg := claims["transaction_data_hashes_alg"]; hasAlg {
+		s, ok := rawAlg.(string)
+		if !ok || s == "" {
+			return fmt.Errorf("%w: transaction_data_hashes_alg must be a non-empty string", ErrTransactionDataMismatch)
+		}
+		alg = s
 	}
 	// Verify that claimed hash alg is acceptable to the transaction_data entries if configured.
 	for _, pc := range decoded.PaymentCards {

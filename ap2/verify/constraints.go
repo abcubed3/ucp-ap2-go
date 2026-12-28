@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 )
 
@@ -18,6 +19,7 @@ type CheckoutContext struct {
 	LineItems   []CartLineItem
 	Currency    string
 	TotalAmount int64
+	hasTotal    bool
 }
 
 // CheckoutConstraintEvaluator evaluates a single checkout constraint against checkout.
@@ -40,6 +42,15 @@ func NewConstraintRegistry() *ConstraintRegistry {
 		checkout: make(map[string]CheckoutConstraintEvaluator),
 		payment:  make(map[string]PaymentConstraintEvaluator),
 	}
+}
+
+var defaultConstraintRegistry = DefaultConstraintRegistry()
+
+func effectiveConstraintRegistry(r *ConstraintRegistry) *ConstraintRegistry {
+	if r != nil {
+		return r
+	}
+	return defaultConstraintRegistry
 }
 
 // DefaultConstraintRegistry returns a [ConstraintRegistry] populated with all
@@ -206,6 +217,13 @@ func ExtractCheckoutContext(checkoutPayload []byte) (*CheckoutContext, error) {
 	if len(bytes.TrimSpace(checkoutPayload)) == 0 {
 		return nil, fmt.Errorf("%w: empty checkout payload", ErrCheckoutDigestMismatch)
 	}
+	if _, err := jcs.Canonicalize(checkoutPayload); err != nil {
+		return nil, fmt.Errorf("%w: checkout payload JSON: %w", ErrCheckoutDigestMismatch, err)
+	}
+	return extractCheckoutContextTrusted(checkoutPayload)
+}
+
+func extractCheckoutContextTrusted(checkoutPayload []byte) (*CheckoutContext, error) {
 	var raw struct {
 		ID        string            `json:"id"`
 		Currency  string            `json:"currency"`
@@ -236,22 +254,35 @@ func ExtractCheckoutContext(checkoutPayload []byte) (*CheckoutContext, error) {
 	}
 	for _, t := range raw.Totals {
 		if t.Type == "total" {
+			if ctx.hasTotal {
+				return nil, fmt.Errorf("%w: duplicate total entry in checkout payload", ErrCheckoutDigestMismatch)
+			}
+			if t.Amount < 0 {
+				return nil, fmt.Errorf("%w: negative total amount in checkout payload", ErrCheckoutDigestMismatch)
+			}
 			ctx.TotalAmount = t.Amount
+			ctx.hasTotal = true
 		}
 	}
-	for _, li := range raw.LineItems {
-		item := CartLineItem{Quantity: li.Quantity}
-		switch {
-		case li.Item != nil && li.Item.ID != "":
-			item.ID = li.Item.ID
-			item.Title = li.Item.Title
-			item.Price = li.Item.Price
-		case li.SKU != "":
-			item.ID = li.SKU
-		default:
-			item.ID = li.ID
+	if len(raw.LineItems) > 0 {
+		ctx.LineItems = make([]CartLineItem, 0, len(raw.LineItems))
+		for _, li := range raw.LineItems {
+			if li.Quantity < 0 {
+				return nil, fmt.Errorf("%w: negative line item quantity in checkout payload", ErrCheckoutDigestMismatch)
+			}
+			item := CartLineItem{Quantity: li.Quantity}
+			switch {
+			case li.Item != nil && li.Item.ID != "":
+				item.ID = li.Item.ID
+				item.Title = li.Item.Title
+				item.Price = li.Item.Price
+			case li.SKU != "":
+				item.ID = li.SKU
+			default:
+				item.ID = li.ID
+			}
+			ctx.LineItems = append(ctx.LineItems, item)
 		}
-		ctx.LineItems = append(ctx.LineItems, item)
 	}
 	return ctx, nil
 }

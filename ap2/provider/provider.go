@@ -208,6 +208,9 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 	// Re-evaluate cumulative constraints against active reserved+committed ledger spend.
 	var budgetCur string
 	var budgetMax int64
+	var hasBudget bool
+	var maxOccurrences *int64
+	payCur := verified.ClosedMandate.PaymentAmount.Currency
 	reg := opts.Registry
 	if reg == nil {
 		reg = verify.DefaultConstraintRegistry()
@@ -225,10 +228,20 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 			return nil, rej, evalErr
 		}
 		for _, c := range opm.TypedConstraints {
-			if bc, ok := c.(mandate.PaymentBudgetConstraint); ok {
-				if budgetMax == 0 || bc.Max < budgetMax {
-					budgetMax = bc.Max
-					budgetCur = bc.Currency
+			switch tc := c.(type) {
+			case mandate.PaymentBudgetConstraint:
+				if tc.Currency != "" && payCur != "" && tc.Currency != payCur {
+					continue
+				}
+				if !hasBudget || tc.Max < budgetMax {
+					budgetMax = tc.Max
+					budgetCur = tc.Currency
+					hasBudget = true
+				}
+			case mandate.PaymentAgentRecurrenceConstraint:
+				if tc.MaxOccurrences != nil && (maxOccurrences == nil || *tc.MaxOccurrences < *maxOccurrences) {
+					v := *tc.MaxOccurrences
+					maxOccurrences = &v
 				}
 			}
 		}
@@ -263,6 +276,20 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 	if rErr != nil {
 		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, mapVerificationErrorToReceiptCode(rErr), rErr.Error(), now)
 		return nil, rej, rErr
+	}
+
+	// Post-reserve recurrence guard closes the TOCTOU window for concurrent max_occurrences requests.
+	if maxOccurrences != nil {
+		_, postUses, _, postErr := p.store.CommittedAndReservedSpend(ctx, budgetKey)
+		if postErr != nil || (postUses > 0 && postUses-1 >= *maxOccurrences) {
+			_, _ = p.store.Release(ctx, rec.ClosedPaymentReference, "recurrence exceeded")
+			recErr := verify.ErrRecurrenceExceeded
+			if postErr != nil {
+				recErr = postErr
+			}
+			rej := p.trySignRejectionReceipt(req.PaymentMandateChain, receipt.ErrCodeUnresolvedConstraint, recErr.Error(), now)
+			return nil, rej, recErr
+		}
 	}
 
 	fmtChoice := req.TokenFormat
@@ -355,7 +382,13 @@ func (p *CredentialProvider) recordPaymentReceipt(ctx context.Context, mppPub cr
 	}
 	switch rec.Status {
 	case receipt.StatusSuccess:
-		if _, err := p.store.Commit(ctx, rec.Reference); err != nil {
+		if ca, ok := p.store.(interface {
+			CommitAt(context.Context, string, time.Time) (TokenRecord, error)
+		}); ok {
+			if _, err := ca.CommitAt(ctx, rec.Reference, p.clock()); err != nil {
+				return nil, err
+			}
+		} else if _, err := p.store.Commit(ctx, rec.Reference); err != nil {
 			return nil, err
 		}
 	case receipt.StatusError:
@@ -388,6 +421,9 @@ func ParseCompositePaymentToken(cpPub crypto.PublicKey, token string, now time.T
 	if err != nil {
 		return nil, err
 	}
+	if _, err := jcs.Canonicalize(parsed.Payload); err != nil {
+		return nil, fmt.Errorf("%w: invalid composite payment token JSON: %w", vdc.ErrSignatureInvalid, err)
+	}
 	var out CompositePaymentToken
 	if err := json.Unmarshal(parsed.Payload, &out); err != nil {
 		return nil, fmt.Errorf("%w: decoding composite payment token: %w", vdc.ErrSignatureInvalid, err)
@@ -398,17 +434,21 @@ func ParseCompositePaymentToken(cpPub crypto.PublicKey, token string, now time.T
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	if out.EXP > 0 && now.Unix() > out.EXP {
+	if out.EXP <= 0 || now.Unix() >= out.EXP {
 		return nil, verify.ErrExpired
 	}
 	return &out, nil
 }
 
 func (p *CredentialProvider) trySignRejectionReceipt(chainToken, code, desc string, now time.Time) string {
+	payID, err := randomID("rej_")
+	if err != nil {
+		payID = fmt.Sprintf("rej_%d", now.UnixNano())
+	}
 	rej, err := receipt.IssuePaymentRejectionReceipt(
 		p.signer,
 		p.issuer,
-		"rej_"+fmt.Sprintf("%d", now.UnixNano()),
+		payID,
 		code,
 		desc,
 		chainToken,

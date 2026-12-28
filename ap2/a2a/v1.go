@@ -1,6 +1,7 @@
 package a2a
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -109,24 +110,41 @@ func ExtractMandatesFromDataParts(parts []*DataPart) (*V1Mandates, error) {
 			if !hasAP2ExtensionMetadata(part.Metadata) {
 				return nil, fmt.Errorf("%w: mandate_bundle DataPart missing AP2 extension metadata", ErrInvalidDataPart)
 			}
-			var bundle MandateBundle
-			if err := mapToStruct(part.Data[dataKeyMandateBundle], &bundle); err != nil {
+			bundle, err := decodeMandateBundleValue(part.Data[dataKeyMandateBundle])
+			if err != nil {
 				return nil, fmt.Errorf("%w: decoding legacy mandate_bundle: %w", ErrInvalidBundle, err)
 			}
+			if bundle.Mode != "" && bundle.Mode != "direct" && bundle.Mode != "autonomous" {
+				return nil, fmt.Errorf("%w: unsupported mode %q", ErrInvalidBundle, bundle.Mode)
+			}
 			if bundle.ClosedCheckoutMandate != "" {
+				if strings.TrimSpace(bundle.ClosedCheckoutMandate) == "" {
+					return nil, fmt.Errorf("%w: closed_checkout_mandate must not be whitespace-only", ErrInvalidBundle)
+				}
 				if err := mergeUniqueString(&out.CheckoutMandateSDJWT, bundle.ClosedCheckoutMandate, DataKeyCheckoutMandateSDJWT); err != nil {
 					return nil, err
 				}
 				found = true
 			}
 			if bundle.ClosedPaymentMandate != "" {
+				if strings.TrimSpace(bundle.ClosedPaymentMandate) == "" {
+					return nil, fmt.Errorf("%w: closed_payment_mandate must not be whitespace-only", ErrInvalidBundle)
+				}
 				if err := mergeUniqueString(&out.PaymentMandateSDJWT, bundle.ClosedPaymentMandate, DataKeyPaymentMandateSDJWT); err != nil {
 					return nil, err
 				}
 				found = true
 			}
-			if len(bundle.CheckoutPayload) > 0 && len(out.CheckoutPayload) == 0 {
-				out.CheckoutPayload = bundle.CheckoutPayload
+			if len(bundle.CheckoutPayload) > 0 {
+				trimmed := bytes.TrimSpace(bundle.CheckoutPayload)
+				if !json.Valid(trimmed) {
+					return nil, fmt.Errorf("%w: checkout_payload is not valid JSON", ErrInvalidBundle)
+				}
+				if len(out.CheckoutPayload) == 0 {
+					out.CheckoutPayload = bytes.Clone(trimmed)
+				} else if !bytes.Equal(out.CheckoutPayload, trimmed) {
+					return nil, fmt.Errorf("%w: conflicting duplicate DataPart values for checkout_payload", ErrInvalidBundle)
+				}
 			}
 		}
 	}
@@ -213,17 +231,23 @@ func ExtractReceiptsFromDataParts(parts []*DataPart) (*V1Receipts, error) {
 			if !hasAP2ExtensionMetadata(part.Metadata) {
 				return nil, fmt.Errorf("%w: receipt_bundle DataPart missing AP2 extension metadata", ErrInvalidDataPart)
 			}
-			var bundle ReceiptBundle
-			if err := mapToStruct(part.Data[dataKeyReceiptBundle], &bundle); err != nil {
+			bundle, err := decodeReceiptBundleValue(part.Data[dataKeyReceiptBundle])
+			if err != nil {
 				return nil, fmt.Errorf("%w: decoding legacy receipt_bundle: %w", ErrInvalidBundle, err)
 			}
 			if bundle.CheckoutReceipt != "" {
+				if strings.TrimSpace(bundle.CheckoutReceipt) == "" {
+					return nil, fmt.Errorf("%w: checkout_receipt must not be whitespace-only", ErrInvalidBundle)
+				}
 				if err := mergeUniqueString(&out.CheckoutReceipt, bundle.CheckoutReceipt, DataKeyCheckoutReceipt); err != nil {
 					return nil, err
 				}
 				found = true
 			}
 			if bundle.PaymentReceipt != "" {
+				if strings.TrimSpace(bundle.PaymentReceipt) == "" {
+					return nil, fmt.Errorf("%w: payment_receipt must not be whitespace-only", ErrInvalidBundle)
+				}
 				if err := mergeUniqueString(&out.PaymentReceipt, bundle.PaymentReceipt, DataKeyPaymentReceipt); err != nil {
 					return nil, err
 				}
@@ -242,7 +266,15 @@ func validateV1OptionalMetadata(meta map[string]any) error {
 	if meta == nil {
 		return nil
 	}
-	if uri, ok := meta[MetadataExtensionKey].(string); ok && uri != "" && uri != ExtensionURI && uri != ExtensionURIV1 {
+	rawURI, hasKey := meta[MetadataExtensionKey]
+	if !hasKey {
+		return nil
+	}
+	uri, ok := rawURI.(string)
+	if !ok {
+		return fmt.Errorf("%w: %s metadata must be a string", ErrInvalidDataPart, MetadataExtensionKey)
+	}
+	if uri != "" && uri != ExtensionURI && uri != ExtensionURIV1 {
 		return fmt.Errorf("%w: conflicting extension_uri %q", ErrInvalidDataPart, uri)
 	}
 	return nil

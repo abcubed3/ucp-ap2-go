@@ -386,6 +386,9 @@ func extractSDAlgFromCompactJWT(compactJWT string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: decoding issuer JWT payload: %w", ErrSignatureInvalid, err)
 	}
+	if _, err := jcs.Canonicalize(payloadBytes); err != nil {
+		return "", fmt.Errorf("%w: malformed issuer JWT payload JSON: %w", ErrSignatureInvalid, err)
+	}
 	claims, err := decodeJSONMap(payloadBytes)
 	if err != nil {
 		return "", fmt.Errorf("%w: decoding issuer JWT claims: %w", ErrSignatureInvalid, err)
@@ -715,19 +718,31 @@ func extractCNF(claims map[string]any) (*JWK, error) {
 	return &jwk, nil
 }
 
+func durationSecondsUint64(d time.Duration) uint64 {
+	if d <= 0 {
+		return 0
+	}
+	//nolint:gosec // d > 0 is checked above.
+	return uint64(d / time.Second)
+}
+
+// int64Diff returns a - b as an unsigned magnitude assuming a >= b, avoiding
+// signed int64 overflow across extreme Unix timestamps.
+func int64Diff(a, b int64) uint64 {
+	//nolint:gosec // Two's-complement unsigned subtraction is exact for all int64 pairs when a >= b.
+	return uint64(a) - uint64(b)
+}
+
 func validateJWTTimes(claims map[string]any, now time.Time, skew time.Duration, requireExp bool) error {
 	nowUnix := now.Unix()
-	if skew < 0 {
-		skew = 0
-	}
-	skewSec := int64(skew.Seconds())
+	skewSec := durationSecondsUint64(skew)
 
 	if rawNBF, ok := claims["nbf"]; ok {
 		nbf, err := parseClaimInt64(rawNBF)
 		if err != nil {
 			return fmt.Errorf("%w: invalid nbf: %w", ErrNotYetValid, err)
 		}
-		if nowUnix+skewSec < nbf {
+		if nbf > nowUnix && int64Diff(nbf, nowUnix) > skewSec {
 			return fmt.Errorf("%w: current time %d precedes nbf %d", ErrNotYetValid, nowUnix, nbf)
 		}
 	}
@@ -736,7 +751,7 @@ func validateJWTTimes(claims map[string]any, now time.Time, skew time.Duration, 
 		if err != nil {
 			return fmt.Errorf("%w: invalid exp: %w", ErrExpired, err)
 		}
-		if nowUnix-skewSec >= exp {
+		if nowUnix >= exp && int64Diff(nowUnix, exp) >= skewSec {
 			return fmt.Errorf("%w: current time %d reached exp %d", ErrExpired, nowUnix, exp)
 		}
 	} else if requireExp {
@@ -754,20 +769,17 @@ func validateKBTimes(kbClaims map[string]any, now time.Time, skew, maxAge time.D
 	if err != nil {
 		return fmt.Errorf("%w: invalid kb+jwt iat: %w", ErrSignatureInvalid, err)
 	}
-	if skew < 0 {
-		skew = 0
-	}
 	nowUnix := now.Unix()
-	skewSec := int64(skew.Seconds())
-	if iat > nowUnix+skewSec {
+	skewSec := durationSecondsUint64(skew)
+	if iat > nowUnix && int64Diff(iat, nowUnix) > skewSec {
 		return fmt.Errorf("%w: kb+jwt iat %d is in the future", ErrNotYetValid, iat)
 	}
 	if maxAge == 0 {
 		maxAge = DefaultMaxKeyBindingAge
 	}
 	if maxAge > 0 {
-		maxAgeSec := int64(maxAge.Seconds())
-		if nowUnix-iat > maxAgeSec+skewSec {
+		maxAgeSec := durationSecondsUint64(maxAge)
+		if nowUnix > iat && int64Diff(nowUnix, iat) > maxAgeSec+skewSec {
 			return fmt.Errorf("%w: kb+jwt iat %d exceeds max age %s", ErrExpired, iat, maxAge)
 		}
 	}

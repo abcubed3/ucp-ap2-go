@@ -56,23 +56,28 @@ func (a *Amount) UnmarshalJSON(data []byte) error {
 	if _, err := jcs.Canonicalize(data); err != nil {
 		return fmt.Errorf("%w: amount JSON: %w", ErrInvalidMandate, err)
 	}
-	m, err := decodeStrictNumberObject(data)
-	if err != nil {
+	return a.unmarshalTrusted(data)
+}
+
+func (a *Amount) unmarshalTrusted(data []byte) error {
+	var wire struct {
+		Amount   json.RawMessage `json:"amount"`
+		Currency *string         `json:"currency"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return fmt.Errorf("%w: amount: %w", ErrInvalidMandate, err)
 	}
-	rawAmt, ok := m["amount"]
-	if !ok {
+	if len(wire.Amount) == 0 {
 		return fmt.Errorf("%w: amount field is required", ErrInvalidMandate)
 	}
-	amt, err := parseStrictInt64(rawAmt)
+	amt, err := parseStrictInt64Raw(wire.Amount)
 	if err != nil {
 		return fmt.Errorf("%w: amount: %w", ErrInvalidMandate, err)
 	}
-	cur, ok := m["currency"].(string)
-	if !ok {
+	if wire.Currency == nil {
 		return fmt.Errorf("%w: currency must be a string", ErrInvalidMandate)
 	}
-	*a = Amount{Amount: amt, Currency: cur}
+	*a = Amount{Amount: amt, Currency: *wire.Currency}
 	return nil
 }
 
@@ -221,6 +226,17 @@ func (pi PaymentInstrument) Validate() error {
 
 // MarshalJSON serializes PaymentInstrument along with lossless Extensions keys.
 func (pi PaymentInstrument) MarshalJSON() ([]byte, error) {
+	if len(pi.Extensions) == 0 {
+		return json.Marshal(struct {
+			ID          string `json:"id"`
+			Type        string `json:"type"`
+			Description string `json:"description,omitzero"`
+		}{
+			ID:          pi.ID,
+			Type:        pi.Type,
+			Description: pi.Description,
+		})
+	}
 	m := make(map[string]any, 4+len(pi.Extensions))
 	m["id"] = pi.ID
 	m["type"] = pi.Type
@@ -247,6 +263,10 @@ func (pi *PaymentInstrument) UnmarshalJSON(data []byte) error {
 	if _, err := jcs.Canonicalize(data); err != nil {
 		return fmt.Errorf("%w: payment instrument JSON: %w", ErrInvalidMandate, err)
 	}
+	return pi.unmarshalTrusted(data)
+}
+
+func (pi *PaymentInstrument) unmarshalTrusted(data []byte) error {
 	var rawMap map[string]json.RawMessage
 	if err := json.Unmarshal(data, &rawMap); err != nil {
 		return fmt.Errorf("%w: decoding payment instrument: %w", ErrInvalidMandate, err)
@@ -291,69 +311,52 @@ func (pi *PaymentInstrument) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func decodeStrictNumberObject(data []byte) (map[string]any, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var m map[string]any
-	if err := dec.Decode(&m); err != nil {
-		return nil, err
+func parseStrictInt64Raw(raw json.RawMessage) (int64, error) {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return 0, errors.New("expected integer JSON number")
 	}
-	if m == nil {
-		return nil, errors.New("expected JSON object")
+	if b[0] != '-' && (b[0] < '0' || b[0] > '9') {
+		return 0, fmt.Errorf("expected integer JSON number, got %q", b)
 	}
-	return m, nil
-}
-
-func parseStrictInt64(v any) (int64, error) {
-	switch x := v.(type) {
-	case json.Number:
-		s := x.String()
-		for i := range len(s) {
-			if s[i] == '.' || s[i] == 'e' || s[i] == 'E' {
-				return 0, fmt.Errorf("non-integer JSON number %q", s)
-			}
+	for _, c := range b {
+		if c == '.' || c == 'e' || c == 'E' {
+			return 0, fmt.Errorf("non-integer JSON number %q", b)
 		}
-		return strconv.ParseInt(s, 10, 64)
-	case int64:
-		return x, nil
-	case int:
-		return int64(x), nil
-	default:
-		return 0, fmt.Errorf("expected integer JSON number, got %T", v)
 	}
+	return strconv.ParseInt(string(b), 10, 64)
 }
 
-// parseWholeNumberInt64 parses JSON integers as well as whole-number JSON decimals
-// with all-zero fractional digits (e.g., "15000.0" emitted for AP2 payment.budget.max
-// JSON Schema type "number"). Fractional values such as "15000.5" are rejected.
-func parseWholeNumberInt64(v any) (int64, error) {
-	if n, err := parseStrictInt64(v); err == nil {
-		return n, nil
+func parseWholeNumberInt64Raw(raw json.RawMessage) (int64, error) {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return 0, errors.New("expected integer JSON number")
 	}
-	num, ok := v.(json.Number)
-	if !ok {
-		return parseStrictInt64(v)
+	if b[0] != '-' && (b[0] < '0' || b[0] > '9') {
+		return 0, fmt.Errorf("expected integer JSON number, got %q", b)
 	}
-	s := num.String()
 	dot := -1
-	for i := range len(s) {
-		switch s[i] {
+	for i, c := range b {
+		switch c {
 		case 'e', 'E':
-			return 0, fmt.Errorf("non-integer JSON number %q", s)
+			return 0, fmt.Errorf("non-integer JSON number %q", b)
 		case '.':
 			if dot >= 0 {
-				return 0, fmt.Errorf("non-integer JSON number %q", s)
+				return 0, fmt.Errorf("non-integer JSON number %q", b)
 			}
 			dot = i
 		}
 	}
-	if dot <= 0 || dot == len(s)-1 {
-		return 0, fmt.Errorf("non-integer JSON number %q", s)
+	if dot < 0 {
+		return strconv.ParseInt(string(b), 10, 64)
 	}
-	for i := dot + 1; i < len(s); i++ {
-		if s[i] != '0' {
-			return 0, fmt.Errorf("non-integer JSON number %q", s)
+	if dot == 0 || dot == len(b)-1 {
+		return 0, fmt.Errorf("non-integer JSON number %q", b)
+	}
+	for i := dot + 1; i < len(b); i++ {
+		if b[i] != '0' {
+			return 0, fmt.Errorf("non-integer JSON number %q", b)
 		}
 	}
-	return strconv.ParseInt(s[:dot], 10, 64)
+	return strconv.ParseInt(string(b[:dot]), 10, 64)
 }

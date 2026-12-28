@@ -50,6 +50,9 @@ func (m *MultiObserver) OnVerify(ctx context.Context, ev VerifyEvent) {
 	if m == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for _, obs := range m.observers {
 		obs.OnVerify(ctx, ev)
 	}

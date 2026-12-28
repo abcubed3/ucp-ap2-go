@@ -2,6 +2,7 @@ package mandate
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -51,7 +52,7 @@ func (r *InstrumentBinderRegistry) Register(instrumentType string, binder Instru
 	if r == nil {
 		return fmt.Errorf("%w: nil registry", ErrInstrumentBindingFailed)
 	}
-	key := strings.ToLower(strings.TrimSpace(instrumentType))
+	key := normalizeInstrumentKey(instrumentType)
 	if key == "" || binder == nil {
 		return fmt.Errorf("%w: non-empty instrument type and binder are required", ErrInstrumentBindingFailed)
 	}
@@ -81,7 +82,7 @@ func (r *InstrumentBinderRegistry) ValidateAndBind(pi PaymentInstrument, pm *Pay
 	if r == nil {
 		return nil
 	}
-	key := strings.ToLower(strings.TrimSpace(pi.Type))
+	key := normalizeInstrumentKey(pi.Type)
 	r.mu.RLock()
 	binder, ok := r.binders[key]
 	r.mu.RUnlock()
@@ -144,7 +145,7 @@ func ParseX402Instrument(pi PaymentInstrument) (X402Instrument, error) {
 			return X402Instrument{}, fmt.Errorf("%w: invalid x402 authorization_nonce: %w", ErrInstrumentBindingFailed, err)
 		}
 	}
-	if out.Network == "" || out.Asset == "" || out.PayeeAddress == "" || out.Facilitator == "" {
+	if strings.TrimSpace(out.Network) == "" || strings.TrimSpace(out.Asset) == "" || strings.TrimSpace(out.PayeeAddress) == "" || strings.TrimSpace(out.Facilitator) == "" {
 		return X402Instrument{}, fmt.Errorf("%w: x402 network, asset, payee_address, and facilitator must all be non-empty", ErrInstrumentBindingFailed)
 	}
 	return out, nil
@@ -183,9 +184,20 @@ func (X402InstrumentValidator) VerifyBinding(pi PaymentInstrument, _ *PaymentMan
 	}
 	if parsed.AuthorizationNonce != "" && chainToken != "" {
 		_, expectedHex := DeriveMandateNonce32(chainToken)
-		if !strings.EqualFold(strings.TrimSpace(parsed.AuthorizationNonce), expectedHex) {
+		gotLower := strings.ToLower(strings.TrimSpace(parsed.AuthorizationNonce))
+		if subtle.ConstantTimeCompare([]byte(gotLower), []byte(expectedHex)) != 1 {
 			return fmt.Errorf("%w: x402 authorization_nonce %q != mandate nonce %q", ErrInstrumentBindingFailed, parsed.AuthorizationNonce, expectedHex)
 		}
 	}
 	return nil
+}
+
+func normalizeInstrumentKey(s string) string {
+	trimmed := strings.TrimSpace(s)
+	for i := range len(trimmed) {
+		if trimmed[i] >= 'A' && trimmed[i] <= 'Z' {
+			return strings.ToLower(trimmed)
+		}
+	}
+	return trimmed
 }

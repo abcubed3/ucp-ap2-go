@@ -4,13 +4,14 @@
 package receipt
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
+	"io"
 	"strings"
 	"time"
 
@@ -108,28 +109,28 @@ func normalizeStatus(s string) string {
 // Validate verifies required CheckoutReceipt fields per `checkout_receipt.json`.
 func (r CheckoutReceipt) Validate() error {
 	status := normalizeStatus(r.Status)
-	if r.ISS == "" {
+	if strings.TrimSpace(r.ISS) == "" {
 		return fmt.Errorf("%w: iss is required", ErrInvalidReceipt)
 	}
 	if r.IAT <= 0 {
 		return fmt.Errorf("%w: iat must be positive", ErrInvalidReceipt)
 	}
-	if r.Reference == "" {
+	if strings.TrimSpace(r.Reference) == "" {
 		return fmt.Errorf("%w: reference is required", ErrInvalidReceipt)
 	}
 	switch status {
 	case StatusSuccess:
-		if r.OrderID == "" {
+		if strings.TrimSpace(r.OrderID) == "" {
 			return fmt.Errorf("%w: order_id is required when status is Success", ErrInvalidReceipt)
 		}
 		if r.Error != "" || r.ErrorDescription != "" {
 			return fmt.Errorf("%w: error fields must be empty when status is Success", ErrInvalidReceipt)
 		}
 	case StatusError:
-		if r.Error == "" {
+		if strings.TrimSpace(r.Error) == "" {
 			return fmt.Errorf("%w: error is required when status is Error", ErrInvalidReceipt)
 		}
-		if r.ErrorDescription == "" {
+		if strings.TrimSpace(r.ErrorDescription) == "" {
 			return fmt.Errorf("%w: error_description is required when status is Error", ErrInvalidReceipt)
 		}
 		if r.OrderID != "" {
@@ -158,34 +159,34 @@ type PaymentReceipt struct {
 // Validate verifies required PaymentReceipt fields per `payment_receipt.json`.
 func (r PaymentReceipt) Validate() error {
 	status := normalizeStatus(r.Status)
-	if r.ISS == "" {
+	if strings.TrimSpace(r.ISS) == "" {
 		return fmt.Errorf("%w: iss is required", ErrInvalidReceipt)
 	}
 	if r.IAT <= 0 {
 		return fmt.Errorf("%w: iat must be positive", ErrInvalidReceipt)
 	}
-	if r.Reference == "" {
+	if strings.TrimSpace(r.Reference) == "" {
 		return fmt.Errorf("%w: reference is required", ErrInvalidReceipt)
 	}
-	if r.PaymentID == "" {
+	if strings.TrimSpace(r.PaymentID) == "" {
 		return fmt.Errorf("%w: payment_id is required", ErrInvalidReceipt)
 	}
 	switch status {
 	case StatusSuccess:
-		if r.PSPConfirmationID == "" {
+		if strings.TrimSpace(r.PSPConfirmationID) == "" {
 			return fmt.Errorf("%w: psp_confirmation_id is required when status is Success", ErrInvalidReceipt)
 		}
-		if r.NetworkConfirmationID == "" {
+		if strings.TrimSpace(r.NetworkConfirmationID) == "" {
 			return fmt.Errorf("%w: network_confirmation_id is required when status is Success", ErrInvalidReceipt)
 		}
 		if r.Error != "" || r.ErrorDescription != "" {
 			return fmt.Errorf("%w: error fields must be empty when status is Success", ErrInvalidReceipt)
 		}
 	case StatusError:
-		if r.Error == "" {
+		if strings.TrimSpace(r.Error) == "" {
 			return fmt.Errorf("%w: error is required when status is Error", ErrInvalidReceipt)
 		}
-		if r.ErrorDescription == "" {
+		if strings.TrimSpace(r.ErrorDescription) == "" {
 			return fmt.Errorf("%w: error_description is required when status is Error", ErrInvalidReceipt)
 		}
 		if r.PSPConfirmationID != "" || r.NetworkConfirmationID != "" {
@@ -208,21 +209,60 @@ func MandateReference(mandateTokenOrChain string) (string, error) {
 			return "", err
 		}
 	} else {
-		parts := strings.Split(mandateTokenOrChain, ".")
-		if len(parts) != 3 || parts[0] == "" || parts[2] == "" {
+		dot1 := strings.IndexByte(mandateTokenOrChain, '.')
+		if dot1 <= 0 {
+			return "", fmt.Errorf("%w: malformed mandate JWT", vdc.ErrInvalidChain)
+		}
+		rest := mandateTokenOrChain[dot1+1:]
+		dot2 := strings.IndexByte(rest, '.')
+		if dot2 < 0 || dot2 == len(rest)-1 || strings.IndexByte(rest[dot2+1:], '.') >= 0 {
 			return "", fmt.Errorf("%w: malformed mandate JWT", vdc.ErrInvalidChain)
 		}
 		leafJWT = mandateTokenOrChain
 	}
 
 	sdAlg := vdc.HashAlgSHA256
-	parts := strings.Split(leafJWT, ".")
-	if payloadBytes, err := base64.RawURLEncoding.Strict().DecodeString(parts[1]); err == nil {
-		var m map[string]any
-		if json.Unmarshal(payloadBytes, &m) == nil {
-			if rawAlg, ok := m["_sd_alg"].(string); ok && rawAlg != "" {
-				sdAlg = rawAlg
+	_, afterFirst, ok := strings.Cut(leafJWT, ".")
+	if !ok {
+		return "", fmt.Errorf("%w: malformed mandate JWT", vdc.ErrInvalidChain)
+	}
+	payloadSeg, _, ok := strings.Cut(afterFirst, ".")
+	if !ok {
+		return "", fmt.Errorf("%w: malformed mandate JWT", vdc.ErrInvalidChain)
+	}
+	if payloadSeg != "" {
+		if strings.ContainsAny(payloadSeg, "\r\n= \t+/") {
+			return "", fmt.Errorf("%w: invalid mandate JWT payload base64url", vdc.ErrInvalidChain)
+		}
+		payloadBytes, err := base64.RawURLEncoding.Strict().DecodeString(payloadSeg)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid mandate JWT payload base64url: %w", vdc.ErrInvalidChain, err)
+		}
+		canon, err := jcs.Canonicalize(payloadBytes)
+		if err != nil {
+			return "", fmt.Errorf("%w: malformed mandate JWT payload JSON: %w", vdc.ErrInvalidChain, err)
+		}
+		if len(canon) == 0 || canon[0] != '{' {
+			return "", fmt.Errorf("%w: mandate JWT payload must be a JSON object", vdc.ErrInvalidChain)
+		}
+		var algOnly struct {
+			SDAlg json.RawMessage `json:"_sd_alg"`
+		}
+		if err := json.Unmarshal(canon, &algOnly); err != nil {
+			return "", fmt.Errorf("%w: decoding mandate JWT payload: %w", vdc.ErrInvalidChain, err)
+		}
+		if len(algOnly.SDAlg) > 0 {
+			if bytes.Equal(algOnly.SDAlg, []byte("null")) {
+				return "", fmt.Errorf("%w: _sd_alg must be a string", vdc.ErrInvalidChain)
 			}
+			var parsedAlg string
+			if err := json.Unmarshal(algOnly.SDAlg, &parsedAlg); err != nil {
+				return "", fmt.Errorf("%w: _sd_alg must be a string", vdc.ErrInvalidChain)
+			}
+			if parsedAlg == "" {
+				return "", fmt.Errorf("%w: _sd_alg must not be empty", vdc.ErrInvalidChain)
+			}
+			sdAlg = parsedAlg
 		}
 	}
 	return vdc.DigestTokenWithAlg(sdAlg, leafJWT)
@@ -442,13 +482,20 @@ func signReceiptPayload(signer crypto.Signer, defaultTyp string, v any, opts ...
 }
 
 func decodeReceiptPayload(payload []byte, dst any) error {
-	if _, err := jcs.Canonicalize(payload); err != nil {
+	canon, err := jcs.Canonicalize(payload)
+	if err != nil {
 		return fmt.Errorf("%w: malformed JSON payload: %w", ErrInvalidReceipt, err)
 	}
-	if err := json.Unmarshal(payload, dst); err != nil {
+	if len(canon) == 0 || canon[0] != '{' {
+		return fmt.Errorf("%w: receipt payload must be a JSON object", ErrInvalidReceipt)
+	}
+	dec := json.NewDecoder(bytes.NewReader(canon))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidReceipt, err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("%w: unexpected trailing tokens in receipt payload", ErrInvalidReceipt)
 	}
 	return nil
 }
-
-var _ = slices.Contains[[]string, string]

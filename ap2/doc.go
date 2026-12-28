@@ -34,11 +34,12 @@
 //     PaymentTokenStore SPI, atomic budget reservation, composite JWS tokens, and
 //     receipt settlement.
 //   - [github.com/abcubed3/ucp-ap2-go/ap2/processor]: Merchant Payment Processor
-//     verification, authorization dispatch, and signed Success/Error receipts.
+//     verification, pluggable SettlementStore replay protection, authorization
+//     dispatch, and signed Success/Error receipts.
 //   - [github.com/abcubed3/ucp-ap2-go/ap2/a2a]: Agent2Agent (A2A) `ap2/v1` and
 //     `v0.2` DataPart mandate and receipt serialization helpers.
 //   - [github.com/abcubed3/ucp-ap2-go/ap2/telemetry]: Zero-dependency
-//     verification Observer and SpanObserver hooks.
+//     verification Observer, SpanObserver, RoleObserver, and SlogObserver hooks.
 package ap2
 
 // SpecVersion is the AP2 protocol specification version implemented by this module.

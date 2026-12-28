@@ -1,0 +1,360 @@
+package provider_test
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"github.com/abcubed3/ucp-ap2-go/ap2/provider"
+	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
+	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+)
+
+func TestParseCompositePaymentTokenSecurity(t *testing.T) {
+	t.Parallel()
+	cpPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+
+	// 1. EXP == 0 must fail closed as expired (no never-expiring tokens).
+	noExpPayload := []byte(`{"token_id":"tok_1","payment_mandate_chain":"ch","transaction_id":"tx","closed_payment_reference":"ref","iat":1783252800,"exp":0}`)
+	noExpTok, err := vdc.SignJWS(cpPriv, vdc.JWSHeader{Typ: provider.TypCompositePaymentToken}, noExpPayload)
+	if err != nil {
+		t.Fatalf("SignJWS(noExp): %v", err)
+	}
+	if _, err := provider.ParseCompositePaymentToken(&cpPriv.PublicKey, noExpTok, now, nil); !errors.Is(err, verify.ErrExpired) {
+		t.Fatalf("expected ErrExpired for exp==0, got %v", err)
+	}
+
+	// 2. Exact boundary now.Unix() == EXP must fail closed as expired.
+	expBoundary := fmt.Sprintf(`{"token_id":"tok_1","payment_mandate_chain":"ch","transaction_id":"tx","closed_payment_reference":"ref","iat":%d,"exp":%d}`, now.Unix()-10, now.Unix())
+	boundaryTok, err := vdc.SignJWS(cpPriv, vdc.JWSHeader{Typ: provider.TypCompositePaymentToken}, []byte(expBoundary))
+	if err != nil {
+		t.Fatalf("SignJWS(boundary): %v", err)
+	}
+	if _, err := provider.ParseCompositePaymentToken(&cpPriv.PublicKey, boundaryTok, now, nil); !errors.Is(err, verify.ErrExpired) {
+		t.Fatalf("expected ErrExpired at exp boundary, got %v", err)
+	}
+
+	// 3. Duplicate JSON keys must fail closed.
+	dupPayload := fmt.Sprintf(`{"token_id":"tok_1","token_id":"tok_2","payment_mandate_chain":"ch","transaction_id":"tx","closed_payment_reference":"ref","iat":%d,"exp":%d}`, now.Unix(), now.Unix()+60)
+	dupTok, err := vdc.SignJWS(cpPriv, vdc.JWSHeader{Typ: provider.TypCompositePaymentToken}, []byte(dupPayload))
+	if err != nil {
+		t.Fatalf("SignJWS(dup): %v", err)
+	}
+	if _, err := provider.ParseCompositePaymentToken(&cpPriv.PublicKey, dupTok, now, nil); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("expected ErrSignatureInvalid for duplicate JSON keys, got %v", err)
+	}
+}
+
+func TestMemoryPaymentTokenStoreOverflowAndCurrency(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+
+	store := provider.NewMemoryPaymentTokenStore()
+	if _, err := store.Reserve(ctx, provider.BudgetReserveRequest{
+		Record: provider.TokenRecord{
+			ClosedPaymentReference: "ref_1",
+			TransactionID:          "tx_1",
+			BudgetKey:              "bk_1",
+			Amount:                 mandate.Amount{Currency: "USD", Amount: math.MaxInt64 - 5},
+			IssuedAt:               now,
+			ExpiresAt:              now.Add(time.Minute),
+		},
+		BudgetMax: math.MaxInt64,
+	}, now); err != nil {
+		t.Fatalf("Reserve 1: %v", err)
+	}
+
+	// Overflow on reserved sum must fail closed with ErrBudgetExceeded.
+	if _, err := store.Reserve(ctx, provider.BudgetReserveRequest{
+		Record: provider.TokenRecord{
+			ClosedPaymentReference: "ref_2",
+			TransactionID:          "tx_2",
+			BudgetKey:              "bk_1",
+			Amount:                 mandate.Amount{Currency: "USD", Amount: 100},
+			IssuedAt:               now,
+			ExpiresAt:              now.Add(time.Minute),
+		},
+		BudgetMax: math.MaxInt64,
+	}, now); !errors.Is(err, verify.ErrBudgetExceeded) {
+		t.Fatalf("expected ErrBudgetExceeded on overflow, got %v", err)
+	}
+
+	// Mixed currency without explicit BudgetCurrency must fail closed when BudgetMax > 0.
+	if _, err := store.Reserve(ctx, provider.BudgetReserveRequest{
+		Record: provider.TokenRecord{
+			ClosedPaymentReference: "ref_3",
+			TransactionID:          "tx_3",
+			BudgetKey:              "bk_1",
+			Amount:                 mandate.Amount{Currency: "EUR", Amount: 1},
+			IssuedAt:               now,
+			ExpiresAt:              now.Add(time.Minute),
+		},
+		BudgetMax: math.MaxInt64,
+	}, now); !errors.Is(err, verify.ErrBudgetExceeded) {
+		t.Fatalf("expected ErrBudgetExceeded on currency mismatch, got %v", err)
+	}
+}
+
+func TestCredentialProviderConcurrentMaxOccurrences(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	clk := func() time.Time { return now }
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	cpPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(cp): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+
+	cp, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
+		Issuer: "https://cp.example",
+		Signer: cpPriv,
+		KeyID:  "cp-race",
+		Clock:  clk,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCredentialProvider: %v", err)
+	}
+
+	maxOcc := int64(1)
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "oc_race"}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 5000}).
+		AddConstraint(mandate.PaymentBudgetConstraint{Currency: "USD", Max: 5000}).
+		AddConstraint(mandate.PaymentAgentRecurrenceConstraint{
+			Frequency:      mandate.FrequencyOnDemand,
+			MaxOccurrences: &maxOcc,
+		}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPayment Build: %v", err)
+	}
+	opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+
+	const workers = 8
+	chains := make([]string, workers)
+	for i := range workers {
+		pm, err := mandate.NewPaymentMandateBuilder().
+			TransactionID(fmt.Sprintf("txn_%d", i)).
+			Payee(mandate.Merchant{ID: "merch_1", Name: "Acme"}).
+			PaymentAmount(mandate.Amount{Currency: "USD", Amount: 500}).
+			PaymentInstrument(mandate.PaymentInstrument{ID: "pm_1", Type: "card"}).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(15 * time.Minute).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("PaymentMandate Build: %v", err)
+		}
+		ch, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+			Audience: "https://cp.example",
+			Nonce:    fmt.Sprintf("n_%d", i),
+			IssuedAt: now.Unix(),
+		}, pm)
+		if err != nil {
+			t.Fatalf("DelegateMandate: %v", err)
+		}
+		chains[i] = ch
+	}
+
+	var approved atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers {
+		go func(chain string) {
+			defer wg.Done()
+			if _, _, err := cp.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+				PaymentMandateChain:      chain,
+				ExpectedOpenCheckoutHash: "oc_race",
+			}); err == nil {
+				approved.Add(1)
+			}
+		}(chains[i])
+	}
+	wg.Wait()
+	if approved.Load() != 1 {
+		t.Fatalf("expected exactly 1 approved credential for MaxOccurrences=1, got %d", approved.Load())
+	}
+}
+
+func TestMemoryPaymentTokenStoreDeterministicCommitClock(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	issuedAt := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	storeCommitAt := time.Date(2026, 7, 5, 12, 5, 0, 0, time.UTC)
+	providerNow := issuedAt
+	providerCommitAt := issuedAt.Add(2 * time.Minute)
+
+	// 1. Direct NewMemoryPaymentTokenStoreWithClock + Commit / CommitAt.
+	store := provider.NewMemoryPaymentTokenStoreWithClock(func() time.Time { return storeCommitAt })
+	if _, err := store.Reserve(ctx, provider.BudgetReserveRequest{
+		Record: provider.TokenRecord{
+			ClosedPaymentReference: "ref_clk_1",
+			TransactionID:          "tx_clk_1",
+			BudgetKey:              "bk_clk_1",
+			Amount:                 mandate.Amount{Currency: "USD", Amount: 100},
+			IssuedAt:               issuedAt,
+			ExpiresAt:              issuedAt.Add(time.Hour),
+		},
+		BudgetMax: 1000,
+	}, issuedAt); err != nil {
+		t.Fatalf("Reserve 1: %v", err)
+	}
+	if _, err := store.Commit(ctx, "ref_clk_1"); err != nil {
+		t.Fatalf("Commit 1: %v", err)
+	}
+	_, _, lastUsed, err := store.CommittedAndReservedSpend(ctx, "bk_clk_1")
+	if err != nil || lastUsed == nil || !lastUsed.Equal(storeCommitAt) {
+		t.Fatalf("expected lastUsed=%v, got %v (err=%v)", storeCommitAt, lastUsed, err)
+	}
+
+	explicitAt := time.Date(2026, 7, 5, 12, 7, 0, 0, time.UTC)
+	if _, err := store.Reserve(ctx, provider.BudgetReserveRequest{
+		Record: provider.TokenRecord{
+			ClosedPaymentReference: "ref_clk_2",
+			TransactionID:          "tx_clk_2",
+			BudgetKey:              "bk_clk_1",
+			Amount:                 mandate.Amount{Currency: "USD", Amount: 100},
+			IssuedAt:               issuedAt,
+			ExpiresAt:              issuedAt.Add(time.Hour),
+		},
+		BudgetMax: 1000,
+	}, issuedAt); err != nil {
+		t.Fatalf("Reserve 2: %v", err)
+	}
+	if _, err := store.CommitAt(ctx, "ref_clk_2", explicitAt); err != nil {
+		t.Fatalf("CommitAt: %v", err)
+	}
+	_, _, lastUsed, err = store.CommittedAndReservedSpend(ctx, "bk_clk_1")
+	if err != nil || lastUsed == nil || !lastUsed.Equal(explicitAt) {
+		t.Fatalf("expected lastUsed=%v, got %v (err=%v)", explicitAt, lastUsed, err)
+	}
+
+	// 2. CredentialProvider.RecordPaymentReceipt stamps CommitAt with provider Clock.
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	cpPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(cp): %v", err)
+	}
+	mppPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(mpp): %v", err)
+	}
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "oc_clk"}).
+		AddConstraint(mandate.PaymentBudgetConstraint{Currency: "USD", Max: 5000}).
+		IssuedAt(issuedAt.Unix()).
+		ExpiresAt(issuedAt.Add(time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPayment Build: %v", err)
+	}
+	opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID("tx_clk_3").
+		Payee(mandate.Merchant{ID: "merch_1", Name: "Store"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 500}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_1", Type: "card"}).
+		IssuedAt(issuedAt.Unix()).
+		ExpiresAt(issuedAt.Add(time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build: %v", err)
+	}
+	chain, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://cp.example",
+		Nonce:    "n_clk",
+		IssuedAt: issuedAt.Unix(),
+	}, pm)
+	if err != nil {
+		t.Fatalf("DelegateMandate: %v", err)
+	}
+
+	cpStore := provider.NewMemoryPaymentTokenStore()
+	cp, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
+		Issuer: "https://cp.example",
+		Signer: cpPriv,
+		Store:  cpStore,
+		Clock:  func() time.Time { return providerNow },
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCredentialProvider: %v", err)
+	}
+	cred, rej, err := cp.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+		PaymentMandateChain:      chain,
+		ExpectedOpenCheckoutHash: "oc_clk",
+	})
+	if err != nil || rej != "" || cred == nil {
+		t.Fatalf("IssuePaymentCredential: cred=%+v rej=%q err=%v", cred, rej, err)
+	}
+	tokRec, found, err := cpStore.LookupByTokenID(ctx, cred.TokenID)
+	if err != nil || !found || tokRec.BudgetKey == "" {
+		t.Fatalf("LookupByTokenID: found=%v rec=%+v err=%v", found, tokRec, err)
+	}
+	providerNow = providerCommitAt
+	recJWT, err := receipt.IssuePaymentSuccessReceipt(mppPriv, "https://mpp.example", "pay_clk", "psp_1", "net_1", chain, receipt.WithIssuedAt(providerCommitAt.Unix()))
+	if err != nil {
+		t.Fatalf("IssuePaymentSuccessReceipt: %v", err)
+	}
+	if _, err := cp.RecordPaymentReceipt(ctx, &mppPriv.PublicKey, recJWT, nil); err != nil {
+		t.Fatalf("RecordPaymentReceipt: %v", err)
+	}
+	_, _, lastUsed, err = cpStore.CommittedAndReservedSpend(ctx, tokRec.BudgetKey)
+	if err != nil || lastUsed == nil || !lastUsed.Equal(providerCommitAt) {
+		t.Fatalf("expected provider lastUsed=%v, got %v (err=%v)", providerCommitAt, lastUsed, err)
+	}
+}

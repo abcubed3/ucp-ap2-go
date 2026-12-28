@@ -3,9 +3,11 @@
 package a2a
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 const (
@@ -52,14 +54,10 @@ type ReceiptBundle struct {
 
 // EmbedMandateBundle serializes bundle into an A2A DataPart tagged with ExtensionURI.
 func EmbedMandateBundle(bundle MandateBundle) (*DataPart, error) {
-	if bundle.ClosedCheckoutMandate == "" && bundle.ClosedPaymentMandate == "" &&
-		bundle.OpenCheckoutMandate == "" && bundle.OpenPaymentMandate == "" {
-		return nil, fmt.Errorf("%w: mandate bundle contains no mandates", ErrInvalidBundle)
+	if err := validateMandateBundle(bundle); err != nil {
+		return nil, err
 	}
-	if bundle.Mode != "" && bundle.Mode != "direct" && bundle.Mode != "autonomous" {
-		return nil, fmt.Errorf("%w: unsupported mode %q", ErrInvalidBundle, bundle.Mode)
-	}
-	payloadMap, err := structToMap(bundle)
+	payloadMap, err := mandateBundleToMap(bundle)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidBundle, err)
 	}
@@ -81,26 +79,22 @@ func ExtractMandateBundle(part *DataPart) (*MandateBundle, error) {
 	if err != nil {
 		return nil, err
 	}
-	var bundle MandateBundle
-	if err := mapToStruct(rawVal, &bundle); err != nil {
+	bundle, err := decodeMandateBundleValue(rawVal)
+	if err != nil {
 		return nil, fmt.Errorf("%w: decoding mandate bundle: %w", ErrInvalidBundle, err)
 	}
-	if bundle.ClosedCheckoutMandate == "" && bundle.ClosedPaymentMandate == "" &&
-		bundle.OpenCheckoutMandate == "" && bundle.OpenPaymentMandate == "" {
-		return nil, fmt.Errorf("%w: mandate bundle contains no mandates", ErrInvalidBundle)
+	if err := validateMandateBundle(bundle); err != nil {
+		return nil, err
 	}
 	return &bundle, nil
 }
 
 // EmbedReceiptBundle serializes bundle into an A2A DataPart tagged with ExtensionURI.
 func EmbedReceiptBundle(bundle ReceiptBundle) (*DataPart, error) {
-	if bundle.CheckoutReceipt == "" && bundle.PaymentReceipt == "" {
-		return nil, fmt.Errorf("%w: receipt bundle contains no receipts", ErrInvalidBundle)
+	if err := validateReceiptBundle(bundle); err != nil {
+		return nil, err
 	}
-	payloadMap, err := structToMap(bundle)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidBundle, err)
-	}
+	payloadMap := receiptBundleToMap(bundle)
 	return &DataPart{
 		Type: PartTypeData,
 		Data: map[string]any{
@@ -119,12 +113,12 @@ func ExtractReceiptBundle(part *DataPart) (*ReceiptBundle, error) {
 	if err != nil {
 		return nil, err
 	}
-	var bundle ReceiptBundle
-	if err := mapToStruct(rawVal, &bundle); err != nil {
+	bundle, err := decodeReceiptBundleValue(rawVal)
+	if err != nil {
 		return nil, fmt.Errorf("%w: decoding receipt bundle: %w", ErrInvalidBundle, err)
 	}
-	if bundle.CheckoutReceipt == "" && bundle.PaymentReceipt == "" {
-		return nil, fmt.Errorf("%w: receipt bundle contains no receipts", ErrInvalidBundle)
+	if err := validateReceiptBundle(bundle); err != nil {
+		return nil, err
 	}
 	return &bundle, nil
 }
@@ -153,34 +147,213 @@ func hasAP2ExtensionMetadata(meta map[string]any) bool {
 	if meta == nil {
 		return false
 	}
-	if uri, ok := meta[MetadataExtensionKey].(string); ok && (uri == ExtensionURI || uri == ExtensionURIV1) {
-		return true
+	if rawURI, hasKey := meta[MetadataExtensionKey]; hasKey {
+		uri, ok := rawURI.(string)
+		return ok && (uri == ExtensionURI || uri == ExtensionURIV1)
 	}
-	if _, ok := meta[ExtensionURI]; ok {
-		return true
+	if v, ok := meta[ExtensionURI]; ok {
+		if b, isBool := v.(bool); isBool {
+			return b
+		}
+		return v != nil
 	}
-	if _, ok := meta[ExtensionURIV1]; ok {
-		return true
+	if v, ok := meta[ExtensionURIV1]; ok {
+		if b, isBool := v.(bool); isBool {
+			return b
+		}
+		return v != nil
 	}
 	return false
 }
 
-func structToMap(v any) (map[string]any, error) {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
+func validateMandateBundle(bundle MandateBundle) error {
+	if strings.TrimSpace(bundle.ClosedCheckoutMandate) == "" &&
+		strings.TrimSpace(bundle.ClosedPaymentMandate) == "" &&
+		strings.TrimSpace(bundle.OpenCheckoutMandate) == "" &&
+		strings.TrimSpace(bundle.OpenPaymentMandate) == "" {
+		return fmt.Errorf("%w: mandate bundle contains no mandates", ErrInvalidBundle)
 	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, err
+	if bundle.Mode != "" && bundle.Mode != "direct" && bundle.Mode != "autonomous" {
+		return fmt.Errorf("%w: unsupported mode %q", ErrInvalidBundle, bundle.Mode)
+	}
+	if bundle.OpenCheckoutMandate != "" && strings.TrimSpace(bundle.OpenCheckoutMandate) == "" {
+		return fmt.Errorf("%w: open_checkout_mandate must not be whitespace-only", ErrInvalidBundle)
+	}
+	if bundle.OpenPaymentMandate != "" && strings.TrimSpace(bundle.OpenPaymentMandate) == "" {
+		return fmt.Errorf("%w: open_payment_mandate must not be whitespace-only", ErrInvalidBundle)
+	}
+	if bundle.ClosedCheckoutMandate != "" && strings.TrimSpace(bundle.ClosedCheckoutMandate) == "" {
+		return fmt.Errorf("%w: closed_checkout_mandate must not be whitespace-only", ErrInvalidBundle)
+	}
+	if bundle.ClosedPaymentMandate != "" && strings.TrimSpace(bundle.ClosedPaymentMandate) == "" {
+		return fmt.Errorf("%w: closed_payment_mandate must not be whitespace-only", ErrInvalidBundle)
+	}
+	if len(bundle.CheckoutPayload) > 0 && !json.Valid(bundle.CheckoutPayload) {
+		return fmt.Errorf("%w: checkout_payload is not valid JSON", ErrInvalidBundle)
+	}
+	return nil
+}
+
+func validateReceiptBundle(bundle ReceiptBundle) error {
+	if strings.TrimSpace(bundle.CheckoutReceipt) == "" && strings.TrimSpace(bundle.PaymentReceipt) == "" {
+		return fmt.Errorf("%w: receipt bundle contains no receipts", ErrInvalidBundle)
+	}
+	if bundle.CheckoutReceipt != "" && strings.TrimSpace(bundle.CheckoutReceipt) == "" {
+		return fmt.Errorf("%w: checkout_receipt must not be whitespace-only", ErrInvalidBundle)
+	}
+	if bundle.PaymentReceipt != "" && strings.TrimSpace(bundle.PaymentReceipt) == "" {
+		return fmt.Errorf("%w: payment_receipt must not be whitespace-only", ErrInvalidBundle)
+	}
+	return nil
+}
+
+func mandateBundleToMap(bundle MandateBundle) (map[string]any, error) {
+	m := make(map[string]any, 6)
+	if bundle.Mode != "" {
+		m["mode"] = bundle.Mode
+	}
+	if bundle.OpenCheckoutMandate != "" {
+		m["open_checkout_mandate"] = bundle.OpenCheckoutMandate
+	}
+	if bundle.OpenPaymentMandate != "" {
+		m["open_payment_mandate"] = bundle.OpenPaymentMandate
+	}
+	if bundle.ClosedCheckoutMandate != "" {
+		m["closed_checkout_mandate"] = bundle.ClosedCheckoutMandate
+	}
+	if bundle.ClosedPaymentMandate != "" {
+		m["closed_payment_mandate"] = bundle.ClosedPaymentMandate
+	}
+	if len(bundle.CheckoutPayload) > 0 {
+		var cp any
+		if err := json.Unmarshal(bundle.CheckoutPayload, &cp); err != nil {
+			return nil, fmt.Errorf("checkout_payload: %w", err)
+		}
+		m["checkout_payload"] = cp
 	}
 	return m, nil
 }
 
-func mapToStruct(v any, dst any) error {
+func receiptBundleToMap(bundle ReceiptBundle) map[string]any {
+	m := make(map[string]any, 2)
+	if bundle.CheckoutReceipt != "" {
+		m["checkout_receipt"] = bundle.CheckoutReceipt
+	}
+	if bundle.PaymentReceipt != "" {
+		m["payment_receipt"] = bundle.PaymentReceipt
+	}
+	return m
+}
+
+func decodeMandateBundleValue(v any) (MandateBundle, error) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		var bundle MandateBundle
+		if err := mapToStructStrict(v, &bundle); err != nil {
+			return MandateBundle{}, err
+		}
+		return bundle, nil
+	}
+	var bundle MandateBundle
+	for k, val := range m {
+		switch k {
+		case "mode":
+			s, ok := val.(string)
+			if !ok {
+				return MandateBundle{}, fmt.Errorf("field %q must be a string", k)
+			}
+			bundle.Mode = s
+		case "open_checkout_mandate":
+			s, ok := val.(string)
+			if !ok {
+				return MandateBundle{}, fmt.Errorf("field %q must be a string", k)
+			}
+			bundle.OpenCheckoutMandate = s
+		case "open_payment_mandate":
+			s, ok := val.(string)
+			if !ok {
+				return MandateBundle{}, fmt.Errorf("field %q must be a string", k)
+			}
+			bundle.OpenPaymentMandate = s
+		case "closed_checkout_mandate":
+			s, ok := val.(string)
+			if !ok {
+				return MandateBundle{}, fmt.Errorf("field %q must be a string", k)
+			}
+			bundle.ClosedCheckoutMandate = s
+		case "closed_payment_mandate":
+			s, ok := val.(string)
+			if !ok {
+				return MandateBundle{}, fmt.Errorf("field %q must be a string", k)
+			}
+			bundle.ClosedPaymentMandate = s
+		case "checkout_payload":
+			if val == nil {
+				continue
+			}
+			if raw, isRaw := val.(json.RawMessage); isRaw {
+				if !json.Valid(raw) {
+					return MandateBundle{}, errors.New("checkout_payload is not valid JSON")
+				}
+				bundle.CheckoutPayload = bytes.Clone(raw)
+				continue
+			}
+			raw, err := json.Marshal(val)
+			if err != nil {
+				return MandateBundle{}, fmt.Errorf("checkout_payload: %w", err)
+			}
+			bundle.CheckoutPayload = raw
+		default:
+			return MandateBundle{}, fmt.Errorf("unknown field %q", k)
+		}
+	}
+	return bundle, nil
+}
+
+func decodeReceiptBundleValue(v any) (ReceiptBundle, error) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		var bundle ReceiptBundle
+		if err := mapToStructStrict(v, &bundle); err != nil {
+			return ReceiptBundle{}, err
+		}
+		return bundle, nil
+	}
+	var bundle ReceiptBundle
+	for k, val := range m {
+		switch k {
+		case "checkout_receipt":
+			s, ok := val.(string)
+			if !ok {
+				return ReceiptBundle{}, fmt.Errorf("field %q must be a string", k)
+			}
+			bundle.CheckoutReceipt = s
+		case "payment_receipt":
+			s, ok := val.(string)
+			if !ok {
+				return ReceiptBundle{}, fmt.Errorf("field %q must be a string", k)
+			}
+			bundle.PaymentReceipt = s
+		default:
+			return ReceiptBundle{}, fmt.Errorf("unknown field %q", k)
+		}
+	}
+	return bundle, nil
+}
+
+func mapToStructStrict(v any, dst any) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(raw, dst)
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("expected JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
 }

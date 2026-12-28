@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
 )
 
 // OpenID4VP and Digital Credentials API (DPC) protocol constants.
@@ -24,6 +26,11 @@ const (
 	ClientIDSchemeX509SANDNS = "x509_san_dns"
 	//nolint:gosec // Default DCQL query identifier constant, not a secret.
 	DefaultDPCCredentialID = "dpc_credential"
+
+	maxDCQLCredentials    = 64
+	maxDCQLClaimsPerCred  = 128
+	maxDCQLPathDepth      = 16
+	maxDCQLCredentialSets = 32
 )
 
 var (
@@ -116,7 +123,7 @@ func (e ClaimPathElement) IsWildcard() bool {
 func (e ClaimPathElement) Validate() error {
 	switch e.kind {
 	case ClaimPathElementString:
-		if e.key == "" {
+		if strings.TrimSpace(e.key) == "" {
 			return fmt.Errorf("%w: claim path segment must not be empty", ErrInvalidRequest)
 		}
 		if isDisallowedPANSegment(e.key) {
@@ -209,13 +216,18 @@ func (c ClaimQuery) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON decodes a [ClaimQuery] "path" array into PathElements, and
 // also populates Path when every element is a string key.
 func (c *ClaimQuery) UnmarshalJSON(data []byte) error {
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
 		return nil
+	}
+	canon, err := jcs.Canonicalize(trimmed)
+	if err != nil {
+		return fmt.Errorf("%w: invalid claim query JSON: %w", ErrInvalidRequest, err)
 	}
 	var wire struct {
 		Path []ClaimPathElement `json:"path"`
 	}
-	if err := json.Unmarshal(data, &wire); err != nil {
+	if err := json.Unmarshal(canon, &wire); err != nil {
 		return err
 	}
 	c.PathElements = wire.Path
@@ -246,14 +258,19 @@ type CredentialSetQuery struct {
 // UnmarshalJSON decodes a [CredentialSetQuery], defaulting an omitted
 // "required" key to true per OpenID4VP 1.0 Section 6.2.
 func (c *CredentialSetQuery) UnmarshalJSON(data []byte) error {
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
 		return nil
+	}
+	canon, err := jcs.Canonicalize(trimmed)
+	if err != nil {
+		return fmt.Errorf("%w: invalid credential_set JSON: %w", ErrInvalidRequest, err)
 	}
 	var wire struct {
 		Options  [][]string `json:"options"`
 		Required *bool      `json:"required"`
 	}
-	if err := json.Unmarshal(data, &wire); err != nil {
+	if err := json.Unmarshal(canon, &wire); err != nil {
 		return err
 	}
 	c.Options = wire.Options
@@ -270,9 +287,15 @@ func (q DCQLQuery) Validate() error {
 	if len(q.Credentials) == 0 {
 		return fmt.Errorf("%w: dcql_query.credentials must not be empty", ErrInvalidRequest)
 	}
+	if len(q.Credentials) > maxDCQLCredentials {
+		return fmt.Errorf("%w: dcql_query.credentials exceeds max (%d)", ErrInvalidRequest, maxDCQLCredentials)
+	}
+	if len(q.CredentialSets) > maxDCQLCredentialSets {
+		return fmt.Errorf("%w: dcql_query.credential_sets exceeds max (%d)", ErrInvalidRequest, maxDCQLCredentialSets)
+	}
 	seenIDs := make(map[string]struct{}, len(q.Credentials))
 	for _, cred := range q.Credentials {
-		if cred.ID == "" {
+		if strings.TrimSpace(cred.ID) == "" {
 			return fmt.Errorf("%w: dcql credential id is required", ErrInvalidRequest)
 		}
 		if _, dup := seenIDs[cred.ID]; dup {
@@ -290,9 +313,15 @@ func (q DCQLQuery) Validate() error {
 				return fmt.Errorf("%w: empty vct_values entry", ErrInvalidRequest)
 			}
 		}
+		if len(cred.Claims) > maxDCQLClaimsPerCred {
+			return fmt.Errorf("%w: dcql credential %q claims exceeds max (%d)", ErrInvalidRequest, cred.ID, maxDCQLClaimsPerCred)
+		}
 		for _, claim := range cred.Claims {
 			if len(claim.PathElements) == 0 && len(claim.Path) == 0 {
 				return fmt.Errorf("%w: claim path must not be empty", ErrInvalidRequest)
+			}
+			if len(claim.PathElements) > maxDCQLPathDepth || len(claim.Path) > maxDCQLPathDepth {
+				return fmt.Errorf("%w: claim path exceeds max depth (%d)", ErrInvalidRequest, maxDCQLPathDepth)
 			}
 			for _, elem := range claim.PathElements {
 				if err := elem.Validate(); err != nil {
@@ -300,7 +329,7 @@ func (q DCQLQuery) Validate() error {
 				}
 			}
 			for _, seg := range claim.Path {
-				if seg == "" {
+				if strings.TrimSpace(seg) == "" {
 					return fmt.Errorf("%w: claim path segment must not be empty", ErrInvalidRequest)
 				}
 				if isDisallowedPANSegment(seg) {
@@ -328,8 +357,11 @@ func (q DCQLQuery) Validate() error {
 }
 
 func isDisallowedPANSegment(seg string) bool {
-	switch strings.ToLower(strings.TrimSpace(seg)) {
-	case "pan", "card_number", "primary_account_number", "account_number", "cvv", "cvc", "security_code":
+	norm := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(seg)), "-", "_")
+	switch norm {
+	case "pan", "card_number", "cardnumber", "primary_account_number", "primaryaccountnumber",
+		"account_number", "accountnumber", "cvv", "cvv2", "cvc", "cvc2",
+		"security_code", "securitycode", "card_security_code", "card_verification_value", "card_verification_code":
 		return true
 	default:
 		return false

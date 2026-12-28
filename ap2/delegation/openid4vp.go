@@ -88,11 +88,11 @@ func (r DPCRequest) Validate() error {
 			return fmt.Errorf("%w: unsupported kb-jwt_alg_values entry %q", ErrInvalidRequest, alg)
 		}
 	}
+	if len(r.Request.TransactionData) > maxTransactionDataEntries {
+		return fmt.Errorf("%w: transaction_data exceeds max entries (%d)", ErrInvalidRequest, maxTransactionDataEntries)
+	}
 	for i, td := range r.Request.TransactionData {
-		if strings.TrimSpace(td) == "" || strings.Contains(td, "=") {
-			return fmt.Errorf("%w: transaction_data[%d] must be non-empty unpadded base64url", ErrInvalidRequest, i)
-		}
-		if _, err := base64.RawURLEncoding.Strict().DecodeString(td); err != nil {
+		if _, err := decodeStrictBase64URL(td); err != nil {
 			return fmt.Errorf("%w: transaction_data[%d] invalid base64url: %w", ErrInvalidRequest, i, err)
 		}
 	}
@@ -123,17 +123,24 @@ func isAllowedJWSAlg(alg string) bool {
 }
 
 func hasSufficientNonceEntropy(nonce string) bool {
-	s := strings.TrimSpace(nonce)
-	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+	if nonce == "" || strings.TrimSpace(nonce) != nonce || strings.ContainsAny(nonce, " \t\r\n") {
 		return false
 	}
-	if decoded, err := base64.RawURLEncoding.Strict().DecodeString(s); err == nil && len(decoded) >= 16 {
+	if decoded, err := base64.RawURLEncoding.Strict().DecodeString(nonce); err == nil && len(decoded) >= 16 {
 		return true
 	}
-	if len(s) >= 22 {
-		return true
+	if len(nonce) < 22 {
+		return false
 	}
-	return false
+	for i := range len(nonce) {
+		c := nonce[i]
+		isUnreserved := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+		if !isUnreserved {
+			return false
+		}
+	}
+	return true
 }
 
 // GenerateHighEntropyNonce returns a CSPRNG 32-byte (256-bit) unpadded base64url nonce.
@@ -198,6 +205,9 @@ func (b *DPCRequestBuilder) ClientIDScheme(scheme string) *DPCRequestBuilder {
 
 // VPAlgorithms overrides allowed SD-JWT and KB-JWT JWS algorithms.
 func (b *DPCRequestBuilder) VPAlgorithms(sdAlgs, kbAlgs []string) *DPCRequestBuilder {
+	if b.req.Request.ClientMetadata == nil {
+		b.req.Request.ClientMetadata = &ClientMetadata{}
+	}
 	b.req.Request.ClientMetadata.VPFormats.DCSDJWT = &SDJWTFormatsSupported{
 		SDJWTAlgValues: slices.Clone(sdAlgs),
 		KBJWTAlgValues: slices.Clone(kbAlgs),

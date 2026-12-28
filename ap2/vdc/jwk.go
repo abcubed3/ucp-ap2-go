@@ -13,7 +13,6 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -107,6 +106,62 @@ func JWKFromPublicKey(pub crypto.PublicKey) (*JWK, error) {
 	}
 }
 
+// maxX5CChainLen caps the number of certificates accepted in a single x5c array
+// to prevent CPU and memory DoS during X.509 parsing and chain verification.
+const maxX5CChainLen = 16
+
+func algFromPublicKey(pub crypto.PublicKey) (string, error) {
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		if k == nil {
+			return "", fmt.Errorf("%w: nil ECDSA public key", ErrInvalidJWK)
+		}
+		switch k.Curve {
+		case elliptic.P256():
+			return AlgES256, nil
+		case elliptic.P384():
+			return AlgES384, nil
+		case elliptic.P521():
+			return AlgES512, nil
+		default:
+			return "", fmt.Errorf("%w: unsupported ECDSA curve (P-256, P-384, or P-521 required)", ErrInvalidJWK)
+		}
+	case ed25519.PublicKey:
+		if len(k) != ed25519.PublicKeySize {
+			return "", fmt.Errorf("%w: invalid Ed25519 public key length %d", ErrInvalidJWK, len(k))
+		}
+		return AlgEdDSA, nil
+	default:
+		return "", fmt.Errorf("%w: unsupported public key type %T", ErrInvalidJWK, pub)
+	}
+}
+
+func validateKeyOps(ops []string) error {
+	if len(ops) == 0 {
+		return nil
+	}
+	hasVerify := false
+	for i, op := range ops {
+		switch op {
+		case "verify":
+			hasVerify = true
+		case "sign":
+			// Permitted alongside "verify" for dual-purpose JWK descriptors.
+		default:
+			return fmt.Errorf("%w: unsupported key_ops entry %q", ErrInvalidJWK, op)
+		}
+		for j := range i {
+			if ops[j] == op {
+				return fmt.Errorf("%w: duplicate key_ops entry %q", ErrInvalidJWK, op)
+			}
+		}
+	}
+	if !hasVerify {
+		return fmt.Errorf("%w: key_ops must include \"verify\"", ErrInvalidJWK)
+	}
+	return nil
+}
+
 // PublicKey validates and converts the JWK into a stdlib crypto.PublicKey.
 func (j *JWK) PublicKey() (crypto.PublicKey, error) {
 	if j == nil {
@@ -114,6 +169,9 @@ func (j *JWK) PublicKey() (crypto.PublicKey, error) {
 	}
 	if j.Use != "" && j.Use != "sig" {
 		return nil, fmt.Errorf("%w: unsupported key use %q (must be \"sig\")", ErrInvalidJWK, j.Use)
+	}
+	if err := validateKeyOps(j.KeyOps); err != nil {
+		return nil, err
 	}
 	expectedAlg, err := j.Algorithm()
 	if err != nil {
@@ -207,38 +265,34 @@ func (j *JWK) Thumbprint() (string, error) {
 	if _, err := j.PublicKey(); err != nil {
 		return "", err
 	}
-	var canonical []byte
-	var err error
+	return j.thumbprintValidated()
+}
+
+// thumbprintValidated computes the RFC 7638 thumbprint assuming j has already
+// passed PublicKey() validation (so Kty, Crv, X, Y are strict ASCII/base64url
+// strings requiring no JSON escaping).
+func (j *JWK) thumbprintValidated() (string, error) {
+	var buf [384]byte
+	b := buf[:0]
 	switch j.Kty {
 	case "EC":
-		canonical, err = json.Marshal(struct {
-			Crv string `json:"crv"`
-			Kty string `json:"kty"`
-			X   string `json:"x"`
-			Y   string `json:"y"`
-		}{
-			Crv: j.Crv,
-			Kty: j.Kty,
-			X:   j.X,
-			Y:   j.Y,
-		})
+		b = append(b, `{"crv":"`...)
+		b = append(b, j.Crv...)
+		b = append(b, `","kty":"EC","x":"`...)
+		b = append(b, j.X...)
+		b = append(b, `","y":"`...)
+		b = append(b, j.Y...)
+		b = append(b, `"}`...)
 	case "OKP":
-		canonical, err = json.Marshal(struct {
-			Crv string `json:"crv"`
-			Kty string `json:"kty"`
-			X   string `json:"x"`
-		}{
-			Crv: j.Crv,
-			Kty: j.Kty,
-			X:   j.X,
-		})
+		b = append(b, `{"crv":"`...)
+		b = append(b, j.Crv...)
+		b = append(b, `","kty":"OKP","x":"`...)
+		b = append(b, j.X...)
+		b = append(b, `"}`...)
 	default:
 		return "", fmt.Errorf("%w: unsupported kty %q", ErrInvalidJWK, j.Kty)
 	}
-	if err != nil {
-		return "", fmt.Errorf("%w: encoding thumbprint input: %w", ErrInvalidJWK, err)
-	}
-	sum := sha256.Sum256(canonical)
+	sum := sha256.Sum256(b)
 	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
 }
 
@@ -282,12 +336,15 @@ func parseX5CEntries(entries []string) ([]*x509.Certificate, error) {
 	if len(entries) == 0 {
 		return nil, errors.New("empty x5c chain")
 	}
+	if len(entries) > maxX5CChainLen {
+		return nil, fmt.Errorf("x5c chain length %d exceeds max %d", len(entries), maxX5CChainLen)
+	}
 	certs := make([]*x509.Certificate, 0, len(entries))
 	for i, rawB64 := range entries {
 		if rawB64 == "" || strings.ContainsAny(rawB64, " \t\r\n") {
 			return nil, fmt.Errorf("invalid x5c[%d] base64 encoding", i)
 		}
-		der, err := base64.StdEncoding.DecodeString(rawB64)
+		der, err := base64.StdEncoding.Strict().DecodeString(rawB64)
 		if err != nil {
 			return nil, fmt.Errorf("decoding x5c[%d] standard base64 DER: %w", i, err)
 		}

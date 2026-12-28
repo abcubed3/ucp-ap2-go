@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 )
@@ -28,7 +31,9 @@ type TrustedProviderKeyResolver interface {
 
 // StaticProviderKeyRegistry is an in-memory [TrustedProviderKeyResolver] keyed
 // by `(issuer, kid)` (plus optional x5c root pool + SAN DNS matching).
+// It is safe for concurrent use.
 type StaticProviderKeyRegistry struct {
+	mu    sync.RWMutex
 	keys  map[string]map[string]crypto.PublicKey
 	roots map[string]*x509.CertPool
 }
@@ -46,6 +51,8 @@ func (r *StaticProviderKeyRegistry) RegisterKey(issuer, kid string, pub crypto.P
 	if issuer == "" || kid == "" || pub == nil {
 		return fmt.Errorf("%w: issuer, kid, and public key are required", ErrUntrustedProvider)
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	byKID := r.keys[issuer]
 	if byKID == nil {
 		byKID = make(map[string]crypto.PublicKey)
@@ -60,6 +67,8 @@ func (r *StaticProviderKeyRegistry) RegisterX5CRoots(issuer string, pool *x509.C
 	if issuer == "" || pool == nil {
 		return fmt.Errorf("%w: issuer and root pool are required", ErrUntrustedProvider)
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.roots[issuer] = pool
 	return nil
 }
@@ -69,8 +78,16 @@ func (r *StaticProviderKeyRegistry) ResolveProviderKey(ctx context.Context, issu
 	if issuer == "" {
 		return nil, fmt.Errorf("%w: missing iss claim", ErrUntrustedProvider)
 	}
+	r.mu.RLock()
 	byKID, hasIssuer := r.keys[issuer]
 	rootPool, hasRoots := r.roots[issuer]
+	var kidPub crypto.PublicKey
+	var hasKID bool
+	if hasIssuer && header.Kid != "" {
+		kidPub, hasKID = byKID[header.Kid]
+	}
+	r.mu.RUnlock()
+
 	if !hasIssuer && !hasRoots {
 		return nil, fmt.Errorf("%w: issuer %q is not trusted", ErrUntrustedProvider, issuer)
 	}
@@ -78,7 +95,11 @@ func (r *StaticProviderKeyRegistry) ResolveProviderKey(ctx context.Context, issu
 		if !hasRoots {
 			return nil, fmt.Errorf("%w: issuer %q has no trusted x5c roots", ErrUntrustedProvider, issuer)
 		}
-		prov := vdc.NewX5COrKidKeyProvider(rootPool, nil)
+		dnsName, err := extractIssuerDNSName(issuer)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid issuer DNS binding for %q: %w", ErrUntrustedProvider, issuer, err)
+		}
+		prov := vdc.NewX5COrKidKeyProvider(rootPool, nil, vdc.WithDNSName(dnsName))
 		pub, err := prov.ResolveKey(ctx, header, now)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrUntrustedProvider, err)
@@ -88,11 +109,25 @@ func (r *StaticProviderKeyRegistry) ResolveProviderKey(ctx context.Context, issu
 	if header.Kid == "" {
 		return nil, fmt.Errorf("%w: missing kid for issuer %q", ErrUntrustedProvider, issuer)
 	}
-	pub, ok := byKID[header.Kid]
-	if !ok {
+	if !hasKID {
 		return nil, fmt.Errorf("%w: unknown kid %q for issuer %q", ErrUntrustedProvider, header.Kid, issuer)
 	}
-	return pub, nil
+	return kidPub, nil
+}
+
+func extractIssuerDNSName(issuer string) (string, error) {
+	if strings.Contains(issuer, "://") {
+		u, err := url.Parse(issuer)
+		if err != nil || u.Hostname() == "" {
+			return "", errors.New("issuer URL missing valid hostname")
+		}
+		return u.Hostname(), nil
+	}
+	trimmed := strings.TrimSpace(issuer)
+	if trimmed == "" || strings.ContainsAny(trimmed, " /\\@:?#") {
+		return "", errors.New("issuer must be a valid hostname or URL")
+	}
+	return trimmed, nil
 }
 
 // AgentProviderIssueRequest configures issuing a Trusted Agent Provider `sd-jwt-vc`
@@ -103,7 +138,10 @@ type AgentProviderIssueRequest struct {
 	Subject      string
 	KeyID        string
 	X5C          []string
-	SDAlg        string
+	SDAlg string
+	// HashMode is validated against supported vdc.HashMode* values when set.
+	// Root sd-jwt-vc credentials do not carry a delegation hash mode (hash mode
+	// applies to delegated vdc.DelegateMandate hops).
 	HashMode     string
 	DecoyCount   int
 	OpenCheckout *mandate.OpenCheckoutMandate
@@ -127,6 +165,9 @@ func IssueAgentProviderDelegation(signer crypto.Signer, req AgentProviderIssueRe
 	}
 	if req.Issuer == "" {
 		return nil, fmt.Errorf("%w: provider Issuer (iss) is required", ErrInvalidRequest)
+	}
+	if req.HashMode != "" && req.HashMode != vdc.HashModeSDHash && req.HashMode != vdc.HashModeIssuerJWTHash {
+		return nil, fmt.Errorf("%w: unsupported hash_mode %q", ErrInvalidRequest, req.HashMode)
 	}
 	if req.OpenCheckout == nil && req.OpenPayment == nil && req.Checkout == nil && req.Payment == nil {
 		return nil, fmt.Errorf("%w: at least one mandate must be supplied", ErrInvalidRequest)
@@ -223,18 +264,29 @@ func VerifyAgentProviderDelegation(ctx context.Context, token string, opts Agent
 
 func extractUnverifiedRootIssuer(token string) (string, error) {
 	firstSegment, _, _ := strings.Cut(token, "~")
-	parts := strings.Split(firstSegment, ".")
-	if len(parts) != 3 || parts[1] == "" {
+	_, afterFirst, ok := strings.Cut(firstSegment, ".")
+	if !ok {
 		return "", fmt.Errorf("%w: malformed root JWT", ErrUntrustedProvider)
 	}
-	raw, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
+	payloadSeg, sigSeg, ok := strings.Cut(afterFirst, ".")
+	if !ok || payloadSeg == "" || sigSeg == "" || strings.ContainsRune(sigSeg, '.') {
+		return "", fmt.Errorf("%w: malformed root JWT", ErrUntrustedProvider)
+	}
+	if strings.ContainsAny(payloadSeg, "\r\n= \t+/") {
+		return "", fmt.Errorf("%w: invalid root JWT base64url", ErrUntrustedProvider)
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(payloadSeg)
 	if err != nil {
 		return "", err
+	}
+	canon, err := jcs.Canonicalize(raw)
+	if err != nil {
+		return "", fmt.Errorf("%w: malformed root JWT payload: %w", ErrUntrustedProvider, err)
 	}
 	var claims struct {
 		ISS string `json:"iss"`
 	}
-	if err := json.Unmarshal(raw, &claims); err != nil {
+	if err := json.Unmarshal(canon, &claims); err != nil {
 		return "", err
 	}
 	return claims.ISS, nil

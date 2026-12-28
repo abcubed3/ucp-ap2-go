@@ -1,11 +1,13 @@
 package verify
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"fmt"
 	"math"
 	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 )
 
@@ -38,6 +40,23 @@ func CheckPresetPaymentClaims(open *mandate.OpenPaymentMandate, closed *mandate.
 		if open.PaymentInstrument.ID != closed.PaymentInstrument.ID || open.PaymentInstrument.Type != closed.PaymentInstrument.Type {
 			return fmt.Errorf("%w: payment_instrument differs from pre-set OpenPaymentMandate.PaymentInstrument", ErrPresetClaimMismatch)
 		}
+		for k, wantRaw := range open.PaymentInstrument.Extensions {
+			gotRaw, ok := closed.PaymentInstrument.Extensions[k]
+			if !ok {
+				return fmt.Errorf("%w: payment_instrument extension %q missing from closed PaymentMandate", ErrPresetClaimMismatch, k)
+			}
+			wantCanon, err := jcs.Canonicalize(wantRaw)
+			if err != nil {
+				return fmt.Errorf("%w: pre-set payment_instrument extension %q invalid JSON: %w", ErrPresetClaimMismatch, k, err)
+			}
+			gotCanon, err := jcs.Canonicalize(gotRaw)
+			if err != nil {
+				return fmt.Errorf("%w: closed payment_instrument extension %q invalid JSON: %w", ErrPresetClaimMismatch, k, err)
+			}
+			if !bytes.Equal(wantCanon, gotCanon) {
+				return fmt.Errorf("%w: payment_instrument extension %q differs from pre-set value", ErrPresetClaimMismatch, k)
+			}
+		}
 	}
 	if open.PISP != nil {
 		if closed.PISP == nil || *open.PISP != *closed.PISP {
@@ -56,7 +75,7 @@ func evaluatePaymentAmountRange(c mandate.Constraint, closed *mandate.PaymentMan
 		return fmt.Errorf("%w: unexpected constraint type %T", ErrUnresolvedConstraint, c)
 	}
 	amt := closed.PaymentAmount
-	if ar.Currency != "" && amt.Currency != ar.Currency {
+	if ar.Currency == "" || amt.Currency != ar.Currency {
 		return fmt.Errorf("%w: amount_range currency mismatch: got %q, want %q", ErrUnresolvedConstraint, amt.Currency, ar.Currency)
 	}
 	if ar.Min != nil && amt.Amount < *ar.Min {
@@ -91,6 +110,9 @@ func evaluatePaymentAllowedInstruments(c mandate.Constraint, closed *mandate.Pay
 	}
 	if len(ai.Allowed) == 0 {
 		return fmt.Errorf("%w: payment.allowed_payment_instruments has no revealed allowed instruments", ErrUnresolvedConstraint)
+	}
+	if closed.PaymentInstrument.ID == "" || closed.PaymentInstrument.Type == "" {
+		return fmt.Errorf("%w: payment instrument id and type are required", ErrUnresolvedConstraint)
 	}
 	for _, allowed := range ai.Allowed {
 		if allowed.ID == closed.PaymentInstrument.ID && allowed.Type == closed.PaymentInstrument.Type {
@@ -209,6 +231,9 @@ func evaluatePaymentAgentRecurrence(c mandate.Constraint, _ *mandate.PaymentMand
 	}
 	if usage == nil {
 		return fmt.Errorf("%w: MandateUsageContext required to evaluate payment.agent_recurrence", ErrUnresolvedConstraint)
+	}
+	if usage.TotalUses < 0 {
+		return fmt.Errorf("%w: negative total uses %d", ErrUnresolvedConstraint, usage.TotalUses)
 	}
 	if ar.MaxOccurrences != nil && usage.TotalUses >= *ar.MaxOccurrences {
 		return fmt.Errorf("%w: total uses %d reached max_occurrences %d", ErrRecurrenceExceeded, usage.TotalUses, *ar.MaxOccurrences)

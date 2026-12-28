@@ -1,15 +1,19 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
+	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
 	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
 	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
 	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
@@ -282,27 +286,50 @@ func (s *MandateSigner) signClosedCheckout(ctx context.Context, id MandateHandle
 	}
 
 	payloadBytes := in.CheckoutPayload
-	if len(payloadBytes) == 0 && in.CheckoutJWT != "" {
-		payloadBytes, err = decodeCompactJWTPayload(in.CheckoutJWT)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid checkout_jwt: %w", ErrInvalidHandle, err)
+	if in.CheckoutJWT != "" {
+		jwtPayload, decErr := decodeCompactJWTPayload(in.CheckoutJWT)
+		if decErr != nil {
+			return nil, fmt.Errorf("%w: invalid checkout_jwt: %w", ErrInvalidHandle, decErr)
 		}
+		if len(payloadBytes) > 0 {
+			canonIn, cErr1 := jcs.Canonicalize(payloadBytes)
+			canonJWT, cErr2 := jcs.Canonicalize(jwtPayload)
+			if cErr1 != nil || cErr2 != nil {
+				return nil, fmt.Errorf("%w: checkout_payload does not match checkout_jwt payload", verify.ErrCheckoutDigestMismatch)
+			}
+			if !bytes.Equal(canonIn, canonJWT) {
+				// UCP wire checkouts include top-level "ap2" (e.g. merchant_authorization),
+				// whereas checkout_jwt signs JCS(checkout \ "ap2").
+				canonNoAP2, cErr3 := jcs.CanonicalizeExcluding(payloadBytes, "ap2")
+				if cErr3 != nil || !bytes.Equal(canonNoAP2, canonJWT) {
+					return nil, fmt.Errorf("%w: checkout_payload does not match checkout_jwt payload", verify.ErrCheckoutDigestMismatch)
+				}
+			}
+		}
+		payloadBytes = jwtPayload
 	}
 	chkCtx, err := verify.ExtractCheckoutContext(payloadBytes)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidHandle, err)
 	}
 	chkHash := in.CheckoutHash
-	if chkHash == "" && in.CheckoutJWT != "" {
-		chkHash, err = vdc.DigestTokenWithAlg(vdc.HashAlgSHA256, in.CheckoutJWT)
-		if err != nil {
-			return nil, err
+	if in.CheckoutJWT != "" {
+		computedHash, hErr := vdc.DigestTokenWithAlg(vdc.HashAlgSHA256, in.CheckoutJWT)
+		if hErr != nil {
+			return nil, hErr
 		}
+		if chkHash != "" && subtle.ConstantTimeCompare([]byte(chkHash), []byte(computedHash)) != 1 {
+			return nil, fmt.Errorf("%w: checkout_hash does not match checkout_jwt digest", verify.ErrCheckoutDigestMismatch)
+		}
+		chkHash = computedHash
 	}
 
 	closedExp := stored.ExpiresAt.Unix()
 	if now.Add(15*time.Minute).Unix() < closedExp {
 		closedExp = now.Add(15 * time.Minute).Unix()
+	}
+	if closedExp <= now.Unix() {
+		return nil, ErrHandleExpired
 	}
 	closedChk, err := mandate.NewCheckoutMandateBuilder().
 		CheckoutJWT(in.CheckoutJWT).
@@ -436,11 +463,17 @@ func (s *MandateSigner) signClosedPayment(ctx context.Context, id MandateHandleI
 	}
 
 	closedExp := in.ClosedExpiresAt
+	maxExp := stored.ExpiresAt.Unix()
 	if closedExp == 0 {
-		closedExp = stored.ExpiresAt.Unix()
+		closedExp = maxExp
 		if now.Add(15*time.Minute).Unix() < closedExp {
 			closedExp = now.Add(15 * time.Minute).Unix()
 		}
+	} else if closedExp > maxExp {
+		closedExp = maxExp
+	}
+	if closedExp <= now.Unix() {
+		return nil, ErrHandleExpired
 	}
 	b := mandate.NewPaymentMandateBuilder().
 		TransactionID(in.TransactionID).
@@ -482,6 +515,35 @@ func (s *MandateSigner) signClosedPayment(ctx context.Context, id MandateHandleI
 	leaseID, err := s.store.AcquireSignLease(ctx, id, now, in.PaymentAmount, in.PeriodKey)
 	if err != nil {
 		return nil, err
+	}
+
+	// Re-verify usage under the acquired exclusive lease to close any TOCTOU window
+	// where a concurrent RecordReceipt settled between the initial Get and AcquireSignLease.
+	if fresh, gErr := s.store.Get(ctx, id); gErr != nil {
+		_ = s.store.ReleaseLeaseOnSignError(ctx, id, leaseID)
+		return nil, gErr
+	} else if fresh.Usage.TotalUses != stored.Usage.TotalUses || fresh.Usage.PastSpend != stored.Usage.PastSpend {
+		freshUsage := &verify.MandateUsageContext{
+			PastSpend:  fresh.Usage.PastSpend,
+			TotalUses:  fresh.Usage.TotalUses,
+			LastUsedAt: fresh.Usage.LastUsedAt,
+			Now:        now,
+			Location:   s.location,
+		}
+		if evalErr := s.registry.EvaluatePayment(fresh.OpenPayment, closedPay, in.OpenCheckoutSDHash, freshUsage); evalErr != nil {
+			_ = s.store.ReleaseLeaseOnSignError(ctx, id, leaseID)
+			return nil, &EscalationRequiredError{
+				Reason: "OpenPayment constraints violated",
+				Code:   verify.ErrorCode(evalErr),
+				Action: &EscalationAction{
+					HandleID:               id,
+					ErrorCode:              verify.ErrorCode(evalErr),
+					Reason:                 evalErr.Error(),
+					SuggestedDirectPayment: closedPay,
+				},
+				Err: evalErr,
+			}
+		}
 	}
 
 	parentToken := stored.RawToken
@@ -567,13 +629,22 @@ func (s *MandateSigner) RecordCheckoutReceipt(ctx context.Context, id MandateHan
 	if err != nil {
 		ev.Outcome = telemetry.OutcomeFailure
 		ev.Err = err
-		ev.ErrCode = "invalid_credential"
+		if ev.ErrCode == "" {
+			ev.ErrCode = "invalid_credential"
+		}
 	}
 	endRole(ev)
 	return rec, action, err
 }
 
 func (s *MandateSigner) recordCheckoutReceipt(ctx context.Context, id MandateHandleID, merchantPub crypto.PublicKey, receiptJWT string, allowedAlgs []string) (*receipt.CheckoutReceipt, *EscalationAction, error) {
+	stored, err := s.store.Get(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if stored.Kind != KindOpenCheckout {
+		return nil, nil, fmt.Errorf("%w: handle %s is not an OpenCheckout handle", ErrInvalidHandle, id)
+	}
 	rec, err := receipt.VerifyCheckoutReceiptWithOptions(merchantPub, receiptJWT, receipt.VerifyOptions{
 		AllowedAlgs: allowedAlgs,
 	})
@@ -623,13 +694,22 @@ func (s *MandateSigner) RecordPaymentReceipt(ctx context.Context, id MandateHand
 	if err != nil {
 		ev.Outcome = telemetry.OutcomeFailure
 		ev.Err = err
-		ev.ErrCode = "invalid_credential"
+		if ev.ErrCode == "" {
+			ev.ErrCode = "invalid_credential"
+		}
 	}
 	endRole(ev)
 	return rec, action, err
 }
 
 func (s *MandateSigner) recordPaymentReceipt(ctx context.Context, id MandateHandleID, issuerPub crypto.PublicKey, receiptJWT string, allowedAlgs []string) (*receipt.PaymentReceipt, *EscalationAction, error) {
+	stored, err := s.store.Get(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if stored.Kind != KindOpenPayment {
+		return nil, nil, fmt.Errorf("%w: handle %s is not an OpenPayment handle", ErrInvalidHandle, id)
+	}
 	rec, err := receipt.VerifyPaymentReceiptWithOptions(issuerPub, receiptJWT, receipt.VerifyOptions{
 		AllowedAlgs: allowedAlgs,
 	})
@@ -697,8 +777,10 @@ func extractLatestOpenPayload(rawToken, wantVCT string) (map[string]any, int64, 
 				continue
 			}
 			if vct, _ := item["vct"].(string); vct == wantVCT {
+				if chosen != nil {
+					return nil, 0, fmt.Errorf("%w: duplicate delegate_payload entries for vct %q", ErrInvalidHandle, wantVCT)
+				}
 				chosen = item
-				break
 			}
 		}
 	} else if vct, _ := parsed.Claims["vct"].(string); vct == wantVCT {
@@ -754,7 +836,7 @@ func verifyCNFMismatch(agentPub crypto.PublicKey, cnf map[string]any) error {
 	if err != nil {
 		return fmt.Errorf("%w: computing cnf.jwk thumbprint: %w", ErrInvalidHandle, err)
 	}
-	if agentThumb != cnfThumb {
+	if subtle.ConstantTimeCompare([]byte(agentThumb), []byte(cnfThumb)) != 1 {
 		return fmt.Errorf("%w: mandate cnf.jwk does not match Shopping Agent public key", ErrInvalidHandle)
 	}
 	return nil
@@ -787,6 +869,10 @@ func asInt64(v any) (int64, bool) {
 	case int:
 		return int64(x), true
 	case float64:
+		const maxExclusive = 9223372036854775808.0 // 2^63
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x || x < float64(math.MinInt64) || x >= maxExclusive {
+			return 0, false
+		}
 		return int64(x), true
 	case json.Number:
 		n, err := x.Int64()

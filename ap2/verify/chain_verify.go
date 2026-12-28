@@ -199,10 +199,7 @@ func VerifyCheckoutMandateChain(ctx context.Context, chainToken string, opts Cha
 	}
 
 	// Evaluate every OpenCheckoutMandate hop monotonically against CheckoutContext.
-	reg := opts.Registry
-	if reg == nil {
-		reg = DefaultConstraintRegistry()
-	}
+	reg := effectiveConstraintRegistry(opts.Registry)
 	for i, ocm := range openMandates {
 		if err := reg.EvaluateCheckout(ocm, checkoutCtx); err != nil {
 			return nil, fmt.Errorf("open checkout hop %d: %w", i, err)
@@ -343,10 +340,7 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 		usage = &cp
 	}
 
-	reg := opts.Registry
-	if reg == nil {
-		reg = DefaultConstraintRegistry()
-	}
+	reg := effectiveConstraintRegistry(opts.Registry)
 	for i, opm := range openMandates {
 		if err := reg.EvaluatePayment(opm, &closed, opts.ExpectedOpenCheckoutHash, usage); err != nil {
 			return nil, fmt.Errorf("open payment hop %d: %w", i, err)
@@ -406,8 +400,10 @@ func VerifyDirectV2Context(ctx context.Context, input DirectV2Input, opts ChainV
 	spanCtx, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeDirect)
 	defer finishVerifyEvent(endSpan, &ev, clk, now, &err)
 
+	fixedNow := func() time.Time { return now }
 	chkOpts := opts
 	chkOpts.Observer = nil
+	chkOpts.Clock = fixedNow
 	chkRes, err := VerifyCheckoutMandateChain(spanCtx, input.CheckoutMandateToken, chkOpts)
 	if err != nil {
 		return nil, err
@@ -421,6 +417,7 @@ func VerifyDirectV2Context(ctx context.Context, input DirectV2Input, opts ChainV
 
 	payOpts := opts
 	payOpts.Observer = nil
+	payOpts.Clock = fixedNow
 	payOpts.ExpectedTransactionID = chkRes.ClosedMandate.CheckoutHash
 	payRes, err := VerifyPaymentMandateChain(spanCtx, input.PaymentMandateToken, payOpts)
 	if err != nil {
@@ -476,8 +473,10 @@ func VerifyAutonomousV2Context(ctx context.Context, input AutonomousV2Input, opt
 	spanCtx, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
 	defer finishVerifyEvent(endSpan, &ev, clk, now, &err)
 
+	fixedNow := func() time.Time { return now }
 	chkOpts := opts
 	chkOpts.Observer = nil
+	chkOpts.Clock = fixedNow
 	chkRes, err := VerifyCheckoutMandateChain(spanCtx, input.CheckoutMandateChain, chkOpts)
 	if err != nil {
 		return nil, err
@@ -491,6 +490,7 @@ func VerifyAutonomousV2Context(ctx context.Context, input AutonomousV2Input, opt
 
 	payOpts := opts
 	payOpts.Observer = nil
+	payOpts.Clock = fixedNow
 	payOpts.ExpectedTransactionID = chkRes.ClosedMandate.CheckoutHash
 	payOpts.ExpectedOpenCheckoutHash = chkRes.OpenCheckoutSDHash
 	payRes, err := VerifyPaymentMandateChain(spanCtx, input.PaymentMandateChain, payOpts)
@@ -570,6 +570,7 @@ func verifyCheckoutJWTAndBinding(ctx context.Context, closed *mandate.CheckoutMa
 		}
 	}
 
+	jwtCanon := false
 	switch {
 	case merchPub != nil:
 		parsedJWT, err := vdc.VerifyCheckoutJWT(merchPub, closed.CheckoutJWT, closed.CheckoutHash, sdAlg, opts.CheckoutJWTConfig)
@@ -584,6 +585,15 @@ func verifyCheckoutJWTAndBinding(ctx context.Context, closed *mandate.CheckoutMa
 		if err != nil {
 			return nil, nil, err
 		}
+		jwtCanon = true
+	}
+
+	if !jwtCanon {
+		canonJWT, err := jcs.Canonicalize(jwtPayloadBytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: checkout_jwt payload: %w", ErrCheckoutDigestMismatch, err)
+		}
+		jwtPayloadBytes = canonJWT
 	}
 
 	if len(opts.CheckoutPayload) > 0 {
@@ -591,21 +601,17 @@ func verifyCheckoutJWTAndBinding(ctx context.Context, closed *mandate.CheckoutMa
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: supplied CheckoutPayload: %w", ErrCheckoutDigestMismatch, err)
 		}
-		canonJWT, err := jcs.Canonicalize(jwtPayloadBytes)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%w: checkout_jwt payload: %w", ErrCheckoutDigestMismatch, err)
-		}
-		if subtle.ConstantTimeCompare(canonSupplied, canonJWT) != 1 {
+		if subtle.ConstantTimeCompare(canonSupplied, jwtPayloadBytes) != 1 {
 			return nil, nil, fmt.Errorf("%w: supplied CheckoutPayload differs from checkout_jwt payload", ErrCheckoutDigestMismatch)
 		}
 	}
 
-	checkoutCtx, err := ExtractCheckoutContext(jwtPayloadBytes)
+	checkoutCtx, err := extractCheckoutContextTrusted(jwtPayloadBytes)
 	if err != nil {
 		return nil, nil, err
 	}
-	if opts.ExpectedTotal != nil && checkoutCtx.TotalAmount > 0 {
-		if checkoutCtx.TotalAmount != opts.ExpectedTotal.Amount || (checkoutCtx.Currency != "" && checkoutCtx.Currency != opts.ExpectedTotal.Currency) {
+	if opts.ExpectedTotal != nil {
+		if !checkoutCtx.hasTotal || checkoutCtx.TotalAmount != opts.ExpectedTotal.Amount || (opts.ExpectedTotal.Currency != "" && checkoutCtx.Currency != opts.ExpectedTotal.Currency) {
 			return nil, nil, fmt.Errorf("%w: checkout total mismatch", ErrCheckoutDigestMismatch)
 		}
 	}
@@ -617,7 +623,7 @@ func verifyCrossMandateTerms(chk *VerifiedCheckoutChain, pay *VerifiedPaymentCha
 		return fmt.Errorf("%w: payment.transaction_id != checkout.checkout_hash", ErrPaymentBindingMismatch)
 	}
 	if chk.Checkout != nil {
-		if chk.Checkout.TotalAmount > 0 && pay.ClosedMandate.PaymentAmount.Amount != chk.Checkout.TotalAmount {
+		if chk.Checkout.hasTotal && pay.ClosedMandate.PaymentAmount.Amount != chk.Checkout.TotalAmount {
 			return fmt.Errorf("%w: payment_amount %d != checkout total %d", ErrPaymentBindingMismatch, pay.ClosedMandate.PaymentAmount.Amount, chk.Checkout.TotalAmount)
 		}
 		if chk.Checkout.Currency != "" && pay.ClosedMandate.PaymentAmount.Currency != chk.Checkout.Currency {
@@ -642,10 +648,11 @@ func decodeUnverifiedJWTPayload(compactJWT string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: decoding checkout_jwt payload: %w", ErrCheckoutDigestMismatch, err)
 	}
-	if _, err := jcs.Canonicalize(raw); err != nil {
+	canon, err := jcs.Canonicalize(raw)
+	if err != nil {
 		return nil, fmt.Errorf("%w: canonicalizing checkout_jwt payload: %w", ErrCheckoutDigestMismatch, err)
 	}
-	return raw, nil
+	return canon, nil
 }
 
 func selectIntermediateMandatePayload(hop vdc.ChainHop, wantVCT string) (map[string]any, error) {
@@ -672,12 +679,19 @@ func selectIntermediateMandatePayload(hop vdc.ChainHop, wantVCT string) (map[str
 
 func selectMandatePayloadByVCT(hop vdc.ChainHop, wantVCT string) (map[string]any, error) {
 	if len(hop.DelegateItems) > 0 {
+		var matched map[string]any
 		for _, item := range hop.DelegateItems {
 			if vct, _ := item["vct"].(string); vct == wantVCT {
-				return item, nil
+				if matched != nil {
+					return nil, fmt.Errorf("%w: terminal hop %d has multiple delegate_payload entries for %q", ErrInvalidMandate, hop.Index, wantVCT)
+				}
+				matched = item
 			}
 		}
-		return nil, fmt.Errorf("%w: delegate_payload missing vct %q", ErrInvalidMandate, wantVCT)
+		if matched == nil {
+			return nil, fmt.Errorf("%w: delegate_payload missing vct %q", ErrInvalidMandate, wantVCT)
+		}
+		return matched, nil
 	}
 	if vct, _ := hop.Claims["vct"].(string); vct != wantVCT {
 		return nil, fmt.Errorf("%w: vct %q, want %q", ErrInvalidMandate, vct, wantVCT)
@@ -688,9 +702,6 @@ func selectMandatePayloadByVCT(hop vdc.ChainHop, wantVCT string) (map[string]any
 func decodeMapViaJCS(m map[string]any, dst any) error {
 	raw, err := json.Marshal(m)
 	if err != nil {
-		return err
-	}
-	if _, err := jcs.Canonicalize(raw); err != nil {
 		return err
 	}
 	return json.Unmarshal(raw, dst)

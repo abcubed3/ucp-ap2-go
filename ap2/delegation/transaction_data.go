@@ -15,10 +15,13 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
 )
 
-// OpenID4VP `transaction_data` type identifiers.
+// OpenID4VP `transaction_data` type identifiers and DoS guard limits.
 const (
 	TransactionDataTypePaymentCard = "payment_card"
 	TransactionDataTypeDelegate    = "delegate"
+
+	maxTransactionDataEntries      = 32
+	maxTransactionDataEncodedBytes = 1 << 20 // 1 MiB per encoded entry
 )
 
 // ErrTransactionDataMismatch indicates `payment_card` confirmation UI fields
@@ -95,34 +98,56 @@ func isASCIIDigits(s string) bool {
 // ISO 4217 minor-unit exponent for the currency (e.g., `"JPY 1500"`,
 // `"USD 15.00"`, `"KWD 15.000"`) without floating-point arithmetic.
 func FormatDisplayAmount(a mandate.Amount) string {
-	cur := strings.ToUpper(a.Currency)
-	exp := currencyMinorUnitExponent(cur)
+	exp := currencyMinorUnitExponent(a.Currency)
+	var buf [48]byte
+	b := buf[:0]
+	for i := range len(a.Currency) {
+		c := a.Currency[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		b = append(b, c)
+	}
+	b = append(b, ' ')
+
 	v := a.Amount
 	if exp == 0 {
-		return fmt.Sprintf("%s %d", cur, v)
+		b = strconv.AppendInt(b, v, 10)
+		return string(b)
 	}
 	scale := pow10Int64(exp)
-	neg := ""
 	whole := v / scale
 	frac := v % scale
 	if v < 0 {
-		neg = "-"
+		b = append(b, '-')
 		whole = -whole
 		frac = -frac
 	}
-	return fmt.Sprintf("%s %s%d.%0*d", cur, neg, whole, exp, frac)
+	b = strconv.AppendInt(b, whole, 10)
+	b = append(b, '.')
+	var fbuf [8]byte
+	fb := strconv.AppendInt(fbuf[:0], frac, 10)
+	for range exp - len(fb) {
+		b = append(b, '0')
+	}
+	b = append(b, fb...)
+	return string(b)
 }
 
 // ParseDisplayAmount parses an ISO 4217 display amount (such as `"JPY 1500"`,
 // `"USD 15.00"`, `"USD 15"`, or `"KWD 15.000"`) deterministically into an
 // integer minor-unit [mandate.Amount] without float rounding.
 func ParseDisplayAmount(s string) (mandate.Amount, error) {
-	fields := strings.Fields(strings.TrimSpace(s))
-	if len(fields) != 2 {
+	trimmed := strings.TrimSpace(s)
+	curRaw, rest, found := strings.Cut(trimmed, " ")
+	if !found {
 		return mandate.Amount{}, fmt.Errorf("%w: invalid display amount %q (want \"CUR 12.34\")", ErrTransactionDataMismatch, s)
 	}
-	cur := strings.ToUpper(fields[0])
-	rawNum := fields[1]
+	rawNum := strings.TrimLeft(rest, " \t\r\n")
+	if rawNum == "" || strings.ContainsAny(rawNum, " \t\r\n") {
+		return mandate.Amount{}, fmt.Errorf("%w: invalid display amount %q (want \"CUR 12.34\")", ErrTransactionDataMismatch, s)
+	}
+	cur := strings.ToUpper(curRaw)
 	if strings.HasPrefix(rawNum, "-") {
 		return mandate.Amount{}, fmt.Errorf("%w: negative display amount %q", ErrTransactionDataMismatch, s)
 	}
@@ -143,7 +168,10 @@ func ParseDisplayAmount(s string) (mandate.Amount, error) {
 		if len(fracPart) == 0 || len(fracPart) > exp || !isASCIIDigits(fracPart) {
 			return mandate.Amount{}, fmt.Errorf("%w: display amount fractional precision for %s must be 1 to %d digits, got %q", ErrTransactionDataMismatch, cur, exp, rawNum)
 		}
-		padded := fracPart + strings.Repeat("0", exp-len(fracPart))
+		padded := fracPart
+		for len(padded) < exp {
+			padded += "0"
+		}
 		f, err := strconv.ParseInt(padded, 10, 64)
 		if err != nil || f < 0 {
 			return mandate.Amount{}, fmt.Errorf("%w: invalid fractional amount %q", ErrTransactionDataMismatch, rawNum)
@@ -277,18 +305,45 @@ func ValidateTransactionDataParity(card *PaymentCardTransactionData, delegate *D
 		return fmt.Errorf("%w: payment_card and delegate credential_ids do not overlap", ErrTransactionDataMismatch)
 	}
 
-	// Verify AdditionalInfo row sum if TableRows provide numeric decimal prices in final column.
-	if strings.TrimSpace(card.AdditionalInfo) != "" {
-		var info AdditionalInfo
-		if err := json.Unmarshal([]byte(card.AdditionalInfo), &info); err != nil {
-			return fmt.Errorf("%w: invalid payment_card.additional_info JSON: %w", ErrTransactionDataMismatch, err)
+	// Verify overlapping hash algorithms when both declare non-empty lists.
+	if len(card.TransactionDataHashesAlg) > 0 && len(delegate.TransactionDataHashesAlg) > 0 {
+		algOverlap := false
+		for _, alg := range card.TransactionDataHashesAlg {
+			if slices.Contains(delegate.TransactionDataHashesAlg, alg) {
+				algOverlap = true
+				break
+			}
 		}
-		if err := checkAdditionalInfoSum(info, cardAmt); err != nil {
-			return err
+		if !algOverlap {
+			return fmt.Errorf("%w: payment_card and delegate transaction_data_hashes_alg do not overlap", ErrTransactionDataMismatch)
 		}
 	}
 
-	// Cross-check each mandate entry inside delegate.DelegatePayload.
+	// Verify AdditionalInfo row sum if TableRows provide numeric decimal prices in final column.
+	if err := validateAdditionalInfo(card, cardAmt); err != nil {
+		return err
+	}
+
+	return validateDelegatePayloadParity(card, cardAmt, delegate)
+}
+
+func validateAdditionalInfo(card *PaymentCardTransactionData, cardAmt mandate.Amount) error {
+	if strings.TrimSpace(card.AdditionalInfo) == "" {
+		return nil
+	}
+	rawInfo := []byte(card.AdditionalInfo)
+	canon, err := jcs.Canonicalize(rawInfo)
+	if err != nil {
+		return fmt.Errorf("%w: invalid payment_card.additional_info JSON: %w", ErrTransactionDataMismatch, err)
+	}
+	var info AdditionalInfo
+	if err := json.Unmarshal(canon, &info); err != nil {
+		return fmt.Errorf("%w: invalid payment_card.additional_info JSON: %w", ErrTransactionDataMismatch, err)
+	}
+	return checkAdditionalInfoSum(info, cardAmt)
+}
+
+func validateDelegatePayloadParity(card *PaymentCardTransactionData, cardAmt mandate.Amount, delegate *DelegateTransactionData) error {
 	for i, raw := range delegate.DelegatePayload {
 		var head struct {
 			VCT string `json:"vct"`
@@ -355,6 +410,15 @@ func checkOpenPaymentParity(opm *mandate.OpenPaymentMandate, card *PaymentCardTr
 				return fmt.Errorf("%w: payment_card amount %d below OpenPayment min %d",
 					ErrTransactionDataMismatch, cardAmt.Amount, *tc.Min)
 			}
+		case mandate.PaymentBudgetConstraint:
+			if tc.Currency != cardAmt.Currency {
+				return fmt.Errorf("%w: payment_card currency %q != budget currency %q",
+					ErrTransactionDataMismatch, cardAmt.Currency, tc.Currency)
+			}
+			if tc.Max > 0 && cardAmt.Amount > tc.Max {
+				return fmt.Errorf("%w: payment_card amount %d exceeds OpenPayment budget max %d",
+					ErrTransactionDataMismatch, cardAmt.Amount, tc.Max)
+			}
 		case mandate.PaymentAllowedPayeesConstraint:
 			if len(tc.Allowed) > 0 && !merchantNameAllowed(tc.Allowed, card.MerchantName) {
 				return fmt.Errorf("%w: payment_card merchant_name %q not permitted by payment.allowed_payees",
@@ -402,12 +466,19 @@ func checkAdditionalInfoSum(info AdditionalInfo, cardAmt mandate.Amount) error {
 		// Accept either "15.00" or "USD 15.00".
 		cand := last
 		if !strings.Contains(last, " ") {
-			cand = cardAmt.Currency + " " + strings.TrimPrefix(last, "$")
+			trimmed := last
+			if cardAmt.Currency == "USD" {
+				trimmed = strings.TrimPrefix(last, "$")
+			}
+			cand = cardAmt.Currency + " " + trimmed
 		}
 		parsed, err := ParseDisplayAmount(cand)
 		if err != nil || parsed.Currency != cardAmt.Currency {
 			allParsed = false
 			break
+		}
+		if parsed.Amount > math.MaxInt64-sum {
+			return fmt.Errorf("%w: additional_info tableRows total overflows int64", ErrTransactionDataMismatch)
 		}
 		sum += parsed.Amount
 	}
@@ -429,14 +500,15 @@ type DecodedTransactionData struct {
 // ParseTransactionData decodes unpadded base64url `transaction_data` entries and
 // cross-checks UI vs mandate parity when both `payment_card` and `delegate` exist.
 func ParseTransactionData(encoded []string) (*DecodedTransactionData, error) {
+	if len(encoded) > maxTransactionDataEntries {
+		return nil, fmt.Errorf("%w: transaction_data exceeds max entries (%d)", ErrTransactionDataMismatch, maxTransactionDataEntries)
+	}
 	res := &DecodedTransactionData{
 		Raw: slices.Clone(encoded),
 	}
+	cardAmounts := make([]mandate.Amount, 0, len(encoded))
 	for i, item := range encoded {
-		if item == "" || strings.Contains(item, "=") {
-			return nil, fmt.Errorf("%w: transaction_data[%d] must be unpadded base64url", ErrTransactionDataMismatch, i)
-		}
-		rawJSON, err := base64.RawURLEncoding.Strict().DecodeString(item)
+		rawJSON, err := decodeStrictBase64URL(item)
 		if err != nil {
 			return nil, fmt.Errorf("%w: transaction_data[%d] base64url: %w", ErrTransactionDataMismatch, i, err)
 		}
@@ -455,25 +527,93 @@ func ParseTransactionData(encoded []string) (*DecodedTransactionData, error) {
 			if err := json.Unmarshal(rawJSON, &pc); err != nil {
 				return nil, fmt.Errorf("%w: transaction_data[%d] payment_card: %w", ErrTransactionDataMismatch, i, err)
 			}
+			if len(pc.TransactionDataHashesAlg) > 0 {
+				if err := validateHashAlgList(pc.TransactionDataHashesAlg); err != nil {
+					return nil, fmt.Errorf("%w: %w", ErrTransactionDataMismatch, err)
+				}
+			}
+			if len(pc.CredentialIDs) == 0 {
+				return nil, fmt.Errorf("%w: payment_card credential_ids is required", ErrTransactionDataMismatch)
+			}
+			if strings.TrimSpace(pc.MerchantName) == "" {
+				return nil, fmt.Errorf("%w: payment_card merchant_name is required", ErrTransactionDataMismatch)
+			}
+			cardAmt, err := ParseDisplayAmount(pc.Amount)
+			if err != nil {
+				return nil, err
+			}
+			if err := validateAdditionalInfo(&pc, cardAmt); err != nil {
+				return nil, err
+			}
 			res.PaymentCards = append(res.PaymentCards, &pc)
+			cardAmounts = append(cardAmounts, cardAmt)
 		case TransactionDataTypeDelegate:
 			var dl DelegateTransactionData
 			if err := json.Unmarshal(rawJSON, &dl); err != nil {
 				return nil, fmt.Errorf("%w: transaction_data[%d] delegate: %w", ErrTransactionDataMismatch, i, err)
+			}
+			if dl.Format != "" && dl.Format != FormatDCSDJWT {
+				return nil, fmt.Errorf("%w: delegate format %q, want %q", ErrTransactionDataMismatch, dl.Format, FormatDCSDJWT)
+			}
+			if len(dl.TransactionDataHashesAlg) > 0 {
+				if err := validateHashAlgList(dl.TransactionDataHashesAlg); err != nil {
+					return nil, fmt.Errorf("%w: %w", ErrTransactionDataMismatch, err)
+				}
+			}
+			if len(dl.CredentialIDs) == 0 {
+				return nil, fmt.Errorf("%w: delegate credential_ids is required", ErrTransactionDataMismatch)
+			}
+			if len(dl.DelegatePayload) == 0 {
+				return nil, fmt.Errorf("%w: delegate_payload must not be empty", ErrTransactionDataMismatch)
 			}
 			res.Delegates = append(res.Delegates, &dl)
 		default:
 			return nil, fmt.Errorf("%w: unsupported transaction_data type %q", ErrTransactionDataMismatch, header.Type)
 		}
 	}
-	for _, pc := range res.PaymentCards {
+	for i, pc := range res.PaymentCards {
 		for _, dl := range res.Delegates {
-			if err := ValidateTransactionDataParity(pc, dl); err != nil {
+			credOverlap := false
+			for _, cid := range pc.CredentialIDs {
+				if slices.Contains(dl.CredentialIDs, cid) {
+					credOverlap = true
+					break
+				}
+			}
+			if !credOverlap {
+				return nil, fmt.Errorf("%w: payment_card and delegate credential_ids do not overlap", ErrTransactionDataMismatch)
+			}
+			if len(pc.TransactionDataHashesAlg) > 0 && len(dl.TransactionDataHashesAlg) > 0 {
+				algOverlap := false
+				for _, alg := range pc.TransactionDataHashesAlg {
+					if slices.Contains(dl.TransactionDataHashesAlg, alg) {
+						algOverlap = true
+						break
+					}
+				}
+				if !algOverlap {
+					return nil, fmt.Errorf("%w: payment_card and delegate transaction_data_hashes_alg do not overlap", ErrTransactionDataMismatch)
+				}
+			}
+			if err := validateDelegatePayloadParity(pc, cardAmounts[i], dl); err != nil {
 				return nil, err
 			}
 		}
 	}
 	return res, nil
+}
+
+func decodeStrictBase64URL(s string) ([]byte, error) {
+	if s == "" {
+		return nil, errors.New("must be non-empty unpadded base64url")
+	}
+	if len(s) > maxTransactionDataEncodedBytes {
+		return nil, fmt.Errorf("exceeds max encoded size (%d bytes)", maxTransactionDataEncodedBytes)
+	}
+	if strings.ContainsAny(s, "\r\n= \t+/") {
+		return nil, errors.New("must be unpadded base64url without whitespace")
+	}
+	return base64.RawURLEncoding.Strict().DecodeString(s)
 }
 
 // ComputeTransactionDataHashes computes `transaction_data_hashes` entries

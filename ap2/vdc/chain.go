@@ -194,7 +194,7 @@ func DelegateHop(prevChainToken string, holderSigner crypto.Signer, delegatePayl
 			return "", err
 		} else if cnf != nil {
 			hasCNF = true
-			thumb, err := cnf.Thumbprint()
+			thumb, err := cnf.thumbprintValidated()
 			if err != nil {
 				return "", fmt.Errorf("%w: invalid delegate_payload cnf: %w", ErrCNFKeyMismatch, err)
 			}
@@ -313,13 +313,12 @@ func VerifyChain(ctx context.Context, chainToken string, opts VerifyChainOptions
 	if err != nil {
 		return nil, err
 	}
-	rootHeader, err := ParseUnverifiedJWSHeader(rootParts.issuerJWT)
-	if err != nil {
-		return nil, err
-	}
-
 	rootPub := opts.RootKey
 	if rootPub == nil && opts.RootKeyProvider != nil {
+		rootHeader, err := ParseUnverifiedJWSHeader(rootParts.issuerJWT)
+		if err != nil {
+			return nil, err
+		}
 		rootPub, err = opts.RootKeyProvider.ResolveKey(ctx, rootHeader, now)
 		if err != nil {
 			return nil, err
@@ -710,7 +709,7 @@ func resolveHopCNF(claims map[string]any, delegateItems []map[string]any) (*JWK,
 		if cnf == nil {
 			continue
 		}
-		thumb, err := cnf.Thumbprint()
+		thumb, err := cnf.thumbprintValidated()
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid delegate_payload cnf.jwk: %w", ErrCNFKeyMismatch, err)
 		}

@@ -17,6 +17,20 @@ type CheckoutMandate struct {
 	EXP          int64  `json:"exp,omitzero"`
 }
 
+// UnmarshalJSON decodes CheckoutMandate strictly, rejecting duplicate JSON keys.
+func (m *CheckoutMandate) UnmarshalJSON(data []byte) error {
+	if _, err := jcs.Canonicalize(data); err != nil {
+		return fmt.Errorf("%w: CheckoutMandate JSON: %w", ErrInvalidMandate, err)
+	}
+	type checkoutMandatePlain CheckoutMandate
+	var plain checkoutMandatePlain
+	if err := json.Unmarshal(data, &plain); err != nil {
+		return fmt.Errorf("%w: CheckoutMandate: %w", ErrInvalidMandate, err)
+	}
+	*m = CheckoutMandate(plain)
+	return nil
+}
+
 // Validate verifies required fields and timestamps of CheckoutMandate.
 func (m *CheckoutMandate) Validate() error {
 	if m == nil {
@@ -47,6 +61,51 @@ type PaymentMandate struct {
 	RiskData          map[string]any    `json:"risk_data,omitzero"`
 	IAT               int64             `json:"iat,omitzero"`
 	EXP               int64             `json:"exp,omitzero"`
+}
+
+// UnmarshalJSON decodes PaymentMandate strictly, rejecting duplicate JSON keys
+// and floating-point monetary amounts.
+func (m *PaymentMandate) UnmarshalJSON(data []byte) error {
+	if _, err := jcs.Canonicalize(data); err != nil {
+		return fmt.Errorf("%w: PaymentMandate JSON: %w", ErrInvalidMandate, err)
+	}
+	var wire struct {
+		VCT               string          `json:"vct"`
+		TransactionID     string          `json:"transaction_id"`
+		Payee             Merchant        `json:"payee"`
+		PISP              *PISP           `json:"pisp,omitzero"`
+		PaymentAmount     json.RawMessage `json:"payment_amount"`
+		PaymentInstrument json.RawMessage `json:"payment_instrument"`
+		ExecutionDate     string          `json:"execution_date,omitzero"`
+		RiskData          map[string]any  `json:"risk_data,omitzero"`
+		IAT               int64           `json:"iat,omitzero"`
+		EXP               int64           `json:"exp,omitzero"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return fmt.Errorf("%w: PaymentMandate: %w", ErrInvalidMandate, err)
+	}
+	out := PaymentMandate{
+		VCT:           wire.VCT,
+		TransactionID: wire.TransactionID,
+		Payee:         wire.Payee,
+		PISP:          wire.PISP,
+		ExecutionDate: wire.ExecutionDate,
+		RiskData:      wire.RiskData,
+		IAT:           wire.IAT,
+		EXP:           wire.EXP,
+	}
+	if len(wire.PaymentAmount) > 0 && string(wire.PaymentAmount) != "null" {
+		if err := out.PaymentAmount.unmarshalTrusted(wire.PaymentAmount); err != nil {
+			return fmt.Errorf("%w: PaymentMandate.payment_amount: %w", ErrInvalidMandate, err)
+		}
+	}
+	if len(wire.PaymentInstrument) > 0 && string(wire.PaymentInstrument) != "null" {
+		if err := out.PaymentInstrument.unmarshalTrusted(wire.PaymentInstrument); err != nil {
+			return fmt.Errorf("%w: PaymentMandate.payment_instrument: %w", ErrInvalidMandate, err)
+		}
+	}
+	*m = out
+	return nil
 }
 
 // Validate verifies required fields, nested types, and timestamps of PaymentMandate.
@@ -92,14 +151,6 @@ type OpenCheckoutMandate struct {
 	EXP              int64          `json:"exp,omitzero"`
 }
 
-type openCheckoutV2Wire struct {
-	VCT         string         `json:"vct"`
-	Constraints ConstraintList `json:"constraints"`
-	CNF         map[string]any `json:"cnf"`
-	IAT         int64          `json:"iat,omitzero"`
-	EXP         int64          `json:"exp,omitzero"`
-}
-
 // MarshalJSON serializes OpenCheckoutMandate in AP2 v0.2 format.
 func (m OpenCheckoutMandate) MarshalJSON() ([]byte, error) {
 	vct := m.VCT
@@ -110,7 +161,13 @@ func (m OpenCheckoutMandate) MarshalJSON() ([]byte, error) {
 	if cs == nil {
 		cs = ConstraintList{}
 	}
-	return json.Marshal(openCheckoutV2Wire{
+	return json.Marshal(struct {
+		VCT         string         `json:"vct"`
+		Constraints ConstraintList `json:"constraints"`
+		CNF         map[string]any `json:"cnf"`
+		IAT         int64          `json:"iat,omitzero"`
+		EXP         int64          `json:"exp,omitzero"`
+	}{
 		VCT:         vct,
 		Constraints: cs,
 		CNF:         m.CNF,
@@ -125,13 +182,25 @@ func (m *OpenCheckoutMandate) UnmarshalJSON(data []byte) error {
 	if _, err := jcs.Canonicalize(data); err != nil {
 		return fmt.Errorf("%w: OpenCheckoutMandate JSON: %w", ErrInvalidMandate, err)
 	}
-	var wire openCheckoutV2Wire
+	var wire struct {
+		VCT         string          `json:"vct"`
+		Constraints json.RawMessage `json:"constraints"`
+		CNF         map[string]any  `json:"cnf"`
+		IAT         int64           `json:"iat,omitzero"`
+		EXP         int64           `json:"exp,omitzero"`
+	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return fmt.Errorf("%w: OpenCheckoutMandate: %w", ErrInvalidMandate, err)
 	}
+	var constraints ConstraintList
+	if len(wire.Constraints) > 0 {
+		if err := constraints.unmarshalTrusted(wire.Constraints); err != nil {
+			return fmt.Errorf("%w: OpenCheckoutMandate: %w", ErrInvalidMandate, err)
+		}
+	}
 	*m = OpenCheckoutMandate{
 		VCT:              wire.VCT,
-		TypedConstraints: wire.Constraints,
+		TypedConstraints: constraints,
 		CNF:              wire.CNF,
 		IAT:              wire.IAT,
 		EXP:              wire.EXP,
@@ -184,20 +253,6 @@ type OpenPaymentMandate struct {
 	EXP               int64              `json:"exp,omitzero"`
 }
 
-type openPaymentV2Wire struct {
-	VCT               string             `json:"vct"`
-	Constraints       ConstraintList     `json:"constraints"`
-	CNF               map[string]any     `json:"cnf"`
-	Payee             *Merchant          `json:"payee,omitzero"`
-	PaymentAmount     *Amount            `json:"payment_amount,omitzero"`
-	PaymentInstrument *PaymentInstrument `json:"payment_instrument,omitzero"`
-	PISP              *PISP              `json:"pisp,omitzero"`
-	ExecutionDate     string             `json:"execution_date,omitzero"`
-	RiskData          map[string]any     `json:"risk_data,omitzero"`
-	IAT               int64              `json:"iat,omitzero"`
-	EXP               int64              `json:"exp,omitzero"`
-}
-
 // MarshalJSON serializes OpenPaymentMandate in AP2 v0.2 format.
 func (m OpenPaymentMandate) MarshalJSON() ([]byte, error) {
 	vct := m.VCT
@@ -208,7 +263,19 @@ func (m OpenPaymentMandate) MarshalJSON() ([]byte, error) {
 	if cs == nil {
 		cs = ConstraintList{}
 	}
-	return json.Marshal(openPaymentV2Wire{
+	return json.Marshal(struct {
+		VCT               string             `json:"vct"`
+		Constraints       ConstraintList     `json:"constraints"`
+		CNF               map[string]any     `json:"cnf"`
+		Payee             *Merchant          `json:"payee,omitzero"`
+		PaymentAmount     *Amount            `json:"payment_amount,omitzero"`
+		PaymentInstrument *PaymentInstrument `json:"payment_instrument,omitzero"`
+		PISP              *PISP              `json:"pisp,omitzero"`
+		ExecutionDate     string             `json:"execution_date,omitzero"`
+		RiskData          map[string]any     `json:"risk_data,omitzero"`
+		IAT               int64              `json:"iat,omitzero"`
+		EXP               int64              `json:"exp,omitzero"`
+	}{
 		VCT:               vct,
 		Constraints:       cs,
 		CNF:               m.CNF,
@@ -229,23 +296,54 @@ func (m *OpenPaymentMandate) UnmarshalJSON(data []byte) error {
 	if _, err := jcs.Canonicalize(data); err != nil {
 		return fmt.Errorf("%w: OpenPaymentMandate JSON: %w", ErrInvalidMandate, err)
 	}
-	var wire openPaymentV2Wire
+	var wire struct {
+		VCT               string          `json:"vct"`
+		Constraints       json.RawMessage `json:"constraints"`
+		CNF               map[string]any  `json:"cnf"`
+		Payee             *Merchant       `json:"payee,omitzero"`
+		PaymentAmount     json.RawMessage `json:"payment_amount,omitzero"`
+		PaymentInstrument json.RawMessage `json:"payment_instrument,omitzero"`
+		PISP              *PISP           `json:"pisp,omitzero"`
+		ExecutionDate     string          `json:"execution_date,omitzero"`
+		RiskData          map[string]any  `json:"risk_data,omitzero"`
+		IAT               int64           `json:"iat,omitzero"`
+		EXP               int64           `json:"exp,omitzero"`
+	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return fmt.Errorf("%w: OpenPaymentMandate: %w", ErrInvalidMandate, err)
 	}
-	*m = OpenPaymentMandate{
-		VCT:               wire.VCT,
-		TypedConstraints:  wire.Constraints,
-		CNF:               wire.CNF,
-		Payee:             wire.Payee,
-		PaymentAmount:     wire.PaymentAmount,
-		PaymentInstrument: wire.PaymentInstrument,
-		PISP:              wire.PISP,
-		ExecutionDate:     wire.ExecutionDate,
-		RiskData:          wire.RiskData,
-		IAT:               wire.IAT,
-		EXP:               wire.EXP,
+	var constraints ConstraintList
+	if len(wire.Constraints) > 0 {
+		if err := constraints.unmarshalTrusted(wire.Constraints); err != nil {
+			return fmt.Errorf("%w: OpenPaymentMandate: %w", ErrInvalidMandate, err)
+		}
 	}
+	out := OpenPaymentMandate{
+		VCT:              wire.VCT,
+		TypedConstraints: constraints,
+		CNF:              wire.CNF,
+		Payee:            wire.Payee,
+		PISP:             wire.PISP,
+		ExecutionDate:    wire.ExecutionDate,
+		RiskData:         wire.RiskData,
+		IAT:              wire.IAT,
+		EXP:              wire.EXP,
+	}
+	if len(wire.PaymentAmount) > 0 && string(wire.PaymentAmount) != "null" {
+		var amt Amount
+		if err := amt.unmarshalTrusted(wire.PaymentAmount); err != nil {
+			return fmt.Errorf("%w: OpenPaymentMandate.payment_amount: %w", ErrInvalidMandate, err)
+		}
+		out.PaymentAmount = &amt
+	}
+	if len(wire.PaymentInstrument) > 0 && string(wire.PaymentInstrument) != "null" {
+		var inst PaymentInstrument
+		if err := inst.unmarshalTrusted(wire.PaymentInstrument); err != nil {
+			return fmt.Errorf("%w: OpenPaymentMandate.payment_instrument: %w", ErrInvalidMandate, err)
+		}
+		out.PaymentInstrument = &inst
+	}
+	*m = out
 	return nil
 }
 
@@ -306,6 +404,9 @@ func (m *OpenPaymentMandate) Validate() error {
 func validateTimeWindow(iat, nbf, exp int64) error {
 	if iat < 0 || nbf < 0 || exp < 0 {
 		return fmt.Errorf("%w: timestamps must be non-negative", ErrInvalidMandate)
+	}
+	if iat > 0 && exp > 0 && iat >= exp {
+		return fmt.Errorf("%w: issued_at %d must precede expires_at %d", ErrInvalidMandate, iat, exp)
 	}
 	if nbf > 0 && exp > 0 && nbf >= exp {
 		return fmt.Errorf("%w: not_before %d must precede expires_at %d", ErrInvalidMandate, nbf, exp)

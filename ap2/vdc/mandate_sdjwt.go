@@ -417,6 +417,9 @@ func SelectMinimalMandateDisclosures(tokenOrChain string, hopIndex int, filter M
 				if filter.MerchantID != "" && id != "" {
 					return id == filter.MerchantID
 				}
+				if filter.MerchantID != "" && filter.MerchantName == "" {
+					return false
+				}
 				return name == filter.MerchantName && (filter.MerchantWebsite == "" || website == filter.MerchantWebsite)
 			}
 			return true

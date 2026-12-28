@@ -510,6 +510,10 @@ func (cl *ConstraintList) UnmarshalJSON(data []byte) error {
 	if _, err := jcs.Canonicalize(data); err != nil {
 		return fmt.Errorf("%w: constraints JSON: %w", ErrInvalidMandate, err)
 	}
+	return cl.unmarshalTrusted(data)
+}
+
+func (cl *ConstraintList) unmarshalTrusted(data []byte) error {
 	var rawItems []json.RawMessage
 	if err := json.Unmarshal(data, &rawItems); err != nil {
 		return fmt.Errorf("%w: decoding constraints array: %w", ErrInvalidMandate, err)
@@ -531,11 +535,13 @@ func (cl *ConstraintList) UnmarshalJSON(data []byte) error {
 }
 
 func decodeConstraintJSON(raw json.RawMessage) (Constraint, error) {
-	m, err := decodeStrictNumberObject(raw)
-	if err != nil {
+	var head struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &head); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
 	}
-	typ, _ := m["type"].(string)
+	typ := head.Type
 	if typ == "" {
 		return nil, fmt.Errorf("%w: constraint missing non-empty type", ErrInvalidMandate)
 	}
@@ -548,56 +554,93 @@ func decodeConstraintJSON(raw json.RawMessage) (Constraint, error) {
 		}
 		return c, nil
 	case ConstraintCheckoutLineItems:
-		// Validate strict integer quantity & item prices before struct unmarshal.
-		if rawItems, ok := m["items"].([]any); ok {
-			for idx, ri := range rawItems {
-				im, ok := ri.(map[string]any)
-				if !ok {
-					continue
-				}
-				if q, hasQ := im["quantity"]; hasQ {
-					if _, err := parseStrictInt64(q); err != nil {
+		var wire struct {
+			Type  string `json:"type"`
+			Items []struct {
+				ID              string          `json:"id"`
+				Quantity        json.RawMessage `json:"quantity"`
+				AcceptableItems []struct {
+					ID       string          `json:"id"`
+					Title    string          `json:"title"`
+					Price    json.RawMessage `json:"price"`
+					ImageURL string          `json:"image_url,omitzero"`
+				} `json:"acceptable_items"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+		}
+		c := CheckoutLineItemsConstraint{Type: wire.Type}
+		if wire.Items != nil {
+			c.Items = make([]LineItemRequirements, len(wire.Items))
+			for idx, ri := range wire.Items {
+				var qty int64
+				if len(ri.Quantity) > 0 && !bytes.Equal(bytes.TrimSpace(ri.Quantity), []byte("null")) {
+					q, err := parseStrictInt64Raw(ri.Quantity)
+					if err != nil {
 						return nil, fmt.Errorf("%w: items[%d].quantity: %w", ErrInvalidMandate, idx, err)
 					}
+					qty = q
 				}
-				if acc, hasAcc := im["acceptable_items"].([]any); hasAcc {
-					for j, ra := range acc {
-						am, ok := ra.(map[string]any)
-						if !ok {
-							continue
-						}
-						if p, hasP := am["price"]; hasP {
-							if _, err := parseStrictInt64(p); err != nil {
+				var acc []Item
+				if ri.AcceptableItems != nil {
+					acc = make([]Item, len(ri.AcceptableItems))
+					for j, ra := range ri.AcceptableItems {
+						var price int64
+						if len(ra.Price) > 0 && !bytes.Equal(bytes.TrimSpace(ra.Price), []byte("null")) {
+							p, err := parseStrictInt64Raw(ra.Price)
+							if err != nil {
 								return nil, fmt.Errorf("%w: items[%d].acceptable_items[%d].price: %w", ErrInvalidMandate, idx, j, err)
 							}
+							price = p
+						}
+						acc[j] = Item{
+							ID:       ra.ID,
+							Title:    ra.Title,
+							Price:    price,
+							ImageURL: ra.ImageURL,
 						}
 					}
+				}
+				c.Items[idx] = LineItemRequirements{
+					ID:              ri.ID,
+					AcceptableItems: acc,
+					Quantity:        qty,
 				}
 			}
 		}
-		var c CheckoutLineItemsConstraint
-		if err := json.Unmarshal(raw, &c); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
-		}
 		return c, nil
 	case ConstraintPaymentAmountRange:
-		maxVal, ok := m["max"]
-		if !ok {
+		var wire struct {
+			Type     string          `json:"type"`
+			Currency json.RawMessage `json:"currency"`
+			Max      json.RawMessage `json:"max"`
+			Min      json.RawMessage `json:"min"`
+		}
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+		}
+		if len(wire.Max) == 0 {
 			return nil, fmt.Errorf("%w: %s.max is required", ErrInvalidMandate, typ)
 		}
-		maxInt, err := parseStrictInt64(maxVal)
+		maxInt, err := parseStrictInt64Raw(wire.Max)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s.max: %w", ErrInvalidMandate, typ, err)
 		}
 		var minPtr *int64
-		if minVal, hasMin := m["min"]; hasMin && minVal != nil {
-			minInt, err := parseStrictInt64(minVal)
+		if len(wire.Min) > 0 && !bytes.Equal(bytes.TrimSpace(wire.Min), []byte("null")) {
+			minInt, err := parseStrictInt64Raw(wire.Min)
 			if err != nil {
 				return nil, fmt.Errorf("%w: %s.min: %w", ErrInvalidMandate, typ, err)
 			}
 			minPtr = &minInt
 		}
-		cur, _ := m["currency"].(string)
+		var cur string
+		if len(wire.Currency) > 0 && !bytes.Equal(bytes.TrimSpace(wire.Currency), []byte("null")) {
+			if err := json.Unmarshal(wire.Currency, &cur); err != nil {
+				return nil, fmt.Errorf("%w: %s.currency must be a string", ErrInvalidMandate, typ)
+			}
+		}
 		return PaymentAmountRangeConstraint{Type: typ, Currency: cur, Max: maxInt, Min: minPtr}, nil
 	case ConstraintPaymentAllowedPayees:
 		var c PaymentAllowedPayeesConstraint
@@ -606,9 +649,21 @@ func decodeConstraintJSON(raw json.RawMessage) (Constraint, error) {
 		}
 		return c, nil
 	case ConstraintPaymentAllowedInstruments:
-		var c PaymentAllowedInstrumentsConstraint
-		if err := json.Unmarshal(raw, &c); err != nil {
+		var wire struct {
+			Type    string            `json:"type"`
+			Allowed []json.RawMessage `json:"allowed"`
+		}
+		if err := json.Unmarshal(raw, &wire); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+		}
+		c := PaymentAllowedInstrumentsConstraint{Type: wire.Type}
+		if wire.Allowed != nil {
+			c.Allowed = make([]PaymentInstrument, len(wire.Allowed))
+			for i, itemRaw := range wire.Allowed {
+				if err := c.Allowed[i].unmarshalTrusted(itemRaw); err != nil {
+					return nil, fmt.Errorf("%w: allowed[%d]: %w", ErrInvalidMandate, i, err)
+				}
+			}
 		}
 		return c, nil
 	case ConstraintPaymentAllowedPISPs:
@@ -624,26 +679,51 @@ func decodeConstraintJSON(raw json.RawMessage) (Constraint, error) {
 		}
 		return c, nil
 	case ConstraintPaymentAgentRecurrence:
+		var wire struct {
+			Type           string          `json:"type"`
+			Frequency      json.RawMessage `json:"frequency"`
+			MaxOccurrences json.RawMessage `json:"max_occurrences"`
+		}
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+		}
 		var maxOcc *int64
-		if v, has := m["max_occurrences"]; has && v != nil {
-			n, err := parseStrictInt64(v)
+		if len(wire.MaxOccurrences) > 0 && !bytes.Equal(bytes.TrimSpace(wire.MaxOccurrences), []byte("null")) {
+			n, err := parseStrictInt64Raw(wire.MaxOccurrences)
 			if err != nil {
 				return nil, fmt.Errorf("%w: %s.max_occurrences: %w", ErrInvalidMandate, typ, err)
 			}
 			maxOcc = &n
 		}
-		freq, _ := m["frequency"].(string)
+		var freq string
+		if len(wire.Frequency) > 0 && !bytes.Equal(bytes.TrimSpace(wire.Frequency), []byte("null")) {
+			if err := json.Unmarshal(wire.Frequency, &freq); err != nil {
+				return nil, fmt.Errorf("%w: %s.frequency must be a string", ErrInvalidMandate, typ)
+			}
+		}
 		return PaymentAgentRecurrenceConstraint{Type: typ, Frequency: freq, MaxOccurrences: maxOcc}, nil
 	case ConstraintPaymentBudget:
-		maxVal, ok := m["max"]
-		if !ok {
+		var wire struct {
+			Type     string          `json:"type"`
+			Max      json.RawMessage `json:"max"`
+			Currency json.RawMessage `json:"currency"`
+		}
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+		}
+		if len(wire.Max) == 0 {
 			return nil, fmt.Errorf("%w: %s.max is required", ErrInvalidMandate, typ)
 		}
-		maxInt, err := parseWholeNumberInt64(maxVal)
+		maxInt, err := parseWholeNumberInt64Raw(wire.Max)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s.max: %w", ErrInvalidMandate, typ, err)
 		}
-		cur, _ := m["currency"].(string)
+		var cur string
+		if len(wire.Currency) > 0 && !bytes.Equal(bytes.TrimSpace(wire.Currency), []byte("null")) {
+			if err := json.Unmarshal(wire.Currency, &cur); err != nil {
+				return nil, fmt.Errorf("%w: %s.currency must be a string", ErrInvalidMandate, typ)
+			}
+		}
 		return PaymentBudgetConstraint{Type: typ, Max: maxInt, Currency: cur}, nil
 	case ConstraintPaymentExecutionDate:
 		var c PaymentExecutionDateConstraint

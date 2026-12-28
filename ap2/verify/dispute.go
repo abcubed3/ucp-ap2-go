@@ -156,22 +156,8 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 		ev.VCT = "mandate.checkout.1"
 	}
 
-	// Step 2: Independently verify checkout_jwt digest parity & Merchant signature.
-	actualHash, err := vdc.DigestTokenWithAlg(chkRes.SDAlg, chkRes.ClosedMandate.CheckoutJWT)
-	if err != nil {
-		return nil, &DisputeError{
-			Step:     DisputeStepCheckoutJWT,
-			StepName: "checkout_jwt",
-			Err:      fmt.Errorf("%w: %w", ErrCheckoutDigestMismatch, err),
-		}
-	}
-	if subtle.ConstantTimeCompare([]byte(actualHash), []byte(chkRes.ClosedMandate.CheckoutHash)) != 1 {
-		return nil, &DisputeError{
-			Step:     DisputeStepCheckoutJWT,
-			StepName: "checkout_jwt",
-			Err:      fmt.Errorf("%w: checkout_hash %q != hash(%s)(checkout_jwt) %q", ErrCheckoutDigestMismatch, chkRes.ClosedMandate.CheckoutHash, chkRes.SDAlg, actualHash),
-		}
-	}
+	// Step 2: Independently verify Merchant signature on checkout_jwt (digest parity
+	// was verified in Step 1 and is re-checked by vdc.VerifyCheckoutJWT).
 	merchPub, err := resolveVerificationKey(roleCtx, opts.ChainOptions.MerchantPublicKey, opts.ChainOptions.MerchantKeyProvider, chkRes.ClosedMandate.CheckoutJWT, now)
 	if err != nil {
 		return nil, &DisputeError{Step: DisputeStepCheckoutJWT, StepName: "checkout_jwt", Err: err}

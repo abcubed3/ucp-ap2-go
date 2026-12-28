@@ -83,7 +83,7 @@ func checkMandateExpiration(claims map[string]any, expiresAt int64, now time.Tim
 		if err != nil {
 			return fmt.Errorf("%w: invalid nbf: %w", ErrNotYetValid, err)
 		}
-		if nowUnix+skewSec < nbf {
+		if nowUnix <= math.MaxInt64-skewSec && nowUnix+skewSec < nbf {
 			return fmt.Errorf("%w: current time %d precedes nbf %d", ErrNotYetValid, nowUnix, nbf)
 		}
 	}
@@ -94,7 +94,11 @@ func checkMandateExpiration(claims map[string]any, expiresAt int64, now time.Tim
 		if err != nil {
 			return fmt.Errorf("%w: invalid exp: %w", ErrExpired, err)
 		}
-		if nowUnix-skewSec >= exp {
+		effectiveNow := int64(math.MinInt64)
+		if nowUnix >= math.MinInt64+skewSec {
+			effectiveNow = nowUnix - skewSec
+		}
+		if effectiveNow >= exp {
 			return fmt.Errorf("%w: current time %d reached exp %d", ErrExpired, nowUnix, exp)
 		}
 		hasValidExp = true

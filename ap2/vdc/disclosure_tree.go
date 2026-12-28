@@ -233,14 +233,25 @@ func (s *treeWalkState) walkObject(m map[string]any, depth int, isTopLevel bool,
 	}
 
 	// Walk pre-existing cleartext properties first.
-	keys := slices.Sorted(maps.Keys(m))
-	for _, k := range keys {
-		childDelegate := inDelegatePayload || (isTopLevel && k == "delegate_payload")
-		nextVal, err := s.walkValue(m[k], depth+1, childDelegate)
-		if err != nil {
-			return err
+	if len(m) == 1 {
+		for k, v := range m {
+			childDelegate := inDelegatePayload || (isTopLevel && k == "delegate_payload")
+			nextVal, err := s.walkValue(v, depth+1, childDelegate)
+			if err != nil {
+				return err
+			}
+			m[k] = nextVal
 		}
-		m[k] = nextVal
+	} else if len(m) > 1 {
+		keys := slices.Sorted(maps.Keys(m))
+		for _, k := range keys {
+			childDelegate := inDelegatePayload || (isTopLevel && k == "delegate_payload")
+			nextVal, err := s.walkValue(m[k], depth+1, childDelegate)
+			if err != nil {
+				return err
+			}
+			m[k] = nextVal
+		}
 	}
 
 	// Expand _sd digests in deterministic order.
@@ -258,9 +269,8 @@ func (s *treeWalkState) walkObject(m map[string]any, depth int, isTopLevel bool,
 		}
 		s.usedDigests[d] = struct{}{}
 
-		cloned := cloneJSONValue(dd.value)
 		childDelegate := inDelegatePayload || (isTopLevel && dd.name == "delegate_payload")
-		resolvedVal, err := s.walkValue(cloned, depth+1, childDelegate)
+		resolvedVal, err := s.walkValue(dd.value, depth+1, childDelegate)
 		if err != nil {
 			return err
 		}
@@ -296,7 +306,7 @@ func (s *treeWalkState) walkArray(arr []any, depth int, inDelegatePayload bool) 
 					return nil, fmt.Errorf("%w: object disclosure %q cannot appear in array '...' placeholder", ErrDisclosureTampered, d)
 				}
 				s.usedDigests[d] = struct{}{}
-				resolvedElem, err := s.walkValue(cloneJSONValue(dd.value), depth+1, inDelegatePayload)
+				resolvedElem, err := s.walkValue(dd.value, depth+1, inDelegatePayload)
 				if err != nil {
 					return nil, err
 				}
@@ -306,15 +316,18 @@ func (s *treeWalkState) walkArray(arr []any, depth int, inDelegatePayload bool) 
 		}
 
 		// CMWallet compatibility: delegate_payload arrays may contain raw digest
-		// strings referencing disclosures directly.
+		// strings referencing 2-element array disclosures directly.
 		if inDelegatePayload {
 			if d, ok := elem.(string); ok {
 				if dd, present := s.discByDigest[d]; present {
+					if !dd.isArray {
+						return nil, fmt.Errorf("%w: object disclosure %q cannot appear as raw digest in delegate_payload array", ErrDisclosureTampered, d)
+					}
 					if err := s.recordDigest(d); err != nil {
 						return nil, err
 					}
 					s.usedDigests[d] = struct{}{}
-					resolvedElem, err := s.walkValue(cloneJSONValue(dd.value), depth+1, true)
+					resolvedElem, err := s.walkValue(dd.value, depth+1, true)
 					if err != nil {
 						return nil, err
 					}
@@ -405,11 +418,11 @@ func validateDisclosureSalt(salt string, strict bool) error {
 }
 
 func generateSalt() (string, error) {
-	salt := make([]byte, 16)
-	if _, err := rand.Read(salt); err != nil {
+	var salt [16]byte
+	if _, err := rand.Read(salt[:]); err != nil {
 		return "", fmt.Errorf("generating disclosure salt: %w", err)
 	}
-	return base64.RawURLEncoding.EncodeToString(salt), nil
+	return base64.RawURLEncoding.EncodeToString(salt[:]), nil
 }
 
 func generateDecoyDigests(sdAlg string, count int) ([]string, error) {
@@ -420,12 +433,12 @@ func generateDecoyDigests(sdAlg string, count int) ([]string, error) {
 		return nil, fmt.Errorf("%w: decoy count %d exceeds max %d", ErrDisclosureTampered, count, MaxDecoyDigests)
 	}
 	out := make([]string, 0, count)
+	var buf [32]byte
 	for range count {
-		buf := make([]byte, 32)
-		if _, err := rand.Read(buf); err != nil {
+		if _, err := rand.Read(buf[:]); err != nil {
 			return nil, fmt.Errorf("generating decoy digest: %w", err)
 		}
-		d, err := DigestByAlg(sdAlg, buf)
+		d, err := DigestByAlg(sdAlg, buf[:])
 		if err != nil {
 			return nil, err
 		}
@@ -485,8 +498,9 @@ func (e *sdEmitter) applyToObject(obj map[string]any, spec *DisclosureSpec, dept
 	out := make(map[string]any, len(obj)+2)
 	var digests []string
 
-	sdKeySet := make(map[string]bool)
-	if spec != nil {
+	var sdKeySet map[string]bool
+	if spec != nil && len(spec.SDKeys) > 0 {
+		sdKeySet = make(map[string]bool, len(spec.SDKeys))
 		for _, k := range spec.SDKeys {
 			sdKeySet[k] = true
 		}
@@ -530,8 +544,9 @@ func (e *sdEmitter) applyToArray(arr []any, spec *DisclosureSpec, depth int) ([]
 		return nil, fmt.Errorf("%w: disclosure spec exceeds max depth %d", ErrDisclosureTampered, MaxSDNestingDepth)
 	}
 	out := make([]any, 0, len(arr))
-	sdIdxSet := make(map[int]bool)
-	if spec != nil {
+	var sdIdxSet map[int]bool
+	if spec != nil && len(spec.SDArrayIndices) > 0 {
+		sdIdxSet = make(map[int]bool, len(spec.SDArrayIndices))
 		for _, idx := range spec.SDArrayIndices {
 			sdIdxSet[idx] = true
 		}
@@ -608,6 +623,9 @@ func SelectDisclosuresTree(sdJWT string, keep func(node DisclosureNode) bool) (s
 	if err != nil {
 		return "", fmt.Errorf("%w: decoding SD-JWT payload: %w", ErrDisclosureTampered, err)
 	}
+	if _, err := jcs.Canonicalize(payloadBytes); err != nil {
+		return "", fmt.Errorf("%w: malformed SD-JWT payload JSON: %w", ErrDisclosureTampered, err)
+	}
 	claims, err := decodeJSONMap(payloadBytes)
 	if err != nil {
 		return "", fmt.Errorf("%w: decoding SD-JWT claims: %w", ErrDisclosureTampered, err)
@@ -623,6 +641,9 @@ func SelectDisclosuresTree(sdJWT string, keep func(node DisclosureNode) bool) (s
 	}
 
 	rawDisclosures := parts[1 : len(parts)-1]
+	if len(rawDisclosures) > MaxDisclosures {
+		return "", fmt.Errorf("%w: disclosure count %d exceeds max %d", ErrDisclosureTampered, len(rawDisclosures), MaxDisclosures)
+	}
 	discByDigest := make(map[string]decodedDisclosure, len(rawDisclosures))
 	for _, enc := range rawDisclosures {
 		dd, err := parseAnyDisclosure(enc, sdAlg, false)
@@ -637,6 +658,7 @@ func SelectDisclosuresTree(sdJWT string, keep func(node DisclosureNode) bool) (s
 
 	sel := &treeSelectState{
 		discByDigest: discByDigest,
+		seenDigests:  make(map[string]struct{}, len(rawDisclosures)),
 		keepFn:       keep,
 		keptSet:      make(map[string]bool, len(rawDisclosures)),
 	}
@@ -658,6 +680,7 @@ func SelectDisclosuresTree(sdJWT string, keep func(node DisclosureNode) bool) (s
 
 type treeSelectState struct {
 	discByDigest map[string]decodedDisclosure
+	seenDigests  map[string]struct{}
 	keepFn       func(DisclosureNode) bool
 	keptSet      map[string]bool
 }
@@ -700,6 +723,10 @@ func (s *treeSelectState) walkObject(m map[string]any, path []string, depth int,
 			if !ok {
 				continue
 			}
+			if _, dup := s.seenDigests[d]; dup {
+				return fmt.Errorf("%w: duplicate disclosure digest %q in claim tree", ErrDisclosureTampered, d)
+			}
+			s.seenDigests[d] = struct{}{}
 			dd, present := s.discByDigest[d]
 			if !present || dd.isArray {
 				continue
@@ -741,13 +768,20 @@ func (s *treeSelectState) walkArray(arr []any, path []string, depth int, inDeleg
 			}
 		} else if inDelegatePayload {
 			if d, ok := elem.(string); ok {
-				if _, present := s.discByDigest[d]; present {
+				if dd, present := s.discByDigest[d]; present {
+					if !dd.isArray {
+						return fmt.Errorf("%w: object disclosure %q cannot appear as raw digest in delegate_payload array", ErrDisclosureTampered, d)
+					}
 					digest = d
 				}
 			}
 		}
 
 		if digest != "" {
+			if _, dup := s.seenDigests[digest]; dup {
+				return fmt.Errorf("%w: duplicate disclosure digest %q in claim tree", ErrDisclosureTampered, digest)
+			}
+			s.seenDigests[digest] = struct{}{}
 			dd, present := s.discByDigest[digest]
 			if !present {
 				continue

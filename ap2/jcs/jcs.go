@@ -632,6 +632,15 @@ func compareMemberKey(a, b member) int {
 func compareUTF16(a, b []byte) int {
 	ia, ib := 0, 0
 	for ia < len(a) && ib < len(b) {
+		ba, bb := a[ia], b[ib]
+		if ba < utf8.RuneSelf && bb < utf8.RuneSelf {
+			if ba != bb {
+				return cmp.Compare(ba, bb)
+			}
+			ia++
+			ib++
+			continue
+		}
 		ra, sa := utf8.DecodeRune(a[ia:])
 		rb, sb := utf8.DecodeRune(b[ib:])
 		if ra != rb {
