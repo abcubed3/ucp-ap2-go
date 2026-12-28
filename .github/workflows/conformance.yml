@@ -25,6 +25,7 @@ on:
       - "ap2/v*"
       - "ucp/v*"
       - "otel/v*"
+      - "connect/v*"
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:

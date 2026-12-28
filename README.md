@@ -12,13 +12,16 @@ Requires **Go 1.27+**. Install only the module(s) you need:
 
 ```sh
 # Standalone AP2 v0.2 mandates, verification, receipts, and A2A envelopes (stdlib-only)
-go get github.com/abcubed3/ucp-ap2-go/ap2@v0.1.5
+go get github.com/abcubed3/ucp-ap2-go/ap2@v0.2.0
 
 # Full UCP 2026-08-25 client, merchant server, REST/MCP/SSE reverse proxy, and AP2 bridge
-go get github.com/abcubed3/ucp-ap2-go/ucp@v0.1.5
+go get github.com/abcubed3/ucp-ap2-go/ucp@v0.2.0
 
 # Optional OpenTelemetry API adapters (lockstep version with ucp; zero otel/sdk dependency)
-go get github.com/abcubed3/ucp-ap2-go/otel@v0.1.5
+go get github.com/abcubed3/ucp-ap2-go/otel@v0.2.0
+
+# Optional ConnectRPC, gRPC, and gRPC-Web bindings (A2A v1.0 gRPC, UCP RPC, split microservice backends)
+go get github.com/abcubed3/ucp-ap2-go/connect@v0.2.0
 
 # Optional Google UCP merchant integration CLI (keygen, init, serve, validate, webhook, feed, mtls)
 go install github.com/abcubed3/ucp-ap2-go/ucp/cmd/ucp@latest
@@ -138,7 +141,7 @@ To run a self-contained AP2 `v0.2` offline multi-role demo — OpenID4VP `com.em
 
 ## Documentation
 
-- **Module Guides (`pkg.go.dev`):** [ap2/README.md](ap2/README.md) · [ucp/README.md](ucp/README.md) · [otel/README.md](otel/README.md)
+- **Module Guides (`pkg.go.dev`):** [ap2/README.md](ap2/README.md) · [ucp/README.md](ucp/README.md) · [otel/README.md](otel/README.md) · [connect/README.md](connect/README.md)
 - **Guides:**
   - [docs/merchant-server-guide.md](docs/merchant-server-guide.md) — Building a Go merchant server step by step
   - [docs/google-ucp-integration.md](docs/google-ucp-integration.md) — Integrating a merchant with Google UCP using the `ucp` CLI (`ucp/cmd/ucp`) and `ucp/google` SDK

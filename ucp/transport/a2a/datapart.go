@@ -750,5 +750,8 @@ func checkoutIDFromTaskID(taskID string) (string, bool) {
 	if !ok || id == "" {
 		return "", false
 	}
+	if err := transport.ValidateResourceID(id); err != nil {
+		return "", false
+	}
 	return id, true
 }

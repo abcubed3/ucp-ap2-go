@@ -17,8 +17,10 @@ Stages:
   wave1-ap2       Tag and push ap2/<version> on the current commit, then poll proxy.golang.org
   wave2a-ucp-pin  Pin ap2@<version> in ucp/go.mod, run GOWORK=off go test ./..., commit on PR branch
   wave2a-ucp-tag  Verify ucp/go.mod pins ap2@<version>, test, tag and push ucp/<version>, poll proxy
-  wave2b-otel-pin Pin ap2@<version> & ucp@<version> in otel/go.mod, run GOWORK=off go test ./..., commit on PR branch
-  wave2b-otel-tag Verify otel/go.mod pins ap2@<version> & ucp@<version>, test, tag and push otel/<version>, poll proxy
+  wave2b-otel-pin    Pin ap2@<version> & ucp@<version> in otel/go.mod, run GOWORK=off go test ./..., commit on PR branch
+  wave2b-otel-tag    Verify otel/go.mod pins ap2@<version> & ucp@<version>, test, tag and push otel/<version>, poll proxy
+  wave2b-connect-pin Pin ap2@<version> & ucp@<version> in connect/go.mod, run GOWORK=off go test ./..., commit on PR branch
+  wave2b-connect-tag Verify connect/go.mod pins ap2@<version> & ucp@<version>, test, tag and push connect/<version>, poll proxy
 
 Options:
   --stage <stage>   Release stage to execute (required)
@@ -217,7 +219,7 @@ assert_module_invariants() {
     echo "ERROR: ap2/go.mod must contain zero require directives" >&2
     exit 1
   fi
-  for mod in ap2 ucp otel; do
+  for mod in ap2 ucp otel connect; do
     if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' "${mod}/go.mod"; then
       echo "ERROR: ${mod}/go.mod must contain zero replace directives" >&2
       exit 1
@@ -225,6 +227,10 @@ assert_module_invariants() {
   done
   if grep -Eq 'go\.opentelemetry\.io/otel/sdk' otel/go.mod; then
     echo "ERROR: otel/go.mod must not depend on go.opentelemetry.io/otel/sdk" >&2
+    exit 1
+  fi
+  if grep -Eq 'go\.opentelemetry\.io/otel/sdk' connect/go.mod; then
+    echo "ERROR: connect/go.mod must not depend on go.opentelemetry.io/otel/sdk" >&2
     exit 1
   fi
 }
@@ -355,7 +361,7 @@ run_preflight() {
   assert_clean_tree
   ./scripts/check-changelog.sh "$VERSION"
 
-  for mod in ap2 ucp otel; do
+  for mod in ap2 ucp otel connect; do
     assert_tag_absent "${mod}/${VERSION}"
   done
 
@@ -373,9 +379,9 @@ run_preflight() {
     cd examples
     GOWORK=off go mod tidy
   )
-  if paths_dirty README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum; then
+  if paths_dirty README.md ap2/README.md ucp/README.md otel/README.md connect/README.md examples/go.mod examples/go.sum; then
     echo "ERROR: READMEs or examples/go.mod were out of sync with ${VERSION}; run './scripts/sync-version.sh ${VERSION}' and commit via PR before releasing." >&2
-    show_paths_status README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum
+    show_paths_status README.md ap2/README.md ucp/README.md otel/README.md connect/README.md examples/go.mod examples/go.sum
     exit 1
   fi
 
@@ -404,7 +410,7 @@ case "$STAGE" in
     )
     ./scripts/check-changelog.sh "$VERSION"
     assert_module_invariants
-    if ! commit_pr_paths "$branch" "chore(release): prepare ${VERSION}" VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum; then
+    if ! commit_pr_paths "$branch" "chore(release): prepare ${VERSION}" VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md connect/README.md examples/go.mod examples/go.sum; then
       echo "No release preparation changes to commit on ${branch}."
     fi
     if [ "$PUSH_BRANCH" -eq 1 ]; then
@@ -498,6 +504,44 @@ case "$STAGE" in
     )
     create_and_push_tag "otel/${VERSION}"
     poll_proxy "otel"
+    ;;
+
+  wave2b-connect-pin)
+    echo "=== Wave 2b (PR): Pinning ap2@${VERSION} and ucp@${VERSION} in connect/go.mod ==="
+    assert_clean_tree
+    poll_proxy "ap2"
+    poll_proxy "ucp"
+    branch="${PR_BRANCH:-release/${VERSION}-wave2b-connect}"
+    prepare_pr_branch "$branch"
+    (
+      cd connect
+      unset GOSUMDB
+      GOWORK=off GOPROXY="${PROXY_URL},direct" go get "${MODULE_ROOT}/ap2@${VERSION}" "${MODULE_ROOT}/ucp@${VERSION}"
+      GOWORK=off GOPROXY="${PROXY_URL},direct" go mod tidy
+      GOWORK=off go test ./...
+    )
+    assert_module_invariants
+    if ! commit_pr_paths "$branch" "chore(connect): pin ap2@${VERSION} and ucp@${VERSION}" connect/go.mod connect/go.sum; then
+      echo "connect/go.mod and connect/go.sum already pin ap2@${VERSION} and ucp@${VERSION}."
+    fi
+    if [ "$PUSH_BRANCH" -eq 1 ]; then
+      push_pr_branch "$branch"
+    fi
+    ;;
+
+  wave2b-connect-tag)
+    echo "=== Wave 2b (Tag): Tagging merged main commit as connect/${VERSION} ==="
+    assert_clean_tree
+    assert_tag_absent "connect/${VERSION}"
+    assert_gomod_pins "connect/go.mod" "${MODULE_ROOT}/ap2" "$VERSION"
+    assert_gomod_pins "connect/go.mod" "${MODULE_ROOT}/ucp" "$VERSION"
+    assert_module_invariants
+    (
+      cd connect
+      GOWORK=off go test ./...
+    )
+    create_and_push_tag "connect/${VERSION}"
+    poll_proxy "connect"
     ;;
 
   *)

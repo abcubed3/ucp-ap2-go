@@ -281,12 +281,16 @@ type profileBuildConfig struct {
 	restEndpoint          string
 	mcpEndpoint           string
 	a2aEndpoint           string
+	connectEndpoint       string
+	grpcEndpoint          string
 	embeddedContinueURL   string
 	embeddedOrigins       []string
 	embeddedConfig        json.RawMessage
 	commonRESTEndpoint    string
 	commonMCPEndpoint     string
 	commonA2AEndpoint     string
+	commonConnectEndpoint string
+	commonGRPCEndpoint    string
 	foodRESTEndpoint      string
 	foodMCPEndpoint       string
 	foodA2AEndpoint       string
@@ -417,6 +421,20 @@ func WithProfileA2AEndpoint(endpoint string) ProfileOption {
 	}
 }
 
+// WithProfileConnectEndpoint declares the ConnectRPC transport endpoint on the built profile.
+func WithProfileConnectEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.connectEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithProfileGRPCEndpoint declares the gRPC transport endpoint on the built profile.
+func WithProfileGRPCEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.grpcEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
 // WithProfileEmbeddedBinding declares the UCP Embedded Checkout Protocol (ECP)
 // transport binding on the built profile with its continue_url, strict
 // allowed_origins list, and optional binding config JSON.
@@ -454,6 +472,24 @@ func WithProfileCommonMCPEndpoint(endpoint string) ProfileOption {
 func WithProfileCommonA2AEndpoint(endpoint string) ProfileOption {
 	return func(c *profileBuildConfig) {
 		c.commonA2AEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithProfileCommonConnectEndpoint declares the ConnectRPC transport endpoint for the
+// dev.ucp.common service on the built profile. When omitted, common
+// capabilities default to the endpoint configured by [WithProfileConnectEndpoint].
+func WithProfileCommonConnectEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.commonConnectEndpoint = strings.TrimSpace(endpoint)
+	}
+}
+
+// WithProfileCommonGRPCEndpoint declares the gRPC transport endpoint for the
+// dev.ucp.common service on the built profile. When omitted, common
+// capabilities default to the endpoint configured by [WithProfileGRPCEndpoint].
+func WithProfileCommonGRPCEndpoint(endpoint string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		c.commonGRPCEndpoint = strings.TrimSpace(endpoint)
 	}
 }
 
@@ -624,6 +660,32 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 			Spec:      "https://ucp.dev/" + ver + "/specification/overview",
 			Transport: string(TransportA2A),
 			Schema:    "https://ucp.dev/" + ver + "/services/shopping/a2a.agent.json",
+			Endpoint:  u.String(),
+		})
+	}
+	if cfg.connectEndpoint != "" {
+		u, err := discovery.ValidateEndpointURLWithOptions(cfg.connectEndpoint, urlOpts)
+		if err != nil {
+			return nil, fmt.Errorf("transport: invalid Connect endpoint %q: %w", discovery.ScrubURLForTelemetry(cfg.connectEndpoint), err)
+		}
+		shoppingBindings = append(shoppingBindings, discovery.ServiceBinding{
+			Version:   ver,
+			Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+			Transport: string(TransportConnect),
+			Schema:    "https://ucp.dev/" + ver + "/services/shopping/connect.proto",
+			Endpoint:  u.String(),
+		})
+	}
+	if cfg.grpcEndpoint != "" {
+		u, err := discovery.ValidateEndpointURLWithOptions(cfg.grpcEndpoint, urlOpts)
+		if err != nil {
+			return nil, fmt.Errorf("transport: invalid gRPC endpoint %q: %w", discovery.ScrubURLForTelemetry(cfg.grpcEndpoint), err)
+		}
+		shoppingBindings = append(shoppingBindings, discovery.ServiceBinding{
+			Version:   ver,
+			Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+			Transport: string(TransportGRPC),
+			Schema:    "https://ucp.dev/" + ver + "/services/shopping/grpc.proto",
 			Endpoint:  u.String(),
 		})
 	}
@@ -808,13 +870,13 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 		}
 	}
 
-	if hasCommonServiceCapability(caps) || cfg.commonRESTEndpoint != "" || cfg.commonMCPEndpoint != "" || cfg.commonA2AEndpoint != "" {
+	if hasCommonServiceCapability(caps) || cfg.commonRESTEndpoint != "" || cfg.commonMCPEndpoint != "" || cfg.commonA2AEndpoint != "" || cfg.commonConnectEndpoint != "" || cfg.commonGRPCEndpoint != "" {
 		var commonBindings []discovery.ServiceBinding
 		commonREST := cmp.Or(cfg.commonRESTEndpoint, cfg.restEndpoint)
 		if commonREST != "" {
 			u, err := discovery.ValidateEndpointURLWithOptions(commonREST, urlOpts)
 			if err != nil {
-				return nil, fmt.Errorf("transport: invalid common REST endpoint %q: %w", commonREST, err)
+				return nil, fmt.Errorf("transport: invalid common REST endpoint %q: %w", discovery.ScrubURLForTelemetry(commonREST), err)
 			}
 			commonBindings = append(commonBindings, discovery.ServiceBinding{
 				Version:   ver,
@@ -828,7 +890,7 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 		if commonMCP != "" {
 			u, err := discovery.ValidateEndpointURLWithOptions(commonMCP, urlOpts)
 			if err != nil {
-				return nil, fmt.Errorf("transport: invalid common MCP endpoint %q: %w", commonMCP, err)
+				return nil, fmt.Errorf("transport: invalid common MCP endpoint %q: %w", discovery.ScrubURLForTelemetry(commonMCP), err)
 			}
 			commonBindings = append(commonBindings, discovery.ServiceBinding{
 				Version:   ver,
@@ -842,13 +904,41 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 		if commonA2A != "" {
 			u, err := discovery.ValidateEndpointURLWithOptions(commonA2A, urlOpts)
 			if err != nil {
-				return nil, fmt.Errorf("transport: invalid common A2A endpoint %q: %w", commonA2A, err)
+				return nil, fmt.Errorf("transport: invalid common A2A endpoint %q: %w", discovery.ScrubURLForTelemetry(commonA2A), err)
 			}
 			commonBindings = append(commonBindings, discovery.ServiceBinding{
 				Version:   ver,
 				Spec:      "https://ucp.dev/" + ver + "/specification/overview",
 				Transport: string(TransportA2A),
 				Schema:    "https://ucp.dev/" + ver + "/services/common/a2a.agent.json",
+				Endpoint:  u.String(),
+			})
+		}
+		commonConnect := cmp.Or(cfg.commonConnectEndpoint, cfg.connectEndpoint)
+		if commonConnect != "" {
+			u, err := discovery.ValidateEndpointURLWithOptions(commonConnect, urlOpts)
+			if err != nil {
+				return nil, fmt.Errorf("transport: invalid common Connect endpoint %q: %w", discovery.ScrubURLForTelemetry(commonConnect), err)
+			}
+			commonBindings = append(commonBindings, discovery.ServiceBinding{
+				Version:   ver,
+				Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+				Transport: string(TransportConnect),
+				Schema:    "https://ucp.dev/" + ver + "/services/common/connect.proto",
+				Endpoint:  u.String(),
+			})
+		}
+		commonGRPC := cmp.Or(cfg.commonGRPCEndpoint, cfg.grpcEndpoint)
+		if commonGRPC != "" {
+			u, err := discovery.ValidateEndpointURLWithOptions(commonGRPC, urlOpts)
+			if err != nil {
+				return nil, fmt.Errorf("transport: invalid common gRPC endpoint %q: %w", discovery.ScrubURLForTelemetry(commonGRPC), err)
+			}
+			commonBindings = append(commonBindings, discovery.ServiceBinding{
+				Version:   ver,
+				Spec:      "https://ucp.dev/" + ver + "/specification/overview",
+				Transport: string(TransportGRPC),
+				Schema:    "https://ucp.dev/" + ver + "/services/common/grpc.proto",
 				Endpoint:  u.String(),
 			})
 		}

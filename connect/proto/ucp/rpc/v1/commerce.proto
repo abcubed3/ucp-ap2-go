@@ -1,0 +1,78 @@
+syntax = "proto3";
+
+package ucp.rpc.v1;
+
+option go_package = "github.com/abcubed3/ucp-ap2-go/connect/gen/ucprpcv1;ucprpcv1";
+
+// RecoverableError carries a PII-sanitized UCP recoverable decline payload.
+message RecoverableError {
+  string code = 1;
+  string severity = 2;
+  string message = 3;
+  string path = 4;
+  bool retryable = 5;
+  string continue_url = 6;
+  bytes raw_json = 7;
+}
+
+// OperationRequest carries a raw-JSON UCP operation envelope over Connect/gRPC.
+message OperationRequest {
+  string operation = 1;
+  string resource_id = 2;
+  string spec_version = 3;
+  bytes raw_json = 4;
+  string idempotency_key = 5;
+  string agent_profile_url = 6;
+  string agent_version = 7;
+}
+
+// OperationResponse returns a raw-JSON UCP response or recoverable decline.
+message OperationResponse {
+  int32 status_code = 1;
+  bytes raw_json = 2;
+  RecoverableError recoverable_error = 3;
+  map<string, string> headers = 4;
+}
+
+// StreamItem emits a single raw-JSON page or item for streaming catalog and
+// location searches.
+message StreamItem {
+  bytes raw_json = 1;
+  string next_cursor = 2;
+  bool has_more = 3;
+  RecoverableError recoverable_error = 4;
+}
+
+// UCPService exposes Universal Commerce Protocol (UCP 2026-08-25) operations
+// over Connect and gRPC backed by EnvelopeEngine.
+service UCPService {
+  rpc Invoke(OperationRequest) returns (OperationResponse);
+
+  rpc SearchCatalog(OperationRequest) returns (OperationResponse);
+  rpc SearchCatalogStream(OperationRequest) returns (stream StreamItem);
+  rpc LookupCatalog(OperationRequest) returns (OperationResponse);
+  rpc GetProduct(OperationRequest) returns (OperationResponse);
+  rpc LookupCatalogItem(OperationRequest) returns (OperationResponse);
+
+  rpc SearchLocations(OperationRequest) returns (OperationResponse);
+  rpc SearchLocationsStream(OperationRequest) returns (stream StreamItem);
+  rpc LookupLocation(OperationRequest) returns (OperationResponse);
+  rpc LookupLocations(OperationRequest) returns (OperationResponse);
+
+  rpc Ask(OperationRequest) returns (OperationResponse);
+
+  rpc CreateCart(OperationRequest) returns (OperationResponse);
+  rpc GetCart(OperationRequest) returns (OperationResponse);
+  rpc UpdateCart(OperationRequest) returns (OperationResponse);
+  rpc CancelCart(OperationRequest) returns (OperationResponse);
+
+  rpc CreateCheckout(OperationRequest) returns (OperationResponse);
+  rpc GetCheckout(OperationRequest) returns (OperationResponse);
+  rpc UpdateCheckout(OperationRequest) returns (OperationResponse);
+  rpc CompleteCheckout(OperationRequest) returns (OperationResponse);
+  rpc CancelCheckout(OperationRequest) returns (OperationResponse);
+
+  rpc GetOrder(OperationRequest) returns (OperationResponse);
+  rpc UpdateOrder(OperationRequest) returns (OperationResponse);
+  rpc CancelOrder(OperationRequest) returns (OperationResponse);
+}

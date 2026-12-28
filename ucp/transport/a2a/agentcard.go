@@ -80,6 +80,8 @@ type AgentCardOptions struct {
 	Name                  string
 	Description           string
 	Endpoint              string
+	GRPCEndpoint          string
+	EnableStreaming       bool
 	Version               string
 	UCPVersion            string
 	ExtensionURI          string
@@ -223,6 +225,48 @@ func (c *AgentCard) ResolveEndpoint(opts discovery.URLValidationOptions) (string
 	return u.String(), nil
 }
 
+// SupportsProtocolBinding reports whether c advertises a supported interface
+// matching binding (case-insensitive) with a non-empty URL.
+func (c *AgentCard) SupportsProtocolBinding(binding string) bool {
+	if c == nil {
+		return false
+	}
+	target := strings.TrimSpace(binding)
+	if target == "" {
+		return false
+	}
+	for _, iface := range c.SupportedInterfaces {
+		if iface.URL != "" && strings.EqualFold(strings.TrimSpace(iface.ProtocolBinding), target) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveEndpointForBinding selects and validates the endpoint URL for the first
+// entry in c's supportedInterfaces matching binding (case-insensitive).
+// Returns ("", false, nil) when no matching interface is present.
+func (c *AgentCard) ResolveEndpointForBinding(binding string, opts discovery.URLValidationOptions) (string, bool, error) {
+	if c == nil {
+		return "", false, fmt.Errorf("%w: nil agent card", ErrInvalidAgentCard)
+	}
+	target := strings.TrimSpace(binding)
+	if target == "" {
+		return "", false, nil
+	}
+	for _, iface := range c.SupportedInterfaces {
+		if iface.URL == "" || !strings.EqualFold(strings.TrimSpace(iface.ProtocolBinding), target) {
+			continue
+		}
+		u, err := discovery.ValidateEndpointURLWithOptions(iface.URL, opts)
+		if err != nil {
+			return "", true, fmt.Errorf("%w: invalid %s endpoint %q: %w", ErrInvalidAgentCard, target, discovery.ScrubURLForTelemetry(iface.URL), err)
+		}
+		return u.String(), true, nil
+	}
+	return "", false, nil
+}
+
 // AllExtensions returns extensions declared in both capabilities.extensions and
 // top-level extensions, deduplicated by URI in declaration order.
 func (c *AgentCard) AllExtensions() []AgentExtension {
@@ -313,7 +357,7 @@ func BuildAgentCard(profile *schema.Profile, opts AgentCardOptions) (*AgentCard,
 	}
 	u, err := discovery.ValidateEndpointURLWithOptions(endpoint, urlOpts)
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid endpoint %q: %w", ErrInvalidAgentCard, endpoint, err)
+		return nil, fmt.Errorf("%w: invalid endpoint %q: %w", ErrInvalidAgentCard, discovery.ScrubURLForTelemetry(endpoint), err)
 	}
 	endpoint = u.String()
 
@@ -360,6 +404,27 @@ func BuildAgentCard(profile *schema.Profile, opts AgentCardOptions) (*AgentCard,
 		})
 	}
 
+	supportedInterfaces := []AgentInterface{
+		{
+			URL:             endpoint,
+			ProtocolBinding: ProtocolBindingJSONRPC,
+			ProtocolVersion: ProtocolVersion,
+		},
+	}
+	hasGRPC := false
+	if grpcEndpoint := strings.TrimSpace(opts.GRPCEndpoint); grpcEndpoint != "" {
+		grpcU, err := discovery.ValidateEndpointURLWithOptions(grpcEndpoint, urlOpts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid grpc endpoint %q: %w", ErrInvalidAgentCard, discovery.ScrubURLForTelemetry(grpcEndpoint), err)
+		}
+		supportedInterfaces = append(supportedInterfaces, AgentInterface{
+			URL:             grpcU.String(),
+			ProtocolBinding: ProtocolBindingGRPC,
+			ProtocolVersion: ProtocolVersion,
+		})
+		hasGRPC = true
+	}
+
 	card := &AgentCard{
 		Name:            cmp.Or(strings.TrimSpace(opts.Name), "UCP Merchant Agent"),
 		Description:     cmp.Or(strings.TrimSpace(opts.Description), "Business agent supporting Universal Commerce Protocol (UCP)"),
@@ -370,14 +435,9 @@ func BuildAgentCard(profile *schema.Profile, opts AgentCardOptions) (*AgentCard,
 		DocumentationURL: func() string {
 			return strings.TrimSpace(opts.DocumentationURL)
 		}(),
-		SupportedInterfaces: []AgentInterface{
-			{
-				URL:             endpoint,
-				ProtocolBinding: "JSONRPC",
-				ProtocolVersion: ProtocolVersion,
-			},
-		},
+		SupportedInterfaces: supportedInterfaces,
 		Capabilities: AgentCapabilities{
+			Streaming:  opts.EnableStreaming || hasGRPC,
 			Extensions: exts,
 		},
 		DefaultInputModes:  []string{"application/json"},

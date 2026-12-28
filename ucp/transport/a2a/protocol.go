@@ -20,6 +20,10 @@ import (
 const (
 	// ProtocolVersion is the target A2A protocol version advertised on Agent Cards.
 	ProtocolVersion = "1.0"
+	// ProtocolBindingJSONRPC identifies the A2A JSON-RPC 2.0 protocol binding.
+	ProtocolBindingJSONRPC = "JSONRPC"
+	// ProtocolBindingGRPC identifies the A2A gRPC / Connect protocol binding.
+	ProtocolBindingGRPC = "GRPC"
 	// JSONRPCVersion is the JSON-RPC envelope version.
 	JSONRPCVersion = "2.0"
 
@@ -126,6 +130,8 @@ var (
 	ErrMissingExtension = errors.New("a2a: missing UCP extension URI")
 	// ErrTaskNotFound indicates the requested A2A task does not exist.
 	ErrTaskNotFound = errors.New("a2a: task not found")
+	// ErrTaskNotCancelable indicates the requested A2A task cannot be canceled.
+	ErrTaskNotCancelable = errors.New("a2a: task not cancelable")
 )
 
 // ExtensionURIForVersion returns the canonical UCP A2A extension URI for version

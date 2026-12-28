@@ -51,6 +51,7 @@ type RequestMeta struct {
 	AgentVersion       string
 	IdempotencyKey     string
 	BearerToken        string
+	VerifiedIdentity   *identity.LinkedIdentity
 	RawRequest         json.RawMessage
 	Headers            http.Header
 }
@@ -109,6 +110,7 @@ type wrapperConfig struct {
 	requireIdentityOps       map[string]bool
 	operationScopes          map[string][]string
 	strictCapabilityMatching bool
+	trustForwardedIdentity   bool
 }
 
 func defaultWrapperConfig() wrapperConfig {
@@ -404,6 +406,15 @@ func WithStrictCapabilityMatching(strict bool) WrapperOption {
 	return func(c *wrapperConfig) { c.strictCapabilityMatching = strict }
 }
 
+// WithTrustForwardedIdentity controls whether [EnvelopeEngine] accepts a
+// pre-verified [*identity.LinkedIdentity] supplied via
+// [RequestMeta.VerifiedIdentity] or [identity.FromContext] when no Bearer token
+// is present. Defaults to false (fail closed). Enable only behind a trusted
+// gateway or authenticated internal mesh.
+func WithTrustForwardedIdentity(trust bool) WrapperOption {
+	return func(c *wrapperConfig) { c.trustForwardedIdentity = trust }
+}
+
 // ServiceWrapper adapts typed [Handlers] / [MerchantService] implementations or
 // raw [EnvelopeHandler] backends onto [EnvelopeEngine].
 type ServiceWrapper struct {
@@ -652,10 +663,10 @@ func (w *ServiceWrapper) ResolveAgentProfileWithVersion(ctx context.Context, met
 // wrapper's configured discovery fetcher (for key rotation on unrecognized kid).
 // Returns (nil, false, nil) when no fetcher is configured.
 func (w *ServiceWrapper) RefreshAgentProfile(ctx context.Context, agentURL string) (*discovery.Profile, bool, error) {
-	if w == nil || w.engine == nil || w.engine.cfg.fetcher == nil || strings.TrimSpace(agentURL) == "" {
+	if w == nil || w.engine == nil {
 		return nil, false, nil
 	}
-	return w.engine.cfg.fetcher.RefreshProfileURL(ctx, agentURL)
+	return w.engine.RefreshAgentProfile(ctx, agentURL)
 }
 
 // SearchCatalog wraps [CatalogService.SearchCatalog].

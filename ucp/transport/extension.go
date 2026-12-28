@@ -43,6 +43,10 @@ const (
 	TransportMCP TransportKind = "mcp"
 	// TransportA2A identifies the Agent2Agent (A2A) transport binding.
 	TransportA2A TransportKind = "a2a"
+	// TransportConnect identifies the UCP ConnectRPC transport binding.
+	TransportConnect TransportKind = "connect"
+	// TransportGRPC identifies the UCP gRPC transport binding.
+	TransportGRPC TransportKind = "grpc"
 	// TransportEmbedded identifies the Embedded Checkout WebView/iframe handoff binding.
 	TransportEmbedded TransportKind = "embedded"
 )
@@ -469,7 +473,7 @@ func DiscoverServiceBindingsWithOptions(profile *discovery.Profile, serviceName 
 		b := &rawBindings[i]
 		kind := TransportKind(b.Transport)
 		switch kind {
-		case TransportREST, TransportMCP, TransportA2A, TransportEmbedded:
+		case TransportREST, TransportMCP, TransportA2A, TransportConnect, TransportGRPC, TransportEmbedded:
 		default:
 			return nil, fmt.Errorf("%w: service %q has unsupported transport %q", ErrUnsupportedTransport, svcName, b.Transport)
 		}
@@ -550,13 +554,13 @@ func DiscoverLodgingServiceBindingsWithOptions(profile *discovery.Profile, opts 
 }
 
 // SupportedTransports lists the transport kinds declared on profile for service
-// in deterministic priority order (rest, mcp, a2a, embedded).
+// in deterministic priority order (rest, mcp, a2a, connect, grpc, embedded).
 func SupportedTransports(profile *discovery.Profile, service string) []TransportKind {
 	bindings, err := DiscoverServiceBindings(profile, service)
 	if err != nil {
 		return nil
 	}
-	order := []TransportKind{TransportREST, TransportMCP, TransportA2A, TransportEmbedded}
+	order := []TransportKind{TransportREST, TransportMCP, TransportA2A, TransportConnect, TransportGRPC, TransportEmbedded}
 	var out []TransportKind
 	for _, kind := range order {
 		if _, ok := bindings[kind]; ok {
@@ -591,11 +595,18 @@ func (r *TransportRegistry) ResolveAdapter(kind TransportKind, service string) (
 // Bind resolves a generic registered [TransportAdapter] for kind against the
 // service binding discovered in profile.
 func (r *TransportRegistry) Bind(ctx context.Context, kind TransportKind, profile *discovery.Profile, service string) (CommerceClient, *schema.ServiceBinding, error) {
+	return r.BindWithOptions(ctx, kind, profile, service, discovery.URLValidationOptions{})
+}
+
+// BindWithOptions resolves a generic registered [TransportAdapter] for kind
+// against the service binding discovered in profile using opts for endpoint
+// validation.
+func (r *TransportRegistry) BindWithOptions(ctx context.Context, kind TransportKind, profile *discovery.Profile, service string, opts discovery.URLValidationOptions) (CommerceClient, *schema.ServiceBinding, error) {
 	svc := service
 	if svc == "" {
 		svc = DefaultShoppingService
 	}
-	bindings, err := DiscoverServiceBindings(profile, svc)
+	bindings, err := DiscoverServiceBindingsWithOptions(profile, svc, opts)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -772,7 +783,14 @@ func defaultEmbeddedHandoff(profile *discovery.Profile, binding *schema.ServiceB
 }
 
 func validateBindingWithOptions(service string, kind TransportKind, b *schema.ServiceBinding, opts discovery.URLValidationOptions) error {
-	if err := b.Validate(); err != nil {
+	if b == nil {
+		return fmt.Errorf("service %q (%s): nil binding", service, kind)
+	}
+	cp := *b
+	if cp.Transport == string(TransportConnect) || cp.Transport == string(TransportGRPC) {
+		cp.Transport = string(TransportREST)
+	}
+	if err := cp.Validate(); err != nil {
 		return fmt.Errorf("service %q (%s): %w", service, kind, err)
 	}
 	if b.Spec != "" {

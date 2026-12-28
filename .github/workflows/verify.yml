@@ -21,12 +21,21 @@ jobs:
         with:
           go-version-file: go.work
 
-      - name: Install pinned golangci-lint v2, govulncheck, and gorelease
+      - name: Install pinned golangci-lint v2, govulncheck, gorelease, protoc, and protoc-gen-go
         run: |
           set -euo pipefail
           go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           go install golang.org/x/exp/cmd/gorelease@v0.0.0-20261221221335-b60be12c2001
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
+          PROTOC_VER="27.1"
+          PROTOC_ZIP="protoc-${PROTOC_VER}-linux-x86_64.zip"
+          PROTOC_SHA256="8970e3d8bbd67d53768fe8c2e3971bdd71e51cfe2001ca06dacad17258a7dae3"
+          curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VER}/${PROTOC_ZIP}" -o "/tmp/${PROTOC_ZIP}"
+          echo "${PROTOC_SHA256}  /tmp/${PROTOC_ZIP}" | sha256sum -c -
+          unzip -q -o "/tmp/${PROTOC_ZIP}" -d /usr/local bin/protoc 'include/*'
+          rm -f "/tmp/${PROTOC_ZIP}"
+          protoc --version
 
       - name: Verify ucp schema codegen
         run: |
@@ -39,16 +48,27 @@ jobs:
           fi
           go test -run TestGenerateIdempotent ./ucp/schema
 
+      - name: Verify connect protobuf codegen
+        run: |
+          set -euo pipefail
+          (cd connect && GOWORK=off go generate ./gen/... && git diff --exit-code -- gen)
+          if [ -n "$(git status --porcelain -- connect/gen)" ]; then
+            echo "ERROR: connect protobuf codegen produced untracked or modified files" >&2
+            git status --short -- connect/gen >&2
+            exit 1
+          fi
+          go test ./connect/...
+
       - name: Run workspace race tests
         run: |
           set -euo pipefail
-          go test -race ./ap2/... ./ucp/... ./otel/... ./examples/...
+          go test -race ./ap2/... ./ucp/... ./otel/... ./connect/... ./examples/...
 
       - name: Lint and vulnerability-check all modules
         run: |
           set -euo pipefail
           ROOT_DIR="$PWD"
-          for mod in ./ap2 ./ucp ./otel ./examples; do
+          for mod in ./ap2 ./ucp ./otel ./connect ./examples; do
             echo "=== Linting and scanning $mod ==="
             (
               cd "$ROOT_DIR/$mod"
@@ -64,6 +84,9 @@ jobs:
           (cd ap2 && go test -run=^$ -fuzz=^FuzzParseVDC$ -fuzztime=15s ./vdc)
           (cd ap2 && go test -run=^$ -fuzz=^FuzzVerifyChain$ -fuzztime=15s ./verify)
           (cd ucp && go test -run=^$ -fuzz=^FuzzVerifyHTTPSignature$ -fuzztime=15s ./signing)
+          (cd connect && go test -run=^$ -fuzz=^FuzzErrorRoundTrip$ -fuzztime=15s .)
+          (cd connect && go test -run=^$ -fuzz=^FuzzProtoToPart$ -fuzztime=15s ./a2agrpc)
+          (cd connect && go test -run=^$ -fuzz=^FuzzRecoverableAndStreamPage$ -fuzztime=15s ./ucprpc)
 
       - name: Verify docs, GoDoc examples, and standalone examples (GOWORK=off)
         run: |

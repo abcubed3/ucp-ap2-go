@@ -119,6 +119,16 @@ func (e *EnvelopeEngine) ResolveAgentProfileWithVersion(ctx context.Context, met
 	return e.resolveAgentProfile(ctx, meta)
 }
 
+// RefreshAgentProfile forces a cooldown-bounded refresh of agentURL using the
+// engine's configured discovery fetcher (for key rotation on unrecognized kid).
+// Returns (nil, false, nil) when no fetcher is configured.
+func (e *EnvelopeEngine) RefreshAgentProfile(ctx context.Context, agentURL string) (*discovery.Profile, bool, error) {
+	if e == nil || e.cfg.fetcher == nil || strings.TrimSpace(agentURL) == "" {
+		return nil, false, nil
+	}
+	return e.cfg.fetcher.RefreshProfileURL(ctx, agentURL)
+}
+
 // HandleEnvelope enforces UCP protocol checks, executes the underlying
 // [EnvelopeHandler], and applies post-processing to raw JSON responses.
 func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvelope) (*RawCallResult, error) {
@@ -484,7 +494,7 @@ func (e *EnvelopeEngine) isIdentityRequired(op string) bool {
 
 func (e *EnvelopeEngine) verifyLinkedIdentity(ctx context.Context, op string, meta RequestMeta) (*identity.LinkedIdentity, string, error) {
 	required := e.isIdentityRequired(op)
-	if e.cfg.tokenVerifier == nil && !required {
+	if e.cfg.tokenVerifier == nil && !required && !e.cfg.trustForwardedIdentity {
 		return nil, "", nil
 	}
 
@@ -501,6 +511,28 @@ func (e *EnvelopeEngine) verifyLinkedIdentity(ctx context.Context, op string, me
 		if ctxTok := identity.BearerTokenFromContext(ctx); ctxTok != "" {
 			token = ctxTok
 			present = true
+		}
+	}
+
+	if !present && e.cfg.trustForwardedIdentity {
+		linked := meta.VerifiedIdentity
+		if linked == nil {
+			if ctxID, ok := identity.FromContext(ctx); ok {
+				linked = ctxID
+			}
+		}
+		if linked != nil {
+			if linked.IsExpired(e.cfg.clock()) {
+				return nil, telemetry.AuthOutcomeExpiredToken, fmt.Errorf("%w: access token expired", identity.ErrInvalidToken)
+			}
+			var customScopes []string
+			if len(e.cfg.operationScopes) > 0 {
+				customScopes = e.cfg.operationScopes[op]
+			}
+			if err := identity.CheckOperationScopes(linked, op, customScopes...); err != nil {
+				return nil, telemetry.AuthOutcomeInsufficientScope, err
+			}
+			return linked.Clone(), telemetry.AuthOutcomeAuthenticated, nil
 		}
 	}
 

@@ -80,6 +80,48 @@ func VerifyProfileAuthorities(p *Profile) error {
 	return VerifyProfileAuthoritiesWithOptions(p, URLValidationOptions{})
 }
 
+func isExtendedServiceTransport(t string) bool {
+	return t == "connect" || t == "grpc"
+}
+
+func hasExtendedServiceTransport(p *Profile) bool {
+	if p == nil {
+		return false
+	}
+	for _, bindings := range p.UCP.Services {
+		for i := range bindings {
+			if isExtendedServiceTransport(bindings[i].Transport) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// validateProfileAllowingExtendedTransports delegates to p.Validate() while
+// allowing SDK-extended "connect" and "grpc" service binding transports without
+// modifying the pinned official UCP 2026-08-25 schema enums.
+func validateProfileAllowingExtendedTransports(p *Profile) error {
+	if !hasExtendedServiceTransport(p) {
+		return p.Validate()
+	}
+	cp := *p
+	if p.UCP.Services != nil {
+		services := make(map[string][]ServiceBinding, len(p.UCP.Services))
+		for svcName, bindings := range p.UCP.Services {
+			cloned := slices.Clone(bindings)
+			for i := range cloned {
+				if isExtendedServiceTransport(cloned[i].Transport) {
+					cloned[i].Transport = "rest"
+				}
+			}
+			services[svcName] = cloned
+		}
+		cp.UCP.Services = services
+	}
+	return cp.Validate()
+}
+
 // VerifyProfileAuthoritiesWithOptions verifies all service bindings, endpoint URLs,
 // and capability/extension authority declarations on p. Service endpoint and
 // continue_url values honor opts, while spec and schema authority URLs remain HTTPS-only.
@@ -87,7 +129,7 @@ func VerifyProfileAuthoritiesWithOptions(p *Profile, opts URLValidationOptions) 
 	if p == nil {
 		return errors.New("discovery: nil profile")
 	}
-	if err := p.Validate(); err != nil {
+	if err := validateProfileAllowingExtendedTransports(p); err != nil {
 		return err
 	}
 

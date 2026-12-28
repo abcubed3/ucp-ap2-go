@@ -10,6 +10,7 @@ Synchronizes published module version references across:
   - ap2/README.md
   - ucp/README.md
   - otel/README.md
+  - connect/README.md
   - examples/go.mod
 
 Arguments:
@@ -70,6 +71,16 @@ rewrite_file "README.md" '
   gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ap2@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ap2@" ver)
   gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ucp@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ucp@" ver)
   gsub(/github\.com\/abcubed3\/ucp-ap2-go\/otel@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/otel@" ver)
+  gsub(/github\.com\/abcubed3\/ucp-ap2-go\/connect@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/connect@" ver)
+  print
+}
+'
+
+rewrite_file "connect/README.md" '
+{
+  gsub(/github\.com\/abcubed3\/ucp-ap2-go\/connect@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/connect@" ver)
+  gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ap2 v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ap2 " ver)
+  gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ucp v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ucp " ver)
   print
 }
 '
@@ -104,6 +115,7 @@ rewrite_file "examples/go.mod" '
     gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ap2 v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ap2 " ver)
     gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ucp v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ucp " ver)
     gsub(/github\.com\/abcubed3\/ucp-ap2-go\/otel v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/otel " ver)
+    gsub(/github\.com\/abcubed3\/ucp-ap2-go\/connect v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/connect " ver)
   }
   print
 }

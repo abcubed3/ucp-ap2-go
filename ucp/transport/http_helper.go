@@ -965,6 +965,31 @@ func VerifiedAgentFromContext(ctx context.Context) (agentURL string, profile *di
 	return info.agentURL, info.profile, info.keyID, info.reqVersion, true
 }
 
+type verifyResultContextKey struct{}
+
+// ContextWithVerifyResult attaches a cryptographic RFC 9421 [*signing.VerifyResult]
+// to ctx so downstream transports (such as A2A task owner isolation) retain the
+// full verification result even when keys are resolved without a UCP-Agent profile.
+func ContextWithVerifyResult(ctx context.Context, res *signing.VerifyResult) context.Context {
+	if res == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, verifyResultContextKey{}, res)
+}
+
+// VerifyResultFromContext extracts a [*signing.VerifyResult] stored by
+// [ContextWithVerifyResult], or nil if absent.
+func VerifyResultFromContext(ctx context.Context) *signing.VerifyResult {
+	if ctx == nil {
+		return nil
+	}
+	res, _ := ctx.Value(verifyResultContextKey{}).(*signing.VerifyResult)
+	return res
+}
+
 // VerifyInboundHTTPRequest verifies an inbound HTTP request's RFC 9421 signature
 // when verifyOpts is configured, resolving keys from agentProf if no
 // explicit Resolver or PublicKey is set.

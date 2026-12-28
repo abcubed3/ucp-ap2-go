@@ -878,6 +878,11 @@ func (f *Fetcher) fetchNetwork(ctx context.Context, cacheKey, staleETag string, 
 	if valVersion == "" {
 		valVersion = profile.UCP.Version
 	}
+	if hasExtendedServiceTransport(&profile) {
+		if rewritten, ok := rewriteExtendedTransportsForSchemaValidation(validateBody); ok {
+			validateBody = rewritten
+		}
+	}
 	if err := reg.ValidateWirePayload(valVersion, "profile", validateBody); err != nil {
 		return nil, resp.StatusCode, false, fmt.Errorf("discovery: validating profile schema: %w", err)
 	}
@@ -898,6 +903,91 @@ func (f *Fetcher) fetchNetwork(ctx context.Context, cacheKey, staleETag string, 
 	}
 
 	return &profile, resp.StatusCode, false, nil
+}
+
+// rewriteExtendedTransportsForSchemaValidation rewrites exact JSON string
+// "connect" or "grpc" values of ucp.services.<svc>[i].transport to "rest" on a
+// copy of body so Draft 2020-12 schema validation still enforces all other
+// constraints (including additionalProperties: false).
+func rewriteExtendedTransportsForSchemaValidation(body []byte) ([]byte, bool) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(body, &root); err != nil {
+		return nil, false
+	}
+	rawUCP, ok := root["ucp"]
+	if !ok {
+		return nil, false
+	}
+	var ucpObj map[string]json.RawMessage
+	if err := json.Unmarshal(rawUCP, &ucpObj); err != nil {
+		return nil, false
+	}
+	rawServices, ok := ucpObj["services"]
+	if !ok {
+		return nil, false
+	}
+	var services map[string]json.RawMessage
+	if err := json.Unmarshal(rawServices, &services); err != nil {
+		return nil, false
+	}
+	changed := false
+	for svcName, rawBindings := range services {
+		var bindings []json.RawMessage
+		if err := json.Unmarshal(rawBindings, &bindings); err != nil {
+			continue
+		}
+		svcChanged := false
+		for i, rawBinding := range bindings {
+			var b map[string]json.RawMessage
+			if err := json.Unmarshal(rawBinding, &b); err != nil {
+				continue
+			}
+			rawTransport, hasTransport := b["transport"]
+			if !hasTransport {
+				continue
+			}
+			var transportVal string
+			if err := json.Unmarshal(rawTransport, &transportVal); err != nil {
+				continue
+			}
+			if !isExtendedServiceTransport(transportVal) {
+				continue
+			}
+			b["transport"] = json.RawMessage(`"rest"`)
+			updatedBinding, err := json.Marshal(b)
+			if err != nil {
+				return nil, false
+			}
+			bindings[i] = updatedBinding
+			svcChanged = true
+		}
+		if svcChanged {
+			updatedBindings, err := json.Marshal(bindings)
+			if err != nil {
+				return nil, false
+			}
+			services[svcName] = updatedBindings
+			changed = true
+		}
+	}
+	if !changed {
+		return nil, false
+	}
+	updatedServices, err := json.Marshal(services)
+	if err != nil {
+		return nil, false
+	}
+	ucpObj["services"] = updatedServices
+	updatedUCP, err := json.Marshal(ucpObj)
+	if err != nil {
+		return nil, false
+	}
+	root["ucp"] = updatedUCP
+	out, err := json.Marshal(root)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
 }
 
 func (f *Fetcher) resolveTTL(cc cacheDirectives) time.Duration {

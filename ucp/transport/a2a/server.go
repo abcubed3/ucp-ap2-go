@@ -221,9 +221,13 @@ type Server struct {
 	agentCardHandler       http.Handler
 	taskStore              TaskStore
 	taskTTL                time.Duration
+	configErr              error
 }
 
 // NewServer constructs an A2A JSON-RPC [http.Handler] wrapping engine directly.
+// Supplying wrapper options (such as [WithTokenVerifier] or
+// [WithRequireLinkedIdentity]) fails closed because those options must be
+// configured on the underlying [transport.EnvelopeEngine].
 func NewServer(engine *transport.EnvelopeEngine, opts ...ServerOption) http.Handler {
 	var cfg serverConfig
 	for _, opt := range opts {
@@ -231,7 +235,11 @@ func NewServer(engine *transport.EnvelopeEngine, opts ...ServerOption) http.Hand
 			opt(&cfg)
 		}
 	}
-	return newServer(engine, cfg)
+	srv := newServer(engine, cfg)
+	if len(cfg.wrapperOpts) > 0 {
+		srv.configErr = errors.New("a2a: wrapper options cannot be applied to an existing EnvelopeEngine; configure them on transport.NewEnvelopeEngine")
+	}
+	return srv
 }
 
 // NewHandler constructs a UCP 2026-08-25 A2A [http.Handler] backed by svc.
@@ -263,6 +271,9 @@ func NewHandlerFromHandlers(h transport.Handlers, opts ...ServerOption) http.Han
 // NewHandlerFromWrapper constructs a UCP 2026-08-25 A2A [http.Handler] sharing
 // an existing [*transport.ServiceWrapper] (allowing REST, MCP, and A2A handlers
 // to share AP2 session locks and idempotency state).
+// Supplying wrapper options (such as [WithTokenVerifier] or
+// [WithRequireLinkedIdentity]) fails closed because those options must be
+// configured on the underlying [*transport.ServiceWrapper].
 func NewHandlerFromWrapper(wrapper *transport.ServiceWrapper, opts ...ServerOption) http.Handler {
 	var cfg serverConfig
 	for _, opt := range opts {
@@ -270,7 +281,11 @@ func NewHandlerFromWrapper(wrapper *transport.ServiceWrapper, opts ...ServerOpti
 			opt(&cfg)
 		}
 	}
-	return newHandlerFromWrapper(wrapper, cfg)
+	srv := newHandlerFromWrapper(wrapper, cfg)
+	if len(cfg.wrapperOpts) > 0 {
+		srv.configErr = errors.New("a2a: wrapper options cannot be applied to an existing ServiceWrapper; configure them on transport.NewServiceWrapper")
+	}
+	return srv
 }
 
 func newHandlerFromWrapper(wrapper *transport.ServiceWrapper, cfg serverConfig) *Server {
@@ -339,12 +354,80 @@ func (s *Server) AgentCard() *AgentCard {
 	return s.agentCard.Clone()
 }
 
+// ExtensionURI returns the active UCP A2A extension URI configured on s.
+func (s *Server) ExtensionURI() string {
+	if s == nil {
+		return DefaultExtensionURI
+	}
+	return s.extensionURI
+}
+
+// RequireExtensionHeader reports whether s requires inbound requests to
+// advertise the active UCP extension URI in the X-A2A-Extensions header.
+func (s *Server) RequireExtensionHeader() bool {
+	if s == nil {
+		return false
+	}
+	return s.requireExtensionHeader
+}
+
+// RequireSignatures reports whether s requires RFC 9421 request signature
+// verification on inbound requests.
+func (s *Server) RequireSignatures() bool {
+	if s == nil {
+		return false
+	}
+	return s.requireSignatures || s.verifyOpts != nil
+}
+
+// MaxBodyBytes returns the configured inbound request body limit in bytes.
+func (s *Server) MaxBodyBytes() int64 {
+	if s == nil || s.maxBodyBytes <= 0 {
+		return defaultMaxBodyBytes
+	}
+	return s.maxBodyBytes
+}
+
+// SupportedOperations returns a cloned copy of s's supported operation filter,
+// or nil when all operations are allowed.
+func (s *Server) SupportedOperations() map[string]bool {
+	if s == nil || s.supportedOps == nil {
+		return nil
+	}
+	return maps.Clone(s.supportedOps)
+}
+
+// Engine returns the underlying [*transport.EnvelopeEngine] configured on s.
+func (s *Server) Engine() *transport.EnvelopeEngine {
+	if s == nil {
+		return nil
+	}
+	return s.engine
+}
+
+// VerifyHTTPRequest verifies r using s's RFC 9421 verification configuration
+// and returns the verification result along with a context carrying any
+// resolved verified agent profile.
+func (s *Server) VerifyHTTPRequest(r *http.Request) (*signing.VerifyResult, context.Context, error) {
+	if s == nil {
+		return nil, r.Context(), fmt.Errorf("%w: nil A2A server", transport.ErrInvalidRequest)
+	}
+	if s.configErr != nil {
+		return nil, r.Context(), s.configErr
+	}
+	return s.verifyRequest(r)
+}
+
 // ServeHTTP implements [http.Handler].
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	transport.RequestIDMiddleware(http.HandlerFunc(s.serveHTTP)).ServeHTTP(w, r)
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if s != nil && s.configErr != nil {
+		writeRPCError(w, http.StatusInternalServerError, nil, CodeInternalError, "server misconfiguration", s.extensionURI)
+		return
+	}
 	hook := s.telemetryHook()
 	ctx := telemetry.ExtractHTTP(r.Context(), hook, r.Header)
 	if ctx != r.Context() {
@@ -434,6 +517,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, http.StatusBadRequest, nil, CodeParseError, "failed to read body", s.extensionURI)
 			return
 		}
+		verifyRes = transport.VerifyResultFromContext(r.Context())
 	}
 
 	if int64(len(body)) > s.maxBodyBytes {
@@ -461,36 +545,31 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	owner := taskOwner(r, verifyRes)
-
 	switch req.Method {
 	case MethodMessageSend, MethodTasksSend:
-		s.handleMessageSend(w, r, req, owner)
+		s.handleMessageSend(w, r, req, verifyRes)
 	case MethodTasksGet:
-		s.handleTasksGet(w, r, req, owner)
+		s.handleTasksGet(w, r, req, verifyRes)
 	case MethodTasksCancel:
-		s.handleTasksCancel(w, r, req, owner)
+		s.handleTasksCancel(w, r, req, verifyRes)
 	default:
 		writeRPCError(w, http.StatusOK, req.ID, CodeMethodNotFound, fmt.Sprintf("method not found: %s", req.Method), s.extensionURI)
 	}
 }
 
-func (s *Server) handleMessageSend(w http.ResponseWriter, r *http.Request, req RPCRequest, owner string) {
-	if s.engine == nil {
-		writeRPCError(w, http.StatusOK, req.ID, CodeInternalError, "A2A server has no configured EnvelopeEngine", s.extensionURI)
-		return
+// SendMessage executes an A2A message/send request against s's
+// [*transport.EnvelopeEngine] without JSON-RPC framing. It returns the resulting
+// [*Task], the X-A2A-Extensions response header value, and any error.
+func (s *Server) SendMessage(ctx context.Context, headers http.Header, verifyRes *signing.VerifyResult, params SendMessageParams) (*Task, string, error) {
+	if s == nil || s.engine == nil {
+		return nil, s.ExtensionURI(), errors.New("A2A server has no configured EnvelopeEngine")
 	}
-	var params SendMessageParams
-	if len(bytes.TrimSpace(req.Params)) == 0 {
-		writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, "missing params", s.extensionURI)
-		return
+	if s.configErr != nil {
+		return nil, s.extensionURI, s.configErr
 	}
-	if err := json.Unmarshal(req.Params, &params); err != nil {
-		writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, fmt.Sprintf("invalid params: %v", err), s.extensionURI)
-		return
+	if s.requireExtensionHeader && !headerHasExtension(headers, s.extensionURI) {
+		return nil, s.extensionURI, fmt.Errorf("%w: %s header must include %s", ErrMissingExtension, HeaderA2AExtensions, s.extensionURI)
 	}
-
-	ctx := r.Context()
 	hook := s.telemetryHook()
 	if len(params.Metadata) > 0 {
 		ctx = telemetry.ExtractMeta(ctx, hook, params.Metadata)
@@ -505,19 +584,16 @@ func (s *Server) handleMessageSend(w http.ResponseWriter, r *http.Request, req R
 
 	action, err := decodeInboundMessageAction(params.Message)
 	if err != nil {
-		writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
-		return
+		return nil, s.extensionURI, err
 	}
 
 	if s.supportedOps != nil && !s.supportedOps[action.Operation] {
-		writeRPCError(w, http.StatusOK, req.ID, CodeUnsupportedOperation, fmt.Sprintf("operation %q is not supported by this A2A agent", action.Operation), s.extensionURI)
-		return
+		return nil, s.extensionURI, fmt.Errorf("%w: operation %q is not supported by this A2A agent", transport.ErrUnsupportedCapability, action.Operation)
 	}
 
-	reqMeta, err := buildRequestMeta(r.Header, action)
+	reqMeta, err := buildRequestMeta(headers, action)
 	if err != nil {
-		writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
-		return
+		return nil, s.extensionURI, err
 	}
 	if reqMeta.RequestID == "" {
 		reqMeta.RequestID = transport.RequestIDFromContext(ctx)
@@ -532,16 +608,15 @@ func (s *Server) handleMessageSend(w http.ResponseWriter, r *http.Request, req R
 
 	rawRes, err := s.engine.HandleEnvelope(ctx, env)
 	if err != nil {
-		writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
-		return
+		return nil, s.extensionURI, err
 	}
 
 	task, ap2Attached, entityID, err := s.buildTaskFromResult(action.Operation, action.ResourceID, params.Message, rawRes)
 	if err != nil {
-		writeRPCError(w, http.StatusOK, req.ID, CodeInternalError, err.Error(), s.extensionURI)
-		return
+		return nil, s.extensionURI, err
 	}
 
+	owner := taskOwnerFromContext(ctx, headers, verifyRes)
 	if s.taskStore != nil {
 		now := s.clock()().UTC()
 		if putErr := s.taskStore.Put(ctx, TaskRecord{
@@ -552,8 +627,7 @@ func (s *Server) handleMessageSend(w http.ResponseWriter, r *http.Request, req R
 			UpdatedAt:  now,
 			ExpiresAt:  now.Add(s.taskTTL),
 		}, s.taskTTL); errors.Is(putErr, transport.ErrUnauthorized) {
-			writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(putErr), putErr.Error(), s.extensionURI)
-			return
+			return nil, s.extensionURI, putErr
 		}
 	}
 
@@ -561,98 +635,148 @@ func (s *Server) handleMessageSend(w http.ResponseWriter, r *http.Request, req R
 	if ap2Attached {
 		extHeader = extHeader + ", " + AP2ExtensionURI
 	}
-	writeRPCResult(w, req.ID, task, extHeader)
+	return task, extHeader, nil
 }
 
-func (s *Server) handleTasksGet(w http.ResponseWriter, r *http.Request, req RPCRequest, owner string) {
-	var params TaskQueryParams
-	if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.ID) == "" {
-		writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, "task id is required", s.extensionURI)
-		return
+// GetTask retrieves an A2A task by ID from s's [TaskStore] or via the
+// deterministic stateless get_checkout fallback. It returns the [*Task], the
+// X-A2A-Extensions response header value, and any error.
+func (s *Server) GetTask(ctx context.Context, headers http.Header, verifyRes *signing.VerifyResult, params TaskQueryParams) (*Task, string, error) {
+	if s == nil {
+		return nil, DefaultExtensionURI, fmt.Errorf("%w: nil A2A server", transport.ErrInvalidRequest)
+	}
+	if s.configErr != nil {
+		return nil, s.extensionURI, s.configErr
+	}
+	if s.requireExtensionHeader && !headerHasExtension(headers, s.extensionURI) {
+		return nil, s.extensionURI, fmt.Errorf("%w: %s header must include %s", ErrMissingExtension, HeaderA2AExtensions, s.extensionURI)
 	}
 	taskID := strings.TrimSpace(params.ID)
+	if taskID == "" {
+		return nil, s.extensionURI, fmt.Errorf("%w: task id is required", transport.ErrInvalidRequest)
+	}
+	var (
+		parsedChkID string
+		hasChkPref  bool
+	)
+	if strings.HasPrefix(taskID, checkoutTaskPrefix) {
+		hasChkPref = true
+		parsedChkID = strings.TrimPrefix(taskID, checkoutTaskPrefix)
+		if err := transport.ValidateResourceID(parsedChkID); err != nil {
+			return nil, s.extensionURI, fmt.Errorf("%w: invalid checkout task id: %w", transport.ErrInvalidRequest, err)
+		}
+	}
+	owner := taskOwnerFromContext(ctx, headers, verifyRes)
 
 	if s.taskStore != nil {
-		rec, err := s.taskStore.Get(r.Context(), taskID, owner)
+		rec, err := s.taskStore.Get(ctx, taskID, owner)
 		if err == nil && rec != nil {
 			task := rec.Task
 			if params.HistoryLength > 0 && len(task.History) > params.HistoryLength {
 				task.History = task.History[len(task.History)-params.HistoryLength:]
 			}
-			writeRPCResult(w, req.ID, &task, s.extensionURI)
-			return
+			return &task, s.extensionURI, nil
 		}
 		if err != nil && !errors.Is(err, ErrTaskNotFound) && !errors.Is(err, transport.ErrNotFound) {
-			writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
-			return
+			return nil, s.extensionURI, err
 		}
+		// Fail closed: never fall through to an unowned stateless lookup when a
+		// TaskStore is configured (prevents post-TTL/post-eviction owner bypass).
+		return nil, s.extensionURI, fmt.Errorf("%w: task %q not found", ErrTaskNotFound, taskID)
 	}
 
-	// Stateless fallback: deterministically derive checkout ID from ucp-checkout-<id> task IDs.
-	if chkID, ok := checkoutIDFromTaskID(taskID); ok && s.engine != nil && (s.supportedOps == nil || s.supportedOps[transport.OpGetCheckout]) {
+	// Stateless fallback: deterministically derive checkout ID from ucp-checkout-<id> task IDs
+	// strictly when no TaskStore is configured.
+	if hasChkPref && s.engine != nil && (s.supportedOps == nil || s.supportedOps[transport.OpGetCheckout]) {
 		env := &transport.OperationEnvelope{
 			Operation:  transport.OpGetCheckout,
-			ResourceID: chkID,
+			ResourceID: parsedChkID,
 			Meta: transport.RequestMeta{
 				Transport:          transport.TransportA2A,
 				Operation:          transport.OpGetCheckout,
-				ResourceID:         chkID,
-				AgentProfileHeader: r.Header.Get("UCP-Agent"),
-				Headers:            r.Header,
+				ResourceID:         parsedChkID,
+				AgentProfileHeader: headers.Get("UCP-Agent"),
+				Headers:            headers,
 			},
 		}
-		rawRes, err := s.engine.HandleEnvelope(r.Context(), env)
+		rawRes, err := s.engine.HandleEnvelope(ctx, env)
 		if err != nil {
-			code := mapTransportErrorToRPCCode(err)
 			if errors.Is(err, transport.ErrNotFound) {
-				code = CodeTaskNotFound
+				return nil, s.extensionURI, fmt.Errorf("%w: %w", ErrTaskNotFound, err)
 			}
-			writeRPCError(w, http.StatusOK, req.ID, code, err.Error(), s.extensionURI)
-			return
+			return nil, s.extensionURI, err
 		}
-		task, ap2Attached, _, err := s.buildTaskFromResult(transport.OpGetCheckout, chkID, Message{TaskID: taskID, ContextID: chkID}, rawRes)
+		task, ap2Attached, _, err := s.buildTaskFromResult(transport.OpGetCheckout, parsedChkID, Message{TaskID: taskID, ContextID: parsedChkID}, rawRes)
 		if err != nil {
-			writeRPCError(w, http.StatusOK, req.ID, CodeInternalError, err.Error(), s.extensionURI)
-			return
+			return nil, s.extensionURI, err
 		}
 		extHeader := s.extensionURI
 		if ap2Attached {
 			extHeader = extHeader + ", " + AP2ExtensionURI
 		}
-		writeRPCResult(w, req.ID, task, extHeader)
-		return
+		return task, extHeader, nil
 	}
 
-	writeRPCError(w, http.StatusOK, req.ID, CodeTaskNotFound, fmt.Sprintf("task %q not found", taskID), s.extensionURI)
+	return nil, s.extensionURI, fmt.Errorf("%w: task %q not found", ErrTaskNotFound, taskID)
 }
 
-func (s *Server) handleTasksCancel(w http.ResponseWriter, r *http.Request, req RPCRequest, owner string) {
-	var params TaskQueryParams
-	if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.ID) == "" {
-		writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, "task id is required", s.extensionURI)
-		return
+// CancelTask cancels an A2A checkout task via s's [*transport.EnvelopeEngine]
+// and updates s's [TaskStore] when configured. It returns the [*Task], the
+// X-A2A-Extensions response header value, and any error.
+func (s *Server) CancelTask(ctx context.Context, headers http.Header, verifyRes *signing.VerifyResult, params TaskQueryParams) (*Task, string, error) {
+	if s == nil {
+		return nil, DefaultExtensionURI, fmt.Errorf("%w: nil A2A server", transport.ErrInvalidRequest)
+	}
+	if s.configErr != nil {
+		return nil, s.extensionURI, s.configErr
+	}
+	if s.requireExtensionHeader && !headerHasExtension(headers, s.extensionURI) {
+		return nil, s.extensionURI, fmt.Errorf("%w: %s header must include %s", ErrMissingExtension, HeaderA2AExtensions, s.extensionURI)
 	}
 	taskID := strings.TrimSpace(params.ID)
+	if taskID == "" {
+		return nil, s.extensionURI, fmt.Errorf("%w: task id is required", transport.ErrInvalidRequest)
+	}
+	var (
+		parsedChkID string
+		hasChkPref  bool
+	)
+	if strings.HasPrefix(taskID, checkoutTaskPrefix) {
+		hasChkPref = true
+		parsedChkID = strings.TrimPrefix(taskID, checkoutTaskPrefix)
+		if err := transport.ValidateResourceID(parsedChkID); err != nil {
+			return nil, s.extensionURI, fmt.Errorf("%w: invalid checkout task id: %w", transport.ErrInvalidRequest, err)
+		}
+	}
+	owner := taskOwnerFromContext(ctx, headers, verifyRes)
 
 	var checkoutID string
 	if s.taskStore != nil {
-		rec, err := s.taskStore.Get(r.Context(), taskID, owner)
-		if err != nil && !errors.Is(err, ErrTaskNotFound) && !errors.Is(err, transport.ErrNotFound) {
-			writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
-			return
+		rec, err := s.taskStore.Get(ctx, taskID, owner)
+		if err != nil {
+			if errors.Is(err, ErrTaskNotFound) || errors.Is(err, transport.ErrNotFound) {
+				// Fail closed: never fall through to an unowned stateless cancel
+				// when a TaskStore is configured.
+				if hasChkPref {
+					return nil, s.extensionURI, fmt.Errorf("%w: task %q not found", ErrTaskNotFound, taskID)
+				}
+				return nil, s.extensionURI, fmt.Errorf("%w: task %q cannot be canceled", ErrTaskNotCancelable, taskID)
+			}
+			return nil, s.extensionURI, err
 		}
 		if rec != nil && isCheckoutOp(rec.Operation) {
 			checkoutID = rec.ResourceID
 		}
+	} else if hasChkPref {
+		checkoutID = parsedChkID
 	}
-	if checkoutID == "" {
-		if id, ok := checkoutIDFromTaskID(taskID); ok {
-			checkoutID = id
+	if checkoutID != "" {
+		if err := transport.ValidateResourceID(checkoutID); err != nil {
+			return nil, s.extensionURI, fmt.Errorf("%w: invalid checkout id: %w", transport.ErrInvalidRequest, err)
 		}
 	}
 	if checkoutID == "" || s.engine == nil || (s.supportedOps != nil && !s.supportedOps[transport.OpCancelCheckout]) {
-		writeRPCError(w, http.StatusOK, req.ID, CodeTaskNotCancelable, fmt.Sprintf("task %q cannot be canceled", taskID), s.extensionURI)
-		return
+		return nil, s.extensionURI, fmt.Errorf("%w: task %q cannot be canceled", ErrTaskNotCancelable, taskID)
 	}
 
 	env := &transport.OperationEnvelope{
@@ -662,24 +786,22 @@ func (s *Server) handleTasksCancel(w http.ResponseWriter, r *http.Request, req R
 			Transport:          transport.TransportA2A,
 			Operation:          transport.OpCancelCheckout,
 			ResourceID:         checkoutID,
-			AgentProfileHeader: r.Header.Get("UCP-Agent"),
-			IdempotencyKey:     r.Header.Get("Idempotency-Key"),
-			Headers:            r.Header,
+			AgentProfileHeader: headers.Get("UCP-Agent"),
+			IdempotencyKey:     headers.Get("Idempotency-Key"),
+			Headers:            headers,
 		},
 	}
-	rawRes, err := s.engine.HandleEnvelope(r.Context(), env)
+	rawRes, err := s.engine.HandleEnvelope(ctx, env)
 	if err != nil {
-		writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), s.extensionURI)
-		return
+		return nil, s.extensionURI, err
 	}
 	task, _, _, err := s.buildTaskFromResult(transport.OpCancelCheckout, checkoutID, Message{TaskID: taskID, ContextID: checkoutID}, rawRes)
 	if err != nil {
-		writeRPCError(w, http.StatusOK, req.ID, CodeInternalError, err.Error(), s.extensionURI)
-		return
+		return nil, s.extensionURI, err
 	}
 	if s.taskStore != nil {
 		now := s.clock()().UTC()
-		if putErr := s.taskStore.Put(r.Context(), TaskRecord{
+		if putErr := s.taskStore.Put(ctx, TaskRecord{
 			Task:       *task,
 			Owner:      owner,
 			Operation:  transport.OpCancelCheckout,
@@ -687,11 +809,60 @@ func (s *Server) handleTasksCancel(w http.ResponseWriter, r *http.Request, req R
 			UpdatedAt:  now,
 			ExpiresAt:  now.Add(s.taskTTL),
 		}, s.taskTTL); errors.Is(putErr, transport.ErrUnauthorized) {
-			writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(putErr), putErr.Error(), s.extensionURI)
-			return
+			return nil, s.extensionURI, putErr
 		}
 	}
-	writeRPCResult(w, req.ID, task, s.extensionURI)
+	return task, s.extensionURI, nil
+}
+
+func (s *Server) handleMessageSend(w http.ResponseWriter, r *http.Request, req RPCRequest, verifyRes *signing.VerifyResult) {
+	if s.engine == nil {
+		writeRPCError(w, http.StatusOK, req.ID, CodeInternalError, "A2A server has no configured EnvelopeEngine", s.extensionURI)
+		return
+	}
+	var params SendMessageParams
+	if len(bytes.TrimSpace(req.Params)) == 0 {
+		writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, "missing params", s.extensionURI)
+		return
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, fmt.Sprintf("invalid params: %v", err), s.extensionURI)
+		return
+	}
+	task, extHeader, err := s.SendMessage(r.Context(), r.Header, verifyRes, params)
+	if err != nil {
+		writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), extHeader)
+		return
+	}
+	writeRPCResult(w, req.ID, task, extHeader)
+}
+
+func (s *Server) handleTasksGet(w http.ResponseWriter, r *http.Request, req RPCRequest, verifyRes *signing.VerifyResult) {
+	var params TaskQueryParams
+	if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.ID) == "" {
+		writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, "task id is required", s.extensionURI)
+		return
+	}
+	task, extHeader, err := s.GetTask(r.Context(), r.Header, verifyRes, params)
+	if err != nil {
+		writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), extHeader)
+		return
+	}
+	writeRPCResult(w, req.ID, task, extHeader)
+}
+
+func (s *Server) handleTasksCancel(w http.ResponseWriter, r *http.Request, req RPCRequest, verifyRes *signing.VerifyResult) {
+	var params TaskQueryParams
+	if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.ID) == "" {
+		writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, "task id is required", s.extensionURI)
+		return
+	}
+	task, extHeader, err := s.CancelTask(r.Context(), r.Header, verifyRes, params)
+	if err != nil {
+		writeRPCError(w, http.StatusOK, req.ID, mapTransportErrorToRPCCode(err), err.Error(), extHeader)
+		return
+	}
+	writeRPCResult(w, req.ID, task, extHeader)
 }
 
 func (s *Server) buildTaskFromResult(op, resourceID string, inMsg Message, res *transport.RawCallResult) (*Task, bool, string, error) {
@@ -841,13 +1012,25 @@ func (s *Server) verifyRequest(r *http.Request) (*signing.VerifyResult, context.
 			return nil, ctx, err
 		}
 	}
-	res, err := transport.VerifyInboundHTTPRequestWithTelemetry(r, &opts, agentProf, transport.TransportA2A, "", s.telemetryHook())
+	res, err := transport.VerifyInboundHTTPRequest(r, &opts, agentProf)
+	if err != nil && errors.Is(err, signing.ErrKeyNotFound) && opts.Resolver == nil && opts.PublicKey == nil && agentURL != "" && s.engine != nil {
+		if refreshed, didRefresh, refreshErr := s.engine.RefreshAgentProfile(ctx, agentURL); refreshErr == nil && didRefresh && refreshed != nil {
+			agentProf = refreshed
+			res, err = transport.VerifyInboundHTTPRequest(r, &opts, agentProf)
+		}
+	}
 	if err != nil {
+		telemetry.RecordSignatureReject(ctx, s.telemetryHook(), telemetry.SignatureRejectEvent{
+			Transport:  string(transport.TransportA2A),
+			ReasonCode: signing.ErrorCode(err),
+			Err:        err,
+		})
 		return nil, ctx, err
 	}
 	var keyID string
 	if res != nil {
 		keyID = res.KeyID
+		ctx = transport.ContextWithVerifyResult(ctx, res)
 	}
 	if agentURL != "" || agentProf != nil {
 		ctx = transport.ContextWithVerifiedAgent(ctx, agentURL, agentProf, keyID, reqVer)
@@ -949,25 +1132,32 @@ func headerHasExtension(h http.Header, extURI string) bool {
 }
 
 func taskOwner(r *http.Request, verifyRes *signing.VerifyResult) string {
+	if r == nil {
+		return taskOwnerFromContext(context.Background(), nil, verifyRes)
+	}
+	return taskOwnerFromContext(r.Context(), r.Header, verifyRes)
+}
+
+func taskOwnerFromContext(ctx context.Context, headers http.Header, verifyRes *signing.VerifyResult) string {
 	var parts []string
 	if verifyRes != nil {
 		if verifyRes.KeyID != "" {
 			parts = append(parts, "kid:"+verifyRes.KeyID)
 		}
 		var agent string
-		if r != nil {
-			if agentURL, _, _, _, ok := transport.VerifiedAgentFromContext(r.Context()); ok && agentURL != "" {
+		if ctx != nil {
+			if agentURL, _, _, _, ok := transport.VerifiedAgentFromContext(ctx); ok && agentURL != "" {
 				agent = agentURL
-			} else if slices.Contains(verifyRes.CoveredComponents, "ucp-agent") {
-				agent = strings.TrimSpace(r.Header.Get("UCP-Agent"))
+			} else if headers != nil && slices.Contains(verifyRes.CoveredComponents, "ucp-agent") {
+				agent = strings.TrimSpace(headers.Get("UCP-Agent"))
 			}
 		}
 		if agent != "" {
 			parts = append(parts, "agent:"+agent)
 		}
 	}
-	if r != nil {
-		if id, ok := identity.FromContext(r.Context()); ok && id != nil && id.Subject != "" {
+	if ctx != nil {
+		if id, ok := identity.FromContext(ctx); ok && id != nil && id.Subject != "" {
 			parts = append(parts, "sub:"+id.Issuer+"|"+id.Subject)
 		}
 	}
@@ -1001,6 +1191,9 @@ func randomTaskID() (string, error) {
 func mapTransportErrorToRPCCode(err error) int {
 	if errors.Is(err, ErrTaskNotFound) {
 		return CodeTaskNotFound
+	}
+	if errors.Is(err, ErrTaskNotCancelable) {
+		return CodeTaskNotCancelable
 	}
 	if errors.Is(err, transport.ErrSessionLocked) ||
 		errors.Is(err, negotiate.ErrAP2SessionLockViolation) ||

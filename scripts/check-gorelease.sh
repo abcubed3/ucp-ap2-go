@@ -8,8 +8,9 @@ usage() {
   cat <<EOF
 Usage: ./scripts/check-gorelease.sh [v0.x.y]
 
-Runs gorelease API compatibility checks across ./ap2, ./ucp, and ./otel using
-an ephemeral local GOPROXY archive for unreleased inter-module dependencies.
+Runs gorelease API compatibility checks across ./ap2, ./ucp, ./otel, and
+./connect using an ephemeral local GOPROXY archive for unreleased inter-module
+dependencies.
 
 Fails if:
   - gorelease reports errors for the target VERSION
@@ -137,7 +138,7 @@ list_mod_tags_desc() {
 echo "=== Running gorelease API compatibility checks (${VERSION}) ==="
 fail=0
 
-for mod in ap2 ucp otel; do
+for mod in ap2 ucp otel connect; do
   latest_tag="$(list_mod_tags_desc "$mod" | head -n 1 || true)"
   prev_tag="$(list_mod_tags_desc "$mod" | grep -Fxv "${mod}/${VERSION}" | head -n 1 || true)"
 
@@ -155,7 +156,7 @@ for mod in ap2 ucp otel; do
       GOWORK=off GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" GOSUMDB=off \
         GOPROXY="file://${PRE_PROXY_DIR},${PROXY_URL},direct" \
         "$GO_BIN" mod tidy
-    elif [ "$mod" = "otel" ]; then
+    elif [ "$mod" = "otel" ] || [ "$mod" = "connect" ]; then
       GOWORK=off "$GO_BIN" mod edit \
         -require="${MODULE_ROOT}/ap2@${VERSION}" \
         -require="${MODULE_ROOT}/ucp@${VERSION}"

@@ -6,13 +6,13 @@ usage() {
 Usage: ./scripts/verify-standalone.sh [--write-proxy-dir <dir>] [--version <semver>] [--check-docs]
 
 Verifies standalone (GOWORK=off) module isolation, dependency hygiene, docs and
-GoDoc drift guards, builds, and tests for ./ap2, ./ucp, ./otel, and ./examples
-using an ephemeral stdlib-only GOPROXY file archive.
+GoDoc drift guards, builds, and tests for ./ap2, ./ucp, ./otel, ./connect, and
+./examples using an ephemeral stdlib-only GOPROXY file archive.
 
 Options:
   --write-proxy-dir <dir>  Populate <dir> with local GOPROXY @v archives for
-                           ./ap2, ./ucp, and ./otel, then exit without running
-                           the isolated scratch tests.
+                           ./ap2, ./ucp, ./otel, and ./connect, then exit
+                           without running the isolated scratch tests.
   --version <semver>       Module version to publish into the local proxy
                            archive (defaults to ./VERSION, pinned ucp/go.mod
                            ap2 version, or v0.1.0).
@@ -97,7 +97,7 @@ VERSION="${VERSION:-v0.1.0}"
 PROXY_VERSIONS="$(
   {
     printf '%s\n' "$VERSION"
-    awk '$1 ~ /^github\.com\/abcubed3\/ucp-ap2-go\/(ap2|ucp)$/ { print $2 }' ucp/go.mod otel/go.mod 2>/dev/null || true
+    awk '$1 ~ /^github\.com\/abcubed3\/ucp-ap2-go\/(ap2|ucp)$/ { print $2 }' ucp/go.mod otel/go.mod connect/go.mod 2>/dev/null || true
   } | awk 'NF && !seen[$0]++' | paste -sd, -
 )"
 
@@ -372,7 +372,8 @@ run_mkproxy() {
       -version "$PROXY_VERSIONS" \
       "$ROOT_DIR/ap2" \
       "$ROOT_DIR/ucp" \
-      "$ROOT_DIR/otel"
+      "$ROOT_DIR/otel" \
+      "$ROOT_DIR/connect"
   )
 }
 
@@ -404,7 +405,7 @@ assert_module_hygiene() {
     exit 1
   fi
 
-  for mod in ap2 ucp otel; do
+  for mod in ap2 ucp otel connect; do
     if [ -L "${mod}/LICENSE" ] || [ ! -f "${mod}/LICENSE" ]; then
       echo "ERROR: ${mod}/LICENSE must exist as a regular file (symlinks are excluded from module zips)" >&2
       exit 1
@@ -415,7 +416,7 @@ assert_module_hygiene() {
     fi
   done
 
-  for mod in ap2 ucp otel; do
+  for mod in ap2 ucp otel connect; do
     if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' "${mod}/go.mod"; then
       echo "ERROR: ${mod}/go.mod must contain zero replace directives" >&2
       exit 1
@@ -464,6 +465,15 @@ assert_module_hygiene() {
     echo "ERROR: ./otel/... must not import go.opentelemetry.io/otel/sdk" >&2
     exit 1
   fi
+
+  if grep -Eq 'go\.opentelemetry\.io/otel/sdk' connect/go.mod; then
+    echo "ERROR: connect/go.mod must not depend on go.opentelemetry.io/otel/sdk" >&2
+    exit 1
+  fi
+  if go list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' ./connect/... | grep -Eq '^go\.opentelemetry\.io/otel/sdk(/|$)'; then
+    echo "ERROR: ./connect/... must not import go.opentelemetry.io/otel/sdk" >&2
+    exit 1
+  fi
 }
 
 assert_readme_and_examples_versions() {
@@ -483,14 +493,16 @@ assert_readme_and_examples_versions() {
   check_contains "README.md" "go get github.com/abcubed3/ucp-ap2-go/ap2@${VERSION}"
   check_contains "README.md" "go get github.com/abcubed3/ucp-ap2-go/ucp@${VERSION}"
   check_contains "README.md" "go get github.com/abcubed3/ucp-ap2-go/otel@${VERSION}"
+  check_contains "README.md" "go get github.com/abcubed3/ucp-ap2-go/connect@${VERSION}"
   check_contains "ap2/README.md" "go get github.com/abcubed3/ucp-ap2-go/ap2@${VERSION}"
   check_contains "ucp/README.md" "go get github.com/abcubed3/ucp-ap2-go/ucp@${VERSION}"
   check_contains "ucp/README.md" "github.com/abcubed3/ucp-ap2-go/ap2 ${VERSION}"
   check_contains "otel/README.md" "go get github.com/abcubed3/ucp-ap2-go/otel@${VERSION}"
   check_contains "otel/README.md" "ap2otel.WithInstrumentationVersion(\"${ver_no_v}\")"
   check_contains "otel/README.md" "ucpotel.WithInstrumentationVersion(\"${ver_no_v}\")"
+  check_contains "connect/README.md" "go get github.com/abcubed3/ucp-ap2-go/connect@${VERSION}"
 
-  for mod in ap2 ucp otel; do
+  for mod in ap2 ucp otel connect; do
     if ! awk -v pkg="github.com/abcubed3/ucp-ap2-go/${mod}" -v ver="$VERSION" '
       $0 !~ /=>/ && $1 == pkg && $2 == ver { found = 1 }
       END { exit(found ? 0 : 1) }
@@ -500,9 +512,9 @@ assert_readme_and_examples_versions() {
     fi
   done
 
-  for readme in README.md ap2/README.md ucp/README.md otel/README.md; do
+  for readme in README.md ap2/README.md ucp/README.md otel/README.md connect/README.md; do
     local mismatched
-    mismatched="$(grep -Eo 'github\.com/abcubed3/ucp-ap2-go/(ap2|ucp|otel)@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' "$readme" | grep -Fv "@${VERSION}" || true)"
+    mismatched="$(grep -Eo 'github\.com/abcubed3/ucp-ap2-go/(ap2|ucp|otel|connect)@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' "$readme" | grep -Fv "@${VERSION}" || true)"
     if [ -n "$mismatched" ]; then
       echo "ERROR: ${readme} contains mismatched module version tag(s) (expected ${VERSION}):" >&2
       echo "$mismatched" >&2
@@ -566,7 +578,7 @@ func main() {
 	}
 	root := os.Args[1]
 
-	pkgs, err := indexPackages(root, []string{"ap2", "ucp", "otel"})
+	pkgs, err := indexPackages(root, []string{"ap2", "ucp", "otel", "connect"})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "doccheck: index packages: %v\n", err)
 		os.Exit(1)
@@ -574,7 +586,7 @@ func main() {
 
 	var failures []string
 
-	// 1. Verify every non-internal public package in ap2 and ucp defines at least one runnable Example*.
+	// 1. Verify every non-internal public package in ap2, ucp, and connect defines at least one runnable Example*.
 	var sortedPaths []string
 	for ip := range pkgs {
 		sortedPaths = append(sortedPaths, ip)
@@ -583,10 +595,10 @@ func main() {
 
 	for _, ip := range sortedPaths {
 		info := pkgs[ip]
-		if !strings.HasPrefix(ip, repoModuleRoot+"/ap2") && !strings.HasPrefix(ip, repoModuleRoot+"/ucp") {
+		if !strings.HasPrefix(ip, repoModuleRoot+"/ap2") && !strings.HasPrefix(ip, repoModuleRoot+"/ucp") && !strings.HasPrefix(ip, repoModuleRoot+"/connect") {
 			continue
 		}
-		if hasInternalSegment(ip) {
+		if hasInternalSegment(ip) || isDirectiveOnlyPackage(ip) {
 			continue
 		}
 		ok, err := hasRunnableExample(info.dir)
@@ -624,6 +636,10 @@ func main() {
 		}
 		os.Exit(1)
 	}
+}
+
+func isDirectiveOnlyPackage(importPath string) bool {
+	return importPath == repoModuleRoot+"/connect/gen"
 }
 
 func hasInternalSegment(importPath string) bool {
@@ -893,7 +909,7 @@ func checkPublicPackageDocs(root string, sortedPaths []string, pkgs map[string]*
 	}
 	agentsText := string(agentsBytes)
 
-	for _, mod := range []string{"ap2", "ucp"} {
+	for _, mod := range []string{"ap2", "ucp", "connect"} {
 		readmePath := filepath.Join(root, mod, "README.md")
 		readmeBytes, err := os.ReadFile(readmePath)
 		if err != nil {
@@ -916,7 +932,7 @@ func checkPublicPackageDocs(root string, sortedPaths []string, pkgs map[string]*
 			if ip != modRootIP && !strings.HasPrefix(ip, modRootIP+"/") {
 				continue
 			}
-			if hasInternalSegment(ip) {
+			if hasInternalSegment(ip) || isDirectiveOnlyPackage(ip) {
 				continue
 			}
 
@@ -1064,7 +1080,7 @@ fi
 SCRATCH_ROOT="$WORK_TMP/src"
 mkdir -p "$SCRATCH_ROOT"
 
-for mod in ap2 ucp otel; do
+for mod in ap2 ucp otel connect; do
   echo "=== Verifying standalone ${mod} (GOWORK=off) ==="
   cp -R "$ROOT_DIR/$mod" "$SCRATCH_ROOT/$mod"
   rm -rf "$SCRATCH_ROOT/$mod/.git" "$SCRATCH_ROOT/$mod/.jj"

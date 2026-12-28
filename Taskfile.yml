@@ -4,7 +4,7 @@ vars:
   REMOTE: '{{.REMOTE | default "origin"}}'
   MODULE_ROOT: 'github.com/abcubed3/ucp-ap2-go'
   GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC | default "https://proxy.golang.org"}}'
-  MODULES: 'ap2 ucp otel'
+  MODULES: 'ap2 ucp otel connect'
   GO_VERSION:
     sh: "awk '/^go[[:space:]]+/ { print $2; exit }' go.work"
   VERSION:
@@ -203,7 +203,7 @@ tasks:
         fi
 
   tag:list:
-    desc: List existing tags across root, ap2, ucp, and otel
+    desc: List existing tags across root, ap2, ucp, otel, and connect
     silent: true
     env:
       MODULES: '{{.MODULES}}'
@@ -240,7 +240,7 @@ tasks:
         done
 
   tag:add:
-    desc: Create tag(s) with jj (MOD=root|ap2|ucp|otel|all, PUSH=true to push, REV=<revset>)
+    desc: Create tag(s) with jj (MOD=root|ap2|ucp|otel|connect|all, PUSH=true to push, REV=<revset>)
     vars:
       MOD: '{{.MOD | default "root"}}'
       PUSH: '{{.PUSH | default "false"}}'
@@ -264,13 +264,13 @@ tasks:
 
         case "$MOD" in
           root) tags="$VERSION" ;;
-          ap2|ucp|otel) tags="${MOD}/${VERSION}" ;;
+          ap2|ucp|otel|connect) tags="${MOD}/${VERSION}" ;;
           all)
-            tags="ap2/${VERSION} ucp/${VERSION} otel/${VERSION}"
-            echo "Note: for published Go module releases, prefer 'task tag:release' so ucp and otel pin upstream wave versions in go.mod."
+            tags="ap2/${VERSION} ucp/${VERSION} otel/${VERSION} connect/${VERSION}"
+            echo "Note: for published Go module releases, prefer 'task tag:release' so ucp, otel, and connect pin upstream wave versions in go.mod."
             ;;
           *)
-            echo "ERROR: invalid MOD '$MOD' (expected root, ap2, ucp, otel, or all)" >&2
+            echo "ERROR: invalid MOD '$MOD' (expected root, ap2, ucp, otel, connect, or all)" >&2
             exit 2
             ;;
         esac
@@ -316,7 +316,7 @@ tasks:
 
   tag:release:
     aliases: [tag:all]
-    desc: Run a PR-gated release stage via scripts/release.sh (STAGE=prepare-pr|preflight|wave1-ap2|wave2a-ucp-pin|wave2a-ucp-tag|wave2b-otel-pin|wave2b-otel-tag)
+    desc: Run a PR-gated release stage via scripts/release.sh (STAGE=prepare-pr|preflight|wave1-ap2|wave2a-ucp-pin|wave2a-ucp-tag|wave2b-otel-pin|wave2b-otel-tag|wave2b-connect-pin|wave2b-connect-tag)
     vars:
       STAGE: '{{.STAGE | default "wave1-ap2"}}'
     prompt: 'Run release stage {{.STAGE}} for {{.VERSION}} against {{.REMOTE}}?'
@@ -392,7 +392,7 @@ tasks:
 
         jj --no-pager log --no-graph -r "(${range}) & ~merges() & ~root()" -T 'if(description.first_line() != "", description.first_line() ++ " (" ++ commit_id.short(7) ++ ")\n")' | while IFS= read -r msg || [ -n "$msg" ]; do
           [ -z "$msg" ] && continue
-          if printf '%s\n' "$msg" | grep -Eq '^chore\((ucp|otel)\): pin |^chore\(release\): prepare '; then
+          if printf '%s\n' "$msg" | grep -Eq '^chore\((ucp|otel|connect)\): pin |^chore\(release\): prepare '; then
             continue
           fi
           if printf '%s\n' "$msg" | grep -Eq '^feat(\([^)]*\))?!?:'; then
@@ -439,7 +439,7 @@ tasks:
 
         All notable changes to this project will be documented in this file.
 
-        The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`).
+        The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`, `connect/v0.x.y`).
         EOF
         fi
 
@@ -499,7 +499,7 @@ tasks:
         if [ -z "$bump" ]; then
           tagged=0
           if [ -n "$current" ]; then
-            for t in "$current" "ap2/${current}" "ucp/${current}" "otel/${current}"; do
+            for t in "$current" "ap2/${current}" "ucp/${current}" "otel/${current}" "connect/${current}"; do
               if [ -n "$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "exact:${t}" 2>/dev/null)" ]; then
                 tagged=1
                 break
@@ -534,7 +534,7 @@ tasks:
         task release:verify
 
         if [ "$INPUT_COMMIT" = "true" ]; then
-          release_paths=(VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md examples/go.mod examples/go.sum)
+          release_paths=(VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md connect/README.md examples/go.mod examples/go.sum)
           if [ -n "$(jj --no-pager diff --summary -- "${release_paths[@]}")" ]; then
             jj --no-pager commit -m "chore(release): prepare ${next_ver}" "${release_paths[@]}"
           else
@@ -557,7 +557,7 @@ tasks:
           exit 1
         fi
       - ./scripts/verify-standalone.sh
-      - go test -race ./ap2/... ./ucp/... ./otel/... ./examples/...
+      - go test -race ./ap2/... ./ucp/... ./otel/... ./connect/... ./examples/...
 
   release:notes:
     desc: Extract and print CHANGELOG.md release notes for VERSION
@@ -613,6 +613,10 @@ tasks:
 
         import (
         	_ "${MODULE_ROOT}/ap2"
+        	_ "${MODULE_ROOT}/connect"
+        	_ "${MODULE_ROOT}/connect/a2agrpc"
+        	_ "${MODULE_ROOT}/connect/backend"
+        	_ "${MODULE_ROOT}/connect/ucprpc"
         	_ "${MODULE_ROOT}/otel/ap2otel"
         	_ "${MODULE_ROOT}/otel/ucpotel"
         	_ "${MODULE_ROOT}/ucp"
@@ -628,7 +632,8 @@ tasks:
         GOWORK=off GOPROXY="${proxy_url},direct" go get \
           "${MODULE_ROOT}/ap2@${VERSION}" \
           "${MODULE_ROOT}/ucp@${VERSION}" \
-          "${MODULE_ROOT}/otel@${VERSION}"
+          "${MODULE_ROOT}/otel@${VERSION}" \
+          "${MODULE_ROOT}/connect@${VERSION}"
         GOWORK=off GOPROXY="${proxy_url},direct" go mod tidy
         GOWORK=off go build ./...
 
@@ -655,7 +660,7 @@ tasks:
         echo "OK: external smoke test passed for ${VERSION}."
 
   release:github:
-    desc: Create GitHub Releases for ap2, ucp, and otel from CHANGELOG.md (optional DRAFT=true, PRERELEASE=true)
+    desc: Create GitHub Releases for ap2, ucp, otel, and connect from CHANGELOG.md (optional DRAFT=true, PRERELEASE=true)
     vars:
       DRAFT: '{{.DRAFT | default "false"}}'
       PRERELEASE: '{{.PRERELEASE | default ""}}'
