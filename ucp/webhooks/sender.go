@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -229,13 +230,14 @@ func (s *Sender) deliverPayload(ctx context.Context, targetURL, eventID, eventTy
 		return nil, fmt.Errorf("webhooks: invalid target URL %q: %w", targetURL, err)
 	}
 
+	eventTimestamp := strconv.FormatInt(s.clock().UTC().Unix(), 10)
 	var lastErr error
 	for attempt := 1; attempt <= s.maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 
-		ack, retry, retryAfter, attemptErr := s.deliverOnce(ctx, u.String(), eventID, eventType, payload, attempt)
+		ack, retry, retryAfter, attemptErr := s.deliverOnce(ctx, u.String(), eventID, eventType, eventTimestamp, payload, attempt)
 		if attemptErr == nil {
 			return ack, nil
 		}
@@ -258,7 +260,7 @@ func (s *Sender) deliverPayload(ctx context.Context, targetURL, eventID, eventTy
 	return nil, fmt.Errorf("%w: %w", ErrDeliveryFailed, lastErr)
 }
 
-func (s *Sender) deliverOnce(ctx context.Context, target, eventID, eventType string, payload []byte, attempt int) (*Ack, bool, time.Duration, error) {
+func (s *Sender) deliverOnce(ctx context.Context, target, eventID, eventType, eventTimestamp string, payload []byte, attempt int) (*Ack, bool, time.Duration, error) {
 	start := s.clock()
 	reqID := transport.ResolveOrGenerateRequestID(ctx, nil)
 	spanCtx, endSpan := telemetry.StartWebhook(ctx, s.hook, "outbound", eventType)
@@ -292,6 +294,8 @@ func (s *Sender) deliverOnce(ctx context.Context, target, eventID, eventType str
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set(HeaderIdempotencyKey, eventID)
+	req.Header.Set("Webhook-Id", eventID)
+	req.Header.Set("Webhook-Timestamp", eventTimestamp)
 	if reqID != "" {
 		req.Header.Set(transport.HeaderRequestID, reqID)
 	}
@@ -304,7 +308,7 @@ func (s *Sender) deliverOnce(ctx context.Context, target, eventID, eventType str
 	if req.URL != nil && req.URL.RawQuery != "" {
 		covered = append(covered, "@query")
 	}
-	covered = append(covered, "content-digest", "idempotency-key")
+	covered = append(covered, "content-type", "content-digest", "idempotency-key", "webhook-id", "webhook-timestamp")
 	if s.ucpAgentHeader != "" {
 		covered = append(covered, "ucp-agent")
 	}

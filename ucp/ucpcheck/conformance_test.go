@@ -14,7 +14,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -447,8 +446,8 @@ func TestMultiVersionNegotiation(t *testing.T) {
 	}
 	_, err = restBadVer.SearchCatalogPage(t.Context(), &schema.CatalogSearchRequest{Limit: 1})
 	var stErr *transport.StatusError
-	if !errors.As(err, &stErr) || stErr.StatusCode != http.StatusBadRequest || !strings.Contains(err.Error(), "incompatible UCP version") {
-		t.Fatalf("unsupported version err = %v, want HTTP 400 incompatible UCP version", err)
+	if !errors.As(err, &stErr) || stErr.StatusCode != http.StatusUnprocessableEntity || stErr.Code != "version_unsupported" {
+		t.Fatalf("unsupported version err = %v, want HTTP 422 version_unsupported", err)
 	}
 }
 

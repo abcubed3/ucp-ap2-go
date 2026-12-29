@@ -610,6 +610,10 @@ func (e *EnvelopeEngine) validateRequest(specVersion, op string, session *negoti
 		if e.cfg.wireValidationMode == WireValidationWarnOnly {
 			return nil
 		}
+		if op == OpCompleteCheckout && session != nil && session.HasCapability(schema.AP2MandateExtensionID) &&
+			(strings.Contains(err.Error(), `missing required property "ap2"`) || strings.Contains(err.Error(), `missing required property "checkout_mandate"`)) {
+			return NewStatusError(http.StatusBadRequest, "mandate_required", err.Error(), ErrInvalidRequest)
+		}
 		return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	return nil
@@ -736,6 +740,9 @@ func (e *EnvelopeEngine) fetchAgentProfile(ctx context.Context, agentURL string)
 	}
 	prof, err := e.cfg.fetcher.FetchProfileURL(ctx, agentURL)
 	if err != nil {
+		if strings.Contains(err.Error(), "spec: unsupported version") {
+			return nil, NewStatusError(http.StatusUnprocessableEntity, "version_unsupported", err.Error(), negotiate.ErrVersionMismatch)
+		}
 		return nil, fmt.Errorf("%w: fetching agent profile: %w", ErrInvalidRequest, err)
 	}
 	return prof, nil

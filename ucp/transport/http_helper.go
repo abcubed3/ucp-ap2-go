@@ -24,6 +24,7 @@ import (
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
+	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
@@ -902,6 +903,8 @@ func WriteJSONError(w http.ResponseWriter, err error) {
 		w.Header().Set("WWW-Authenticate", identity.FormatWWWAuthenticate(err))
 	case errors.Is(err, ErrUnauthorized):
 		code = "unauthorized"
+	case errors.Is(err, negotiate.ErrVersionMismatch):
+		code = "version_unsupported"
 	case errors.Is(err, ErrUnprocessable):
 		code = "unprocessable_entity"
 	case errors.Is(err, ErrInvalidRequest):

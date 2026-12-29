@@ -1,6 +1,7 @@
 package ucpcheck
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -213,8 +214,19 @@ func (s *simulationCheckoutService) UpdateCheckout(ctx context.Context, id strin
 }
 
 func (s *simulationCheckoutService) CompleteCheckout(ctx context.Context, id string, req *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+	if existing, getErr := s.next.GetCheckout(ctx, id); getErr == nil && existing != nil && existing.Status != "completed" && existing.Fulfillment == nil {
+		return nil, transport.NewStatusError(http.StatusUnprocessableEntity, "fulfillment_required", "fulfillment must be selected before completing checkout", transport.ErrUnprocessable)
+	}
 	chk, err := s.next.CompleteCheckout(ctx, id, req)
 	if err != nil {
+		var tRec *transport.RecoverableError
+		var sRec *schema.RecoverableError
+		switch {
+		case errors.As(err, &tRec) && tRec != nil:
+			return nil, transport.NewStatusError(http.StatusUnprocessableEntity, cmp.Or(tRec.Code, "payment_declined"), tRec.Message, transport.ErrUnprocessable)
+		case errors.As(err, &sRec) && sRec != nil:
+			return nil, transport.NewStatusError(http.StatusUnprocessableEntity, cmp.Or(sRec.Code, "payment_declined"), sRec.Message, transport.ErrUnprocessable)
+		}
 		return nil, err
 	}
 	if chk != nil && chk.Order != nil && chk.Order.ID != "" {
@@ -234,10 +246,10 @@ func (s *simulationCheckoutService) CancelCheckout(ctx context.Context, id strin
 func validateSimulatedInventory(items []schema.LineItemInput) error {
 	for _, li := range items {
 		if li.Item.ID == OutOfStockItemID {
-			return fmt.Errorf("%w: out_of_stock: item %q is out of stock", transport.ErrConflict, li.Item.ID)
+			return transport.NewStatusError(http.StatusConflict, "out_of_stock", fmt.Sprintf("item %q is out of stock", li.Item.ID), transport.ErrConflict)
 		}
 		if li.Quantity > maxSimulatedLineItemQty {
-			return fmt.Errorf("%w: out_of_stock: requested quantity %d for item %q exceeds available stock", transport.ErrConflict, li.Quantity, li.Item.ID)
+			return transport.NewStatusError(http.StatusConflict, "out_of_stock", fmt.Sprintf("requested quantity %d for item %q exceeds available stock", li.Quantity, li.Item.ID), transport.ErrConflict)
 		}
 	}
 	return nil

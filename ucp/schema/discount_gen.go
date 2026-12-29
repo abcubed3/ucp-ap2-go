@@ -12,7 +12,8 @@ import (
 
 // DiscountAllocation represents the UCP DiscountAllocation schema type.
 type DiscountAllocation struct {
-	Target     string `json:"target"`
+	Target     string `json:"target,omitzero"`
+	Path       string `json:"path,omitzero"`
 	LineItemID string `json:"line_item_id,omitzero"`
 	Amount     int64  `json:"amount"`
 }
@@ -23,14 +24,16 @@ func (v *DiscountAllocation) Validate() error {
 		return errors.New("DiscountAllocation: nil value")
 	}
 	var errs []error
-	if v.Target == "" {
-		errs = append(errs, errors.New("target: required"))
-	}
 	if v.Target != "" {
 		switch v.Target {
 		case "line_item", "subtotal", "fulfillment", "order":
 		default:
 			errs = append(errs, fmt.Errorf("target: invalid enum value %q", v.Target))
+		}
+	}
+	if v.Path != "" {
+		if utf8.RuneCountInString(v.Path) < 1 {
+			errs = append(errs, fmt.Errorf("path: minLength is %d", 1))
 		}
 	}
 	if v.Amount < 0 {

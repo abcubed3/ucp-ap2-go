@@ -240,7 +240,6 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, ErrInvalidRequest),
 		errors.Is(err, ErrInvalidContinueURL),
 		errors.Is(err, ErrUnsupportedCapability),
-		errors.Is(err, negotiate.ErrVersionMismatch),
 		errors.Is(err, negotiate.ErrExtensionCycle),
 		errors.Is(err, negotiate.ErrNilProfile),
 		errors.Is(err, discovery.ErrInvalidURL),
@@ -261,6 +260,7 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, schema.ErrInvalidLodgingAmount):
 		return http.StatusBadRequest
 	case errors.Is(err, ErrUnprocessable),
+		errors.Is(err, negotiate.ErrVersionMismatch),
 		errors.Is(err, verify.ErrCheckoutDigestMismatch),
 		errors.Is(err, verify.ErrPaymentBindingMismatch),
 		errors.Is(err, verify.ErrBudgetExceeded),

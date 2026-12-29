@@ -154,6 +154,7 @@ func TestConformanceSimulationAndOrderWebhooks(t *testing.T) {
 		LineItems: []schema.LineItemInput{
 			{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 1},
 		},
+		Fulfillment: &schema.Fulfillment{Methods: []string{"shipping"}},
 	})
 	if err != nil {
 		t.Fatalf("CreateCheckout: %v", err)

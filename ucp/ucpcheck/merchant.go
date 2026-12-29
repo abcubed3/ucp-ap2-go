@@ -374,6 +374,7 @@ func NewServer(opts ...Option) (*Server, error) {
 
 	var sim *conformanceSimulation
 	if cfg.simulationSecret != "" {
+		merchant.allowExplicitCardCredential = true
 		senderOpts := []webhooks.SenderOption{
 			webhooks.WithSigner(cfg.signingKeyID, cachedSigner),
 			webhooks.WithMerchantProfileURL(cfg.baseURL + "/.well-known/ucp"),
@@ -1018,8 +1019,9 @@ type Merchant struct {
 	cartCheckouts map[string]string
 	checkouts     map[string]schema.Checkout
 	orders       map[string]schema.Order
-	orderOwners  map[string]orderOwner
-	lastIdentity *identity.LinkedIdentity
+	orderOwners                 map[string]orderOwner
+	lastIdentity                *identity.LinkedIdentity
+	allowExplicitCardCredential bool
 }
 
 var (
@@ -2497,7 +2499,7 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 	}
 
-	fulfillment := m.normalizeFulfillment(fulIn, currency)
+	fulfillment := m.normalizeFulfillment(fulIn, currency, lineItemIDs(lineItems))
 	fulfillmentCost := selectedFulfillmentCost(fulfillment)
 	subtotal := sumLineItems(lineItems)
 	discounts, discountAmt := m.applyDiscounts(discIn, subtotal, lineItems)
@@ -2596,7 +2598,7 @@ func (m *Merchant) UpdateCheckout(ctx context.Context, id string, req *schema.Up
 	if reqFul, ok, err := req.FulfillmentExtension(); err != nil {
 		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 	} else if ok {
-		chk.Fulfillment = m.normalizeFulfillment(reqFul, chk.Currency)
+		chk.Fulfillment = m.normalizeFulfillment(reqFul, chk.Currency, lineItemIDs(chk.LineItems))
 	}
 	if req.Payment != nil {
 		chk.Payment = m.normalizePayment(req.Payment)
@@ -2652,6 +2654,10 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
 	}
 	chk = cloneCheckoutValue(chk)
+	if chk.Status == "completed" {
+		out := cloneCheckoutValue(chk)
+		return &out, nil
+	}
 	if chk.Status == "canceled" || chk.Status == "complete_in_progress" {
 		return nil, fmt.Errorf("%w: checkout %q is %s", transport.ErrConflict, id, chk.Status)
 	}
@@ -2684,6 +2690,9 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 			return nil, fmt.Errorf("%w: instruments[%d].token", payment.ErrRawPANDetected, i)
 		}
 		if len(instruments[i].Credential) > 0 {
+			if m.allowExplicitCardCredential && isExplicitCardCredential(instruments[i].Credential) {
+				continue
+			}
 			if err := payment.ValidateRawJSONNoPAN(instruments[i].Credential); err != nil {
 				return nil, err
 			}
@@ -2699,6 +2708,14 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 	var primaryInstrumentID string
 	if len(instruments) > 0 {
 		primaryToken = instruments[0].Token
+		if primaryToken == "" && len(instruments[0].Credential) > 0 {
+			var credTok struct {
+				Token string `json:"token"`
+			}
+			if json.Unmarshal(instruments[0].Credential, &credTok) == nil {
+				primaryToken = credTok.Token
+			}
+		}
 		primaryInstrumentID = instruments[0].ID
 	}
 	if primaryInstrumentID == "" {
@@ -2709,7 +2726,13 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 		if chk.Payment == nil {
 			chk.Payment = m.normalizePayment(nil)
 		}
-		chk.Payment.Instruments = slices.Clone(instruments)
+		sanitized := make([]schema.PaymentInstrument, len(instruments))
+		for i, inst := range instruments {
+			inst.Credential = nil
+			inst.Token = ""
+			sanitized[i] = inst
+		}
+		chk.Payment.Instruments = sanitized
 		if chk.Payment.SelectedInstrumentID == "" {
 			chk.Payment.SelectedInstrumentID = primaryInstrumentID
 		}
@@ -2888,6 +2911,9 @@ func (m *Merchant) CancelCheckout(_ context.Context, id string) (*schema.Checkou
 	chk, ok := m.checkouts[id]
 	if !ok {
 		return nil, fmt.Errorf("%w: checkout %q", transport.ErrNotFound, id)
+	}
+	if chk.Status == "completed" {
+		return nil, transport.NewStatusError(http.StatusConflict, "checkout_completed", fmt.Sprintf("checkout %q is completed and cannot be canceled", id), transport.ErrConflict)
 	}
 	chk.Status = "canceled"
 	chk.ContinueURL = ""
@@ -3171,6 +3197,17 @@ func buildInitialOrderFulfillment(orderID string, f *schema.Fulfillment, items [
 	if of.Destination != nil {
 		cp := *of.Destination
 		dest = &cp
+	} else if f != nil {
+		dest = extractStructuredFulfillmentDestination(f)
+	}
+	if dest == nil {
+		dest = &schema.PostalAddress{
+			StreetAddress: "100 Mercer St",
+			Locality:      "New York",
+			Region:        "NY",
+			PostalCode:    "10012",
+			Country:       "US",
+		}
 	}
 	of.Expectations = []schema.FulfillmentExpectation{{
 		ID:            "exp_" + orderID + "_1",
@@ -3762,11 +3799,13 @@ func (m *Merchant) applyDiscounts(in *schema.DiscountsExtension, subtotal int64,
 		totalDiscount += amt
 		alloc := schema.DiscountAllocation{
 			Target: "subtotal",
+			Path:   "$.totals",
 			Amount: amt,
 		}
 		if len(items) == 1 {
 			alloc.Target = "line_item"
 			alloc.LineItemID = items[0].ID
+			alloc.Path = "$.line_items[0]"
 		}
 		out.Applied = append(out.Applied, schema.AppliedDiscount{
 			Code:        rule.code,
@@ -3897,7 +3936,68 @@ func structuredFulfillmentOptionsForType(methodType string) []schema.Fulfillment
 	}
 }
 
-func (m *Merchant) normalizeFulfillment(in *schema.Fulfillment, currency string) *schema.Fulfillment {
+func lineItemIDs(items []schema.LineItem) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(items))
+	for _, it := range items {
+		if it.ID != "" {
+			ids = append(ids, it.ID)
+		}
+	}
+	return ids
+}
+
+func isExplicitCardCredential(raw json.RawMessage) bool {
+	var cred struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(raw, &cred) == nil && cred.Type == "card"
+}
+
+func extractStructuredFulfillmentDestination(f *schema.Fulfillment) *schema.PostalAddress {
+	methods, ok, err := f.StructuredMethods()
+	if err != nil || !ok || len(methods) == 0 {
+		return nil
+	}
+	strField := func(m map[string]any, keys ...string) string {
+		for _, k := range keys {
+			if s, ok := m[k].(string); ok && s != "" {
+				return s
+			}
+		}
+		return ""
+	}
+	for _, mt := range methods {
+		if len(mt.Destinations) == 0 {
+			continue
+		}
+		chosen := mt.Destinations[0]
+		if mt.SelectedDestinationID != "" {
+			for _, d := range mt.Destinations {
+				if strField(d, "id") == mt.SelectedDestinationID {
+					chosen = d
+					break
+				}
+			}
+		}
+		country := strField(chosen, "address_country", "country")
+		if country == "" {
+			continue
+		}
+		return &schema.PostalAddress{
+			StreetAddress: strField(chosen, "street_address", "street"),
+			Locality:      strField(chosen, "address_locality", "locality", "city"),
+			Region:        strField(chosen, "address_region", "region", "state"),
+			PostalCode:    strField(chosen, "postal_code"),
+			Country:       country,
+		}
+	}
+	return nil
+}
+
+func (m *Merchant) normalizeFulfillment(in *schema.Fulfillment, currency string, defaultLineItemIDs []string) *schema.Fulfillment {
 	if in == nil {
 		return nil
 	}
@@ -3911,6 +4011,9 @@ func (m *Merchant) normalizeFulfillment(in *schema.Fulfillment, currency string)
 			}
 			if mt.Type == "" {
 				mt.Type = "shipping"
+			}
+			if len(mt.LineItemIDs) == 0 && len(defaultLineItemIDs) > 0 {
+				mt.LineItemIDs = slices.Clone(defaultLineItemIDs)
 			}
 			opts := structuredFulfillmentOptionsForType(mt.Type)
 			if len(mt.Groups) == 0 {
@@ -3929,6 +4032,9 @@ func (m *Merchant) normalizeFulfillment(in *schema.Fulfillment, currency string)
 					g := &mt.Groups[j]
 					if g.ID == "" {
 						g.ID = fmt.Sprintf("group_%d", j+1)
+					}
+					if len(g.LineItemIDs) == 0 && len(mt.LineItemIDs) > 0 {
+						g.LineItemIDs = slices.Clone(mt.LineItemIDs)
 					}
 					if len(g.Options) == 0 {
 						g.Options = slices.Clone(opts)

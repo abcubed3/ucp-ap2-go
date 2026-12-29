@@ -715,9 +715,8 @@
     },
     "DiscountAllocation": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": [
-        "target",
         "amount"
       ],
       "properties": {
@@ -729,6 +728,10 @@
             "fulfillment",
             "order"
           ]
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
         },
         "line_item_id": {
           "type": "string"

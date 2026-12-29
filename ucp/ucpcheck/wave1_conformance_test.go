@@ -358,4 +358,103 @@ func TestWave1ConformanceAlignments(t *testing.T) {
 			t.Fatalf("missing required link types in %+v", chk.Links)
 		}
 	})
+
+	t.Run("discounts carry path and accept path-only allocations", func(t *testing.T) {
+		status, data := doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions", ucpAgent, `{
+			"line_items": [{"item": {"id": "sku_espresso"}, "quantity": 1}],
+			"discounts": {"codes": ["SAVE10"]}
+		}`)
+		if status != http.StatusCreated {
+			t.Fatalf("POST /checkout-sessions discount status=%d body=%s", status, data)
+		}
+		var chk schema.Checkout
+		if err := json.Unmarshal(data, &chk); err != nil {
+			t.Fatalf("unmarshal chk: %v", err)
+		}
+		if chk.Discounts == nil || len(chk.Discounts.Applied) != 1 || len(chk.Discounts.Applied[0].Allocations) != 1 {
+			t.Fatalf("unexpected discounts: %+v", chk.Discounts)
+		}
+		if chk.Discounts.Applied[0].Allocations[0].Path != "$.line_items[0]" {
+			t.Fatalf("allocation path = %q, want $.line_items[0]", chk.Discounts.Applied[0].Allocations[0].Path)
+		}
+		// Client-supplied applied allocation with path only must pass validation.
+		status, data = doRawREST(t, httpClient, http.MethodPut, base+"/checkout-sessions/"+chk.ID, ucpAgent, `{
+			"discounts": {
+				"codes": ["SAVE10"],
+				"applied": [{"title": "Client Claim", "amount": 999, "allocations": [{"path": "$.line_items[0]", "amount": 999}]}]
+			}
+		}`)
+		if status != http.StatusOK {
+			t.Fatalf("PUT discount path-only status=%d body=%s", status, data)
+		}
+	})
+
+	t.Run("complete idempotency, credential stripping, order expectation destination, and cancel completed", func(t *testing.T) {
+		status, data := doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions", ucpAgent, `{
+			"line_items": [{"item": {"id": "sku_espresso"}, "quantity": 1}]
+		}`)
+		if status != http.StatusCreated {
+			t.Fatalf("create status=%d body=%s", status, data)
+		}
+		var chk schema.Checkout
+		if err := json.Unmarshal(data, &chk); err != nil {
+			t.Fatalf("unmarshal chk: %v", err)
+		}
+		completeBody := `{"payment":{"instruments":[{"id":"instr_1","handler_id":"card","type":"card","credential":{"type":"token","token":"tok_ok_visa"}}]}}`
+		status, data = doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions/"+chk.ID+"/complete", ucpAgent, completeBody)
+		if status != http.StatusOK {
+			t.Fatalf("complete status=%d body=%s", status, data)
+		}
+		var done1 schema.Checkout
+		if err := json.Unmarshal(data, &done1); err != nil {
+			t.Fatalf("unmarshal done1: %v", err)
+		}
+		if done1.Status != "completed" || done1.Order == nil {
+			t.Fatalf("unexpected completed checkout: %s", data)
+		}
+		if len(done1.Payment.Instruments) > 0 && (len(done1.Payment.Instruments[0].Credential) > 0 || done1.Payment.Instruments[0].Token != "") {
+			t.Fatalf("credential echoed in CompleteCheckout response: %s", data)
+		}
+		if done1.Order.Fulfillment == nil || len(done1.Order.Fulfillment.Expectations) == 0 || done1.Order.Fulfillment.Expectations[0].Destination == nil {
+			t.Fatalf("order fulfillment expectation missing destination: %+v", done1.Order.Fulfillment)
+		}
+
+		// Second completion must be idempotent and return the same order ID.
+		status, data = doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions/"+chk.ID+"/complete", ucpAgent, completeBody)
+		if status != http.StatusOK {
+			t.Fatalf("second complete status=%d body=%s", status, data)
+		}
+		var done2 schema.Checkout
+		if err := json.Unmarshal(data, &done2); err != nil {
+			t.Fatalf("unmarshal done2: %v", err)
+		}
+		if done2.OrderID != done1.OrderID {
+			t.Fatalf("second completion placed new order %q, want %q", done2.OrderID, done1.OrderID)
+		}
+
+		// Canceling completed checkout must return 409 checkout_completed.
+		status, data = doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions/"+chk.ID+"/cancel", ucpAgent, "")
+		if status != http.StatusConflict {
+			t.Fatalf("cancel completed status=%d want 409 body=%s", status, data)
+		}
+	})
+
+	t.Run("unsupported version returns 422 version_unsupported", func(t *testing.T) {
+		rootMux.HandleFunc("GET /agent-future/.well-known/ucp", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ucp":{"version":"2099-01-01","services":{},"capabilities":{},"payment_handlers":{}}}`))
+		})
+		status, data := doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions", `profile="https://agent.example/agent-future/.well-known/ucp"`, `{
+			"line_items": [{"item": {"id": "sku_espresso"}, "quantity": 1}]
+		}`)
+		if status != http.StatusUnprocessableEntity {
+			t.Fatalf("unsupported version status=%d want 422 body=%s", status, data)
+		}
+		var errBody struct {
+			Code string `json:"code"`
+		}
+		if err := json.Unmarshal(data, &errBody); err != nil || errBody.Code != "version_unsupported" {
+			t.Fatalf("unsupported version body=%s want code=version_unsupported", data)
+		}
+	})
 }
