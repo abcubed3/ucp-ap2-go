@@ -19,8 +19,8 @@ When running **multiple replicas** behind a load balancer—or when state must s
 > **Capacity planning note for `CheckoutSessionStore`:** Each `CheckoutSessionRecord` embeds `*negotiate.NegotiatedSession` (containing `Capabilities`, `CapabilityMap`, `ActiveCapabilities`, and `ActiveExtensions` alongside checkout digest, total, currency, `CompleteInProgress`, and line-item SKUs). Budget **~1–2 KB** per active checkout record (plus backend key/index overhead) rather than a minimal hash-only entry.
 >
 > **AP2 role storage SPIs (`ap2/agent`, `ap2/provider`, `ap2/processor`):**
-> - **`ap2/agent.MandateStore`** (default: bounded `agent.MemoryMandateStore`) — acquires exclusive anti-double-spend leases per Open Mandate handle before issuing closed chains and unlocks handles upon verified `unresolved_constraint` Rejection Receipts.
-> - **`ap2/provider.PaymentTokenStore`** (default: bounded `provider.MemoryPaymentTokenStore` / `provider.NewMemoryPaymentTokenStoreWithClock`) — enforces atomic cumulative budget and `max_occurrences` reservation across concurrent token issuances; implements optional `CommitAt(ctx, ref, now)` so `CredentialProvider.RecordPaymentReceipt` stamps `lastUsed` deterministically from the provider `Clock`.
+> - **`ap2/agent.MandateStore`** (default: bounded `agent.MemoryMandateStore`) — acquires exclusive anti-double-spend leases per Open Mandate handle before issuing closed chains and unlocks handles upon verified `unresolved_constraint` Rejection Receipts; implements optional `agent.SignLeaseUsageStore` (`AcquireSignLeaseWithUsage`) to return post-lock `UsageStats` in the same roundtrip.
+> - **`ap2/provider.PaymentTokenStore`** (default: bounded `provider.MemoryPaymentTokenStore` / `provider.NewMemoryPaymentTokenStoreWithClock`) — enforces atomic cumulative budget and `max_occurrences` reservation across concurrent token issuances; implements optional `provider.RecurrencePaymentTokenStore` (`ReserveWithRecurrence`) to enforce `max_occurrences` atomically in a single roundtrip and optional `CommitAt(ctx, ref, now)` so `CredentialProvider.RecordPaymentReceipt` stamps `lastUsed` deterministically from the provider `Clock`.
 > - **`ap2/processor.SettlementStore`** (default: bounded `processor.MemorySettlementStore`) — enforces atomic `BeginSettlement` / `FinishSettlement` replay and concurrent double-settlement protection keyed by `ClosedPaymentReference` across MPP replicas (`FinishSettlement` runs with `context.WithoutCancel(ctx)` so mid-flight client disconnects cannot strand in-flight locks).
 
 ---
@@ -78,6 +78,22 @@ Every custom backend must return (or wrap with `%w`) the exact sentinel errors b
 * **Key scoping & owner rules:** Key by `sessionID` bound to `rec.Owner` (typically the verified `UCP-Agent` profile URL). Reject empty `rec.ID` with `transport.ErrInvalidRequest`.
 * **Empty `Owner` handling:** When a session is created with `rec.Owner == ""` (unauthenticated/anonymous session), `ValidateAndTouch` and `Delete` permit any caller `owner`. When `rec.Owner != ""`, both `ValidateAndTouch` and `Delete` must return `transport.ErrUnauthorized` if the caller `owner` does not match.
 * **Sliding idle timeout:** `ValidateAndTouch` checks expiry first (returning `transport.ErrNotFound` for missing or expired sessions) and extends `ExpiresAt` to `now + ttl` on success. Configuring `mcp.SessionStore` (or using the MCP proxy) runs the underlying MCP SDK in stateless mode so requests can hit any pod.
+
+---
+
+## Optional AP2 store extensions (reducing remote roundtrips)
+
+Remote multi-replica implementations of `ap2/agent.MandateStore` and `ap2/provider.PaymentTokenStore` remain 100% backwards-compatible without implementing any extra methods. To eliminate extra sequential TOCTOU verification roundtrips on high-latency backends (Redis, PostgreSQL, Cloud Spanner), custom stores can opt in to the extension interfaces below, which `MandateSigner` and `CredentialProvider` detect via type assertion:
+
+### `agent.SignLeaseUsageStore` (`AcquireSignLeaseWithUsage`)
+* **Signature:** `AcquireSignLeaseWithUsage(ctx context.Context, id MandateHandleID, now time.Time, amount mandate.Amount, periodKey string) (leaseID string, usage UsageStats, err error)`
+* **Atomicity requirement:** Implementations must read the returned `UsageStats` (`PastSpend`, `TotalUses`, `LastUsedAt`, `Currency`) inside the **exact same atomic lock or transaction** (e.g., Redis Lua script, PostgreSQL `SELECT ... FOR UPDATE`, Spanner `ReadWriteTransaction`) that validates handle status and transitions the handle to `StatusInFlight`. Reading usage outside the lock re-opens a TOCTOU window against concurrent `RecordReceipt` calls.
+* **Roundtrip reduction & fallback:** Reduces `MandateSigner.SignClosedPayment` from 4 store calls (`Get`, `AcquireSignLease`, `Get`, `AttachLeaseReference`) to 3 (`Get`, `AcquireSignLeaseWithUsage`, `AttachLeaseReference`). When `UsageStats` changed between the initial `Get` and lease acquisition, `MandateSigner` re-runs `EvaluatePayment` and calls `ReleaseLeaseOnSignError` on violation. Stores that do not implement `SignLeaseUsageStore` automatically fall back to `AcquireSignLease` followed by `Get`.
+
+### `provider.RecurrencePaymentTokenStore` (`ReserveWithRecurrence`)
+* **Signature:** `ReserveWithRecurrence(ctx context.Context, req BudgetReserveRequest, maxOccurrences *int64, now time.Time) (TokenRecord, error)`
+* **Atomicity requirement:** When `maxOccurrences != nil`, implementations must check `committed_uses + reserved_uses >= *maxOccurrences` inside the **exact same atomic lock or transaction** as the `BudgetMax` check and fail with `verify.ErrRecurrenceExceeded` **before** inserting the token record or incrementing reserved spend/uses. Do not create a reservation and roll it back on breach.
+* **Roundtrip reduction & fallback:** Reduces recurring `CredentialProvider.IssuePaymentCredential` from 3 store calls (`CommittedAndReservedSpend`, `Reserve`, `CommittedAndReservedSpend`) to 2 (`CommittedAndReservedSpend`, `ReserveWithRecurrence`) on success, and from 4 calls (adding a compensating `Release`) to 2 calls on concurrent `max_occurrences` breaches. Stores that do not implement `RecurrencePaymentTokenStore` automatically retain the post-reserve `CommittedAndReservedSpend` check and compensating `Release`.
 
 ---
 

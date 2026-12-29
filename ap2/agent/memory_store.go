@@ -190,12 +190,25 @@ func (s *MemoryMandateStore) Revoke(ctx context.Context, id MandateHandleID) err
 	return nil
 }
 
+var (
+	_ MandateStore        = (*MemoryMandateStore)(nil)
+	_ SignLeaseUsageStore = (*MemoryMandateStore)(nil)
+)
+
 // AcquireSignLease atomically reserves an exclusive signing lease on id, failing
 // with [ErrDoubleSpendInFlight] whenever another un-rejected presentation is active.
 func (s *MemoryMandateStore) AcquireSignLease(ctx context.Context, id MandateHandleID, now time.Time, amount mandate.Amount, periodKey string) (string, error) {
+	leaseID, _, err := s.AcquireSignLeaseWithUsage(ctx, id, now, amount, periodKey)
+	return leaseID, err
+}
+
+// AcquireSignLeaseWithUsage implements [SignLeaseUsageStore], atomically
+// reserving an exclusive signing lease on id and returning a defensive copy of
+// the handle's authoritative [UsageStats] under the same lock.
+func (s *MemoryMandateStore) AcquireSignLeaseWithUsage(ctx context.Context, id MandateHandleID, now time.Time, amount mandate.Amount, periodKey string) (string, UsageStats, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return "", UsageStats{}, err
 		}
 	}
 	if now.IsZero() {
@@ -206,43 +219,43 @@ func (s *MemoryMandateStore) AcquireSignLease(ctx context.Context, id MandateHan
 
 	rec, ok := s.records[id]
 	if !ok {
-		return "", ErrHandleNotFound
+		return "", UsageStats{}, ErrHandleNotFound
 	}
 	expireRecordIfDue(rec, now)
 	switch rec.data.Status {
 	case StatusRevoked:
-		return "", ErrHandleRevoked
+		return "", UsageStats{}, ErrHandleRevoked
 	case StatusExpired:
-		return "", ErrHandleExpired
+		return "", UsageStats{}, ErrHandleExpired
 	case StatusExhausted:
-		return "", ErrHandleExhausted
+		return "", UsageStats{}, ErrHandleExhausted
 	case StatusInFlight:
-		return "", ErrDoubleSpendInFlight
+		return "", UsageStats{}, ErrDoubleSpendInFlight
 	case StatusActive:
 	default:
-		return "", fmt.Errorf("%w: unexpected status %q", ErrInvalidHandle, rec.data.Status)
+		return "", UsageStats{}, fmt.Errorf("%w: unexpected status %q", ErrInvalidHandle, rec.data.Status)
 	}
 	if rec.data.ActiveLease != nil {
-		return "", ErrDoubleSpendInFlight
+		return "", UsageStats{}, ErrDoubleSpendInFlight
 	}
 	if amount.Amount < 0 {
-		return "", fmt.Errorf("%w: amount must be non-negative", ErrInvalidHandle)
+		return "", UsageStats{}, fmt.Errorf("%w: amount must be non-negative", ErrInvalidHandle)
 	}
 	if rec.data.Usage.Currency != "" && amount.Currency != "" && amount.Amount > 0 && amount.Currency != rec.data.Usage.Currency {
-		return "", fmt.Errorf("%w: currency %q does not match handle currency %q", ErrInvalidHandle, amount.Currency, rec.data.Usage.Currency)
+		return "", UsageStats{}, fmt.Errorf("%w: currency %q does not match handle currency %q", ErrInvalidHandle, amount.Currency, rec.data.Usage.Currency)
 	}
 	if periodKey != "" {
 		if _, used := rec.usedPeriods[periodKey]; used {
-			return "", fmt.Errorf("%w: period %q already executed", ErrDoubleSpendBlocked, periodKey)
+			return "", UsageStats{}, fmt.Errorf("%w: period %q already executed", ErrDoubleSpendBlocked, periodKey)
 		}
 		if len(rec.usedPeriods) >= defaultMaxUsedPeriods {
-			return "", fmt.Errorf("%w: recurrence period history capacity reached", ErrInvalidHandle)
+			return "", UsageStats{}, fmt.Errorf("%w: recurrence period history capacity reached", ErrInvalidHandle)
 		}
 	}
 
 	leaseID, err := randomHexID("lease_")
 	if err != nil {
-		return "", err
+		return "", UsageStats{}, err
 	}
 	rec.data.Status = StatusInFlight
 	rec.data.ActiveLease = &SignLease{
@@ -251,7 +264,7 @@ func (s *MemoryMandateStore) AcquireSignLease(ctx context.Context, id MandateHan
 		PeriodKey:  periodKey,
 		AcquiredAt: now,
 	}
-	return leaseID, nil
+	return leaseID, cloneUsageStats(rec.data.Usage), nil
 }
 
 // AttachLeaseReference binds the canonical `ClosedMandateJWT` digest to leaseID.

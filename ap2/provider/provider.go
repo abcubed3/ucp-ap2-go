@@ -259,7 +259,7 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 		return nil, rej, verify.ErrExpired
 	}
 
-	rec, rErr := p.store.Reserve(ctx, BudgetReserveRequest{
+	reserveReq := BudgetReserveRequest{
 		Record: TokenRecord{
 			ClosedPaymentReference: verified.ClosedPaymentReference,
 			TransactionID:          verified.ClosedMandate.TransactionID,
@@ -272,14 +272,25 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 		},
 		BudgetCurrency: budgetCur,
 		BudgetMax:      budgetMax,
-	}, now)
+	}
+
+	var rec TokenRecord
+	var rErr error
+	recurrenceEnforced := false
+	if rs, ok := p.store.(RecurrencePaymentTokenStore); ok {
+		rec, rErr = rs.ReserveWithRecurrence(ctx, reserveReq, maxOccurrences, now)
+		recurrenceEnforced = true
+	} else {
+		rec, rErr = p.store.Reserve(ctx, reserveReq, now)
+	}
 	if rErr != nil {
 		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, mapVerificationErrorToReceiptCode(rErr), rErr.Error(), now)
 		return nil, rej, rErr
 	}
 
-	// Post-reserve recurrence guard closes the TOCTOU window for concurrent max_occurrences requests.
-	if maxOccurrences != nil {
+	// Post-reserve recurrence guard closes the TOCTOU window for concurrent max_occurrences
+	// requests when the store does not implement RecurrencePaymentTokenStore.
+	if maxOccurrences != nil && !recurrenceEnforced {
 		_, postUses, _, postErr := p.store.CommittedAndReservedSpend(ctx, budgetKey)
 		if postErr != nil || (postUses > 0 && postUses-1 >= *maxOccurrences) {
 			_, _ = p.store.Release(ctx, rec.ClosedPaymentReference, "recurrence exceeded")
