@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/ap2/v0.x.y`, `otel/ucp/v0.x.y`, `connect/v0.x.y`).
 
+## [0.5.0] - 2026-12-29
+
+### Added
+
+- feat(ci): add Stitch Loop sites accessibility audit sync workflow (9e6e5be)
+
+### Changed
+
+- refactor(tools): remove VERSION file and derive/prompt semver from commits and tags (1d705f9)
+- refactor(tools): consolidate release and verification scripts into Go tools CLI (43d4c48)
+- refactor(release): simplify 5-module release into 3-wave grouped pipeline (8f0f381)
+
 ## [Unreleased]
 
 ## [0.4.0] - 2026-12-29
