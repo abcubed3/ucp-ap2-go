@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"math/big"
 	"strings"
 	"testing"
 	"time"
@@ -135,6 +136,12 @@ func signES256Direct(priv *ecdsa.PrivateKey, signingInput string) (string, error
 	p1363, err := vdc.ES256DERToP1363(der)
 	if err != nil {
 		return "", err
+	}
+	n := elliptic.P256().Params().N
+	halfN := new(big.Int).Rsh(n, 1)
+	s := new(big.Int).SetBytes(p1363[32:])
+	if s.Cmp(halfN) > 0 {
+		new(big.Int).Sub(n, s).FillBytes(p1363[32:])
 	}
 	return base64.RawURLEncoding.EncodeToString(p1363), nil
 }
@@ -366,4 +373,169 @@ func TestSelectMinimalMandateDisclosuresMissingMerchantID(t *testing.T) {
 	if len(revealed) != 1 || revealed[0].(map[string]any)["id"] != "merch_real" {
 		t.Fatalf("expected only merch_real, got %#v", revealed)
 	}
+}
+
+func TestECDSALowSSigningAndVerification(t *testing.T) {
+	t.Parallel()
+
+	curves := []struct {
+		name     string
+		alg      string
+		curve    elliptic.Curve
+		coordLen int
+	}{
+		{name: "ES256", alg: vdc.AlgES256, curve: elliptic.P256(), coordLen: 32},
+		{name: "ES384", alg: vdc.AlgES384, curve: elliptic.P384(), coordLen: 48},
+		{name: "ES512", alg: vdc.AlgES512, curve: elliptic.P521(), coordLen: 66},
+	}
+
+	payload := []byte(`{"sub":"low-s-test"}`)
+	for _, tc := range curves {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			priv, err := ecdsa.GenerateKey(tc.curve, rand.Reader)
+			if err != nil {
+				t.Fatalf("GenerateKey(%s): %v", tc.name, err)
+			}
+			order := tc.curve.Params().N
+			halfN := new(big.Int).Rsh(order, 1)
+
+			// 1. Repeatedly sign compact and detached JWS; every signature must have 1 <= R < N and 1 <= S <= N/2.
+			var sampleCompact, sampleDetached string
+			for i := range 32 {
+				tok, err := vdc.SignJWS(priv, vdc.JWSHeader{Typ: "JWT"}, payload)
+				if err != nil {
+					t.Fatalf("SignJWS(%s #%d): %v", tc.name, i, err)
+				}
+				assertLowSJWSSegment(t, tok, tc.coordLen, order, halfN)
+				if _, err := vdc.VerifyJWS(&priv.PublicKey, tok, vdc.JWSVerifyOptions{}); err != nil {
+					t.Fatalf("VerifyJWS(%s #%d): %v", tc.name, i, err)
+				}
+				if i == 0 {
+					sampleCompact = tok
+				}
+
+				det, err := vdc.SignDetachedJWS(priv, vdc.JWSHeader{Typ: "JWT"}, payload)
+				if err != nil {
+					t.Fatalf("SignDetachedJWS(%s #%d): %v", tc.name, i, err)
+				}
+				assertLowSJWSSegment(t, det, tc.coordLen, order, halfN)
+				if _, err := vdc.VerifyDetachedJWS(&priv.PublicKey, det, payload, vdc.JWSVerifyOptions{}); err != nil {
+					t.Fatalf("VerifyDetachedJWS(%s #%d): %v", tc.name, i, err)
+				}
+				if i == 0 {
+					sampleDetached = det
+				}
+			}
+
+			// 2. Flip S -> N - S (high-S malleation) and confirm strict verification rejects it.
+			highSCompact := malleateJWSHighS(t, sampleCompact, tc.coordLen, order)
+			if _, err := vdc.VerifyJWS(&priv.PublicKey, highSCompact, vdc.JWSVerifyOptions{}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+				t.Fatalf("VerifyJWS(high-S %s): got %v, want ErrSignatureInvalid", tc.name, err)
+			}
+			if _, err := vdc.VerifyJWS(&priv.PublicKey, highSCompact, vdc.JWSVerifyOptions{AllowHighSECDSA: true}); err != nil {
+				t.Fatalf("VerifyJWS(high-S %s, AllowHighSECDSA=true): %v", tc.name, err)
+			}
+
+			highSDetached := malleateJWSHighS(t, sampleDetached, tc.coordLen, order)
+			if _, err := vdc.VerifyDetachedJWS(&priv.PublicKey, highSDetached, payload, vdc.JWSVerifyOptions{}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+				t.Fatalf("VerifyDetachedJWS(high-S %s): got %v, want ErrSignatureInvalid", tc.name, err)
+			}
+			if _, err := vdc.VerifyDetachedJWS(&priv.PublicKey, highSDetached, payload, vdc.JWSVerifyOptions{AllowHighSECDSA: true}); err != nil {
+				t.Fatalf("VerifyDetachedJWS(high-S %s, AllowHighSECDSA=true): %v", tc.name, err)
+			}
+
+			// 3. CanonicalizeCompactJWS maps high-S back to the exact canonical low-S JWS.
+			canonFromHigh, err := vdc.CanonicalizeCompactJWS(highSCompact)
+			if err != nil {
+				t.Fatalf("CanonicalizeCompactJWS(high-S %s): %v", tc.name, err)
+			}
+			if canonFromHigh != sampleCompact {
+				t.Fatalf("CanonicalizeCompactJWS(%s) mismatch:\n got: %s\nwant: %s", tc.name, canonFromHigh, sampleCompact)
+			}
+			canonFromLow, err := vdc.CanonicalizeCompactJWS(sampleCompact)
+			if err != nil || canonFromLow != sampleCompact {
+				t.Fatalf("CanonicalizeCompactJWS(low-S %s): err=%v same=%v", tc.name, err, canonFromLow == sampleCompact)
+			}
+
+			// 4. Out-of-range scalars (R == 0, S == 0, R == N, S == N) fail closed even with AllowHighSECDSA.
+			parts := strings.Split(sampleCompact, ".")
+			origSig, err := base64.RawURLEncoding.DecodeString(parts[2])
+			if err != nil {
+				t.Fatalf("DecodeString: %v", err)
+			}
+			orderBytes := make([]byte, tc.coordLen)
+			order.FillBytes(orderBytes)
+			badSigs := map[string][]byte{
+				"R_zero":  append(make([]byte, tc.coordLen), origSig[tc.coordLen:]...),
+				"S_zero":  append(append([]byte(nil), origSig[:tc.coordLen]...), make([]byte, tc.coordLen)...),
+				"R_eq_N":  append(append([]byte(nil), orderBytes...), origSig[tc.coordLen:]...),
+				"S_eq_N":  append(append([]byte(nil), origSig[:tc.coordLen]...), orderBytes...),
+			}
+			for label, rawSig := range badSigs {
+				badTok := parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(rawSig)
+				if _, err := vdc.VerifyJWS(&priv.PublicKey, badTok, vdc.JWSVerifyOptions{AllowHighSECDSA: true}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+					t.Fatalf("VerifyJWS(%s %s): got %v, want ErrSignatureInvalid", tc.name, label, err)
+				}
+			}
+		})
+	}
+
+	// 5. EdDSA signing, verification, and CanonicalizeCompactJWS remain unchanged.
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	edTok, err := vdc.SignJWS(edPriv, vdc.JWSHeader{Typ: "JWT"}, payload)
+	if err != nil {
+		t.Fatalf("SignJWS(EdDSA): %v", err)
+	}
+	if _, err := vdc.VerifyJWS(edPub, edTok, vdc.JWSVerifyOptions{}); err != nil {
+		t.Fatalf("VerifyJWS(EdDSA): %v", err)
+	}
+	canonEd, err := vdc.CanonicalizeCompactJWS(edTok)
+	if err != nil || canonEd != edTok {
+		t.Fatalf("CanonicalizeCompactJWS(EdDSA): err=%v unchanged=%v", err, canonEd == edTok)
+	}
+}
+
+func assertLowSJWSSegment(t *testing.T, jws string, coordLen int, order, halfN *big.Int) {
+	t.Helper()
+	parts := strings.Split(jws, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 JWS parts, got %d", len(parts))
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("DecodeString(sig): %v", err)
+	}
+	if len(sig) != 2*coordLen {
+		t.Fatalf("sig len = %d, want %d", len(sig), 2*coordLen)
+	}
+	r := new(big.Int).SetBytes(sig[:coordLen])
+	s := new(big.Int).SetBytes(sig[coordLen:])
+	if r.Sign() <= 0 || r.Cmp(order) >= 0 {
+		t.Fatalf("R out of range [1, N-1]")
+	}
+	if s.Sign() <= 0 || s.Cmp(halfN) > 0 {
+		t.Fatalf("S not in canonical low-S range [1, N/2]")
+	}
+}
+
+func malleateJWSHighS(t *testing.T, jws string, coordLen int, order *big.Int) string {
+	t.Helper()
+	parts := strings.Split(jws, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 JWS parts, got %d", len(parts))
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("DecodeString(sig): %v", err)
+	}
+	s := new(big.Int).SetBytes(sig[coordLen:])
+	highS := new(big.Int).Sub(order, s)
+	out := make([]byte, len(sig))
+	copy(out[:coordLen], sig[:coordLen])
+	highS.FillBytes(out[coordLen:])
+	return parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(out)
 }

@@ -27,6 +27,7 @@ type CheckoutJWTConfig struct {
 	AllowEdDSACheckoutJWT bool
 	MinEntropyBytes       int
 	AllowedAlgs           []string
+	AllowHighSECDSA       bool
 }
 
 // SignCheckoutJWT canonicalizes checkoutPayload and signs it as a compact JWS.
@@ -97,7 +98,8 @@ func VerifyCheckoutJWT(pub crypto.PublicKey, checkoutJWT, expectedHash, sdAlg st
 		}
 	}
 	parsed, err := VerifyJWS(pub, checkoutJWT, JWSVerifyOptions{
-		AllowedAlgs: allowed,
+		AllowedAlgs:     allowed,
+		AllowHighSECDSA: cfg.AllowHighSECDSA,
 	})
 	if err != nil {
 		return nil, err

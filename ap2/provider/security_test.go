@@ -4,9 +4,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -357,4 +360,240 @@ func TestMemoryPaymentTokenStoreDeterministicCommitClock(t *testing.T) {
 	if err != nil || lastUsed == nil || !lastUsed.Equal(providerCommitAt) {
 		t.Fatalf("expected provider lastUsed=%v, got %v (err=%v)", providerCommitAt, lastUsed, err)
 	}
+}
+
+func TestCredentialProviderRejectsMalleatedHighSMandateChain(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	clk := func() time.Time { return now }
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	cpPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(cp): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+
+	maxOcc := int64(1)
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "oc_malleate"}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 1000}).
+		AddConstraint(mandate.PaymentBudgetConstraint{Currency: "USD", Max: 1000}).
+		AddConstraint(mandate.PaymentAgentRecurrenceConstraint{
+			Frequency:      mandate.FrequencyOnDemand,
+			MaxOccurrences: &maxOcc,
+		}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPayment Build: %v", err)
+	}
+	opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+
+	pm1, err := mandate.NewPaymentMandateBuilder().
+		TransactionID("txn_malleate_1").
+		Payee(mandate.Merchant{ID: "merch_1", Name: "Acme"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 1000}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_1", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build(1): %v", err)
+	}
+	chain1, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://cp.example",
+		Nonce:    "n_malleate_1",
+		IssuedAt: now.Unix(),
+	}, pm1)
+	if err != nil {
+		t.Fatalf("DelegateMandate(1): %v", err)
+	}
+
+	// Attack 1: malleate terminal PaymentMandate signature to high-S to bypass ErrDuplicateReference.
+	malleatedTermChain := malleateChainHopHighS(t, chain1, 1)
+
+	// Attack 2: malleate root OpenPaymentMandate signature to high-S and re-delegate with agentPriv
+	// so sd_hash binds to the malleated root, attempting to obtain a fresh OpenPaymentSDHash budget key.
+	malleatedRootTok := malleateChainHopHighS(t, opTok, 0)
+	pm2, err := mandate.NewPaymentMandateBuilder().
+		TransactionID("txn_malleate_2").
+		Payee(mandate.Merchant{ID: "merch_1", Name: "Acme"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 1000}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_1", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build(2): %v", err)
+	}
+	malleatedRootChain, err := vdc.DelegateMandate(malleatedRootTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://cp.example",
+		Nonce:    "n_malleate_2",
+		IssuedAt: now.Unix(),
+	}, pm2)
+	if err != nil {
+		t.Fatalf("DelegateMandate(malleated root): %v", err)
+	}
+
+	sharedStore := provider.NewMemoryPaymentTokenStore()
+	cpStrict, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
+		Issuer: "https://cp.example",
+		Signer: cpPriv,
+		Store:  sharedStore,
+		Clock:  clk,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCredentialProvider(strict): %v", err)
+	}
+
+	// Initial canonical credential succeeds and exhausts the 1000-unit budget / 1 occurrence.
+	cred, rej, err := cpStrict.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+		PaymentMandateChain:      chain1,
+		ExpectedOpenCheckoutHash: "oc_malleate",
+	})
+	if err != nil || rej != "" || cred == nil {
+		t.Fatalf("initial IssuePaymentCredential failed: cred=%+v rej=%q err=%v", cred, rej, err)
+	}
+
+	// Strict mode rejects both malleated chains at signature verification.
+	if _, _, err := cpStrict.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+		PaymentMandateChain:      malleatedTermChain,
+		ExpectedOpenCheckoutHash: "oc_malleate",
+	}); !errors.Is(err, verify.ErrSignatureInvalid) {
+		t.Fatalf("malleated terminal chain (strict): got %v, want verify.ErrSignatureInvalid", err)
+	}
+	if _, _, err := cpStrict.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+		PaymentMandateChain:      malleatedRootChain,
+		ExpectedOpenCheckoutHash: "oc_malleate",
+	}); !errors.Is(err, verify.ErrSignatureInvalid) {
+		t.Fatalf("malleated root chain (strict): got %v, want verify.ErrSignatureInvalid", err)
+	}
+
+	// Defense in depth: even with AllowHighSECDSA=true, canonicalized ClosedPaymentReference and
+	// OpenPaymentSDHash still block duplicate token issuance and budget/recurrence bypass.
+	cpCompat, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
+		Issuer: "https://cp.example",
+		Signer: cpPriv,
+		Store:  sharedStore,
+		Clock:  clk,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+			AllowHighSECDSA:              true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCredentialProvider(compat): %v", err)
+	}
+	if _, _, err := cpCompat.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+		PaymentMandateChain:      malleatedTermChain,
+		ExpectedOpenCheckoutHash: "oc_malleate",
+	}); !errors.Is(err, verify.ErrUnresolvedConstraint) && !errors.Is(err, verify.ErrBudgetExceeded) && !errors.Is(err, provider.ErrDuplicateReference) {
+		t.Fatalf("malleated terminal chain (compat): got %v, want budget/constraint/duplicate error", err)
+	}
+	if _, _, err := cpCompat.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+		PaymentMandateChain:      malleatedRootChain,
+		ExpectedOpenCheckoutHash: "oc_malleate",
+	}); !errors.Is(err, verify.ErrUnresolvedConstraint) && !errors.Is(err, verify.ErrBudgetExceeded) && !errors.Is(err, verify.ErrRecurrenceExceeded) {
+		t.Fatalf("malleated root chain (compat): got %v, want budget/constraint/recurrence error", err)
+	}
+
+	// Verify ErrDuplicateReference directly when budget headroom allows a second spend.
+	opWide, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "oc_dup"}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 5000}).
+		AddConstraint(mandate.PaymentBudgetConstraint{Currency: "USD", Max: 5000}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPayment Build(wide): %v", err)
+	}
+	opWideTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, opWide, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2(wide): %v", err)
+	}
+	pmWide, err := mandate.NewPaymentMandateBuilder().
+		TransactionID("txn_dup_1").
+		Payee(mandate.Merchant{ID: "merch_1", Name: "Acme"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 500}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_1", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build(wide): %v", err)
+	}
+	wideChain, err := vdc.DelegateMandate(opWideTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://cp.example",
+		Nonce:    "n_dup_1",
+		IssuedAt: now.Unix(),
+	}, pmWide)
+	if err != nil {
+		t.Fatalf("DelegateMandate(wide): %v", err)
+	}
+	if _, rej, err := cpCompat.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+		PaymentMandateChain:      wideChain,
+		ExpectedOpenCheckoutHash: "oc_dup",
+	}); err != nil || rej != "" {
+		t.Fatalf("initial wide IssuePaymentCredential failed: rej=%q err=%v", rej, err)
+	}
+	malleatedWideChain := malleateChainHopHighS(t, wideChain, 1)
+	if _, _, err := cpCompat.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+		PaymentMandateChain:      malleatedWideChain,
+		ExpectedOpenCheckoutHash: "oc_dup",
+	}); !errors.Is(err, provider.ErrDuplicateReference) {
+		t.Fatalf("malleated wide terminal chain (compat): got %v, want provider.ErrDuplicateReference", err)
+	}
+}
+
+func malleateChainHopHighS(t *testing.T, chain string, hopIdx int) string {
+	t.Helper()
+	hops := strings.Split(chain, "~~")
+	if hopIdx < 0 || hopIdx >= len(hops) {
+		t.Fatalf("hopIdx %d out of range [0, %d)", hopIdx, len(hops))
+	}
+	jwtPart, rest, hasTilde := strings.Cut(hops[hopIdx], "~")
+	parts := strings.Split(jwtPart, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 JWT segments, got %d", len(parts))
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("DecodeString: %v", err)
+	}
+	order := elliptic.P256().Params().N
+	highS := new(big.Int).Sub(order, new(big.Int).SetBytes(sig[32:]))
+	out := make([]byte, 64)
+	copy(out[:32], sig[:32])
+	highS.FillBytes(out[32:])
+	malleatedJWT := parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(out)
+	if hasTilde {
+		hops[hopIdx] = malleatedJWT + "~" + rest
+	} else {
+		hops[hopIdx] = malleatedJWT
+	}
+	return strings.Join(hops, "~~")
 }

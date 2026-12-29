@@ -1,10 +1,14 @@
 package receipt_test
 
 import (
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"math/big"
+	"strings"
 	"testing"
 
 	"ap2.abcubed3.dev/receipt"
@@ -114,5 +118,41 @@ func TestMandateReferenceFailClosedOnMalformedSDAlg(t *testing.T) {
 				t.Fatalf("MandateReference(%s): got %v, want ErrInvalidChain", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestMandateReferenceCanonicalizesHighSECDSA(t *testing.T) {
+	t.Parallel()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tok, err := vdc.SignJWS(priv, vdc.JWSHeader{Typ: "vc+sd-jwt"}, []byte(`{"vct":"mandate.payment.1"}`))
+	if err != nil {
+		t.Fatalf("SignJWS: %v", err)
+	}
+	parts := strings.Split(tok, ".")
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("DecodeString: %v", err)
+	}
+	order := elliptic.P256().Params().N
+	highS := new(big.Int).Sub(order, new(big.Int).SetBytes(sig[32:]))
+	malleatedSig := make([]byte, 64)
+	copy(malleatedSig[:32], sig[:32])
+	highS.FillBytes(malleatedSig[32:])
+	highSTok := parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(malleatedSig)
+
+	canonRef, err := receipt.MandateReference(tok + "~")
+	if err != nil {
+		t.Fatalf("MandateReference(canonical): %v", err)
+	}
+	highSRef, err := receipt.MandateReference(highSTok + "~")
+	if err != nil {
+		t.Fatalf("MandateReference(high-S): %v", err)
+	}
+	if canonRef != highSRef {
+		t.Fatalf("MandateReference mismatch for high-S malleation: canonical=%q highS=%q", canonRef, highSRef)
 	}
 }

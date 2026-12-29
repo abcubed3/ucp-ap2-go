@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"slices"
 	"strings"
 
@@ -47,11 +48,24 @@ var (
 	ErrMissingKeyBinding = errors.New("vdc: missing key binding jwt")
 )
 
+var (
+	p256Order = elliptic.P256().Params().N
+	p256HalfN = new(big.Int).Rsh(p256Order, 1)
+
+	p384Order = elliptic.P384().Params().N
+	p384HalfN = new(big.Int).Rsh(p384Order, 1)
+
+	p521Order = elliptic.P521().Params().N
+	p521HalfN = new(big.Int).Rsh(p521Order, 1)
+)
+
 type ecdsaAlgParams struct {
 	curve    elliptic.Curve
 	hash     crypto.Hash
 	coordLen int
 	sum      func([]byte) []byte
+	order    *big.Int
+	halfN    *big.Int
 }
 
 func lookupECDSAAlg(alg string) (ecdsaAlgParams, bool) {
@@ -65,6 +79,8 @@ func lookupECDSAAlg(alg string) (ecdsaAlgParams, bool) {
 				d := sha256.Sum256(b)
 				return d[:]
 			},
+			order: p256Order,
+			halfN: p256HalfN,
 		}, true
 	case AlgES384:
 		return ecdsaAlgParams{
@@ -75,6 +91,8 @@ func lookupECDSAAlg(alg string) (ecdsaAlgParams, bool) {
 				d := sha512.Sum384(b)
 				return d[:]
 			},
+			order: p384Order,
+			halfN: p384HalfN,
 		}, true
 	case AlgES512:
 		return ecdsaAlgParams{
@@ -85,6 +103,8 @@ func lookupECDSAAlg(alg string) (ecdsaAlgParams, bool) {
 				d := sha512.Sum512(b)
 				return d[:]
 			},
+			order: p521Order,
+			halfN: p521HalfN,
 		}, true
 	default:
 		return ecdsaAlgParams{}, false
@@ -112,6 +132,10 @@ type JWSVerifyOptions struct {
 	// AllowEmbeddedJWK allows using header.JWK when pub is nil. Must only be used
 	// when the caller subsequently validates the returned Key thumbprint against a trusted root.
 	AllowEmbeddedJWK bool
+	// AllowHighSECDSA opts into accepting non-canonical high-S (S > N/2) ECDSA
+	// signatures emitted by external RFC 7515 signers. Defaults to false
+	// (strict canonical low-S enforcement).
+	AllowHighSECDSA bool
 }
 
 // ParsedJWS contains the verified JWS header, payload bytes, and signer JWK.
@@ -266,6 +290,10 @@ func signRawJWS(signer crypto.Signer, header JWSHeader, payload []byte, detached
 		if err != nil {
 			return "", nil, fmt.Errorf("transcoding %s signature: %w", header.Alg, err)
 		}
+		sig, _, err = normalizeECDSAP1363LowS(sig, spec)
+		if err != nil {
+			return "", nil, fmt.Errorf("normalizing %s signature: %w", header.Alg, err)
+		}
 	} else if header.Alg == AlgEdDSA {
 		sig, err = signer.Sign(rand.Reader, []byte(signingInput), crypto.Hash(0))
 		if err != nil {
@@ -369,6 +397,9 @@ func verifySegments(pub crypto.PublicKey, encHdr, encPayload, encSig string, pay
 		ecPub, ok := verifyPub.(*ecdsa.PublicKey)
 		if !ok || ecPub.Curve != spec.curve {
 			return nil, fmt.Errorf("%w: %s requires matching ECDSA curve key", ErrAlgDisallowed, header.Alg)
+		}
+		if err := validateECDSAP1363(sigBytes, spec, opts.AllowHighSECDSA); err != nil {
+			return nil, fmt.Errorf("%s: %w", header.Alg, err)
 		}
 		derSig, err := ECDSAP1363ToDER(sigBytes, spec.coordLen)
 		if err != nil {
@@ -729,4 +760,75 @@ func isAllZero(b []byte) bool {
 		}
 	}
 	return true
+}
+
+func normalizeECDSAP1363LowS(p1363 []byte, spec ecdsaAlgParams) ([]byte, bool, error) {
+	if len(p1363) != 2*spec.coordLen {
+		return nil, false, fmt.Errorf("%w: expected %d-byte P1363 signature, got %d", ErrSignatureInvalid, 2*spec.coordLen, len(p1363))
+	}
+	r := new(big.Int).SetBytes(p1363[:spec.coordLen])
+	s := new(big.Int).SetBytes(p1363[spec.coordLen:])
+	if r.Sign() <= 0 || r.Cmp(spec.order) >= 0 {
+		return nil, false, fmt.Errorf("%w: ECDSA signature R out of range", ErrSignatureInvalid)
+	}
+	if s.Sign() <= 0 || s.Cmp(spec.order) >= 0 {
+		return nil, false, fmt.Errorf("%w: ECDSA signature S out of range", ErrSignatureInvalid)
+	}
+	if s.Cmp(spec.halfN) <= 0 {
+		return p1363, false, nil
+	}
+	lowS := new(big.Int).Sub(spec.order, s)
+	out := make([]byte, 2*spec.coordLen)
+	copy(out[:spec.coordLen], p1363[:spec.coordLen])
+	lowS.FillBytes(out[spec.coordLen:])
+	return out, true, nil
+}
+
+func validateECDSAP1363(p1363 []byte, spec ecdsaAlgParams, allowHighS bool) error {
+	if len(p1363) != 2*spec.coordLen {
+		return fmt.Errorf("%w: expected %d-byte P1363 signature, got %d", ErrSignatureInvalid, 2*spec.coordLen, len(p1363))
+	}
+	r := new(big.Int).SetBytes(p1363[:spec.coordLen])
+	s := new(big.Int).SetBytes(p1363[spec.coordLen:])
+	if r.Sign() <= 0 || r.Cmp(spec.order) >= 0 {
+		return fmt.Errorf("%w: ECDSA signature R out of range", ErrSignatureInvalid)
+	}
+	if s.Sign() <= 0 || s.Cmp(spec.order) >= 0 {
+		return fmt.Errorf("%w: ECDSA signature S out of range", ErrSignatureInvalid)
+	}
+	if !allowHighS && s.Cmp(spec.halfN) > 0 {
+		return fmt.Errorf("%w: non-canonical high-S ECDSA signature", ErrSignatureInvalid)
+	}
+	return nil
+}
+
+// CanonicalizeCompactJWS returns token with any ECDSA (ES256, ES384, ES512)
+// IEEE P1363 signature segment normalized to canonical low-S form (S <= N/2).
+// Non-ECDSA tokens (such as EdDSA) and already-canonical ECDSA tokens are
+// returned unchanged.
+func CanonicalizeCompactJWS(token string) (string, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[2] == "" {
+		return "", fmt.Errorf("%w: compact JWS must have 3 dot-separated segments", ErrSignatureInvalid)
+	}
+	hdr, err := ParseUnverifiedJWSHeader(token)
+	if err != nil {
+		return "", err
+	}
+	spec, ok := lookupECDSAAlg(hdr.Alg)
+	if !ok {
+		return token, nil
+	}
+	sigBytes, err := decodeStrictBase64URL(parts[2])
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid signature base64url: %w", ErrSignatureInvalid, err)
+	}
+	canonSig, changed, err := normalizeECDSAP1363LowS(sigBytes, spec)
+	if err != nil {
+		return "", err
+	}
+	if !changed {
+		return token, nil
+	}
+	return parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(canonSig), nil
 }

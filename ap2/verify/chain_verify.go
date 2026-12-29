@@ -35,6 +35,7 @@ type ChainVerifyOptions struct {
 	AllowMissingExpiration       bool
 	AllowMissingExpectedAudNonce bool
 	StrictSaltEntropy            bool
+	AllowHighSECDSA              bool
 	AllowDPCRoot                 bool
 	Location                     *time.Location
 	ExpectedAudience             string
@@ -206,7 +207,11 @@ func VerifyCheckoutMandateChain(ctx context.Context, chainToken string, opts Cha
 		}
 	}
 
-	closedRef, err := vdc.DigestTokenWithAlg(termHop.SDAlg, termHop.IssuerJWT)
+	canonTermJWT, err := vdc.CanonicalizeCompactJWS(termHop.IssuerJWT)
+	if err != nil {
+		return nil, fmt.Errorf("%w: canonicalizing ClosedCheckoutReference: %w", ErrSignatureInvalid, err)
+	}
+	closedRef, err := vdc.DigestTokenWithAlg(termHop.SDAlg, canonTermJWT)
 	if err != nil {
 		return nil, fmt.Errorf("%w: computing ClosedCheckoutReference: %w", ErrDisclosureTampered, err)
 	}
@@ -299,7 +304,11 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 		}
 		openMandates = append(openMandates, &opm)
 		if i == startIdx {
-			openSDHash, err = vdc.DigestTokenWithAlg(parsed.Hops[i].SDAlg, parsed.Hops[i].IssuerJWT)
+			canonOpenJWT, err := vdc.CanonicalizeCompactJWS(parsed.Hops[i].IssuerJWT)
+			if err != nil {
+				return nil, fmt.Errorf("%w: canonicalizing open_payment_sd_hash: %w", ErrSignatureInvalid, err)
+			}
+			openSDHash, err = vdc.DigestTokenWithAlg(parsed.Hops[i].SDAlg, canonOpenJWT)
 			if err != nil {
 				return nil, fmt.Errorf("%w: computing open_payment_sd_hash: %w", ErrDisclosureTampered, err)
 			}
@@ -352,7 +361,11 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 		}
 	}
 
-	closedRef, err := vdc.DigestTokenWithAlg(termHop.SDAlg, termHop.IssuerJWT)
+	canonTermJWT, err := vdc.CanonicalizeCompactJWS(termHop.IssuerJWT)
+	if err != nil {
+		return nil, fmt.Errorf("%w: canonicalizing ClosedPaymentReference: %w", ErrSignatureInvalid, err)
+	}
+	closedRef, err := vdc.DigestTokenWithAlg(termHop.SDAlg, canonTermJWT)
 	if err != nil {
 		return nil, fmt.Errorf("%w: computing ClosedPaymentReference: %w", ErrDisclosureTampered, err)
 	}
@@ -542,6 +555,7 @@ func buildVDCVerifyOpts(opts ChainVerifyOptions, now time.Time) vdc.VerifyChainO
 		MaxKeyBindingAge:             opts.MaxKeyBindingAge,
 		MaxHops:                      opts.MaxHops,
 		StrictSaltEntropy:            opts.StrictSaltEntropy,
+		AllowHighSECDSA:              opts.AllowHighSECDSA,
 	}
 }
 
@@ -573,7 +587,11 @@ func verifyCheckoutJWTAndBinding(ctx context.Context, closed *mandate.CheckoutMa
 	jwtCanon := false
 	switch {
 	case merchPub != nil:
-		parsedJWT, err := vdc.VerifyCheckoutJWT(merchPub, closed.CheckoutJWT, closed.CheckoutHash, sdAlg, opts.CheckoutJWTConfig)
+		jwtCfg := opts.CheckoutJWTConfig
+		if opts.AllowHighSECDSA {
+			jwtCfg.AllowHighSECDSA = true
+		}
+		parsedJWT, err := vdc.VerifyCheckoutJWT(merchPub, closed.CheckoutJWT, closed.CheckoutHash, sdAlg, jwtCfg)
 		if err != nil {
 			return nil, nil, mapVDCError(err)
 		}

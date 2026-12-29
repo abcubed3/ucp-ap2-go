@@ -222,7 +222,19 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 		ExpectedTyp:         opts.ExpectedCheckoutReceiptTyp,
 		AllowedAlgs:         allowedRecAlgs,
 		HasReferenceInStore: opts.HasCheckoutReferenceInStore,
+		AllowHighSECDSA:     opts.ChainOptions.AllowHighSECDSA,
 	})
+	if err != nil && opts.ChainOptions.AllowHighSECDSA && errors.Is(err, receipt.ErrMandateHashMismatch) && chkRes.ParsedChain != nil {
+		if rawRef, rawErr := vdc.DigestTokenWithAlg(chkRes.ParsedChain.TerminalHop.SDAlg, chkRes.ParsedChain.TerminalHop.IssuerJWT); rawErr == nil && rawRef != expectedChkRef {
+			chkRec, err = receipt.VerifyCheckoutReceiptWithOptions(merchRecPub, bundle.CheckoutReceiptJWT, receipt.VerifyOptions{
+				ExpectedReference:   rawRef,
+				ExpectedTyp:         opts.ExpectedCheckoutReceiptTyp,
+				AllowedAlgs:         allowedRecAlgs,
+				HasReferenceInStore: opts.HasCheckoutReferenceInStore,
+				AllowHighSECDSA:     true,
+			})
+		}
+	}
 	if err != nil {
 		return nil, &DisputeError{Step: DisputeStepCheckoutReceipt, StepName: "checkout_receipt", Err: err}
 	}
@@ -288,7 +300,19 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 		ExpectedTyp:         opts.ExpectedPaymentReceiptTyp,
 		AllowedAlgs:         allowedRecAlgs,
 		HasReferenceInStore: opts.HasPaymentReferenceInStore,
+		AllowHighSECDSA:     opts.ChainOptions.AllowHighSECDSA,
 	})
+	if err != nil && opts.ChainOptions.AllowHighSECDSA && errors.Is(err, receipt.ErrMandateHashMismatch) && payRes.ParsedChain != nil {
+		if rawRef, rawErr := vdc.DigestTokenWithAlg(payRes.ParsedChain.TerminalHop.SDAlg, payRes.ParsedChain.TerminalHop.IssuerJWT); rawErr == nil && rawRef != expectedPayRef {
+			payRec, err = receipt.VerifyPaymentReceiptWithOptions(procPub, bundle.PaymentReceiptJWT, receipt.VerifyOptions{
+				ExpectedReference:   rawRef,
+				ExpectedTyp:         opts.ExpectedPaymentReceiptTyp,
+				AllowedAlgs:         allowedRecAlgs,
+				HasReferenceInStore: opts.HasPaymentReferenceInStore,
+				AllowHighSECDSA:     true,
+			})
+		}
+	}
 	if err != nil {
 		return nil, &DisputeError{Step: DisputeStepPaymentReceipt, StepName: "payment_receipt", Err: err}
 	}
