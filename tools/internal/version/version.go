@@ -1,5 +1,6 @@
-// Package version manages ./VERSION, tag inspection, semver bumping, and
-// target-scoped README / examples/go.mod version synchronization.
+// Package version derives the active release version from CHANGELOG.md and VCS
+// tags, infers Conventional Commit semver bumps, prompts interactively on TTYs,
+// and synchronizes target-scoped README / examples/go.mod version references.
 package version
 
 import (
@@ -31,19 +32,208 @@ var (
 	reConnectSpace  = regexp.MustCompile(`ucp\.abcubed3\.dev/connect ` + semverPattern)
 	reAP2OtelInstr  = regexp.MustCompile(`ap2otel\.WithInstrumentationVersion\("[^"]*"\)`)
 	reUCPOtelInstr  = regexp.MustCompile(`ucpotel\.WithInstrumentationVersion\("[^"]*"\)`)
+	reSkipCommit    = regexp.MustCompile(`^chore\((ucp|ap2-otel|ucp-otel|otel|connect|release)\): (pin |prepare )`)
+	reBreakingSubj  = regexp.MustCompile(`^[a-zA-Z]+(\([^)]*\))?!:`)
+	reBreakingBody  = regexp.MustCompile(`(?m)^BREAKING[ -]CHANGE:`)
+	reFeatCommit    = regexp.MustCompile(`^feat(\([^)]*\))?:`)
 )
 
-// Show prints ./VERSION, latest CHANGELOG.md section, and latest local tags.
-func Show(ctx context.Context, root string, v *repoctx.VCS, w io.Writer) error {
-	fileVer := repoctx.ReadVersionFile(root)
-	if fileVer == "" {
-		fileVer = "(not set)"
+// ResolveMode controls how ResolveTarget selects a version when none is passed explicitly.
+type ResolveMode int
+
+const (
+	// ModeExisting resolves the active prepared/released version without prompting.
+	ModeExisting ResolveMode = iota
+	// ModeNext resolves the next release version (auto-inferred or prompted on TTY).
+	ModeNext
+	// ModePublish resolves the version to tag/publish (auto or prompted on TTY).
+	ModePublish
+)
+
+// ResolveOptions configures ResolveTarget.
+type ResolveOptions struct {
+	Mode     ResolveMode
+	Target   string
+	Explicit string
+	Bump     string
+	FromRef  string
+	Auto     bool
+	DryRun   bool
+	Resume   bool
+}
+
+// Current returns the active repository version derived from CHANGELOG.md and VCS tags,
+// falling back to ucp/go.mod's ap2 requirement or "v0.0.0".
+func Current(ctx context.Context, root string, v *repoctx.VCS) string {
+	best := repoctx.MaxSemver(changelog.LatestVersion(root), repoctx.HighestTagVersion(ctx, v))
+	if best == "" {
+		if reqVer, err := repoctx.ReadGoModRequire(filepath.Join(root, "ucp", "go.mod"), repoctx.AP2Module); err == nil && repoctx.IsValidSemver(reqVer) {
+			return reqVer
+		}
+		return "v0.0.0"
 	}
+	return best
+}
+
+// ResolveExisting validates explicit if provided, otherwise returns Current.
+func ResolveExisting(ctx context.Context, root string, v *repoctx.VCS, explicit string) (string, error) {
+	if ver := strings.TrimSpace(explicit); ver != "" {
+		if !repoctx.IsValidSemver(ver) {
+			return "", fmt.Errorf("invalid version %q (expected semver with leading 'v', e.g. v0.5.0)", ver)
+		}
+		return ver, nil
+	}
+	return Current(ctx, root, v), nil
+}
+
+// InferBump determines the recommended semver bump ("patch", "minor", or "major")
+// from Conventional Commits, honoring v0.x semantics (breaking changes bump minor on v0.x).
+func InferBump(commits []repoctx.CommitEntry, currentVer string) (bump, reason string) {
+	isV0 := repoctx.SemverMajor(currentVer) == "0"
+	hasFeat := false
+	for _, c := range commits {
+		if reSkipCommit.MatchString(c.Subject) {
+			continue
+		}
+		if reBreakingSubj.MatchString(c.Subject) || reBreakingBody.MatchString(c.Body) {
+			if isV0 {
+				return "minor", "breaking change on v0.x (" + c.Subject + ")"
+			}
+			return "major", "breaking change (" + c.Subject + ")"
+		}
+		if reFeatCommit.MatchString(c.Subject) {
+			hasFeat = true
+		}
+	}
+	if hasFeat {
+		return "minor", "new feature commit(s)"
+	}
+	return "patch", "default patch bump"
+}
+
+// Next computes the next semver from Current using bump ("", "auto", "patch", "minor", or "major").
+func Next(ctx context.Context, root string, v *repoctx.VCS, bump, fromRef string) (nextVer, resolvedBump, reason string, err error) {
+	current := Current(ctx, root, v)
+	resolvedBump = strings.TrimSpace(bump)
+	switch resolvedBump {
+	case "", "auto":
+		commits, logErr := v.LogCommits(ctx, fromRef)
+		if logErr != nil {
+			resolvedBump = "patch"
+			reason = "fallback patch bump (commit history unavailable)"
+		} else {
+			resolvedBump, reason = InferBump(commits, current)
+		}
+	case "patch", "minor", "major":
+		reason = "explicit bump"
+	default:
+		return "", "", "", fmt.Errorf("invalid bump %q (expected auto, patch, minor, or major)", bump)
+	}
+	nextVer, err = repoctx.BumpSemver(current, resolvedBump)
+	if err != nil {
+		return "", "", "", err
+	}
+	return nextVer, resolvedBump, reason, nil
+}
+
+// ResolveTarget resolves a target version according to opts.Mode, supporting
+// explicit versions, Conventional Commit auto-increment, and TTY prompting.
+func ResolveTarget(ctx context.Context, root string, v *repoctx.VCS, opts ResolveOptions) (string, error) {
+	if exp := strings.TrimSpace(opts.Explicit); exp != "" {
+		if !repoctx.IsValidSemver(exp) {
+			return "", fmt.Errorf("invalid version %q (expected semver with leading 'v', e.g. v0.5.0)", exp)
+		}
+		return exp, nil
+	}
+
+	target := opts.Target
+	if target == "" {
+		target = "all"
+	}
+	current := Current(ctx, root, v)
+	highestTag := repoctx.HighestTagVersion(ctx, v)
+	clVer := changelog.LatestVersion(root)
+	hasPrepared := clVer != "" && (highestTag == "" || repoctx.CompareSemver(clVer, highestTag) > 0)
+
+	switch opts.Mode {
+	case ModeExisting:
+		return current, nil
+
+	case ModeNext:
+		if opts.Bump != "" {
+			nextVer, resolvedBump, reason, err := Next(ctx, root, v, opts.Bump, opts.FromRef)
+			if err != nil {
+				return "", err
+			}
+			fmt.Printf("Version bump (%s — %s): %s -> %s\n", resolvedBump, reason, current, nextVer)
+			return nextVer, nil
+		}
+		// Keep an already-prepared untagged CHANGELOG.md version for lockstep prepare runs.
+		if target == "all" && hasPrepared {
+			if opts.Auto || opts.DryRun || !repoctx.IsInteractiveTTY() {
+				return clVer, nil
+			}
+			prompt := fmt.Sprintf("Target version [%s] (already in CHANGELOG.md; Enter to keep, or patch/minor/major/vX.Y.Z): ", clVer)
+			return repoctx.PromptVersion(os.Stdin, os.Stdout, prompt, clVer, current)
+		}
+		nextVer, resolvedBump, reason, err := Next(ctx, root, v, "auto", opts.FromRef)
+		if err != nil {
+			return "", err
+		}
+		if opts.Auto || opts.DryRun || !repoctx.IsInteractiveTTY() {
+			fmt.Printf("Auto-inferred version (%s — %s): %s -> %s\n", resolvedBump, reason, current, nextVer)
+			return nextVer, nil
+		}
+		prompt := fmt.Sprintf("Target version [%s] (auto %s — %s; or patch/minor/major/vX.Y.Z): ", nextVer, resolvedBump, reason)
+		return repoctx.PromptVersion(os.Stdin, os.Stdout, prompt, nextVer, current)
+
+	case ModePublish:
+		if opts.Auto || opts.Resume || !repoctx.IsInteractiveTTY() {
+			return current, nil
+		}
+		if hasPrepared || !isVersionTagged(ctx, v, target, current) {
+			prompt := fmt.Sprintf("Release version [%s] (or patch/minor/major/vX.Y.Z): ", current)
+			return repoctx.PromptVersion(os.Stdin, os.Stdout, prompt, current, current)
+		}
+		nextVer, resolvedBump, reason, err := Next(ctx, root, v, "auto", opts.FromRef)
+		if err != nil {
+			return "", err
+		}
+		prompt := fmt.Sprintf("Latest version %s is already tagged. Target version [%s] (auto %s — %s; or patch/minor/major/vX.Y.Z): ", current, nextVer, resolvedBump, reason)
+		return repoctx.PromptVersion(os.Stdin, os.Stdout, prompt, nextVer, current)
+
+	default:
+		return current, nil
+	}
+}
+
+func isVersionTagged(ctx context.Context, v *repoctx.VCS, target, ver string) bool {
+	tags, err := repoctx.TargetAllTags(target, ver)
+	if err != nil {
+		return false
+	}
+	for _, t := range tags {
+		if v.TagExistsLocal(ctx, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// Show prints the active derived version, auto-inferred next version, CHANGELOG.md
+// heading, and latest local tags across all five modules.
+func Show(ctx context.Context, root string, v *repoctx.VCS, w io.Writer) error {
+	current := Current(ctx, root, v)
 	clVer := changelog.LatestVersion(root)
 	if clVer == "" {
 		clVer = "(none)"
 	}
-	_, _ = fmt.Fprintf(w, "%-16s %s\n", "VERSION file:", fileVer)
+	nextStr := "(unavailable)"
+	if nextVer, bump, reason, err := Next(ctx, root, v, "auto", ""); err == nil {
+		nextStr = fmt.Sprintf("%s (%s — %s)", nextVer, bump, reason)
+	}
+	_, _ = fmt.Fprintf(w, "%-16s %s\n", "Current version:", current)
+	_, _ = fmt.Fprintf(w, "%-16s %s\n", "Next (auto):", nextStr)
 	_, _ = fmt.Fprintf(w, "%-16s %s\n", "CHANGELOG.md:", clVer)
 	_, _ = fmt.Fprintln(w, "Latest tags:")
 
@@ -155,65 +345,6 @@ func Sync(root, target, ver string) error {
 		}
 		return strings.Join(lines, "\n")
 	})
-}
-
-// Set writes ver to ./VERSION and syncs all READMEs and examples/go.mod.
-func Set(root, ver string) error {
-	if !repoctx.IsValidSemver(ver) {
-		return fmt.Errorf("invalid version %q (expected semver with leading 'v', e.g. v0.5.0)", ver)
-	}
-	if err := os.WriteFile(filepath.Join(root, "VERSION"), []byte(ver+"\n"), 0o600); err != nil { //nolint:gosec // repo-relative path
-		return err
-	}
-	if err := Sync(root, "all", ver); err != nil {
-		return err
-	}
-	fmt.Printf("Set VERSION to %s\n", ver)
-	return nil
-}
-
-// CurrentOrHighestTag returns ./VERSION if set, otherwise the highest local tag across all modules.
-func CurrentOrHighestTag(ctx context.Context, root string, v *repoctx.VCS) string {
-	if cur := repoctx.ReadVersionFile(root); cur != "" {
-		return cur
-	}
-	best := ""
-	for _, t := range v.ListLocalTags(ctx, "v*") {
-		if repoctx.IsValidSemver(t) {
-			best = repoctx.MaxSemver(best, t)
-		}
-	}
-	for _, m := range repoctx.AllModules {
-		if ver := v.LatestModTagVer(ctx, m.Dir); repoctx.IsValidSemver(ver) {
-			best = repoctx.MaxSemver(best, ver)
-		}
-	}
-	if best == "" {
-		return "v0.0.0"
-	}
-	return best
-}
-
-// Bump computes the next semver for bump ("patch", "minor", or "major").
-// When dryRun is false, it writes ./VERSION and calls Sync("all", next).
-func Bump(ctx context.Context, root string, v *repoctx.VCS, bump string, dryRun bool) (string, error) {
-	current := CurrentOrHighestTag(ctx, root, v)
-	next, err := repoctx.BumpSemver(current, bump)
-	if err != nil {
-		return "", err
-	}
-	fmt.Printf("Version bump (%s): %s -> %s\n", bump, current, next)
-	if dryRun {
-		fmt.Println("(dry run; VERSION file not modified)")
-		return next, nil
-	}
-	if err := os.WriteFile(filepath.Join(root, "VERSION"), []byte(next+"\n"), 0o600); err != nil { //nolint:gosec // repo-relative path
-		return "", err
-	}
-	if err := Sync(root, "all", next); err != nil {
-		return "", err
-	}
-	return next, nil
 }
 
 func rewriteFile(root, relPath, ver string, fn func(string) string) error {

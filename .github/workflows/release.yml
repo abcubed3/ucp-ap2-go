@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Target semver tag to release (defaults to ./VERSION)"
+        description: "Target semver tag to release (optional; auto-inferred from Conventional Commits / CHANGELOG.md)"
         required: false
         type: string
       target:
@@ -68,8 +68,8 @@ jobs:
         run: |
           set -euo pipefail
           ver="${INPUT_VERSION:-}"
-          if [ -z "$ver" ] && [ -f VERSION ]; then
-            ver="$(tr -d '[:space:]' < VERSION)"
+          if [ -z "$ver" ]; then
+            ver="$(go run ./tools/cmd/repo version next --bump auto)"
           fi
           if ! printf '%s\n' "$ver" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
             echo "ERROR: invalid release version '$ver' (expected semver like v0.5.0)" >&2
@@ -91,7 +91,7 @@ jobs:
           suffix=""
           [ "$TARGET" != "all" ] && suffix="-${TARGET}"
           branch="release/${RELEASE_VERSION}${suffix}"
-          go run ./tools/cmd/repo release prepare-pr --target "$TARGET" --branch "$branch" --push-branch "$RELEASE_VERSION"
+          go run ./tools/cmd/repo release prepare-pr --auto --target "$TARGET" --branch "$branch" --push-branch "$RELEASE_VERSION"
 
           if gh pr list --state open --base main --head "$branch" --json number --jq '.[0].number' | grep -Eq '^[0-9]+$'; then
             echo "Release preparation PR already open for ${branch}."
@@ -122,21 +122,6 @@ jobs:
         with:
           go-version-file: go.work
 
-      - name: Resolve release version
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          ver="${INPUT_VERSION:-}"
-          if [ -z "$ver" ] && [ -f VERSION ]; then
-            ver="$(tr -d '[:space:]' < VERSION)"
-          fi
-          if ! printf '%s\n' "$ver" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "ERROR: invalid release version '$ver' (expected semver like v0.5.0)" >&2
-            exit 1
-          fi
-          echo "RELEASE_VERSION=${ver}" >> "$GITHUB_ENV"
-
       - name: Configure git commit identity
         run: |
           git config user.name "github-actions[bot]"
@@ -145,16 +130,20 @@ jobs:
       - name: Run 3-wave release pipeline
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
           TARGET: ${{ inputs.target }}
           MODE: ${{ inputs.mode }}
           RESUME: ${{ inputs.resume }}
         run: |
           set -euo pipefail
-          flags=(--skip-preflight --github-release --target "$TARGET")
+          flags=(--auto --skip-preflight --github-release --target "$TARGET")
           if [ "$MODE" = "pr-gated" ]; then
             flags+=(--pr-mode)
           fi
           if [ "$RESUME" = "true" ]; then
             flags+=(--resume)
           fi
-          go run ./tools/cmd/repo release publish "${flags[@]}" "$RELEASE_VERSION"
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            flags+=("$INPUT_VERSION")
+          fi
+          go run ./tools/cmd/repo release publish "${flags[@]}"

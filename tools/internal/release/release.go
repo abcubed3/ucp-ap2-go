@@ -27,6 +27,7 @@ type Options struct {
 	Target        string
 	Version       string
 	Bump          string
+	Auto          bool
 	Commit        bool
 	DryRun        bool
 	PRMode        bool
@@ -59,7 +60,7 @@ type engine struct {
 	httpClient  *http.Client
 }
 
-func newEngine(ctx context.Context, root string, opts Options) (*engine, error) {
+func newEngine(ctx context.Context, root string, opts Options, mode version.ResolveMode) (*engine, error) {
 	if opts.Target == "" {
 		opts.Target = "all"
 	}
@@ -73,7 +74,15 @@ func newEngine(ctx context.Context, root string, opts Options) (*engine, error) 
 	if err != nil {
 		return nil, err
 	}
-	ver, err := repoctx.ResolveVersion(root, opts.Version)
+	ver, err := version.ResolveTarget(ctx, root, vcs, version.ResolveOptions{
+		Mode:     mode,
+		Target:   opts.Target,
+		Explicit: opts.Version,
+		Bump:     opts.Bump,
+		Auto:     opts.Auto,
+		DryRun:   opts.DryRun,
+		Resume:   opts.Resume,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -107,8 +116,8 @@ func newEngine(ctx context.Context, root string, opts Options) (*engine, error) 
 	}, nil
 }
 
-// Prepare automates pre-release version bump/sync, CHANGELOG generation, verification,
-// and optional commit.
+// Prepare automates pre-release version inference/prompting, README sync,
+// CHANGELOG generation, verification, and optional commit.
 func Prepare(ctx context.Context, root string, opts Options) error {
 	target := opts.Target
 	if target == "" {
@@ -121,23 +130,21 @@ func Prepare(ctx context.Context, root string, opts Options) error {
 	if err != nil {
 		return err
 	}
-	fileVer := repoctx.ReadVersionFile(root)
+
+	nextVer, err := version.ResolveTarget(ctx, root, vcs, version.ResolveOptions{
+		Mode:     version.ModeNext,
+		Target:   target,
+		Explicit: opts.Version,
+		Bump:     opts.Bump,
+		Auto:     opts.Auto,
+		DryRun:   opts.DryRun,
+	})
+	if err != nil {
+		return err
+	}
 
 	if target != "all" {
-		nextVer := strings.TrimSpace(opts.Version)
-		if nextVer == "" || nextVer == fileVer {
-			bump := opts.Bump
-			if bump == "" {
-				bump = "patch"
-			}
-			nextVer, err = repoctx.BumpSemver(version.CurrentOrHighestTag(ctx, root, vcs), bump)
-			if err != nil {
-				return err
-			}
-		} else if !repoctx.IsValidSemver(nextVer) {
-			return fmt.Errorf("invalid version %q (expected semver with leading 'v')", nextVer)
-		}
-		fmt.Printf("Preparing targeted %s release %s (leaving ./VERSION at %s)\n", target, nextVer, fallback(fileVer, "unset"))
+		fmt.Printf("Preparing targeted %s release %s\n", target, nextVer)
 		if opts.DryRun {
 			if _, err := changelog.Add(ctx, root, vcs, nextVer, "", true); err != nil {
 				return err
@@ -158,7 +165,7 @@ func Prepare(ctx context.Context, root string, opts Options) error {
 			return err
 		}
 		if opts.Commit {
-			paths := releasePathsForTarget(target, false)
+			paths := releasePathsForTarget(target)
 			committed, err := vcs.CommitFiles(ctx, fmt.Sprintf("chore(release): prepare %s %s", target, nextVer), paths...)
 			if err != nil {
 				return err
@@ -172,31 +179,6 @@ func Prepare(ctx context.Context, root string, opts Options) error {
 		return nil
 	}
 
-	bump := opts.Bump
-	if bump == "" {
-		tagged := false
-		if fileVer != "" {
-			if tags, tagErr := repoctx.TargetAllTags("all", fileVer); tagErr == nil {
-				for _, t := range tags {
-					if vcs.TagExistsLocal(ctx, t) {
-						tagged = true
-						break
-					}
-				}
-			}
-		}
-		if fileVer == "" || tagged {
-			bump = "patch"
-		}
-	}
-
-	nextVer := fileVer
-	if bump != "" {
-		nextVer, err = version.Bump(ctx, root, vcs, bump, opts.DryRun)
-		if err != nil {
-			return err
-		}
-	}
 	if opts.DryRun {
 		if _, err := changelog.Add(ctx, root, vcs, nextVer, "", true); err != nil {
 			return err
@@ -223,7 +205,7 @@ func Prepare(ctx context.Context, root string, opts Options) error {
 		return err
 	}
 	if opts.Commit {
-		paths := releasePathsForTarget("all", true)
+		paths := releasePathsForTarget("all")
 		committed, err := vcs.CommitFiles(ctx, "chore(release): prepare "+nextVer, paths...)
 		if err != nil {
 			return err
@@ -239,16 +221,16 @@ func Prepare(ctx context.Context, root string, opts Options) error {
 
 // Preflight runs clean-tree, changelog, tag, invariant, sync, standalone, and gorelease checks.
 func Preflight(ctx context.Context, root string, opts Options) error {
-	e, err := newEngine(ctx, root, opts)
+	e, err := newEngine(ctx, root, opts, version.ModeExisting)
 	if err != nil {
 		return err
 	}
 	return e.preflight(ctx)
 }
 
-// PreparePR updates release metadata on a non-protected PR branch.
+// PreparePR updates release metadata and CHANGELOG.md on a non-protected PR branch.
 func PreparePR(ctx context.Context, root string, opts Options) error {
-	e, err := newEngine(ctx, root, opts)
+	e, err := newEngine(ctx, root, opts, version.ModeNext)
 	if err != nil {
 		return err
 	}
@@ -267,15 +249,13 @@ func PreparePR(ctx context.Context, root string, opts Options) error {
 	if err := e.vcs.PreparePRBranch(ctx, branch); err != nil {
 		return err
 	}
-	if e.opts.Target == "all" {
-		if err := os.WriteFile(filepath.Join(e.root, "VERSION"), []byte(e.ver+"\n"), 0o600); err != nil { //nolint:gosec // repo-relative path
-			return err
-		}
-	}
 	if err := version.Sync(e.root, e.opts.Target, e.ver); err != nil {
 		return err
 	}
 	if err := tidyExamples(ctx, e.root); err != nil {
+		return err
+	}
+	if _, err := changelog.Add(ctx, e.root, e.vcs, e.ver, "", false); err != nil {
 		return err
 	}
 	if err := changelog.Validate(e.root, e.ver); err != nil {
@@ -284,7 +264,7 @@ func PreparePR(ctx context.Context, root string, opts Options) error {
 	if err := check.AssertModuleInvariants(e.root); err != nil {
 		return err
 	}
-	commitPaths := releasePathsForTarget(e.opts.Target, e.opts.Target == "all")
+	commitPaths := releasePathsForTarget(e.opts.Target)
 	committed, err := e.vcs.CommitPRPaths(ctx, branch, fmt.Sprintf("chore(release): prepare %s %s", e.opts.Target, e.ver), commitPaths...)
 	if err != nil {
 		return err
@@ -300,7 +280,7 @@ func PreparePR(ctx context.Context, root string, opts Options) error {
 
 // Wave1 executes Wave 1 (ap2).
 func Wave1(ctx context.Context, root string, opts Options) error {
-	e, err := newEngine(ctx, root, opts)
+	e, err := newEngine(ctx, root, opts, version.ModePublish)
 	if err != nil {
 		return err
 	}
@@ -309,7 +289,7 @@ func Wave1(ctx context.Context, root string, opts Options) error {
 
 // Wave2 executes Wave 2 (ucp + otel/ap2; family-scoped for ap2/ucp).
 func Wave2(ctx context.Context, root string, opts Options) error {
-	e, err := newEngine(ctx, root, opts)
+	e, err := newEngine(ctx, root, opts, version.ModePublish)
 	if err != nil {
 		return err
 	}
@@ -318,7 +298,7 @@ func Wave2(ctx context.Context, root string, opts Options) error {
 
 // Wave3 executes Wave 3 (otel/ucp + connect + umbrella root tag for all).
 func Wave3(ctx context.Context, root string, opts Options) error {
-	e, err := newEngine(ctx, root, opts)
+	e, err := newEngine(ctx, root, opts, version.ModePublish)
 	if err != nil {
 		return err
 	}
@@ -327,7 +307,7 @@ func Wave3(ctx context.Context, root string, opts Options) error {
 
 // Smoke runs an external GOWORK=off go get smoke test against proxy.golang.org.
 func Smoke(ctx context.Context, root string, opts Options) error {
-	e, err := newEngine(ctx, root, opts)
+	e, err := newEngine(ctx, root, opts, version.ModeExisting)
 	if err != nil {
 		return err
 	}
@@ -336,7 +316,7 @@ func Smoke(ctx context.Context, root string, opts Options) error {
 
 // GitHubRelease creates one umbrella GitHub Release for target.
 func GitHubRelease(ctx context.Context, root string, opts Options) error {
-	e, err := newEngine(ctx, root, opts)
+	e, err := newEngine(ctx, root, opts, version.ModePublish)
 	if err != nil {
 		return err
 	}
@@ -345,7 +325,7 @@ func GitHubRelease(ctx context.Context, root string, opts Options) error {
 
 // Publish runs the end-to-end 3-wave release pipeline.
 func Publish(ctx context.Context, root string, opts Options) error {
-	e, err := newEngine(ctx, root, opts)
+	e, err := newEngine(ctx, root, opts, version.ModePublish)
 	if err != nil {
 		return err
 	}
@@ -422,12 +402,24 @@ func TagList(ctx context.Context, root string) error {
 }
 
 // TagAdd creates (and optionally pushes) tag(s) for mod at rev.
-func TagAdd(ctx context.Context, root, mod, ver, rev string, push bool) error {
+func TagAdd(ctx context.Context, root, mod, ver, rev string, push, auto bool) error {
 	vcs, err := repoctx.DetectVCS(root)
 	if err != nil {
 		return err
 	}
-	resolved, err := repoctx.ResolveVersion(root, ver)
+	target := "all"
+	switch mod {
+	case "ap2", "otel/ap2":
+		target = "ap2"
+	case "ucp", "otel/ucp", "connect":
+		target = "ucp"
+	}
+	resolved, err := version.ResolveTarget(ctx, root, vcs, version.ResolveOptions{
+		Mode:     version.ModePublish,
+		Target:   target,
+		Explicit: ver,
+		Auto:     auto,
+	})
 	if err != nil {
 		return err
 	}
@@ -474,7 +466,7 @@ func (e *engine) preflight(ctx context.Context) error {
 		return err
 	}
 
-	syncPaths := releasePathsForTarget(e.opts.Target, false)
+	syncPaths := releasePathsForTarget(e.opts.Target)
 	syncPaths = syncPaths[1:] // exclude CHANGELOG.md from sync drift check
 	fmt.Printf("=== Verifying README and examples/go.mod version references (target=%s, version=%s) ===\n", e.opts.Target, e.ver)
 	if err := version.Sync(e.root, e.opts.Target, e.ver); err != nil {
@@ -1107,12 +1099,8 @@ func (e *engine) githubRelease(ctx context.Context) error {
 	return nil
 }
 
-func releasePathsForTarget(target string, includeVersion bool) []string {
-	var paths []string
-	if includeVersion {
-		paths = append(paths, "VERSION")
-	}
-	paths = append(paths, "CHANGELOG.md", "README.md")
+func releasePathsForTarget(target string) []string {
+	paths := []string{"CHANGELOG.md", "README.md"}
 	switch target {
 	case "all":
 		paths = append(paths, "ap2/README.md", "ucp/README.md", "otel/ap2/README.md", "otel/ucp/README.md", "connect/README.md")
@@ -1167,11 +1155,4 @@ func envInt(key string, def int) int {
 		return def
 	}
 	return n
-}
-
-func fallback(s, def string) string {
-	if s == "" {
-		return def
-	}
-	return s
 }

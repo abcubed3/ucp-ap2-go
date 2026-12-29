@@ -5,6 +5,7 @@ vars:
   GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC | default "https://proxy.golang.org"}}'
   VERSION: '{{.VERSION | default ""}}'
   TARGET: '{{.TARGET | default "all"}}'
+  AUTO: '{{.AUTO | default "false"}}'
 
 tasks:
   default:
@@ -16,40 +17,37 @@ tasks:
   # --- Versioning & Changelog ---
 
   version:show:
-    desc: Show ./VERSION, latest CHANGELOG.md section, and latest tags
+    desc: Show current derived version, auto-inferred next version, CHANGELOG.md, and latest tags
     cmds:
       - go run ./tools/cmd/repo version show
 
+  version:next:
+    desc: 'Print next release version (BUMP=auto|patch|minor|major, FROM=<ref>)'
+    vars:
+      BUMP: '{{.BUMP | default "auto"}}'
+      FROM: '{{.FROM | default ""}}'
+    cmds:
+      - go run ./tools/cmd/repo version next --bump "{{.BUMP}}"{{if .FROM}} --from "{{.FROM}}"{{end}}
+
   version:sync:
-    desc: 'Sync READMEs and examples/go.mod to VERSION (TARGET=all|ap2|ucp)'
+    desc: 'Sync READMEs and examples/go.mod to VERSION (defaults to current derived version; TARGET=all|ap2|ucp)'
     cmds:
       - go run ./tools/cmd/repo version sync --target "{{.TARGET}}" {{.VERSION}}
 
-  version:set:
-    desc: 'Write semver to ./VERSION and sync all READMEs/examples (VERSION=v0.5.0)'
-    cmds:
-      - go run ./tools/cmd/repo version set {{.VERSION}}
-
-  version:bump:
-    desc: 'Bump semver in ./VERSION (BUMP=patch|minor|major, DRY_RUN=true)'
-    vars:
-      BUMP: '{{.BUMP | default "patch"}}'
-      DRY_RUN: '{{.DRY_RUN | default "false"}}'
-    cmds:
-      - go run ./tools/cmd/repo version bump --bump "{{.BUMP}}"{{if eq .DRY_RUN "true"}} --dry-run{{end}}
-
   changelog:add:
-    desc: 'Generate and prepend CHANGELOG.md section for VERSION (FROM=<ref>, DRY_RUN=true)'
+    desc: 'Generate and prepend CHANGELOG.md section (prompts on TTY, or BUMP=auto|patch|minor|major, AUTO=true, FROM=<ref>, DRY_RUN=true)'
+    interactive: true
     vars:
+      BUMP: '{{.BUMP | default ""}}'
       FROM: '{{.FROM | default ""}}'
       DRY_RUN: '{{.DRY_RUN | default "false"}}'
     cmds:
-      - go run ./tools/cmd/repo changelog add{{if .FROM}} --from "{{.FROM}}"{{end}}{{if eq .DRY_RUN "true"}} --dry-run{{end}} {{.VERSION}}
+      - go run ./tools/cmd/repo changelog add{{if .BUMP}} --bump "{{.BUMP}}"{{end}}{{if eq .AUTO "true"}} --auto{{end}}{{if .FROM}} --from "{{.FROM}}"{{end}}{{if eq .DRY_RUN "true"}} --dry-run{{end}} {{.VERSION}}
 
   # --- Verification & Conformance Checks ---
 
   check:changelog:
-    desc: Validate CHANGELOG.md structure, ISO dates, VERSION coverage, and docs links
+    desc: Validate CHANGELOG.md structure, ISO dates, target version coverage, and docs links
     cmds:
       - go run ./tools/cmd/repo check changelog {{.VERSION}}
 
@@ -91,7 +89,8 @@ tasks:
       - go run ./tools/cmd/repo tag list
 
   tag:add:
-    desc: 'Create tag(s) (MOD=root|ap2|ucp|otel/ap2|otel/ucp|connect|all, PUSH=true, REV=<revset>)'
+    desc: 'Create tag(s) (prompts on TTY if VERSION omitted; MOD=root|ap2|ucp|otel/ap2|otel/ucp|connect|all, PUSH=true, AUTO=true, REV=<revset>)'
+    interactive: true
     vars:
       MOD: '{{.MOD | default "root"}}'
       PUSH: '{{.PUSH | default "false"}}'
@@ -99,11 +98,12 @@ tasks:
     env:
       RELEASE_REMOTE: '{{.REMOTE}}'
     cmds:
-      - go run ./tools/cmd/repo tag add --mod "{{.MOD}}"{{if .REV}} --rev "{{.REV}}"{{end}}{{if eq .PUSH "true"}} --push{{end}} {{.VERSION}}
+      - go run ./tools/cmd/repo tag add --mod "{{.MOD}}"{{if .REV}} --rev "{{.REV}}"{{end}}{{if eq .PUSH "true"}} --push{{end}}{{if eq .AUTO "true"}} --auto{{end}} {{.VERSION}}
 
   tag:release:
     aliases: ['tag:all']
-    desc: 'Run 3-wave tagging without GitHub Release (STAGE=publish|wave1|wave2|wave3|preflight, TARGET=all|ap2|ucp, PR_MODE=true, RESUME=true)'
+    desc: 'Run 3-wave tagging without GitHub Release (STAGE=publish|wave1|wave2|wave3|preflight, TARGET=all|ap2|ucp, AUTO=true, PR_MODE=true, RESUME=true)'
+    interactive: true
     vars:
       STAGE: '{{.STAGE | default "publish"}}'
       PR_MODE: '{{.PR_MODE | default "false"}}'
@@ -111,9 +111,8 @@ tasks:
     env:
       RELEASE_REMOTE: '{{.REMOTE}}'
       GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
-    prompt: 'Run release stage {{.STAGE}} (target={{.TARGET}}) against {{.REMOTE}}?'
     cmds:
-      - go run ./tools/cmd/repo release {{.STAGE}} --target "{{.TARGET}}"{{if eq .STAGE "publish"}} --skip-smoke{{end}}{{if eq .PR_MODE "true"}} --pr-mode{{end}}{{if eq .RESUME "true"}} --resume{{end}} {{.VERSION}}
+      - go run ./tools/cmd/repo release {{.STAGE}} --target "{{.TARGET}}"{{if eq .STAGE "publish"}} --skip-smoke{{end}}{{if eq .AUTO "true"}} --auto{{end}}{{if eq .PR_MODE "true"}} --pr-mode{{end}}{{if eq .RESUME "true"}} --resume{{end}} {{.VERSION}}
 
   # --- Release Pipeline ---
 
@@ -128,13 +127,14 @@ tasks:
       - go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...
 
   release:prepare:
-    desc: 'Prep release metadata & verify (TARGET=all|ap2|ucp, BUMP=patch|minor|major, VERSION=v0.x.y, COMMIT=true, DRY_RUN=true)'
+    desc: 'Prep release metadata & verify (prompts on TTY, or BUMP=auto|patch|minor|major, AUTO=true, TARGET=all|ap2|ucp, COMMIT=true, DRY_RUN=true)'
+    interactive: true
     vars:
       BUMP: '{{.BUMP | default ""}}'
       COMMIT: '{{.COMMIT | default "false"}}'
       DRY_RUN: '{{.DRY_RUN | default "false"}}'
     cmds:
-      - go run ./tools/cmd/repo release prepare --target "{{.TARGET}}"{{if .BUMP}} --bump "{{.BUMP}}"{{end}}{{if eq .COMMIT "true"}} --commit{{end}}{{if eq .DRY_RUN "true"}} --dry-run{{end}} {{.VERSION}}
+      - go run ./tools/cmd/repo release prepare --target "{{.TARGET}}"{{if .BUMP}} --bump "{{.BUMP}}"{{end}}{{if eq .AUTO "true"}} --auto{{end}}{{if eq .COMMIT "true"}} --commit{{end}}{{if eq .DRY_RUN "true"}} --dry-run{{end}} {{.VERSION}}
 
   release:notes:
     desc: 'Extract CHANGELOG.md notes (TARGET=all|ap2|ucp, WITH_MODULES=true)'
@@ -152,18 +152,19 @@ tasks:
       - go run ./tools/cmd/repo release smoke --target "{{.TARGET}}" {{.VERSION}}
 
   release:github:
-    desc: 'Create 1 umbrella GitHub Release (TARGET=all|ap2|ucp, DRAFT=true, PRERELEASE=true)'
+    desc: 'Create 1 umbrella GitHub Release (TARGET=all|ap2|ucp, AUTO=true, DRAFT=true, PRERELEASE=true)'
+    interactive: true
     vars:
       DRAFT: '{{.DRAFT | default "false"}}'
       PRERELEASE: '{{.PRERELEASE | default "false"}}'
     env:
       RELEASE_REMOTE: '{{.REMOTE}}'
     cmds:
-      - go run ./tools/cmd/repo release github-release --target "{{.TARGET}}"{{if eq .DRAFT "true"}} --draft{{end}}{{if eq .PRERELEASE "true"}} --prerelease{{end}} {{.VERSION}}
+      - go run ./tools/cmd/repo release github-release --target "{{.TARGET}}"{{if eq .AUTO "true"}} --auto{{end}}{{if eq .DRAFT "true"}} --draft{{end}}{{if eq .PRERELEASE "true"}} --prerelease{{end}} {{.VERSION}}
 
   release:workflow:
     aliases: ['release:github:workflow']
-    desc: 'Dispatch release.yml via gh CLI (TARGET=all|ap2|ucp, MODE=direct|pr-gated|prepare-pr, RESUME=true)'
+    desc: 'Dispatch release.yml via gh CLI (TARGET=all|ap2|ucp, MODE=direct|pr-gated|prepare-pr, RESUME=true, VERSION=v0.x.y)'
     vars:
       MODE: '{{.MODE | default "direct"}}'
       RESUME: '{{.RESUME | default "false"}}'
@@ -171,14 +172,17 @@ tasks:
     cmds:
       - |
         set -euo pipefail
-        ver="{{.VERSION}}"
-        [ -z "$ver" ] && ver="$(tr -d '[:space:]' < VERSION)"
-        go run ./tools/cmd/repo release notes --target "{{.TARGET}}" "$ver" >/dev/null
-        gh workflow run release.yml -f version="$ver" -f target="{{.TARGET}}" -f mode="{{.MODE}}" -f resume="{{.RESUME}}"
-        echo "Dispatched release.yml (target={{.TARGET}}, mode={{.MODE}}, resume={{.RESUME}}) for ${ver}. Track with: gh run watch"
+        args=(workflow run release.yml -f target="{{.TARGET}}" -f mode="{{.MODE}}" -f resume="{{.RESUME}}")
+        if [ -n "{{.VERSION}}" ]; then
+          go run ./tools/cmd/repo release notes --target "{{.TARGET}}" "{{.VERSION}}" >/dev/null
+          args+=(-f version="{{.VERSION}}")
+        fi
+        gh "${args[@]}"
+        echo "Dispatched release.yml (target={{.TARGET}}, mode={{.MODE}}, resume={{.RESUME}}). Track with: gh run watch"
 
   release:publish:
-    desc: 'Full end-to-end 3-wave release (TARGET=all|ap2|ucp, PR_MODE=true, RESUME=true, DRAFT=true, PRERELEASE=true, SKIP_PREFLIGHT=true)'
+    desc: 'Full end-to-end 3-wave release (prompts on TTY if VERSION omitted; TARGET=all|ap2|ucp, AUTO=true, PR_MODE=true, RESUME=true, DRAFT=true, PRERELEASE=true)'
+    interactive: true
     vars:
       PR_MODE: '{{.PR_MODE | default "false"}}'
       RESUME: '{{.RESUME | default "false"}}'
@@ -189,9 +193,8 @@ tasks:
     env:
       RELEASE_REMOTE: '{{.REMOTE}}'
       GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
-    prompt: 'Execute 3-wave release (target={{.TARGET}}, pr_mode={{.PR_MODE}}, resume={{.RESUME}}) against {{.REMOTE}}?'
     cmds:
-      - go run ./tools/cmd/repo release publish --github-release --target "{{.TARGET}}"{{if eq .PR_MODE "true"}} --pr-mode{{end}}{{if eq .RESUME "true"}} --resume{{end}}{{if eq .DRAFT "true"}} --draft{{end}}{{if eq .PRERELEASE "true"}} --prerelease{{end}}{{if eq .SKIP_PREFLIGHT "true"}} --skip-preflight{{end}}{{if eq .SKIP_SMOKE "true"}} --skip-smoke{{end}} {{.VERSION}}
+      - go run ./tools/cmd/repo release publish --github-release --target "{{.TARGET}}"{{if eq .AUTO "true"}} --auto{{end}}{{if eq .PR_MODE "true"}} --pr-mode{{end}}{{if eq .RESUME "true"}} --resume{{end}}{{if eq .DRAFT "true"}} --draft{{end}}{{if eq .PRERELEASE "true"}} --prerelease{{end}}{{if eq .SKIP_PREFLIGHT "true"}} --skip-preflight{{end}}{{if eq .SKIP_SMOKE "true"}} --skip-smoke{{end}} {{.VERSION}}
 
   # --- Sites / Stitch Loop ---
 

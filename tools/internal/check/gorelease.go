@@ -11,6 +11,7 @@ import (
 
 	"github.com/abcubed3/ucp-ap2-go/tools/internal/mkproxy"
 	"github.com/abcubed3/ucp-ap2-go/tools/internal/repoctx"
+	"github.com/abcubed3/ucp-ap2-go/tools/internal/version"
 )
 
 // GoreleaseOptions configures RunGorelease.
@@ -43,11 +44,11 @@ func RunGorelease(ctx context.Context, root string, opts GoreleaseOptions) error
 	if err := repoctx.ValidateTarget(target); err != nil {
 		return err
 	}
-	ver, err := repoctx.ResolveVersion(root, opts.Version)
+	vcs, err := repoctx.DetectVCS(root)
 	if err != nil {
 		return err
 	}
-	vcs, err := repoctx.DetectVCS(root)
+	ver, err := version.ResolveExisting(ctx, root, vcs, opts.Version)
 	if err != nil {
 		return err
 	}
@@ -224,12 +225,12 @@ func RunGorelease(ctx context.Context, root string, opts GoreleaseOptions) error
 		}
 
 		if isPublished && !publishedMigrated {
-			fmt.Printf("Checking %s against published tag %s/%s (VERSION unchanged)...\n", mod, mod, ver)
+			fmt.Printf("Checking %s against published tag %s/%s (target version unchanged)...\n", mod, mod, ver)
 			out, _ := runGR(publishedChain, "-base="+ver)
 			if strings.Contains(out, "## incompatible changes") {
 				fmt.Print(out)
-				fmt.Fprintf(os.Stderr, "ERROR: %s has incompatible API changes relative to published %s/%s, but VERSION is still %s.\n", mod, mod, ver, ver)
-				fmt.Fprintln(os.Stderr, "       Bump VERSION (at least a minor bump for v0.x breaking changes), sync READMEs, and update CHANGELOG.md.")
+				fmt.Fprintf(os.Stderr, "ERROR: %s has incompatible API changes relative to published %s/%s, but target version is still %s.\n", mod, mod, ver, ver)
+				fmt.Fprintln(os.Stderr, "       Run 'task release:prepare' to bump the release version (at least a minor bump for v0.x breaking changes), sync READMEs, and update CHANGELOG.md.")
 				failed = true
 				continue
 			}

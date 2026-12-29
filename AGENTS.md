@@ -20,7 +20,7 @@ The repository uses a single **Go `1.27+`** `go.work` workspace at the repo root
 
 ### Sources of Truth
 - **Go version**: `go.work` (`1.27`), read dynamically by `tools/internal/repoctx`, `scripts/run-upstream-conformance.sh`, and GitHub workflows (`go-version-file: go.work`).
-- **Release semver**: `./VERSION`.
+- **Release semver**: derived from `CHANGELOG.md` and VCS tags (inspect via `task version:show` or `task version:next`; no `./VERSION` file).
 - **Pinned specs**: AP2 `v0.2` (`ap2/spec/lock.json`), UCP `2026-08-25` (`ucp/spec/2026-08-25/lock.json`), upstream conformance repos (`conformance/upstream-lock.json`).
 - **Gitignored local docs**: `docs/internal/` is gitignored; do not commit files under it.
 

@@ -69,7 +69,7 @@ func printRootUsage() {
 	fmt.Println(`Usage: go run ./tools/cmd/repo <group> <command> [flags] [args]
 
 Groups:
-  version    show | sync | set | bump
+  version    show | next | sync
   changelog  add
   tag        list | add
   check      changelog | standalone | gorelease | ucp-schema | drift
@@ -80,7 +80,7 @@ Run "<group> --help" for group commands and flags.`)
 
 func runVersion(ctx context.Context, root string, args []string) (int, error) {
 	if len(args) == 0 || isHelp(args[0]) {
-		fmt.Println("Usage: repo version <show|sync|set|bump> [flags] [v0.x.y]")
+		fmt.Println("Usage: repo version <show|next|sync> [flags] [v0.x.y]")
 		return 0, nil
 	}
 	vcs, err := repoctx.DetectVCS(root)
@@ -90,36 +90,30 @@ func runVersion(ctx context.Context, root string, args []string) (int, error) {
 	switch args[0] {
 	case "show":
 		return 0, version.Show(ctx, root, vcs, os.Stdout)
+	case "next":
+		fs := flag.NewFlagSet("version next", flag.ContinueOnError)
+		bump := fs.String("bump", "auto", "Semver bump: auto|patch|minor|major")
+		from := fs.String("from", "", "Optional starting revision/tag")
+		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
+			return 2, err
+		}
+		nextVer, _, _, err := version.Next(ctx, root, vcs, *bump, *from)
+		if err != nil {
+			return 1, err
+		}
+		fmt.Println(nextVer)
+		return 0, nil
 	case "sync":
 		fs := flag.NewFlagSet("version sync", flag.ContinueOnError)
 		target := fs.String("target", "all", "Module family to sync: all|ap2|ucp")
 		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
 			return 2, err
 		}
-		ver, err := repoctx.ResolveVersion(root, fs.Arg(0))
+		ver, err := version.ResolveExisting(ctx, root, vcs, fs.Arg(0))
 		if err != nil {
 			return 2, err
 		}
 		return 0, version.Sync(root, *target, ver)
-	case "set":
-		fs := flag.NewFlagSet("version set", flag.ContinueOnError)
-		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
-			return 2, err
-		}
-		ver, err := repoctx.ResolveVersion(root, fs.Arg(0))
-		if err != nil {
-			return 2, err
-		}
-		return 0, version.Set(root, ver)
-	case "bump":
-		fs := flag.NewFlagSet("version bump", flag.ContinueOnError)
-		bump := fs.String("bump", "patch", "Semver component: patch|minor|major")
-		dryRun := fs.Bool("dry-run", false, "Preview version bump without modifying files")
-		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
-			return 2, err
-		}
-		_, err := version.Bump(ctx, root, vcs, *bump, *dryRun)
-		return 0, err
 	default:
 		return 2, fmt.Errorf("unknown version subcommand %q", args[0])
 	}
@@ -127,7 +121,7 @@ func runVersion(ctx context.Context, root string, args []string) (int, error) {
 
 func runChangelog(ctx context.Context, root string, args []string) (int, error) {
 	if len(args) == 0 || isHelp(args[0]) {
-		fmt.Println("Usage: repo changelog add [--from <ref>] [--dry-run] [v0.x.y]")
+		fmt.Println("Usage: repo changelog add [--bump auto|patch|minor|major] [--auto] [--from <ref>] [--dry-run] [v0.x.y]")
 		return 0, nil
 	}
 	if args[0] != "add" {
@@ -135,6 +129,8 @@ func runChangelog(ctx context.Context, root string, args []string) (int, error) 
 	}
 	fs := flag.NewFlagSet("changelog add", flag.ContinueOnError)
 	from := fs.String("from", "", "Optional starting revision/tag")
+	bump := fs.String("bump", "", "Semver bump: auto|patch|minor|major")
+	auto := fs.Bool("auto", false, "Auto-infer version without prompting")
 	dryRun := fs.Bool("dry-run", false, "Preview generated section without modifying CHANGELOG.md")
 	if err := fs.Parse(reorderFlags(args[1:])); err != nil {
 		return 2, err
@@ -143,7 +139,14 @@ func runChangelog(ctx context.Context, root string, args []string) (int, error) 
 	if err != nil {
 		return 1, err
 	}
-	ver, err := repoctx.ResolveVersion(root, fs.Arg(0))
+	ver, err := version.ResolveTarget(ctx, root, vcs, version.ResolveOptions{
+		Mode:     version.ModeNext,
+		Explicit: fs.Arg(0),
+		Bump:     *bump,
+		FromRef:  *from,
+		Auto:     *auto,
+		DryRun:   *dryRun,
+	})
 	if err != nil {
 		return 2, err
 	}
@@ -164,10 +167,11 @@ func runTag(ctx context.Context, root string, args []string) (int, error) {
 		mod := fs.String("mod", "root", "Target: root|ap2|ucp|otel/ap2|otel/ucp|connect|all")
 		rev := fs.String("rev", "", "Optional revision/revset to tag")
 		push := fs.Bool("push", false, "Push created tag(s) to remote")
+		auto := fs.Bool("auto", false, "Accept default version without prompting")
 		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
 			return 2, err
 		}
-		return 0, release.TagAdd(ctx, root, *mod, fs.Arg(0), *rev, *push)
+		return 0, release.TagAdd(ctx, root, *mod, fs.Arg(0), *rev, *push, *auto)
 	default:
 		return 2, fmt.Errorf("unknown tag subcommand %q", args[0])
 	}
@@ -184,14 +188,18 @@ func runCheck(ctx context.Context, root string, args []string) (int, error) {
 		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
 			return 2, err
 		}
-		ver, err := repoctx.ResolveVersion(root, fs.Arg(0))
+		vcs, err := repoctx.DetectVCS(root)
+		if err != nil {
+			return 1, err
+		}
+		ver, err := version.ResolveExisting(ctx, root, vcs, fs.Arg(0))
 		if err != nil {
 			return 2, err
 		}
 		if err := changelog.Validate(root, ver); err != nil {
 			return 1, err
 		}
-		fmt.Printf("OK: CHANGELOG.md passed ISO date, VERSION (%s), and docs/ link checks.\n", ver)
+		fmt.Printf("OK: CHANGELOG.md passed ISO date, version (%s), and docs/ link checks.\n", ver)
 		return 0, nil
 	case "standalone":
 		fs := flag.NewFlagSet("check standalone", flag.ContinueOnError)
@@ -263,7 +271,9 @@ func runRelease(ctx context.Context, root string, args []string) (int, error) {
 	sub := args[0]
 	fs := flag.NewFlagSet("release "+sub, flag.ContinueOnError)
 	target := fs.String("target", "all", "Module family: all|ap2|ucp")
-	bump := fs.String("bump", "", "Semver bump for prepare: patch|minor|major")
+	bump := fs.String("bump", "", "Semver bump for prepare: auto|patch|minor|major")
+	auto := fs.Bool("auto", false, "Auto-infer/accept target version without prompting")
+	yes := fs.Bool("yes", false, "Alias for --auto")
 	commit := fs.Bool("commit", false, "Commit prepared release metadata")
 	dryRun := fs.Bool("dry-run", false, "Preview prepare without modifying files")
 	prMode := fs.Bool("pr-mode", false, "Open 1 PR per pin wave via gh, wait for merge, then tag")
@@ -286,6 +296,7 @@ func runRelease(ctx context.Context, root string, args []string) (int, error) {
 		Target:        *target,
 		Version:       fs.Arg(0),
 		Bump:          *bump,
+		Auto:          *auto || *yes,
 		Commit:        *commit,
 		DryRun:        *dryRun,
 		PRMode:        *prMode,
@@ -319,7 +330,11 @@ func runRelease(ctx context.Context, root string, args []string) (int, error) {
 	case "smoke":
 		return 0, release.Smoke(ctx, root, opts)
 	case "notes":
-		ver, err := repoctx.ResolveVersion(root, opts.Version)
+		vcs, err := repoctx.DetectVCS(root)
+		if err != nil {
+			return 1, err
+		}
+		ver, err := version.ResolveExisting(ctx, root, vcs, opts.Version)
 		if err != nil {
 			return 2, err
 		}
@@ -361,7 +376,7 @@ func reorderFlags(args []string) []string {
 
 func isBoolFlagName(flagArg string) bool {
 	switch strings.TrimLeft(flagArg, "-") {
-	case "dry-run", "commit", "pr-mode", "pin-only", "tag-only", "push-branch",
+	case "dry-run", "commit", "auto", "yes", "pr-mode", "pin-only", "tag-only", "push-branch",
 		"resume", "github-release", "with-modules", "draft", "prerelease",
 		"skip-preflight", "skip-smoke", "check-docs", "print-version",
 		"fail-on-drift", "push", "help", "h":

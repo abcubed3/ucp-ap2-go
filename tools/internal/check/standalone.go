@@ -20,6 +20,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/tools/internal/doccheck"
 	"github.com/abcubed3/ucp-ap2-go/tools/internal/mkproxy"
 	"github.com/abcubed3/ucp-ap2-go/tools/internal/repoctx"
+	"github.com/abcubed3/ucp-ap2-go/tools/internal/version"
 )
 
 const expectedApache2TermsSHA256 = "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9"
@@ -64,15 +65,7 @@ func RunStandalone(ctx context.Context, root string, opts StandaloneOptions) err
 		ver = strings.TrimSpace(os.Getenv("STANDALONE_VERSION"))
 	}
 	if ver == "" {
-		ver = repoctx.ReadVersionFile(root)
-	}
-	if ver == "" {
-		if reqVer, reqErr := repoctx.ReadGoModRequire(filepath.Join(root, "ucp", "go.mod"), repoctx.AP2Module); reqErr == nil {
-			ver = reqVer
-		}
-	}
-	if ver == "" {
-		ver = "v0.1.0"
+		ver = version.Current(ctx, root, vcs)
 	}
 
 	goBin := repoctx.GoBin(ctx)

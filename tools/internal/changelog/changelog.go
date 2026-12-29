@@ -58,7 +58,7 @@ func Validate(root, version string) error {
 
 	verNoV := strings.TrimPrefix(version, "v")
 	if !hasSection(content, verNoV) {
-		errs = append(errs, fmt.Sprintf("CHANGELOG.md is missing section '## [%s]' matching VERSION=%s", verNoV, version))
+		errs = append(errs, fmt.Sprintf("CHANGELOG.md is missing section '## [%s]' matching target version %s", verNoV, version))
 	}
 
 	matches := docsPathRe.FindAllString(content, -1)

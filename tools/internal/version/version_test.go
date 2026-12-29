@@ -5,7 +5,80 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/abcubed3/ucp-ap2-go/tools/internal/repoctx"
 )
+
+func TestInferBump(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		current string
+		commits []repoctx.CommitEntry
+		want    string
+	}{
+		{
+			name:    "default patch for fix/refactor",
+			current: "v0.4.0",
+			commits: []repoctx.CommitEntry{
+				{Subject: "fix(ap2): clamp value"},
+				{Subject: "refactor(tools): simplify"},
+			},
+			want: "patch",
+		},
+		{
+			name:    "feat bumps minor",
+			current: "v0.4.0",
+			commits: []repoctx.CommitEntry{
+				{Subject: "feat(ucp): add batch cart"},
+			},
+			want: "minor",
+		},
+		{
+			name:    "breaking bang on v0 bumps minor",
+			current: "v0.4.0",
+			commits: []repoctx.CommitEntry{
+				{Subject: "refactor(otel,connect)!: migrate paths"},
+			},
+			want: "minor",
+		},
+		{
+			name:    "breaking bang on v1 bumps major",
+			current: "v1.2.3",
+			commits: []repoctx.CommitEntry{
+				{Subject: "feat(api)!: remove field"},
+			},
+			want: "major",
+		},
+		{
+			name:    "breaking change footer in body on v1 bumps major",
+			current: "v1.2.3",
+			commits: []repoctx.CommitEntry{
+				{Subject: "feat(api): update response", Body: "feat(api): update response\n\nBREAKING CHANGE: renamed id"},
+			},
+			want: "major",
+		},
+		{
+			name:    "ignores pin and prepare commits",
+			current: "v0.4.0",
+			commits: []repoctx.CommitEntry{
+				{Subject: "chore(release): prepare v0.4.0"},
+				{Subject: "chore(connect): pin ap2@v0.4.0 and ucp@v0.4.0"},
+			},
+			want: "patch",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, _ := InferBump(tc.commits, tc.current)
+			if got != tc.want {
+				t.Fatalf("InferBump() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestSyncTargetScoping(t *testing.T) {
 	t.Parallel()

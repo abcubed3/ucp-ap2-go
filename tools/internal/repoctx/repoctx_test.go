@@ -1,9 +1,11 @@
 package repoctx
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -61,5 +63,40 @@ replace ap2.abcubed3.dev => ../ap2
 	ver, err = ReadGoModRequire(gomod, UCPModule)
 	if err != nil || ver != "v0.4.1" {
 		t.Fatalf("ReadGoModRequire ucp = (%q, %v)", ver, err)
+	}
+}
+
+func TestParseCommitEntries(t *testing.T) {
+	t.Parallel()
+	raw := "abc1234\x1ffeat(ucp): add endpoint\x1ffeat(ucp): add endpoint\n\nBREAKING CHANGE: changed field\x1edef5678\x1ffix(ap2): clamp\x1ffix(ap2): clamp\x1e"
+	got := ParseCommitEntries(raw)
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2", len(got))
+	}
+	if got[0].ShortSHA != "abc1234" || got[0].Subject != "feat(ucp): add endpoint" || !strings.Contains(got[0].Body, "BREAKING CHANGE:") {
+		t.Fatalf("unexpected first entry: %+v", got[0])
+	}
+	if got[1].ShortSHA != "def5678" || got[1].Subject != "fix(ap2): clamp" {
+		t.Fatalf("unexpected second entry: %+v", got[1])
+	}
+}
+
+func TestPromptVersion(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	got, err := PromptVersion(strings.NewReader("\n"), &out, "Version: ", "v0.4.1", "v0.4.0")
+	if err != nil || got != "v0.4.1" {
+		t.Fatalf("default prompt = (%q, %v)", got, err)
+	}
+	got, err = PromptVersion(strings.NewReader("minor\n"), &out, "Version: ", "v0.4.1", "v0.4.0")
+	if err != nil || got != "v0.5.0" {
+		t.Fatalf("minor prompt = (%q, %v)", got, err)
+	}
+	got, err = PromptVersion(strings.NewReader("nope\nv0.6.0\n"), &out, "Version: ", "v0.4.1", "v0.4.0")
+	if err != nil || got != "v0.6.0" {
+		t.Fatalf("retry+explicit prompt = (%q, %v)", got, err)
+	}
+	if !strings.Contains(out.String(), "Invalid input") {
+		t.Fatalf("expected invalid input hint, got: %s", out.String())
 	}
 }

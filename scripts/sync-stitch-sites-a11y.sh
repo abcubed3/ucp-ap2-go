@@ -114,9 +114,28 @@ def detect_commit(root_dir: Path) -> str:
 
 
 def read_repo_version(root_dir: Path) -> str:
-    ver_file = root_dir / "VERSION"
-    if ver_file.is_file():
-        return ver_file.read_text(encoding="utf-8").strip()
+    cl_file = root_dir / "CHANGELOG.md"
+    if cl_file.is_file():
+        for line in cl_file.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^## \[([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)\]", line)
+            if m:
+                return f"v{m.group(1)}"
+    for cmd in (
+        ["jj", "--no-pager", "tag", "list", "-T", 'if(!remote, name ++ "\\n")', "glob:ap2/v*"],
+        ["git", "tag", "-l", "ap2/v*", "--sort=-v:refname"],
+    ):
+        try:
+            res = subprocess.run(cmd, cwd=root_dir, capture_output=True, text=True, timeout=5)
+            if res.returncode == 0:
+                vers = [ln.strip().removeprefix("ap2/") for ln in res.stdout.splitlines() if ln.strip().startswith("ap2/v")]
+                if vers:
+                    vers.sort(
+                        key=lambda v: tuple(int(p) for p in re.sub(r"-.*", "", v.lstrip("v")).split(".")[:3]),
+                        reverse=True,
+                    )
+                    return vers[0]
+        except (OSError, subprocess.SubprocessError):
+            continue
     return "unknown"
 
 
@@ -1108,7 +1127,7 @@ def collect_audit(root_dir: Path) -> dict:
             add_finding(
                 site=site, file=sv["file"], line=sv["line"], wcag_criterion="quality", wcag_level="N/A",
                 category="version-sync", severity="low", selector_or_element="#install-command",
-                summary=f"Install snippet references v{sv['found']} while ./VERSION is {repo_version}.",
+                summary=f"Install snippet references v{sv['found']} while latest release version is {repo_version}.",
                 evidence=f"found=v{sv['found']}, expected={repo_version}",
             )
 
@@ -1218,7 +1237,7 @@ def render_markdown(audit: dict) -> str:
         "",
         f"- **Collected at**: `{audit['collected_at']}`",
         f"- **Commit**: `{audit['commit']}`",
-        f"- **Repo VERSION**: `{audit['version']}`",
+        f"- **Repo Version**: `{audit['version']}`",
         f"- **Schema**: `{audit['schema_version']}`",
         f"- **Sites**: `sites/ap2` (`ap2.abcubed3.dev`), `sites/ucp` (`ucp.abcubed3.dev`)",
         "",

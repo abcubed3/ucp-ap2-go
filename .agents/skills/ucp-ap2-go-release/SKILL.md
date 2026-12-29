@@ -1,11 +1,12 @@
 ---
 name: ucp-ap2-go-release
 description: >-
-  Guides committing changes with Jujutsu (jj), bumping ./VERSION, generating
-  CHANGELOG.md, verifying standalone Go module invariants, tagging, and
-  publishing 3-wave Go module and umbrella GitHub Releases for ucp-ap2-go
-  (ap2, otel/ap2, ucp, otel/ucp, connect). Use when preparing commits, managing
-  versions, bookmarks, or tags, updating CHANGELOG.md, or releasing ucp-ap2-go.
+  Guides committing changes with Jujutsu (jj), inferring or prompting semver
+  bumps from Conventional Commits, generating CHANGELOG.md, verifying standalone
+  Go module invariants, tagging, and publishing 3-wave Go module and umbrella
+  GitHub Releases for ucp-ap2-go (ap2, otel/ap2, ucp, otel/ucp, connect). Use
+  when preparing commits, managing versions, bookmarks, or tags, updating
+  CHANGELOG.md, or releasing ucp-ap2-go.
 ---
 
 # `ucp-ap2-go` Commit, Tagging & GitHub Release Workflow
@@ -23,7 +24,7 @@ Project-specific developer workflow for committing, verifying, versioning, taggi
 ## Sources of Truth & Hard Invariants
 
 - **Go toolchain version**: [go.work](../../../go.work) (`GO_VERSION` is read dynamically by `tools/internal/repoctx`, [scripts/run-upstream-conformance.sh](../../../scripts/run-upstream-conformance.sh), and GitHub workflows via `go-version-file: go.work`).
-- **Module release version**: [VERSION](../../../VERSION) supplies the default `VERSION` for `task` commands, `go run ./tools/cmd/repo`, and `.github/workflows/release.yml`. Override inline with `VERSION=v0.x.y`.
+- **Module release version**: Derived from [CHANGELOG.md](../../../CHANGELOG.md) and VCS tags (no `./VERSION` file). `tools/internal/version` auto-infers `patch` / `minor` / `major` from Conventional Commits (breaking changes on `v0.x` bump `minor`, `feat:` bumps `minor`, otherwise `patch`), and prompts interactively on a TTY when no version or `BUMP` is passed. Override inline with `VERSION=v0.x.y`, `BUMP=auto|patch|minor|major`, or `AUTO=true`.
 - **3-wave grouped module topology** (single source of truth in [tools/internal/release/release.go](../../../tools/internal/release/release.go)):
   - **Wave 1**: `ap2/v0.x.y` (`ap2.abcubed3.dev`) — stdlib-only; **zero** `require` and **zero** `replace` directives; never imports `ucp`, `otel`, or `connect`.
   - **Wave 2** (1 pin commit for `target=all`):
@@ -114,12 +115,13 @@ Preview without modifying files:
 task release:prepare DRY_RUN=true
 ```
 
-Execute pre-release preparation (bumps `./VERSION` when `TARGET=all` and current version is already tagged, syncs READMEs and `examples/go.mod`, generates `## [x.y.z]` in `CHANGELOG.md`, runs verification, and commits with `jj --no-pager commit` when `COMMIT=true`):
+Execute pre-release preparation (prompts on a TTY defaulting to the auto-inferred bump, or accepts `AUTO=true` / `BUMP=auto|patch|minor|major` / `VERSION=v0.x.y`; keeps an untagged `CHANGELOG.md` version when `BUMP` is omitted on `TARGET=all`):
 
 ```sh
-task release:prepare COMMIT=true                 # default: lockstep all 5 modules (patch bump if tagged)
-task release:prepare BUMP=minor COMMIT=true      # minor lockstep bump
-task release:prepare TARGET=ap2 VERSION=v0.4.1 COMMIT=true  # targeted AP2 patch (leaves ./VERSION alone)
+task release:prepare COMMIT=true                             # prompts on TTY (or auto-infers in CI/AUTO=true)
+task release:prepare AUTO=true COMMIT=true                   # non-interactive auto-increment
+task release:prepare BUMP=minor COMMIT=true                  # explicit minor bump
+task release:prepare TARGET=ap2 VERSION=v0.4.1 COMMIT=true   # targeted AP2 patch
 ```
 
 Push `main` (or a release PR bookmark when `main` is protected):
@@ -171,13 +173,12 @@ jj --no-pager git push --tag <tag>
 
 | Task | Purpose |
 | --- | --- |
-| `task version:show` | Show `./VERSION`, latest `CHANGELOG.md` entry, and latest tags |
-| `task version:bump [BUMP=patch\|minor\|major] [DRY_RUN=true]` | Bump `./VERSION` |
-| `task version:set VERSION=v0.x.y` | Write an explicit semver to `./VERSION` and sync READMEs/examples |
+| `task version:show` | Show current derived version, auto-inferred next version, `CHANGELOG.md`, and latest tags |
+| `task version:next [BUMP=auto\|patch\|minor\|major]` | Print the next semver inferred from Conventional Commits |
 | `task version:sync [TARGET=all\|ap2\|ucp] [VERSION=v0.x.y]` | Sync READMEs and `examples/go.mod` for a module family |
-| `task changelog:add [FROM=<ref>] [DRY_RUN=true]` | Generate and prepend `CHANGELOG.md` section from commit history |
+| `task changelog:add [BUMP=...] [AUTO=true] [FROM=<ref>] [DRY_RUN=true]` | Generate and prepend `CHANGELOG.md` section from commit history |
 | `task release:verify` | Run schema codegen drift check, standalone isolation, and `-race` tests |
-| `task release:prepare [TARGET=...] [BUMP=...] [COMMIT=true] [DRY_RUN=true]` | Bump/sync -> `changelog:add` -> verify -> optional `jj --no-pager commit` |
+| `task release:prepare [TARGET=...] [BUMP=...] [AUTO=true] [COMMIT=true] [DRY_RUN=true]` | Resolve/sync -> `changelog:add` -> verify -> optional `jj --no-pager commit` |
 | `task release:notes [TARGET=...] [WITH_MODULES=true]` | Extract `CHANGELOG.md` release notes (optional Published Go Modules table) |
 | `task tag:list` | List existing tags across `root`, `ap2`, `ucp`, `otel/ap2`, `otel/ucp`, and `connect` |
 | `task tag:add [MOD=...] [PUSH=true] [REV=<revset>]` | Create (and optionally push) tag(s) with `jj` |

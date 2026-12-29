@@ -4,10 +4,12 @@
 package repoctx
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -288,28 +290,48 @@ func ReadGoVersion(root string) string {
 	return "1.27"
 }
 
-// ReadVersionFile reads and trims ./VERSION, returning "" if missing.
-func ReadVersionFile(root string) string {
-	data, err := os.ReadFile(filepath.Join(root, "VERSION")) //nolint:gosec // repo-relative path
+// IsInteractiveTTY reports whether stdin is connected to an interactive terminal.
+func IsInteractiveTTY() bool {
+	info, err := os.Stdin.Stat()
 	if err != nil {
-		return ""
+		return false
 	}
-	return strings.TrimSpace(string(data))
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
-// ResolveVersion validates explicit if non-empty, otherwise reads ./VERSION.
-func ResolveVersion(root, explicit string) (string, error) {
-	ver := strings.TrimSpace(explicit)
-	if ver == "" {
-		ver = ReadVersionFile(root)
+// PromptVersion prompts the user for a target semver, accepting Enter (defaultVer),
+// "patch"/"minor"/"major" (bumped from baseVer), or an explicit v-prefixed semver.
+func PromptVersion(r io.Reader, w io.Writer, promptText, defaultVer, baseVer string) (string, error) {
+	scanner := bufio.NewScanner(r)
+	for {
+		_, _ = fmt.Fprint(w, promptText)
+		if !scanner.Scan() {
+			if err := scanner.Err(); err != nil {
+				return "", err
+			}
+			return "", errors.New("version prompt aborted (EOF)")
+		}
+		ans := strings.TrimSpace(scanner.Text())
+		switch ans {
+		case "":
+			if IsValidSemver(defaultVer) {
+				return defaultVer, nil
+			}
+			_, _ = fmt.Fprintf(w, "No valid default version (%q); enter patch, minor, major, or vX.Y.Z.\n", defaultVer)
+		case "patch", "minor", "major":
+			next, err := BumpSemver(baseVer, ans)
+			if err != nil {
+				_, _ = fmt.Fprintf(w, "Error: %v\n", err)
+				continue
+			}
+			return next, nil
+		default:
+			if IsValidSemver(ans) {
+				return ans, nil
+			}
+			_, _ = fmt.Fprintf(w, "Invalid input %q; press Enter for %s, or enter patch, minor, major, or vX.Y.Z.\n", ans, defaultVer)
+		}
 	}
-	if ver == "" {
-		return "", errors.New("version argument is required (or set ./VERSION)")
-	}
-	if !IsValidSemver(ver) {
-		return "", fmt.Errorf("invalid version %q (expected semver with leading 'v', e.g. v0.5.0)", ver)
-	}
-	return ver, nil
 }
 
 // ReadGoModModulePath extracts the module path from go.mod file contents.
@@ -951,8 +973,31 @@ func (v *VCS) SetTags(ctx context.Context, rev string, push bool, tags ...string
 	return nil
 }
 
-// LogSubjects returns commit subject lines with short SHA since fromRef (or latest reachable tag).
-func (v *VCS) LogSubjects(ctx context.Context, fromRef string) ([]string, error) {
+// HighestTagVersion returns the highest valid semver tag across root and all five modules.
+func HighestTagVersion(ctx context.Context, v *VCS) string {
+	best := ""
+	for _, t := range v.ListLocalTags(ctx, "v*") {
+		if IsValidSemver(t) {
+			best = MaxSemver(best, t)
+		}
+	}
+	for _, m := range AllModules {
+		if ver := v.LatestModTagVer(ctx, m.Dir); IsValidSemver(ver) {
+			best = MaxSemver(best, ver)
+		}
+	}
+	return best
+}
+
+// CommitEntry represents a single VCS commit's short SHA, subject, and full body.
+type CommitEntry struct {
+	ShortSHA string
+	Subject  string
+	Body     string
+}
+
+// LogCommits returns commits since fromRef (or latest reachable tag), excluding merges and root.
+func (v *VCS) LogCommits(ctx context.Context, fromRef string) ([]CommitEntry, error) {
 	headRev, err := v.TargetRev(ctx)
 	if err != nil {
 		return nil, err
@@ -970,7 +1015,7 @@ func (v *VCS) LogSubjects(ctx context.Context, fromRef string) ([]string, error)
 			revRange = fmt.Sprintf("(heads(::%s & tags()))..%s", headRev, headRev)
 		}
 		revset := fmt.Sprintf("(%s) & ~merges() & ~root()", revRange)
-		tmpl := `if(description.first_line() != "", description.first_line() ++ " (" ++ commit_id.short(7) ++ ")\n")`
+		tmpl := `if(description.first_line() != "", commit_id.short(7) ++ "\x1f" ++ description.first_line() ++ "\x1f" ++ description ++ "\x1e")`
 		out, err = Output(ctx, v.Root, nil, "jj", "--no-pager", "log", "--no-graph", "-r", revset, "-T", tmpl)
 	} else {
 		revRange := headRev
@@ -981,16 +1026,53 @@ func (v *VCS) LogSubjects(ctx context.Context, fromRef string) ([]string, error)
 				revRange = t + ".." + headRev
 			}
 		}
-		out, err = Output(ctx, v.Root, nil, "git", "log", "--no-merges", "--format=%s (%h)", revRange)
+		out, err = Output(ctx, v.Root, nil, "git", "log", "--no-merges", "--format=%h%x1f%s%x1f%B%x1e", revRange)
 	}
 	if err != nil {
 		return nil, err
 	}
-	var lines []string
-	for line := range strings.SplitSeq(out, "\n") {
-		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			lines = append(lines, trimmed)
+	return ParseCommitEntries(out), nil
+}
+
+// ParseCommitEntries parses unit/record-separated commit log output into CommitEntry slices.
+func ParseCommitEntries(raw string) []CommitEntry {
+	var entries []CommitEntry
+	for rec := range strings.SplitSeq(raw, "\x1e") {
+		rec = strings.TrimLeft(rec, "\r\n")
+		if rec == "" {
+			continue
 		}
+		parts := strings.SplitN(rec, "\x1f", 3)
+		if len(parts) < 2 {
+			continue
+		}
+		sha := strings.TrimSpace(parts[0])
+		subj := strings.TrimSpace(parts[1])
+		body := ""
+		if len(parts) == 3 {
+			body = strings.TrimSpace(parts[2])
+		}
+		if subj == "" {
+			continue
+		}
+		entries = append(entries, CommitEntry{
+			ShortSHA: sha,
+			Subject:  subj,
+			Body:     body,
+		})
+	}
+	return entries
+}
+
+// LogSubjects returns commit subject lines with short SHA since fromRef (or latest reachable tag).
+func (v *VCS) LogSubjects(ctx context.Context, fromRef string) ([]string, error) {
+	commits, err := v.LogCommits(ctx, fromRef)
+	if err != nil {
+		return nil, err
+	}
+	lines := make([]string, 0, len(commits))
+	for _, c := range commits {
+		lines = append(lines, fmt.Sprintf("%s (%s)", c.Subject, c.ShortSHA))
 	}
 	return lines, nil
 }

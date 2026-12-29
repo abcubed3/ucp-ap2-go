@@ -77,7 +77,7 @@ task check:standalone
 go run ./tools/cmd/repo check standalone
 ```
 
-This command reads the Go version from `go.work` and module version from `./VERSION` (or `ucp/go.mod`), packages local `./ap2`, `./ucp`, `./otel/ap2`, `./otel/ucp`, and `./connect` trees into an ephemeral `GOPROXY=file://...` directory, runs `CGO_ENABLED=0 GOWORK=off GOSUMDB=off go test -mod=mod ./...` in isolated scratch copies outside `go.work`, and asserts:
+This command reads the Go version from `go.work` and active release version from `CHANGELOG.md` / VCS tags, packages local `./ap2`, `./ucp`, `./otel/ap2`, `./otel/ucp`, and `./connect` trees into an ephemeral `GOPROXY=file://...` directory, runs `CGO_ENABLED=0 GOWORK=off GOSUMDB=off go test -mod=mod ./...` in isolated scratch copies outside `go.work`, and asserts:
 1. `ap2/go.mod` has **zero** `require` directives and `ap2` packages never import `ucp`, `otel`, or `connect`.
 2. `ucp/go.mod` directly requires only `ap2` and `github.com/modelcontextprotocol/go-sdk`.
 3. `otel/ap2/go.mod` contains **zero** `ucp`, `github.com/modelcontextprotocol/go-sdk`, or `go.opentelemetry.io/otel/sdk` dependencies or imports.
@@ -133,22 +133,21 @@ When updating schemas or conformance vectors:
 
 ## Versioning, Tagging & Releasing (`Taskfile.yml`)
 
-`./VERSION` supplies the default version for [Taskfile.yml](Taskfile.yml), `go run ./tools/cmd/repo`, and [.github/workflows/release.yml](.github/workflows/release.yml). Any `task` command can override it inline with `VERSION=v0.x.y`. All release commands support `TARGET=all|ap2|ucp` (default `all`).
+Release versions are derived from [CHANGELOG.md](CHANGELOG.md) and VCS tags (no `./VERSION` file). Interactive tasks prompt for the version (defaulting to the Conventional Commit auto-inferred bump) when run in a terminal; pass `VERSION=v0.x.y`, `BUMP=auto|patch|minor|major`, or `AUTO=true` for non-interactive runs. All release commands support `TARGET=all|ap2|ucp` (default `all`).
 
 | Task | Purpose |
 | --- | --- |
-| `task version:show` | Show `./VERSION`, latest [CHANGELOG.md](CHANGELOG.md) entry, and latest tags |
-| `task version:bump` | Bump semver in `./VERSION` (`BUMP=patch\|minor\|major`, `DRY_RUN=true`) |
-| `task version:set VERSION=v0.x.y` | Write an explicit semver to `./VERSION` and sync READMEs/examples |
-| `task version:sync [TARGET=all\|ap2\|ucp]` | Sync READMEs and `examples/go.mod` for a module family |
-| `task changelog:add [DRY_RUN=true]` | Generate and prepend a [CHANGELOG.md](CHANGELOG.md) section from `jj` commits |
-| `task release:prepare [TARGET=...] [BUMP=patch\|minor\|major] [COMMIT=true]` | Bump/sync, update [CHANGELOG.md](CHANGELOG.md), verify, and optionally commit |
+| `task version:show` | Show current derived version, auto-inferred next version, [CHANGELOG.md](CHANGELOG.md) entry, and latest tags |
+| `task version:next [BUMP=auto\|patch\|minor\|major]` | Print the next semver inferred from Conventional Commits |
+| `task version:sync [TARGET=all\|ap2\|ucp] [VERSION=v0.x.y]` | Sync READMEs and `examples/go.mod` for a module family |
+| `task changelog:add [BUMP=...] [AUTO=true] [DRY_RUN=true]` | Generate and prepend a [CHANGELOG.md](CHANGELOG.md) section from `jj` commits |
+| `task release:prepare [TARGET=...] [BUMP=auto\|patch\|minor\|major] [AUTO=true] [COMMIT=true]` | Resolve/sync version, update [CHANGELOG.md](CHANGELOG.md), verify, and optionally commit |
 | `task tag:list` | List existing tags across `root`, `ap2`, `ucp`, `otel/ap2`, `otel/ucp`, and `connect` |
-| `task tag:add [MOD=root\|ap2\|ucp\|otel/ap2\|otel/ucp\|connect\|all] [PUSH=true]` | Create (and optionally push) tag(s) with `jj` |
+| `task tag:add [MOD=root\|ap2\|ucp\|otel/ap2\|otel/ucp\|connect\|all] [PUSH=true] [AUTO=true]` | Create (and optionally push) tag(s) with `jj` |
 | `task release:verify` | Run schema codegen drift check, standalone isolation, and `-race` tests |
-| `task release:publish [TARGET=...] [PR_MODE=true] [RESUME=true]` | Run 3-wave grouped release, proxy smoke test, and 1 umbrella GitHub Release |
+| `task release:publish [TARGET=...] [AUTO=true] [PR_MODE=true] [RESUME=true]` | Run 3-wave grouped release, proxy smoke test, and 1 umbrella GitHub Release |
 | `task release:workflow [TARGET=...] [MODE=direct\|pr-gated\|prepare-pr] [RESUME=true]` | Dispatch [.github/workflows/release.yml](.github/workflows/release.yml) via `gh` |
-| `task release:github [TARGET=...]` | Create 1 umbrella GitHub Release from [CHANGELOG.md](CHANGELOG.md) for existing remote tags |
+| `task release:github [TARGET=...] [AUTO=true]` | Create 1 umbrella GitHub Release from [CHANGELOG.md](CHANGELOG.md) for existing remote tags |
 
 ### Release Order & Retractions
 
