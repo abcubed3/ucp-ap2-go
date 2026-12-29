@@ -817,17 +817,23 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 	session *negotiate.NegotiatedSession,
 	urlOpts discovery.URLValidationOptions,
 ) error {
-	top, err := schema.ParseTopLevelEnvelope(res.RawBody)
+	env, err := schema.ParseEnvelope(res.RawBody)
 	if err != nil {
 		return fmt.Errorf("%w: invalid checkout JSON response: %w", ErrInvalidRequest, err)
 	}
 
-	checkoutID := cmp.Or(decodeJSONString(top["id"]), resourceID)
-	status := decodeJSONString(top["status"])
-	currency := decodeJSONString(top["currency"])
-	expiresAtStr := decodeJSONString(top["expires_at"])
+	rawID, _ := env.Get("id")
+	rawStatus, _ := env.Get("status")
+	rawCurrency, _ := env.Get("currency")
+	rawExpiresAt, _ := env.Get("expires_at")
+	rawContinueURL, _ := env.Get("continue_url")
 
-	if contURL := decodeJSONString(top["continue_url"]); contURL != "" {
+	checkoutID := cmp.Or(decodeJSONString(rawID), resourceID)
+	status := decodeJSONString(rawStatus)
+	currency := decodeJSONString(rawCurrency)
+	expiresAtStr := decodeJSONString(rawExpiresAt)
+
+	if contURL := decodeJSONString(rawContinueURL); contURL != "" {
 		if _, err := ValidateContinueURLWithOptions(contURL, urlOpts); err != nil {
 			return err
 		}
@@ -835,7 +841,7 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 
 	var spliceUpdates map[string]json.RawMessage
 	var spliceRemovals []string
-	if rawMsgs, hasMsgs := top["messages"]; hasMsgs && isNonNullJSON(rawMsgs) {
+	if rawMsgs, hasMsgs := env.Get("messages"); hasMsgs && isNonNullJSON(rawMsgs) {
 		var msgs []schema.CheckoutMessage
 		if err := json.Unmarshal(rawMsgs, &msgs); err != nil {
 			return fmt.Errorf("%w: invalid checkout messages: %w", ErrInvalidRequest, err)
@@ -865,7 +871,7 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		}
 	}
 
-	if rawActions, hasActions := top["actions"]; hasActions {
+	if rawActions, hasActions := env.Get("actions"); hasActions {
 		if isCheckoutActionsOp(op) && (session == nil || !session.HasCapability(schema.PaymentAuthenticationExtensionID)) {
 			spliceRemovals = append(spliceRemovals, "actions")
 		} else if isNonNullJSON(rawActions) {
@@ -875,14 +881,12 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		}
 	}
 
-	if len(spliceRemovals) == 0 {
-		if err := schema.ValidateFoodCheckoutRaw(res.RawBody); err != nil {
-			return fmt.Errorf("%w: %w", ErrInvalidResponse, err)
-		}
+	if err := schema.ValidateFoodCheckoutEnvelope(env); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidResponse, err)
 	}
 
 	var existingUCP *schema.UCPMeta
-	if rawUCP, hasUCP := top["ucp"]; hasUCP && isNonNullJSON(rawUCP) {
+	if rawUCP, hasUCP := env.Get("ucp"); hasUCP && isNonNullJSON(rawUCP) {
 		ucpMeta, uErr := e.unmarshalResponseUCPMeta(specVersion, op, rawUCP)
 		if uErr != nil {
 			return fmt.Errorf("%w: invalid checkout ucp metadata: %w", ErrInvalidRequest, uErr)
@@ -905,16 +909,11 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 	}
 
 	if len(spliceUpdates) > 0 || len(spliceRemovals) > 0 {
-		spliced, sErr := schema.SpliceTopLevelFields(res.RawBody, spliceUpdates, spliceRemovals...)
+		spliced, sErr := env.Splice(spliceUpdates, spliceRemovals...)
 		if sErr != nil {
 			return fmt.Errorf("transport: splicing checkout fields: %w", sErr)
 		}
 		res.RawBody = spliced
-		if len(spliceRemovals) > 0 {
-			if err := schema.ValidateFoodCheckoutRaw(res.RawBody); err != nil {
-				return fmt.Errorf("%w: %w", ErrInvalidResponse, err)
-			}
-		}
 	}
 
 	if checkoutID == "" {
@@ -932,7 +931,9 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		return nil
 	}
 
-	totalAmount, authorizedAmount, paymentTerms, termsErr := extractCheckoutAmounts(top["totals"], top["payment"], currency)
+	rawTotals, _ := env.Get("totals")
+	rawPayment, _ := env.Get("payment")
+	totalAmount, authorizedAmount, paymentTerms, termsErr := extractCheckoutAmounts(rawTotals, rawPayment, currency)
 	if termsErr != nil {
 		return fmt.Errorf("%w: invalid checkout payment terms: %w", ErrInvalidResponse, termsErr)
 	}
@@ -940,7 +941,8 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 	if paymentTerms != nil {
 		paymentMode = paymentTerms.Mode
 	}
-	lineItemSKUs := extractLineItemSKUs(top["line_items"])
+	rawLineItems, _ := env.Get("line_items")
+	lineItemSKUs := extractLineItemSKUs(rawLineItems)
 	checkoutHash, err := jcs.DigestSHA256Base64URLExcluding(res.RawBody, "ap2")
 	if err != nil {
 		return fmt.Errorf("%w: computing checkout JCS digest: %w", ErrInvalidRequest, err)
@@ -1386,17 +1388,28 @@ func isExplicitCardCredentialJSON(raw json.RawMessage) bool {
 	return json.Unmarshal(trimmed, &cred) == nil && cred.Type == "card"
 }
 
+type lineItemRefSKUFields struct {
+	ID  *string `json:"id"`
+	SKU *string `json:"sku"`
+}
+
+type lineItemSKUFields struct {
+	Item   *lineItemRefSKUFields `json:"item"`
+	SKU    *string               `json:"sku"`
+	ItemID *string               `json:"item_id"`
+}
+
 func extractLineItemSKUs(rawLineItems json.RawMessage) []string {
 	if !isNonNullJSON(rawLineItems) {
 		return nil
 	}
-	var items []json.RawMessage
+	var items []lineItemSKUFields
 	if err := json.Unmarshal(rawLineItems, &items); err != nil || len(items) == 0 {
 		return nil
 	}
 	skus := make([]string, 0, len(items))
-	for _, rawItem := range items {
-		sku, ok := extractSingleLineItemSKU(rawItem)
+	for i := range items {
+		sku, ok := extractLineItemSKUFromFields(&items[i])
 		if !ok {
 			return nil
 		}
@@ -1406,51 +1419,49 @@ func extractLineItemSKUs(rawLineItems json.RawMessage) []string {
 }
 
 func extractSingleLineItemSKU(rawItem json.RawMessage) (string, bool) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(rawItem, &fields); err != nil || fields == nil {
+	var fields lineItemSKUFields
+	if err := json.Unmarshal(rawItem, &fields); err != nil {
 		return "", false
 	}
-	var candidates []string
-	addCandidate := func(raw json.RawMessage) bool {
-		if !isNonNullJSON(raw) {
+	return extractLineItemSKUFromFields(&fields)
+}
+
+func extractLineItemSKUFromFields(fields *lineItemSKUFields) (string, bool) {
+	var sku string
+	hasSKU := false
+	addCandidate := func(s *string) bool {
+		if s == nil {
 			return true
 		}
-		var s string
-		if err := json.Unmarshal(raw, &s); err != nil || strings.TrimSpace(s) == "" {
+		if strings.TrimSpace(*s) == "" {
 			return false
 		}
-		candidates = append(candidates, s)
-		return true
-	}
-	if raw, ok := fields["item"]; ok && isNonNullJSON(raw) {
-		var itemObj map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &itemObj); err != nil || itemObj == nil {
-			return "", false
+		if !hasSKU {
+			sku = *s
+			hasSKU = true
+			return true
 		}
-		if rawID, hasID := itemObj["id"]; hasID && isNonNullJSON(rawID) {
-			if !addCandidate(rawID) {
+		return *s == sku
+	}
+	if fields.Item != nil {
+		if fields.Item.ID != nil {
+			if !addCandidate(fields.Item.ID) {
 				return "", false
 			}
-		} else if rawSKU, hasSKU := itemObj["sku"]; hasSKU && isNonNullJSON(rawSKU) {
-			if !addCandidate(rawSKU) {
+		} else if fields.Item.SKU != nil {
+			if !addCandidate(fields.Item.SKU) {
 				return "", false
 			}
 		}
 	}
-	if raw, ok := fields["sku"]; ok && !addCandidate(raw) {
+	if !addCandidate(fields.SKU) {
 		return "", false
 	}
-	if raw, ok := fields["item_id"]; ok && !addCandidate(raw) {
+	if !addCandidate(fields.ItemID) {
 		return "", false
 	}
-	if len(candidates) == 0 {
+	if !hasSKU {
 		return "", false
-	}
-	sku := candidates[0]
-	for _, other := range candidates[1:] {
-		if other != sku {
-			return "", false
-		}
 	}
 	return sku, true
 }

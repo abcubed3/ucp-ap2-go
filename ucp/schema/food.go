@@ -637,14 +637,40 @@ func ValidateFoodCheckoutRaw(raw []byte) error {
 		return nil
 	}
 
-	top, err := ParseTopLevelEnvelope(trimmed)
+	env, err := ParseEnvelope(trimmed)
 	if err != nil {
 		return fmt.Errorf("%w: parsing checkout envelope: %w", ErrFoodTipInvalid, err)
+	}
+	return ValidateFoodCheckoutEnvelope(env)
+}
+
+// ValidateFoodCheckoutEnvelope validates tip total consistency on an already
+// parsed top-level checkout envelope without re-parsing raw JSON bytes or
+// scanning the entire body.
+func ValidateFoodCheckoutEnvelope(env *ParsedEnvelope) error {
+	if env == nil {
+		return nil
+	}
+
+	rawPrimary, hasPrimaryKey := env.Get(FoodTipExtensionID)
+	rawShort, hasShortKey := env.Get(foodTipShortKey)
+	rawTotals, hasTotalsKey := env.Get("totals")
+
+	// Fast path for non-food checkouts: top-level keys in ParsedEnvelope are
+	// already JSON-unescaped, so we only need to check totals for a tip total
+	// or a \u escape sequence inside totals.
+	if !hasPrimaryKey && !hasShortKey {
+		if !hasTotalsKey || len(rawTotals) == 0 || bytes.Equal(rawTotals, []byte("null")) {
+			return nil
+		}
+		if !bytes.Contains(rawTotals, []byte(`"`+TotalTypeTip+`"`)) && !bytes.Contains(rawTotals, []byte(`\u`)) {
+			return nil
+		}
 	}
 
 	var tip *FoodTipExtension
 	var hasPrimary, hasShort bool
-	if rawPrimary, ok := top[FoodTipExtensionID]; ok && len(bytes.TrimSpace(rawPrimary)) > 0 && !bytes.Equal(bytes.TrimSpace(rawPrimary), []byte("null")) {
+	if hasPrimaryKey && len(rawPrimary) > 0 && !bytes.Equal(rawPrimary, []byte("null")) {
 		var parsed FoodTipExtension
 		if err := json.Unmarshal(rawPrimary, &parsed); err != nil {
 			return fmt.Errorf("%w: decoding %s: %w", ErrFoodTipInvalid, FoodTipExtensionID, err)
@@ -652,7 +678,7 @@ func ValidateFoodCheckoutRaw(raw []byte) error {
 		tip = &parsed
 		hasPrimary = true
 	}
-	if rawShort, ok := top[foodTipShortKey]; ok && len(bytes.TrimSpace(rawShort)) > 0 && !bytes.Equal(bytes.TrimSpace(rawShort), []byte("null")) {
+	if hasShortKey && len(rawShort) > 0 && !bytes.Equal(rawShort, []byte("null")) {
 		var parsed FoodTipExtension
 		if err := json.Unmarshal(rawShort, &parsed); err != nil {
 			return fmt.Errorf("%w: decoding %s: %w", ErrFoodTipInvalid, foodTipShortKey, err)
@@ -676,7 +702,7 @@ func ValidateFoodCheckoutRaw(raw []byte) error {
 	}
 
 	var totals []Total
-	if rawTotals, ok := top["totals"]; ok && len(bytes.TrimSpace(rawTotals)) > 0 && !bytes.Equal(bytes.TrimSpace(rawTotals), []byte("null")) {
+	if hasTotalsKey && len(rawTotals) > 0 && !bytes.Equal(rawTotals, []byte("null")) {
 		if err := json.Unmarshal(rawTotals, &totals); err != nil {
 			if hasPrimary || hasShort {
 				return fmt.Errorf("%w: decoding totals: %w", ErrFoodTipInvalid, err)
@@ -686,7 +712,7 @@ func ValidateFoodCheckoutRaw(raw []byte) error {
 	}
 
 	var currency string
-	if rawCurr, ok := top["currency"]; ok && len(bytes.TrimSpace(rawCurr)) > 0 && !bytes.Equal(bytes.TrimSpace(rawCurr), []byte("null")) {
+	if rawCurr, ok := env.Get("currency"); ok && len(rawCurr) > 0 && !bytes.Equal(rawCurr, []byte("null")) {
 		if err := json.Unmarshal(rawCurr, &currency); err != nil {
 			return fmt.Errorf("%w: decoding currency: %w", ErrFoodTipInvalid, err)
 		}
