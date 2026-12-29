@@ -2,23 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`, `connect/v0.x.y`).
 
 ## [Unreleased]
 
-## [0.1.5] - 2026-12-28
+## [0.2.0] - 2026-12-28
 
-### Fixed
-
-- Restored verbatim canonical Apache License 2.0 text across root `LICENSE`, `ap2/LICENSE`, `ucp/LICENSE`, and `otel/LICENSE` (fixing 4 wording deviations in Sections 4(d) and 9) so `pkg.go.dev` (`github.com/google/licensecheck`) detects `Apache-2.0` (`100.00%` coverage, redistributable) and displays module READMEs, GoDoc documentation, and subpackage synopses.
-- Updated `scripts/verify-standalone.sh` canonical Apache-2.0 terms SHA-256 check to match the official Apache License 2.0 text.
-- Restored two-wave inter-module version pinning (`ucp/go.mod` → `ap2@v0.1.5`, `otel/go.mod` → `ap2@v0.1.5` and `ucp@v0.1.5`) so standalone consumers build cleanly against `v0.1.5`.
-- Added missing `ucp/google` and `ucp/cmd/ucp` package references in `ucp/doc.go` and `AGENTS.md`.
-- Synchronized module version references across READMEs and `examples/go.mod`, updated `ucp/README.md` `github.com/modelcontextprotocol/go-sdk` version to `v1.9.1`, converted parent-relative README links to absolute GitHub URLs, and added `## Links` sections for `pkg.go.dev`.
-
-## [0.2.0] - 2026-12-23
-
-AP2 `v0.2` protocol parity, UCP `2026-08-25` capability expansion, and PR-gated two-wave release automation.
+AP2 `v0.2` protocol parity, UCP `2026-08-25` capability expansion, new `connect` ConnectRPC/gRPC transport module, security hardening & benchmarks, Jujutsu (`jj`) release tooling, and PR-gated two-wave release automation.
 
 ### Breaking Changes & Migration Guide
 
@@ -34,30 +24,51 @@ AP2 `v0.2` protocol parity, UCP `2026-08-25` capability expansion, and PR-gated 
 
 ### Added
 
+- **ConnectRPC / gRPC Transport Module (`connect`)**:
+  - New `github.com/abcubed3/ucp-ap2-go/connect` module (`connect/v0.2.0`) providing Connect, gRPC, and gRPC-Web wire bindings backed by `connectrpc.com/connect` and `google.golang.org/protobuf` with zero `replace` directives and zero `go.opentelemetry.io/otel/sdk` dependency.
+  - `connect/a2agrpc`: A2A v1.0.0 protobuf-aligned transport binding (`connect/proto/a2a/v1/a2a.proto`) with additive `Part.raw_json` (`= 100`) for lossless AP2 JCS wire preservation, streaming/list/subscribe/extended Agent Card handlers, duplicate-key & dual-representation smuggling rejection, and fuzz testing (`FuzzProtoToPart`).
+  - `connect/ucprpc`: 23-method `ucp.rpc.v1.UCPService` binding with server-side streaming (`SearchCatalogStream`, `SearchLocationsStream`), `NewClientFromProfile` / `NewCommonClientFromProfile`, strict `RawJson` & `ContinueURL` validation, and fuzz testing (`FuzzRecoverableAndStreamPage`).
+  - `connect/backend`: Internal microservice ConnectRPC/gRPC server & client adapters with `WithForwardAuthorizationHeader` (default-off), `WithForwardIdentityHeaders` / `WithTrustForwardedIdentity`, `CheckoutWireFinalizer`, hop-by-hop header filtering, and single-pass decoding.
+  - First-class `TransportConnect` (`"connect"`) and `TransportGRPC` (`"grpc"`) discovery and binding support in `ucp/discovery` and `ucp/transport` (`BuildMerchantProfile`, `TransportRegistry.BindWithOptions`), plus `FuzzErrorRoundTrip` in `connect`.
 - **AP2 `v0.2` Core & Role SDKs (`ap2`)**:
   - Delegated `dSD-JWT` mandate chains (`vdc.DelegateMandate`, `vdc.SelectMinimalMandateDisclosures`), `mandate.OpenCheckoutMandateV2` / `OpenPaymentMandateV2` builders, Dinic constraint evaluation, and 5-step dispute auditing (`verify.VerifyDispute`).
   - OpenID4VP `com.emvco.dpc` delegation verification (`ap2/delegation`), Shopping Agent `MandateSigner` & `MandateStore` (`ap2/agent`), Credential Provider (`ap2/provider`), Merchant Payment Processor (`ap2/processor`), A2A v1 `DataPart` helpers (`ap2/a2a`), and v0.2 `RoleObserver` telemetry (`ap2/telemetry`).
   - Success and Rejection (`Error`) signed receipts (`IssueCheckoutSuccessReceipt`, `IssueCheckoutErrorReceipt`, `IssuePaymentSuccessReceipt`, `IssuePaymentErrorReceipt`).
+  - AP2 benchmark suite, updated README, guides, and security documentation.
 - **UCP `2026-08-25` Capabilities & Transports (`ucp`)**:
   - Embedded Action Protocol JSON-RPC 2.0 host (`ucp/transport/embedded`: `ActionHostSession`, `ReconcileActionOutcome`, `HostRouter`), payment instrument & split/3DS validation (`ucp/payment`), OAuth 2.0 identity linking & `CachingTokenSource` (`ucp/identity`), and `discovery.NewHandler`.
-  - A2A transport binding and agent card support, order management & full-snapshot webhooks, `dev.ucp.common` service, catalog batch lookup/variants/media/feeds, food & lodging vertical draft capabilities, RFC 9421 response signing, TLS 1.3 hardening, `slog` telemetry hooks, and `Request-Id` propagation.
-  - `ucpcheck` store contract test suites and bidirectional containerized upstream conformance testing.
+  - A2A transport binding and agent card support (including `EnableStreaming`, URL scrubbing, and `VerifyResult` owner-isolation propagation), order management & full-snapshot webhooks, `dev.ucp.common` service, catalog batch lookup/variants/media/feeds, food & lodging vertical draft capabilities, RFC 9421 response signing, TLS 1.3 hardening, `slog` telemetry hooks, and `Request-Id` propagation.
+  - `ucpcheck` store contract test suites, UCP benchmark suite, and bidirectional containerized upstream conformance testing.
 - **OpenTelemetry (`otel`)**:
   - Added `ap2otel` role operation spans/metrics (`SpanRoleOperation`, `MetricRoleOperations`, `MetricRoleDuration`) and `ucpotel` payment action spans/metrics (`SpanPaymentAction`, `MetricPaymentActions`), plus identity/request-id attributes.
-- **Release & CI Infrastructure**:
-  - Extracted reusable `.github/workflows/verify.yml` invoked by both CI and Release workflows with SHA-pinned GitHub Actions and explicit versions for `golangci-lint`, `govulncheck`, and `gorelease`.
+- **Release, CI & Sites Infrastructure**:
+  - Extracted reusable `.github/workflows/verify.yml` invoked by both CI and Release workflows with SHA-pinned GitHub Actions, pinned `protoc` 27.1 + `protoc-gen-go`, `golangci-lint`, `govulncheck`, `gorelease`, and `connect` fuzz targets.
   - Added PR-gated multi-stage release pipeline (`prepare-pr`, `wave1-ap2`, `wave2a-ucp`, `wave2b-otel`, `github-releases`) plus `./scripts/check-changelog.sh` and `./scripts/check-gorelease.sh` CI guards.
+  - Added Jujutsu (`jj`) VCS support across `Taskfile.yml`, release scripts, and developer documentation.
+  - Added UCP static site (`sites/ucp`), relocated AP2 static site (`sites/ap2`), and Firebase Hosting deployment configuration (`sites/firebase.json`).
 
 ### Changed
 
-- Updated Go toolchain pin in `go.work` to `1.27.5`, `github.com/modelcontextprotocol/go-sdk` to `v1.9.0`, and `go.opentelemetry.io/otel` APIs to `v1.48.0`.
+- Updated Go toolchain pin in `go.work` to `1.27.5`, `github.com/modelcontextprotocol/go-sdk` to `v1.9.1`, and `go.opentelemetry.io/otel` APIs to `v1.48.0`.
 - Optimized `ap2/jcs` parser arena pooling, `ucp/schema` single-pass `json/v2` decoding, `ucp/transport` single-pass REST/MCP decoding, and `ucp/internal/schematest` validator fast paths.
 
 ### Fixed
 
+- Hardened `ap2`, `ucp/ap2bridge`, `ucp`, and `connect` across security, safety, and protocol completeness audits: fail-closed wrapper/security option checks, saturating frame-overhead limits, `MaxBytesReader` on unsigned requests, `WriteServerError` header deduplication, `ValidateResourceID` & strict idempotency scoping, key-rotation `RefreshAgentProfile` retries, internal error masking & PII scrubbing, composite payment token extraction, and checkout binding verification.
 - Keyed `OpenPaymentSDHash` on the immutable root issuer-signed JWT digest to prevent disclosure-reordering budget bypasses.
 - Hardened `ap2` SD-JWT time, audience, and nonce checks, bound autonomous `allowed_skus` checks to actual checkout SKUs, required signed `UCP-Agent` headers, bound MCP sessions to `KeyID`, and hardened `ucp/transport/embedded` `HostRouter` LRU state and fail-closed completion.
-- Fixed `scripts/release.sh` to run `GOWORK=off go test ./...` before committing `otel/go.mod` and eliminated direct pushes to protected `main`.
+- Fixed `scripts/release.sh` to run `GOWORK=off go test ./...` before committing `otel/go.mod` / `connect/go.mod` and eliminated direct pushes to protected `main`.
+- Fixed `Taskfile.yml` `version:sync` YAML quoting and `.github/workflows/verify.yml` `protoc` extraction to install into `$HOME/.local` instead of `/usr/local`.
+
+## [0.1.5] - 2026-12-28
+
+### Fixed
+
+- Restored verbatim canonical Apache License 2.0 text across root `LICENSE`, `ap2/LICENSE`, `ucp/LICENSE`, and `otel/LICENSE` (fixing 4 wording deviations in Sections 4(d) and 9) so `pkg.go.dev` (`github.com/google/licensecheck`) detects `Apache-2.0` (`100.00%` coverage, redistributable) and displays module READMEs, GoDoc documentation, and subpackage synopses.
+- Updated `scripts/verify-standalone.sh` canonical Apache-2.0 terms SHA-256 check to match the official Apache License 2.0 text.
+- Restored two-wave inter-module version pinning (`ucp/go.mod` → `ap2@v0.1.5`, `otel/go.mod` → `ap2@v0.1.5` and `ucp@v0.1.5`) so standalone consumers build cleanly against `v0.1.5`.
+- Added missing `ucp/google` and `ucp/cmd/ucp` package references in `ucp/doc.go` and `AGENTS.md`.
+- Synchronized module version references across READMEs and `examples/go.mod`, updated `ucp/README.md` `github.com/modelcontextprotocol/go-sdk` version to `v1.9.1`, converted parent-relative README links to absolute GitHub URLs, and added `## Links` sections for `pkg.go.dev`.
 
 ## [0.1.3] - 2026-12-01
 

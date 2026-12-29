@@ -33,9 +33,11 @@ jobs:
           PROTOC_SHA256="8970e3d8bbd67d53768fe8c2e3971bdd71e51cfe2001ca06dacad17258a7dae3"
           curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VER}/${PROTOC_ZIP}" -o "/tmp/${PROTOC_ZIP}"
           echo "${PROTOC_SHA256}  /tmp/${PROTOC_ZIP}" | sha256sum -c -
-          unzip -q -o "/tmp/${PROTOC_ZIP}" -d /usr/local bin/protoc 'include/*'
+          mkdir -p "$HOME/.local"
+          unzip -q -o "/tmp/${PROTOC_ZIP}" -d "$HOME/.local" bin/protoc 'include/*'
           rm -f "/tmp/${PROTOC_ZIP}"
-          protoc --version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/protoc" --version
 
       - name: Verify ucp schema codegen
         run: |
