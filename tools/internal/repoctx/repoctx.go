@@ -716,7 +716,7 @@ func (v *VCS) AssertOnDefaultBranchAndPush(ctx context.Context) error {
 			return err
 		}
 		targetID = strings.TrimSpace(targetID)
-		mainID, _ := Output(ctx, v.Root, nil, "jj", "--no-pager", "log", "--no-graph", "-r", "exact:"+v.DefaultBranch, "-T", "commit_id")
+		mainID, _ := Output(ctx, v.Root, nil, "jj", "--no-pager", "log", "--no-graph", "-r", fmt.Sprintf("bookmarks(exact:%q)", v.DefaultBranch), "-T", "commit_id")
 		mainID = strings.TrimSpace(mainID)
 		if mainID == "" || targetID != mainID {
 			return fmt.Errorf("target revision (%s = %s) does not match bookmark %q (%s); run 'jj --no-pager bookmark set %s -r %s' or use --pr-mode", targetRev, targetID, v.DefaultBranch, fallback(mainID, "missing"), v.DefaultBranch, targetRev)
