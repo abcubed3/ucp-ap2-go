@@ -466,6 +466,10 @@ func ParseUnverifiedSDJWT(token string) (*ParsedSDJWT, error) {
 // ParseAndVerifySDJWT verifies an RFC 9901 SD-JWT, validates all headers, signatures,
 // time windows, disclosures, required claims, and any attached or required KB-JWT.
 func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, error) {
+	return parseAndVerifySDJWT(token, opts, nil)
+}
+
+func parseAndVerifySDJWT(token string, opts VerifySDJWTOptions, rootState *jwsVerifyState) (*ParsedSDJWT, error) {
 	if token == "" || strings.ContainsAny(token, " \t\r\n") {
 		return nil, fmt.Errorf("%w: empty or whitespace-containing SD-JWT", ErrSignatureInvalid)
 	}
@@ -480,11 +484,11 @@ func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, e
 		}
 	}
 
-	issuerJWS, err := VerifyJWS(opts.IssuerKey, parts[0], JWSVerifyOptions{
+	issuerJWS, err := verifyJWSWithState(opts.IssuerKey, parts[0], JWSVerifyOptions{
 		AllowedAlgs:      opts.AllowedAlgs,
 		SupportedCrit:    opts.SupportedCrit,
 		AllowEmbeddedJWK: opts.AllowEmbeddedJWK,
-	})
+	}, rootState)
 	if err != nil {
 		return nil, err
 	}

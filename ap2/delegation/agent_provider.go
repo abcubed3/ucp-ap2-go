@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"ap2.abcubed3.dev/jcs"
 	"ap2.abcubed3.dev/mandate"
 	"ap2.abcubed3.dev/vdc"
 )
@@ -33,16 +32,18 @@ type TrustedProviderKeyResolver interface {
 // by `(issuer, kid)` (plus optional x5c root pool + SAN DNS matching).
 // It is safe for concurrent use.
 type StaticProviderKeyRegistry struct {
-	mu    sync.RWMutex
-	keys  map[string]map[string]crypto.PublicKey
-	roots map[string]*x509.CertPool
+	mu           sync.RWMutex
+	keys         map[string]map[string]crypto.PublicKey
+	roots        map[string]*x509.CertPool
+	x5cProviders map[string]*vdc.X5COrKidKeyProvider
 }
 
 // NewStaticProviderKeyRegistry creates an empty [StaticProviderKeyRegistry].
 func NewStaticProviderKeyRegistry() *StaticProviderKeyRegistry {
 	return &StaticProviderKeyRegistry{
-		keys:  make(map[string]map[string]crypto.PublicKey),
-		roots: make(map[string]*x509.CertPool),
+		keys:         make(map[string]map[string]crypto.PublicKey),
+		roots:        make(map[string]*x509.CertPool),
+		x5cProviders: make(map[string]*vdc.X5COrKidKeyProvider),
 	}
 }
 
@@ -69,7 +70,18 @@ func (r *StaticProviderKeyRegistry) RegisterX5CRoots(issuer string, pool *x509.C
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.roots == nil {
+		r.roots = make(map[string]*x509.CertPool)
+	}
 	r.roots[issuer] = pool
+	if r.x5cProviders == nil {
+		r.x5cProviders = make(map[string]*vdc.X5COrKidKeyProvider)
+	}
+	if dnsName, err := extractIssuerDNSName(issuer); err == nil {
+		r.x5cProviders[issuer] = vdc.NewX5COrKidKeyProvider(pool, nil, vdc.WithDNSName(dnsName))
+	} else {
+		delete(r.x5cProviders, issuer)
+	}
 	return nil
 }
 
@@ -81,6 +93,7 @@ func (r *StaticProviderKeyRegistry) ResolveProviderKey(ctx context.Context, issu
 	r.mu.RLock()
 	byKID, hasIssuer := r.keys[issuer]
 	rootPool, hasRoots := r.roots[issuer]
+	x5cProv := r.x5cProviders[issuer]
 	var kidPub crypto.PublicKey
 	var hasKID bool
 	if hasIssuer && header.Kid != "" {
@@ -95,12 +108,14 @@ func (r *StaticProviderKeyRegistry) ResolveProviderKey(ctx context.Context, issu
 		if !hasRoots {
 			return nil, fmt.Errorf("%w: issuer %q has no trusted x5c roots", ErrUntrustedProvider, issuer)
 		}
-		dnsName, err := extractIssuerDNSName(issuer)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid issuer DNS binding for %q: %w", ErrUntrustedProvider, issuer, err)
+		if x5cProv == nil {
+			dnsName, err := extractIssuerDNSName(issuer)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid issuer DNS binding for %q: %w", ErrUntrustedProvider, issuer, err)
+			}
+			x5cProv = vdc.NewX5COrKidKeyProvider(rootPool, nil, vdc.WithDNSName(dnsName))
 		}
-		prov := vdc.NewX5COrKidKeyProvider(rootPool, nil, vdc.WithDNSName(dnsName))
-		pub, err := prov.ResolveKey(ctx, header, now)
+		pub, err := x5cProv.ResolveKey(ctx, header, now)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrUntrustedProvider, err)
 		}
@@ -279,15 +294,11 @@ func extractUnverifiedRootIssuer(token string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	canon, err := jcs.Canonicalize(raw)
-	if err != nil {
-		return "", fmt.Errorf("%w: malformed root JWT payload: %w", ErrUntrustedProvider, err)
-	}
 	var claims struct {
 		ISS string `json:"iss"`
 	}
-	if err := json.Unmarshal(canon, &claims); err != nil {
-		return "", err
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		return "", fmt.Errorf("%w: malformed root JWT payload: %w", ErrUntrustedProvider, err)
 	}
 	return claims.ISS, nil
 }
