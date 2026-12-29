@@ -1662,10 +1662,7 @@ func filterSigningKeys(rawKeys json.RawMessage) (json.RawMessage, error) {
 }
 
 func applyPaymentHandlerLegacyFields(itemObj *schema.TopLevelEnvelope) bool {
-	changed := false
-	if itemObj.Delete("name") {
-		changed = true
-	}
+	changed := itemObj.Delete("name")
 	if rawCS, hasCS := itemObj.Get("config_schema"); hasCS {
 		itemObj.Delete("config_schema")
 		changed = true

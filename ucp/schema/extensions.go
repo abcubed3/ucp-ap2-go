@@ -810,17 +810,18 @@ func scanJSONNumber(b []byte, i int) (int, error) {
 	if i >= len(b) {
 		return 0, errors.New("invalid JSON number")
 	}
-	if b[i] == '0' {
+	switch {
+	case b[i] == '0':
 		i++
 		if i < len(b) && b[i] >= '0' && b[i] <= '9' {
 			return 0, errors.New("leading zero in JSON number")
 		}
-	} else if b[i] >= '1' && b[i] <= '9' {
+	case b[i] >= '1' && b[i] <= '9':
 		i++
 		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
 			i++
 		}
-	} else {
+	default:
 		return 0, errors.New("invalid JSON number")
 	}
 	if i < len(b) && b[i] == '.' {
