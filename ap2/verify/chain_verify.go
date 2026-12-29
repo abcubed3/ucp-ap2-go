@@ -326,8 +326,9 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 	usage := opts.Usage
 	if usage == nil {
 		usage = &MandateUsageContext{
-			Now:      now,
-			Location: opts.Location,
+			Now:       now,
+			Location:  opts.Location,
+			ClockSkew: max(opts.ClockSkew, 0),
 		}
 	} else {
 		cp := *usage
@@ -336,6 +337,11 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 		}
 		if cp.Location == nil {
 			cp.Location = opts.Location
+		}
+		if cp.ClockSkew == 0 && opts.ClockSkew > 0 {
+			cp.ClockSkew = opts.ClockSkew
+		} else if cp.ClockSkew < 0 {
+			cp.ClockSkew = 0
 		}
 		usage = &cp
 	}

@@ -106,6 +106,10 @@ func TestAll8PaymentConstraintsAndPresetClaims(t *testing.T) {
 		for _, tc := range cases {
 			op := baseOpen()
 			op.TypedConstraints[5] = mandate.PaymentAgentRecurrenceConstraint{Frequency: tc.freq, MaxOccurrences: &maxOcc}
+			op.TypedConstraints[7] = mandate.PaymentExecutionDateConstraint{
+				NotBefore: "2026-06-01T00:00:00Z",
+				NotAfter:  "2027-07-01T00:00:00Z",
+			}
 			last := tc.baseLastAt
 			if err := reg.EvaluatePayment(op, baseClosed(), "oc_sd_hash_1", &verify.MandateUsageContext{
 				LastUsedAt: &last,
@@ -209,6 +213,68 @@ func TestAll8PaymentConstraintsAndPresetClaims(t *testing.T) {
 		closedWrongType.PaymentInstrument = mandate.PaymentInstrument{ID: "pi_1", Type: "x402"}
 		if err := reg.EvaluatePayment(op, closedWrongType, "oc_sd_hash_1", usage); !errors.Is(err, verify.ErrUnresolvedConstraint) {
 			t.Fatalf("expected ErrUnresolvedConstraint when instrument type differs, got %v", err)
+		}
+	})
+
+	t.Run("ExecutionDateEnforcesActualVerificationTime", func(t *testing.T) {
+		t.Parallel()
+		op := baseOpen()
+		closed := baseClosed()
+		closed.ExecutionDate = "2026-06-15T12:00:00Z" // inside [2026-06-01, 2026-07-01]
+
+		// Actual verification time before not_before must fail even when closed.ExecutionDate is inside the window.
+		earlyNow := time.Date(2026, 5, 31, 23, 59, 0, 0, time.UTC)
+		if err := reg.EvaluatePayment(op, closed, "oc_sd_hash_1", &verify.MandateUsageContext{
+			PastSpend: 0,
+			TotalUses: 0,
+			Now:       earlyNow,
+		}); !errors.Is(err, verify.ErrUnresolvedConstraint) {
+			t.Fatalf("expected ErrUnresolvedConstraint when now precedes not_before, got %v", err)
+		}
+
+		// Actual verification time after not_after must fail even when closed.ExecutionDate is inside the window.
+		lateNow := time.Date(2026, 7, 1, 0, 1, 0, 0, time.UTC)
+		if err := reg.EvaluatePayment(op, closed, "oc_sd_hash_1", &verify.MandateUsageContext{
+			PastSpend: 0,
+			TotalUses: 0,
+			Now:       lateNow,
+		}); !errors.Is(err, verify.ErrUnresolvedConstraint) {
+			t.Fatalf("expected ErrUnresolvedConstraint when now exceeds not_after, got %v", err)
+		}
+
+		// closed.ExecutionDate outside window must also fail even when now is inside the window.
+		closedEarly := baseClosed()
+		closedEarly.ExecutionDate = "2026-05-31T23:59:59Z"
+		if err := reg.EvaluatePayment(op, closedEarly, "oc_sd_hash_1", usage); !errors.Is(err, verify.ErrUnresolvedConstraint) {
+			t.Fatalf("expected ErrUnresolvedConstraint when closed.ExecutionDate precedes not_before, got %v", err)
+		}
+		closedLate := baseClosed()
+		closedLate.ExecutionDate = "2026-07-01T00:00:01Z"
+		if err := reg.EvaluatePayment(op, closedLate, "oc_sd_hash_1", usage); !errors.Is(err, verify.ErrUnresolvedConstraint) {
+			t.Fatalf("expected ErrUnresolvedConstraint when closed.ExecutionDate exceeds not_after, got %v", err)
+		}
+
+		// ClockSkew tolerance at not_before and not_after boundaries.
+		withinEarlySkew := time.Date(2026, 5, 31, 23, 59, 55, 0, time.UTC)
+		if err := reg.EvaluatePayment(op, closed, "oc_sd_hash_1", &verify.MandateUsageContext{
+			Now:       withinEarlySkew,
+			ClockSkew: 10 * time.Second,
+		}); err != nil {
+			t.Fatalf("expected pass within not_before clock skew, got %v", err)
+		}
+		withinLateSkew := time.Date(2026, 7, 1, 0, 0, 5, 0, time.UTC)
+		if err := reg.EvaluatePayment(op, closed, "oc_sd_hash_1", &verify.MandateUsageContext{
+			Now:       withinLateSkew,
+			ClockSkew: 10 * time.Second,
+		}); err != nil {
+			t.Fatalf("expected pass within not_after clock skew, got %v", err)
+		}
+		beyondLateSkew := time.Date(2026, 7, 1, 0, 0, 11, 0, time.UTC)
+		if err := reg.EvaluatePayment(op, closed, "oc_sd_hash_1", &verify.MandateUsageContext{
+			Now:       beyondLateSkew,
+			ClockSkew: 10 * time.Second,
+		}); !errors.Is(err, verify.ErrUnresolvedConstraint) {
+			t.Fatalf("expected ErrUnresolvedConstraint beyond not_after clock skew, got %v", err)
 		}
 	})
 }

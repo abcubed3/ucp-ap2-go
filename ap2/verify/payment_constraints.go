@@ -19,6 +19,7 @@ type MandateUsageContext struct {
 	LastUsedAt *time.Time
 	Now        time.Time
 	Location   *time.Location
+	ClockSkew  time.Duration
 }
 
 // CheckPresetPaymentClaims verifies that any non-nil pre-set field on
@@ -186,35 +187,52 @@ func evaluatePaymentExecutionDate(c mandate.Constraint, closed *mandate.PaymentM
 	if !ok {
 		return fmt.Errorf("%w: unexpected constraint type %T", ErrUnresolvedConstraint, c)
 	}
-	var execTime time.Time
-	switch {
-	case closed.ExecutionDate != "":
-		t, err := parseISO8601VerifyTime(closed.ExecutionDate)
-		if err != nil {
-			return fmt.Errorf("%w: invalid PaymentMandate.execution_date: %w", ErrUnresolvedConstraint, err)
+	now := time.Now().UTC()
+	var skew time.Duration
+	if usage != nil {
+		if !usage.Now.IsZero() {
+			now = usage.Now.UTC()
 		}
-		execTime = t
-	case usage != nil && !usage.Now.IsZero():
-		execTime = usage.Now.UTC()
-	default:
-		execTime = time.Now().UTC()
+		if usage.ClockSkew > 0 {
+			skew = usage.ClockSkew
+		}
 	}
 
+	var nb, na time.Time
+	var hasNB, hasNA bool
 	if ed.NotBefore != "" {
-		nb, err := parseISO8601VerifyTime(ed.NotBefore)
+		var err error
+		nb, err = parseISO8601VerifyTime(ed.NotBefore)
 		if err != nil {
 			return fmt.Errorf("%w: invalid execution_date.not_before: %w", ErrUnresolvedConstraint, err)
 		}
-		if execTime.Before(nb) {
-			return fmt.Errorf("%w: execution_date %s precedes not_before %s", ErrUnresolvedConstraint, execTime.Format(time.RFC3339), nb.Format(time.RFC3339))
-		}
+		hasNB = true
 	}
 	if ed.NotAfter != "" {
-		na, err := parseISO8601VerifyTime(ed.NotAfter)
+		var err error
+		na, err = parseISO8601VerifyTime(ed.NotAfter)
 		if err != nil {
 			return fmt.Errorf("%w: invalid execution_date.not_after: %w", ErrUnresolvedConstraint, err)
 		}
-		if execTime.After(na) {
+		hasNA = true
+	}
+
+	if hasNB && now.Add(skew).Before(nb) {
+		return fmt.Errorf("%w: verification time %s precedes not_before %s", ErrUnresolvedConstraint, now.Format(time.RFC3339), nb.Format(time.RFC3339))
+	}
+	if hasNA && now.After(na.Add(skew)) {
+		return fmt.Errorf("%w: verification time %s exceeds not_after %s", ErrUnresolvedConstraint, now.Format(time.RFC3339), na.Format(time.RFC3339))
+	}
+
+	if closed.ExecutionDate != "" {
+		execTime, err := parseISO8601VerifyTime(closed.ExecutionDate)
+		if err != nil {
+			return fmt.Errorf("%w: invalid PaymentMandate.execution_date: %w", ErrUnresolvedConstraint, err)
+		}
+		if hasNB && execTime.Before(nb) {
+			return fmt.Errorf("%w: execution_date %s precedes not_before %s", ErrUnresolvedConstraint, execTime.Format(time.RFC3339), nb.Format(time.RFC3339))
+		}
+		if hasNA && execTime.After(na) {
 			return fmt.Errorf("%w: execution_date %s exceeds not_after %s", ErrUnresolvedConstraint, execTime.Format(time.RFC3339), na.Format(time.RFC3339))
 		}
 	}
