@@ -363,13 +363,14 @@ EOF
 
 run_mkproxy() {
   local target_dir="$1"
+  local versions="${2:-$PROXY_VERSIONS}"
   mkdir -p "$target_dir"
   generate_mkproxy
   (
     cd "$WORK_TMP/mkproxy"
     GOTOOLCHAIN=local GOWORK=off GOPROXY=off GOSUMDB=off "$GO_BIN" run . \
       -out "$target_dir" \
-      -version "$PROXY_VERSIONS" \
+      -version "$versions" \
       "$ROOT_DIR/ap2" \
       "$ROOT_DIR/ucp" \
       "$ROOT_DIR/otel" \
@@ -1047,7 +1048,7 @@ EOF
 
 if [ -n "$WRITE_PROXY_DIR" ]; then
   ABS_PROXY_DIR="$(mkdir -p "$WRITE_PROXY_DIR" && cd "$WRITE_PROXY_DIR" && pwd)"
-  run_mkproxy "$ABS_PROXY_DIR"
+  run_mkproxy "$ABS_PROXY_DIR" "$VERSION"
   echo "Wrote standalone GOPROXY archive (${VERSION}) to ${ABS_PROXY_DIR}"
   exit 0
 fi

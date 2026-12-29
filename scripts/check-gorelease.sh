@@ -92,6 +92,18 @@ PRE_PROXY_DIR="$TMP_DIR/proxy"
 mkdir -p "$PRE_PROXY_DIR"
 ./scripts/verify-standalone.sh --write-proxy-dir "$PRE_PROXY_DIR" --version "$VERSION" >/dev/null
 
+ORIG_GOMODCACHE="$("$GO_BIN" env GOMODCACHE)"
+ISOLATED_GOMODCACHE="$TMP_DIR/gomodcache"
+mkdir -p "$ISOLATED_GOMODCACHE"
+
+if [ -d "${ORIG_GOMODCACHE}/cache/download" ]; then
+  BASE_PROXY_FALLBACK="file://${ORIG_GOMODCACHE}/cache/download,${PROXY_URL},direct"
+  PUBLISHED_PROXY_CHAIN="${PROXY_URL}|file://${ORIG_GOMODCACHE}/cache/download|file://${PRE_PROXY_DIR},direct"
+else
+  BASE_PROXY_FALLBACK="${PROXY_URL},direct"
+  PUBLISHED_PROXY_CHAIN="${PROXY_URL}|file://${PRE_PROXY_DIR},direct"
+fi
+
 # Parse major.minor from semver string vX.Y.Z...
 semver_major_minor() {
   local core="${1#v}"
@@ -147,28 +159,53 @@ for mod in ap2 ucp otel connect; do
   cp -R "$ROOT_DIR/$mod" "$scratch_mod"
   rm -rf "$scratch_mod/.git" "$scratch_mod/.jj"
 
-  # Point inter-module requirements in the scratch copy to $VERSION so ucp and
-  # otel compile against the local working-tree APIs in PRE_PROXY_DIR.
+  is_published=0
+  if [ -n "$latest_tag" ] && [ "$latest_tag" = "${mod}/${VERSION}" ]; then
+    is_published=1
+  fi
+  mod_unreleased_proxy="$BASE_PROXY_FALLBACK"
+  if [ "$mod" = "ucp" ]; then
+    mod_proxy_dir="$TMP_DIR/proxy-${mod}"
+    mkdir -p "$mod_proxy_dir/${MODULE_ROOT}"
+    cp -R "$PRE_PROXY_DIR/${MODULE_ROOT}/ap2" "$mod_proxy_dir/${MODULE_ROOT}/ap2"
+    mod_unreleased_proxy="file://${mod_proxy_dir},${BASE_PROXY_FALLBACK}"
+  elif [ "$mod" = "otel" ] || [ "$mod" = "connect" ]; then
+    mod_proxy_dir="$TMP_DIR/proxy-${mod}"
+    mkdir -p "$mod_proxy_dir/${MODULE_ROOT}"
+    cp -R "$PRE_PROXY_DIR/${MODULE_ROOT}/ap2" "$mod_proxy_dir/${MODULE_ROOT}/ap2"
+    cp -R "$PRE_PROXY_DIR/${MODULE_ROOT}/ucp" "$mod_proxy_dir/${MODULE_ROOT}/ucp"
+    mod_unreleased_proxy="file://${mod_proxy_dir},${BASE_PROXY_FALLBACK}"
+  fi
+  tidy_proxy="$mod_unreleased_proxy"
+  if [ "$is_published" -eq 1 ]; then
+    tidy_proxy="$PUBLISHED_PROXY_CHAIN"
+  fi
+
+  # Point inter-module requirements in the scratch copy to $VERSION so ucp,
+  # otel, and connect compile against the target working-tree APIs without
+  # shadowing published base versions or polluting the global GOMODCACHE.
   (
     cd "$scratch_mod"
     if [ "$mod" = "ucp" ]; then
       GOWORK=off "$GO_BIN" mod edit -require="${MODULE_ROOT}/ap2@${VERSION}"
       GOWORK=off GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" GOSUMDB=off \
-        GOPROXY="file://${PRE_PROXY_DIR},${PROXY_URL},direct" \
+        GOMODCACHE="$ISOLATED_GOMODCACHE" GOFLAGS="-modcacherw" \
+        GOPROXY="$tidy_proxy" \
         "$GO_BIN" mod tidy
     elif [ "$mod" = "otel" ] || [ "$mod" = "connect" ]; then
       GOWORK=off "$GO_BIN" mod edit \
         -require="${MODULE_ROOT}/ap2@${VERSION}" \
         -require="${MODULE_ROOT}/ucp@${VERSION}"
       GOWORK=off GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" GOSUMDB=off \
-        GOPROXY="file://${PRE_PROXY_DIR},${PROXY_URL},direct" \
+        GOMODCACHE="$ISOLATED_GOMODCACHE" GOFLAGS="-modcacherw" \
+        GOPROXY="$tidy_proxy" \
         "$GO_BIN" mod tidy
     fi
   )
 
   out_file="$TMP_DIR/gorelease-${mod}.out"
 
-  if [ -n "$latest_tag" ] && [ "$latest_tag" = "${mod}/${VERSION}" ]; then
+  if [ "$is_published" -eq 1 ]; then
     # VERSION is still pinned to an already-published tag. Check whether HEAD
     # introduced incompatible API changes relative to that published tag.
     echo "Checking ${mod} against published tag ${mod}/${VERSION} (VERSION unchanged)..."
@@ -179,7 +216,9 @@ for mod in ap2 ucp otel connect; do
       GOWORK=off \
       GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" \
       GOSUMDB=off \
-      GOPROXY="${PROXY_URL}|file://${PRE_PROXY_DIR},direct" \
+      GOMODCACHE="$ISOLATED_GOMODCACHE" \
+      GOFLAGS="-modcacherw" \
+      GOPROXY="$PUBLISHED_PROXY_CHAIN" \
         "$GORELEASE_BIN" -base="$VERSION"
     ) >"$out_file" 2>&1 || rc=$?
     if grep -Fq '## incompatible changes' "$out_file"; then
@@ -207,7 +246,9 @@ for mod in ap2 ucp otel connect; do
     GOWORK=off \
     GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" \
     GOSUMDB=off \
-    GOPROXY="file://${PRE_PROXY_DIR},${PROXY_URL},direct" \
+    GOMODCACHE="$ISOLATED_GOMODCACHE" \
+    GOFLAGS="-modcacherw" \
+    GOPROXY="$mod_unreleased_proxy" \
       "$GORELEASE_BIN" -base="$base_ver" -version="$VERSION"
   ) >"$out_file" 2>&1 || rc=$?
 
