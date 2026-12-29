@@ -37,7 +37,26 @@ jobs:
         uses: actions/upload-pages-artifact@v3
         with:
           # Upload site directory in repository
-          path: './site'
+          path: './sites'
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+
+  firebase:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: '${{ secrets.FIREBASE_SERVICE_ACCOUNT_ABCUBED3DEV }}'
+      - name: Deploy to Firebase Hosting
+        working-directory: ./sites
+        run: npx -y firebase-tools@16.0.0 deploy --only hosting --project abcubed3dev --non-interactive
