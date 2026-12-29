@@ -278,8 +278,8 @@ func TestValidateAllThirteenOperationMappings(t *testing.T) {
 		},
 		{
 			op:          "create_checkout",
-			validReqs:   []string{`{"currency":"USD"}`},
-			invalidReqs: []string{`{}`, `{"currency":"us"}`},
+			validReqs:   []string{`{}`, `{"currency":"USD"}`},
+			invalidReqs: []string{`{"currency":"us"}`},
 			validResps:  []string{validCheckout, validDecline},
 			invalidResp: []string{`{"id":"chk_1"}`, `{"code":"bad","severity":"unknown","message":"x"}`},
 		},

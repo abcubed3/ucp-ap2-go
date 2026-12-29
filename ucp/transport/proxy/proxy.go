@@ -501,6 +501,7 @@ func NewRESTProxyHandler(upstreamURL string, opts ...Option) (http.Handler, erro
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /catalog/search", rp.handleOp(transport.OpSearchCatalog, true))
 	mux.HandleFunc("POST /catalog/lookup", rp.handleOp(transport.OpLookupCatalog, false))
+	mux.HandleFunc("POST /catalog/product", rp.handleOp(transport.OpGetProduct, false))
 	mux.HandleFunc("GET /catalog/products/{id}", rp.handleOp(transport.OpGetProduct, true))
 	mux.HandleFunc("GET /catalog/items/{id}", rp.handleOp(transport.OpLookupCatalogItem, true))
 	mux.HandleFunc("POST /locations/search", rp.handleOp(transport.OpSearchLocations, true))

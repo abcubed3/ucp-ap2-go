@@ -1014,8 +1014,9 @@ type Merchant struct {
 	locations    []schema.Location
 	promos       map[string]promoRule
 	loyalty      map[string]int64
-	carts        map[string]schema.Cart
-	checkouts    map[string]schema.Checkout
+	carts         map[string]schema.Cart
+	cartCheckouts map[string]string
+	checkouts     map[string]schema.Checkout
 	orders       map[string]schema.Order
 	orderOwners  map[string]orderOwner
 	lastIdentity *identity.LinkedIdentity
@@ -1369,6 +1370,20 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 						Height:   1000,
 					},
 				},
+				Variants: []schema.ProductVariant{
+					{
+						ID:    "var_grinder_std",
+						SKU:   "EQP-GRN-004-STD",
+						Title: "Standard Burr Grinder",
+						Price: schema.Money{Amount: 12000, Currency: "USD"},
+						Availability: schema.Availability{
+							Available: true,
+							Status:    "in_stock",
+							Quantity:  int64Ptr(8),
+						},
+						LocationIDs: []string{"loc_sf"},
+					},
+				},
 				LocationIDs: []string{"loc_sf"},
 			},
 			{
@@ -1393,6 +1408,20 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 						MimeType: "image/jpeg",
 						Width:    800,
 						Height:   800,
+					},
+				},
+				Variants: []schema.ProductVariant{
+					{
+						ID:    "var_filters_100pk",
+						SKU:   "KIT-FLT-005-100PK",
+						Title: "100-Pack Cone Filters",
+						Price: schema.Money{Amount: 850, Currency: "USD"},
+						Availability: schema.Availability{
+							Available: true,
+							Status:    "in_stock",
+							Quantity:  int64Ptr(100),
+						},
+						LocationIDs: []string{"loc_nyc", "loc_sf", "loc_la", "loc_chi"},
 					},
 				},
 				LocationIDs: []string{"loc_nyc", "loc_sf", "loc_la", "loc_chi"},
@@ -1503,8 +1532,9 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 			loyaltyKey(DefaultLoyaltyProgramID, DefaultLoyaltyMemberID):       5000,
 			loyaltyKey(DefaultLoyaltyReverseDomainID, DefaultLoyaltyMemberID): 5000,
 		},
-		carts:       make(map[string]schema.Cart),
-		checkouts:   make(map[string]schema.Checkout),
+		carts:         make(map[string]schema.Cart),
+		cartCheckouts: make(map[string]string),
+		checkouts:     make(map[string]schema.Checkout),
 		orders:      make(map[string]schema.Order),
 		orderOwners: make(map[string]orderOwner),
 	}
@@ -1524,6 +1554,13 @@ func (m *Merchant) SearchCatalog(ctx context.Context, req *schema.CatalogSearchR
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.recordCallIdentity(ctx)
+
+	if req.Query == "" && req.Category == "" && req.LocationID == "" &&
+		(req.Context == nil || req.Context.LocationID == "") &&
+		req.Limit == 0 && req.Cursor == "" && req.Pagination == nil &&
+		len(req.Filters) == 0 && len(req.Extensions) == 0 {
+		return nil, fmt.Errorf("%w: catalog search requires query, filters, or pagination", transport.ErrInvalidRequest)
+	}
 
 	var matched []schema.CatalogItem
 	q := strings.ToLower(strings.TrimSpace(req.Query))
@@ -1545,9 +1582,24 @@ func (m *Merchant) SearchCatalog(ctx context.Context, req *schema.CatalogSearchR
 		matched = append(matched, applyBuyerContextToItem(cloneCatalogItem(it), req.Context))
 	}
 
-	page, next := paginateSlice(matched, req.Cursor, int(req.Limit))
+	cursor := req.Cursor
+	limit := int(req.Limit)
+	if req.Pagination != nil {
+		if req.Pagination.Cursor != "" {
+			cursor = req.Pagination.Cursor
+		}
+		if req.Pagination.Limit > 0 {
+			limit = int(req.Pagination.Limit)
+		}
+	}
+	page, next := paginateSlice(matched, cursor, limit)
+	if page == nil {
+		page = []schema.CatalogItem{}
+	}
 	return &schema.CatalogSearchResponse{
 		Items:      page,
+		Products:   page,
+		Pagination: &schema.CatalogPagination{HasNextPage: next != "", Cursor: next},
 		NextCursor: next,
 		Total:      int64(len(matched)),
 	}, nil
@@ -1561,10 +1613,38 @@ func (m *Merchant) LookupCatalog(ctx context.Context, req *schema.CatalogLookupR
 	defer m.mu.Unlock()
 	m.recordCallIdentity(ctx)
 
+	if len(req.IDs) > 100 {
+		return nil, transport.NewStatusError(http.StatusBadRequest, "request_too_large", "lookup request exceeds maximum of 100 ids", transport.ErrInvalidRequest)
+	}
+
 	entries := make([]schema.CatalogLookupEntry, 0, len(req.IDs))
 	entryIdxByKey := make(map[string]int, len(req.IDs))
+	products := make([]schema.CatalogItem, 0, len(req.IDs))
+	prodIdxByID := make(map[string]int, len(req.IDs))
+	prodVariantIdx := make(map[string]map[string]int, len(req.IDs))
 	seenInputs := make(map[string]struct{}, len(req.IDs))
 	var unmatched []string
+
+	appendVariantInput := func(prodID string, v schema.ProductVariant, inputID string) {
+		pIdx, exists := prodIdxByID[prodID]
+		if !exists {
+			return
+		}
+		vMap := prodVariantIdx[prodID]
+		if vIdx, vExists := vMap[v.ID]; vExists {
+			for _, existing := range products[pIdx].Variants[vIdx].Inputs {
+				if existing.ID == inputID {
+					return
+				}
+			}
+			products[pIdx].Variants[vIdx].Inputs = append(products[pIdx].Variants[vIdx].Inputs, schema.CatalogLookupInputRef{ID: inputID})
+			return
+		}
+		vCopy := applyBuyerContextToVariant(cloneProductVariant(v), req.Context)
+		vCopy.Inputs = []schema.CatalogLookupInputRef{{ID: inputID}}
+		vMap[v.ID] = len(products[pIdx].Variants)
+		products[pIdx].Variants = append(products[pIdx].Variants, vCopy)
+	}
 
 	for _, rawID := range req.IDs {
 		if _, dup := seenInputs[rawID]; dup {
@@ -1576,6 +1656,21 @@ func (m *Merchant) LookupCatalog(ctx context.Context, req *schema.CatalogLookupR
 		if !found {
 			unmatched = append(unmatched, rawID)
 			continue
+		}
+
+		if _, exists := prodIdxByID[prod.ID]; !exists {
+			pCopy := applyBuyerContextToItem(cloneCatalogItem(prod), req.Context)
+			pCopy.Variants = make([]schema.ProductVariant, 0)
+			prodIdxByID[prod.ID] = len(products)
+			prodVariantIdx[prod.ID] = make(map[string]int)
+			products = append(products, pCopy)
+		}
+		if variant != nil {
+			appendVariantInput(prod.ID, *variant, rawID)
+		} else {
+			for _, v := range prod.Variants {
+				appendVariantInput(prod.ID, v, rawID)
+			}
 		}
 
 		groupKey := "product:" + prod.ID
@@ -1603,6 +1698,7 @@ func (m *Merchant) LookupCatalog(ctx context.Context, req *schema.CatalogLookupR
 
 	return &schema.CatalogLookupResponse{
 		Items:        entries,
+		Products:     products,
 		UnmatchedIDs: unmatched,
 	}, nil
 }
@@ -1614,20 +1710,48 @@ func (m *Merchant) GetProduct(ctx context.Context, req *schema.GetProductRequest
 	defer m.mu.Unlock()
 	m.recordCallIdentity(ctx)
 
-	prod, _, found := m.findCatalogMatchLocked(req.ID)
+	prod, matchedVariant, found := m.findCatalogMatchLocked(req.ID)
 	if !found {
 		return nil, fmt.Errorf("%w: product %q", transport.ErrNotFound, req.ID)
 	}
 
 	item := cloneCatalogItem(prod)
-	if len(req.Options) > 0 && len(item.Variants) > 0 {
+	filters := req.Options
+	if len(req.Selected) > 0 {
+		merged := make(map[string]string, len(req.Options)+len(req.Selected))
+		for k, v := range req.Options {
+			merged[k] = v
+		}
+		for k, v := range req.Selected {
+			merged[k] = v
+		}
+		filters = merged
+	}
+	if len(filters) > 0 && len(item.Variants) > 0 {
 		filtered := make([]schema.ProductVariant, 0, len(item.Variants))
 		for _, v := range item.Variants {
-			if variantMatchesOptions(v, req.Options) {
+			if variantMatchesOptions(v, filters) {
 				filtered = append(filtered, v)
 			}
 		}
 		item.Variants = filtered
+	}
+	if matchedVariant != nil && len(item.Variants) > 1 {
+		for i, v := range item.Variants {
+			if v.ID == matchedVariant.ID && i > 0 {
+				featured := item.Variants[i]
+				copy(item.Variants[1:i+1], item.Variants[0:i])
+				item.Variants[0] = featured
+				break
+			}
+		}
+	}
+	if len(item.Variants) > 0 && len(item.Variants[0].Options) > 0 {
+		sel := make(map[string]string, len(item.Variants[0].Options))
+		for k, v := range item.Variants[0].Options {
+			sel[k] = v
+		}
+		item.Selected = sel
 	}
 	item = applyBuyerContextToItem(item, req.Context)
 	return &item, nil
@@ -1740,6 +1864,7 @@ func cloneProductVariant(v schema.ProductVariant) schema.ProductVariant {
 	cp.Availability = cloneAvailability(v.Availability)
 	cp.Media = slices.Clone(v.Media)
 	cp.LocationIDs = slices.Clone(v.LocationIDs)
+	cp.Inputs = slices.Clone(v.Inputs)
 	cp.Extensions = schema.CloneExtensions(v.Extensions)
 	return cp
 }
@@ -2179,7 +2304,8 @@ func (m *Merchant) CreateCart(_ context.Context, req *schema.CreateCartRequest) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	lineItems, subtotal, err := m.buildLineItems(req.Currency, req.LineItems)
+	currency := cmp.Or(req.Currency, "USD")
+	lineItems, subtotal, err := m.buildLineItems(currency, req.LineItems)
 	if err != nil {
 		return nil, err
 	}
@@ -2199,13 +2325,13 @@ func (m *Merchant) CreateCart(_ context.Context, req *schema.CreateCartRequest) 
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 	}
-	loyalty, loyaltyDiscount := m.applyLoyalty(loyIn, req.Currency, subtotal-discountAmt)
+	loyalty, loyaltyDiscount := m.applyLoyalty(loyIn, currency, subtotal-discountAmt)
 	totals := computeTotals(subtotal, discountAmt+loyaltyDiscount, 0)
 
 	cart := schema.Cart{
 		ID:         m.nextID("cart"),
 		Status:     "active",
-		Currency:   req.Currency,
+		Currency:   currency,
 		LineItems:  lineItems,
 		Totals:     totals,
 		Buyer:      buyer,
@@ -2308,7 +2434,7 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 	defer m.mu.Unlock()
 	m.recordCallIdentity(ctx)
 
-	currency := req.Currency
+	currency := cmp.Or(req.Currency, "USD")
 	var lineItems []schema.LineItem
 	var discIn *schema.DiscountsExtension
 	var loyIn *schema.LoyaltyExtension
@@ -2322,17 +2448,23 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 		if cart.Status == "canceled" || cart.Status == "expired" {
 			return nil, fmt.Errorf("%w: cart %q is %s", transport.ErrConflict, req.CartID, cart.Status)
 		}
+		if cart.Status == "converted" {
+			if existingID, ok := m.cartCheckouts[req.CartID]; ok {
+				if existing, found := m.checkouts[existingID]; found && existing.Status != "completed" && existing.Status != "canceled" {
+					out := cloneCheckoutValue(existing)
+					return &out, nil
+				}
+			}
+		}
 		cart = cloneCartValue(cart)
-		currency = cart.Currency
+		currency = cmp.Or(cart.Currency, "USD")
 		lineItems = cloneLineItems(cart.LineItems)
 		discIn = cloneDiscountsExtension(cart.Discounts)
 		loyIn = cloneLoyaltyExtension(cart.Loyalty)
 		cartBuyer = cloneBuyer(cart.Buyer)
 		cart.Status = "converted"
 		m.carts[req.CartID] = cloneCartValue(cart)
-	}
-
-	if len(req.LineItems) > 0 {
+	} else if len(req.LineItems) > 0 {
 		built, _, err := m.buildLineItems(currency, req.LineItems)
 		if err != nil {
 			return nil, err
@@ -2353,7 +2485,7 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 		loyIn = reqLoy
 	}
 	buyerIn := req.Buyer
-	if buyerIn == nil {
+	if cartBuyer != nil {
 		buyerIn = cartBuyer
 	}
 	buyer, err := normalizeBuyerConsent(buyerIn, req.Extensions)
@@ -2405,6 +2537,9 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 	}
 
 	m.checkouts[chk.ID] = cloneCheckoutValue(chk)
+	if req.CartID != "" {
+		m.cartCheckouts[req.CartID] = chk.ID
+	}
 	out := cloneCheckoutValue(chk)
 	return &out, nil
 }
@@ -3711,11 +3846,97 @@ func (m *Merchant) applyLoyalty(in *schema.LoyaltyExtension, currency string, re
 	return out, totalLoyaltyDiscount
 }
 
+func structuredFulfillmentOptionsForType(methodType string) []schema.FulfillmentMethodOption {
+	switch methodType {
+	case "pickup":
+		return []schema.FulfillmentMethodOption{{
+			ID:          "pickup_store",
+			Title:       "Store Pickup",
+			Description: "Ready in 2 hours",
+			Totals: []schema.Total{
+				{Type: "subtotal", DisplayText: "Subtotal", Amount: 0},
+				{Type: "total", DisplayText: "Total", Amount: 0},
+			},
+		}}
+	case "digital":
+		return []schema.FulfillmentMethodOption{{
+			ID:          "digital_instant",
+			Title:       "Digital Delivery",
+			Description: "Instant",
+			Totals: []schema.Total{
+				{Type: "subtotal", DisplayText: "Subtotal", Amount: 0},
+				{Type: "total", DisplayText: "Total", Amount: 0},
+			},
+		}}
+	default:
+		return []schema.FulfillmentMethodOption{
+			{
+				ID:          "ship_std",
+				Title:       "Standard Ground",
+				Description: "3-5 business days",
+				Totals: []schema.Total{
+					{Type: "subtotal", DisplayText: "Subtotal", Amount: 500},
+					{Type: "total", DisplayText: "Total", Amount: 500},
+				},
+			},
+			{
+				ID:          "ship_free",
+				Title:       "Economy Free Shipping",
+				Description: "5-7 business days",
+				Totals: []schema.Total{
+					{Type: "subtotal", DisplayText: "Subtotal", Amount: 0},
+					{Type: "total", DisplayText: "Total", Amount: 0},
+				},
+			},
+		}
+	}
+}
+
 func (m *Merchant) normalizeFulfillment(in *schema.Fulfillment, currency string) *schema.Fulfillment {
 	if in == nil {
 		return nil
 	}
 	cp := *in
+	cp.Extensions = schema.CloneExtensions(in.Extensions)
+	if methods, ok, err := in.StructuredMethods(); err == nil && ok && len(methods) > 0 {
+		for i := range methods {
+			mt := &methods[i]
+			if mt.ID == "" {
+				mt.ID = fmt.Sprintf("method_%d", i+1)
+			}
+			if mt.Type == "" {
+				mt.Type = "shipping"
+			}
+			opts := structuredFulfillmentOptionsForType(mt.Type)
+			if len(mt.Groups) == 0 {
+				sel := ""
+				if mt.SelectedDestinationID != "" || len(mt.Destinations) > 0 {
+					sel = opts[0].ID
+				}
+				mt.Groups = []schema.FulfillmentMethodGroup{{
+					ID:               "group_1",
+					LineItemIDs:      slices.Clone(mt.LineItemIDs),
+					SelectedOptionID: sel,
+					Options:          opts,
+				}}
+			} else {
+				for j := range mt.Groups {
+					g := &mt.Groups[j]
+					if g.ID == "" {
+						g.ID = fmt.Sprintf("group_%d", j+1)
+					}
+					if len(g.Options) == 0 {
+						g.Options = slices.Clone(opts)
+					}
+					if g.SelectedOptionID == "" && len(g.Options) > 0 {
+						g.SelectedOptionID = g.Options[0].ID
+					}
+				}
+			}
+		}
+		_ = cp.SetStructuredMethods(methods)
+		return &cp
+	}
 	if len(cp.Groups) > 0 {
 		cp.Groups = slices.Clone(in.Groups)
 		for i := range cp.Groups {
@@ -3802,6 +4023,27 @@ func (m *Merchant) normalizePayment(in *schema.PaymentBlock) *schema.PaymentBloc
 func selectedFulfillmentCost(f *schema.Fulfillment) int64 {
 	if f == nil {
 		return 0
+	}
+	if methods, ok, err := f.StructuredMethods(); err == nil && ok && len(methods) > 0 {
+		var sum int64
+		for _, mt := range methods {
+			for _, g := range mt.Groups {
+				if g.SelectedOptionID == "" {
+					continue
+				}
+				for _, opt := range g.Options {
+					if opt.ID == g.SelectedOptionID {
+						if amt := findTotalAmount(opt.Totals, "total"); amt > 0 {
+							sum += amt
+						} else if sub := findTotalAmount(opt.Totals, "subtotal"); sub > 0 {
+							sum += sub
+						}
+						break
+					}
+				}
+			}
+		}
+		return sum
 	}
 	if len(f.Groups) > 0 {
 		var sum int64

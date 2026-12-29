@@ -58,6 +58,7 @@ type DirectionalTypeOverlay struct {
 type TypeOverlay struct {
 	Extensible *bool                      `json:"extensible,omitempty"`
 	RawJSON    *bool                      `json:"raw_json,omitempty"`
+	CustomJSON *bool                      `json:"custom_json,omitempty"`
 	EnumType   *bool                      `json:"enum_type,omitempty"`
 	Owner      string                     `json:"owner,omitempty"`
 	Properties map[string]PropertyOverlay `json:"properties,omitempty"`
@@ -207,6 +208,7 @@ type schemaNode struct {
 	GoPointer            bool                   `json:"x-go-pointer,omitempty"`
 	Extensible           bool                   `json:"x-ucp-extensible,omitempty"`
 	RawJSON              bool                   `json:"x-ucp-raw-json,omitempty"`
+	CustomJSON           bool                   `json:"-"`
 	EnumType             bool                   `json:"-"`
 }
 
@@ -654,6 +656,9 @@ func applyTypeOverlay(typeName string, node *schemaNode, overlay OverlayConfig) 
 	}
 	if tOv.RawJSON != nil {
 		node.RawJSON = *tOv.RawJSON
+	}
+	if tOv.CustomJSON != nil {
+		node.CustomJSON = *tOv.CustomJSON
 	}
 	if tOv.EnumType != nil {
 		node.EnumType = *tOv.EnumType
@@ -1310,9 +1315,11 @@ func renderStruct(body, patterns *strings.Builder, imps *importTracker, name str
 
 func renderExtensibleMethods(body *strings.Builder, imps *importTracker, name string, s *schemaNode) {
 	imps.add("encoding/json")
-	imps.add("encoding/json/jsontext")
-	if s.RawJSON {
-		imps.add("slices")
+	if !s.CustomJSON {
+		imps.add("encoding/json/jsontext")
+		if s.RawJSON {
+			imps.add("slices")
+		}
 	}
 	lowerName := lowerFirst(name)
 	knownVar := lowerName + "KnownKeys"
@@ -1331,6 +1338,9 @@ func renderExtensibleMethods(body *strings.Builder, imps *importTracker, name st
 	body.WriteString("\tExtensions map[string]json.RawMessage `json:\",embed\"`\n")
 	body.WriteString("}\n\n")
 
+	if s.CustomJSON {
+		return
+	}
 	fmt.Fprintf(body, "// MarshalJSON implements json.Marshaler while preserving Extensions.\n")
 	fmt.Fprintf(body, "func (v %s) MarshalJSON() ([]byte, error) {\n", name)
 	fmt.Fprintf(body, "\ttype alias %s\n", name)
@@ -1454,6 +1464,14 @@ func unwrapNullableUnion(prop *schemaNode) (*schemaNode, bool) {
 
 func renderFieldValidation(body, patterns *strings.Builder, imps *importTracker, structName, goName, jsonName string, prop *schemaNode, req bool, enumTypes map[string]bool) {
 	if prop.GoType != "" {
+		if prop.GoType == "[]string" && prop.Items != nil && len(prop.Items.OneOf) > 0 {
+			for _, branch := range prop.Items.OneOf {
+				if branch != nil && branch.Type.primary() == "string" && len(stringEnumValues(branch.Enum)) > 0 {
+					renderSliceItemValidation(body, imps, goName, jsonName, branch)
+					break
+				}
+			}
+		}
 		return
 	}
 	if inner, isNullUnion := unwrapNullableUnion(prop); isNullUnion {

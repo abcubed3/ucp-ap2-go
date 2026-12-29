@@ -611,11 +611,57 @@
         "methods": {
           "type": "array",
           "items": {
-            "type": "string",
-            "enum": [
-              "shipping",
-              "pickup",
-              "digital"
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "shipping",
+                  "pickup",
+                  "digital"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "shipping",
+                      "pickup",
+                      "digital"
+                    ]
+                  },
+                  "line_item_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "destinations": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  },
+                  "selected_destination_id": {
+                    "type": "string"
+                  },
+                  "groups": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  }
+                }
+              }
             ]
           }
         },
@@ -1270,9 +1316,6 @@
           "actions"
         ]
       },
-      "required": [
-        "currency"
-      ],
       "properties": {
         "cart_id": {
           "type": "string"

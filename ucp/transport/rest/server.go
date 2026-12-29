@@ -187,6 +187,7 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 	}
 	mount(transport.OpSearchCatalog, "POST /catalog/search", s.handleSearchCatalog)
 	mount(transport.OpLookupCatalog, "POST /catalog/lookup", s.handleLookupCatalog)
+	mount(transport.OpGetProduct, "POST /catalog/product", s.handlePostProduct)
 	mount(transport.OpGetProduct, "GET /catalog/products/{id}", s.handleGetProduct)
 	mount(transport.OpLookupCatalogItem, "GET /catalog/items/{id}", s.handleLookupCatalogItem)
 	mount(transport.OpSearchLocations, "POST /locations/search", s.handleSearchLocations)
@@ -461,6 +462,43 @@ func (s *restServer) handleSearchCatalog(w http.ResponseWriter, r *http.Request)
 
 func (s *restServer) handleLookupCatalog(w http.ResponseWriter, r *http.Request) {
 	s.dispatchEnvelope(w, r, transport.OpLookupCatalog, "", false, http.StatusOK)
+}
+
+func (s *restServer) handlePostProduct(w http.ResponseWriter, r *http.Request) {
+	if _, err := validateIdempotencyHeader(r.Header); err != nil {
+		transport.WriteJSONError(w, err)
+		return
+	}
+	var req schema.GetProductRequest
+	raw, err := s.decodeBody(r, &req, false)
+	if err != nil {
+		transport.WriteJSONError(w, err)
+		return
+	}
+	if err := transport.ValidateResourceID(req.ID); err != nil {
+		transport.WriteJSONError(w, err)
+		return
+	}
+	res, err := s.wrapper.GetProduct(r.Context(), s.meta(r, raw), &req)
+	if err != nil {
+		transport.WriteJSONError(w, err)
+		return
+	}
+	body, err := json.Marshal(struct {
+		UCP     *schema.UCPMeta `json:"ucp,omitzero"`
+		Product json.RawMessage `json:"product"`
+	}{
+		UCP:     res.Negotiated,
+		Product: res.RawBody,
+	})
+	if err != nil {
+		transport.WriteJSONError(w, fmt.Errorf("rest: marshaling product response: %w", err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body) // #nosec G705 -- JSON API response with application/json and nosniff headers
 }
 
 func (s *restServer) handleGetProduct(w http.ResponseWriter, r *http.Request) {

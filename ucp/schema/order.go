@@ -96,6 +96,13 @@ func OrderFulfillmentFromFulfillment(f *Fulfillment) *OrderFulfillment {
 		cp := *f.TimeWindow
 		tw = &cp
 	}
+	ext := CloneExtensions(f.Extensions)
+	if ext != nil {
+		delete(ext, "methods")
+		if len(ext) == 0 {
+			ext = nil
+		}
+	}
 	return &OrderFulfillment{
 		Methods:          slices.Clone(f.Methods),
 		SelectedOptionID: f.SelectedOptionID,
@@ -105,6 +112,6 @@ func OrderFulfillmentFromFulfillment(f *Fulfillment) *OrderFulfillment {
 		Instructions:     f.Instructions,
 		TimeWindow:       tw,
 		Groups:           slices.Clone(f.Groups),
-		Extensions:       CloneExtensions(f.Extensions),
+		Extensions:       ext,
 	}
 }

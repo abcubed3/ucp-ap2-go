@@ -173,7 +173,7 @@ func (v *Cart) Validate() error {
 
 // CreateCartRequest represents the UCP CreateCartRequest schema type.
 type CreateCartRequest struct {
-	Currency      string                     `json:"currency"`
+	Currency      string                     `json:"currency,omitzero"`
 	LineItems     []LineItemInput            `json:"line_items"`
 	Buyer         *Buyer                     `json:"buyer,omitzero"`
 	LocationID    string                     `json:"location_id,omitzero"`
@@ -236,9 +236,6 @@ func (v *CreateCartRequest) Validate() error {
 		return errors.New("CreateCartRequest: nil value")
 	}
 	var errs []error
-	if v.Currency == "" {
-		errs = append(errs, errors.New("currency: required"))
-	}
 	if v.Currency != "" {
 		if utf8.RuneCountInString(v.Currency) < 3 {
 			errs = append(errs, fmt.Errorf("currency: minLength is %d", 3))

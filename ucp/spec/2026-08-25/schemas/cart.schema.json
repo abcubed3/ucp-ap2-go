@@ -539,7 +539,6 @@
       "type": "object",
       "additionalProperties": true,
       "required": [
-        "currency",
         "line_items"
       ],
       "properties": {

@@ -24,7 +24,7 @@
         "allow_empty": true
       },
       "response": {
-        "schema": "catalog"
+        "schema": "catalog#/$defs/GetProductResponse"
       }
     },
     "lookup_catalog_item": {

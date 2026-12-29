@@ -62,10 +62,19 @@
     "CatalogLookupEntry": {
       "extensible": true
     },
+    "CatalogLookupInputRef": {
+      "extensible": true
+    },
     "CatalogLookupRequest": {
       "extensible": true
     },
     "CatalogLookupResponse": {
+      "extensible": true
+    },
+    "CatalogPagination": {
+      "extensible": true
+    },
+    "CatalogPaginationRequest": {
       "extensible": true
     },
     "CatalogSearchRequest": {
@@ -215,7 +224,13 @@
       "extensible": true
     },
     "Fulfillment": {
-      "extensible": true
+      "extensible": true,
+      "custom_json": true,
+      "properties": {
+        "methods": {
+          "go_type": "[]string"
+        }
+      }
     },
     "FulfillmentEvent": {
       "extensible": true

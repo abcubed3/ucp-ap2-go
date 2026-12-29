@@ -149,10 +149,10 @@ func TestEnvelopeEngineSessionScopedExtensionValidation(t *testing.T) {
 	}
 	if _, err := engNoSession.HandleEnvelope(ctx, &OperationEnvelope{
 		Operation:  OpCreateCheckout,
-		RawRequest: []byte(`{}`),
+		RawRequest: []byte(`{"currency":"us"}`),
 		Meta:       RequestMeta{Transport: TransportREST},
 	}); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("no-session missing currency err = %v, want ErrInvalidRequest", err)
+		t.Fatalf("no-session invalid currency err = %v, want ErrInvalidRequest", err)
 	}
 }
 

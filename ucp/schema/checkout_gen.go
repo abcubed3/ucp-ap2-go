@@ -516,7 +516,7 @@ func (v *CompleteCheckoutRequest) Validate() error {
 // CreateCheckoutRequest represents the UCP CreateCheckoutRequest schema type.
 type CreateCheckoutRequest struct {
 	CartID      string                     `json:"cart_id,omitzero"`
-	Currency    string                     `json:"currency"`
+	Currency    string                     `json:"currency,omitzero"`
 	LineItems   []LineItemInput            `json:"line_items,omitzero"`
 	Buyer       *Buyer                     `json:"buyer,omitzero"`
 	Fulfillment *Fulfillment               `json:"fulfillment,omitzero"`
@@ -582,9 +582,6 @@ func (v *CreateCheckoutRequest) Validate() error {
 		return errors.New("CreateCheckoutRequest: nil value")
 	}
 	var errs []error
-	if v.Currency == "" {
-		errs = append(errs, errors.New("currency: required"))
-	}
 	if v.Currency != "" {
 		if utf8.RuneCountInString(v.Currency) < 3 {
 			errs = append(errs, fmt.Errorf("currency: minLength is %d", 3))

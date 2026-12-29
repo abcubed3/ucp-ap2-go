@@ -188,8 +188,78 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CatalogLookupInputRef"
+          }
         }
       }
+    },
+    "CatalogPaginationRequest": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "cursor": {
+          "type": "string"
+        }
+      }
+    },
+    "CatalogPagination": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "has_next_page"
+      ],
+      "properties": {
+        "has_next_page": {
+          "type": "boolean"
+        },
+        "cursor": {
+          "type": "string"
+        }
+      }
+    },
+    "CatalogLookupInputRef": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "GetProductResponse": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CatalogItem"
+        },
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "required": [
+            "product"
+          ],
+          "properties": {
+            "ucp": {
+              "$ref": "#/$defs/UCPMeta"
+            },
+            "product": {
+              "$ref": "#/$defs/CatalogItem"
+            }
+          }
+        }
+      ]
     },
     "CatalogSearchRequest": {
       "type": "object",
@@ -212,6 +282,13 @@
           "minimum": 1,
           "maximum": 100
         },
+        "pagination": {
+          "$ref": "#/$defs/CatalogPaginationRequest"
+        },
+        "filters": {
+          "type": "object",
+          "additionalProperties": true
+        },
         "context": {
           "$ref": "#/$defs/BuyerContext"
         }
@@ -232,6 +309,15 @@
           "items": {
             "$ref": "#/$defs/CatalogItem"
           }
+        },
+        "products": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CatalogItem"
+          }
+        },
+        "pagination": {
+          "$ref": "#/$defs/CatalogPagination"
         },
         "next_cursor": {
           "type": "string"
@@ -313,6 +399,12 @@
             "$ref": "#/$defs/CatalogLookupEntry"
           }
         },
+        "products": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CatalogItem"
+          }
+        },
         "unmatched_ids": {
           "type": "array",
           "items": {
@@ -343,6 +435,12 @@
           "minLength": 1
         },
         "options": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "selected": {
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -406,6 +504,12 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/ProductVariant"
+          }
+        },
+        "selected": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
           }
         },
         "location_ids": {

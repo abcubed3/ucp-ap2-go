@@ -154,6 +154,7 @@ type CatalogItem struct {
 	ImageURL          string                     `json:"image_url,omitzero"`
 	Media             []MediaAsset               `json:"media,omitzero"`
 	Variants          []ProductVariant           `json:"variants,omitzero"`
+	Selected          map[string]string          `json:"selected,omitzero"`
 	LocationIDs       []string                   `json:"location_ids,omitzero"`
 	Actions           []Action                   `json:"actions,omitzero"`
 	Loyalty           *LoyaltyExtension          `json:"loyalty,omitzero"`
@@ -173,6 +174,7 @@ var catalogItemKnownKeys = map[string]struct{}{
 	"image_url":          {},
 	"media":              {},
 	"variants":           {},
+	"selected":           {},
 	"location_ids":       {},
 	"actions":            {},
 	"loyalty":            {},
@@ -368,6 +370,71 @@ func (v *CatalogLookupEntry) Validate() error {
 	return nil
 }
 
+// CatalogLookupInputRef represents the UCP CatalogLookupInputRef schema type.
+type CatalogLookupInputRef struct {
+	ID         string                     `json:"id"`
+	Extensions map[string]json.RawMessage `json:"-"`
+}
+
+var catalogLookupInputRefKnownKeys = map[string]struct{}{
+	"id": {},
+}
+
+type catalogLookupInputRefAlias CatalogLookupInputRef
+
+type catalogLookupInputRefUnmarshal struct {
+	catalogLookupInputRefAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v CatalogLookupInputRef) MarshalJSON() ([]byte, error) {
+	type alias CatalogLookupInputRef
+	return marshalWithExtensions(alias(v), v.Extensions, catalogLookupInputRefKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *CatalogLookupInputRef) UnmarshalJSON(data []byte) error {
+	var a catalogLookupInputRefUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CatalogLookupInputRef(a.catalogLookupInputRefAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *CatalogLookupInputRef) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a catalogLookupInputRefUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CatalogLookupInputRef(a.catalogLookupInputRefAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on CatalogLookupInputRef.
+func (v *CatalogLookupInputRef) Validate() error {
+	if v == nil {
+		return errors.New("CatalogLookupInputRef: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
 // CatalogLookupRequest represents the UCP CatalogLookupRequest schema type.
 type CatalogLookupRequest struct {
 	IDs        []string                   `json:"ids"`
@@ -449,6 +516,7 @@ func (v *CatalogLookupRequest) Validate() error {
 type CatalogLookupResponse struct {
 	UCP          *UCPMeta                   `json:"ucp,omitzero"`
 	Items        []CatalogLookupEntry       `json:"items"`
+	Products     []CatalogItem              `json:"products,omitzero"`
 	UnmatchedIDs []string                   `json:"unmatched_ids,omitzero"`
 	Actions      []Action                   `json:"actions,omitzero"`
 	Loyalty      *LoyaltyExtension          `json:"loyalty,omitzero"`
@@ -458,6 +526,7 @@ type CatalogLookupResponse struct {
 var catalogLookupResponseKnownKeys = map[string]struct{}{
 	"ucp":           {},
 	"items":         {},
+	"products":      {},
 	"unmatched_ids": {},
 	"actions":       {},
 	"loyalty":       {},
@@ -519,6 +588,11 @@ func (v *CatalogLookupResponse) Validate() error {
 			errs = append(errs, fmt.Errorf("items[%d]: %w", i, err))
 		}
 	}
+	for i := range v.Products {
+		if err := v.Products[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("products[%d]: %w", i, err))
+		}
+	}
 	for i, elem := range v.UnmatchedIDs {
 		if utf8.RuneCountInString(elem) < 1 {
 			errs = append(errs, fmt.Errorf("unmatched_ids[%d]: minLength is %d", i, 1))
@@ -543,6 +617,140 @@ func (v *CatalogLookupResponse) Validate() error {
 	return nil
 }
 
+// CatalogPagination represents the UCP CatalogPagination schema type.
+type CatalogPagination struct {
+	HasNextPage bool                       `json:"has_next_page"`
+	Cursor      string                     `json:"cursor,omitzero"`
+	Extensions  map[string]json.RawMessage `json:"-"`
+}
+
+var catalogPaginationKnownKeys = map[string]struct{}{
+	"has_next_page": {},
+	"cursor":        {},
+}
+
+type catalogPaginationAlias CatalogPagination
+
+type catalogPaginationUnmarshal struct {
+	catalogPaginationAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v CatalogPagination) MarshalJSON() ([]byte, error) {
+	type alias CatalogPagination
+	return marshalWithExtensions(alias(v), v.Extensions, catalogPaginationKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *CatalogPagination) UnmarshalJSON(data []byte) error {
+	var a catalogPaginationUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CatalogPagination(a.catalogPaginationAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *CatalogPagination) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a catalogPaginationUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CatalogPagination(a.catalogPaginationAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on CatalogPagination.
+func (v *CatalogPagination) Validate() error {
+	if v == nil {
+		return errors.New("CatalogPagination: nil value")
+	}
+	var errs []error
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// CatalogPaginationRequest represents the UCP CatalogPaginationRequest schema type.
+type CatalogPaginationRequest struct {
+	Limit      int64                      `json:"limit,omitzero"`
+	Cursor     string                     `json:"cursor,omitzero"`
+	Extensions map[string]json.RawMessage `json:"-"`
+}
+
+var catalogPaginationRequestKnownKeys = map[string]struct{}{
+	"limit":  {},
+	"cursor": {},
+}
+
+type catalogPaginationRequestAlias CatalogPaginationRequest
+
+type catalogPaginationRequestUnmarshal struct {
+	catalogPaginationRequestAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v CatalogPaginationRequest) MarshalJSON() ([]byte, error) {
+	type alias CatalogPaginationRequest
+	return marshalWithExtensions(alias(v), v.Extensions, catalogPaginationRequestKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *CatalogPaginationRequest) UnmarshalJSON(data []byte) error {
+	var a catalogPaginationRequestUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CatalogPaginationRequest(a.catalogPaginationRequestAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *CatalogPaginationRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a catalogPaginationRequestUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CatalogPaginationRequest(a.catalogPaginationRequestAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on CatalogPaginationRequest.
+func (v *CatalogPaginationRequest) Validate() error {
+	if v == nil {
+		return errors.New("CatalogPaginationRequest: nil value")
+	}
+	var errs []error
+	if v.Limit != 0 && v.Limit < 1 {
+		errs = append(errs, fmt.Errorf("limit: minimum is %d", 1))
+	}
+	if v.Limit > 100 {
+		errs = append(errs, fmt.Errorf("limit: maximum is %d", 100))
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
 // CatalogSearchRequest represents the UCP CatalogSearchRequest schema type.
 type CatalogSearchRequest struct {
 	Query      string                     `json:"query,omitzero"`
@@ -550,6 +758,8 @@ type CatalogSearchRequest struct {
 	LocationID string                     `json:"location_id,omitzero"`
 	Cursor     string                     `json:"cursor,omitzero"`
 	Limit      int64                      `json:"limit,omitzero"`
+	Pagination *CatalogPaginationRequest  `json:"pagination,omitzero"`
+	Filters    map[string]any             `json:"filters,omitzero"`
 	Context    *BuyerContext              `json:"context,omitzero"`
 	Extensions map[string]json.RawMessage `json:"-"`
 }
@@ -560,6 +770,8 @@ var catalogSearchRequestKnownKeys = map[string]struct{}{
 	"location_id": {},
 	"cursor":      {},
 	"limit":       {},
+	"pagination":  {},
+	"filters":     {},
 	"context":     {},
 }
 
@@ -612,6 +824,11 @@ func (v *CatalogSearchRequest) Validate() error {
 	if v.Limit > 100 {
 		errs = append(errs, fmt.Errorf("limit: maximum is %d", 100))
 	}
+	if v.Pagination != nil {
+		if err := v.Pagination.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("pagination: %w", err))
+		}
+	}
 	if v.Context != nil {
 		if err := v.Context.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("context: %w", err))
@@ -630,6 +847,8 @@ func (v *CatalogSearchRequest) Validate() error {
 type CatalogSearchResponse struct {
 	UCP        *UCPMeta                   `json:"ucp,omitzero"`
 	Items      []CatalogItem              `json:"items"`
+	Products   []CatalogItem              `json:"products,omitzero"`
+	Pagination *CatalogPagination         `json:"pagination,omitzero"`
 	NextCursor string                     `json:"next_cursor,omitzero"`
 	Total      int64                      `json:"total,omitzero"`
 	Actions    []Action                   `json:"actions,omitzero"`
@@ -640,6 +859,8 @@ type CatalogSearchResponse struct {
 var catalogSearchResponseKnownKeys = map[string]struct{}{
 	"ucp":         {},
 	"items":       {},
+	"products":    {},
+	"pagination":  {},
 	"next_cursor": {},
 	"total":       {},
 	"actions":     {},
@@ -702,6 +923,16 @@ func (v *CatalogSearchResponse) Validate() error {
 			errs = append(errs, fmt.Errorf("items[%d]: %w", i, err))
 		}
 	}
+	for i := range v.Products {
+		if err := v.Products[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("products[%d]: %w", i, err))
+		}
+	}
+	if v.Pagination != nil {
+		if err := v.Pagination.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("pagination: %w", err))
+		}
+	}
 	if v.Total < 0 {
 		errs = append(errs, fmt.Errorf("total: minimum is %d", 0))
 	}
@@ -728,14 +959,16 @@ func (v *CatalogSearchResponse) Validate() error {
 type GetProductRequest struct {
 	ID         string                     `json:"id"`
 	Options    map[string]string          `json:"options,omitzero"`
+	Selected   map[string]string          `json:"selected,omitzero"`
 	Context    *BuyerContext              `json:"context,omitzero"`
 	Extensions map[string]json.RawMessage `json:"-"`
 }
 
 var getProductRequestKnownKeys = map[string]struct{}{
-	"id":      {},
-	"options": {},
-	"context": {},
+	"id":       {},
+	"options":  {},
+	"selected": {},
+	"context":  {},
 }
 
 type getProductRequestAlias GetProductRequest
@@ -854,6 +1087,7 @@ type ProductVariant struct {
 	Availability Availability               `json:"availability"`
 	Media        []MediaAsset               `json:"media,omitzero"`
 	LocationIDs  []string                   `json:"location_ids,omitzero"`
+	Inputs       []CatalogLookupInputRef    `json:"inputs,omitzero"`
 	Extensions   map[string]json.RawMessage `json:"-"`
 }
 
@@ -866,6 +1100,7 @@ var productVariantKnownKeys = map[string]struct{}{
 	"availability": {},
 	"media":        {},
 	"location_ids": {},
+	"inputs":       {},
 }
 
 type productVariantAlias ProductVariant
@@ -928,6 +1163,11 @@ func (v *ProductVariant) Validate() error {
 	for i, elem := range v.LocationIDs {
 		if utf8.RuneCountInString(elem) < 1 {
 			errs = append(errs, fmt.Errorf("location_ids[%d]: minLength is %d", i, 1))
+		}
+	}
+	for i := range v.Inputs {
+		if err := v.Inputs[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("inputs[%d]: %w", i, err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {

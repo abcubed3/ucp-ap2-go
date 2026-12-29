@@ -1,0 +1,316 @@
+package ucpcheck_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
+)
+
+func doRawREST(t *testing.T, httpClient *http.Client, method, url, ucpAgent, body string) (int, []byte) {
+	t.Helper()
+	var rdr io.Reader
+	if body != "" {
+		rdr = bytes.NewBufferString(body)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), method, url, rdr)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("UCP-Agent", ucpAgent)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("Do(%s %s): %v", method, url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	return resp.StatusCode, data
+}
+
+func TestWave1ConformanceAlignments(t *testing.T) {
+	t.Parallel()
+
+	agentProfile := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version:  schema.SpecVersion,
+			Services:        map[string][]discovery.ServiceBinding{},
+			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID:      {{Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/checkout", Schema: "https://ucp.dev/" + schema.SpecVersion + "/schemas/checkout.schema.json"}},
+				schema.CapabilityCartID:          {{Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/cart", Schema: "https://ucp.dev/" + schema.SpecVersion + "/schemas/cart.schema.json"}},
+				schema.CapabilityCatalogSearchID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/catalog", Schema: "https://ucp.dev/" + schema.SpecVersion + "/schemas/catalog.schema.json"}},
+				schema.CapabilityCatalogLookupID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/catalog", Schema: "https://ucp.dev/" + schema.SpecVersion + "/schemas/catalog.schema.json"}},
+				schema.FulfillmentExtensionID:    {{Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/fulfillment", Schema: "https://ucp.dev/" + schema.SpecVersion + "/schemas/fulfillment.schema.json", Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.DiscountExtensionID:       {{Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/discount", Schema: "https://ucp.dev/" + schema.SpecVersion + "/schemas/discount.schema.json", Extends: []string{schema.CapabilityCheckoutID}}},
+			},
+		},
+	}
+
+	rootMux := http.NewServeMux()
+	rootMux.HandleFunc("GET /agent/.well-known/ucp", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(agentProfile)
+	})
+
+	testSrv := httptest.NewTestServer(t, rootMux)
+	fetcher := discovery.NewFetcher(
+		discovery.WithHTTPClient(testSrv.Client()),
+	)
+	merchantSrv, err := ucpcheck.NewServer(
+		ucpcheck.WithBaseURL("https://merchant.example"),
+		ucpcheck.WithProfileFetcher(fetcher),
+	)
+	if err != nil {
+		t.Fatalf("ucpcheck.NewServer: %v", err)
+	}
+	rootMux.Handle("/", merchantSrv)
+
+	httpClient := testSrv.Client()
+	base := "https://merchant.example/ucp"
+	ucpAgent := `profile="https://agent.example/agent/.well-known/ucp"`
+
+	t.Run("create cart and checkout without currency", func(t *testing.T) {
+		status, data := doRawREST(t, httpClient, http.MethodPost, base+"/carts", ucpAgent, `{
+			"line_items": [{"item": {"id": "sku_espresso"}, "quantity": 2}],
+			"buyer": {"first_name": "Cart", "last_name": "Buyer", "email": "cart-buyer@example.com"}
+		}`)
+		if status != http.StatusCreated {
+			t.Fatalf("POST /carts status=%d body=%s", status, data)
+		}
+		var cart schema.Cart
+		if err := json.Unmarshal(data, &cart); err != nil {
+			t.Fatalf("unmarshal cart: %v", err)
+		}
+		if cart.Currency != "USD" {
+			t.Fatalf("cart.Currency = %q, want USD", cart.Currency)
+		}
+
+		// Convert cart with conflicting line_items and buyer; cart contents must win.
+		chkBody := `{"cart_id":"` + cart.ID + `","line_items":[{"item":{"id":"sku_espresso"},"quantity":9}],"buyer":{"first_name":"Payload","email":"payload@example.com"}}`
+		status, data = doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions", ucpAgent, chkBody)
+		if status != http.StatusCreated {
+			t.Fatalf("POST /checkout-sessions status=%d body=%s", status, data)
+		}
+		var chk1 schema.Checkout
+		if err := json.Unmarshal(data, &chk1); err != nil {
+			t.Fatalf("unmarshal chk1: %v", err)
+		}
+		if chk1.Currency != "USD" || len(chk1.LineItems) != 1 || chk1.LineItems[0].Quantity != 2 {
+			t.Fatalf("cart line_items did not win: %+v", chk1.LineItems)
+		}
+		if chk1.Buyer == nil || chk1.Buyer.Email != "cart-buyer@example.com" {
+			t.Fatalf("cart buyer did not win: %+v", chk1.Buyer)
+		}
+
+		// Second conversion must return the existing incomplete checkout.
+		status, data = doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions", ucpAgent, `{"cart_id":"`+cart.ID+`"}`)
+		if status != http.StatusCreated {
+			t.Fatalf("second conversion status=%d body=%s", status, data)
+		}
+		var chk2 schema.Checkout
+		if err := json.Unmarshal(data, &chk2); err != nil {
+			t.Fatalf("unmarshal chk2: %v", err)
+		}
+		if chk2.ID != chk1.ID {
+			t.Fatalf("second conversion ID = %q, want %q", chk2.ID, chk1.ID)
+		}
+
+		// Direct checkout create without currency also defaults to USD.
+		status, data = doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions", ucpAgent, `{
+			"line_items": [{"item": {"id": "sku_grinder"}, "quantity": 1}]
+		}`)
+		if status != http.StatusCreated {
+			t.Fatalf("direct POST /checkout-sessions status=%d body=%s", status, data)
+		}
+		var chkDirect schema.Checkout
+		if err := json.Unmarshal(data, &chkDirect); err != nil {
+			t.Fatalf("unmarshal chkDirect: %v", err)
+		}
+		if chkDirect.Currency != "USD" {
+			t.Fatalf("chkDirect.Currency = %q, want USD", chkDirect.Currency)
+		}
+	})
+
+	t.Run("catalog search pagination and empty rejection", func(t *testing.T) {
+		for _, emptyBody := range []string{`{}`, `{"context":{"address_country":"US"}}`} {
+			status, data := doRawREST(t, httpClient, http.MethodPost, base+"/catalog/search", ucpAgent, emptyBody)
+			if status != http.StatusBadRequest {
+				t.Fatalf("POST /catalog/search %s status=%d want 400 body=%s", emptyBody, status, data)
+			}
+		}
+
+		status, data := doRawREST(t, httpClient, http.MethodPost, base+"/catalog/search", ucpAgent, `{"query":"e","pagination":{"limit":1}}`)
+		if status != http.StatusOK {
+			t.Fatalf("POST /catalog/search status=%d body=%s", status, data)
+		}
+		var resp schema.CatalogSearchResponse
+		if err := json.Unmarshal(data, &resp); err != nil {
+			t.Fatalf("unmarshal search resp: %v", err)
+		}
+		if len(resp.Products) != 1 || resp.Pagination == nil || !resp.Pagination.HasNextPage || resp.Pagination.Cursor == "" {
+			t.Fatalf("unexpected search pagination: products=%d pagination=%+v", len(resp.Products), resp.Pagination)
+		}
+		for _, p := range resp.Products {
+			if len(p.Variants) == 0 || p.Variants[0].Price.Currency != "USD" {
+				t.Fatalf("product %s missing variant price: %+v", p.ID, p.Variants)
+			}
+		}
+
+		status, data = doRawREST(t, httpClient, http.MethodPost, base+"/catalog/search", ucpAgent, `{"query":"e","pagination":{"limit":1,"cursor":"`+resp.Pagination.Cursor+`"}}`)
+		if status != http.StatusOK {
+			t.Fatalf("POST /catalog/search page 2 status=%d body=%s", status, data)
+		}
+		var page2 schema.CatalogSearchResponse
+		if err := json.Unmarshal(data, &page2); err != nil {
+			t.Fatalf("unmarshal page2: %v", err)
+		}
+		if len(page2.Products) != 1 || page2.Products[0].ID == resp.Products[0].ID {
+			t.Fatalf("page2 did not advance: page1=%s page2=%+v", resp.Products[0].ID, page2.Products)
+		}
+	})
+
+	t.Run("catalog lookup dedupe inputs and batch limit", func(t *testing.T) {
+		status, data := doRawREST(t, httpClient, http.MethodPost, base+"/catalog/lookup", ucpAgent, `{"ids":["sku_unknown"]}`)
+		if status != http.StatusOK {
+			t.Fatalf("lookup unknown status=%d body=%s", status, data)
+		}
+		var unknownResp schema.CatalogLookupResponse
+		if err := json.Unmarshal(data, &unknownResp); err != nil {
+			t.Fatalf("unmarshal unknown lookup: %v", err)
+		}
+		if unknownResp.Products == nil || len(unknownResp.Products) != 0 {
+			t.Fatalf("expected non-nil empty products, got %+v", unknownResp.Products)
+		}
+
+		status, data = doRawREST(t, httpClient, http.MethodPost, base+"/catalog/lookup", ucpAgent, `{"ids":["sku_espresso","sku_espresso","var_espresso_24oz","sku_unknown"]}`)
+		if status != http.StatusOK {
+			t.Fatalf("lookup dedupe status=%d body=%s", status, data)
+		}
+		var dedupeResp schema.CatalogLookupResponse
+		if err := json.Unmarshal(data, &dedupeResp); err != nil {
+			t.Fatalf("unmarshal dedupe lookup: %v", err)
+		}
+		if len(dedupeResp.Products) != 1 || dedupeResp.Products[0].ID != "sku_espresso" {
+			t.Fatalf("expected 1 deduplicated product, got %+v", dedupeResp.Products)
+		}
+		foundVar24 := false
+		for _, v := range dedupeResp.Products[0].Variants {
+			if len(v.Inputs) == 0 {
+				t.Fatalf("variant %s missing inputs", v.ID)
+			}
+			if v.ID == "var_espresso_24oz" {
+				foundVar24 = true
+			}
+		}
+		if !foundVar24 {
+			t.Fatalf("expected var_espresso_24oz in variants: %+v", dedupeResp.Products[0].Variants)
+		}
+
+		ids := make([]string, 101)
+		for i := range ids {
+			ids[i] = "sku_unknown"
+		}
+		rawIDs, _ := json.Marshal(map[string]any{"ids": ids})
+		status, data = doRawREST(t, httpClient, http.MethodPost, base+"/catalog/lookup", ucpAgent, string(rawIDs))
+		if status != http.StatusBadRequest {
+			t.Fatalf("over-limit lookup status=%d want 400 body=%s", status, data)
+		}
+		var errBody struct {
+			Code string `json:"code"`
+		}
+		if err := json.Unmarshal(data, &errBody); err != nil || errBody.Code != "request_too_large" {
+			t.Fatalf("over-limit lookup body=%s want code=request_too_large", data)
+		}
+	})
+
+	t.Run("POST catalog product features requested variant", func(t *testing.T) {
+		status, data := doRawREST(t, httpClient, http.MethodPost, base+"/catalog/product", ucpAgent, `{"id":"var_espresso_24oz"}`)
+		if status != http.StatusOK {
+			t.Fatalf("POST /catalog/product status=%d body=%s", status, data)
+		}
+		var resp struct {
+			UCP     *schema.UCPMeta    `json:"ucp"`
+			Product schema.CatalogItem `json:"product"`
+		}
+		if err := json.Unmarshal(data, &resp); err != nil {
+			t.Fatalf("unmarshal product resp: %v", err)
+		}
+		if resp.UCP == nil || resp.Product.ID != "sku_espresso" {
+			t.Fatalf("unexpected product response: %s", data)
+		}
+		if len(resp.Product.Variants) == 0 || resp.Product.Variants[0].ID != "var_espresso_24oz" {
+			t.Fatalf("requested variant not featured first: %+v", resp.Product.Variants)
+		}
+		if resp.Product.Selected["size"] != "24oz" {
+			t.Fatalf("product.selected = %+v, want size=24oz", resp.Product.Selected)
+		}
+
+		// Legacy GET /catalog/products/{id} must continue returning raw CatalogItem.
+		status, data = doRawREST(t, httpClient, http.MethodGet, base+"/catalog/products/sku_espresso", ucpAgent, "")
+		if status != http.StatusOK {
+			t.Fatalf("GET /catalog/products/sku_espresso status=%d body=%s", status, data)
+		}
+		var prod schema.CatalogItem
+		if err := json.Unmarshal(data, &prod); err != nil || prod.ID != "sku_espresso" {
+			t.Fatalf("GET /catalog/products/sku_espresso body=%s err=%v", data, err)
+		}
+	})
+
+	t.Run("structured fulfillment methods update flow", func(t *testing.T) {
+		status, data := doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions", ucpAgent, `{
+			"line_items": [{"item": {"id": "sku_espresso"}, "quantity": 1}]
+		}`)
+		if status != http.StatusCreated {
+			t.Fatalf("create checkout status=%d body=%s", status, data)
+		}
+		var chk schema.Checkout
+		if err := json.Unmarshal(data, &chk); err != nil {
+			t.Fatalf("unmarshal chk: %v", err)
+		}
+		liID := chk.LineItems[0].ID
+		updBody := `{
+			"fulfillment": {
+				"methods": [{
+					"type": "shipping",
+					"id": "method_1",
+					"line_item_ids": ["` + liID + `"],
+					"destinations": [{"id": "dest_1", "street_address": "123 Market St", "address_locality": "San Francisco", "address_region": "CA", "postal_code": "94105", "address_country": "US"}],
+					"selected_destination_id": "dest_1"
+				}]
+			}
+		}`
+		status, data = doRawREST(t, httpClient, http.MethodPut, base+"/checkout-sessions/"+chk.ID, ucpAgent, updBody)
+		if status != http.StatusOK {
+			t.Fatalf("update fulfillment status=%d body=%s", status, data)
+		}
+		var chkWithOpts schema.Checkout
+		if err := json.Unmarshal(data, &chkWithOpts); err != nil {
+			t.Fatalf("unmarshal chkWithOpts: %v", err)
+		}
+		methods, ok, err := chkWithOpts.Fulfillment.StructuredMethods()
+		if err != nil || !ok || len(methods) != 1 || len(methods[0].Groups) != 1 || len(methods[0].Groups[0].Options) == 0 {
+			t.Fatalf("expected structured fulfillment options, got ok=%v err=%v body=%s", ok, err, data)
+		}
+		var fulTotal int64
+		for _, tot := range chkWithOpts.Totals {
+			if tot.Type == "fulfillment" {
+				fulTotal += tot.Amount
+			}
+		}
+		if fulTotal != 500 {
+			t.Fatalf("expected fulfillment total 500, got %d (totals=%+v)", fulTotal, chkWithOpts.Totals)
+		}
+	})
+}

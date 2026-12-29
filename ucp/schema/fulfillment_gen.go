@@ -41,36 +41,6 @@ type fulfillmentUnmarshal struct {
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
-// MarshalJSON implements json.Marshaler while preserving Extensions.
-func (v Fulfillment) MarshalJSON() ([]byte, error) {
-	type alias Fulfillment
-	return marshalWithExtensions(alias(v), v.Extensions, fulfillmentKnownKeys)
-}
-
-// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
-func (v *Fulfillment) UnmarshalJSON(data []byte) error {
-	var a fulfillmentUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
-	}
-	*v = Fulfillment(a.fulfillmentAlias)
-	v.Extensions = a.Extensions
-	return nil
-}
-
-// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
-func (v *Fulfillment) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a fulfillmentUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
-	}
-	*v = Fulfillment(a.fulfillmentAlias)
-	v.Extensions = a.Extensions
-	return nil
-}
-
 // Validate checks schema constraints on Fulfillment.
 func (v *Fulfillment) Validate() error {
 	if v == nil {
