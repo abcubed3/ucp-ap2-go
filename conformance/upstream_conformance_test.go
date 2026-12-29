@@ -1,0 +1,263 @@
+package conformance
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+const defaultSimulationSecret = "ucp-go-conformance-sim-secret"
+
+func TestUpstreamConformance(t *testing.T) {
+	confDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("resolve conformance dir: %v", err)
+	}
+	rootDir := filepath.Dir(confDir)
+
+	lockPath := os.Getenv("CONFORMANCE_LOCKFILE")
+	if lockPath == "" {
+		lockPath = filepath.Join(confDir, "upstream-lock.json")
+	}
+
+	targets, err := loadAndValidateLockfile(lockPath, confDir)
+	if err != nil {
+		t.Fatalf("validate lockfile and fixtures: %v", err)
+	}
+	t.Log("Validated upstream-lock.json (6 targets: ucp, conformance, samples, python_sdk, ucp_schema, ap2) and conformance fixtures.")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 18*time.Minute)
+	defer cancel()
+
+	// Offline Go golden conformance vectors always run first.
+	runGoTest(ctx, t, filepath.Join(rootDir, "ap2"), "-v", "-run", "^TestConformance", ".")
+	runGoTest(ctx, t, filepath.Join(rootDir, "ucp"), "-v", "-run", "^TestGolden", ".")
+
+	if os.Getenv("SKIP_DOCKER_CONFORMANCE") == "1" {
+		t.Log("NOTICE: SKIP_DOCKER_CONFORMANCE=1 set — running offline golden conformance vector and simulation checks.")
+		runGoTest(ctx, t, filepath.Join(rootDir, "ucp"), "-v", "-run", "^TestConformanceSimulation", "./ucpcheck")
+		if pyBin := os.Getenv("AP2_LOCAL_PYTHON"); pyBin != "" {
+			info, statErr := os.Stat(pyBin)
+			if statErr == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+				t.Log("=== Running live Go <-> Python AP2 v0.2 conformance via AP2_LOCAL_PYTHON ===")
+				localFixtures := filepath.Join(t.TempDir(), "local-ap2-fixtures")
+				if err := runLocalPythonAP2(
+					ctx,
+					localFixtures,
+					pyBin,
+					filepath.Join(confDir, "ap2_verify.py"),
+					os.Getenv("AP2_LOCAL_SCHEMA_ROOT"),
+					t.Logf,
+				); err != nil {
+					t.Fatalf("local AP2 conformance failed: %v", err)
+				}
+			}
+		}
+		return
+	}
+
+	requireDocker(t)
+
+	workDir := newContainerWorkDir(t)
+	cacheDir := os.Getenv("CONFORMANCE_CACHE_DIR")
+	srcDirs, err := fetchAndExtractTargets(ctx, targets, workDir, cacheDir, t.Logf)
+	if err != nil {
+		t.Fatalf("fetch and extract upstream targets: %v", err)
+	}
+
+	specs, err := prepareBuildContexts(srcDirs, confDir, workDir, targets)
+	if err != nil {
+		t.Fatalf("prepare Docker build contexts: %v", err)
+	}
+
+	certsDir := filepath.Join(workDir, "certs")
+	ap2FixturesDir := filepath.Join(workDir, "ap2-fixtures")
+	capturedDir := filepath.Join(workDir, "captured-responses")
+	vectorsDir := filepath.Join(workDir, "extracted-vectors")
+	for _, dir := range []string{certsDir, ap2FixturesDir, capturedDir, vectorsDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- mounted into conformance containers
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	t.Run("Target2_FlowerShopAndSignedVerifier", func(t *testing.T) {
+		_, ucpHost, ucpPort, err := startUCPVerifierContainer(ctx, t, specs["ucp"], targets["ucp"].ServerCmd, certsDir)
+		if err != nil {
+			t.Fatalf("start upstream UCP verifier: %v", err)
+		}
+		_, flowerHost, flowerPort, err := startFlowerShopContainer(ctx, t, specs["samples"], targets["samples"].ServerCmd, defaultSimulationSecret)
+		if err != nil {
+			t.Fatalf("start upstream Flower Shop server: %v", err)
+		}
+
+		flowerBase := detectUpstreamBase(flowerHost, flowerPort)
+		t.Logf("=== Target 2a: Go client & proxy -> upstream Flower Shop (%s) ===", flowerBase)
+		if err := checkGoToFlowerShop(ctx, flowerBase, t.Logf); err != nil {
+			t.Fatalf("Target 2a (Go -> Flower Shop) failed: %v", err)
+		}
+
+		upstreamBase := detectUpstreamBase(ucpHost, ucpPort)
+		upstreamProxySrv, err := newEphemeralTLSReverseProxy(upstreamBase, nil)
+		if err != nil {
+			t.Fatalf("create upstream reverse proxy: %v", err)
+		}
+		defer upstreamProxySrv.Close()
+		if err := writeCertPEM(filepath.Join(certsDir, "ca.pem"), upstreamProxySrv.Certificate()); err != nil {
+			t.Fatalf("write upstream CA cert: %v", err)
+		}
+		t.Logf("=== Target 2b: Go client & proxy -> RFC 9421 + MCP verifier (%s via %s) ===", upstreamBase, upstreamProxySrv.URL)
+		if err := checkGoToSignedVerifier(ctx, upstreamProxySrv.URL, upstreamProxySrv.Client(), certsDir); err != nil {
+			t.Fatalf("Target 2b (Go -> Signed Verifier) failed: %v", err)
+		}
+	})
+
+	t.Run("Target1_UCPConformanceAndSignedInterop", func(t *testing.T) {
+		goTargets, err := startGoConformanceTargets(defaultSimulationSecret)
+		if err != nil {
+			t.Fatalf("startGoConformanceTargets: %v", err)
+		}
+		defer goTargets.Close()
+		if err := writeCertPEM(filepath.Join(certsDir, "conf-ca.pem"), goTargets.leafCert); err != nil {
+			t.Fatalf("write conformance CA cert: %v", err)
+		}
+
+		hostPorts := []int{goTargets.directPort, goTargets.proxyPort}
+		t.Logf("=== Target 1a: Official ucp-conformance -> Direct Go ucpcheck.Server (%s) ===", goTargets.directBase)
+		if err := runConformanceContainer(ctx, t, specs["conformance"], targets["conformance"].RunnerCmd, goTargets.directBase, certsDir, defaultSimulationSecret, hostPorts); err != nil {
+			t.Fatalf("Target 1a (Direct Go ucpcheck.Server) failed: %v", err)
+		}
+
+		t.Logf("=== Target 1b: Official ucp-conformance -> Proxied Go Gateway (%s) ===", goTargets.proxyBase)
+		if err := runConformanceContainer(ctx, t, specs["conformance"], targets["conformance"].RunnerCmd, goTargets.proxyBase, certsDir, defaultSimulationSecret, hostPorts); err != nil {
+			t.Fatalf("Target 1b (Proxied Go Gateway) failed: %v", err)
+		}
+
+		pyClientKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate python client key: %v", err)
+		}
+		if err := writeECPrivateKeyPEM(filepath.Join(certsDir, "client-key.pem"), pyClientKey); err != nil {
+			t.Fatalf("write python client key: %v", err)
+		}
+		signedSrv, signedBase, signedPort, signedCert, err := startGoSignedServerAndProxy("py-client-k1", &pyClientKey.PublicKey)
+		if err != nil {
+			t.Fatalf("startGoSignedServerAndProxy: %v", err)
+		}
+		defer signedSrv.Close()
+		if err := writeCertPEM(filepath.Join(certsDir, "go-ca.pem"), signedCert); err != nil {
+			t.Fatalf("write signed Go CA cert: %v", err)
+		}
+
+		t.Logf("=== Target 1c: Signed RFC 9421 + MCP Python client -> Go server & proxy (%s) ===", signedBase)
+		if err := runSignedUCPClientContainer(ctx, t, specs["ucp"], targets["ucp"].ClientCmd, signedBase, certsDir, signedPort); err != nil {
+			t.Fatalf("Target 1c (Signed RFC 9421 + MCP interop) failed: %v", err)
+		}
+	})
+
+	t.Run("Target3_UCPSchemaLintAndValidation", func(t *testing.T) {
+		t.Log("=== Target 3: Capturing live ucpcheck.Server wire responses for ucp-schema ===")
+		if err := captureGoServerResponses(ctx, capturedDir, t.Logf); err != nil {
+			t.Fatalf("captureGoServerResponses failed: %v", err)
+		}
+
+		vectorsPath := filepath.Join(rootDir, "ucp", "testdata", "vectors", "ucp_checkout_vectors.json")
+		vectorPairs, err := extractGoldenVectors(vectorsPath, vectorsDir)
+		if err != nil {
+			t.Fatalf("extractGoldenVectors failed: %v", err)
+		}
+
+		schemasDir := filepath.Join(rootDir, "ucp", "spec", "2026-08-25", "schemas")
+		schemaCtr, err := startUCPSchemaContainer(ctx, t, specs["ucp_schema"], schemasDir, vectorsDir, capturedDir)
+		if err != nil {
+			t.Fatalf("start ucp-schema container: %v", err)
+		}
+
+		execMustSucceed(ctx, t, schemaCtr, "ucp-schema lint", []string{"ucp-schema", "lint", "/schemas"})
+		for _, pair := range vectorPairs {
+			execMustSucceed(ctx, t, schemaCtr, "golden vector "+pair.Field, []string{
+				"ucp-schema", "validate", "/vectors/" + pair.Filename,
+				"--schema", "/schemas/" + pair.SchemaFile,
+				"--response",
+				"--op", "read",
+			})
+		}
+
+		capturedPairs := []struct {
+			payload string
+			schema  string
+		}{
+			{"profile.json", "profile.schema.json"},
+			{"catalog_item.json", "catalog.schema.json"},
+			{"cart.json", "cart.schema.json"},
+			{"checkout.json", "checkout.schema.json"},
+			{"order.json", "order.schema.json"},
+		}
+		for _, pair := range capturedPairs {
+			execMustSucceed(ctx, t, schemaCtr, "captured "+pair.payload, []string{
+				"ucp-schema", "validate", "/captured/" + pair.payload,
+				"--schema", "/schemas/" + pair.schema,
+				"--response",
+				"--op", "read",
+			})
+		}
+	})
+
+	t.Run("Target4_AP2Bidirectional", func(t *testing.T) {
+		t.Log("=== Target 4: AP2 v0.2 & UCP+AP2 detached JWS bidirectional conformance ===")
+		if err := generateAndVerifyAP2Fixtures(ctx, ap2FixturesDir); err != nil {
+			t.Fatalf("AP2 fixture generation/Go verification failed: %v", err)
+		}
+		if err := runAP2VerifyContainer(ctx, t, specs["ap2"], targets["ap2"].VerifyCmd, ap2FixturesDir); err != nil {
+			t.Fatalf("AP2 container verify_cmd failed: %v", err)
+		}
+		if err := verifyPythonAP2Fixtures(ap2FixturesDir, t.Logf); err != nil {
+			t.Fatalf("Go verification of Python AP2 bundle failed: %v", err)
+		}
+	})
+
+	if !t.Failed() {
+		appendStepSummary(
+			"### Upstream Conformance Pipeline Summary",
+			"- **Target 1 (`Universal-Commerce-Protocol/conformance`)**: PASS (Direct Go `ucpcheck.Server` + Proxied Go Gateway + Signed RFC 9421/MCP)",
+			"- **Target 2 (`Universal-Commerce-Protocol/samples` Flower Shop)**: PASS (Go `rest.Client` & `proxy.NewRESTProxyHandler` end-to-end cart -> checkout -> order)",
+			"- **Target 3 (`Universal-Commerce-Protocol/ucp-schema`)**: PASS (schema lint + golden vectors + captured live `ucpcheck.Server` responses)",
+			"- **Target 4 (`google-agentic-commerce/AP2`)**: PASS (bidirectional SD-JWT + `kb+jwt` + receipts + UCP+AP2 `ap2.merchant_authorization` detached JWS)",
+		)
+	}
+}
+
+func runGoTest(ctx context.Context, t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmdArgs := append([]string{"test"}, args...)
+	cmd := exec.CommandContext(ctx, "go", cmdArgs...) // #nosec G204 -- fixed repo go test invocation
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go %v in %s failed: %v\n%s", cmdArgs, dir, err, out)
+	}
+	if testing.Verbose() && len(out) > 0 {
+		t.Logf("[%s] %s", filepath.Base(dir), out)
+	}
+}
+
+func appendStepSummary(lines ...string) {
+	summaryPath := os.Getenv("GITHUB_STEP_SUMMARY")
+	if summaryPath == "" {
+		return
+	}
+	f, err := os.OpenFile(summaryPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) // #nosec G304 -- GitHub Actions env path
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	for _, line := range lines {
+		_, _ = fmt.Fprintln(f, line)
+	}
+}

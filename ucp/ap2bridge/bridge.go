@@ -2913,11 +2913,7 @@ func (w *wrappedEnvelopeHandler) finalizeCompletedRaw(ctx context.Context, check
 	}
 
 	if w.state.cachedSigner != nil {
-		top, err := schema.ParseTopLevelEnvelope(res.RawBody)
-		if err != nil {
-			return fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
-		}
-		signed, _, _, sErr := signCheckoutRawWithDigest(w.state.cachedSigner, res.RawBody, top[AP2BlockKey], true, WithKeyID(w.state.cfg.MerchantKeyID))
+		signed, _, _, sErr := signCheckoutRawWithDigest(w.state.cachedSigner, res.RawBody, nil, false, WithKeyID(w.state.cfg.MerchantKeyID))
 		if sErr != nil {
 			return MapVerificationError(sErr)
 		}

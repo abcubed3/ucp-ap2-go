@@ -219,7 +219,11 @@ func signCheckoutRawWithDigest(signer crypto.Signer, rawCheckout []byte, existin
 	if err != nil {
 		return nil, "", "", err
 	}
-	if err := schema.ValidateFoodCheckoutRaw(rawCheckout); err != nil {
+	env, err := schema.ParseEnvelope(rawCheckout)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
+	}
+	if err := schema.ValidateFoodCheckoutEnvelope(env); err != nil {
 		return nil, "", "", fmt.Errorf("ap2bridge: food checkout integrity check failed: %w", err)
 	}
 
@@ -249,11 +253,7 @@ func signCheckoutRawWithDigest(signer crypto.Signer, rawCheckout []byte, existin
 		existingRaw = existingAP2
 		ok = true
 	} else {
-		top, err := schema.ParseTopLevelEnvelope(rawCheckout)
-		if err != nil {
-			return nil, "", "", fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
-		}
-		existingRaw, ok = top[AP2BlockKey]
+		existingRaw, ok = env.Get(AP2BlockKey)
 	}
 
 	var block AP2CheckoutBlock
@@ -268,7 +268,7 @@ func signCheckoutRawWithDigest(signer crypto.Signer, rawCheckout []byte, existin
 		return nil, "", "", fmt.Errorf("encoding ap2 block: %w", err)
 	}
 
-	updated, err := schema.SpliceTopLevelFields(rawCheckout, map[string]json.RawMessage{
+	updated, err := env.Splice(map[string]json.RawMessage{
 		AP2BlockKey: blockBytes,
 	})
 	if err != nil {
@@ -297,11 +297,11 @@ func VerifyMerchantAuthorization(pub crypto.PublicKey, checkout *schema.Checkout
 // VerifyMerchantAuthorizationRaw verifies ap2.merchant_authorization inside
 // rawCheckout over RFC 8785 JCS(rawCheckout without "ap2").
 func VerifyMerchantAuthorizationRaw(pub crypto.PublicKey, rawCheckout []byte, opts ...VerifyAuthOption) (*vdc.ParsedJWS, error) {
-	parsed, _, err := verifyMerchantAuthorizationRawCanon(pub, rawCheckout, opts...)
+	parsed, _, _, err := verifyMerchantAuthorizationRawCanon(pub, rawCheckout, opts...)
 	return parsed, err
 }
 
-func verifyMerchantAuthorizationRawCanon(pub crypto.PublicKey, rawCheckout []byte, opts ...VerifyAuthOption) (*vdc.ParsedJWS, []byte, error) {
+func verifyMerchantAuthorizationRawCanon(pub crypto.PublicKey, rawCheckout []byte, opts ...VerifyAuthOption) (*vdc.ParsedJWS, *AP2CheckoutBlock, []byte, error) {
 	var cfg verifyAuthConfig
 	for _, opt := range opts {
 		if opt != nil {
@@ -311,25 +311,25 @@ func verifyMerchantAuthorizationRawCanon(pub crypto.PublicKey, rawCheckout []byt
 
 	block, ok, err := ExtractAP2BlockFromJSON(rawCheckout)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if !ok {
-		return nil, nil, ErrMissingAP2Block
+		return nil, nil, nil, ErrMissingAP2Block
 	}
 	if block.MerchantAuthorization == "" {
-		return nil, nil, ErrMerchantAuthorizationMissing
+		return nil, nil, nil, ErrMerchantAuthorizationMissing
 	}
 
 	canon, err := CanonicalCheckoutWithoutAP2(rawCheckout)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	verifyPub := pub
 	if verifyPub == nil {
 		verifyPub, err = resolveAuthKey(block.MerchantAuthorization, cfg)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%w: %w", ErrMerchantAuthorizationInvalid, err)
+			return nil, nil, nil, fmt.Errorf("%w: %w", ErrMerchantAuthorizationInvalid, err)
 		}
 	}
 
@@ -343,9 +343,9 @@ func verifyMerchantAuthorizationRawCanon(pub crypto.PublicKey, rawCheckout []byt
 		ExpectedTyp:   cfg.expectedTyp,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", ErrMerchantAuthorizationInvalid, err)
+		return nil, nil, nil, fmt.Errorf("%w: %w", ErrMerchantAuthorizationInvalid, err)
 	}
-	return parsed, canon, nil
+	return parsed, block, canon, nil
 }
 
 // ReconstructCheckoutJWTFromMerchantAuth reconstructs a standard compact JWS
@@ -359,13 +359,17 @@ func ReconstructCheckoutJWTFromMerchantAuth(rawCheckout []byte, sdAlg string) (s
 	if !ok || block.MerchantAuthorization == "" {
 		return "", "", ErrMerchantAuthorizationMissing
 	}
-	hdrSeg, sigSeg, ok := strings.Cut(block.MerchantAuthorization, "..")
-	if !ok || hdrSeg == "" || sigSeg == "" {
-		return "", "", fmt.Errorf("%w: malformed detached merchant_authorization", ErrMerchantAuthorizationInvalid)
-	}
 	canon, err := CanonicalCheckoutWithoutAP2(rawCheckout)
 	if err != nil {
 		return "", "", err
+	}
+	return reconstructCheckoutJWTFromParts(block.MerchantAuthorization, canon, sdAlg)
+}
+
+func reconstructCheckoutJWTFromParts(merchantAuth string, canon []byte, sdAlg string) (string, string, error) {
+	hdrSeg, sigSeg, ok := strings.Cut(merchantAuth, "..")
+	if !ok || hdrSeg == "" || sigSeg == "" {
+		return "", "", fmt.Errorf("%w: malformed detached merchant_authorization", ErrMerchantAuthorizationInvalid)
 	}
 	payloadSeg := base64.RawURLEncoding.EncodeToString(canon)
 	compactJWT := hdrSeg + "." + payloadSeg + "." + sigSeg
@@ -443,16 +447,16 @@ func MintUCPCheckoutMandate(ctx context.Context, in MintCheckoutMandateInput) (s
 	}
 	verifyOpts = append(verifyOpts, WithAuthContext(ctx))
 
-	if _, err := VerifyMerchantAuthorizationRaw(in.MerchantPublicKey, rawCheckout, verifyOpts...); err != nil {
+	_, ap2Block, canon, err := verifyMerchantAuthorizationRawCanon(in.MerchantPublicKey, rawCheckout, verifyOpts...)
+	if err != nil {
 		return "", err
 	}
 
 	sdAlg := cmp.Or(in.SDAlg, vdc.HashAlgSHA256)
 	chkJWT := in.CheckoutJWT
 	var chkHash string
-	var err error
 	if chkJWT == "" {
-		chkJWT, chkHash, err = ReconstructCheckoutJWTFromMerchantAuth(rawCheckout, sdAlg)
+		chkJWT, chkHash, err = reconstructCheckoutJWTFromParts(ap2Block.MerchantAuthorization, canon, sdAlg)
 		if err != nil {
 			return "", err
 		}

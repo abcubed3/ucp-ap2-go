@@ -23,7 +23,7 @@ Project-specific developer workflow for committing, verifying, versioning, taggi
 
 ## Sources of Truth & Hard Invariants
 
-- **Go toolchain version**: [go.work](../../../go.work) (`GO_VERSION` is read dynamically by `tools/internal/repoctx`, [scripts/run-upstream-conformance.sh](../../../scripts/run-upstream-conformance.sh), and GitHub workflows via `go-version-file: go.work`).
+- **Go toolchain version**: [go.work](../../../go.work) (`GO_VERSION` is read dynamically by `tools/internal/repoctx` and GitHub workflows via `go-version-file: go.work`).
 - **Module release version**: Derived from [CHANGELOG.md](../../../CHANGELOG.md) and VCS tags (no `./VERSION` file). `tools/internal/version` auto-infers `patch` / `minor` / `major` from Conventional Commits (breaking changes on `v0.x` bump `minor`, `feat:` bumps `minor`, otherwise `patch`), and prompts interactively on a TTY when no version or `BUMP` is passed. Override inline with `VERSION=v0.x.y`, `BUMP=auto|patch|minor|major`, or `AUTO=true`.
 - **3-wave grouped module topology** (single source of truth in [tools/internal/release/release.go](../../../tools/internal/release/release.go)):
   - **Wave 1**: `ap2/v0.x.y` (`ap2.abcubed3.dev`) — stdlib-only; **zero** `require` and **zero** `replace` directives; never imports `ucp`, `otel`, or `connect`.
