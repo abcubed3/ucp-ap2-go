@@ -73,3 +73,57 @@ func BenchmarkValidateFoodCheckoutRaw(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkParsedEnvelopeSplice(b *testing.B) {
+	raw := benchmarkCheckoutJSON(true)
+	env, err := schema.ParseEnvelope(raw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	updates := map[string]json.RawMessage{
+		"ucp": json.RawMessage(`{"version":"2026-08-25","capabilities":{}}`),
+	}
+	b.Run("NoOp", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := env.Splice(nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("UpdateOne", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := env.Splice(updates); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkValidateFoodCheckoutEnvelope(b *testing.B) {
+	nonFoodEnv, err := schema.ParseEnvelope(benchmarkCheckoutJSON(false))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("NonFoodFastPath", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := schema.ValidateFoodCheckoutEnvelope(nonFoodEnv); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	foodEnv, err := schema.ParseEnvelope([]byte(`{"id":"chk_1","currency":"USD","totals":[{"type":"tip","amount":500},{"type":"total","amount":2500}],"dev.ucp.food.tip":{"mode":"custom","custom_amount":500,"currency":"USD"}}`))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("FoodTip", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := schema.ValidateFoodCheckoutEnvelope(foodEnv); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

@@ -680,7 +680,7 @@ func (rp *restProxy) HandleEnvelope(ctx context.Context, env *transport.Operatio
 		}, nil
 	}
 
-	if isCheckoutOp(env.Operation) && len(bytes.TrimSpace(body)) > 0 {
+	if isCheckoutOp(env.Operation) && len(bytes.TrimSpace(body)) > 0 && rp.p.needsPreScrubCheckoutMessages(env) {
 		body = preScrubCheckoutMessages(body)
 	}
 
@@ -1284,7 +1284,7 @@ func (mp *mcpProxy) forwardToolCall(ctx context.Context, env *transport.Operatio
 
 	mediaType := parseMediaType(resp.Header.Get("Content-Type"))
 	if mediaType == "text/event-stream" {
-		return mp.handleMCPSSEResponse(ctx, env.Operation, resp, sseState)
+		return mp.handleMCPSSEResponse(ctx, env, resp, sseState)
 	}
 
 	body, readErr := readLimitedResponse(resp.Body, mp.p.cfg.MaxResponseBytes)
@@ -1294,10 +1294,14 @@ func (mp *mcpProxy) forwardToolCall(ctx context.Context, env *transport.Operatio
 	}
 
 	hdr := cloneSanitizedHeaders(resp.Header)
-	return mp.parseMCPToolRPCResult(env.Operation, resp.StatusCode, hdr, body, sseState)
+	var rpcResp mcp.RPCResponse
+	if err := json.Unmarshal(body, &rpcResp); err != nil {
+		return nil, fmt.Errorf("%w: invalid upstream JSON-RPC response: %w", transport.ErrInvalidRequest, err)
+	}
+	return mp.parseMCPToolRPCResult(env, resp.StatusCode, hdr, body, &rpcResp, sseState)
 }
 
-func (mp *mcpProxy) handleMCPSSEResponse(ctx context.Context, op string, resp *http.Response, sseState *mcpSSEState) (*transport.RawCallResult, error) {
+func (mp *mcpProxy) handleMCPSSEResponse(ctx context.Context, env *transport.OperationEnvelope, resp *http.Response, sseState *mcpSSEState) (*transport.RawCallResult, error) {
 	sseState.isSSE = true
 	sseState.respBody = resp.Body
 	sseState.reader = bufio.NewReader(resp.Body)
@@ -1335,7 +1339,7 @@ func (mp *mcpProxy) handleMCPSSEResponse(ctx context.Context, op string, resp *h
 		}
 
 		sseState.eventMetaLines = ev.metaLines
-		res, parseErr := mp.parseMCPToolRPCResult(op, resp.StatusCode, hdr, ev.data, sseState)
+		res, parseErr := mp.parseMCPToolRPCResult(env, resp.StatusCode, hdr, ev.data, &rpcResp, sseState)
 		if parseErr != nil {
 			var rawErr *mcpPassthroughError
 			if errors.As(parseErr, &rawErr) {
@@ -1382,10 +1386,10 @@ func (mp *mcpProxy) drainRemainingSSEFrames(ctx context.Context, sseState *mcpSS
 	}
 }
 
-func (mp *mcpProxy) parseMCPToolRPCResult(op string, statusCode int, hdr http.Header, rpcBody []byte, sseState *mcpSSEState) (*transport.RawCallResult, error) {
-	var rpcResp mcp.RPCResponse
-	if err := json.Unmarshal(rpcBody, &rpcResp); err != nil {
-		return nil, fmt.Errorf("%w: invalid upstream JSON-RPC response: %w", transport.ErrInvalidRequest, err)
+func (mp *mcpProxy) parseMCPToolRPCResult(env *transport.OperationEnvelope, statusCode int, hdr http.Header, rpcBody []byte, rpcResp *mcp.RPCResponse, sseState *mcpSSEState) (*transport.RawCallResult, error) {
+	op := ""
+	if env != nil {
+		op = env.Operation
 	}
 	if rpcResp.Error != nil {
 		return nil, &mcpPassthroughError{
@@ -1435,7 +1439,7 @@ func (mp *mcpProxy) parseMCPToolRPCResult(op string, statusCode int, hdr http.He
 		}
 	}
 
-	if isCheckoutOp(op) {
+	if isCheckoutOp(op) && mp.p.needsPreScrubCheckoutMessages(env) {
 		payload = preScrubCheckoutMessages(payload)
 	}
 	clearInvalidatedHeaders(hdr)
@@ -2008,13 +2012,31 @@ func isCheckoutOp(op string) bool {
 	}
 }
 
+// needsPreScrubCheckoutMessages reports whether the proxy must scrub checkout
+// messages before returning the raw body to ap2bridge.WrapEnvelopeHandler.
+// EnvelopeEngine.processCheckoutResponse always scrubs checkout messages on its
+// way out, so pre-scrubbing is only required when AP2 merchant signing will
+// sign the response prior to EnvelopeEngine.processCheckoutResponse.
+func (p *resolvedProxy) needsPreScrubCheckoutMessages(env *transport.OperationEnvelope) bool {
+	if p.cfg.AP2Config.MerchantSigner == nil {
+		return false
+	}
+	if env == nil || env.Session == nil {
+		return false
+	}
+	return env.Session.HasCapability(schema.AP2MandateExtensionID)
+}
+
 func preScrubCheckoutMessages(body []byte) []byte {
-	top, err := schema.ParseTopLevelEnvelope(body)
+	if !bytes.Contains(body, []byte("messages")) && !bytes.Contains(body, []byte(`\u`)) {
+		return body
+	}
+	parsed, err := schema.ParseEnvelope(body)
 	if err != nil {
 		return body
 	}
-	rawMsgs, ok := top["messages"]
-	if !ok || len(bytes.TrimSpace(rawMsgs)) == 0 || bytes.Equal(bytes.TrimSpace(rawMsgs), []byte("null")) {
+	rawMsgs, ok := parsed.Get("messages")
+	if !ok || len(rawMsgs) == 0 || bytes.Equal(rawMsgs, []byte("null")) {
 		return body
 	}
 	var msgs []schema.CheckoutMessage
@@ -2036,7 +2058,7 @@ func preScrubCheckoutMessages(body []byte) []byte {
 	if err != nil {
 		return body
 	}
-	spliced, err := schema.SpliceTopLevelFields(body, map[string]json.RawMessage{"messages": b})
+	spliced, err := parsed.Splice(map[string]json.RawMessage{"messages": b})
 	if err != nil {
 		return body
 	}
