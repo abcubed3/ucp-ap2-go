@@ -46,6 +46,9 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
+          cache-dependency-path: |
+            go.work.sum
+            **/go.sum
 
       - name: Cache upstream conformance tarballs
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -75,6 +78,9 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
+          cache-dependency-path: |
+            go.work.sum
+            **/go.sum
 
       - name: Resolve ucp-schema version from upstream lockfile
         id: ucp_schema
@@ -117,6 +123,9 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
+          cache-dependency-path: |
+            go.work.sum
+            **/go.sum
 
       - name: Check upstream repositories for drift
         id: drift_check

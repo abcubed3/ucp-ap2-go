@@ -48,6 +48,9 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
+          cache-dependency-path: |
+            go.work.sum
+            **/go.sum
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
