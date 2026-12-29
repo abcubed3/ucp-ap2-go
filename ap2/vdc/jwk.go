@@ -66,6 +66,77 @@ func ecCurveName(c elliptic.Curve) (string, int, bool) {
 	}
 }
 
+// JWKFromMap constructs a [JWK] directly from a decoded JSON object map
+// without marshaling back to JSON.
+func JWKFromMap(m map[string]any) (*JWK, error) {
+	if m == nil {
+		return nil, fmt.Errorf("%w: nil JWK map", ErrInvalidJWK)
+	}
+	var j JWK
+	decodeStr := func(key string, dst *string) error {
+		v, ok := m[key]
+		if !ok || v == nil {
+			return nil
+		}
+		s, ok := v.(string)
+		if !ok {
+			return fmt.Errorf("%w: %s must be a string", ErrInvalidJWK, key)
+		}
+		*dst = s
+		return nil
+	}
+	decodeStrSlice := func(key string, dst *[]string) error {
+		v, ok := m[key]
+		if !ok || v == nil {
+			return nil
+		}
+		switch arr := v.(type) {
+		case []string:
+			*dst = slices.Clone(arr)
+			return nil
+		case []any:
+			out := make([]string, len(arr))
+			for i, elem := range arr {
+				s, ok := elem.(string)
+				if !ok {
+					return fmt.Errorf("%w: %s[%d] must be a string", ErrInvalidJWK, key, i)
+				}
+				out[i] = s
+			}
+			*dst = out
+			return nil
+		default:
+			return fmt.Errorf("%w: %s must be an array of strings", ErrInvalidJWK, key)
+		}
+	}
+	for _, f := range []struct {
+		key string
+		dst *string
+	}{
+		{"kty", &j.Kty},
+		{"crv", &j.Crv},
+		{"x", &j.X},
+		{"y", &j.Y},
+		{"kid", &j.Kid},
+		{"use", &j.Use},
+		{"alg", &j.Alg},
+		{"x5u", &j.X5U},
+		{"x5t", &j.X5T},
+		{"x5t#S256", &j.X5TS256},
+	} {
+		if err := decodeStr(f.key, f.dst); err != nil {
+			return nil, err
+		}
+	}
+	if err := decodeStrSlice("key_ops", &j.KeyOps); err != nil {
+		return nil, err
+	}
+	if err := decodeStrSlice("x5c", &j.X5C); err != nil {
+		return nil, err
+	}
+	return &j, nil
+}
+
 // JWKFromPublicKey constructs a public JWK from an *ecdsa.PublicKey (P-256,
 // P-384, or P-521) or ed25519.PublicKey.
 func JWKFromPublicKey(pub crypto.PublicKey) (*JWK, error) {

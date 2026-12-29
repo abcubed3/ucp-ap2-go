@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -259,5 +261,137 @@ func BenchmarkCanonicalize(b *testing.B) {
 		if len(out) == 0 {
 			b.Fatal("empty output")
 		}
+	}
+}
+
+func TestValidateAndDecodeParity(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		input   string
+		wantErr error
+		kind    string // "object", "array", or "other"
+	}{
+		{name: "empty_object", input: `{}`, kind: "object"},
+		{name: "empty_array", input: `[]`, kind: "array"},
+		{name: "complex_object", input: `{"z":[true,false,null,{"b":2,"a":1.500,"neg":-42,"big":9007199254740993}],"s":"hello\n\uD83D\uDE00\t\"\\","a":{}}`, kind: "object"},
+		{name: "disclosure_array", input: `["salt_1234","claim_name",{"amount":1500,"currency":"USD","tags":["a","b"]}]`, kind: "array"},
+		{name: "many_keys_object", input: `{"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10}`, kind: "object"},
+		{name: "scalar_number", input: `42`, kind: "other"},
+		{name: "scalar_null", input: `null`, kind: "other"},
+		{name: "dup_key_small", input: `{"a":1,"a":2}`, wantErr: jcs.ErrDuplicateKey},
+		{name: "dup_key_escaped", input: `{"a":1,"\u0061":2}`, wantErr: jcs.ErrDuplicateKey},
+		{name: "dup_key_large", input: `{"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k1":10}`, wantErr: jcs.ErrDuplicateKey},
+		{name: "dup_key_nested_array", input: `[{"a":1,"a":2}]`, wantErr: jcs.ErrDuplicateKey},
+		{name: "trailing_bytes", input: `{"a":1} extra`, wantErr: jcs.ErrInvalidJSON},
+		{name: "leading_zero", input: `{"n":01}`, wantErr: jcs.ErrInvalidNumber},
+		{name: "overflow_number", input: `{"n":1e400}`, wantErr: jcs.ErrInvalidNumber},
+		{name: "lone_high_surrogate", input: `{"s":"\uD800"}`, wantErr: jcs.ErrInvalidJSON},
+		{name: "lone_low_surrogate", input: `{"s":"\uDC00"}`, wantErr: jcs.ErrInvalidJSON},
+		{name: "invalid_utf8", input: "{\"s\":\"\xff\"}", wantErr: jcs.ErrInvalidJSON},
+		{name: "empty_input", input: ``, wantErr: jcs.ErrInvalidJSON},
+		{name: "depth_512_obj", input: strings.Repeat(`{"a":`, 512) + "1" + strings.Repeat("}", 512), kind: "object"},
+		{name: "depth_513_obj", input: strings.Repeat(`{"a":`, 513) + "1" + strings.Repeat("}", 513), wantErr: jcs.ErrMaxDepthExceeded},
+		{name: "depth_512_arr", input: strings.Repeat("[", 512) + strings.Repeat("]", 512), kind: "array"},
+		{name: "depth_513_arr", input: strings.Repeat("[", 513) + strings.Repeat("]", 513), wantErr: jcs.ErrMaxDepthExceeded},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw := []byte(tc.input)
+
+			_, canonErr := jcs.Canonicalize(raw)
+			valErr := jcs.Validate(raw)
+			if tc.wantErr != nil {
+				if !errors.Is(canonErr, tc.wantErr) {
+					t.Fatalf("Canonicalize() err = %v, want %v", canonErr, tc.wantErr)
+				}
+				if !errors.Is(valErr, tc.wantErr) {
+					t.Fatalf("Validate() err = %v, want %v", valErr, tc.wantErr)
+				}
+				if _, err := jcs.DecodeObject(raw); err == nil {
+					t.Fatalf("DecodeObject() unexpectedly succeeded on invalid input")
+				}
+				if _, err := jcs.DecodeArray(raw); err == nil {
+					t.Fatalf("DecodeArray() unexpectedly succeeded on invalid input")
+				}
+				return
+			}
+
+			if canonErr != nil {
+				t.Fatalf("Canonicalize() unexpected err = %v", canonErr)
+			}
+			if valErr != nil {
+				t.Fatalf("Validate() unexpected err = %v", valErr)
+			}
+
+			switch tc.kind {
+			case "object":
+				got, err := jcs.DecodeObject(raw)
+				if err != nil {
+					t.Fatalf("DecodeObject() unexpected err = %v", err)
+				}
+				dec := json.NewDecoder(bytes.NewReader(raw))
+				dec.UseNumber()
+				var want map[string]any
+				if err := dec.Decode(&want); err != nil {
+					t.Fatalf("json.Decoder.Decode() err = %v", err)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("DecodeObject() mismatch:\n got:  %#v\n want: %#v", got, want)
+				}
+				if _, err := jcs.DecodeArray(raw); !errors.Is(err, jcs.ErrInvalidJSON) {
+					t.Fatalf("DecodeArray(object) err = %v, want ErrInvalidJSON", err)
+				}
+			case "array":
+				got, err := jcs.DecodeArray(raw)
+				if err != nil {
+					t.Fatalf("DecodeArray() unexpected err = %v", err)
+				}
+				dec := json.NewDecoder(bytes.NewReader(raw))
+				dec.UseNumber()
+				var want []any
+				if err := dec.Decode(&want); err != nil {
+					t.Fatalf("json.Decoder.Decode() err = %v", err)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("DecodeArray() mismatch:\n got:  %#v\n want: %#v", got, want)
+				}
+				if _, err := jcs.DecodeObject(raw); !errors.Is(err, jcs.ErrInvalidJSON) {
+					t.Fatalf("DecodeObject(array) err = %v, want ErrInvalidJSON", err)
+				}
+			default:
+				if _, err := jcs.DecodeObject(raw); !errors.Is(err, jcs.ErrInvalidJSON) {
+					t.Fatalf("DecodeObject(scalar) err = %v, want ErrInvalidJSON", err)
+				}
+				if _, err := jcs.DecodeArray(raw); !errors.Is(err, jcs.ErrInvalidJSON) {
+					t.Fatalf("DecodeArray(scalar) err = %v, want ErrInvalidJSON", err)
+				}
+			}
+		})
+	}
+}
+
+func TestValidateZeroAllocs(t *testing.T) {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "-race" && setting.Value == "true" {
+				t.Skip("skipping allocation count assertion under -race (sync.Pool drops entries)")
+			}
+		}
+	}
+
+	if err := jcs.Validate(benchmarkPayload); err != nil {
+		t.Fatalf("warmup Validate() error = %v", err)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := jcs.Validate(benchmarkPayload); err != nil {
+			t.Fatalf("Validate() error = %v", err)
+		}
+	})
+	if allocs > 0 {
+		t.Fatalf("Validate() allocs/run = %.1f, want 0", allocs)
 	}
 }

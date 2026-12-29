@@ -406,8 +406,8 @@ func decodeAndValidateJWSHeader(encHdr string, opts JWSVerifyOptions) (JWSHeader
 	if err != nil {
 		return JWSHeader{}, nil, fmt.Errorf("%w: invalid header base64url: %w", ErrSignatureInvalid, err)
 	}
-	// Canonicalize header first to reject duplicate JSON keys or malformed JSON.
-	if _, err := jcs.Canonicalize(hdrBytes); err != nil {
+	// Validate header first to reject duplicate JSON keys or malformed JSON.
+	if err := jcs.Validate(hdrBytes); err != nil {
 		return JWSHeader{}, nil, fmt.Errorf("%w: malformed header JSON: %w", ErrSignatureInvalid, err)
 	}
 
@@ -489,7 +489,7 @@ func ParseUnverifiedJWSHeader(token string) (JWSHeader, error) {
 	if err != nil {
 		return JWSHeader{}, fmt.Errorf("%w: invalid header base64url: %w", ErrSignatureInvalid, err)
 	}
-	if _, err := jcs.Canonicalize(hdrBytes); err != nil {
+	if err := jcs.Validate(hdrBytes); err != nil {
 		return JWSHeader{}, fmt.Errorf("%w: malformed header JSON: %w", ErrSignatureInvalid, err)
 	}
 	var header JWSHeader

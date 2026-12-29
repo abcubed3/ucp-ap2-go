@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -31,8 +34,45 @@ func FuzzCanonicalize(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		got, err := jcs.Canonicalize(data)
+		valErr := jcs.Validate(data)
+		if (err == nil) != (valErr == nil) {
+			t.Fatalf("Validate/Canonicalize mismatch: Canonicalize err=%v, Validate err=%v", err, valErr)
+		}
+		if err != nil {
+			for _, sentinel := range []error{jcs.ErrDuplicateKey, jcs.ErrInvalidNumber, jcs.ErrMaxDepthExceeded, jcs.ErrInvalidJSON} {
+				if errors.Is(err, sentinel) && !errors.Is(valErr, sentinel) {
+					t.Fatalf("Validate sentinel mismatch: Canonicalize=%v, Validate=%v", err, valErr)
+				}
+			}
+		}
 		if err == nil {
 			snapshot := slices.Clone(got)
+
+			// Verify DecodeObject / DecodeArray parity with encoding/json UseNumber.
+			trimmed := bytes.TrimLeft(data, " \t\r\n")
+			if len(trimmed) > 0 && trimmed[0] == '{' {
+				gotObj, decErr := jcs.DecodeObject(data)
+				if decErr != nil {
+					t.Fatalf("DecodeObject() failed after Canonicalize succeeded: %v", decErr)
+				}
+				dec := json.NewDecoder(bytes.NewReader(data))
+				dec.UseNumber()
+				var wantObj map[string]any
+				if err := dec.Decode(&wantObj); err == nil && !reflect.DeepEqual(gotObj, wantObj) {
+					t.Fatalf("DecodeObject() mismatch with encoding/json:\n got:  %#v\n want: %#v", gotObj, wantObj)
+				}
+			} else if len(trimmed) > 0 && trimmed[0] == '[' {
+				gotArr, decErr := jcs.DecodeArray(data)
+				if decErr != nil {
+					t.Fatalf("DecodeArray() failed after Canonicalize succeeded: %v", decErr)
+				}
+				dec := json.NewDecoder(bytes.NewReader(data))
+				dec.UseNumber()
+				var wantArr []any
+				if err := dec.Decode(&wantArr); err == nil && !reflect.DeepEqual(gotArr, wantArr) {
+					t.Fatalf("DecodeArray() mismatch with encoding/json:\n got:  %#v\n want: %#v", gotArr, wantArr)
+				}
+			}
 
 			// Canonicalization must be idempotent.
 			roundTrip, err := jcs.Canonicalize(got)
