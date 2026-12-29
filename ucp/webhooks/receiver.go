@@ -3,6 +3,7 @@ package webhooks
 import (
 	"bytes"
 	"cmp"
+	"container/heap"
 	"container/list"
 	"context"
 	"crypto/ecdsa"
@@ -457,15 +458,67 @@ type dedupEntry struct {
 	expiresAt      time.Time
 	done           chan struct{}
 	lruElem        *list.Element
+	heapIndex      int
+}
+
+func (e *dedupEntry) activeExpiry() time.Time {
+	if e.processed {
+		return e.expiresAt
+	}
+	return e.leaseExpiresAt
+}
+
+func isDedupExpired(expiresAt, now time.Time) bool {
+	return !expiresAt.IsZero() && !now.Before(expiresAt)
+}
+
+type dedupExpiryHeap []*dedupEntry
+
+func (h dedupExpiryHeap) Len() int { return len(h) }
+
+func (h dedupExpiryHeap) Less(i, j int) bool {
+	ti := h[i].activeExpiry()
+	tj := h[j].activeExpiry()
+	if ti.IsZero() {
+		return false
+	}
+	if tj.IsZero() {
+		return true
+	}
+	return ti.Before(tj)
+}
+
+func (h dedupExpiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIndex = i
+	h[j].heapIndex = j
+}
+
+func (h *dedupExpiryHeap) Push(x any) {
+	ent := x.(*dedupEntry)
+	ent.heapIndex = len(*h)
+	*h = append(*h, ent)
+}
+
+func (h *dedupExpiryHeap) Pop() any {
+	old := *h
+	n := len(old)
+	ent := old[n-1]
+	old[n-1] = nil
+	ent.heapIndex = -1
+	*h = old[:n-1]
+	return ent
 }
 
 type memoryDeduplicationStore struct {
-	mu         sync.Mutex
-	maxEntries int
-	clock      func() time.Time
-	nextToken  uint64
-	entries    map[dedupKey]*dedupEntry
-	lru        *list.List
+	mu           sync.Mutex
+	maxEntries   int
+	clock        func() time.Time
+	nextToken    uint64
+	entries      map[dedupKey]*dedupEntry
+	processedLRU *list.List
+	inFlightLRU  *list.List
+	expiryHeap   dedupExpiryHeap
 }
 
 // NewMemoryDeduplicationStore constructs a bounded, concurrency-safe in-memory
@@ -482,10 +535,11 @@ func newMemoryDeduplicationStore(maxEntries int, clock func() time.Time) *memory
 		clock = time.Now
 	}
 	return &memoryDeduplicationStore{
-		maxEntries: maxEntries,
-		clock:      clock,
-		entries:    make(map[dedupKey]*dedupEntry),
-		lru:        list.New(),
+		maxEntries:   maxEntries,
+		clock:        clock,
+		entries:      make(map[dedupKey]*dedupEntry),
+		processedLRU: list.New(),
+		inFlightLRU:  list.New(),
 	}
 }
 
@@ -508,14 +562,16 @@ func (s *memoryDeduplicationStore) TryAcquire(ctx context.Context, scope, eventI
 		if ent, ok := s.entries[key]; ok {
 			switch {
 			case ent.processed:
-				if !ent.expiresAt.IsZero() && !now.Before(ent.expiresAt) {
+				if isDedupExpired(ent.expiresAt, now) {
 					s.removeLocked(ent)
 				} else {
-					s.lru.MoveToFront(ent.lruElem)
+					if ent.lruElem != nil {
+						s.processedLRU.MoveToFront(ent.lruElem)
+					}
 					s.mu.Unlock()
 					return nil, false, nil
 				}
-			case !ent.leaseExpiresAt.IsZero() && !now.Before(ent.leaseExpiresAt):
+			case isDedupExpired(ent.leaseExpiresAt, now):
 				s.removeLocked(ent)
 			default:
 				ch := ent.done
@@ -543,15 +599,11 @@ func (s *memoryDeduplicationStore) TryAcquire(ctx context.Context, scope, eventI
 			}
 		}
 
-		// Evict oldest processed entry first (O(1) steady-state) before scanning
-		// all entries for expired leases.
 		if len(s.entries) >= s.maxEntries {
-			if !s.evictOldestProcessedLocked(now) {
-				s.evictExpiredLocked(now)
-			}
+			s.evictExpiredLocked(now)
 		}
 		if len(s.entries) >= s.maxEntries {
-			if !s.evictOldestProcessedLocked(now) {
+			if !s.evictOldestProcessedLocked() {
 				s.mu.Unlock()
 				return nil, false, ErrDeduplicationInFlight
 			}
@@ -564,9 +616,11 @@ func (s *memoryDeduplicationStore) TryAcquire(ctx context.Context, scope, eventI
 			token:          tok,
 			leaseExpiresAt: now.Add(leaseTTL),
 			done:           make(chan struct{}),
+			heapIndex:      -1,
 		}
-		ent.lruElem = s.lru.PushFront(ent)
+		ent.lruElem = s.inFlightLRU.PushFront(ent)
 		s.entries[key] = ent
+		heap.Push(&s.expiryHeap, ent)
 		s.mu.Unlock()
 
 		return &memoryEventLease{
@@ -580,8 +634,15 @@ func (s *memoryDeduplicationStore) TryAcquire(ctx context.Context, scope, eventI
 func (s *memoryDeduplicationStore) removeLocked(ent *dedupEntry) {
 	delete(s.entries, ent.key)
 	if ent.lruElem != nil {
-		s.lru.Remove(ent.lruElem)
+		if ent.processed {
+			s.processedLRU.Remove(ent.lruElem)
+		} else {
+			s.inFlightLRU.Remove(ent.lruElem)
+		}
 		ent.lruElem = nil
+	}
+	if ent.heapIndex >= 0 {
+		heap.Remove(&s.expiryHeap, ent.heapIndex)
 	}
 	if ent.done != nil {
 		close(ent.done)
@@ -590,30 +651,27 @@ func (s *memoryDeduplicationStore) removeLocked(ent *dedupEntry) {
 }
 
 func (s *memoryDeduplicationStore) evictExpiredLocked(now time.Time) {
-	for el := s.lru.Back(); el != nil; {
-		prev := el.Prev()
-		if ent, ok := el.Value.(*dedupEntry); ok {
-			if (ent.processed && !ent.expiresAt.IsZero() && !now.Before(ent.expiresAt)) ||
-				(!ent.processed && !ent.leaseExpiresAt.IsZero() && !now.Before(ent.leaseExpiresAt)) {
-				s.removeLocked(ent)
-			}
+	for len(s.expiryHeap) > 0 {
+		top := s.expiryHeap[0]
+		if !isDedupExpired(top.activeExpiry(), now) {
+			break
 		}
-		el = prev
+		s.removeLocked(top)
 	}
 }
 
-func (s *memoryDeduplicationStore) evictOldestProcessedLocked(now time.Time) bool {
-	for el := s.lru.Back(); el != nil; el = el.Prev() {
-		ent, ok := el.Value.(*dedupEntry)
-		if !ok {
-			continue
-		}
-		if ent.processed || (!ent.leaseExpiresAt.IsZero() && !now.Before(ent.leaseExpiresAt)) {
-			s.removeLocked(ent)
-			return true
-		}
+func (s *memoryDeduplicationStore) evictOldestProcessedLocked() bool {
+	back := s.processedLRU.Back()
+	if back == nil {
+		return false
 	}
-	return false
+	ent, ok := back.Value.(*dedupEntry)
+	if !ok {
+		s.processedLRU.Remove(back)
+		return true
+	}
+	s.removeLocked(ent)
+	return true
 }
 
 type memoryEventLease struct {
@@ -637,9 +695,22 @@ func (l *memoryEventLease) MarkProcessed(ctx context.Context, ttl time.Duration)
 	if !ok || ent.token != l.token {
 		return nil
 	}
+	wasProcessed := ent.processed
 	ent.processed = true
 	ent.expiresAt = l.store.clock().Add(ttl)
-	l.store.lru.MoveToFront(ent.lruElem)
+	if wasProcessed {
+		if ent.lruElem != nil {
+			l.store.processedLRU.MoveToFront(ent.lruElem)
+		}
+	} else {
+		if ent.lruElem != nil {
+			l.store.inFlightLRU.Remove(ent.lruElem)
+		}
+		ent.lruElem = l.store.processedLRU.PushFront(ent)
+	}
+	if ent.heapIndex >= 0 {
+		heap.Fix(&l.store.expiryHeap, ent.heapIndex)
+	}
 	if ent.done != nil {
 		close(ent.done)
 		ent.done = nil
