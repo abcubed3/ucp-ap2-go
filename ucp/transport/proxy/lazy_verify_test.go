@@ -68,7 +68,7 @@ func TestProxyLazyProfileResolution(t *testing.T) {
 		t.Fatalf("ECDSAPublicKeyToJWK(2): %v", err)
 	}
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"id":"chk_proxy_1","status":"incomplete","currency":"USD"}`))
