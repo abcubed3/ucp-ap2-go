@@ -383,14 +383,62 @@ type idempotencyRecord struct {
 	expiresAt      time.Time
 	resp           CachedResponse
 	lruElem        *list.Element
+	heapIndex      int
+}
+
+func (r *idempotencyRecord) activeExpiry() time.Time {
+	if r.completed {
+		return r.expiresAt
+	}
+	return r.leaseExpiresAt
+}
+
+type idempotencyExpiryHeap []*idempotencyRecord
+
+func (h idempotencyExpiryHeap) Len() int { return len(h) }
+
+func (h idempotencyExpiryHeap) Less(i, j int) bool {
+	ti := h[i].activeExpiry()
+	tj := h[j].activeExpiry()
+	if ti.IsZero() {
+		return false
+	}
+	if tj.IsZero() {
+		return true
+	}
+	return ti.Before(tj)
+}
+
+func (h idempotencyExpiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIndex = i
+	h[j].heapIndex = j
+}
+
+func (h *idempotencyExpiryHeap) Push(x any) {
+	rec := x.(*idempotencyRecord)
+	rec.heapIndex = len(*h)
+	*h = append(*h, rec)
+}
+
+func (h *idempotencyExpiryHeap) Pop() any {
+	old := *h
+	n := len(old)
+	rec := old[n-1]
+	old[n-1] = nil
+	rec.heapIndex = -1
+	*h = old[:n-1]
+	return rec
 }
 
 type memoryIdempotencyStore struct {
-	mu         sync.Mutex
-	maxEntries int
-	clock      func() time.Time
-	entries    map[IdempotencyKey]*idempotencyRecord
-	lru        *list.List
+	mu           sync.Mutex
+	maxEntries   int
+	clock        func() time.Time
+	entries      map[IdempotencyKey]*idempotencyRecord
+	completedLRU *list.List
+	inFlightLRU  *list.List
+	expiryHeap   idempotencyExpiryHeap
 }
 
 // NewMemoryIdempotencyStore constructs a bounded, concurrency-safe in-memory
@@ -403,10 +451,11 @@ func NewMemoryIdempotencyStore(maxEntries int, clock func() time.Time) Idempoten
 		clock = time.Now
 	}
 	return &memoryIdempotencyStore{
-		maxEntries: maxEntries,
-		clock:      clock,
-		entries:    make(map[IdempotencyKey]*idempotencyRecord),
-		lru:        list.New(),
+		maxEntries:   maxEntries,
+		clock:        clock,
+		entries:      make(map[IdempotencyKey]*idempotencyRecord),
+		completedLRU: list.New(),
+		inFlightLRU:  list.New(),
 	}
 }
 
@@ -433,7 +482,9 @@ func (s *memoryIdempotencyStore) Acquire(ctx context.Context, key IdempotencyKey
 				if rec.requestHash != requestJCSHash {
 					return nil, nil, fmt.Errorf("%w: idempotency key %q reused with different payload", ErrIdempotencyMismatch, key.Key)
 				}
-				s.lru.MoveToFront(rec.lruElem)
+				if rec.lruElem != nil {
+					s.completedLRU.MoveToFront(rec.lruElem)
+				}
 				cp := cloneCachedResponse(rec.resp)
 				return nil, &cp, nil
 			}
@@ -451,7 +502,12 @@ func (s *memoryIdempotencyStore) Acquire(ctx context.Context, key IdempotencyKey
 			}
 			rec.token = token
 			rec.leaseExpiresAt = now.Add(leaseTTL)
-			s.lru.MoveToFront(rec.lruElem)
+			if rec.lruElem != nil {
+				s.inFlightLRU.MoveToFront(rec.lruElem)
+			}
+			if rec.heapIndex >= 0 {
+				heap.Fix(&s.expiryHeap, rec.heapIndex)
+			}
 			return &IdempotencyLease{
 				Key:       key,
 				Token:     token,
@@ -461,12 +517,10 @@ func (s *memoryIdempotencyStore) Acquire(ctx context.Context, key IdempotencyKey
 	}
 
 	if len(s.entries) >= s.maxEntries {
-		if !s.evictOldestCompletedLocked(now) {
-			s.evictExpiredLocked(now)
-		}
+		s.evictExpiredLocked(now)
 	}
 	if len(s.entries) >= s.maxEntries {
-		if !s.evictOldestCompletedLocked(now) {
+		if !s.evictOldestCompletedLocked() {
 			return nil, nil, fmt.Errorf("%w: idempotency store reached limit %d", ErrCapacityExceeded, s.maxEntries)
 		}
 	}
@@ -481,9 +535,11 @@ func (s *memoryIdempotencyStore) Acquire(ctx context.Context, key IdempotencyKey
 		requestHash:    requestJCSHash,
 		token:          token,
 		leaseExpiresAt: leaseExp,
+		heapIndex:      -1,
 	}
-	rec.lruElem = s.lru.PushFront(rec)
+	rec.lruElem = s.inFlightLRU.PushFront(rec)
 	s.entries[key] = rec
+	heap.Push(&s.expiryHeap, rec)
 	return &IdempotencyLease{
 		Key:       key,
 		Token:     token,
@@ -509,10 +565,16 @@ func (s *memoryIdempotencyStore) Complete(ctx context.Context, lease *Idempotenc
 	if !ok || rec.completed || rec.token != lease.Token {
 		return fmt.Errorf("%w: stale or unknown idempotency lease", ErrConflict)
 	}
+	if rec.lruElem != nil {
+		s.inFlightLRU.Remove(rec.lruElem)
+	}
 	rec.completed = true
 	rec.resp = cloneCachedResponse(resp)
 	rec.expiresAt = s.clock().Add(ttl)
-	s.lru.MoveToFront(rec.lruElem)
+	rec.lruElem = s.completedLRU.PushFront(rec)
+	if rec.heapIndex >= 0 {
+		heap.Fix(&s.expiryHeap, rec.heapIndex)
+	}
 	return nil
 }
 
@@ -537,35 +599,40 @@ func (s *memoryIdempotencyStore) Abort(ctx context.Context, lease *IdempotencyLe
 func (s *memoryIdempotencyStore) removeLocked(rec *idempotencyRecord) {
 	delete(s.entries, rec.key)
 	if rec.lruElem != nil {
-		s.lru.Remove(rec.lruElem)
+		if rec.completed {
+			s.completedLRU.Remove(rec.lruElem)
+		} else {
+			s.inFlightLRU.Remove(rec.lruElem)
+		}
 		rec.lruElem = nil
+	}
+	if rec.heapIndex >= 0 {
+		heap.Remove(&s.expiryHeap, rec.heapIndex)
 	}
 }
 
 func (s *memoryIdempotencyStore) evictExpiredLocked(now time.Time) {
-	for el := s.lru.Back(); el != nil; {
-		prev := el.Prev()
-		if rec, ok := el.Value.(*idempotencyRecord); ok {
-			if (rec.completed && isExpired(rec.expiresAt, now)) || (!rec.completed && isExpired(rec.leaseExpiresAt, now)) {
-				s.removeLocked(rec)
-			}
+	for len(s.expiryHeap) > 0 {
+		top := s.expiryHeap[0]
+		if !isExpired(top.activeExpiry(), now) {
+			break
 		}
-		el = prev
+		s.removeLocked(top)
 	}
 }
 
-func (s *memoryIdempotencyStore) evictOldestCompletedLocked(now time.Time) bool {
-	for el := s.lru.Back(); el != nil; el = el.Prev() {
-		rec, ok := el.Value.(*idempotencyRecord)
-		if !ok {
-			continue
-		}
-		if rec.completed || isExpired(rec.leaseExpiresAt, now) {
-			s.removeLocked(rec)
-			return true
-		}
+func (s *memoryIdempotencyStore) evictOldestCompletedLocked() bool {
+	back := s.completedLRU.Back()
+	if back == nil {
+		return false
 	}
-	return false
+	rec, ok := back.Value.(*idempotencyRecord)
+	if !ok {
+		s.completedLRU.Remove(back)
+		return true
+	}
+	s.removeLocked(rec)
+	return true
 }
 
 func cloneCachedResponse(resp CachedResponse) CachedResponse {
