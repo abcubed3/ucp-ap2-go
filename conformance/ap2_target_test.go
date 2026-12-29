@@ -427,6 +427,7 @@ func verifyPythonAP2Fixtures(inDir string, logf func(string, ...any)) error {
 		ExpectedAudience:             pyBundle.ExpectedAudience,
 		ExpectedNonce:                pyBundle.ExpectedNonce,
 		AllowMissingExpectedAudNonce: true,
+		AllowHighSECDSA:              true, // upstream Python jwcrypto emits RFC 7515 ECDSA signatures without low-S normalization
 		Clock:                        func() time.Time { return verifyTime },
 	}
 
@@ -442,10 +443,11 @@ func verifyPythonAP2Fixtures(inDir string, logf func(string, ...any)) error {
 	}
 
 	// 2. Autonomous 2-hop (sd_hash) Python -> Go
-	if _, err := verify.VerifyAutonomousV2Context(context.Background(), verify.AutonomousV2Input{
+	autoSummary, err := verify.VerifyAutonomousV2Context(context.Background(), verify.AutonomousV2Input{
 		CheckoutMandateChain: pyBundle.AutonomousCheckoutChain,
 		PaymentMandateChain:  pyBundle.AutonomousPaymentChain,
-	}, chainOpts); err != nil {
+	}, chainOpts)
+	if err != nil {
 		return fmt.Errorf("VerifyAutonomousV2Context(py->go): %w", err)
 	}
 
@@ -460,27 +462,38 @@ func verifyPythonAP2Fixtures(inDir string, logf func(string, ...any)) error {
 	}
 
 	// 4. Success & Rejection Receipts Python -> Go
-	chkRef, err := receipt.MandateReference(pyBundle.AutonomousCheckoutChain)
+	// Upstream Python computes receipt reference over the raw ClosedMandateJWT
+	// without low-S ECDSA signature canonicalization.
+	chkRef, err := vdc.DigestTokenWithAlg(autoSummary.Checkout.SDAlg, autoSummary.Checkout.ParsedChain.TerminalHop.IssuerJWT)
 	if err != nil {
 		return err
 	}
-	payRef, err := receipt.MandateReference(pyBundle.AutonomousPaymentChain)
+	payRef, err := vdc.DigestTokenWithAlg(autoSummary.Payment.SDAlg, autoSummary.Payment.ParsedChain.TerminalHop.IssuerJWT)
 	if err != nil {
 		return err
 	}
-	if _, err := receipt.VerifyCheckoutReceipt(merchantPub, pyBundle.CheckoutReceipt, chkRef); err != nil {
+	if _, err := receipt.VerifyCheckoutReceiptWithOptions(merchantPub, pyBundle.CheckoutReceipt, receipt.VerifyOptions{
+		ExpectedReference: chkRef,
+		AllowHighSECDSA:   true,
+	}); err != nil {
 		return fmt.Errorf("VerifyCheckoutReceipt(py->go): %w", err)
 	}
-	if _, err := receipt.VerifyPaymentReceipt(procPub, pyBundle.PaymentReceipt, payRef); err != nil {
+	if _, err := receipt.VerifyPaymentReceiptWithOptions(procPub, pyBundle.PaymentReceipt, receipt.VerifyOptions{
+		ExpectedReference: payRef,
+		AllowHighSECDSA:   true,
+	}); err != nil {
 		return fmt.Errorf("VerifyPaymentReceipt(py->go): %w", err)
 	}
-	rej, err := receipt.VerifyCheckoutReceipt(merchantPub, pyBundle.RejectionCheckoutReceipt, chkRef)
+	rej, err := receipt.VerifyCheckoutReceiptWithOptions(merchantPub, pyBundle.RejectionCheckoutReceipt, receipt.VerifyOptions{
+		ExpectedReference: chkRef,
+		AllowHighSECDSA:   true,
+	})
 	if err != nil || rej.Status != receipt.StatusError || rej.Error != receipt.ErrCodeUnresolvedConstraint {
 		return fmt.Errorf("VerifyCheckoutReceipt(py->go rejection) = (%+v, %w)", rej, err)
 	}
 
 	// 5. Negative Python -> Go counter-example checks
-	if _, err := vdc.VerifyCheckoutJWT(merchantPub, pyBundle.NegTamperedCheckoutJWT, pyBundle.ExpectedCheckoutHash, vdc.HashAlgSHA256, vdc.CheckoutJWTConfig{}); err == nil {
+	if _, err := vdc.VerifyCheckoutJWT(merchantPub, pyBundle.NegTamperedCheckoutJWT, pyBundle.ExpectedCheckoutHash, vdc.HashAlgSHA256, vdc.CheckoutJWTConfig{AllowHighSECDSA: true}); err == nil {
 		return errors.New("expected error on tampered checkout_jwt against expected hash, got nil")
 	}
 	if _, err := verify.VerifyPaymentMandateChain(context.Background(), pyBundle.NegUnresolvedPaymentChain, chainOpts); !errors.Is(err, verify.ErrUnresolvedConstraint) {
@@ -489,7 +502,10 @@ func verifyPythonAP2Fixtures(inDir string, logf func(string, ...any)) error {
 	if _, err := verify.VerifyPaymentMandateChain(context.Background(), pyBundle.NegPresetMismatchPaymentChain, chainOpts); !errors.Is(err, verify.ErrPresetClaimMismatch) {
 		return fmt.Errorf("expected ErrPresetClaimMismatch on py negative vector, got: %w", err)
 	}
-	if _, err := receipt.VerifyCheckoutReceipt(merchantPub, pyBundle.NegWrongRefReceipt, chkRef); !errors.Is(err, receipt.ErrMandateHashMismatch) {
+	if _, err := receipt.VerifyCheckoutReceiptWithOptions(merchantPub, pyBundle.NegWrongRefReceipt, receipt.VerifyOptions{
+		ExpectedReference: chkRef,
+		AllowHighSECDSA:   true,
+	}); !errors.Is(err, receipt.ErrMandateHashMismatch) {
 		return fmt.Errorf("expected ErrMandateHashMismatch on py negative receipt, got: %w", err)
 	}
 
