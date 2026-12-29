@@ -1030,6 +1030,122 @@ func VerifyInboundHTTPRequestWithTelemetry(r *http.Request, verifyOpts *signing.
 	return res, err
 }
 
+// InboundProfileResolver resolves and refreshes UCP-Agent profiles for inbound
+// RFC 9421 request verification. Both [*EnvelopeEngine] and [*ServiceWrapper]
+// implement this interface.
+type InboundProfileResolver interface {
+	ResolveAgentProfileWithVersion(ctx context.Context, meta RequestMeta) (string, *discovery.Profile, string, error)
+	RefreshAgentProfile(ctx context.Context, agentURL string) (*discovery.Profile, bool, error)
+}
+
+// InboundVerifyResult holds the verified RFC 9421 signature result and any
+// lazily resolved UCP-Agent profile metadata returned by
+// [VerifyInboundHTTPRequestLazy].
+type InboundVerifyResult struct {
+	VerifyResult *signing.VerifyResult
+	AgentURL     string
+	AgentProfile *discovery.Profile
+	RequestVer   string
+}
+
+func isNilInboundProfileResolver(r InboundProfileResolver) bool {
+	if r == nil {
+		return true
+	}
+	v := reflect.ValueOf(r)
+	return v.Kind() == reflect.Pointer && v.IsNil()
+}
+
+// VerifyInboundHTTPRequestLazy verifies an inbound HTTP request's RFC 9421
+// signature while deferring UCP-Agent profile resolution into a memoized lazy
+// [signing.KeyResolver] closure. Local checks (presence of headers, SFV syntax,
+// labels, body size, algorithm, timestamps, required components, and SHA-256
+// Content-Digest) run before any outbound profile fetch occurs.
+//
+// When verifyOpts already configures a static Resolver or PublicKey, resolver is
+// never invoked. On [signing.ErrKeyNotFound] after a successful lazy profile
+// resolution, it performs one cooldown-bounded [InboundProfileResolver.RefreshAgentProfile]
+// call and retries verification once. On final failure, it emits a single
+// [telemetry.SignatureRejectEvent] to hook; a successful key-rotation refresh
+// emits no rejection event.
+func VerifyInboundHTTPRequestLazy(
+	r *http.Request,
+	verifyOpts *signing.VerifyOptions,
+	resolver InboundProfileResolver,
+	transportKind TransportKind,
+	op string,
+	hook telemetry.Hook,
+) (*InboundVerifyResult, error) {
+	if verifyOpts == nil {
+		return nil, nil
+	}
+	opts := *verifyOpts
+	var (
+		resolved   bool
+		agentURL   string
+		agentProf  *discovery.Profile
+		reqVer     string
+		resolveErr error
+		profKeyRes signing.KeyResolver
+	)
+	lazyResolve := opts.Resolver == nil && opts.PublicKey == nil && !isNilInboundProfileResolver(resolver)
+	if lazyResolve {
+		opts.Resolver = func(keyCtx context.Context, keyID string) (*ecdsa.PublicKey, error) {
+			if !resolved {
+				resolved = true
+				meta := RequestMeta{
+					Transport:          transportKind,
+					AgentProfileHeader: r.Header.Get("UCP-Agent"),
+					Headers:            r.Header,
+				}
+				agentURL, agentProf, reqVer, resolveErr = resolver.ResolveAgentProfileWithVersion(keyCtx, meta)
+				if resolveErr == nil && agentProf != nil {
+					profKeyRes = signing.ProfileKeyResolver(agentProf)
+				}
+			}
+			if resolveErr != nil {
+				return nil, resolveErr
+			}
+			if profKeyRes == nil {
+				return nil, signing.ErrKeyNotFound
+			}
+			return profKeyRes(keyCtx, keyID)
+		}
+	}
+
+	res, err := signing.VerifyRequest(r, opts)
+	if err != nil && resolveErr != nil {
+		err = resolveErr
+	}
+	if err != nil && resolveErr == nil && lazyResolve && errors.Is(err, signing.ErrKeyNotFound) && agentURL != "" {
+		if refreshed, didRefresh, refreshErr := resolver.RefreshAgentProfile(r.Context(), agentURL); refreshErr == nil && didRefresh && refreshed != nil {
+			agentProf = refreshed
+			retryOpts := *verifyOpts
+			retryOpts.Resolver = signing.ProfileKeyResolver(agentProf)
+			res, err = signing.VerifyRequest(r, retryOpts)
+		}
+	}
+	if err != nil {
+		if r != nil {
+			keyID := capSignatureKeyID(extractSignatureKeyID(r.Header, verifyOpts.Label, err))
+			telemetry.RecordSignatureReject(r.Context(), hook, telemetry.SignatureRejectEvent{
+				Transport:  string(transportKind),
+				Operation:  op,
+				ReasonCode: signing.ErrorCode(err),
+				KeyID:      keyID,
+				Err:        err,
+			})
+		}
+		return nil, err
+	}
+	return &InboundVerifyResult{
+		VerifyResult: res,
+		AgentURL:     agentURL,
+		AgentProfile: agentProf,
+		RequestVer:   reqVer,
+	}, nil
+}
+
 func capSignatureKeyID(id string) string {
 	if id == "" {
 		return ""
