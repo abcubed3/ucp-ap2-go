@@ -1,7 +1,7 @@
-github.com/abcubed3/ucp-ap2-go/ap2 v0.1.5 h1:w5xuOjvMGYja351ToxBSjqVbGMtS1GWot9fLkqc9AWI=
-github.com/abcubed3/ucp-ap2-go/ap2 v0.1.5/go.mod h1:fxAoZB567jkRvMeMbcYKXDQE+Ag8aGB4SE5y0uZK28w=
-github.com/abcubed3/ucp-ap2-go/ucp v0.1.5 h1:wsQcUwDXsbrB7fKuPcTgbU9JsGMo9zgjdbqOlFEyEhc=
-github.com/abcubed3/ucp-ap2-go/ucp v0.1.5/go.mod h1:Hk6B8kohYDv9zipMpB6b68JFBvLyejzM5AWwYWSfaEE=
+github.com/abcubed3/ucp-ap2-go/ap2 v0.2.0 h1:Rnn/7UeBc8X5R/Nv5KEb5d7N7EL7i9mfWda5589aM1c=
+github.com/abcubed3/ucp-ap2-go/ap2 v0.2.0/go.mod h1:fxAoZB567jkRvMeMbcYKXDQE+Ag8aGB4SE5y0uZK28w=
+github.com/abcubed3/ucp-ap2-go/ucp v0.2.0 h1:7hMN0T/XiMw8xAiEr2KWfekb1X+QdH83O9foVl9378I=
+github.com/abcubed3/ucp-ap2-go/ucp v0.2.0/go.mod h1:y8yExh7kXhtgjrPekn3KvsVKNiMgz1Vd+fDvmD/YJDY=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
 github.com/go-logr/logr v1.2.2/go.mod h1:jdQByPbusPIv2/zmleS9BjJVeZ6kBagPoEUsqbVz/1A=
