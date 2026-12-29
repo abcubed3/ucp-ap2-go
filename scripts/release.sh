@@ -457,6 +457,7 @@ case "$STAGE" in
     (
       cd ucp
       unset GOSUMDB
+      GOWORK=off go mod edit -require="${AP2_MODULE}@${VERSION}"
       GOWORK=off GOPROXY="${PROXY_URL},direct" go get "${AP2_MODULE}@${VERSION}"
       GOWORK=off GOPROXY="${PROXY_URL},direct" go mod tidy
       GOWORK=off go test ./...
@@ -494,6 +495,7 @@ case "$STAGE" in
     (
       cd otel
       unset GOSUMDB
+      GOWORK=off go mod edit -require="${AP2_MODULE}@${VERSION}" -require="${UCP_MODULE}@${VERSION}"
       GOWORK=off GOPROXY="${PROXY_URL},direct" go get "${AP2_MODULE}@${VERSION}" "${UCP_MODULE}@${VERSION}"
       GOWORK=off GOPROXY="${PROXY_URL},direct" go mod tidy
       GOWORK=off go test ./...
@@ -532,6 +534,7 @@ case "$STAGE" in
     (
       cd connect
       unset GOSUMDB
+      GOWORK=off go mod edit -require="${AP2_MODULE}@${VERSION}" -require="${UCP_MODULE}@${VERSION}"
       GOWORK=off GOPROXY="${PROXY_URL},direct" go get "${AP2_MODULE}@${VERSION}" "${UCP_MODULE}@${VERSION}"
       GOWORK=off GOPROXY="${PROXY_URL},direct" go mod tidy
       GOWORK=off go test ./...
