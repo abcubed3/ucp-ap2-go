@@ -211,11 +211,12 @@ func writeModuleProxy(outDir, modDir string, versions []string) error {
 		if err := os.WriteFile(filepath.Join(vDir, ver+".info"), infoBytes, 0o644); err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(vDir, ver+".mod"), modBytes, 0o644); err != nil {
+		verModBytes := rewriteWorkspaceGoMod(modBytes, ver)
+		if err := os.WriteFile(filepath.Join(vDir, ver+".mod"), verModBytes, 0o644); err != nil {
 			return err
 		}
 		zipPath := filepath.Join(vDir, ver+".zip")
-		if err := writeModuleZip(zipPath, absModDir, modPath, ver); err != nil {
+		if err := writeModuleZip(zipPath, absModDir, modPath, ver, verModBytes); err != nil {
 			return err
 		}
 		if err := verifyModuleZipLicense(zipPath, absModDir, modPath, ver); err != nil {
@@ -243,7 +244,74 @@ func parseModulePath(modBytes []byte) (string, error) {
 	return modPath, nil
 }
 
-func writeModuleZip(zipPath, modDir, modPath, version string) error {
+func isWorkspaceModule(modPath string) bool {
+	switch modPath {
+	case "github.com/abcubed3/ucp-ap2-go/ap2",
+		"github.com/abcubed3/ucp-ap2-go/ucp",
+		"github.com/abcubed3/ucp-ap2-go/otel",
+		"github.com/abcubed3/ucp-ap2-go/connect":
+		return true
+	default:
+		return false
+	}
+}
+
+func rewriteWorkspaceGoMod(modBytes []byte, ver string) []byte {
+	lines := strings.Split(string(modBytes), "\n")
+	inRequire := false
+	for i, line := range lines {
+		cr := ""
+		if strings.HasSuffix(line, "\r") {
+			cr = "\r"
+			line = strings.TrimSuffix(line, "\r")
+		}
+		code := line
+		comment := ""
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			code = line[:idx]
+			comment = line[idx:]
+		}
+		fields := strings.Fields(code)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "require" && len(fields) >= 2 && fields[1] == "(" {
+			inRequire = true
+			continue
+		}
+		if inRequire && fields[0] == ")" {
+			inRequire = false
+			continue
+		}
+		if strings.Contains(code, "=>") || fields[0] == "module" {
+			continue
+		}
+		if inRequire && len(fields) == 2 && isWorkspaceModule(fields[0]) {
+			target := fields[0]
+			oldVer := fields[1]
+			if idx := strings.Index(code, target); idx >= 0 {
+				rest := code[idx+len(target):]
+				if vIdx := strings.Index(rest, oldVer); vIdx >= 0 {
+					lines[i] = code[:idx+len(target)+vIdx] + ver + rest[vIdx+len(oldVer):] + comment + cr
+				}
+			}
+			continue
+		}
+		if !inRequire && len(fields) == 3 && fields[0] == "require" && isWorkspaceModule(fields[1]) {
+			target := fields[1]
+			oldVer := fields[2]
+			if idx := strings.Index(code, target); idx >= 0 {
+				rest := code[idx+len(target):]
+				if vIdx := strings.Index(rest, oldVer); vIdx >= 0 {
+					lines[i] = code[:idx+len(target)+vIdx] + ver + rest[vIdx+len(oldVer):] + comment + cr
+				}
+			}
+		}
+	}
+	return []byte(strings.Join(lines, "\n"))
+}
+
+func writeModuleZip(zipPath, modDir, modPath, version string, modBytes []byte) error {
 	f, err := os.Create(zipPath)
 	if err != nil {
 		return err
@@ -287,11 +355,17 @@ func writeModuleZip(zipPath, modDir, modPath, version string) error {
 		hdr.Name = prefix + filepath.ToSlash(rel)
 		hdr.Method = zip.Deflate
 
-		w, err := zw.CreateHeader(hdr)
-		if err != nil {
-			return err
+		var data []byte
+		if filepath.ToSlash(rel) == "go.mod" {
+			data = modBytes
+			hdr.UncompressedSize64 = uint64(len(data))
+		} else {
+			data, err = os.ReadFile(path)
+			if err != nil {
+				return err
+			}
 		}
-		data, err := os.ReadFile(path)
+		w, err := zw.CreateHeader(hdr)
 		if err != nil {
 			return err
 		}
