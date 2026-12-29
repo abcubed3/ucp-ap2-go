@@ -152,8 +152,10 @@ func RunGorelease(ctx context.Context, root string, opts GoreleaseOptions) error
 
 		modUnreleasedProxy := baseFallback
 		copyModToProxy := func(dstProxy string, modPath string) error {
-			src := filepath.Join(preProxyDir, filepath.FromSlash(modPath))
-			dst := filepath.Join(dstProxy, filepath.FromSlash(modPath))
+			// Copy only <modPath>/@v so nested vanity modules (e.g. ap2.abcubed3.dev/otel,
+			// ucp.abcubed3.dev/otel, ucp.abcubed3.dev/connect) are not shadowed at the target version.
+			src := filepath.Join(preProxyDir, filepath.FromSlash(modPath), "@v")
+			dst := filepath.Join(dstProxy, filepath.FromSlash(modPath), "@v")
 			return copyDir(src, dst)
 		}
 		switch {
