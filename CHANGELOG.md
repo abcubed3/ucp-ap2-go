@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+Vanity domain migration for `ap2` and `ucp`, UCP `2026-08-25` capability and conformance alignment, redesigned AP2/UCP landing pages, and release/CI hardening.
+
+### Breaking Changes & Migration Guide
+
+- **`ap2`**:
+  - Migrated Go module import path from `github.com/abcubed3/ucp-ap2-go/ap2` to `ap2.abcubed3.dev` (served via Go 1.25+ `go-import` subdir meta tags; tags remain `ap2/v0.x.y`).
+  - **Migration**: Replace `github.com/abcubed3/ucp-ap2-go/ap2` imports and `go.mod` requirements with `ap2.abcubed3.dev`.
+- **`ucp`**:
+  - Migrated Go module import path from `github.com/abcubed3/ucp-ap2-go/ucp` to `ucp.abcubed3.dev` (served via Go 1.25+ `go-import` subdir meta tags; tags remain `ucp/v0.x.y`).
+  - **Migration**: Replace `github.com/abcubed3/ucp-ap2-go/ucp` imports and `go.mod` requirements with `ucp.abcubed3.dev`, and update CLI installs to `go install ucp.abcubed3.dev/cmd/ucp@latest`.
+
+### Added
+
+- UCP `2026-08-25` capability and `ucpcheck` alignment for create currency, catalog, fulfillment methods, payment handler schemas, extensible buyer fields, checkout links, discounts, order expectations, webhooks, and checkout error handling.
+- Redesigned and split AP2 (`sites/ap2`) and UCP (`sites/ucp`) landing pages with vanity `go-import` / `go-source` metadata.
+
+### Fixed
+
+- Stopped requiring `Content-Digest` on signed bodyless REST `GET` requests in `ucp`.
+- Aligned card credential opt-in, `422` error content, order fulfillment descriptions, order update validation, handler versions, CA trust bundle, AP2 enforcement, agent profile normalization, `2026-04-08` profile handler normalization, `json/v2` decoder state preservation, and Flower Shop conformance bridging.
+- Hardened release and CI scripts: workspace require rewriting in `mkproxy`, isolated `check-gorelease.sh` caches, `sync-version.sh` vanity-domain regexes, and pinned GitHub Actions versions in conformance/static workflows.
+
 ## [0.2.0] - 2026-12-28
 
 AP2 `v0.2` protocol parity, UCP `2026-08-25` capability expansion, new `connect` ConnectRPC/gRPC transport module, security hardening & benchmarks, Jujutsu (`jj`) release tooling, and PR-gated two-wave release automation.
