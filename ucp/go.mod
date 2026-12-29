@@ -3,7 +3,7 @@ module ucp.abcubed3.dev
 go 1.27
 
 require (
-	ap2.abcubed3.dev v0.4.0
+	ap2.abcubed3.dev v0.5.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 )
 
