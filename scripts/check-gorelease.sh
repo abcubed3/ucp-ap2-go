@@ -175,6 +175,7 @@ for mod in ap2 ucp otel connect; do
     rc=0
     (
       cd "$scratch_mod"
+      PATH="$(dirname "$GO_BIN"):$PATH" \
       GOWORK=off \
       GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" \
       GOSUMDB=off \
@@ -202,10 +203,11 @@ for mod in ap2 ucp otel connect; do
   rc=0
   (
     cd "$scratch_mod"
+    PATH="$(dirname "$GO_BIN"):$PATH" \
     GOWORK=off \
     GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" \
     GOSUMDB=off \
-    GOPROXY="${PROXY_URL}|file://${PRE_PROXY_DIR},direct" \
+    GOPROXY="file://${PRE_PROXY_DIR},${PROXY_URL},direct" \
       "$GORELEASE_BIN" -base="$base_ver" -version="$VERSION"
   ) >"$out_file" 2>&1 || rc=$?
 
