@@ -9,7 +9,7 @@ OpenTelemetry tracing and metrics adapter (`package ap2otel`) for `ap2.abcubed3.
 `ap2.abcubed3.dev/otel` is released in **lockstep semver** with `ap2` (tag prefix `otel/ap2/v0.x.y`):
 
 ```sh
-go get ap2.abcubed3.dev/otel@v0.3.0
+go get ap2.abcubed3.dev/otel@v0.4.0
 ```
 
 ## Zero-`otel/sdk` and Zero-`ucp` Guarantees
@@ -40,7 +40,7 @@ func wireAP2Observability(tp *sdktrace.TracerProvider, mp *sdkmetric.MeterProvid
 	ap2Obs := ap2otel.NewObserver(
 		ap2otel.WithTracerProvider(tp),
 		ap2otel.WithMeterProvider(mp),
-		ap2otel.WithInstrumentationVersion("0.3.0"),
+		ap2otel.WithInstrumentationVersion("0.4.0"),
 	)
 	return verify.ChainVerifyOptions{Observer: ap2Obs}
 }

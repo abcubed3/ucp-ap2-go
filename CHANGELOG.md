@@ -2,9 +2,35 @@
 
 All notable changes to this project will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`, `connect/v0.x.y`).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/ap2/v0.x.y`, `otel/ucp/v0.x.y`, `connect/v0.x.y`).
 
 ## [Unreleased]
+
+## [0.4.0] - 2026-12-29
+
+Vanity module path migration for `connect`, split of `otel` into protocol-scoped standalone vanity modules (`ap2.abcubed3.dev/otel` and `ucp.abcubed3.dev/otel`), Firebase Hosting vanity endpoints, and multi-module release/verification updates.
+
+### Breaking Changes & Migration Guide
+
+- **`connect`**:
+  - Migrated Go module import path from `github.com/abcubed3/ucp-ap2-go/connect` to `ucp.abcubed3.dev/connect` (tags remain `connect/v0.x.y`; Protobuf `go_package` updated to `ucp.abcubed3.dev/connect/gen/...`).
+  - **Migration**: Replace `github.com/abcubed3/ucp-ap2-go/connect` imports and `go.mod` requirements with `ucp.abcubed3.dev/connect`.
+- **`otel`**:
+  - Split `github.com/abcubed3/ucp-ap2-go/otel` into two standalone vanity modules:
+    - `ap2.abcubed3.dev/otel` (`./otel/ap2`, tag prefix `otel/ap2/v0.x.y`, `package ap2otel`) — depends only on `ap2.abcubed3.dev` and OpenTelemetry APIs (zero `ucp`, zero `mcp/go-sdk`, zero `otel/sdk`).
+    - `ucp.abcubed3.dev/otel` (`./otel/ucp`, tag prefix `otel/ucp/v0.x.y`, `package ucpotel`) — depends on `ap2.abcubed3.dev`, `ucp.abcubed3.dev`, and OpenTelemetry APIs (zero `otel/sdk`).
+  - **Migration**: Replace `github.com/abcubed3/ucp-ap2-go/otel/ap2otel` imports with `ap2.abcubed3.dev/otel` and `github.com/abcubed3/ucp-ap2-go/otel/ucpotel` imports with `ucp.abcubed3.dev/otel`.
+
+### Added
+
+- Firebase Hosting vanity HTML pages (`sites/ucp/_go/connect.html`, `sites/ucp/_go/otel.html`, `sites/ap2/_go/otel.html`) with explicit Go 1.25+ 4-field `go-import` subdir meta tags and rewrite rules in `sites/firebase.json`.
+- Separate `doc.go`, `README.md`, and `LICENSE` manifests for `otel/ap2` and `otel/ucp`.
+
+### Changed
+
+- Enforced zero-`ucp.abcubed3.dev` and zero-`github.com/modelcontextprotocol/go-sdk` isolation for `otel/ap2` in `scripts/verify-standalone.sh` and `scripts/release.sh`, and switched `doccheck` package grouping to module-scoped matching.
+- Updated `scripts/check-gorelease.sh` and `Taskfile.yml` for multi-segment tag sorting (`otel/ap2/v*`, `otel/ucp/v*`) and module-path migration handling.
+- Updated `scripts/sync-version.sh`, `.github/workflows/verify.yml`, `.github/workflows/release.yml`, `.github/workflows/conformance.yml`, `go.work`, `examples/`, and project docs for all five published vanity modules.
 
 ## [0.3.0] - 2026-12-28
 
