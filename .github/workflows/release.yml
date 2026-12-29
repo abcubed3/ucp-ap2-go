@@ -91,7 +91,7 @@ jobs:
           suffix=""
           [ "$TARGET" != "all" ] && suffix="-${TARGET}"
           branch="release/${RELEASE_VERSION}${suffix}"
-          ./scripts/release.sh prepare-pr --target "$TARGET" --branch "$branch" --push-branch "$RELEASE_VERSION"
+          go run ./tools/cmd/repo release prepare-pr --target "$TARGET" --branch "$branch" --push-branch "$RELEASE_VERSION"
 
           if gh pr list --state open --base main --head "$branch" --json number --jq '.[0].number' | grep -Eq '^[0-9]+$'; then
             echo "Release preparation PR already open for ${branch}."
@@ -157,4 +157,4 @@ jobs:
           if [ "$RESUME" = "true" ]; then
             flags+=(--resume)
           fi
-          ./scripts/release.sh publish "${flags[@]}" "$RELEASE_VERSION"
+          go run ./tools/cmd/repo release publish "${flags[@]}" "$RELEASE_VERSION"

@@ -18,13 +18,13 @@ Project-specific developer workflow for committing, verifying, versioning, taggi
 - **Always pass `--no-pager`** to every `jj` command (for example `jj --no-pager status`, `jj --no-pager diff`, `jj --no-pager git push`) so non-interactive sessions never hang on a pager.
 - **Default to the `main` bookmark** (not `master`) when updating or pushing the primary branch.
 - **Missing `.jj/`**: In repositories without `.jj/`, do **not** silently fall back to `git` — ask whether to colocate with `jj git init --colocate` or fall back to `git`.
-- **Colocated `.jj/` + `.git/` scripts**: [Taskfile.yml](../../../Taskfile.yml) uses `jj --no-pager` directly (including `task release:prepare COMMIT=true` and `task tag:add`). [scripts/release.sh](../../../scripts/release.sh) and helper scripts automatically use `jj --no-pager` whenever `.jj/` and `jj` are present (falling back to `git` only in non-`jj` CI runners such as GitHub Actions; override in `scripts/release.sh` with `VCS_BACKEND=jj|git`).
+- **Colocated `.jj/` + `.git/` tooling**: [Taskfile.yml](../../../Taskfile.yml) delegates to `go run ./tools/cmd/repo`, which automatically uses `jj --no-pager` whenever `.jj/` and `jj` are present (falling back to `git` only in non-`jj` CI runners such as GitHub Actions; override with `VCS_BACKEND=jj|git`).
 
 ## Sources of Truth & Hard Invariants
 
-- **Go toolchain version**: [go.work](../../../go.work) (`GO_VERSION` is read dynamically by [Taskfile.yml](../../../Taskfile.yml), [scripts/verify-standalone.sh](../../../scripts/verify-standalone.sh), [scripts/release.sh](../../../scripts/release.sh), [scripts/run-upstream-conformance.sh](../../../scripts/run-upstream-conformance.sh), and GitHub workflows via `go-version-file: go.work`).
-- **Module release version**: [VERSION](../../../VERSION) supplies the default `VERSION` for `task` commands, `scripts/verify-standalone.sh`, `scripts/release.sh`, and `.github/workflows/release.yml`. Override inline with `VERSION=v0.x.y`.
-- **3-wave grouped module topology** (single source of truth in [scripts/release.sh](../../../scripts/release.sh)):
+- **Go toolchain version**: [go.work](../../../go.work) (`GO_VERSION` is read dynamically by `tools/internal/repoctx`, [scripts/run-upstream-conformance.sh](../../../scripts/run-upstream-conformance.sh), and GitHub workflows via `go-version-file: go.work`).
+- **Module release version**: [VERSION](../../../VERSION) supplies the default `VERSION` for `task` commands, `go run ./tools/cmd/repo`, and `.github/workflows/release.yml`. Override inline with `VERSION=v0.x.y`.
+- **3-wave grouped module topology** (single source of truth in [tools/internal/release/release.go](../../../tools/internal/release/release.go)):
   - **Wave 1**: `ap2/v0.x.y` (`ap2.abcubed3.dev`) — stdlib-only; **zero** `require` and **zero** `replace` directives; never imports `ucp`, `otel`, or `connect`.
   - **Wave 2** (1 pin commit for `target=all`):
     - `ucp/v0.x.y` (`ucp.abcubed3.dev`) — requires `ap2` and `github.com/modelcontextprotocol/go-sdk` only; **zero** `replace` directives.
@@ -51,7 +51,7 @@ Write commit subjects using Conventional Commits so `task changelog:add` classif
 
 Reserved prefixes filtered out automatically by `task changelog:add`:
 
-- `chore(release): pin ...` and `chore(release): prepare ...` (created by `scripts/release.sh` and `task release:prepare`)
+- `chore(release): pin ...` and `chore(release): prepare ...` (created by `task release:publish` and `task release:prepare`)
 - Legacy per-module pin commits: `chore(ucp): pin ...`, `chore(ap2-otel): pin ...`, `chore(ucp-otel): pin ...`, `chore(otel): pin ...`, and `chore(connect): pin ...`
 
 ### Committing & Pushing with `jj`
@@ -79,10 +79,10 @@ Run before committing or opening a PR:
 (cd ucp && GOWORK=off go generate ./schema/... && test -z "$(jj --no-pager diff --summary -- schema)")
 
 # 2. Run workspace race tests
-go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/...
+go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...
 
 # 3. Verify standalone GOWORK=off builds, tests, and module/import invariants
-./scripts/verify-standalone.sh
+task check:standalone
 ```
 
 Or run all three together via `task release:verify`.
@@ -134,7 +134,7 @@ jj --no-pager git push --bookmark main
 
 Choose **one** of the two release paths (both run direct-push end-to-end by default and support opt-in PR-gated mode and `--resume`):
 
-- **Path A — Local end-to-end release (`scripts/release.sh publish --github-release`):**
+- **Path A — Local end-to-end release (`go run ./tools/cmd/repo release publish --github-release`):**
 
   ```sh
   task release:publish
@@ -165,7 +165,7 @@ jj --no-pager tag set <tag> -r @-
 jj --no-pager git push --tag <tag>
 ```
 
-> Use `task release:publish` or `task tag:release` rather than `task tag:add MOD=all` for Go module releases, because `scripts/release.sh` waits for `proxy.golang.org` indexing and pins upstream wave versions in `ucp/go.mod`, `otel/ap2/go.mod`, `otel/ucp/go.mod`, and `connect/go.mod` between waves (and pushes `main` *before* tagging).
+> Use `task release:publish` or `task tag:release` rather than `task tag:add MOD=all` for Go module releases, because `go run ./tools/cmd/repo release` waits for `proxy.golang.org` indexing and pins upstream wave versions in `ucp/go.mod`, `otel/ap2/go.mod`, `otel/ucp/go.mod`, and `connect/go.mod` between waves (and pushes `main` *before* tagging).
 
 ## Quick Command Reference
 
@@ -176,14 +176,14 @@ jj --no-pager git push --tag <tag>
 | `task version:set VERSION=v0.x.y` | Write an explicit semver to `./VERSION` and sync READMEs/examples |
 | `task version:sync [TARGET=all\|ap2\|ucp] [VERSION=v0.x.y]` | Sync READMEs and `examples/go.mod` for a module family |
 | `task changelog:add [FROM=<ref>] [DRY_RUN=true]` | Generate and prepend `CHANGELOG.md` section from commit history |
-| `task release:verify` | Run schema codegen drift check, `verify-standalone.sh`, and `-race` tests |
+| `task release:verify` | Run schema codegen drift check, standalone isolation, and `-race` tests |
 | `task release:prepare [TARGET=...] [BUMP=...] [COMMIT=true] [DRY_RUN=true]` | Bump/sync -> `changelog:add` -> verify -> optional `jj --no-pager commit` |
 | `task release:notes [TARGET=...] [WITH_MODULES=true]` | Extract `CHANGELOG.md` release notes (optional Published Go Modules table) |
 | `task tag:list` | List existing tags across `root`, `ap2`, `ucp`, `otel/ap2`, `otel/ucp`, and `connect` |
 | `task tag:add [MOD=...] [PUSH=true] [REV=<revset>]` | Create (and optionally push) tag(s) with `jj` |
-| `task tag:release [STAGE=...] [TARGET=...] [PR_MODE=true] [RESUME=true]` | Run 3-wave tagging (without GitHub Release) via [scripts/release.sh](../../../scripts/release.sh) |
+| `task tag:release [STAGE=...] [TARGET=...] [PR_MODE=true] [RESUME=true]` | Run 3-wave tagging (without GitHub Release) via `go run ./tools/cmd/repo` |
 | `task release:smoke [TARGET=all\|ap2\|ucp]` | Verify external `GOWORK=off` `go get` against `proxy.golang.org` |
-| `task release:github [TARGET=...] [DRAFT=true] [PRERELEASE=true]` | Create 1 umbrella GitHub Release via `scripts/release.sh` |
+| `task release:github [TARGET=...] [DRAFT=true] [PRERELEASE=true]` | Create 1 umbrella GitHub Release via `go run ./tools/cmd/repo` |
 | `task release:workflow [TARGET=...] [MODE=direct\|pr-gated\|prepare-pr] [RESUME=true]` | Dispatch [.github/workflows/release.yml](../../../.github/workflows/release.yml) via `gh` |
 | `task release:publish [TARGET=...] [PR_MODE=true] [RESUME=true] [DRAFT=true] [PRERELEASE=true]` | End-to-end 3-wave release (`preflight` -> waves 1–3 -> `smoke` -> umbrella GitHub Release) |
 

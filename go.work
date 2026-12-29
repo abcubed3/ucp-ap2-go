@@ -6,5 +6,6 @@ use (
 	./examples
 	./otel/ap2
 	./otel/ucp
+	./tools
 	./ucp
 )

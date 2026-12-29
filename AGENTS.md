@@ -16,9 +16,10 @@ The repository uses a single **Go `1.27+`** `go.work` workspace at the repo root
 | `./otel/ucp` | `otel/ucp/v0.x.y` (`ucp.abcubed3.dev/otel`, lockstep with `ucp`) | `ap2.abcubed3.dev`, `ucp.abcubed3.dev`, and `go.opentelemetry.io/otel` **API packages only** | Zero `replace`; must **never** depend on or import `go.opentelemetry.io/otel/sdk` (put real SDK exporter tests in `examples/otel_sdk_test.go`). |
 | `./connect` | `connect/v0.x.y` (`ucp.abcubed3.dev/connect`, lockstep with `ucp`) | `ap2.abcubed3.dev`, `ucp.abcubed3.dev`, `connectrpc.com/connect`, and `google.golang.org/protobuf` | Zero `replace`; must **never** depend on or import `go.opentelemetry.io/otel/sdk`. |
 | `./examples` | Unpublished / untagged | Workspace modules + `go.opentelemetry.io/otel/sdk` | Only module allowed to contain local `replace` directives or `otel/sdk`. |
+| `./tools` | Unpublished / untagged | **None (stdlib-only)** | Zero `require`, zero `replace`; consolidates repo checks, versioning, changelog, tagging, and 3-wave release CLI (`go run ./tools/cmd/repo`). |
 
 ### Sources of Truth
-- **Go version**: `go.work` (`1.27`), read dynamically by `Taskfile.yml`, `scripts/*`, and GitHub workflows (`go-version-file: go.work`).
+- **Go version**: `go.work` (`1.27`), read dynamically by `tools/internal/repoctx`, `scripts/run-upstream-conformance.sh`, and GitHub workflows (`go-version-file: go.work`).
 - **Release semver**: `./VERSION`.
 - **Pinned specs**: AP2 `v0.2` (`ap2/spec/lock.json`), UCP `2026-08-25` (`ucp/spec/2026-08-25/lock.json`), upstream conformance repos (`conformance/upstream-lock.json`).
 - **Gitignored local docs**: `docs/internal/` is gitignored; do not commit files under it.
@@ -101,12 +102,12 @@ task release:verify
 
 # Or individually:
 (cd ucp && GOWORK=off go generate ./schema/... && test -z "$(jj --no-pager diff --summary -- schema)")
-go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/...
-./scripts/verify-standalone.sh
+go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...
+go run ./tools/cmd/repo check standalone
 
 # 2. Per-module lint (.golangci.yml v2: standard + errorlint, gocritic, revive, gosec) & vuln scan
 ROOT="$PWD"
-for mod in ./ap2 ./ucp ./otel/ap2 ./otel/ucp ./connect ./examples; do
+for mod in ./ap2 ./ucp ./otel/ap2 ./otel/ucp ./connect ./examples ./tools; do
   (cd "$ROOT/$mod" && golangci-lint run -c "$ROOT/.golangci.yml" ./... && govulncheck ./...)
 done
 ```
@@ -127,7 +128,7 @@ done
 ### Conformance & Live Integration Tests
 - **Offline golden vectors** run automatically during `go test` (`ap2/conformance_vectors_test.go`, `ucp/conformance_vectors_test.go`).
 - **Upstream bidirectional Docker conformance**: `./scripts/run-upstream-conformance.sh` (set `SKIP_DOCKER_CONFORMANCE=1` locally only when Docker is intentionally unavailable; CI leaves it unset).
-- **Upstream drift check**: `./scripts/check-upstream-drift.sh` inspects all six targets in `conformance/upstream-lock.json` against upstream GitHub releases and branches (supports `--format json`, `--json-out`, `--markdown-out`, `--fail-on-drift`, and `GITHUB_TOKEN` to avoid unauthenticated API rate limits).
+- **Upstream drift check**: `task check:drift` (or `go run ./tools/cmd/repo check drift`) inspects all six targets in `conformance/upstream-lock.json` against upstream GitHub releases and branches (supports `--format json`, `--json-out`, `--markdown-out`, `--fail-on-drift`, and `GITHUB_TOKEN` to avoid unauthenticated API rate limits).
 - **Live integration tests** (`ucp/ucpcheck/live_integration_test.go`) are gated by `//go:build integration` and env vars (`UCP_SMOKE_URL`, `UCP_LIVE_PROXY_UPSTREAM`, `UCP_LIVE_ALLOW_LOOPBACK`).
 
 ---
@@ -135,7 +136,7 @@ done
 ## 7. Version Control (Jujutsu / `jj`), Commits & Releases
 
 - **Always use Jujutsu (`jj`) instead of raw `git`** for all version control operations (`status`, `diff`, `log`, `commit`/`describe`/`new`, `bookmark`, `rebase`, `tag`, `git fetch`, `git push`), always passing `--no-pager` (e.g., `jj --no-pager status`, `jj --no-pager diff`, `jj --no-pager git push --bookmark main`). Default to the `main` bookmark (never `master`). In a clone without `.jj/`, do not silently fall back to `git` — ask whether to colocate with `jj git init --colocate`.
-- **Colocated `.jj/` + `.git/` scripts**: `Taskfile.yml` uses `jj --no-pager` directly (including `task release:prepare COMMIT=true`, which commits via `jj --no-pager commit`), and `scripts/release.sh` / helper scripts automatically use `jj --no-pager` in `.jj/` workspaces (falling back to `git` only in non-`jj` CI runners such as GitHub Actions; override in `scripts/release.sh` with `VCS_BACKEND=jj|git`).
+- **Colocated `.jj/` + `.git/` tooling**: `Taskfile.yml` delegates to `go run ./tools/cmd/repo`, which automatically uses `jj --no-pager` in `.jj/` workspaces (falling back to `git` only in non-`jj` CI runners such as GitHub Actions; override with `VCS_BACKEND=jj|git`).
 - Use **Conventional Commits** (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `ci:`, `chore:`) so `task changelog:add` sorts entries into `Added` / `Fixed` / `Changed` accurately.
 - **Never** delete, overwrite, or force-push published `ap2/v*`, `ucp/v*`, `otel/v*`, `otel/ap2/v*`, `otel/ucp/v*`, or `connect/v*` tags (`sum.golang.org` caches immutable checksums). Fix regressions with a forward patch release and `retract` directives in `go.mod`.
 - For full versioning, changelog generation, three-wave grouped tagging (`ap2` -> `ucp` + `otel/ap2` -> `otel/ucp` + `connect` -> umbrella `v0.x.y` GitHub Release), optional targeted (`--target ap2|ucp`) or PR-gated (`--pr-mode`) releases, and proxy smoke testing, follow the workspace skill `.agents/skills/ucp-ap2-go-release/SKILL.md`.

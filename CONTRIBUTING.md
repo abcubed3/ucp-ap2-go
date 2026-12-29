@@ -33,16 +33,17 @@ The repository root contains a `go.work` workspace (and no root `go.mod`) spanni
 * `./otel/ucp` — published (`otel/ucp/v0.x.y`, `ucp.abcubed3.dev/otel`, lockstep with `ucp`), requires `ap2`, `ucp`, and OpenTelemetry APIs only (**must never** depend on `go.opentelemetry.io/otel/sdk`; zero `replace` directives).
 * `./connect` — published (`connect/v0.x.y`, `ucp.abcubed3.dev/connect`, lockstep with `ucp`), requires `ap2`, `ucp`, `connectrpc.com/connect`, and `google.golang.org/protobuf` (**must never** depend on `go.opentelemetry.io/otel/sdk`; zero `replace` directives).
 * `./examples` — unpublished/untagged demo binaries and `otel/sdk` integration tests.
+* `./tools` — unpublished/untagged stdlib-only Go CLI (`go run ./tools/cmd/repo`) powering `Taskfile.yml` and CI checks, versioning, changelog, tagging, and 3-wave releases.
 
 Because there is no root `go.mod`, run workspace commands with explicit module package paths from the repository root (or inside each module directory):
 
 ```sh
 # Run race-enabled tests across the whole workspace
-go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/...
+go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...
 
 # Run linters and vulnerability scans per module
 ROOT="$PWD"
-for mod in ./ap2 ./ucp ./otel/ap2 ./otel/ucp ./connect ./examples; do
+for mod in ./ap2 ./ucp ./otel/ap2 ./otel/ucp ./connect ./examples ./tools; do
   (cd "$ROOT/$mod" && golangci-lint run -c "$ROOT/.golangci.yml" ./... && govulncheck ./...)
 done
 ```
@@ -66,15 +67,17 @@ Do not hand-edit `*_gen.go` files; update `ucpgen` or the schema snapshots and r
 
 ---
 
-## Standalone Module Isolation (`./scripts/verify-standalone.sh`)
+## Standalone Module Isolation (`task check:standalone`)
 
-External adopters install `ap2`, `ucp`, and `otel` with `GOWORK=off`, where Go ignores any local workspace or `replace` rules. Before opening a pull request, verify standalone builds and dependency invariants:
+External adopters install `ap2`, `ucp`, `otel/ap2`, `otel/ucp`, and `connect` with `GOWORK=off`, where Go ignores any local workspace or `replace` rules. Before opening a pull request, verify standalone builds and dependency invariants:
 
 ```sh
-./scripts/verify-standalone.sh
+task check:standalone
+# or directly:
+go run ./tools/cmd/repo check standalone
 ```
 
-This script reads the Go version from `go.work` and module version from `./VERSION` (or `ucp/go.mod`), packages local `./ap2`, `./ucp`, `./otel/ap2`, `./otel/ucp`, and `./connect` trees into an ephemeral `GOPROXY=file://...` directory, runs `CGO_ENABLED=0 GOWORK=off GOSUMDB=off go test -mod=mod ./...` in isolated scratch copies outside `go.work`, and asserts:
+This command reads the Go version from `go.work` and module version from `./VERSION` (or `ucp/go.mod`), packages local `./ap2`, `./ucp`, `./otel/ap2`, `./otel/ucp`, and `./connect` trees into an ephemeral `GOPROXY=file://...` directory, runs `CGO_ENABLED=0 GOWORK=off GOSUMDB=off go test -mod=mod ./...` in isolated scratch copies outside `go.work`, and asserts:
 1. `ap2/go.mod` has **zero** `require` directives and `ap2` packages never import `ucp`, `otel`, or `connect`.
 2. `ucp/go.mod` directly requires only `ap2` and `github.com/modelcontextprotocol/go-sdk`.
 3. `otel/ap2/go.mod` contains **zero** `ucp`, `github.com/modelcontextprotocol/go-sdk`, or `go.opentelemetry.io/otel/sdk` dependencies or imports.
@@ -130,7 +133,7 @@ When updating schemas or conformance vectors:
 
 ## Versioning, Tagging & Releasing (`Taskfile.yml`)
 
-`./VERSION` supplies the default version for [Taskfile.yml](Taskfile.yml), [scripts/verify-standalone.sh](scripts/verify-standalone.sh), [scripts/release.sh](scripts/release.sh), and [.github/workflows/release.yml](.github/workflows/release.yml). Any `task` command can override it inline with `VERSION=v0.x.y`. All release commands support `TARGET=all|ap2|ucp` (default `all`).
+`./VERSION` supplies the default version for [Taskfile.yml](Taskfile.yml), `go run ./tools/cmd/repo`, and [.github/workflows/release.yml](.github/workflows/release.yml). Any `task` command can override it inline with `VERSION=v0.x.y`. All release commands support `TARGET=all|ap2|ucp` (default `all`).
 
 | Task | Purpose |
 | --- | --- |
@@ -142,14 +145,14 @@ When updating schemas or conformance vectors:
 | `task release:prepare [TARGET=...] [BUMP=patch\|minor\|major] [COMMIT=true]` | Bump/sync, update [CHANGELOG.md](CHANGELOG.md), verify, and optionally commit |
 | `task tag:list` | List existing tags across `root`, `ap2`, `ucp`, `otel/ap2`, `otel/ucp`, and `connect` |
 | `task tag:add [MOD=root\|ap2\|ucp\|otel/ap2\|otel/ucp\|connect\|all] [PUSH=true]` | Create (and optionally push) tag(s) with `jj` |
-| `task release:verify` | Run schema codegen drift check, `verify-standalone.sh`, and `-race` tests |
+| `task release:verify` | Run schema codegen drift check, standalone isolation, and `-race` tests |
 | `task release:publish [TARGET=...] [PR_MODE=true] [RESUME=true]` | Run 3-wave grouped release, proxy smoke test, and 1 umbrella GitHub Release |
 | `task release:workflow [TARGET=...] [MODE=direct\|pr-gated\|prepare-pr] [RESUME=true]` | Dispatch [.github/workflows/release.yml](.github/workflows/release.yml) via `gh` |
 | `task release:github [TARGET=...]` | Create 1 umbrella GitHub Release from [CHANGELOG.md](CHANGELOG.md) for existing remote tags |
 
 ### Release Order & Retractions
 
-1. **3-wave grouped tag order:** [scripts/release.sh](scripts/release.sh) publishes:
+1. **3-wave grouped tag order:** `go run ./tools/cmd/repo release publish` publishes:
    * **Wave 1:** `ap2/v0.x.y` -> wait for `proxy.golang.org` indexing.
    * **Wave 2:** pin `ap2` in `ucp` and `otel/ap2` in **1 commit**, push `main` first, tag `ucp/v0.x.y` and `otel/ap2/v0.x.y` -> wait for indexing.
    * **Wave 3:** pin `ap2` + `ucp` in `otel/ucp` and `connect` in **1 commit**, push `main` first, tag `otel/ucp/v0.x.y`, `connect/v0.x.y`, and the umbrella root tag `v0.x.y` (for `target=all`) -> wait for indexing -> create 1 umbrella GitHub Release.

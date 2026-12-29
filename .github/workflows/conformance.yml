@@ -18,7 +18,7 @@ on:
       - "ucp/testdata/**"
       - "conformance/**"
       - "scripts/run-upstream-conformance.sh"
-      - "scripts/check-ucp-schema.sh"
+      - "tools/**"
       - ".github/workflows/conformance.yml"
   push:
     tags:
@@ -79,7 +79,7 @@ jobs:
       - name: Resolve ucp-schema version from upstream lockfile
         id: ucp_schema
         run: |
-          version="$(python3 -c 'import json; print(json.load(open("conformance/upstream-lock.json"))["targets"]["ucp_schema"]["spec_version"].strip())')"
+          version="$(go run ./tools/cmd/repo check ucp-schema --print-version)"
           if [ -z "$version" ]; then
             echo "ERROR: targets.ucp_schema.spec_version is missing in conformance/upstream-lock.json" >&2
             exit 1
@@ -99,7 +99,7 @@ jobs:
         env:
           INSTALL_UCP_SCHEMA: "1"
           UCP_SCHEMA_VERSION: ${{ steps.ucp_schema.outputs.version }}
-        run: ./scripts/check-ucp-schema.sh
+        run: go run ./tools/cmd/repo check ucp-schema
 
   upstream-drift:
     name: Upstream Lockfile Drift Check
@@ -111,7 +111,12 @@ jobs:
       issues: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
 
       - name: Check upstream repositories for drift
         id: drift_check
@@ -119,7 +124,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ./scripts/check-upstream-drift.sh \
+          go run ./tools/cmd/repo check drift \
             --json-out /tmp/upstream-drift.json \
             --markdown-out /tmp/upstream-drift.md
 

@@ -3,595 +3,119 @@ version: '3'
 vars:
   REMOTE: '{{.REMOTE | default "origin"}}'
   GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC | default "https://proxy.golang.org"}}'
-  MODULES: 'ap2 ucp otel/ap2 otel/ucp connect'
-  GO_VERSION:
-    sh: "awk '/^go[[:space:]]+/ { print $2; exit }' go.work"
-  VERSION:
-    sh: '[ -f VERSION ] && tr -d "[:space:]" < VERSION || true'
+  VERSION: '{{.VERSION | default ""}}'
+  TARGET: '{{.TARGET | default "all"}}'
 
 tasks:
   default:
-    desc: List available versioning, tagging, and release tasks
+    desc: List available repository tasks
     silent: true
     cmds:
       - task --list
 
-  _validate:version:
-    internal: true
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or run "task version:set VERSION=v0.x.y").'
-    env:
-      VERSION: '{{.VERSION}}'
-    cmds:
-      - |
-        if ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid VERSION '$VERSION' (expected semver with leading 'v', e.g. v0.5.0)" >&2
-          exit 2
-        fi
+  # --- Versioning & Changelog ---
 
   version:show:
-    desc: Show current version from VERSION file, CHANGELOG.md, and latest tags
-    silent: true
-    env:
-      MODULES: '{{.MODULES}}'
+    desc: Show ./VERSION, latest CHANGELOG.md section, and latest tags
     cmds:
-      - |
-        set -euo pipefail
-        sort_tags_desc() {
-          awk '
-            NF {
-              tag = $0
-              ver = tag
-              sub(/^.*\//, "", ver)
-              sub(/^v/, "", ver)
-              pre = ""
-              if (index(ver, "-") > 0) {
-                pre = substr(ver, index(ver, "-") + 1)
-                ver = substr(ver, 1, index(ver, "-") - 1)
-                is_final = 0
-              } else {
-                is_final = 1
-              }
-              split(ver, p, ".")
-              printf "%010d.%010d.%010d.%d.%s\t%s\n", p[1] + 0, p[2] + 0, p[3] + 0, is_final, pre, tag
-            }
-          ' | LC_ALL=C sort -r | cut -f2-
-        }
-
-        file_ver=""
-        if [ -f VERSION ]; then
-          file_ver="$(tr -d '[:space:]' < VERSION)"
-        fi
-        printf '%-16s %s\n' "VERSION file:" "${file_ver:-(not set)}"
-
-        changelog_ver=""
-        if [ -f CHANGELOG.md ]; then
-          changelog_ver="$(awk '
-            /^## \[/ {
-              line = $0
-              sub(/^## \[/, "", line)
-              sub(/\].*/, "", line)
-              if (line != "" && line != "Unreleased") {
-                print "v" line
-                exit 0
-              }
-            }
-          ' CHANGELOG.md)"
-        fi
-        printf '%-16s %s\n' "CHANGELOG.md:" "${changelog_ver:-(none)}"
-
-        echo "Latest tags:"
-        root_latest="$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' 'glob:v*' 2>/dev/null | sort_tags_desc | head -n 1 || true)"
-        printf '  %-10s %s\n' "root:" "${root_latest:-(none)}"
-        for mod in $MODULES; do
-          latest="$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "glob:${mod}/v*" 2>/dev/null | sort_tags_desc | head -n 1 || true)"
-          printf '  %-10s %s\n' "${mod}:" "${latest:-(none)}"
-        done
+      - go run ./tools/cmd/repo version show
 
   version:sync:
-    desc: 'Sync READMEs and examples/go.mod to VERSION (TARGET=all|ap2|ucp, VERSION=v0.5.0)'
-    vars:
-      TARGET: '{{.TARGET | default "all"}}'
-    env:
-      VERSION: '{{.VERSION}}'
-      TARGET: '{{.TARGET}}'
+    desc: 'Sync READMEs and examples/go.mod to VERSION (TARGET=all|ap2|ucp)'
     cmds:
-      - task: _validate:version
-        vars:
-          VERSION: '{{.VERSION}}'
-      - ./scripts/sync-version.sh --target "$TARGET" "$VERSION"
+      - go run ./tools/cmd/repo version sync --target "{{.TARGET}}" {{.VERSION}}
 
   version:set:
-    desc: 'Write semver VERSION to ./VERSION and sync READMEs/examples (usage: task version:set VERSION=v0.5.0)'
-    env:
-      VERSION: '{{.VERSION}}'
+    desc: 'Write semver to ./VERSION and sync all READMEs/examples (VERSION=v0.5.0)'
     cmds:
-      - task: _validate:version
-        vars:
-          VERSION: '{{.VERSION}}'
-      - |
-        printf '%s\n' "$VERSION" > VERSION
-        ./scripts/sync-version.sh "$VERSION"
-        echo "Set VERSION to ${VERSION}"
+      - go run ./tools/cmd/repo version set {{.VERSION}}
 
   version:bump:
-    desc: Bump semver in ./VERSION (BUMP=patch|minor|major, DRY_RUN=true to preview)
+    desc: 'Bump semver in ./VERSION (BUMP=patch|minor|major, DRY_RUN=true)'
     vars:
       BUMP: '{{.BUMP | default "patch"}}'
       DRY_RUN: '{{.DRY_RUN | default "false"}}'
-    env:
-      BUMP: '{{.BUMP}}'
-      DRY_RUN: '{{.DRY_RUN}}'
-      MODULES: '{{.MODULES}}'
     cmds:
-      - |
-        set -euo pipefail
-        case "$BUMP" in
-          patch|minor|major) ;;
-          *) echo "ERROR: invalid BUMP '$BUMP' (expected patch, minor, or major)" >&2; exit 2 ;;
-        esac
-        if [ "$DRY_RUN" != "true" ] && [ "$DRY_RUN" != "false" ]; then
-          echo "ERROR: invalid DRY_RUN '$DRY_RUN' (expected true or false)" >&2
-          exit 2
-        fi
+      - go run ./tools/cmd/repo version bump --bump "{{.BUMP}}"{{if eq .DRY_RUN "true"}} --dry-run{{end}}
 
-        current=""
-        if [ -f VERSION ]; then
-          current="$(tr -d '[:space:]' < VERSION)"
-        fi
-        if [ -z "$current" ]; then
-          current="$(
-            {
-              jj --no-pager tag list -T 'if(!remote, name ++ "\n")' 'glob:v*' 2>/dev/null || true
-              for mod in $MODULES; do
-                jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "glob:${mod}/v*" 2>/dev/null | sed "s|^${mod}/||" || true
-              done
-            } | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' | awk '
-              function cmp(a, b,    pa, pb, sa, sb, i) {
-                sa = a; sub(/^v/, "", sa); sub(/-.*/, "", sa); split(sa, pa, ".")
-                sb = b; sub(/^v/, "", sb); sub(/-.*/, "", sb); split(sb, pb, ".")
-                for (i = 1; i <= 3; i++) {
-                  if ((pa[i] + 0) > (pb[i] + 0)) return 1
-                  if ((pa[i] + 0) < (pb[i] + 0)) return -1
-                }
-                if (a !~ /-/ && b ~ /-/) return 1
-                if (a ~ /-/ && b !~ /-/) return -1
-                return 0
-              }
-              NR == 1 { best = $0; next }
-              { if (cmp($0, best) > 0) best = $0 }
-              END { if (best != "") print best }
-            ' || true
-          )"
-        fi
-        current="${current:-v0.0.0}"
+  changelog:add:
+    desc: 'Generate and prepend CHANGELOG.md section for VERSION (FROM=<ref>, DRY_RUN=true)'
+    vars:
+      FROM: '{{.FROM | default ""}}'
+      DRY_RUN: '{{.DRY_RUN | default "false"}}'
+    cmds:
+      - go run ./tools/cmd/repo changelog add{{if .FROM}} --from "{{.FROM}}"{{end}}{{if eq .DRY_RUN "true"}} --dry-run{{end}} {{.VERSION}}
 
-        if ! printf '%s\n' "$current" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-          echo "ERROR: invalid current version '$current' (expected semver with leading 'v')" >&2
-          exit 2
-        fi
+  # --- Verification & Conformance Checks ---
 
-        core="${current#v}"
-        core="${core%%-*}"
-        IFS=. read -r major minor patch <<EOF
-        $core
-        EOF
+  check:changelog:
+    desc: Validate CHANGELOG.md structure, ISO dates, VERSION coverage, and docs links
+    cmds:
+      - go run ./tools/cmd/repo check changelog {{.VERSION}}
 
-        case "$BUMP" in
-          patch) next="v${major}.${minor}.$((patch + 1))" ;;
-          minor) next="v${major}.$((minor + 1)).0" ;;
-          major) next="v$((major + 1)).0.0" ;;
-        esac
+  check:docs:
+    desc: 'Check README/examples alignment and GoDoc links (TARGET=all|ap2|ucp)'
+    cmds:
+      - go run ./tools/cmd/repo check standalone --target "{{.TARGET}}" --check-docs
 
-        echo "Version bump (${BUMP}): ${current} -> ${next}"
-        if [ "$DRY_RUN" = "true" ]; then
-          echo "(dry run; VERSION file not modified)"
-        else
-          printf '%s\n' "$next" > VERSION
-          ./scripts/sync-version.sh "$next"
-        fi
+  check:standalone:
+    desc: 'Verify standalone GOWORK=off isolation, hygiene, and tests (TARGET=all|ap2|ucp)'
+    cmds:
+      - go run ./tools/cmd/repo check standalone --target "{{.TARGET}}"{{if .VERSION}} --version "{{.VERSION}}"{{end}}
+
+  check:gorelease:
+    desc: 'Run gorelease API compatibility checks (TARGET=all|ap2|ucp)'
+    cmds:
+      - go run ./tools/cmd/repo check gorelease --target "{{.TARGET}}" {{.VERSION}}
+
+  check:ucp-schema:
+    desc: Lint UCP schemas, validate golden vectors, and run Go schema tests
+    cmds:
+      - go run ./tools/cmd/repo check ucp-schema
+
+  check:drift:
+    desc: Check conformance/upstream-lock.json against upstream GitHub refs
+    cmds:
+      - go run ./tools/cmd/repo check drift
+
+  check:conformance:
+    desc: Run containerized 4-target upstream UCP/AP2 conformance suite
+    cmds:
+      - ./scripts/run-upstream-conformance.sh
+
+  # --- Tagging ---
 
   tag:list:
     desc: List existing tags across root, ap2, ucp, otel/ap2, otel/ucp, and connect
-    silent: true
-    env:
-      MODULES: '{{.MODULES}}'
     cmds:
-      - |
-        set -euo pipefail
-        sort_tags_desc() {
-          awk '
-            NF {
-              tag = $0
-              ver = tag
-              sub(/^.*\//, "", ver)
-              sub(/^v/, "", ver)
-              pre = ""
-              if (index(ver, "-") > 0) {
-                pre = substr(ver, index(ver, "-") + 1)
-                ver = substr(ver, 1, index(ver, "-") - 1)
-                is_final = 0
-              } else {
-                is_final = 1
-              }
-              split(ver, p, ".")
-              printf "%010d.%010d.%010d.%d.%s\t%s\n", p[1] + 0, p[2] + 0, p[3] + 0, is_final, pre, tag
-            }
-          ' | LC_ALL=C sort -r | cut -f2-
-        }
-        for mod in root $MODULES; do
-          pattern="${mod}/v*"
-          [ "$mod" = "root" ] && pattern="v*"
-          tags="$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "glob:${pattern}" 2>/dev/null | sort_tags_desc || true)"
-          if [ -n "$tags" ]; then
-            printf '%s\n' "$tags"
-          fi
-        done
+      - go run ./tools/cmd/repo tag list
 
   tag:add:
-    desc: Create tag(s) with jj (MOD=root|ap2|ucp|otel/ap2|otel/ucp|connect|all, PUSH=true to push, REV=<revset>)
+    desc: 'Create tag(s) (MOD=root|ap2|ucp|otel/ap2|otel/ucp|connect|all, PUSH=true, REV=<revset>)'
     vars:
       MOD: '{{.MOD | default "root"}}'
       PUSH: '{{.PUSH | default "false"}}'
       REV: '{{.REV | default ""}}'
     env:
-      VERSION: '{{.VERSION}}'
-      MOD: '{{.MOD}}'
-      PUSH: '{{.PUSH}}'
-      REV: '{{.REV}}'
-      REMOTE: '{{.REMOTE}}'
+      RELEASE_REMOTE: '{{.REMOTE}}'
     cmds:
-      - task: _validate:version
-        vars:
-          VERSION: '{{.VERSION}}'
-      - |
-        set -euo pipefail
-        if [ "$PUSH" != "true" ] && [ "$PUSH" != "false" ]; then
-          echo "ERROR: invalid PUSH '$PUSH' (expected true or false)" >&2
-          exit 2
-        fi
-
-        case "$MOD" in
-          root) tags="$VERSION" ;;
-          ap2|ucp|otel/ap2|otel/ucp|connect) tags="${MOD}/${VERSION}" ;;
-          all)
-            tags="ap2/${VERSION} ucp/${VERSION} otel/ap2/${VERSION} otel/ucp/${VERSION} connect/${VERSION}"
-            echo "Note: for published Go module releases, prefer 'task release:publish' (or 'task tag:release') so wave2 and wave3 pin upstream versions in go.mod."
-            ;;
-          *)
-            echo "ERROR: invalid MOD '$MOD' (expected root, ap2, ucp, otel/ap2, otel/ucp, connect, or all)" >&2
-            exit 2
-            ;;
-        esac
-
-        target_rev="$REV"
-        if [ -z "$target_rev" ]; then
-          if [ "$(jj --no-pager log --no-graph -r '@' -T 'if(empty && description == "", "empty")')" = "empty" ]; then
-            target_rev="@-"
-          else
-            target_rev="@"
-          fi
-        fi
-
-        for tag in $tags; do
-          if [ -n "$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "exact:${tag}" 2>/dev/null)" ]; then
-            echo "ERROR: local tag ${tag} already exists (never overwrite published Go module tags)." >&2
-            exit 1
-          fi
-          if [ "$PUSH" = "true" ]; then
-            if ! jj --no-pager git fetch --remote "exact:${REMOTE}" --tag "exact:${tag}"; then
-              echo "ERROR: failed to query remote '${REMOTE}' for ${tag}." >&2
-              exit 1
-            fi
-            if [ -n "$(jj --no-pager tag list --remote "exact:${REMOTE}" -T "if(remote == \"${REMOTE}\", name ++ \"\\n\")" "exact:${tag}" 2>/dev/null)" ]; then
-              echo "ERROR: remote tag ${tag} already exists on ${REMOTE}." >&2
-              exit 1
-            fi
-          fi
-        done
-
-        push_args=()
-        for tag in $tags; do
-          jj --no-pager tag set "$tag" -r "$target_rev"
-          echo "Created tag ${tag} at ${target_rev}"
-          push_args+=(--tag "exact:${tag}")
-          if [ "$PUSH" = "true" ]; then
-            jj --no-pager git push --remote "exact:${REMOTE}" --tag "exact:${tag}"
-          fi
-        done
-        if [ "$PUSH" != "true" ]; then
-          echo "Push when ready with: jj --no-pager git push --remote ${REMOTE} ${push_args[*]}"
-        fi
+      - go run ./tools/cmd/repo tag add --mod "{{.MOD}}"{{if .REV}} --rev "{{.REV}}"{{end}}{{if eq .PUSH "true"}} --push{{end}} {{.VERSION}}
 
   tag:release:
     aliases: ['tag:all']
-    desc: Run 3-wave tagging via scripts/release.sh (STAGE=publish|wave1|wave2|wave3|preflight, TARGET=all|ap2|ucp, PR_MODE=true, RESUME=true)
+    desc: 'Run 3-wave tagging without GitHub Release (STAGE=publish|wave1|wave2|wave3|preflight, TARGET=all|ap2|ucp, PR_MODE=true, RESUME=true)'
     vars:
       STAGE: '{{.STAGE | default "publish"}}'
-      TARGET: '{{.TARGET | default "all"}}'
       PR_MODE: '{{.PR_MODE | default "false"}}'
       RESUME: '{{.RESUME | default "false"}}'
     env:
-      STAGE: '{{.STAGE}}'
-      TARGET: '{{.TARGET}}'
-      PR_MODE: '{{.PR_MODE}}'
-      RESUME: '{{.RESUME}}'
-      VERSION: '{{.VERSION}}'
       RELEASE_REMOTE: '{{.REMOTE}}'
       GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
-    prompt: 'Run release stage {{.STAGE}} (target={{.TARGET}}) for {{.VERSION}} against {{.REMOTE}}?'
+    prompt: 'Run release stage {{.STAGE}} (target={{.TARGET}}) against {{.REMOTE}}?'
     cmds:
-      - task: _validate:version
-        vars:
-          VERSION: '{{.VERSION}}'
-      - |
-        set -euo pipefail
-        flags=(--target "$TARGET")
-        [ "$STAGE" = "publish" ] && flags+=(--skip-smoke)
-        [ "$PR_MODE" = "true" ] && flags+=(--pr-mode)
-        [ "$RESUME" = "true" ] && flags+=(--resume)
-        ./scripts/release.sh "$STAGE" "${flags[@]}" "$VERSION"
+      - go run ./tools/cmd/repo release {{.STAGE}} --target "{{.TARGET}}"{{if eq .STAGE "publish"}} --skip-smoke{{end}}{{if eq .PR_MODE "true"}} --pr-mode{{end}}{{if eq .RESUME "true"}} --resume{{end}} {{.VERSION}}
 
-  changelog:add:
-    desc: Generate and prepend a CHANGELOG.md section for VERSION from jj commits (DRY_RUN=true to preview)
-    vars:
-      DRY_RUN: '{{.DRY_RUN | default "false"}}'
-      FROM: '{{.FROM | default ""}}'
-    env:
-      VERSION: '{{.VERSION}}'
-      DRY_RUN: '{{.DRY_RUN}}'
-      FROM: '{{.FROM}}'
-    cmds:
-      - task: _validate:version
-        vars:
-          VERSION: '{{.VERSION}}'
-      - |
-        set -euo pipefail
-        if [ "$DRY_RUN" != "true" ] && [ "$DRY_RUN" != "false" ]; then
-          echo "ERROR: invalid DRY_RUN '$DRY_RUN' (expected true or false)" >&2
-          exit 2
-        fi
-
-        ver_no_v="${VERSION#v}"
-        if [ -f CHANGELOG.md ] && awk -v ver="$ver_no_v" '
-          BEGIN { target = "## [" ver "]"; found = 0 }
-          {
-            if (index($0, target) == 1 && (length($0) == length(target) || substr($0, length(target) + 1, 1) ~ /[ \t]/)) {
-              found = 1
-              exit 0
-            }
-          }
-          END { if (!found) exit 1 }
-        ' CHANGELOG.md; then
-          echo "CHANGELOG.md already contains section '## [${ver_no_v}]'; skipping."
-          exit 0
-        fi
-
-        work_dir="$(mktemp -d)"
-        trap 'rm -rf "$work_dir"' EXIT
-
-        if [ "$(jj --no-pager log --no-graph -r '@' -T 'if(empty && description == "", "empty")')" = "empty" ]; then
-          head_rev="@-"
-        else
-          head_rev="@"
-        fi
-
-        if [ -n "$FROM" ]; then
-          if jj --no-pager log --no-graph -r "\"${FROM}\"" -T 'commit_id' >/dev/null 2>&1; then
-            range="\"${FROM}\"..${head_rev}"
-          else
-            range="(${FROM})..${head_rev}"
-          fi
-        else
-          range="(heads(::${head_rev} & tags()))..${head_rev}"
-        fi
-
-        added_file="$work_dir/added"
-        changed_file="$work_dir/changed"
-        fixed_file="$work_dir/fixed"
-        : > "$added_file"
-        : > "$changed_file"
-        : > "$fixed_file"
-
-        jj --no-pager log --no-graph -r "(${range}) & ~merges() & ~root()" -T 'if(description.first_line() != "", description.first_line() ++ " (" ++ commit_id.short(7) ++ ")\n")' | while IFS= read -r msg || [ -n "$msg" ]; do
-          [ -z "$msg" ] && continue
-          if printf '%s\n' "$msg" | grep -Eq '^chore\((ucp|ap2-otel|ucp-otel|otel|connect|release)\): (pin |prepare )'; then
-            continue
-          fi
-          if printf '%s\n' "$msg" | grep -Eq '^feat(\([^)]*\))?!?:'; then
-            printf '%s\n' "- ${msg}" >> "$added_file"
-          elif printf '%s\n' "$msg" | grep -Eq '^fix(\([^)]*\))?!?:'; then
-            printf '%s\n' "- ${msg}" >> "$fixed_file"
-          else
-            printf '%s\n' "- ${msg}" >> "$changed_file"
-          fi
-        done
-
-        section_file="$work_dir/section.md"
-        printf '## [%s] - %s\n' "$ver_no_v" "$(date +%Y-%m-%d)" > "$section_file"
-        has_entries=0
-        if [ -s "$added_file" ]; then
-          has_entries=1
-          printf '\n### Added\n\n' >> "$section_file"
-          cat "$added_file" >> "$section_file"
-        fi
-        if [ -s "$changed_file" ]; then
-          has_entries=1
-          printf '\n### Changed\n\n' >> "$section_file"
-          cat "$changed_file" >> "$section_file"
-        fi
-        if [ -s "$fixed_file" ]; then
-          has_entries=1
-          printf '\n### Fixed\n\n' >> "$section_file"
-          cat "$fixed_file" >> "$section_file"
-        fi
-        if [ "$has_entries" -eq 0 ]; then
-          printf '\n### Changed\n\n- Maintenance release.\n' >> "$section_file"
-        fi
-
-        if [ "$DRY_RUN" = "true" ]; then
-          cat "$section_file"
-          echo ""
-          echo "(dry run; CHANGELOG.md not modified)"
-          exit 0
-        fi
-
-        if [ ! -f CHANGELOG.md ]; then
-          cat > CHANGELOG.md <<'EOF'
-        # Changelog
-
-        All notable changes to this project will be documented in this file.
-
-        The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/ap2/v0.x.y`, `otel/ucp/v0.x.y`, `connect/v0.x.y`).
-        EOF
-        fi
-
-        out_file="$work_dir/CHANGELOG.md"
-        awk -v sf="$section_file" '
-          BEGIN { inserted = 0 }
-          {
-            if (!inserted && index($0, "## [") == 1) {
-              while ((getline line < sf) > 0) print line
-              close(sf)
-              print ""
-              inserted = 1
-            }
-            print
-          }
-          END {
-            if (!inserted) {
-              print ""
-              while ((getline line < sf) > 0) print line
-              close(sf)
-            }
-          }
-        ' CHANGELOG.md > "$out_file"
-        mv "$out_file" CHANGELOG.md
-
-        echo "Updated CHANGELOG.md with section '## [${ver_no_v}]':"
-        cat "$section_file"
-
-  release:prepare:
-    desc: Automate pre-release prep (TARGET=all|ap2|ucp, BUMP=patch|minor|major, VERSION=v0.x.y, COMMIT=true, DRY_RUN=true)
-    vars:
-      TARGET: '{{.TARGET | default "all"}}'
-      BUMP: '{{.BUMP | default ""}}'
-      COMMIT: '{{.COMMIT | default "false"}}'
-      DRY_RUN: '{{.DRY_RUN | default "false"}}'
-    env:
-      INPUT_TARGET: '{{.TARGET}}'
-      INPUT_BUMP: '{{.BUMP}}'
-      INPUT_COMMIT: '{{.COMMIT}}'
-      INPUT_DRY_RUN: '{{.DRY_RUN}}'
-      INPUT_VERSION: '{{.VERSION}}'
-    cmds:
-      - |
-        set -euo pipefail
-        case "$INPUT_TARGET" in
-          all|ap2|ucp) ;;
-          *) echo "ERROR: invalid TARGET '$INPUT_TARGET' (expected all, ap2, or ucp)" >&2; exit 2 ;;
-        esac
-        if [ "$INPUT_COMMIT" != "true" ] && [ "$INPUT_COMMIT" != "false" ]; then
-          echo "ERROR: invalid COMMIT '$INPUT_COMMIT' (expected true or false)" >&2
-          exit 2
-        fi
-        if [ "$INPUT_DRY_RUN" != "true" ] && [ "$INPUT_DRY_RUN" != "false" ]; then
-          echo "ERROR: invalid DRY_RUN '$INPUT_DRY_RUN' (expected true or false)" >&2
-          exit 2
-        fi
-
-        file_ver=""
-        if [ -f VERSION ]; then
-          file_ver="$(tr -d '[:space:]' < VERSION)"
-        fi
-
-        if [ "$INPUT_TARGET" != "all" ]; then
-          next_ver="$INPUT_VERSION"
-          if [ -z "$next_ver" ] || [ "$next_ver" = "$file_ver" ]; then
-            if [ -z "$INPUT_BUMP" ]; then
-              bump="patch"
-            else
-              bump="$INPUT_BUMP"
-            fi
-            next_ver="$(task --silent version:bump BUMP="$bump" DRY_RUN=true | awk '/^Version bump/ { print $NF }')"
-          fi
-          echo "Preparing targeted ${INPUT_TARGET} release ${next_ver} (leaving ./VERSION at ${file_ver:-unset})"
-          if [ "$INPUT_DRY_RUN" = "true" ]; then
-            task changelog:add VERSION="$next_ver" DRY_RUN=true
-            echo "(dry run; skipped sync, verify, and commit)"
-            exit 0
-          fi
-          ./scripts/sync-version.sh --target "$INPUT_TARGET" "$next_ver"
-          (cd examples && GOWORK=off go mod tidy)
-          task changelog:add VERSION="$next_ver"
-          ./scripts/verify-standalone.sh --target "$INPUT_TARGET" --version "$next_ver"
-          if [ "$INPUT_COMMIT" = "true" ]; then
-            if [ "$INPUT_TARGET" = "ap2" ]; then
-              release_paths=(CHANGELOG.md README.md ap2/README.md otel/ap2/README.md examples/go.mod examples/go.sum)
-            else
-              release_paths=(CHANGELOG.md README.md ucp/README.md otel/ucp/README.md connect/README.md examples/go.mod examples/go.sum)
-            fi
-            if [ -n "$(jj --no-pager diff --summary -- "${release_paths[@]}")" ]; then
-              jj --no-pager commit -m "chore(release): prepare ${INPUT_TARGET} ${next_ver}" "${release_paths[@]}"
-            else
-              echo "No release preparation changes to commit."
-            fi
-          else
-            echo "Prepared ${INPUT_TARGET} ${next_ver}. Review changes, commit, then run 'task release:publish TARGET=${INPUT_TARGET} VERSION=${next_ver}'."
-          fi
-          exit 0
-        fi
-
-        current="$file_ver"
-        bump="$INPUT_BUMP"
-        if [ -z "$bump" ]; then
-          tagged=0
-          if [ -n "$current" ]; then
-            for t in "$current" "ap2/${current}" "ucp/${current}" "otel/ap2/${current}" "otel/ucp/${current}" "connect/${current}"; do
-              if [ -n "$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "exact:${t}" 2>/dev/null)" ]; then
-                tagged=1
-                break
-              fi
-            done
-          fi
-          if [ -z "$current" ] || [ "$tagged" -eq 1 ]; then
-            bump="patch"
-          fi
-        fi
-
-        if [ -n "$bump" ]; then
-          task version:bump BUMP="$bump" DRY_RUN="$INPUT_DRY_RUN"
-          if [ "$INPUT_DRY_RUN" = "true" ]; then
-            next_ver="$(task --silent version:bump BUMP="$bump" DRY_RUN=true | awk '/^Version bump/ { print $NF }')"
-          else
-            next_ver="$(tr -d '[:space:]' < VERSION)"
-          fi
-        else
-          next_ver="$current"
-        fi
-
-        if [ "$INPUT_DRY_RUN" = "true" ]; then
-          task changelog:add VERSION="$next_ver" DRY_RUN=true
-          echo "(dry run; skipped release:verify and commit)"
-          exit 0
-        fi
-
-        ./scripts/sync-version.sh "$next_ver"
-        (cd examples && GOWORK=off go mod tidy)
-        task changelog:add VERSION="$next_ver"
-        task release:verify
-
-        if [ "$INPUT_COMMIT" = "true" ]; then
-          release_paths=(VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/ap2/README.md otel/ucp/README.md connect/README.md examples/go.mod examples/go.sum)
-          if [ -n "$(jj --no-pager diff --summary -- "${release_paths[@]}")" ]; then
-            jj --no-pager commit -m "chore(release): prepare ${next_ver}" "${release_paths[@]}"
-          else
-            echo "No release preparation changes to commit."
-          fi
-        else
-          echo "Prepared ${next_ver}. Review CHANGELOG.md, READMEs, and examples/go.mod, commit changes (or re-run with COMMIT=true), then run 'task release:publish' or 'task release:workflow'."
-        fi
+  # --- Release Pipeline ---
 
   release:verify:
     desc: Run pre-release verification (schema codegen, standalone isolation, race tests)
@@ -599,106 +123,63 @@ tasks:
       - |
         set -euo pipefail
         (cd ucp && GOWORK=off go generate ./schema/...)
-        schema_diff="$(jj --no-pager diff --summary -- ucp/schema)"
-        if [ -n "$schema_diff" ]; then
-          echo "ERROR: ucp/schema codegen produced untracked or modified files:" >&2
-          printf '%s\n' "$schema_diff" >&2
-          exit 1
-        fi
-      - ./scripts/verify-standalone.sh
-      - go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/...
+        test -z "$(jj --no-pager diff --summary -- ucp/schema)"
+      - go run ./tools/cmd/repo check standalone
+      - go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...
+
+  release:prepare:
+    desc: 'Prep release metadata & verify (TARGET=all|ap2|ucp, BUMP=patch|minor|major, VERSION=v0.x.y, COMMIT=true, DRY_RUN=true)'
+    vars:
+      BUMP: '{{.BUMP | default ""}}'
+      COMMIT: '{{.COMMIT | default "false"}}'
+      DRY_RUN: '{{.DRY_RUN | default "false"}}'
+    cmds:
+      - go run ./tools/cmd/repo release prepare --target "{{.TARGET}}"{{if .BUMP}} --bump "{{.BUMP}}"{{end}}{{if eq .COMMIT "true"}} --commit{{end}}{{if eq .DRY_RUN "true"}} --dry-run{{end}} {{.VERSION}}
 
   release:notes:
-    desc: Extract CHANGELOG.md release notes for VERSION (TARGET=all|ap2|ucp, WITH_MODULES=true)
+    desc: 'Extract CHANGELOG.md notes (TARGET=all|ap2|ucp, WITH_MODULES=true)'
     silent: true
     vars:
-      TARGET: '{{.TARGET | default "all"}}'
       WITH_MODULES: '{{.WITH_MODULES | default "false"}}'
-    env:
-      VERSION: '{{.VERSION}}'
-      TARGET: '{{.TARGET}}'
-      WITH_MODULES: '{{.WITH_MODULES}}'
     cmds:
-      - task: _validate:version
-        vars:
-          VERSION: '{{.VERSION}}'
-      - |
-        set -euo pipefail
-        flags=(--target "$TARGET")
-        [ "$WITH_MODULES" = "true" ] && flags+=(--with-modules)
-        ./scripts/release.sh notes "${flags[@]}" "$VERSION"
+      - go run ./tools/cmd/repo release notes --target "{{.TARGET}}"{{if eq .WITH_MODULES "true"}} --with-modules{{end}} {{.VERSION}}
 
   release:smoke:
-    desc: Run external GOWORK=off go get smoke test against proxy.golang.org (TARGET=all|ap2|ucp)
-    vars:
-      TARGET: '{{.TARGET | default "all"}}'
+    desc: 'External GOWORK=off go get smoke test against proxy.golang.org (TARGET=all|ap2|ucp)'
     env:
-      VERSION: '{{.VERSION}}'
-      TARGET: '{{.TARGET}}'
       GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
     cmds:
-      - task: _validate:version
-        vars:
-          VERSION: '{{.VERSION}}'
-      - ./scripts/release.sh smoke --target "$TARGET" "$VERSION"
+      - go run ./tools/cmd/repo release smoke --target "{{.TARGET}}" {{.VERSION}}
 
   release:github:
-    desc: Create 1 umbrella GitHub Release via scripts/release.sh (TARGET=all|ap2|ucp, DRAFT=true, PRERELEASE=true)
+    desc: 'Create 1 umbrella GitHub Release (TARGET=all|ap2|ucp, DRAFT=true, PRERELEASE=true)'
     vars:
-      TARGET: '{{.TARGET | default "all"}}'
       DRAFT: '{{.DRAFT | default "false"}}'
       PRERELEASE: '{{.PRERELEASE | default "false"}}'
     env:
-      VERSION: '{{.VERSION}}'
-      TARGET: '{{.TARGET}}'
-      DRAFT: '{{.DRAFT}}'
-      PRERELEASE: '{{.PRERELEASE}}'
       RELEASE_REMOTE: '{{.REMOTE}}'
     cmds:
-      - task: _validate:version
-        vars:
-          VERSION: '{{.VERSION}}'
-      - |
-        set -euo pipefail
-        flags=(--target "$TARGET")
-        [ "$DRAFT" = "true" ] && flags+=(--draft)
-        [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
-        ./scripts/release.sh github-release "${flags[@]}" "$VERSION"
+      - go run ./tools/cmd/repo release github-release --target "{{.TARGET}}"{{if eq .DRAFT "true"}} --draft{{end}}{{if eq .PRERELEASE "true"}} --prerelease{{end}} {{.VERSION}}
 
   release:workflow:
     aliases: ['release:github:workflow']
-    desc: Dispatch release.yml via gh CLI (TARGET=all|ap2|ucp, MODE=direct|pr-gated|prepare-pr, RESUME=true)
+    desc: 'Dispatch release.yml via gh CLI (TARGET=all|ap2|ucp, MODE=direct|pr-gated|prepare-pr, RESUME=true)'
     vars:
-      TARGET: '{{.TARGET | default "all"}}'
       MODE: '{{.MODE | default "direct"}}'
       RESUME: '{{.RESUME | default "false"}}'
-    preconditions:
-      - sh: 'test -n "{{.VERSION}}"'
-        msg: 'VERSION is required (pass VERSION=v0.x.y or run "task version:set VERSION=v0.x.y").'
-      - sh: command -v gh >/dev/null 2>&1
-        msg: 'gh CLI is required (install GitHub CLI from https://cli.github.com/ and run "gh auth login").'
-      - sh: gh auth status >/dev/null 2>&1
-        msg: 'gh CLI is not authenticated; run "gh auth login" first.'
-    prompt: 'Dispatch release.yml (target={{.TARGET}}, mode={{.MODE}}, resume={{.RESUME}}) for {{.VERSION}}?'
-    env:
-      VERSION: '{{.VERSION}}'
-      TARGET: '{{.TARGET}}'
-      MODE: '{{.MODE}}'
-      RESUME: '{{.RESUME}}'
+    prompt: 'Dispatch release.yml (target={{.TARGET}}, mode={{.MODE}}, resume={{.RESUME}})?'
     cmds:
-      - task: _validate:version
-        vars:
-          VERSION: '{{.VERSION}}'
-      - ./scripts/release.sh notes --target "$TARGET" "$VERSION" >/dev/null
-      - gh workflow run release.yml -f version="$VERSION" -f target="$TARGET" -f mode="$MODE" -f resume="$RESUME"
       - |
-        echo "Dispatched release.yml (target=${TARGET}, mode=${MODE}, resume=${RESUME}) for ${VERSION}."
-        echo "Track progress with: gh run watch"
+        set -euo pipefail
+        ver="{{.VERSION}}"
+        [ -z "$ver" ] && ver="$(tr -d '[:space:]' < VERSION)"
+        go run ./tools/cmd/repo release notes --target "{{.TARGET}}" "$ver" >/dev/null
+        gh workflow run release.yml -f version="$ver" -f target="{{.TARGET}}" -f mode="{{.MODE}}" -f resume="{{.RESUME}}"
+        echo "Dispatched release.yml (target={{.TARGET}}, mode={{.MODE}}, resume={{.RESUME}}) for ${ver}. Track with: gh run watch"
 
   release:publish:
-    desc: Full end-to-end 3-wave release (TARGET=all|ap2|ucp, PR_MODE=true, RESUME=true, DRAFT=true, PRERELEASE=true, SKIP_PREFLIGHT=true)
+    desc: 'Full end-to-end 3-wave release (TARGET=all|ap2|ucp, PR_MODE=true, RESUME=true, DRAFT=true, PRERELEASE=true, SKIP_PREFLIGHT=true)'
     vars:
-      TARGET: '{{.TARGET | default "all"}}'
       PR_MODE: '{{.PR_MODE | default "false"}}'
       RESUME: '{{.RESUME | default "false"}}'
       DRAFT: '{{.DRAFT | default "false"}}'
@@ -706,72 +187,30 @@ tasks:
       SKIP_PREFLIGHT: '{{.SKIP_PREFLIGHT | default "false"}}'
       SKIP_SMOKE: '{{.SKIP_SMOKE | default "false"}}'
     env:
-      VERSION: '{{.VERSION}}'
-      TARGET: '{{.TARGET}}'
-      PR_MODE: '{{.PR_MODE}}'
-      RESUME: '{{.RESUME}}'
-      DRAFT: '{{.DRAFT}}'
-      PRERELEASE: '{{.PRERELEASE}}'
-      SKIP_PREFLIGHT: '{{.SKIP_PREFLIGHT}}'
-      SKIP_SMOKE: '{{.SKIP_SMOKE}}'
       RELEASE_REMOTE: '{{.REMOTE}}'
       GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
-    prompt: 'Execute 3-wave release for {{.VERSION}} (target={{.TARGET}}, pr_mode={{.PR_MODE}}, resume={{.RESUME}}) against {{.REMOTE}}?'
+    prompt: 'Execute 3-wave release (target={{.TARGET}}, pr_mode={{.PR_MODE}}, resume={{.RESUME}}) against {{.REMOTE}}?'
     cmds:
-      - task: _validate:version
-        vars:
-          VERSION: '{{.VERSION}}'
-      - |
-        set -euo pipefail
-        flags=(--github-release --target "$TARGET")
-        [ "$PR_MODE" = "true" ] && flags+=(--pr-mode)
-        [ "$RESUME" = "true" ] && flags+=(--resume)
-        [ "$DRAFT" = "true" ] && flags+=(--draft)
-        [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
-        [ "$SKIP_PREFLIGHT" = "true" ] && flags+=(--skip-preflight)
-        [ "$SKIP_SMOKE" = "true" ] && flags+=(--skip-smoke)
-        ./scripts/release.sh publish "${flags[@]}" "$VERSION"
+      - go run ./tools/cmd/repo release publish --github-release --target "{{.TARGET}}"{{if eq .PR_MODE "true"}} --pr-mode{{end}}{{if eq .RESUME "true"}} --resume{{end}}{{if eq .DRAFT "true"}} --draft{{end}}{{if eq .PRERELEASE "true"}} --prerelease{{end}}{{if eq .SKIP_PREFLIGHT "true"}} --skip-preflight{{end}}{{if eq .SKIP_SMOKE "true"}} --skip-smoke{{end}} {{.VERSION}}
+
+  # --- Sites / Stitch Loop ---
 
   stitch:sites-a11y:dry-run:
-    desc: Audit sites/ap2 and sites/ucp and preview Stitch Loop context sync (DRY_RUN, JSON_OUT, MARKDOWN_OUT, WORKSPACE, SKIP_REMOTE_LOOKUP)
+    desc: Audit sites/ap2 and sites/ucp and preview Stitch Loop context sync
     vars:
       JSON_OUT: '{{.JSON_OUT | default ""}}'
       MARKDOWN_OUT: '{{.MARKDOWN_OUT | default ""}}'
       WORKSPACE: '{{.WORKSPACE | default ""}}'
       SKIP_REMOTE_LOOKUP: '{{.SKIP_REMOTE_LOOKUP | default "false"}}'
-    env:
-      JSON_OUT: '{{.JSON_OUT}}'
-      MARKDOWN_OUT: '{{.MARKDOWN_OUT}}'
-      WORKSPACE: '{{.WORKSPACE}}'
-      SKIP_REMOTE_LOOKUP: '{{.SKIP_REMOTE_LOOKUP}}'
     cmds:
-      - |
-        set -euo pipefail
-        flags=(--dry-run)
-        [ -n "$JSON_OUT" ] && flags+=(--json-out "$JSON_OUT")
-        [ -n "$MARKDOWN_OUT" ] && flags+=(--markdown-out "$MARKDOWN_OUT")
-        [ -n "$WORKSPACE" ] && flags+=(--workspace "$WORKSPACE")
-        [ "$SKIP_REMOTE_LOOKUP" = "true" ] && flags+=(--skip-remote-lookup)
-        ./scripts/sync-stitch-sites-a11y.sh "${flags[@]}"
+      - ./scripts/sync-stitch-sites-a11y.sh --dry-run{{if .JSON_OUT}} --json-out "{{.JSON_OUT}}"{{end}}{{if .MARKDOWN_OUT}} --markdown-out "{{.MARKDOWN_OUT}}"{{end}}{{if .WORKSPACE}} --workspace "{{.WORKSPACE}}"{{end}}{{if eq .SKIP_REMOTE_LOOKUP "true"}} --skip-remote-lookup{{end}}
 
   stitch:sites-a11y:sync:
-    desc: Audit sites/ap2 and sites/ucp and refresh rolling Stitch Loop context snapshot (DRY_RUN, JSON_OUT, MARKDOWN_OUT, WORKSPACE)
+    desc: Audit sites/ap2 and sites/ucp and refresh rolling Stitch Loop context snapshot
     vars:
       DRY_RUN: '{{.DRY_RUN | default "false"}}'
       JSON_OUT: '{{.JSON_OUT | default ""}}'
       MARKDOWN_OUT: '{{.MARKDOWN_OUT | default ""}}'
       WORKSPACE: '{{.WORKSPACE | default ""}}'
-    env:
-      DRY_RUN: '{{.DRY_RUN}}'
-      JSON_OUT: '{{.JSON_OUT}}'
-      MARKDOWN_OUT: '{{.MARKDOWN_OUT}}'
-      WORKSPACE: '{{.WORKSPACE}}'
     cmds:
-      - |
-        set -euo pipefail
-        flags=()
-        [ "$DRY_RUN" = "true" ] && flags+=(--dry-run)
-        [ -n "$JSON_OUT" ] && flags+=(--json-out "$JSON_OUT")
-        [ -n "$MARKDOWN_OUT" ] && flags+=(--markdown-out "$MARKDOWN_OUT")
-        [ -n "$WORKSPACE" ] && flags+=(--workspace "$WORKSPACE")
-        ./scripts/sync-stitch-sites-a11y.sh "${flags[@]}"
+      - ./scripts/sync-stitch-sites-a11y.sh{{if eq .DRY_RUN "true"}} --dry-run{{end}}{{if .JSON_OUT}} --json-out "{{.JSON_OUT}}"{{end}}{{if .MARKDOWN_OUT}} --markdown-out "{{.MARKDOWN_OUT}}"{{end}}{{if .WORKSPACE}} --workspace "{{.WORKSPACE}}"{{end}}

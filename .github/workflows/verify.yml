@@ -64,13 +64,13 @@ jobs:
       - name: Run workspace race tests
         run: |
           set -euo pipefail
-          go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/...
+          go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...
 
       - name: Lint and vulnerability-check all modules
         run: |
           set -euo pipefail
           ROOT_DIR="$PWD"
-          for mod in ./ap2 ./ucp ./otel/ap2 ./otel/ucp ./connect ./examples; do
+          for mod in ./ap2 ./ucp ./otel/ap2 ./otel/ucp ./connect ./examples ./tools; do
             echo "=== Linting and scanning $mod ==="
             (
               cd "$ROOT_DIR/$mod"
@@ -93,14 +93,14 @@ jobs:
       - name: Verify docs, GoDoc examples, and standalone examples (GOWORK=off)
         run: |
           set -euo pipefail
-          ./scripts/verify-standalone.sh --check-docs
+          go run ./tools/cmd/repo check standalone --check-docs
           (cd examples && GOWORK=off go build -mod=readonly ./... && GOWORK=off go test -mod=readonly ./...)
 
       - name: Validate CHANGELOG.md
-        run: ./scripts/check-changelog.sh
+        run: go run ./tools/cmd/repo check changelog
 
       - name: Verify standalone modules and invariants
-        run: ./scripts/verify-standalone.sh
+        run: go run ./tools/cmd/repo check standalone
 
       - name: Check gorelease API compatibility
-        run: ./scripts/check-gorelease.sh
+        run: go run ./tools/cmd/repo check gorelease
