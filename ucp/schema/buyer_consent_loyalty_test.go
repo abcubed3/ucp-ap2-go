@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/spec"
 )
 
 func TestBuyerConsentValidationAndHelpers(t *testing.T) {

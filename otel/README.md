@@ -37,12 +37,12 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"ap2.abcubed3.dev/verify"
 	"github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/transport"
 )
 
 func wireObservability(tp *sdktrace.TracerProvider, mp *sdkmetric.MeterProvider) {

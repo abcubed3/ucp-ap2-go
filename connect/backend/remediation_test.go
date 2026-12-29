@@ -14,10 +14,10 @@ import (
 	ucpconnect "github.com/abcubed3/ucp-ap2-go/connect"
 	"github.com/abcubed3/ucp-ap2-go/connect/backend"
 	ucprpcv1 "github.com/abcubed3/ucp-ap2-go/connect/gen/ucprpcv1"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/identity"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/transport"
 )
 
 type personalizedAskSvc struct{}
@@ -85,9 +85,9 @@ func TestBackendAuthForwardingAndForwardedIdentityEngineScoping(t *testing.T) {
 	inHdr := make(http.Header)
 	inHdr.Set("Authorization", "Bearer external-buyer-secret")
 	if _, err := envHandler.HandleEnvelope(ctx, &transport.OperationEnvelope{
-		Operation: transport.OpGetCheckout,
+		Operation:  transport.OpGetCheckout,
 		ResourceID: "chk_1",
-		Meta:      transport.RequestMeta{Headers: inHdr},
+		Meta:       transport.RequestMeta{Headers: inHdr},
 	}); err != nil {
 		t.Fatalf("HandleEnvelope: %v", err)
 	}

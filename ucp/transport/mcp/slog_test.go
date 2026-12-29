@@ -8,10 +8,10 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
+	"ucp.abcubed3.dev/telemetry"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/mcp"
+	"ucp.abcubed3.dev/ucpcheck"
 )
 
 type mcpCaptureHandler struct {

@@ -4,7 +4,7 @@ import (
 	"crypto/ed25519"
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
+	"ap2.abcubed3.dev/receipt"
 )
 
 func ExampleSignCheckoutReceipt() {

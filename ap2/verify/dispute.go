@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/telemetry"
+	"ap2.abcubed3.dev/vdc"
 )
 
 // Normative 5-step AP2 v0.2 dispute verification stage identifiers.
@@ -59,14 +59,14 @@ type DisputeBundle struct {
 // DisputeVerifyOptions configures cryptographic trust roots, receipt signers,
 // and optional reference existence lookups for [VerifyDispute].
 type DisputeVerifyOptions struct {
-	ChainOptions               ChainVerifyOptions
-	MerchantReceiptKey         crypto.PublicKey
-	MerchantReceiptKeyProvider vdc.KeyProvider
-	ProcessorKey               crypto.PublicKey
-	ProcessorKeyProvider       vdc.KeyProvider
-	AllowedReceiptAlgs         []string
-	ExpectedCheckoutReceiptTyp string
-	ExpectedPaymentReceiptTyp  string
+	ChainOptions                ChainVerifyOptions
+	MerchantReceiptKey          crypto.PublicKey
+	MerchantReceiptKeyProvider  vdc.KeyProvider
+	ProcessorKey                crypto.PublicKey
+	ProcessorKeyProvider        vdc.KeyProvider
+	AllowedReceiptAlgs          []string
+	ExpectedCheckoutReceiptTyp  string
+	ExpectedPaymentReceiptTyp   string
 	HasCheckoutReferenceInStore func(reference string) bool
 	HasPaymentReferenceInStore  func(reference string) bool
 }

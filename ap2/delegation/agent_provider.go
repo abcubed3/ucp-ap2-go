@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/vdc"
 )
 
 // ErrUntrustedProvider indicates an Agent Provider issuer or key is absent from
@@ -134,11 +134,11 @@ func extractIssuerDNSName(issuer string) (string, error) {
 // credential carrying either an Open mandate (`cnf.jwk` bound to Shopping Agent)
 // or a Closed mandate for Direct flows.
 type AgentProviderIssueRequest struct {
-	Issuer       string
-	Subject      string
-	KeyID        string
-	X5C          []string
-	SDAlg string
+	Issuer  string
+	Subject string
+	KeyID   string
+	X5C     []string
+	SDAlg   string
 	// HashMode is validated against supported vdc.HashMode* values when set.
 	// Root sd-jwt-vc credentials do not carry a delegation hash mode (hash mode
 	// applies to delegated vdc.DelegateMandate hops).

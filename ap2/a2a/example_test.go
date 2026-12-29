@@ -3,7 +3,7 @@ package a2a_test
 import (
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/a2a"
+	"ap2.abcubed3.dev/a2a"
 )
 
 func ExampleEmbedMandateBundle() {

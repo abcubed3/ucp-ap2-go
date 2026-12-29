@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	ap2telemetry "github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	ap2telemetry "ap2.abcubed3.dev/telemetry"
+	"ap2.abcubed3.dev/verify"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"

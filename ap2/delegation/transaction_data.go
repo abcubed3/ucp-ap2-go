@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/vdc"
 )
 
 // OpenID4VP `transaction_data` type identifiers and DoS guard limits.

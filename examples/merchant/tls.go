@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"ap2.abcubed3.dev/vdc"
 )
 
 // DefaultLoopbackAddr is the default plain-HTTP loopback listen address for local quickstarts.

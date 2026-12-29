@@ -10,7 +10,7 @@ import (
 	"net/http/httptest"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
+	"ucp.abcubed3.dev/webhooks"
 )
 
 type handlerRoundTripper struct {

@@ -8,7 +8,7 @@ import (
 	"connectrpc.com/connect"
 
 	ucpconnect "github.com/abcubed3/ucp-ap2-go/connect"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ucp.abcubed3.dev/transport"
 )
 
 func FuzzErrorRoundTrip(f *testing.F) {

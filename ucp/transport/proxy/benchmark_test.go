@@ -7,8 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/proxy"
 )
 
 func BenchmarkRESTProxyGetCheckout(b *testing.B) {

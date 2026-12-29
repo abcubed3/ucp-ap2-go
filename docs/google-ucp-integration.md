@@ -1,6 +1,6 @@
 # Google UCP Merchant Integration Guide
 
-Integrate your store with the **Google Universal Commerce Protocol (UCP)** ([Google UCP Merchant Overview](https://developers.google.com/merchant/ucp/guides/overview)) using the pure-Go **`ucp` CLI** (`github.com/abcubed3/ucp-ap2-go/ucp/cmd/ucp`) and the **`ucp/google` SDK** (`github.com/abcubed3/ucp-ap2-go/ucp/google`).
+Integrate your store with the **Google Universal Commerce Protocol (UCP)** ([Google UCP Merchant Overview](https://developers.google.com/merchant/ucp/guides/overview)) using the pure-Go **`ucp` CLI** (`ucp.abcubed3.dev/cmd/ucp`) and the **`ucp/google` SDK** (`ucp.abcubed3.dev/google`).
 
 ---
 
@@ -41,7 +41,7 @@ Google's UCP agent publishes its signing keys (including incubated keys for rota
 Install the standalone CLI (Go 1.27+):
 
 ```sh
-go install github.com/abcubed3/ucp-ap2-go/ucp/cmd/ucp@latest
+go install ucp.abcubed3.dev/cmd/ucp@latest
 ucp version
 ```
 
@@ -201,12 +201,12 @@ ucp version --json # structured JSON (cli_version, ucp_spec_version, ap2_spec_ve
 
 ---
 
-## Go SDK Guide (`github.com/abcubed3/ucp-ap2-go/ucp/google`)
+## Go SDK Guide (`ucp.abcubed3.dev/google`)
 
 Install the `ucp` module (no extra third-party dependencies are added by `ucp/google`):
 
 ```sh
-go get github.com/abcubed3/ucp-ap2-go/ucp
+go get ucp.abcubed3.dev
 ```
 
 ### 1. Configure the Google Pay Payment Handler (`com.google.pay`)

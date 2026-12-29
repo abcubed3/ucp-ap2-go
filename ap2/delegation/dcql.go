@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"ap2.abcubed3.dev/jcs"
 )
 
 // OpenID4VP and Digital Credentials API (DPC) protocol constants.
@@ -18,7 +18,7 @@ const (
 	ResponseTypeVPToken       = "vp_token"
 	ResponseModeDCAPI         = "dc_api"
 	FormatDCSDJWT             = "dc+sd-jwt"
-	VCTEMVCoDPC = "com.emvco.dpc"
+	VCTEMVCoDPC               = "com.emvco.dpc"
 	// ClientIDSchemeX509SANDNS is a legacy OpenID4VP draft client_id_scheme value.
 	//
 	// Deprecated: OpenID4VP 1.0 removed client_id_scheme; unsigned dc_api

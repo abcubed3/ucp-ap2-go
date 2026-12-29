@@ -20,20 +20,20 @@ import (
 	"sync"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
-	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
-	"github.com/abcubed3/ucp-ap2-go/ucp/permalink"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/a2a"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
-	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/identity"
+	"ucp.abcubed3.dev/payment"
+	"ucp.abcubed3.dev/permalink"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/spec"
+	"ucp.abcubed3.dev/telemetry"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/a2a"
+	"ucp.abcubed3.dev/transport/mcp"
+	"ucp.abcubed3.dev/transport/rest"
+	"ucp.abcubed3.dev/webhooks"
 )
 
 const (
@@ -1012,16 +1012,16 @@ type Merchant struct {
 	baseURL string
 	clock   func() time.Time
 
-	mu           sync.Mutex
-	seq          int64
-	catalog      []schema.CatalogItem
-	locations    []schema.Location
-	promos       map[string]promoRule
-	loyalty      map[string]int64
-	carts         map[string]schema.Cart
-	cartCheckouts map[string]string
-	checkouts     map[string]schema.Checkout
-	orders       map[string]schema.Order
+	mu                          sync.Mutex
+	seq                         int64
+	catalog                     []schema.CatalogItem
+	locations                   []schema.Location
+	promos                      map[string]promoRule
+	loyalty                     map[string]int64
+	carts                       map[string]schema.Cart
+	cartCheckouts               map[string]string
+	checkouts                   map[string]schema.Checkout
+	orders                      map[string]schema.Order
 	orderOwners                 map[string]orderOwner
 	lastIdentity                *identity.LinkedIdentity
 	allowExplicitCardCredential bool
@@ -1540,8 +1540,8 @@ func NewMerchant(baseURL string, clock func() time.Time) *Merchant {
 		carts:         make(map[string]schema.Cart),
 		cartCheckouts: make(map[string]string),
 		checkouts:     make(map[string]schema.Checkout),
-		orders:      make(map[string]schema.Order),
-		orderOwners: make(map[string]orderOwner),
+		orders:        make(map[string]schema.Order),
+		orderOwners:   make(map[string]orderOwner),
 	}
 }
 
@@ -2538,7 +2538,7 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 			{Type: "privacy_policy", URL: m.baseURL + "/privacy", Title: "Privacy Policy"},
 			{Type: "terms_of_service", URL: m.baseURL + "/terms", Title: "Terms of Service"},
 		},
-		ExpiresAt:   m.clock().UTC().Add(30 * time.Minute).Format(time.RFC3339),
+		ExpiresAt: m.clock().UTC().Add(30 * time.Minute).Format(time.RFC3339),
 	}
 
 	if chk.Payment != nil && chk.Payment.SelectedInstrumentID == InstrumentEmbedded {

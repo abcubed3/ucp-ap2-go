@@ -10,7 +10,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"ap2.abcubed3.dev/jcs"
 )
 
 func TestCanonicalizeRFC8785Vectors(t *testing.T) {

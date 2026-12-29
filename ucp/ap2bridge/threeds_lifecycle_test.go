@@ -13,16 +13,16 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/payment"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/spec"
+	"ucp.abcubed3.dev/transport"
 )
 
 type recordingRedemptionStore struct {

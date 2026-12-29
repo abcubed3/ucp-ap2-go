@@ -6,11 +6,11 @@ import (
 	"iter"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/schema"
 )
 
 func sampleFeedItems(n int) iter.Seq[*schema.CatalogItem] {
-	return func(yield func(*schema.CatalogItem, ) bool) {
+	return func(yield func(*schema.CatalogItem) bool) {
 		for i := range n {
 			if !yield(&schema.CatalogItem{
 				ID:    fmt.Sprintf("sku_%d", i),

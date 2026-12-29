@@ -18,7 +18,7 @@
 // Autonomous mandate chains (using either canonicalized checkout JSON or the
 // [CompletionInput.ExpectedCheckoutDigest] + [CompletionInput.ExpectedTotal]
 // fast-path), and emits active spans and structured
-// [github.com/abcubed3/ucp-ap2-go/ucp/telemetry.AP2BridgeEvent] telemetry via
+// [ucp.abcubed3.dev/telemetry.AP2BridgeEvent] telemetry via
 // [ucptelemetry.StartAP2Bridge].
 //
 // [RedemptionStore] and [RedemptionLease] coordinate atomic two-phase anti-replay

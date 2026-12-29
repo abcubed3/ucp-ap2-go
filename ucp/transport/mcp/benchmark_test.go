@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/transport/mcp"
 )
 
 type staticMCPRoundTripper struct {

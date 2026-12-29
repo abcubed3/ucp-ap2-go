@@ -11,11 +11,11 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/provider"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/provider"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
 )
 
 func TestCredentialProviderBudgetReserveErrorRollbackAndCommit(t *testing.T) {

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
+	"ucp.abcubed3.dev/spec"
 )
 
 func TestDraftFoodRegistryOptInAndLockIntegrity(t *testing.T) {

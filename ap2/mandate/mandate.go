@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"ap2.abcubed3.dev/jcs"
 )
 
 // CheckoutMandate represents the canonical AP2 v0.2 Closed Checkout Mandate

@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/telemetry"
 )
 
 type rejectTelemetrySpy struct {

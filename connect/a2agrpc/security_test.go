@@ -15,10 +15,10 @@ import (
 	ucpconnect "github.com/abcubed3/ucp-ap2-go/connect"
 	"github.com/abcubed3/ucp-ap2-go/connect/a2agrpc"
 	"github.com/abcubed3/ucp-ap2-go/connect/gen/a2av1"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/a2a"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/a2a"
 )
 
 type recoverableCheckoutService struct {

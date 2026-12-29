@@ -14,11 +14,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/provider"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/provider"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
+	"ucp.abcubed3.dev/schema"
 )
 
 // PaymentMandateExtraction captures a Payment Mandate dSD-JWT chain and

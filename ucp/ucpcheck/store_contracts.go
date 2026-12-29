@@ -15,15 +15,15 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/a2a"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
-	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
+	"ap2.abcubed3.dev/mandate"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/negotiate"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/a2a"
+	"ucp.abcubed3.dev/transport/mcp"
+	"ucp.abcubed3.dev/webhooks"
 )
 
 // CheckoutSessionStoreFactory constructs a fresh [transport.CheckoutSessionStore]

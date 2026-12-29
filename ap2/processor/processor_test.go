@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/agent"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/processor"
-	"github.com/abcubed3/ucp-ap2-go/ap2/provider"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"ap2.abcubed3.dev/agent"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/processor"
+	"ap2.abcubed3.dev/provider"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
 )
 
 func TestFourRoleEndToEndAndDeclineRetry(t *testing.T) {

@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/embedded"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/embedded"
 )
 
 func ExampleBuildContinueURL() {

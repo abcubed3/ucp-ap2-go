@@ -3,7 +3,7 @@ package a2a
 import (
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"ucp.abcubed3.dev/discovery"
 )
 
 func BenchmarkClassifyA2ADeclineJSONFastPath(b *testing.B) {

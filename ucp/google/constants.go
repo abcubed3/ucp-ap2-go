@@ -6,9 +6,9 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
+	"ucp.abcubed3.dev/payment"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/schema/legacy"
 )
 
 // UCP specification versions used across Google UCP integrations.

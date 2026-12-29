@@ -7,9 +7,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/embedded"
+	"ucp.abcubed3.dev/payment"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/transport/embedded"
 )
 
 func TestEffectiveActionDeadline(t *testing.T) {

@@ -7,8 +7,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/agent"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"ap2.abcubed3.dev/agent"
+	"ap2.abcubed3.dev/mandate"
 )
 
 func TestMemoryMandateStoreSynctestLeaseAndExpiry(t *testing.T) {

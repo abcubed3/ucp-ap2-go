@@ -14,13 +14,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/provider"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/provider"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/telemetry"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
 )
 
 const defaultMaxSettledRefs = 100_000
@@ -201,18 +201,18 @@ func (p *Processor) PublicKey() crypto.PublicKey {
 // SettleRequest captures the inputs forwarded from a Merchant (or CP/PSP gateway)
 // to execute AP2 verification and payment settlement.
 type SettleRequest struct {
-	PaymentToken             string
-	PaymentMandateChain      string
-	CheckoutJWT              string
-	ExpectedCheckoutHash     string
-	CheckoutPayload          []byte
-	OpenCheckoutSDHash       string
-	ExpectedAudience         string
-	ExpectedNonce            string
-	MerchantPublicKey        crypto.PublicKey
-	MerchantKeyProvider      vdc.KeyProvider
-	AllowedCheckoutJWTAlgs   []string
-	Authorizer               Authorizer
+	PaymentToken           string
+	PaymentMandateChain    string
+	CheckoutJWT            string
+	ExpectedCheckoutHash   string
+	CheckoutPayload        []byte
+	OpenCheckoutSDHash     string
+	ExpectedAudience       string
+	ExpectedNonce          string
+	MerchantPublicKey      crypto.PublicKey
+	MerchantKeyProvider    vdc.KeyProvider
+	AllowedCheckoutJWTAlgs []string
+	Authorizer             Authorizer
 }
 
 // SettleResult contains the signed `PaymentReceipt` (Success or Error), status,

@@ -10,7 +10,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/internal/schematest"
+	"ucp.abcubed3.dev/internal/schematest"
 )
 
 func generateDirectionalTypes(

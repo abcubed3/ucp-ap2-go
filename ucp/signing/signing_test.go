@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"ucp.abcubed3.dev/discovery"
 )
 
 func generateTestP256Key(t testing.TB) *ecdsa.PrivateKey {

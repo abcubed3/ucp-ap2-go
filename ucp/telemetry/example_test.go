@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"ucp.abcubed3.dev/telemetry"
 )
 
 type recordingHook struct {

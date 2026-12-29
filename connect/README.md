@@ -25,8 +25,8 @@ go get github.com/abcubed3/ucp-ap2-go/connect@v0.2.0
 
 Direct dependencies in `connect/go.mod`:
 
-* `github.com/abcubed3/ucp-ap2-go/ap2 v0.2.0`
-* `github.com/abcubed3/ucp-ap2-go/ucp v0.2.0`
+* `ap2.abcubed3.dev v0.2.0`
+* `ucp.abcubed3.dev v0.2.0`
 * `connectrpc.com/connect v1.21.1`
 * `google.golang.org/protobuf v1.36.12`
 
@@ -47,8 +47,8 @@ import (
 
 	"github.com/abcubed3/ucp-ap2-go/connect"
 	"github.com/abcubed3/ucp-ap2-go/connect/a2agrpc"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/a2a"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/a2a"
 )
 
 func runA2AGRPC(ctx context.Context, a2aSrv *a2a.Server, card *a2a.AgentCard) (*a2agrpc.Client, http.Handler, error) {
@@ -79,7 +79,7 @@ import (
 
 	"github.com/abcubed3/ucp-ap2-go/connect"
 	"github.com/abcubed3/ucp-ap2-go/connect/ucprpc"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ucp.abcubed3.dev/transport"
 )
 
 func wireUCPRPC(handlers transport.Handlers) (string, http.Handler, *ucprpc.Client, error) {
@@ -106,8 +106,8 @@ import (
 
 	"github.com/abcubed3/ucp-ap2-go/connect"
 	"github.com/abcubed3/ucp-ap2-go/connect/backend"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/rest"
 )
 
 func wireSplitGateway(catalogSvc transport.CatalogService, checkoutSvc transport.CheckoutService) (http.Handler, http.Handler, http.Handler, error) {

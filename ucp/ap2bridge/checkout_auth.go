@@ -13,11 +13,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/vdc"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/schema"
 )
 
 const (

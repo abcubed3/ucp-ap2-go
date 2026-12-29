@@ -2,6 +2,8 @@ version: '3'
 
 vars:
   REMOTE: '{{.REMOTE | default "origin"}}'
+  AP2_MODULE: 'ap2.abcubed3.dev'
+  UCP_MODULE: 'ucp.abcubed3.dev'
   MODULE_ROOT: 'github.com/abcubed3/ucp-ap2-go'
   GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC | default "https://proxy.golang.org"}}'
   MODULES: 'ap2 ucp otel connect'
@@ -596,6 +598,8 @@ tasks:
     env:
       VERSION: '{{.VERSION}}'
       GO_VERSION: '{{.GO_VERSION}}'
+      AP2_MODULE: '{{.AP2_MODULE}}'
+      UCP_MODULE: '{{.UCP_MODULE}}'
       MODULE_ROOT: '{{.MODULE_ROOT}}'
       GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
       MODULES: '{{.MODULES}}'
@@ -612,14 +616,14 @@ tasks:
         package main
 
         import (
-        	_ "${MODULE_ROOT}/ap2"
+        	_ "${AP2_MODULE}"
         	_ "${MODULE_ROOT}/connect"
         	_ "${MODULE_ROOT}/connect/a2agrpc"
         	_ "${MODULE_ROOT}/connect/backend"
         	_ "${MODULE_ROOT}/connect/ucprpc"
         	_ "${MODULE_ROOT}/otel/ap2otel"
         	_ "${MODULE_ROOT}/otel/ucpotel"
-        	_ "${MODULE_ROOT}/ucp"
+        	_ "${UCP_MODULE}"
         )
 
         func main() {}
@@ -630,8 +634,8 @@ tasks:
         GOWORK=off go mod init example.com/ucp-ap2-smoke
         GOWORK=off go mod edit -go="${GO_VERSION:-1.27}"
         GOWORK=off GOPROXY="${proxy_url},direct" go get \
-          "${MODULE_ROOT}/ap2@${VERSION}" \
-          "${MODULE_ROOT}/ucp@${VERSION}" \
+          "${AP2_MODULE}@${VERSION}" \
+          "${UCP_MODULE}@${VERSION}" \
           "${MODULE_ROOT}/otel@${VERSION}" \
           "${MODULE_ROOT}/connect@${VERSION}"
         GOWORK=off GOPROXY="${proxy_url},direct" go mod tidy
@@ -640,12 +644,15 @@ tasks:
         mod_list="$(GOWORK=off go list -m all)"
         echo "$mod_list"
         for mod in $MODULES; do
-          if ! printf '%s\n' "$mod_list" | grep -Fqx "${MODULE_ROOT}/${mod} ${VERSION}"; then
-            echo "ERROR: expected ${MODULE_ROOT}/${mod} ${VERSION} in smoke module list" >&2
+          mod_path="${MODULE_ROOT}/${mod}"
+          [ "$mod" = "ap2" ] && mod_path="${AP2_MODULE}"
+          [ "$mod" = "ucp" ] && mod_path="${UCP_MODULE}"
+          if ! printf '%s\n' "$mod_list" | grep -Fqx "${mod_path} ${VERSION}"; then
+            echo "ERROR: expected ${mod_path} ${VERSION} in smoke module list" >&2
             exit 1
           fi
         done
-        if printf '%s\n' "$mod_list" | grep -Eq "^${MODULE_ROOT}/.*v0\.0\.0"; then
+        if printf '%s\n' "$mod_list" | grep -Eq "^(${AP2_MODULE}|${UCP_MODULE}|${MODULE_ROOT}/).*v0\.0\.0"; then
           echo "ERROR: unexpected v0.0.0 pseudo-version leaked into external consumer module" >&2
           exit 1
         fi

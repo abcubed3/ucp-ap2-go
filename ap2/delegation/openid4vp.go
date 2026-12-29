@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"ap2.abcubed3.dev/vdc"
 )
 
 // DPCRequest wraps an OpenID4VP authorization request for W3C Digital

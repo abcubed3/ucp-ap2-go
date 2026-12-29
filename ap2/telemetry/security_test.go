@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
+	"ap2.abcubed3.dev/telemetry"
 )
 
 func TestSlogObserverRedactsJWTsPANsCRLFAndTruncates(t *testing.T) {

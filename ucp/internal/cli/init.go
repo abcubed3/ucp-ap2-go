@@ -13,26 +13,26 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/google"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
+	"ucp.abcubed3.dev/google"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/ucpcheck"
 )
 
 type merchantSummaryConfig struct {
-	Domain               string                   `json:"domain"`
-	BaseURL              string                   `json:"base_url"`
-	Mode                 google.Mode              `json:"mode"`
-	UCPVersion           string                   `json:"ucp_version"`
-	WellKnownURL         string                   `json:"well_known_url"`
-	RESTEndpoint         string                   `json:"rest_endpoint"`
-	MCPEndpoint          string                   `json:"mcp_endpoint,omitzero"`
-	SigningKeyID         string                   `json:"signing_key_id"`
+	Domain               string                      `json:"domain"`
+	BaseURL              string                      `json:"base_url"`
+	Mode                 google.Mode                 `json:"mode"`
+	UCPVersion           string                      `json:"ucp_version"`
+	WellKnownURL         string                      `json:"well_known_url"`
+	RESTEndpoint         string                      `json:"rest_endpoint"`
+	MCPEndpoint          string                      `json:"mcp_endpoint,omitzero"`
+	SigningKeyID         string                      `json:"signing_key_id"`
 	GooglePayEnvironment google.GooglePayEnvironment `json:"google_pay_environment,omitzero"`
-	GooglePayMerchantID  string                   `json:"google_pay_merchant_id,omitzero"`
-	GooglePayGateway     string                   `json:"google_pay_gateway,omitzero"`
-	Files                []string                 `json:"files"`
+	GooglePayMerchantID  string                      `json:"google_pay_merchant_id,omitzero"`
+	GooglePayGateway     string                      `json:"google_pay_gateway,omitzero"`
+	Files                []string                    `json:"files"`
 }
 
 type initJSONOutput struct {

@@ -12,13 +12,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/identity"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/ucpcheck"
 )
 
 func testGooglePayHandler(env GooglePayEnvironment) *GooglePayHandler {

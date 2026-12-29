@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"ucp.abcubed3.dev/discovery"
 )
 
 // MTLSConfig configures mutual TLS client transport construction.

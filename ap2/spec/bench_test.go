@@ -3,7 +3,7 @@ package spec_test
 import (
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/spec"
+	"ap2.abcubed3.dev/spec"
 )
 
 func BenchmarkSpecLoad(b *testing.B) {

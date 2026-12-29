@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/schema"
 )
 
 // ExtractCheckoutDisclosuresRaw parses rawCheckout and extracts all active

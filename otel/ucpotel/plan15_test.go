@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
-	ucptelemetry "github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"go.opentelemetry.io/otel/attribute"
+	ucptelemetry "ucp.abcubed3.dev/telemetry"
 )
 
 func TestRequestIDSpanCorrelationAndZeroMetricCardinality(t *testing.T) {

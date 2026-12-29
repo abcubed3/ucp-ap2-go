@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/google"
+	"ucp.abcubed3.dev/google"
 )
 
 type mtlsVerifyOutput struct {

@@ -11,7 +11,7 @@ The repository uses a single **Go `1.27+`** `go.work` workspace at the repo root
 | Module | Published Tag | Allowed Direct Dependencies | Hard Invariants |
 | --- | --- | --- | --- |
 | `./ap2` | `ap2/v0.x.y` | **None (stdlib-only)** | Zero `require`, zero `replace`; must **never** import `ucp` or `otel` (including tests). |
-| `./ucp` | `ucp/v0.x.y` | `github.com/abcubed3/ucp-ap2-go/ap2` and `github.com/modelcontextprotocol/go-sdk` **only** | Zero `replace` directives; no additional direct `require` entries. |
+| `./ucp` | `ucp/v0.x.y` | `ap2.abcubed3.dev` and `github.com/modelcontextprotocol/go-sdk` **only** | Zero `replace` directives; no additional direct `require` entries. |
 | `./otel` | `otel/v0.x.y` (lockstep with `ucp`) | `ap2`, `ucp`, and `go.opentelemetry.io/otel` **API packages only** (`otel`, `trace`, `metric`, `propagation`, `attribute`, `codes`) | Zero `replace`; must **never** depend on or import `go.opentelemetry.io/otel/sdk` (including tests — use API spy providers in `otel/` and put real SDK exporter tests in `examples/otel_sdk_test.go`). |
 | `./connect` | `connect/v0.x.y` (lockstep with `ucp`) | `ap2`, `ucp`, `connectrpc.com/connect`, and `google.golang.org/protobuf` | Zero `replace`; must **never** depend on or import `go.opentelemetry.io/otel/sdk`. |
 | `./examples` | Unpublished / untagged | Workspace modules + `go.opentelemetry.io/otel/sdk` | Only module allowed to contain local `replace` directives or `otel/sdk`. |

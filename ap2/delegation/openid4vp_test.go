@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/delegation"
+	"ap2.abcubed3.dev/delegation"
 )
 
 func TestDPCQueryBuilderAndPrivacyMinimization(t *testing.T) {

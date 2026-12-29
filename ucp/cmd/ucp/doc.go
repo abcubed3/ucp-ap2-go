@@ -1,10 +1,10 @@
 // Command ucp provides a pure-Go merchant integration CLI for the Google
 // Universal Commerce Protocol (UCP), built on top of
-// [github.com/abcubed3/ucp-ap2-go/ucp/google].
+// [ucp.abcubed3.dev/google].
 //
 // Install with:
 //
-//	go install github.com/abcubed3/ucp-ap2-go/ucp/cmd/ucp@latest
+//	go install ucp.abcubed3.dev/cmd/ucp@latest
 //
 // Subcommands cover ECDSA P-256 key generation (keygen), merchant scaffolding
 // (init), offline and live readiness validation (validate), Order Lifecycle

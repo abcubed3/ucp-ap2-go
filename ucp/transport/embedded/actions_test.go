@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/embedded"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/transport/embedded"
 )
 
 func TestActionHostSessionHandshakeAndUntrustedFrameHandling(t *testing.T) {

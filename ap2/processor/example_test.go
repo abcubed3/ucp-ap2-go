@@ -6,7 +6,7 @@ import (
 	"crypto/rand"
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/processor"
+	"ap2.abcubed3.dev/processor"
 )
 
 func ExampleNew() {

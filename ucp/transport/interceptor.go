@@ -13,13 +13,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
-	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/identity"
+	"ucp.abcubed3.dev/negotiate"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/schema/legacy"
+	"ucp.abcubed3.dev/spec"
+	"ucp.abcubed3.dev/telemetry"
 )
 
 const (
@@ -79,36 +79,36 @@ const (
 )
 
 type wrapperConfig struct {
-	serverProfiles           []*discovery.Profile
-	merchantProfileResolver  MerchantProfileResolver
-	checkoutStateResolver    CheckoutStateResolver
-	merchantURL              string
-	fetcher                  *discovery.Fetcher
-	agentResolver            AgentProfileResolver
-	requireAgent             bool
-	allowedOrigins           []string
-	hook                     telemetry.Hook
-	logger                   *slog.Logger
-	debugLogging             bool
-	clock                    func() time.Time
-	maxIdemEntries           int
-	maxSessions              int
-	defaultSessionTTL        time.Duration
-	sessionTTLSkew           time.Duration
-	idempotencyLeaseTTL      time.Duration
-	idempotencyRecordTTL     time.Duration
-	checkoutSessionStore     CheckoutSessionStore
-	idempotencyStore         IdempotencyStore
-	specRegistry             *spec.Registry
-	specRegistrySet          bool
-	wireValidationMode       WireValidationMode
-	codecRegistry            *schema.CodecRegistry
-	allowCodecFallback       bool
-	allowInsecureLoopback    bool
-	tokenVerifier            identity.TokenVerifier
-	requireIdentityAll       bool
-	requireIdentityOps       map[string]bool
-	operationScopes          map[string][]string
+	serverProfiles               []*discovery.Profile
+	merchantProfileResolver      MerchantProfileResolver
+	checkoutStateResolver        CheckoutStateResolver
+	merchantURL                  string
+	fetcher                      *discovery.Fetcher
+	agentResolver                AgentProfileResolver
+	requireAgent                 bool
+	allowedOrigins               []string
+	hook                         telemetry.Hook
+	logger                       *slog.Logger
+	debugLogging                 bool
+	clock                        func() time.Time
+	maxIdemEntries               int
+	maxSessions                  int
+	defaultSessionTTL            time.Duration
+	sessionTTLSkew               time.Duration
+	idempotencyLeaseTTL          time.Duration
+	idempotencyRecordTTL         time.Duration
+	checkoutSessionStore         CheckoutSessionStore
+	idempotencyStore             IdempotencyStore
+	specRegistry                 *spec.Registry
+	specRegistrySet              bool
+	wireValidationMode           WireValidationMode
+	codecRegistry                *schema.CodecRegistry
+	allowCodecFallback           bool
+	allowInsecureLoopback        bool
+	tokenVerifier                identity.TokenVerifier
+	requireIdentityAll           bool
+	requireIdentityOps           map[string]bool
+	operationScopes              map[string][]string
 	strictCapabilityMatching     bool
 	trustForwardedIdentity       bool
 	allowExplicitCardCredentials bool

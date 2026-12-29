@@ -4,7 +4,7 @@ import (
 	"crypto/ed25519"
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
+	"ucp.abcubed3.dev/ap2bridge"
 )
 
 func ExampleSignCheckoutRaw() {

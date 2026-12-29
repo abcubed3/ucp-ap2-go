@@ -9,11 +9,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/mcp"
+	"ucp.abcubed3.dev/transport/rest"
 )
 
 // ConformanceOutcome summarizes deterministic outcomes from [RunConformanceSuite]

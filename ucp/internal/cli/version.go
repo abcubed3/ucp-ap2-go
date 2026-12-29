@@ -5,9 +5,9 @@ import (
 	"io"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2"
-	"github.com/abcubed3/ucp-ap2-go/ucp"
-	"github.com/abcubed3/ucp-ap2-go/ucp/google"
+	"ap2.abcubed3.dev"
+	"ucp.abcubed3.dev"
+	"ucp.abcubed3.dev/google"
 )
 
 type versionOutput struct {

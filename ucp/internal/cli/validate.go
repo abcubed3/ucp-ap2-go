@@ -8,7 +8,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/google"
+	"ucp.abcubed3.dev/google"
 )
 
 func runValidate(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {

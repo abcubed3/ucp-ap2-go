@@ -4,7 +4,7 @@ import (
 	"fmt"
 
 	"github.com/abcubed3/ucp-ap2-go/connect"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/a2a"
+	"ucp.abcubed3.dev/transport/a2a"
 )
 
 func ExampleErrorFromTransport() {

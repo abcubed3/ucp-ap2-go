@@ -7,8 +7,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/schema"
 )
 
 func BenchmarkSignAndVerifyCheckout(b *testing.B) {

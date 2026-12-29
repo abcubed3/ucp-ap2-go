@@ -5,7 +5,7 @@ import (
 	"net/http"
 
 	"github.com/abcubed3/ucp-ap2-go/connect/a2agrpc"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ucp.abcubed3.dev/transport"
 )
 
 func ExampleNewHandler() {

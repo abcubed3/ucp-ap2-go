@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/transport"
 )
 
 type searchOnlyCatalog struct{}

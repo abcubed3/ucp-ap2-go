@@ -4,9 +4,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/negotiate"
+	"ucp.abcubed3.dev/schema"
 )
 
 func TestLodgingCapabilityNegotiationAndDAGPruning(t *testing.T) {

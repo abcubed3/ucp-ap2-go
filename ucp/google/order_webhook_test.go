@@ -14,8 +14,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
 )
 
 func validTestOrder() *schema.Order {
@@ -384,15 +384,15 @@ func TestOrderWebhookClientBackoffWithSynctest(t *testing.T) {
 		}
 
 		client, err := NewOrderWebhookClient(OrderWebhookConfig{
-			EndpointURL:           "https://shoppingdataintegration.googleapis.com/v1/webhooks/partners/p1/events/order",
-			APIKey:                "key",
-			KeyID:                 "k1",
-			PrivateKey:            priv,
-			Timeout:               2 * time.Second,
-			MaxAttempts:           3,
-			BackoffSchedule:       []time.Duration{5 * time.Second, 10 * time.Second},
-			HTTPClient:            fakeClient,
-			AllowPrivateNetworks:  true,
+			EndpointURL:          "https://shoppingdataintegration.googleapis.com/v1/webhooks/partners/p1/events/order",
+			APIKey:               "key",
+			KeyID:                "k1",
+			PrivateKey:           priv,
+			Timeout:              2 * time.Second,
+			MaxAttempts:          3,
+			BackoffSchedule:      []time.Duration{5 * time.Second, 10 * time.Second},
+			HTTPClient:           fakeClient,
+			AllowPrivateNetworks: true,
 		})
 		if err != nil {
 			t.Fatalf("NewOrderWebhookClient: %v", err)

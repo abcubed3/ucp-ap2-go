@@ -3,16 +3,16 @@ package agent
 import (
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"ap2.abcubed3.dev/mandate"
 )
 
 // EscalationAction provides pre-populated Direct-mode mandate parameters so a
 // Shopping Agent can escalate to a Human-Present Trusted Surface whenever
 // autonomous constraints fail or an `unresolved_constraint` Rejection Receipt arrives.
 type EscalationAction struct {
-	HandleID               MandateHandleID
-	ErrorCode              string
-	Reason                 string
+	HandleID                MandateHandleID
+	ErrorCode               string
+	Reason                  string
 	SuggestedDirectCheckout *mandate.CheckoutMandate
 	SuggestedDirectPayment  *mandate.PaymentMandate
 }

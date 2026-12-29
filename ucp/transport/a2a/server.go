@@ -20,15 +20,15 @@ import (
 	"sync"
 	"time"
 
-	ap2a2a "github.com/abcubed3/ucp-ap2-go/ap2/a2a"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
-	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	ap2a2a "ap2.abcubed3.dev/a2a"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/identity"
+	"ucp.abcubed3.dev/negotiate"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/telemetry"
+	"ucp.abcubed3.dev/transport"
 )
 
 const (

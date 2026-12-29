@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/internal/pii"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/internal/pii"
+	"ucp.abcubed3.dev/schema"
 )
 
 // DelegationInstrumentAcquisition identifies the UCP payment delegation mode

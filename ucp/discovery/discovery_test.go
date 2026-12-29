@@ -17,9 +17,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/spec"
+	"ucp.abcubed3.dev/telemetry"
 )
 
 func sampleValidProfile(version string) Profile {

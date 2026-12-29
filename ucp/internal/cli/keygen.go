@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
 )
 
 type keygenOutput struct {

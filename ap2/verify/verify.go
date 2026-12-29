@@ -7,7 +7,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
+	"ap2.abcubed3.dev/telemetry"
 )
 
 // VerifyDirect performs pure, stateless verification of a human-present AP2 v0.2

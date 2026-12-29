@@ -17,12 +17,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2"
-	"github.com/abcubed3/ucp-ap2-go/ucp"
-	"github.com/abcubed3/ucp-ap2-go/ucp/google"
-	"github.com/abcubed3/ucp-ap2-go/ucp/internal/cli"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"ap2.abcubed3.dev"
+	"ucp.abcubed3.dev"
+	"ucp.abcubed3.dev/google"
+	"ucp.abcubed3.dev/internal/cli"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
 )
 
 func runCLI(t *testing.T, args []string, stdin string) (code int, stdout, stderr string) {

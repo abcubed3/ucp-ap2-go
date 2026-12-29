@@ -7,10 +7,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/payment"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/transport"
 )
 
 // Canonical UCP Embedded Checkout Protocol (ECP) and Embedded Cart Protocol
@@ -378,11 +378,11 @@ func (p *PaymentCredentialRequestParams) Validate() error {
 // ec.payment.credential_request, carrying tokenized PaymentInstrument(s) and
 // optional AP2 mandates.
 type PaymentCredentialResponse struct {
-	Instrument     *schema.PaymentInstrument  `json:"instrument,omitzero"`
-	Instruments    []schema.PaymentInstrument `json:"instruments,omitzero"`
+	Instrument     *schema.PaymentInstrument   `json:"instrument,omitzero"`
+	Instruments    []schema.PaymentInstrument  `json:"instruments,omitzero"`
 	AP2            *ap2bridge.AP2CheckoutBlock `json:"ap2,omitzero"`
-	BillingAddress *schema.PostalAddress      `json:"billing_address,omitzero"`
-	Metadata       map[string]any             `json:"metadata,omitzero"`
+	BillingAddress *schema.PostalAddress       `json:"billing_address,omitzero"`
+	Metadata       map[string]any              `json:"metadata,omitzero"`
 }
 
 // Validate enforces schema validity and strict PCI raw-PAN rejection on r.

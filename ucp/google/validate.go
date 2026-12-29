@@ -11,14 +11,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/identity"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/schema/legacy"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/spec"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/ucpcheck"
 )
 
 // Severity classifies the outcome of a single readiness diagnostic check.

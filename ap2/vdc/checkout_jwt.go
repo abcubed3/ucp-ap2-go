@@ -9,7 +9,7 @@ import (
 	"math/bits"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"ap2.abcubed3.dev/jcs"
 )
 
 // ErrLowEntropyCheckoutJWT indicates an EdDSA checkout_jwt lacks the minimum

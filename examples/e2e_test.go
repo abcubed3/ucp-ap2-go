@@ -22,29 +22,29 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
 	"github.com/abcubed3/ucp-ap2-go/examples/agent"
 	"github.com/abcubed3/ucp-ap2-go/examples/merchant"
 	"github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy"
-	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/negotiate"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/mcp"
+	"ucp.abcubed3.dev/transport/proxy"
+	"ucp.abcubed3.dev/webhooks"
 )
 
 func TestEndToEndAutonomousCheckoutRESTAndMCP(t *testing.T) {
@@ -1180,7 +1180,7 @@ func TestEndToEndReverseProxyLoopback(t *testing.T) {
 		TenantID:                      proxyBase,
 		VerifyPaymentMandateInProcess: true,
 		CheckoutSessionStore:          sessionStore,
-		RedemptionStore:      redemptionGuard,
+		RedemptionStore:               redemptionGuard,
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return userJWK, nil, nil
 		},

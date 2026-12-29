@@ -3,7 +3,7 @@ package signing_test
 import (
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"ucp.abcubed3.dev/signing"
 )
 
 func ExampleFormatUCPAgentWithVersion() {

@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"ap2.abcubed3.dev/mandate"
 )
 
 func benchmarkCNF() map[string]any {

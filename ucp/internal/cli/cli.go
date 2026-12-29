@@ -20,8 +20,8 @@ import (
 	"runtime/debug"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/google"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/google"
 )
 
 // Exit codes returned by Run.
@@ -37,7 +37,7 @@ const (
 )
 
 // Version is the CLI version string. Build scripts may override it via
-// -ldflags "-X github.com/abcubed3/ucp-ap2-go/ucp/internal/cli.Version=vX.Y.Z".
+// -ldflags "-X ucp.abcubed3.dev/internal/cli.Version=vX.Y.Z".
 var Version = "dev"
 
 func resolvedCLIVersion() string {

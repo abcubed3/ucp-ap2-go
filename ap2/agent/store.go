@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"ap2.abcubed3.dev/mandate"
 )
 
 // MandateHandleID is an opaque, LLM-safe handle referencing a stored mandate

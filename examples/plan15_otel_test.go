@@ -7,15 +7,15 @@ import (
 	"testing"
 
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/proxy"
+	"ucp.abcubed3.dev/transport/rest"
 )
 
 type plan15RoundTripFunc func(*http.Request) (*http.Response, error)

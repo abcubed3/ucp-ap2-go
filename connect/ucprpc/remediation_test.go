@@ -15,10 +15,10 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/connect"
 	"github.com/abcubed3/ucp-ap2-go/connect/gen/ucprpcv1"
 	"github.com/abcubed3/ucp-ap2-go/connect/ucprpc"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/telemetry"
+	"ucp.abcubed3.dev/transport"
 )
 
 type declineSpyHook struct {

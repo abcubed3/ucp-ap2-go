@@ -7,8 +7,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/mandate"
 )
 
 // CheckoutContext captures the normalized checkout fields extracted from a
@@ -225,10 +225,10 @@ func ExtractCheckoutContext(checkoutPayload []byte) (*CheckoutContext, error) {
 
 func extractCheckoutContextTrusted(checkoutPayload []byte) (*CheckoutContext, error) {
 	var raw struct {
-		ID        string            `json:"id"`
-		Currency  string            `json:"currency"`
-		Merchant  *mandate.Merchant `json:"merchant"`
-		Totals    []struct {
+		ID       string            `json:"id"`
+		Currency string            `json:"currency"`
+		Merchant *mandate.Merchant `json:"merchant"`
+		Totals   []struct {
 			Type   string `json:"type"`
 			Amount int64  `json:"amount"`
 		} `json:"totals"`

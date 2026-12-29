@@ -13,12 +13,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/telemetry"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
 )
 
 // SignCheckoutInput supplies checkout parameters referenced by an opaque handle
@@ -34,17 +34,17 @@ type SignCheckoutInput struct {
 
 // SignPaymentInput supplies Closed Payment Mandate terms referenced by an opaque handle.
 type SignPaymentInput struct {
-	Payee             mandate.Merchant
-	PaymentAmount     mandate.Amount
-	PaymentInstrument mandate.PaymentInstrument
-	TransactionID     string
-	PISP              *mandate.PISP
-	ExecutionDate     string
+	Payee              mandate.Merchant
+	PaymentAmount      mandate.Amount
+	PaymentInstrument  mandate.PaymentInstrument
+	TransactionID      string
+	PISP               *mandate.PISP
+	ExecutionDate      string
 	OpenCheckoutSDHash string
-	Audience          string
-	Nonce             string
-	PeriodKey         string
-	ClosedExpiresAt   int64
+	Audience           string
+	Nonce              string
+	PeriodKey          string
+	ClosedExpiresAt    int64
 }
 
 // SignedPresentation holds the minimized `dSD-JWT` chain produced by [MandateSigner]
@@ -87,17 +87,17 @@ type MandateSignerConfig struct {
 // enforces constraint validation, minimal disclosure selection, and the normative
 // anti-double-spend lock across opaque [MandateHandleID] references.
 type MandateSigner struct {
-	signer        crypto.Signer
-	keyID         string
-	store         MandateStore
-	registry      *verify.ConstraintRegistry
-	instRegistry  *mandate.InstrumentBinderRegistry
-	clock         func() time.Time
-	clockSkew     time.Duration
-	maxTTL        time.Duration
-	location      *time.Location
-	onExecution   func(AutonomousExecutionEvent)
-	observer      telemetry.Observer
+	signer       crypto.Signer
+	keyID        string
+	store        MandateStore
+	registry     *verify.ConstraintRegistry
+	instRegistry *mandate.InstrumentBinderRegistry
+	clock        func() time.Time
+	clockSkew    time.Duration
+	maxTTL       time.Duration
+	location     *time.Location
+	onExecution  func(AutonomousExecutionEvent)
+	observer     telemetry.Observer
 }
 
 // NewMandateSigner creates a [MandateSigner] wrapping cfg.Signer with

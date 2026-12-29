@@ -14,7 +14,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/schema"
 )
 
 // GooglePayEnvironment identifies the Google Pay operating environment.

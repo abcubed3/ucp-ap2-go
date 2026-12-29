@@ -18,22 +18,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ucp"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/embedded"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/vdc"
+	"ucp.abcubed3.dev"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/negotiate"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/spec"
+	"ucp.abcubed3.dev/telemetry"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/embedded"
+	"ucp.abcubed3.dev/transport/mcp"
+	"ucp.abcubed3.dev/transport/proxy"
+	"ucp.abcubed3.dev/ucpcheck"
 )
 
 func loadVectorFile(t *testing.T, name string, dst any) {
@@ -548,10 +548,10 @@ func assertEqualJSON(t *testing.T, label string, got, want json.RawMessage) {
 }
 
 type ap2PaymentAuthVectorsDoc struct {
-	SpecVersion        string          `json:"spec_version"`
-	UpstreamAP2Commit  string          `json:"upstream_ap2_commit"`
-	DiscoveryProfile   json.RawMessage `json:"discovery_profile"`
-	PaymentAuthResps   []struct {
+	SpecVersion       string          `json:"spec_version"`
+	UpstreamAP2Commit string          `json:"upstream_ap2_commit"`
+	DiscoveryProfile  json.RawMessage `json:"discovery_profile"`
+	PaymentAuthResps  []struct {
 		Name       string          `json:"name"`
 		Version    string          `json:"version"`
 		Extensions []string        `json:"extensions"`

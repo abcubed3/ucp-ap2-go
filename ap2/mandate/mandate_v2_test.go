@@ -6,8 +6,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/mandate"
 )
 
 func TestV2MandatesAndCoreTypesRoundTrip(t *testing.T) {

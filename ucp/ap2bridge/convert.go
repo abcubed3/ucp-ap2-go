@@ -4,10 +4,10 @@ import (
 	"cmp"
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/vdc"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/schema"
 )
 
 // ToAP2Amount converts a UCP [schema.Money] value into a validated AP2 v0.2

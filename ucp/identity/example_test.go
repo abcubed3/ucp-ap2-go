@@ -3,7 +3,7 @@ package identity_test
 import (
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
+	"ucp.abcubed3.dev/identity"
 )
 
 func ExampleBuildAuthorizationURL() {

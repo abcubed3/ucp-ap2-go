@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"ucp.abcubed3.dev/discovery"
 )
 
 // DefaultAPIKeyHeader is the default HTTP header carrying the merchant API key

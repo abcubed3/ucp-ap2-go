@@ -14,10 +14,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
-	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/identity"
+	"ucp.abcubed3.dev/negotiate"
+	"ucp.abcubed3.dev/schema"
 )
 
 // Standard UCP operation identifiers used for routing, telemetry, and MCP mapping.

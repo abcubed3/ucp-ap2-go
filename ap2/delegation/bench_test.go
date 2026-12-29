@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/delegation"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"ap2.abcubed3.dev/delegation"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/vdc"
 )
 
 func benchDPCPKI(b *testing.B, now time.Time) (*ecdsa.PrivateKey, []string, *x509.CertPool) {

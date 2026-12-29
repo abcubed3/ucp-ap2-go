@@ -14,10 +14,10 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/spec"
+	"ucp.abcubed3.dev/transport"
 )
 
 const (

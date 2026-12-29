@@ -17,17 +17,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/agent"
-	"github.com/abcubed3/ucp-ap2-go/ap2/delegation"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/provider"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ap2.abcubed3.dev/agent"
+	"ap2.abcubed3.dev/delegation"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/provider"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/negotiate"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/transport"
 )
 
 func TestMintUCPCheckoutMandateMultiCurveAndDPCX5CAndErrors(t *testing.T) {

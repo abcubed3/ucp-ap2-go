@@ -12,10 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"ap2.abcubed3.dev/verify"
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	ucptelemetry "github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
@@ -23,6 +21,8 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	"ucp.abcubed3.dev/signing"
+	ucptelemetry "ucp.abcubed3.dev/telemetry"
 )
 
 // --- API-only trace & metric spies (zero otel/sdk imports) ---

@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/telemetry"
+	"ap2.abcubed3.dev/vdc"
 )
 
 // ChainVerifyOptions configures AP2 v0.2 Direct and Autonomous `dSD-JWT` chain verification.

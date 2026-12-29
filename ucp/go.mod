@@ -1,9 +1,9 @@
-module github.com/abcubed3/ucp-ap2-go/ucp
+module ucp.abcubed3.dev
 
 go 1.27
 
 require (
-	github.com/abcubed3/ucp-ap2-go/ap2 v0.2.0
+	ap2.abcubed3.dev v0.2.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 )
 

@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/schema"
 )
 
 func TestOrderedMapKeys(t *testing.T) {

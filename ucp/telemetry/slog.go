@@ -5,7 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/internal/pii"
+	"ucp.abcubed3.dev/internal/pii"
 )
 
 // SlogOption configures a [*SlogHook].

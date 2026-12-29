@@ -1,3 +1,3 @@
-module github.com/abcubed3/ucp-ap2-go/ap2
+module ap2.abcubed3.dev
 
 go 1.27

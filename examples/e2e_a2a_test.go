@@ -11,24 +11,24 @@ import (
 	"testing"
 	"time"
 
-	ap2a2a "github.com/abcubed3/ucp-ap2-go/ap2/a2a"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	ap2a2a "ap2.abcubed3.dev/a2a"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
 	"github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/a2a"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/a2a"
+	"ucp.abcubed3.dev/ucpcheck"
 )
 
 func TestEndToEndA2AAutonomousAP2WithOTel(t *testing.T) {
@@ -85,7 +85,7 @@ func TestEndToEndA2AAutonomousAP2WithOTel(t *testing.T) {
 		ucpcheck.WithTelemetryHook(ucpHook),
 		ucpcheck.WithRequireSignatures(true),
 		ucpcheck.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{
-			Telemetry: ucpHook,
+			Telemetry:                     ucpHook,
 			VerifyPaymentMandateInProcess: true,
 			VerifyOptions: verify.ChainVerifyOptions{
 				Observer: ap2Obs,

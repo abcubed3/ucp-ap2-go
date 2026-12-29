@@ -1,6 +1,6 @@
 package schema
 
-import "github.com/abcubed3/ucp-ap2-go/ucp/internal/jsonpath"
+import "ucp.abcubed3.dev/internal/jsonpath"
 
 // ValidateJSONPath validates basic RFC 9535 JSONPath syntax: "$" root
 // identifier followed by zero or more child/descendant member, wildcard,

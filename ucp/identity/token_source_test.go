@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
+	"ap2.abcubed3.dev/vdc"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/identity"
 )
 
 func TestCachingTokenSourceCacheHitAndEarlyExpiryRefresh(t *testing.T) {

@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/abcubed3/ucp-ap2-go/connect/gen/ucprpcv1"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"ucp.abcubed3.dev/discovery"
 )
 
 func FuzzRecoverableAndStreamPage(f *testing.F) {

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"ap2.abcubed3.dev/vdc"
 )
 
 var benchJWSPayload = []byte(`{"iss":"https://issuer.example","sub":"agent-01","aud":"https://merchant.example","iat":1780000000,"exp":1780003600,"checkout_hash":"abc123def456","amount_minor":12990,"currency":"USD"}`)

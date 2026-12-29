@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/payment"
+	"ucp.abcubed3.dev/schema"
 )
 
 func TestNegotiatePaymentHandlersRespectsMapOrder(t *testing.T) {

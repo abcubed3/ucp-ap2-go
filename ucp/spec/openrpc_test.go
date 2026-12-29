@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
+	"ucp.abcubed3.dev/spec"
 )
 
 func TestDefaultRegistryOpenRPCToolsShopping(t *testing.T) {

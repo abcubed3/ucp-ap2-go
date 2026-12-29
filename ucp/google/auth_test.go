@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/signing"
 )
 
 func generateTestRootCAPEM(t *testing.T) ([]byte, *x509.Certificate) {

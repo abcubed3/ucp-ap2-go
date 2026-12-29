@@ -32,16 +32,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/a2a"
-	"github.com/abcubed3/ucp-ap2-go/ap2/agent"
-	"github.com/abcubed3/ucp-ap2-go/ap2/delegation"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/processor"
-	"github.com/abcubed3/ucp-ap2-go/ap2/provider"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	ap2telemetry "github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"ap2.abcubed3.dev/a2a"
+	"ap2.abcubed3.dev/agent"
+	"ap2.abcubed3.dev/delegation"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/processor"
+	"ap2.abcubed3.dev/provider"
+	"ap2.abcubed3.dev/receipt"
+	ap2telemetry "ap2.abcubed3.dev/telemetry"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
 )
 
 // Result captures the verified outputs of the standalone 5-role AP2 v0.2 flow run.
@@ -126,17 +126,17 @@ func RunAt(ctx context.Context, now time.Time) (*Result, error) {
 	}
 
 	const (
-		merchantID   = "merchant.example.com"
-		cpIssuer     = "https://cp.example.com"
-		processorID  = "proc.example.com"
-		agentOrigin  = "https://agent.example.com"
-		checkoutID   = "chk_auto_001"
-		orderID      = "ord_auto_001"
-		paymentID    = "pay_auto_001"
-		nonce        = "a2a-nonce-001"
-		hiddenMerch  = "Hidden Secret Boutique"
-		unusedInstr  = "card_hidden_9999"
-		chosenInstr  = "card_visa_4242"
+		merchantID  = "merchant.example.com"
+		cpIssuer    = "https://cp.example.com"
+		processorID = "proc.example.com"
+		agentOrigin = "https://agent.example.com"
+		checkoutID  = "chk_auto_001"
+		orderID     = "ord_auto_001"
+		paymentID   = "pay_auto_001"
+		nonce       = "a2a-nonce-001"
+		hiddenMerch = "Hidden Secret Boutique"
+		unusedInstr = "card_hidden_9999"
+		chosenInstr = "card_visa_4242"
 	)
 
 	obs := &eventRecorder{}
@@ -528,11 +528,11 @@ func RunAt(ctx context.Context, now time.Time) (*Result, error) {
 		return nil, err
 	}
 	settleRes, err := mpp.VerifyAndSettlePayment(ctx, processor.SettleRequest{
-		PaymentToken:        issuedCred.Token,
-		CheckoutJWT:         checkoutJWT,
-		OpenCheckoutSDHash:  openCheckoutSDHash,
-		ExpectedAudience:    merchantID,
-		ExpectedNonce:       nonce,
+		PaymentToken:       issuedCred.Token,
+		CheckoutJWT:        checkoutJWT,
+		OpenCheckoutSDHash: openCheckoutSDHash,
+		ExpectedAudience:   merchantID,
+		ExpectedNonce:      nonce,
 		Authorizer: func(context.Context, processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
 			return processor.AuthorizeDecision{
 				Approved:              true,

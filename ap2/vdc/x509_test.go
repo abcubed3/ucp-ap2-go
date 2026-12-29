@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"ap2.abcubed3.dev/vdc"
 )
 
 func TestES384AndES512SignVerifyRoundTrip(t *testing.T) {

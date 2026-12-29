@@ -179,7 +179,7 @@ jobs:
           branch="release/${RELEASE_VERSION}-wave2a-ucp"
 
           if ! awk -v ver="$RELEASE_VERSION" '
-            $0 !~ /=>/ && $1 == "github.com/abcubed3/ucp-ap2-go/ap2" && $2 == ver { found = 1 }
+            $0 !~ /=>/ && $1 == "ap2.abcubed3.dev" && $2 == ver { found = 1 }
             END { exit(found ? 0 : 1) }
           ' ucp/go.mod; then
             ./scripts/release.sh --stage wave2a-ucp-pin --branch "$branch" --push-branch "$RELEASE_VERSION"
@@ -270,8 +270,8 @@ jobs:
           branch="release/${RELEASE_VERSION}-wave2b-otel"
 
           if ! (
-            awk -v ver="$RELEASE_VERSION" '$0 !~ /=>/ && $1 == "github.com/abcubed3/ucp-ap2-go/ap2" && $2 == ver { found = 1 } END { exit(found ? 0 : 1) }' otel/go.mod &&
-            awk -v ver="$RELEASE_VERSION" '$0 !~ /=>/ && $1 == "github.com/abcubed3/ucp-ap2-go/ucp" && $2 == ver { found = 1 } END { exit(found ? 0 : 1) }' otel/go.mod
+            awk -v ver="$RELEASE_VERSION" '$0 !~ /=>/ && $1 == "ap2.abcubed3.dev" && $2 == ver { found = 1 } END { exit(found ? 0 : 1) }' otel/go.mod &&
+            awk -v ver="$RELEASE_VERSION" '$0 !~ /=>/ && $1 == "ucp.abcubed3.dev" && $2 == ver { found = 1 } END { exit(found ? 0 : 1) }' otel/go.mod
           ); then
             ./scripts/release.sh --stage wave2b-otel-pin --branch "$branch" --push-branch "$RELEASE_VERSION"
 
@@ -373,10 +373,10 @@ jobs:
           package main
 
           import (
-          	_ "github.com/abcubed3/ucp-ap2-go/ap2"
+          	_ "ap2.abcubed3.dev"
           	_ "github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
           	_ "github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
-          	_ "github.com/abcubed3/ucp-ap2-go/ucp"
+          	_ "ucp.abcubed3.dev"
           )
 
           func main() {}
@@ -386,8 +386,8 @@ jobs:
           GOWORK=off go mod init example.com/ucp-ap2-smoke
           GOWORK=off go mod edit -go="${GO_VERSION}"
           GOWORK=off GOPROXY=https://proxy.golang.org,direct go get \
-            "github.com/abcubed3/ucp-ap2-go/ap2@${RELEASE_VERSION}" \
-            "github.com/abcubed3/ucp-ap2-go/ucp@${RELEASE_VERSION}" \
+            "ap2.abcubed3.dev@${RELEASE_VERSION}" \
+            "ucp.abcubed3.dev@${RELEASE_VERSION}" \
             "github.com/abcubed3/ucp-ap2-go/otel@${RELEASE_VERSION}"
           GOWORK=off GOPROXY=https://proxy.golang.org,direct go mod tidy
           GOWORK=off go build ./...
@@ -396,13 +396,16 @@ jobs:
           echo "$MOD_LIST"
 
           for mod in ap2 ucp otel; do
-            if ! printf '%s\n' "$MOD_LIST" | grep -Fqx "github.com/abcubed3/ucp-ap2-go/${mod} ${RELEASE_VERSION}"; then
-              echo "ERROR: expected github.com/abcubed3/ucp-ap2-go/${mod} ${RELEASE_VERSION} in smoke module list" >&2
+            mod_path="github.com/abcubed3/ucp-ap2-go/${mod}"
+            [ "$mod" = "ap2" ] && mod_path="ap2.abcubed3.dev"
+            [ "$mod" = "ucp" ] && mod_path="ucp.abcubed3.dev"
+            if ! printf '%s\n' "$MOD_LIST" | grep -Fqx "${mod_path} ${RELEASE_VERSION}"; then
+              echo "ERROR: expected ${mod_path} ${RELEASE_VERSION} in smoke module list" >&2
               exit 1
             fi
           done
 
-          if printf '%s\n' "$MOD_LIST" | grep -Eq '^github\.com/abcubed3/ucp-ap2-go/.*v0\.0\.0'; then
+          if printf '%s\n' "$MOD_LIST" | grep -Eq '^(ap2\.abcubed3\.dev|ucp\.abcubed3\.dev|github\.com/abcubed3/ucp-ap2-go/).*v0\.0\.0'; then
             echo "ERROR: unexpected v0.0.0 pseudo-version leaked into external consumer module" >&2
             exit 1
           fi

@@ -7,10 +7,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ucp.abcubed3.dev/payment"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/telemetry"
+	"ucp.abcubed3.dev/transport"
 )
 
 const (

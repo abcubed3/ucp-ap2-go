@@ -21,7 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/internal/jsonpath"
+	"ucp.abcubed3.dev/internal/jsonpath"
 )
 
 // Bundle represents a compiled set of interconnected Draft 2020-12 JSON Schema

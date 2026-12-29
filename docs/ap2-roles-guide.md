@@ -1,6 +1,6 @@
 # AP2 v0.2 Multi-Role Coordination Guide
 
-This guide walks through an end-to-end **Agent Payments Protocol (AP2 `v0.2`)** autonomous transaction across all four role packages in the stdlib-only `github.com/abcubed3/ucp-ap2-go/ap2` module:
+This guide walks through an end-to-end **Agent Payments Protocol (AP2 `v0.2`)** autonomous transaction across all four role packages in the stdlib-only `ap2.abcubed3.dev` module:
 
 - **OpenID4VP Delegation (`ap2/delegation`)**: Wallet `com.emvco.dpc` delegation, `transaction_data` UI parity digests, and high-entropy nonces.
 - **Shopping Agent (`ap2/agent`)**: Key-isolated `MandateSigner` with opaque handles, pre-sign constraint evaluation (`EscalationRequiredError`), anti-double-spend `MandateStore` leases, selective-disclosure redaction, and `unresolved_constraint` Rejection Receipt handle unlock.

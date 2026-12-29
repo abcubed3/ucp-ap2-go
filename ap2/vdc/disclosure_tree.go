@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"ap2.abcubed3.dev/jcs"
 )
 
 // Supported RFC 9901 _sd_alg values and structural safety bounds.

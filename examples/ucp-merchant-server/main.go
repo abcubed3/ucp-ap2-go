@@ -20,17 +20,17 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"ap2.abcubed3.dev/telemetry"
+	"ap2.abcubed3.dev/vdc"
 	"github.com/abcubed3/ucp-ap2-go/examples/merchant"
 	"github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
 	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	ucptelemetry "github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"ucp.abcubed3.dev/discovery"
+	ucptelemetry "ucp.abcubed3.dev/telemetry"
 )
 
 func main() {

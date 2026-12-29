@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/vdc"
 )
 
 // Receipt JOSE typ headers, discriminated v0.2 statuses, and Action Authorization

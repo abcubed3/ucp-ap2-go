@@ -6,8 +6,8 @@ import (
 	"math"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/spec"
 )
 
 func int64Ptr(v int64) *int64 { return &v }

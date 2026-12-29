@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/verify"
 )
 
 func TestDinicMaxFlowLineItems(t *testing.T) {

@@ -6,7 +6,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"ap2.abcubed3.dev/mandate"
 )
 
 // MaxLineItemNodes bounds total bipartite graph nodes (source + SKUs +

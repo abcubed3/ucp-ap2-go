@@ -92,11 +92,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
-	"github.com/abcubed3/ucp-ap2-go/ucp/webhooks"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/mcp"
+	"ucp.abcubed3.dev/ucpcheck"
+	"ucp.abcubed3.dev/webhooks"
 )
 
 func TestRedisStoreContracts(t *testing.T) {

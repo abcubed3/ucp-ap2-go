@@ -23,8 +23,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/telemetry"
 )
 
 const (

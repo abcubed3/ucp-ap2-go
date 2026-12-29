@@ -8,12 +8,12 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/telemetry"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
 )
 
 // TokenFormat selects how [CredentialProvider] serializes issued payment tokens.
@@ -57,15 +57,15 @@ type CredentialProviderConfig struct {
 
 // CredentialProvider implements the AP2 v0.2 Credential Provider role.
 type CredentialProvider struct {
-	issuer    string
-	signer    crypto.Signer
-	keyID     string
-	store     PaymentTokenStore
-	tokenFmt  TokenFormat
-	tokenTTL  time.Duration
-	clock     func() time.Time
-	baseOpts  verify.ChainVerifyOptions
-	observer  telemetry.Observer
+	issuer   string
+	signer   crypto.Signer
+	keyID    string
+	store    PaymentTokenStore
+	tokenFmt TokenFormat
+	tokenTTL time.Duration
+	clock    func() time.Time
+	baseOpts verify.ChainVerifyOptions
+	observer telemetry.Observer
 }
 
 // NewCredentialProvider constructs a [CredentialProvider].

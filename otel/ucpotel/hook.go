@@ -10,16 +10,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	ucptelemetry "github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"ap2.abcubed3.dev/verify"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/signing"
+	ucptelemetry "ucp.abcubed3.dev/telemetry"
 )
 
 // OpenTelemetry span, metric, and instrumentation defaults for UCP subsystems.

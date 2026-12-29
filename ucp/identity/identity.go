@@ -17,7 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/schema"
 )
 
 // Standard UCP Identity Linking capability identifier, OAuth 2.0 scopes, grant

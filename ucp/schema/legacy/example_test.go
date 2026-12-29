@@ -3,8 +3,8 @@ package legacy_test
 import (
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/schema/legacy"
 )
 
 func ExampleCodec20260111() {

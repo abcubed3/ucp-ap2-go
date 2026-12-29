@@ -13,15 +13,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
-	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"ap2.abcubed3.dev/jcs"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/identity"
+	"ucp.abcubed3.dev/negotiate"
+	"ucp.abcubed3.dev/payment"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/schema/legacy"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/telemetry"
 )
 
 // HeaderNegotiatedVersion is the HTTP header carrying the negotiated UCP
@@ -966,13 +966,13 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		Status:             status,
 		CompleteInProgress: status == "complete_in_progress",
 		CheckoutHash:       checkoutHash,
-		TotalAmount:      totalAmount,
-		AuthorizedAmount: authorizedAmount,
-		PaymentMode:      paymentMode,
-		PaymentTerms:     paymentTerms,
-		Currency:         currency,
-		LineItemSKUs:     lineItemSKUs,
-		ExpiresAt:        expiresAt,
+		TotalAmount:        totalAmount,
+		AuthorizedAmount:   authorizedAmount,
+		PaymentMode:        paymentMode,
+		PaymentTerms:       paymentTerms,
+		Currency:           currency,
+		LineItemSKUs:       lineItemSKUs,
+		ExpiresAt:          expiresAt,
 	})
 }
 

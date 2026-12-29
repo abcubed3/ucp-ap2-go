@@ -1,9 +1,9 @@
 const moduleOptions = {
   ucp: {
-    command: "go get github.com/abcubed3/ucp-ap2-go/ucp@v0.2.0",
+    command: "go get ucp.abcubed3.dev@v0.2.0",
     description: "UCP discovery, typed schemas, merchant services, and protocol transports.",
     detail: "UCP 2026-08-25 · REST, MCP, A2A",
-    packageURL: "https://pkg.go.dev/github.com/abcubed3/ucp-ap2-go/ucp",
+    packageURL: "https://pkg.go.dev/ucp.abcubed3.dev",
   },
   otel: {
     command: "go get github.com/abcubed3/ucp-ap2-go/otel@v0.2.0",

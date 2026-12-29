@@ -68,8 +68,8 @@ rewrite_file() {
 
 rewrite_file "README.md" '
 {
-  gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ap2@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ap2@" ver)
-  gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ucp@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ucp@" ver)
+  gsub(/ap2\.abcubed3\.dev@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "ap2.abcubed3.dev@" ver)
+  gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ucp@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "ucp.abcubed3.dev@" ver)
   gsub(/github\.com\/abcubed3\/ucp-ap2-go\/otel@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/otel@" ver)
   gsub(/github\.com\/abcubed3\/ucp-ap2-go\/connect@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/connect@" ver)
   print
@@ -79,23 +79,23 @@ rewrite_file "README.md" '
 rewrite_file "connect/README.md" '
 {
   gsub(/github\.com\/abcubed3\/ucp-ap2-go\/connect@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/connect@" ver)
-  gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ap2 v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ap2 " ver)
-  gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ucp v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ucp " ver)
+  gsub(/ap2\.abcubed3\.dev v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "ap2.abcubed3.dev " ver)
+  gsub(/ucp\.abcubed3\.dev v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "ucp.abcubed3.dev " ver)
   print
 }
 '
 
 rewrite_file "ap2/README.md" '
 {
-  gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ap2@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ap2@" ver)
+  gsub(/ap2\.abcubed3\.dev@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "ap2.abcubed3.dev@" ver)
   print
 }
 '
 
 rewrite_file "ucp/README.md" '
 {
-  gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ucp@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ucp@" ver)
-  gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ap2 v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ap2 " ver)
+  gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ucp@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "ucp.abcubed3.dev@" ver)
+  gsub(/ap2\.abcubed3\.dev v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "ap2.abcubed3.dev " ver)
   print
 }
 '
@@ -112,8 +112,8 @@ rewrite_file "otel/README.md" '
 rewrite_file "examples/go.mod" '
 {
   if ($0 !~ /=>/) {
-    gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ap2 v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ap2 " ver)
-    gsub(/github\.com\/abcubed3\/ucp-ap2-go\/ucp v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/ucp " ver)
+    gsub(/ap2\.abcubed3\.dev v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "ap2.abcubed3.dev " ver)
+    gsub(/ucp\.abcubed3\.dev v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "ucp.abcubed3.dev " ver)
     gsub(/github\.com\/abcubed3\/ucp-ap2-go\/otel v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/otel " ver)
     gsub(/github\.com\/abcubed3\/ucp-ap2-go\/connect v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?/, "github.com/abcubed3/ucp-ap2-go/connect " ver)
   }

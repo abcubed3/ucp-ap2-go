@@ -19,10 +19,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/schema/legacy"
+	"ucp.abcubed3.dev/spec"
+	"ucp.abcubed3.dev/telemetry"
 )
 
 // Profile represents a UCP /.well-known/ucp discovery profile.

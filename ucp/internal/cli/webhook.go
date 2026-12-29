@@ -13,9 +13,9 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/google"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/google"
+	"ucp.abcubed3.dev/schema"
 )
 
 const envGoogleWebhookAPIKey = "UCP_GOOGLE_WEBHOOK_API_KEY" // #nosec G101 -- environment variable name, not a secret

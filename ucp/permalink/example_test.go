@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/permalink"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/permalink"
+	"ucp.abcubed3.dev/schema"
 )
 
 func ExampleBuildURL() {

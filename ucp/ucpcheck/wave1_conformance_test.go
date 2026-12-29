@@ -8,9 +8,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/ucpcheck"
 )
 
 func doRawREST(t *testing.T, httpClient *http.Client, method, url, ucpAgent, body string) (int, []byte) {
@@ -44,7 +44,7 @@ func TestWave1ConformanceAlignments(t *testing.T) {
 
 	agentProfile := &discovery.Profile{
 		UCP: discovery.ProfileUCPMeta{
-			Version:  schema.SpecVersion,
+			Version:         schema.SpecVersion,
 			Services:        map[string][]discovery.ServiceBinding{},
 			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
 			Capabilities: map[string][]discovery.CapabilityEntry{

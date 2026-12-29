@@ -18,23 +18,23 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/embedded"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/negotiate"
+	"ucp.abcubed3.dev/payment"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/spec"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/embedded"
+	"ucp.abcubed3.dev/transport/mcp"
+	"ucp.abcubed3.dev/transport/proxy"
+	"ucp.abcubed3.dev/transport/rest"
+	"ucp.abcubed3.dev/ucpcheck"
 )
 
 func setupConformanceHarness(t *testing.T) (*ucpcheck.Server, *discovery.Profile, *ecdsa.PrivateKey, *http.Client) {
@@ -53,12 +53,12 @@ func setupConformanceHarness(t *testing.T) (*ucpcheck.Server, *discovery.Profile
 			Version:  schema.SpecVersion,
 			Services: map[string][]discovery.ServiceBinding{},
 			Capabilities: map[string][]discovery.CapabilityEntry{
-				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
-				schema.CapabilityCartID:     {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"}},
-				schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
-				schema.CapabilityLocationID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"}},
-				schema.CapabilityOrderID:    {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/order"}},
-				schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/discount", Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.CapabilityCheckoutID:             {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+				schema.CapabilityCartID:                 {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"}},
+				schema.CapabilityCatalogID:              {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+				schema.CapabilityLocationID:             {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"}},
+				schema.CapabilityOrderID:                {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/order"}},
+				schema.DiscountExtensionID:              {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/discount", Extends: []string{schema.CapabilityCheckoutID}}},
 				schema.LoyaltyExtensionID:               {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/loyalty", Extends: []string{schema.CapabilityCheckoutID}}},
 				schema.PaymentAuthenticationExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/payment-authentication", Extends: []string{schema.CapabilityCheckoutID}}},
 			},
@@ -202,11 +202,11 @@ func TestServerWithSignerKMS(t *testing.T) {
 			Version:  schema.SpecVersion,
 			Services: map[string][]discovery.ServiceBinding{},
 			Capabilities: map[string][]discovery.CapabilityEntry{
-				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
-				schema.CapabilityCartID:     {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"}},
-				schema.CapabilityCatalogID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
-				schema.CapabilityLocationID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"}},
-				schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/discount", Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.CapabilityCheckoutID:             {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/checkout"}},
+				schema.CapabilityCartID:                 {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/cart"}},
+				schema.CapabilityCatalogID:              {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/catalog"}},
+				schema.CapabilityLocationID:             {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/location"}},
+				schema.DiscountExtensionID:              {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/discount", Extends: []string{schema.CapabilityCheckoutID}}},
 				schema.LoyaltyExtensionID:               {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/loyalty", Extends: []string{schema.CapabilityCheckoutID}}},
 				schema.PaymentAuthenticationExtensionID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/2026-08-25/specification/payment-authentication", Extends: []string{schema.CapabilityCheckoutID}}},
 			},

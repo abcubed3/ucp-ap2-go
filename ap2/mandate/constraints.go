@@ -7,7 +7,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"ap2.abcubed3.dev/jcs"
 )
 
 // Official AP2 v0.2 constraint `type` identifiers.

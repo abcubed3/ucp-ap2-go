@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/internal/schematest"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/internal/schematest"
+	"ucp.abcubed3.dev/schema"
 )
 
 func TestGenerateIdempotent(t *testing.T) {

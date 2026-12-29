@@ -168,13 +168,13 @@ module example.com/conformance-harness
 go ${GO_VERSION}
 
 require (
-	github.com/abcubed3/ucp-ap2-go/ap2 v0.0.0
-	github.com/abcubed3/ucp-ap2-go/ucp v0.0.0
+	ap2.abcubed3.dev v0.0.0
+	ucp.abcubed3.dev v0.0.0
 )
 
 replace (
-	github.com/abcubed3/ucp-ap2-go/ap2 => ${ROOT_DIR}/ap2
-	github.com/abcubed3/ucp-ap2-go/ucp => ${ROOT_DIR}/ucp
+	ap2.abcubed3.dev => ${ROOT_DIR}/ap2
+	ucp.abcubed3.dev => ${ROOT_DIR}/ucp
 )
 EOF
     awk '/^cat > "\$HARNESS_DIR\/main.go" <<'\''EOF'\''$/{flag=1;next}/^EOF$/{if(flag){flag=0}}flag' "$0" > "$LOCAL_HARNESS_DIR/main.go"
@@ -467,13 +467,13 @@ module example.com/conformance-harness
 go ${GO_VERSION}
 
 require (
-	github.com/abcubed3/ucp-ap2-go/ap2 v0.0.0
-	github.com/abcubed3/ucp-ap2-go/ucp v0.0.0
+	ap2.abcubed3.dev v0.0.0
+	ucp.abcubed3.dev v0.0.0
 )
 
 replace (
-	github.com/abcubed3/ucp-ap2-go/ap2 => ${ROOT_DIR}/ap2
-	github.com/abcubed3/ucp-ap2-go/ucp => ${ROOT_DIR}/ucp
+	ap2.abcubed3.dev => ${ROOT_DIR}/ap2
+	ucp.abcubed3.dev => ${ROOT_DIR}/ucp
 )
 EOF
 
@@ -511,20 +511,20 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/proxy"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/rest"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/schema/legacy"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/mcp"
+	"ucp.abcubed3.dev/transport/proxy"
+	"ucp.abcubed3.dev/transport/rest"
+	"ucp.abcubed3.dev/ucpcheck"
 )
 
 func main() {

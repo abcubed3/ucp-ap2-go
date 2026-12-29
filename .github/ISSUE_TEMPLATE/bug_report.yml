@@ -32,8 +32,8 @@ body:
       label: Module Versions (`ap2`, `ucp`, `otel`)
       description: Versions from `go.mod` / `go list -m` for the affected modules.
       placeholder: |
-        github.com/abcubed3/ucp-ap2-go/ap2 v0.1.0
-        github.com/abcubed3/ucp-ap2-go/ucp v0.1.0
+        ap2.abcubed3.dev v0.1.0
+        ucp.abcubed3.dev v0.1.0
         github.com/abcubed3/ucp-ap2-go/otel v0.1.0
     validations:
       required: true

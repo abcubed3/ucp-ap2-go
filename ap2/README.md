@@ -1,6 +1,6 @@
 # ap2 — Agent Payments Protocol (`v0.2`) Go SDK
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/abcubed3/ucp-ap2-go/ap2.svg)](https://pkg.go.dev/github.com/abcubed3/ucp-ap2-go/ap2)
+[![Go Reference](https://pkg.go.dev/badge/ap2.abcubed3.dev.svg)](https://pkg.go.dev/ap2.abcubed3.dev)
 
 Pure-Go implementation of the **Agent Payments Protocol (AP2 `v0.2`)** using **only the Go standard library**.
 
@@ -9,7 +9,7 @@ Pure-Go implementation of the **Agent Payments Protocol (AP2 `v0.2`)** using **o
 Requires **Go 1.27+**:
 
 ```sh
-go get github.com/abcubed3/ucp-ap2-go/ap2@v0.2.0
+go get ap2.abcubed3.dev@v0.2.0
 ```
 
 ## Zero-Dependency Guarantee
@@ -21,19 +21,19 @@ go get github.com/abcubed3/ucp-ap2-go/ap2@v0.2.0
 
 | Package | Purpose |
 | --- | --- |
-| `github.com/abcubed3/ucp-ap2-go/ap2` | Module root exporting `SpecVersion = "v0.2"` |
-| `github.com/abcubed3/ucp-ap2-go/ap2/spec` | Embedded official AP2 v0.2 Draft 2020-12 JSON Schemas (mandates, receipts, shared types) and SHA-256 `lock.json` integrity verification (`DefaultRegistry`, `Load`, `LoadFromFS`) |
-| `github.com/abcubed3/ucp-ap2-go/ap2/jcs` | RFC 8785 JSON Canonicalization Scheme (`Canonicalize`, `CanonicalizeExcluding`, `DigestSHA256Base64URL`, `DigestSHA256Base64URLExcluding`) with UTF-16 sorting, duplicate-key rejection, and copy-safe `sync.Pool` buffers |
-| `github.com/abcubed3/ucp-ap2-go/ap2/mandate` | `OpenCheckoutMandateV2`, `OpenPaymentMandateV2`, `CheckoutMandate`, `PaymentMandate` (+ v0.1 compatibility types), integer minor-unit `Amount`/`Money` (`int64`), `Constraint` types, and fluent `New*Builder()` constructors |
-| `github.com/abcubed3/ucp-ap2-go/ap2/vdc` | RFC 7517/7638 `JWK` (`ES256`/`ES384`/`ES512` and `EdDSA`), JWS & detached JWS, `NewCachedPublicKeySigner`, RFC 9901 SD-JWT & delegated `dSD-JWT` chains (`DelegateMandate`, `SelectMinimalMandateDisclosures`) + `kb+jwt`, `SignCheckoutJWT`, and `Issue*Mandate` helpers |
-| `github.com/abcubed3/ucp-ap2-go/ap2/verify` | Stateless `VerifyDirectContext`, `VerifyAutonomousContext`, and 5-step `VerifyDispute` verifiers supporting `CheckoutPayload`, `checkout_jwt`, or `ExpectedCheckoutDigest` + `ExpectedTotal` fast-path verification |
-| `github.com/abcubed3/ucp-ap2-go/ap2/receipt` | Signed Success and Rejection (`Error`) `CheckoutReceipt` (`ap2-checkout-receipt+jwt`) and `PaymentReceipt` (`ap2-payment-receipt+jwt`) JWS issuance (`IssueCheckoutSuccessReceipt`, `IssueCheckoutErrorReceipt`, `IssuePaymentSuccessReceipt`, `IssuePaymentErrorReceipt`) and verification |
-| `github.com/abcubed3/ucp-ap2-go/ap2/delegation` | OpenID4VP `com.emvco.dpc` delegation verification (`VerifyDPCDelegationResponse`), RFC 8785 transaction-data digests, high-entropy nonces, and Agent ↔ Credential Provider delegation proofs |
-| `github.com/abcubed3/ucp-ap2-go/ap2/agent` | Shopping Agent `MandateSigner` with constraint-matching (`EscalationRequiredError`), atomic anti-double-spend `MandateStore` leases, and `unresolved_constraint` Rejection Receipt handle unlock |
-| `github.com/abcubed3/ucp-ap2-go/ap2/provider` | Credential Provider `CredentialProvider` (`IssuePaymentCredential`, `RecordPaymentReceipt`), `PaymentTokenStore` (`NewMemoryPaymentTokenStoreWithClock`, `CommitAt`), atomic budget/use reservation, and `composite_jws` / `opaque` payment credentials |
-| `github.com/abcubed3/ucp-ap2-go/ap2/processor` | Merchant Payment Processor (`Processor`) mandate verification, `SettlementStore` SPI (`NewMemorySettlementStore`) for atomic replay and concurrent double-settlement protection, authorization dispatch, and signed `PaymentReceipt` issuance |
-| `github.com/abcubed3/ucp-ap2-go/ap2/a2a` | Agent2Agent (`A2A` v1) `DataPart` helpers (`EncodeV1MandateDataParts`, `ExtractMandatesFromDataParts`, `EncodeV1ReceiptDataPart`, `ExtractReceiptFromDataPart`) |
-| `github.com/abcubed3/ucp-ap2-go/ap2/telemetry` | Zero-dependency `Observer`, active `SpanObserver`, v0.2 `RoleObserver` (`StartVerify`, `StartRoleOp`, `Nop`, `Safe`), `MultiObserver`, and `SlogObserver` (redacting JWTs, PANs, emails, auth headers, URL userinfo, and CRLF before 512-byte truncation) |
+| `ap2.abcubed3.dev` | Module root exporting `SpecVersion = "v0.2"` |
+| `ap2.abcubed3.dev/spec` | Embedded official AP2 v0.2 Draft 2020-12 JSON Schemas (mandates, receipts, shared types) and SHA-256 `lock.json` integrity verification (`DefaultRegistry`, `Load`, `LoadFromFS`) |
+| `ap2.abcubed3.dev/jcs` | RFC 8785 JSON Canonicalization Scheme (`Canonicalize`, `CanonicalizeExcluding`, `DigestSHA256Base64URL`, `DigestSHA256Base64URLExcluding`) with UTF-16 sorting, duplicate-key rejection, and copy-safe `sync.Pool` buffers |
+| `ap2.abcubed3.dev/mandate` | `OpenCheckoutMandateV2`, `OpenPaymentMandateV2`, `CheckoutMandate`, `PaymentMandate` (+ v0.1 compatibility types), integer minor-unit `Amount`/`Money` (`int64`), `Constraint` types, and fluent `New*Builder()` constructors |
+| `ap2.abcubed3.dev/vdc` | RFC 7517/7638 `JWK` (`ES256`/`ES384`/`ES512` and `EdDSA`), JWS & detached JWS, `NewCachedPublicKeySigner`, RFC 9901 SD-JWT & delegated `dSD-JWT` chains (`DelegateMandate`, `SelectMinimalMandateDisclosures`) + `kb+jwt`, `SignCheckoutJWT`, and `Issue*Mandate` helpers |
+| `ap2.abcubed3.dev/verify` | Stateless `VerifyDirectContext`, `VerifyAutonomousContext`, and 5-step `VerifyDispute` verifiers supporting `CheckoutPayload`, `checkout_jwt`, or `ExpectedCheckoutDigest` + `ExpectedTotal` fast-path verification |
+| `ap2.abcubed3.dev/receipt` | Signed Success and Rejection (`Error`) `CheckoutReceipt` (`ap2-checkout-receipt+jwt`) and `PaymentReceipt` (`ap2-payment-receipt+jwt`) JWS issuance (`IssueCheckoutSuccessReceipt`, `IssueCheckoutErrorReceipt`, `IssuePaymentSuccessReceipt`, `IssuePaymentErrorReceipt`) and verification |
+| `ap2.abcubed3.dev/delegation` | OpenID4VP `com.emvco.dpc` delegation verification (`VerifyDPCDelegationResponse`), RFC 8785 transaction-data digests, high-entropy nonces, and Agent ↔ Credential Provider delegation proofs |
+| `ap2.abcubed3.dev/agent` | Shopping Agent `MandateSigner` with constraint-matching (`EscalationRequiredError`), atomic anti-double-spend `MandateStore` leases, and `unresolved_constraint` Rejection Receipt handle unlock |
+| `ap2.abcubed3.dev/provider` | Credential Provider `CredentialProvider` (`IssuePaymentCredential`, `RecordPaymentReceipt`), `PaymentTokenStore` (`NewMemoryPaymentTokenStoreWithClock`, `CommitAt`), atomic budget/use reservation, and `composite_jws` / `opaque` payment credentials |
+| `ap2.abcubed3.dev/processor` | Merchant Payment Processor (`Processor`) mandate verification, `SettlementStore` SPI (`NewMemorySettlementStore`) for atomic replay and concurrent double-settlement protection, authorization dispatch, and signed `PaymentReceipt` issuance |
+| `ap2.abcubed3.dev/a2a` | Agent2Agent (`A2A` v1) `DataPart` helpers (`EncodeV1MandateDataParts`, `ExtractMandatesFromDataParts`, `EncodeV1ReceiptDataPart`, `ExtractReceiptFromDataPart`) |
+| `ap2.abcubed3.dev/telemetry` | Zero-dependency `Observer`, active `SpanObserver`, v0.2 `RoleObserver` (`StartVerify`, `StartRoleOp`, `Nop`, `Safe`), `MultiObserver`, and `SlogObserver` (redacting JWTs, PANs, emails, auth headers, URL userinfo, and CRLF before 512-byte truncation) |
 
 ---
 

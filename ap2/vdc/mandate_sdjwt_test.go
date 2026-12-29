@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/vdc"
 )
 
 func TestCheckoutJWT_SigningAndEdDSAEntropy(t *testing.T) {

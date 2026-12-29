@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"ap2.abcubed3.dev/mandate"
 )
 
 func TestInstrumentBinderX402AndNonceDerivation(t *testing.T) {

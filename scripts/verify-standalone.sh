@@ -90,14 +90,14 @@ if [ -z "$VERSION" ] && [ -f VERSION ]; then
   VERSION="$(tr -d '[:space:]' < VERSION)"
 fi
 if [ -z "$VERSION" ] && [ -f ucp/go.mod ]; then
-  VERSION="$(awk '$1 == "github.com/abcubed3/ucp-ap2-go/ap2" { print $2; exit }' ucp/go.mod)"
+  VERSION="$(awk '$1 == "ap2.abcubed3.dev" { print $2; exit }' ucp/go.mod)"
 fi
 VERSION="${VERSION:-v0.1.0}"
 
 PROXY_VERSIONS="$(
   {
     printf '%s\n' "$VERSION"
-    awk '$1 ~ /^github\.com\/abcubed3\/ucp-ap2-go\/(ap2|ucp)$/ { print $2 }' ucp/go.mod otel/go.mod connect/go.mod 2>/dev/null || true
+    awk '$1 == "ap2.abcubed3.dev" || $1 == "ucp.abcubed3.dev" { print $2 }' ucp/go.mod otel/go.mod connect/go.mod 2>/dev/null || true
   } | awk 'NF && !seen[$0]++' | paste -sd, -
 )"
 
@@ -246,8 +246,8 @@ func parseModulePath(modBytes []byte) (string, error) {
 
 func isWorkspaceModule(modPath string) bool {
 	switch modPath {
-	case "github.com/abcubed3/ucp-ap2-go/ap2",
-		"github.com/abcubed3/ucp-ap2-go/ucp",
+	case "ap2.abcubed3.dev",
+		"ucp.abcubed3.dev",
 		"github.com/abcubed3/ucp-ap2-go/otel",
 		"github.com/abcubed3/ucp-ap2-go/connect":
 		return true
@@ -502,13 +502,13 @@ assert_module_hygiene() {
     echo "ERROR: ap2/go.mod must contain zero require directives" >&2
     exit 1
   fi
-  if (cd ap2 && GOWORK=off go list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' ./... | grep -Eq '^github\.com/abcubed3/ucp-ap2-go/(ucp|otel)(/|$)'); then
+  if (cd ap2 && GOWORK=off go list -f '{{range .Imports}}{{.}}{{"\n"}}{{end}}{{range .TestImports}}{{.}}{{"\n"}}{{end}}{{range .XTestImports}}{{.}}{{"\n"}}{{end}}' ./... | grep -Eq '^(ucp\.abcubed3\.dev|github\.com/abcubed3/ucp-ap2-go/(ucp|otel))(/|$)'); then
     echo "ERROR: ./ap2/... must not import any ucp or otel packages" >&2
     exit 1
   fi
 
   local expected_ucp_requires
-  expected_ucp_requires="$(printf '%s\n' 'github.com/abcubed3/ucp-ap2-go/ap2' 'github.com/modelcontextprotocol/go-sdk')"
+  expected_ucp_requires="$(printf '%s\n' 'ap2.abcubed3.dev' 'github.com/modelcontextprotocol/go-sdk')"
   local actual_ucp_requires
   actual_ucp_requires="$(awk '
     /^[[:space:]]*require[[:space:]]*\(/ { in_req = 1; next }
@@ -565,31 +565,31 @@ assert_readme_and_examples_versions() {
     fi
   }
 
-  check_contains "README.md" "go get github.com/abcubed3/ucp-ap2-go/ap2@${VERSION}"
-  check_contains "README.md" "go get github.com/abcubed3/ucp-ap2-go/ucp@${VERSION}"
+  check_contains "README.md" "go get ap2.abcubed3.dev@${VERSION}"
+  check_contains "README.md" "go get ucp.abcubed3.dev@${VERSION}"
   check_contains "README.md" "go get github.com/abcubed3/ucp-ap2-go/otel@${VERSION}"
   check_contains "README.md" "go get github.com/abcubed3/ucp-ap2-go/connect@${VERSION}"
-  check_contains "ap2/README.md" "go get github.com/abcubed3/ucp-ap2-go/ap2@${VERSION}"
-  check_contains "ucp/README.md" "go get github.com/abcubed3/ucp-ap2-go/ucp@${VERSION}"
-  check_contains "ucp/README.md" "github.com/abcubed3/ucp-ap2-go/ap2 ${VERSION}"
+  check_contains "ap2/README.md" "go get ap2.abcubed3.dev@${VERSION}"
+  check_contains "ucp/README.md" "go get ucp.abcubed3.dev@${VERSION}"
+  check_contains "ucp/README.md" "ap2.abcubed3.dev ${VERSION}"
   check_contains "otel/README.md" "go get github.com/abcubed3/ucp-ap2-go/otel@${VERSION}"
   check_contains "otel/README.md" "ap2otel.WithInstrumentationVersion(\"${ver_no_v}\")"
   check_contains "otel/README.md" "ucpotel.WithInstrumentationVersion(\"${ver_no_v}\")"
   check_contains "connect/README.md" "go get github.com/abcubed3/ucp-ap2-go/connect@${VERSION}"
 
-  for mod in ap2 ucp otel connect; do
-    if ! awk -v pkg="github.com/abcubed3/ucp-ap2-go/${mod}" -v ver="$VERSION" '
+  for pkg in ap2.abcubed3.dev ucp.abcubed3.dev github.com/abcubed3/ucp-ap2-go/otel github.com/abcubed3/ucp-ap2-go/connect; do
+    if ! awk -v pkg="$pkg" -v ver="$VERSION" '
       $0 !~ /=>/ && $1 == pkg && $2 == ver { found = 1 }
       END { exit(found ? 0 : 1) }
     ' examples/go.mod; then
-      echo "ERROR: examples/go.mod must require github.com/abcubed3/ucp-ap2-go/${mod} ${VERSION}" >&2
+      echo "ERROR: examples/go.mod must require ${pkg} ${VERSION}" >&2
       fail=1
     fi
   done
 
   for readme in README.md ap2/README.md ucp/README.md otel/README.md connect/README.md; do
     local mismatched
-    mismatched="$(grep -Eo 'github\.com/abcubed3/ucp-ap2-go/(ap2|ucp|otel|connect)@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' "$readme" | grep -Fv "@${VERSION}" || true)"
+    mismatched="$(grep -Eo '(ap2\.abcubed3\.dev|ucp\.abcubed3\.dev|github\.com/abcubed3/ucp-ap2-go/(otel|connect))@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' "$readme" | grep -Fv "@${VERSION}" || true)"
     if [ -n "$mismatched" ]; then
       echo "ERROR: ${readme} contains mismatched module version tag(s) (expected ${VERSION}):" >&2
       echo "$mismatched" >&2
@@ -632,7 +632,30 @@ import (
 	"strings"
 )
 
-const repoModuleRoot = "github.com/abcubed3/ucp-ap2-go"
+const (
+	ap2ModuleRoot  = "ap2.abcubed3.dev"
+	ucpModuleRoot  = "ucp.abcubed3.dev"
+	repoModuleRoot = "github.com/abcubed3/ucp-ap2-go"
+)
+
+func moduleImportPath(mod string) string {
+	switch mod {
+	case "ap2":
+		return ap2ModuleRoot
+	case "ucp":
+		return ucpModuleRoot
+	default:
+		return repoModuleRoot + "/" + mod
+	}
+}
+
+func isRepoPackage(ip string) bool {
+	return ip == ap2ModuleRoot ||
+		strings.HasPrefix(ip, ap2ModuleRoot+"/") ||
+		ip == ucpModuleRoot ||
+		strings.HasPrefix(ip, ucpModuleRoot+"/") ||
+		strings.HasPrefix(ip, repoModuleRoot+"/")
+}
 
 var (
 	outputCommentRe  = regexp.MustCompile(`(?i)^//\s*(unordered\s+)?output:`)
@@ -670,7 +693,11 @@ func main() {
 
 	for _, ip := range sortedPaths {
 		info := pkgs[ip]
-		if !strings.HasPrefix(ip, repoModuleRoot+"/ap2") && !strings.HasPrefix(ip, repoModuleRoot+"/ucp") && !strings.HasPrefix(ip, repoModuleRoot+"/connect") {
+		if ip != ap2ModuleRoot &&
+			!strings.HasPrefix(ip, ap2ModuleRoot+"/") &&
+			ip != ucpModuleRoot &&
+			!strings.HasPrefix(ip, ucpModuleRoot+"/") &&
+			!strings.HasPrefix(ip, repoModuleRoot+"/connect") {
 			continue
 		}
 		if hasInternalSegment(ip) || isDirectiveOnlyPackage(ip) {
@@ -762,11 +789,14 @@ func indexPackages(root string, modules []string) (map[string]*pkgInfo, error) {
 				return nil
 			}
 
-			rel, err := filepath.Rel(root, p)
+			rel, err := filepath.Rel(modDir, p)
 			if err != nil {
 				return err
 			}
-			importPath := repoModuleRoot + "/" + filepath.ToSlash(rel)
+			importPath := moduleImportPath(mod)
+			if rel != "." {
+				importPath += "/" + filepath.ToSlash(rel)
+			}
 			info := &pkgInfo{
 				importPath: importPath,
 				dir:        p,
@@ -933,7 +963,7 @@ func checkDocFile(docFile string, info *pkgInfo, pkgs map[string]*pkgInfo) ([]st
 					failures = append(failures, fmt.Sprintf("%s: unresolved bracketed doc link [%s]", docFile, m[1]))
 				}
 			case *comment.DocLink:
-				if v.ImportPath != "" && strings.HasPrefix(v.ImportPath, repoModuleRoot+"/") {
+				if v.ImportPath != "" && isRepoPackage(v.ImportPath) {
 					target, ok := pkgs[v.ImportPath]
 					if !ok {
 						failures = append(failures, fmt.Sprintf("%s: doc link references unknown package %q", docFile, v.ImportPath))
@@ -993,15 +1023,15 @@ func checkPublicPackageDocs(root string, sortedPaths []string, pkgs map[string]*
 		}
 		readmeText := string(readmeBytes)
 
+		modRootIP := moduleImportPath(mod)
 		docPath := filepath.Join(root, mod, "doc.go")
-		hasRootDoc, docLinks, err := collectDocFilePackageLinks(docPath, pkgs[repoModuleRoot+"/"+mod])
+		hasRootDoc, docLinks, err := collectDocFilePackageLinks(docPath, pkgs[modRootIP])
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("parse %s/doc.go: %v", mod, err))
 			continue
 		}
 
 		modBulletLine := findAgentsModuleLine(agentsText, mod)
-		modRootIP := repoModuleRoot + "/" + mod
 
 		for _, ip := range sortedPaths {
 			if ip != modRootIP && !strings.HasPrefix(ip, modRootIP+"/") {
@@ -1163,7 +1193,7 @@ for mod in ap2 ucp otel connect; do
   (
     cd "$SCRATCH_ROOT/$mod"
     if [ -f go.sum ]; then
-      grep -v '^github\.com/abcubed3/ucp-ap2-go/' go.sum > go.sum.tmp || true
+      grep -Ev '^(ap2\.abcubed3\.dev |ucp\.abcubed3\.dev |github\.com/abcubed3/ucp-ap2-go/)' go.sum > go.sum.tmp || true
       mv go.sum.tmp go.sum
     fi
 

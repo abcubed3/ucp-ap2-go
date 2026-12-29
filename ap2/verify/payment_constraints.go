@@ -7,8 +7,8 @@ import (
 	"math"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/mandate"
 )
 
 // MandateUsageContext tracks cumulative spend, prior uses, and timestamps for

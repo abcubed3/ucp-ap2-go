@@ -13,7 +13,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
+	"ucp.abcubed3.dev/spec"
 )
 
 func TestDefaultRegistryEmbeddedIntegrityAndVersions(t *testing.T) {

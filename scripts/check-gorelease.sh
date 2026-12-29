@@ -2,6 +2,8 @@
 set -euo pipefail
 
 GORELEASE_VERSION="v0.0.0-20261221221335-b60be12c2001"
+AP2_MODULE="ap2.abcubed3.dev"
+UCP_MODULE="ucp.abcubed3.dev"
 MODULE_ROOT="github.com/abcubed3/ucp-ap2-go"
 
 usage() {
@@ -166,14 +168,14 @@ for mod in ap2 ucp otel connect; do
   mod_unreleased_proxy="$BASE_PROXY_FALLBACK"
   if [ "$mod" = "ucp" ]; then
     mod_proxy_dir="$TMP_DIR/proxy-${mod}"
-    mkdir -p "$mod_proxy_dir/${MODULE_ROOT}"
-    cp -R "$PRE_PROXY_DIR/${MODULE_ROOT}/ap2" "$mod_proxy_dir/${MODULE_ROOT}/ap2"
+    mkdir -p "$mod_proxy_dir"
+    cp -R "$PRE_PROXY_DIR/${AP2_MODULE}" "$mod_proxy_dir/${AP2_MODULE}"
     mod_unreleased_proxy="file://${mod_proxy_dir},${BASE_PROXY_FALLBACK}"
   elif [ "$mod" = "otel" ] || [ "$mod" = "connect" ]; then
     mod_proxy_dir="$TMP_DIR/proxy-${mod}"
-    mkdir -p "$mod_proxy_dir/${MODULE_ROOT}"
-    cp -R "$PRE_PROXY_DIR/${MODULE_ROOT}/ap2" "$mod_proxy_dir/${MODULE_ROOT}/ap2"
-    cp -R "$PRE_PROXY_DIR/${MODULE_ROOT}/ucp" "$mod_proxy_dir/${MODULE_ROOT}/ucp"
+    mkdir -p "$mod_proxy_dir"
+    cp -R "$PRE_PROXY_DIR/${AP2_MODULE}" "$mod_proxy_dir/${AP2_MODULE}"
+    cp -R "$PRE_PROXY_DIR/${UCP_MODULE}" "$mod_proxy_dir/${UCP_MODULE}"
     mod_unreleased_proxy="file://${mod_proxy_dir},${BASE_PROXY_FALLBACK}"
   fi
   tidy_proxy="$mod_unreleased_proxy"
@@ -187,15 +189,15 @@ for mod in ap2 ucp otel connect; do
   (
     cd "$scratch_mod"
     if [ "$mod" = "ucp" ]; then
-      GOWORK=off "$GO_BIN" mod edit -require="${MODULE_ROOT}/ap2@${VERSION}"
+      GOWORK=off "$GO_BIN" mod edit -require="${AP2_MODULE}@${VERSION}"
       GOWORK=off GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" GOSUMDB=off \
         GOMODCACHE="$ISOLATED_GOMODCACHE" GOFLAGS="-modcacherw" \
         GOPROXY="$tidy_proxy" \
         "$GO_BIN" mod tidy
     elif [ "$mod" = "otel" ] || [ "$mod" = "connect" ]; then
       GOWORK=off "$GO_BIN" mod edit \
-        -require="${MODULE_ROOT}/ap2@${VERSION}" \
-        -require="${MODULE_ROOT}/ucp@${VERSION}"
+        -require="${AP2_MODULE}@${VERSION}" \
+        -require="${UCP_MODULE}@${VERSION}"
       GOWORK=off GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" GOSUMDB=off \
         GOMODCACHE="$ISOLATED_GOMODCACHE" GOFLAGS="-modcacherw" \
         GOPROXY="$tidy_proxy" \

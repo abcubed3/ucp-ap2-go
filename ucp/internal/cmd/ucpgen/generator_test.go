@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/schema"
 )
 
 func TestGenerateDeterministicOutput(t *testing.T) {

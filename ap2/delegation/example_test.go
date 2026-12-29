@@ -3,7 +3,7 @@ package delegation_test
 import (
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/delegation"
+	"ap2.abcubed3.dev/delegation"
 )
 
 func ExampleNewDPCQueryBuilder() {

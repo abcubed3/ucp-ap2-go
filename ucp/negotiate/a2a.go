@@ -3,7 +3,7 @@ package negotiate
 import (
 	"slices"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/schema"
 )
 
 // A2ASkillDescriptor describes a canonical A2A skill derived from a UCP

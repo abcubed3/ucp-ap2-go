@@ -21,7 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/internal/schematest"
+	"ucp.abcubed3.dev/internal/schematest"
 )
 
 //go:embed [0-9]* draft

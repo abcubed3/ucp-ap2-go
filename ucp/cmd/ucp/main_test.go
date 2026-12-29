@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/internal/cli"
+	"ucp.abcubed3.dev/internal/cli"
 )
 
 func Example() {

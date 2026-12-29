@@ -19,10 +19,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/google"
-	"github.com/abcubed3/ucp-ap2-go/ucp/internal/cli"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
+	"ucp.abcubed3.dev/google"
+	"ucp.abcubed3.dev/internal/cli"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
 )
 
 func sampleValidOrderJSON(t *testing.T) string {
@@ -243,7 +243,7 @@ func TestWebhookValidateDryRunAndLiveSignedSend(t *testing.T) {
 
 	// 5. Live --use-query-key verifying RFC 9421 @query component + 400 error redaction.
 	var (
-		qVerifyErr error
+		qVerifyErr  error
 		gotQueryKey string
 		force400    bool
 	)

@@ -12,9 +12,9 @@ import (
 	"fmt"
 	"strings"
 
-	ap2a2a "github.com/abcubed3/ucp-ap2-go/ap2/a2a"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	ap2a2a "ap2.abcubed3.dev/a2a"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/transport"
 )
 
 const (

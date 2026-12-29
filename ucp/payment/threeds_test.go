@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/payment"
+	"ucp.abcubed3.dev/schema"
 )
 
 func TestAuthActionsOriginSplitConcurrencySingleUseAndSupersede(t *testing.T) {

@@ -15,12 +15,12 @@ import (
 
 	ucpconnect "github.com/abcubed3/ucp-ap2-go/connect"
 	ucprpcv1 "github.com/abcubed3/ucp-ap2-go/connect/gen/ucprpcv1"
-	"github.com/abcubed3/ucp-ap2-go/ucp/identity"
-	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ucp.abcubed3.dev/identity"
+	"ucp.abcubed3.dev/negotiate"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
+	"ucp.abcubed3.dev/telemetry"
+	"ucp.abcubed3.dev/transport"
 )
 
 const defaultMaxBodyBytes int64 = 1 << 20
@@ -435,13 +435,17 @@ func (a identityCatalogFullAdapter) GetProduct(ctx context.Context, req *schema.
 	return a.lookup.GetProduct(withForwardedIdentity(ctx), req)
 }
 
-type identityCatalogSearchAdapter struct{ svc transport.CatalogSearchService }
+type identityCatalogSearchAdapter struct {
+	svc transport.CatalogSearchService
+}
 
 func (a identityCatalogSearchAdapter) SearchCatalog(ctx context.Context, req *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error) {
 	return a.svc.SearchCatalog(withForwardedIdentity(ctx), req)
 }
 
-type identityCatalogLookupAdapter struct{ svc transport.CatalogLookupService }
+type identityCatalogLookupAdapter struct {
+	svc transport.CatalogLookupService
+}
 
 func (a identityCatalogLookupAdapter) LookupCatalog(ctx context.Context, req *schema.CatalogLookupRequest) (*schema.CatalogLookupResponse, error) {
 	return a.svc.LookupCatalog(withForwardedIdentity(ctx), req)

@@ -3,7 +3,7 @@ package jcs_test
 import (
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
+	"ap2.abcubed3.dev/jcs"
 )
 
 func ExampleCanonicalizeExcluding() {

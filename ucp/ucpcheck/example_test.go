@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/ucpcheck"
 )
 
 func ExampleNewMerchant() {

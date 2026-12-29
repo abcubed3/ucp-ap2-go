@@ -16,13 +16,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/a2a"
-	"github.com/abcubed3/ucp-ap2-go/ap2/delegation"
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ap2/mandate"
-	"github.com/abcubed3/ucp-ap2-go/ap2/receipt"
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
-	"github.com/abcubed3/ucp-ap2-go/ap2/verify"
+	"ap2.abcubed3.dev/a2a"
+	"ap2.abcubed3.dev/delegation"
+	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/vdc"
+	"ap2.abcubed3.dev/verify"
 )
 
 type jcsVectorFile struct {
@@ -259,32 +259,32 @@ func TestConformanceSDJWTMandateVectors(t *testing.T) {
 }
 
 type upstreamV02VectorFile struct {
-	UpstreamAP2Repo               string          `json:"upstream_ap2_repo"`
-	UpstreamAP2Ref                string          `json:"upstream_ap2_ref"`
-	UpstreamAP2Commit             string          `json:"upstream_ap2_commit"`
-	DirectCheckoutVDC             string          `json:"direct_checkout_vdc"`
-	DirectPaymentVDC              string          `json:"direct_payment_vdc"`
-	AutonomousCheckoutChain       string          `json:"autonomous_checkout_chain"`
-	AutonomousPaymentChain        string          `json:"autonomous_payment_chain"`
-	ThreeHopPaymentChain          string          `json:"three_hop_payment_chain"`
+	UpstreamAP2Repo               string   `json:"upstream_ap2_repo"`
+	UpstreamAP2Ref                string   `json:"upstream_ap2_ref"`
+	UpstreamAP2Commit             string   `json:"upstream_ap2_commit"`
+	DirectCheckoutVDC             string   `json:"direct_checkout_vdc"`
+	DirectPaymentVDC              string   `json:"direct_payment_vdc"`
+	AutonomousCheckoutChain       string   `json:"autonomous_checkout_chain"`
+	AutonomousPaymentChain        string   `json:"autonomous_payment_chain"`
+	ThreeHopPaymentChain          string   `json:"three_hop_payment_chain"`
 	CheckoutJWT                   string   `json:"checkout_jwt"`
 	CheckoutPayload               string   `json:"checkout_payload"`
 	ExpectedCheckoutHash          string   `json:"expected_checkout_hash"`
-	CheckoutReceipt               string          `json:"checkout_receipt"`
-	PaymentReceipt                string          `json:"payment_receipt"`
-	RejectionCheckoutReceipt      string          `json:"rejection_checkout_receipt"`
-	NegTamperedCheckoutJWT        string          `json:"neg_tampered_checkout_jwt"`
-	NegUnresolvedPaymentChain     string          `json:"neg_unresolved_payment_chain"`
-	NegPresetMismatchPaymentChain string          `json:"neg_preset_mismatch_payment_chain"`
-	NegWrongRefReceipt            string          `json:"neg_wrong_ref_receipt"`
-	UserJWK                       *vdc.JWK        `json:"user_jwk"`
-	AgentJWK                      *vdc.JWK        `json:"agent_jwk"`
-	MerchantJWK                   *vdc.JWK        `json:"merchant_jwk"`
-	ProcessorJWK                  *vdc.JWK        `json:"processor_jwk"`
-	ExpectedMerchantID            string          `json:"expected_merchant_id"`
-	ExpectedAudience              string          `json:"expected_audience"`
-	ExpectedNonce                 string          `json:"expected_nonce"`
-	IssuedAt                      int64           `json:"issued_at"`
+	CheckoutReceipt               string   `json:"checkout_receipt"`
+	PaymentReceipt                string   `json:"payment_receipt"`
+	RejectionCheckoutReceipt      string   `json:"rejection_checkout_receipt"`
+	NegTamperedCheckoutJWT        string   `json:"neg_tampered_checkout_jwt"`
+	NegUnresolvedPaymentChain     string   `json:"neg_unresolved_payment_chain"`
+	NegPresetMismatchPaymentChain string   `json:"neg_preset_mismatch_payment_chain"`
+	NegWrongRefReceipt            string   `json:"neg_wrong_ref_receipt"`
+	UserJWK                       *vdc.JWK `json:"user_jwk"`
+	AgentJWK                      *vdc.JWK `json:"agent_jwk"`
+	MerchantJWK                   *vdc.JWK `json:"merchant_jwk"`
+	ProcessorJWK                  *vdc.JWK `json:"processor_jwk"`
+	ExpectedMerchantID            string   `json:"expected_merchant_id"`
+	ExpectedAudience              string   `json:"expected_audience"`
+	ExpectedNonce                 string   `json:"expected_nonce"`
+	IssuedAt                      int64    `json:"issued_at"`
 }
 
 func TestConformanceVectors(t *testing.T) {
@@ -876,11 +876,11 @@ func TestConformanceVectors(t *testing.T) {
 			t.Fatalf("SignCheckoutReceipt: %v", err)
 		}
 		payRcpt, err := receipt.SignPaymentReceipt(procKey, receipt.PaymentReceipt{
-			Status:            receipt.StatusSuccess,
-			ISS:               "proc_1",
-			IAT:               now.Unix(),
-			Reference:         paySum.ClosedPaymentReference,
-			PaymentID:         "pay_dispute_1",
+			Status:                receipt.StatusSuccess,
+			ISS:                   "proc_1",
+			IAT:                   now.Unix(),
+			Reference:             paySum.ClosedPaymentReference,
+			PaymentID:             "pay_dispute_1",
 			PSPConfirmationID:     "psp_dispute_1",
 			NetworkConfirmationID: "net_dispute_1",
 		}, receipt.WithKeyID("proc-1"))
@@ -952,4 +952,3 @@ func mustMarshalRaw(t *testing.T, v any) json.RawMessage {
 	}
 	return b
 }
-

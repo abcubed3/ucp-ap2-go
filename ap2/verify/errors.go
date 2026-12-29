@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/vdc"
+	"ap2.abcubed3.dev/vdc"
 )
 
 var (

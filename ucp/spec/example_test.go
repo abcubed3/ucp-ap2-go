@@ -3,7 +3,7 @@ package spec_test
 import (
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/spec"
+	"ucp.abcubed3.dev/spec"
 )
 
 func ExampleDefaultRegistry() {

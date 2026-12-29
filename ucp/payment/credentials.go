@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/internal/pii"
+	"ucp.abcubed3.dev/internal/pii"
 )
 
 // Canonical UCP 2026-08-25 payment credential and handler identifiers.

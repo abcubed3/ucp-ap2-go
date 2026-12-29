@@ -6,8 +6,8 @@
 
 | Module | Import Path | Supported Versions | Notes |
 | --- | --- | --- | --- |
-| `ap2` | `github.com/abcubed3/ucp-ap2-go/ap2` | `v0.1.x` | Stdlib-only (`go 1.27+`) |
-| `ucp` | `github.com/abcubed3/ucp-ap2-go/ucp` | `v0.1.x` | Includes `ucp/ap2bridge` and `ucp/transport/proxy` |
+| `ap2` | `ap2.abcubed3.dev` | `v0.1.x` | Stdlib-only (`go 1.27+`) |
+| `ucp` | `ucp.abcubed3.dev` | `v0.1.x` | Includes `ucp/ap2bridge` and `ucp/transport/proxy` |
 | `otel` | `github.com/abcubed3/ucp-ap2-go/otel` | `v0.1.x` | Lockstep version with `ucp` |
 | `examples` | — | Not published | Demo binaries and integration tests only |
 

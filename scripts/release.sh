@@ -2,7 +2,23 @@
 set -euo pipefail
 
 GORELEASE_VERSION="v0.0.0-20261221221335-b60be12c2001"
+AP2_MODULE="ap2.abcubed3.dev"
+UCP_MODULE="ucp.abcubed3.dev"
 MODULE_ROOT="github.com/abcubed3/ucp-ap2-go"
+
+module_path() {
+  case "$1" in
+    ap2)
+      printf '%s\n' "$AP2_MODULE"
+      ;;
+    ucp)
+      printf '%s\n' "$UCP_MODULE"
+      ;;
+    *)
+      printf '%s/%s\n' "$MODULE_ROOT" "$1"
+      ;;
+  esac
+}
 
 usage() {
   cat <<'EOF'
@@ -277,7 +293,7 @@ assert_gomod_pins() {
 
 poll_proxy() {
   local mod="$1"
-  local info_url="${PROXY_URL}/${MODULE_ROOT}/${mod}/@v/${VERSION}.info"
+  local info_url="${PROXY_URL}/$(module_path "$mod")/@v/${VERSION}.info"
   local attempt=1
   echo "Polling ${info_url} until ${mod}@${VERSION} resolves..."
   while [ "$attempt" -le "$PROXY_POLL_ATTEMPTS" ]; do
@@ -441,7 +457,7 @@ case "$STAGE" in
     (
       cd ucp
       unset GOSUMDB
-      GOWORK=off GOPROXY="${PROXY_URL},direct" go get "${MODULE_ROOT}/ap2@${VERSION}"
+      GOWORK=off GOPROXY="${PROXY_URL},direct" go get "${AP2_MODULE}@${VERSION}"
       GOWORK=off GOPROXY="${PROXY_URL},direct" go mod tidy
       GOWORK=off go test ./...
     )
@@ -458,7 +474,7 @@ case "$STAGE" in
     echo "=== Wave 2a (Tag): Tagging merged main commit as ucp/${VERSION} ==="
     assert_clean_tree
     assert_tag_absent "ucp/${VERSION}"
-    assert_gomod_pins "ucp/go.mod" "${MODULE_ROOT}/ap2" "$VERSION"
+    assert_gomod_pins "ucp/go.mod" "${AP2_MODULE}" "$VERSION"
     assert_module_invariants
     (
       cd ucp
@@ -478,7 +494,7 @@ case "$STAGE" in
     (
       cd otel
       unset GOSUMDB
-      GOWORK=off GOPROXY="${PROXY_URL},direct" go get "${MODULE_ROOT}/ap2@${VERSION}" "${MODULE_ROOT}/ucp@${VERSION}"
+      GOWORK=off GOPROXY="${PROXY_URL},direct" go get "${AP2_MODULE}@${VERSION}" "${UCP_MODULE}@${VERSION}"
       GOWORK=off GOPROXY="${PROXY_URL},direct" go mod tidy
       GOWORK=off go test ./...
     )
@@ -495,8 +511,8 @@ case "$STAGE" in
     echo "=== Wave 2b (Tag): Tagging merged main commit as otel/${VERSION} ==="
     assert_clean_tree
     assert_tag_absent "otel/${VERSION}"
-    assert_gomod_pins "otel/go.mod" "${MODULE_ROOT}/ap2" "$VERSION"
-    assert_gomod_pins "otel/go.mod" "${MODULE_ROOT}/ucp" "$VERSION"
+    assert_gomod_pins "otel/go.mod" "${AP2_MODULE}" "$VERSION"
+    assert_gomod_pins "otel/go.mod" "${UCP_MODULE}" "$VERSION"
     assert_module_invariants
     (
       cd otel
@@ -516,7 +532,7 @@ case "$STAGE" in
     (
       cd connect
       unset GOSUMDB
-      GOWORK=off GOPROXY="${PROXY_URL},direct" go get "${MODULE_ROOT}/ap2@${VERSION}" "${MODULE_ROOT}/ucp@${VERSION}"
+      GOWORK=off GOPROXY="${PROXY_URL},direct" go get "${AP2_MODULE}@${VERSION}" "${UCP_MODULE}@${VERSION}"
       GOWORK=off GOPROXY="${PROXY_URL},direct" go mod tidy
       GOWORK=off go test ./...
     )
@@ -533,8 +549,8 @@ case "$STAGE" in
     echo "=== Wave 2b (Tag): Tagging merged main commit as connect/${VERSION} ==="
     assert_clean_tree
     assert_tag_absent "connect/${VERSION}"
-    assert_gomod_pins "connect/go.mod" "${MODULE_ROOT}/ap2" "$VERSION"
-    assert_gomod_pins "connect/go.mod" "${MODULE_ROOT}/ucp" "$VERSION"
+    assert_gomod_pins "connect/go.mod" "${AP2_MODULE}" "$VERSION"
+    assert_gomod_pins "connect/go.mod" "${UCP_MODULE}" "$VERSION"
     assert_module_invariants
     (
       cd connect

@@ -7,7 +7,7 @@ import (
 	"math"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/schema"
 )
 
 // TermsResolution summarizes the validated full commitment total and immediate

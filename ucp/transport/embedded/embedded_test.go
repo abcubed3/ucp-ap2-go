@@ -16,13 +16,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
-	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/payment"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport/embedded"
+	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/negotiate"
+	"ucp.abcubed3.dev/payment"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/telemetry"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/embedded"
 )
 
 type spyTelemetryHook struct {

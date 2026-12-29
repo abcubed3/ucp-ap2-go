@@ -12,9 +12,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/internal/pii"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/internal/pii"
+	"ucp.abcubed3.dev/schema"
 )
 
 // Canonical UCP 2026-08-25 dev.ucp.common.payment.authentication constants.

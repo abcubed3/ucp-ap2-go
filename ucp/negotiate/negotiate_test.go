@@ -7,9 +7,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/telemetry"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/telemetry"
 )
 
 func makeProfile(caps map[string][]discovery.CapabilityEntry) *discovery.Profile {
@@ -31,9 +31,9 @@ func TestServerSelectsIntersection(t *testing.T) {
 		schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
 	})
 	agent := makeProfile(map[string][]discovery.CapabilityEntry{
-		schema.CapabilityCheckoutID:   {{Version: schema.SpecVersion}},
-		schema.DiscountExtensionID:    {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
-		"com.agent.unsupported":       {{Version: schema.SpecVersion}},
+		schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
+		schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
+		"com.agent.unsupported":     {{Version: schema.SpecVersion}},
 	})
 
 	sess, err := Intersect(merchant, agent)
@@ -59,7 +59,7 @@ func TestMultiParentExtensionDAGAndCycleRejection(t *testing.T) {
 		schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
 		schema.LoyaltyExtensionID:   {{Version: schema.SpecVersion}},
 		schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
-		loyaltyDiscountExt:        {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID, schema.LoyaltyExtensionID}}},
+		loyaltyDiscountExt:          {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID, schema.LoyaltyExtensionID}}},
 	})
 
 	t.Run("all parents active activates multi-parent extension", func(t *testing.T) {
@@ -67,7 +67,7 @@ func TestMultiParentExtensionDAGAndCycleRejection(t *testing.T) {
 			schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
 			schema.LoyaltyExtensionID:   {{Version: schema.SpecVersion}},
 			schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
-			loyaltyDiscountExt:        {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID, schema.LoyaltyExtensionID}}},
+			loyaltyDiscountExt:          {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID, schema.LoyaltyExtensionID}}},
 		})
 		sess, err := Intersect(merchant, agent)
 		if err != nil {
@@ -82,7 +82,7 @@ func TestMultiParentExtensionDAGAndCycleRejection(t *testing.T) {
 		agent := makeProfile(map[string][]discovery.CapabilityEntry{
 			schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
 			schema.DiscountExtensionID:  {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID}}},
-			loyaltyDiscountExt:        {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID, schema.LoyaltyExtensionID}}},
+			loyaltyDiscountExt:          {{Version: schema.SpecVersion, Extends: []string{schema.CapabilityCheckoutID, schema.LoyaltyExtensionID}}},
 		})
 		sess, err := Intersect(merchant, agent)
 		if err != nil {

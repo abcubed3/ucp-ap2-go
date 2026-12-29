@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/agent"
+	"ap2.abcubed3.dev/agent"
 )
 
 func ExampleNewMandateSigner() {

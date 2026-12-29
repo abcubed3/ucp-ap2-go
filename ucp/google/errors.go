@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/transport"
 )
 
 // Message severity values defined by Google's UCP error-codes specification.
@@ -53,13 +53,13 @@ const (
 
 // Canonical Google UCP warning codes returned inside messages[].
 const (
-	WarnCodeTotalsChanged                      = "totals_changed"
-	WarnCodeDiscountCodeInvalid                = "discount_code_invalid"
-	WarnCodeDiscountCodeExpired                = "discount_code_expired"
-	WarnCodeDiscountCodeAlreadyApplied         = "discount_code_already_applied"
-	WarnCodeDiscountCodeCombinationDisallowed  = "discount_code_combination_disallowed"
-	WarnCodeDiscountCodeUserNotLoggedIn        = "discount_code_user_not_logged_in"
-	WarnCodeDiscountCodeUserIneligible         = "discount_code_user_ineligible"
+	WarnCodeTotalsChanged                     = "totals_changed"
+	WarnCodeDiscountCodeInvalid               = "discount_code_invalid"
+	WarnCodeDiscountCodeExpired               = "discount_code_expired"
+	WarnCodeDiscountCodeAlreadyApplied        = "discount_code_already_applied"
+	WarnCodeDiscountCodeCombinationDisallowed = "discount_code_combination_disallowed"
+	WarnCodeDiscountCodeUserNotLoggedIn       = "discount_code_user_not_logged_in"
+	WarnCodeDiscountCodeUserIneligible        = "discount_code_user_ineligible"
 )
 
 var canonicalErrorCodes = map[string]struct{}{

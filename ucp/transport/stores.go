@@ -15,9 +15,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ap2/jcs"
-	"github.com/abcubed3/ucp-ap2-go/ucp/negotiate"
-	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"ap2.abcubed3.dev/jcs"
+	"ucp.abcubed3.dev/negotiate"
+	"ucp.abcubed3.dev/schema"
 )
 
 const (

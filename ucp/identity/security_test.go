@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
+	"ucp.abcubed3.dev/discovery"
 )
 
 func TestSecurityIssuerPathTraversalBlocked(t *testing.T) {

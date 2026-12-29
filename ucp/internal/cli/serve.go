@@ -16,10 +16,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
-	"github.com/abcubed3/ucp-ap2-go/ucp/google"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
+	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/google"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/ucpcheck"
 )
 
 const envMerchantAPIKey = "UCP_API_KEY" // #nosec G101 -- environment variable name, not a secret

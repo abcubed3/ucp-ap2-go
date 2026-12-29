@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/ucp"
-	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
-	"github.com/abcubed3/ucp-ap2-go/ucp/ucpcheck"
+	"ucp.abcubed3.dev"
+	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/ucpcheck"
 )
 
 func ExampleBuildMerchantProfile() {
