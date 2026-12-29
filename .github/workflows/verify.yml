@@ -78,6 +78,12 @@ jobs:
               govulncheck ./...
             )
           done
+          echo "=== Linting and scanning ./conformance (GOWORK=off) ==="
+          (
+            cd "$ROOT_DIR/conformance"
+            GOWORK=off golangci-lint run -c "$ROOT_DIR/.golangci.yml" ./...
+            GOWORK=off govulncheck ./...
+          )
 
       - name: Run bounded fuzz targets
         run: |
