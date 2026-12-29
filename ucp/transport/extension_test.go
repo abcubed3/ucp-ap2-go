@@ -2586,3 +2586,86 @@ func TestEmbeddedHandoffDescriptorECPAndProfileBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryIdempotencyStoreDualLRUAndExpiryHeap(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	store := NewMemoryIdempotencyStore(3, func() time.Time { return now })
+	h := sha256.Sum256([]byte(`{"amount":100}`))
+	resp := CachedResponse{StatusCode: http.StatusCreated, Body: []byte(`{"ok":true}`)}
+	key := func(k string) IdempotencyKey {
+		return IdempotencyKey{MerchantID: "m1", Operation: OpCreateCheckout, Key: k}
+	}
+
+	// Fill capacity=3 with in-flight leases with different expirations.
+	l1, _, err := store.Acquire(ctx, key("k1"), h, 20*time.Second)
+	if err != nil {
+		t.Fatalf("Acquire(k1): %v", err)
+	}
+	if _, _, err := store.Acquire(ctx, key("k2"), h, 10*time.Second); err != nil {
+		t.Fatalf("Acquire(k2): %v", err)
+	}
+	if _, _, err := store.Acquire(ctx, key("k3"), h, 30*time.Second); err != nil {
+		t.Fatalf("Acquire(k3): %v", err)
+	}
+
+	// All 3 live in-flight -> 4th Acquire must fail with ErrCapacityExceeded.
+	if _, _, err := store.Acquire(ctx, key("k4"), h, 30*time.Second); !errors.Is(err, ErrCapacityExceeded) {
+		t.Fatalf("Acquire(k4 saturated) err = %v, want ErrCapacityExceeded", err)
+	}
+
+	// Advance clock past k2 (10s) only; expiry heap must evict k2 so k4 succeeds.
+	now = now.Add(12 * time.Second)
+	l4, _, err := store.Acquire(ctx, key("k4"), h, 30*time.Second)
+	if err != nil {
+		t.Fatalf("Acquire(k4 after k2 expiry): %v", err)
+	}
+
+	// Complete k4 (short TTL 5s) then k1 (long TTL 60s).
+	// completedLRU is now [k1 (front), k4 (back)]; inFlightLRU has [k3].
+	if err := store.Complete(ctx, l4, resp, 5*time.Second); err != nil {
+		t.Fatalf("Complete(k4): %v", err)
+	}
+	if err := store.Complete(ctx, l1, resp, 60*time.Second); err != nil {
+		t.Fatalf("Complete(k1): %v", err)
+	}
+
+	// Replay k4 to touch it in completedLRU -> k1 is now the oldest completed entry.
+	if lease, cached, err := store.Acquire(ctx, key("k4"), h, 30*time.Second); err != nil || lease != nil || cached == nil {
+		t.Fatalf("replay k4 = (%v, %v, %v)", lease, cached, err)
+	}
+
+	// Acquire k5 at capacity with no expired entries -> evicts oldest completed (k1), keeping k4 and in-flight k3.
+	if _, _, err := store.Acquire(ctx, key("k5"), h, 10*time.Second); err != nil {
+		t.Fatalf("Acquire(k5): %v", err)
+	}
+	// k4 must still be cached.
+	if lease, cached, err := store.Acquire(ctx, key("k4"), h, 30*time.Second); err != nil || lease != nil || cached == nil {
+		t.Fatalf("expected k4 still cached after k5 evicted k1: (%v, %v, %v)", lease, cached, err)
+	}
+	// k3 must still be in-flight (ErrConflict).
+	if _, _, err := store.Acquire(ctx, key("k3"), h, 30*time.Second); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected k3 still in-flight, got err = %v", err)
+	}
+
+	// Advance clock by 6s (t+18s): k4 (completed, expires at t+17s) is now expired; k3 (t+30s) and k5 (t+22s) are live.
+	now = now.Add(6 * time.Second)
+	if _, _, err := store.Acquire(ctx, key("k6"), h, 60*time.Second); err != nil {
+		t.Fatalf("Acquire(k6 after k4 expiry): %v", err)
+	}
+
+	// Advance clock by 15s (t+33s): both k3 (t+30s) and k5 (t+22s) are expired in-flight; k6 (t+78s) is live.
+	// Take over k3 with a long lease (120s -> t+153s); heap.Fix must move k3 past k5.
+	now = now.Add(15 * time.Second)
+	if lease, _, err := store.Acquire(ctx, key("k3"), h, 120*time.Second); err != nil || lease == nil {
+		t.Fatalf("takeover k3 = (%v, %v)", lease, err)
+	}
+
+	// Acquire k7 at capacity -> expiry heap must pop expired k5, keeping taken-over k3 and k6.
+	if _, _, err := store.Acquire(ctx, key("k7"), h, 60*time.Second); err != nil {
+		t.Fatalf("Acquire(k7 after k3 takeover): %v", err)
+	}
+	if _, _, err := store.Acquire(ctx, key("k3"), h, 30*time.Second); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected taken-over k3 to remain in-flight, got err = %v", err)
+	}
+}
