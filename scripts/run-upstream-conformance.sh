@@ -961,18 +961,159 @@ func captureGoServerResponses(ctx context.Context, outDir string) error {
 	return nil
 }
 
+// rewriteFlowerShopRequest translates canonical 2026-08-25 fulfillment payloads
+// on PUT /checkout-sessions/* requests into Flower Shop's 2026-04-08 shape.
+func rewriteFlowerShopRequest(pr *httputil.ProxyRequest) {
+	if pr.In.Method != http.MethodPut || !strings.HasPrefix(pr.In.URL.Path, "/checkout-sessions/") || pr.In.Body == nil {
+		return
+	}
+	raw, err := io.ReadAll(pr.In.Body)
+	_ = pr.In.Body.Close()
+	if err != nil {
+		return
+	}
+	restore := func(b []byte) {
+		pr.Out.Body = io.NopCloser(bytes.NewReader(b))
+		pr.Out.ContentLength = int64(len(b))
+		pr.Out.Header.Set("Content-Length", strconv.Itoa(len(b)))
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		restore(raw)
+		return
+	}
+	ful, ok := doc["fulfillment"].(map[string]any)
+	if !ok {
+		restore(raw)
+		return
+	}
+	rawMethods, hasMethods := ful["methods"].([]any)
+	if !hasMethods || len(rawMethods) == 0 {
+		restore(raw)
+		return
+	}
+	methodType, isStr := rawMethods[0].(string)
+	if !isStr || methodType == "" {
+		restore(raw)
+		return
+	}
+	var lineItemIDs []string
+	if items, ok := doc["line_items"].([]any); ok {
+		for _, item := range items {
+			if m, ok := item.(map[string]any); ok {
+				if id, ok := m["id"].(string); ok && id != "" {
+					lineItemIDs = append(lineItemIDs, id)
+				}
+			}
+		}
+	}
+	dest := map[string]any{
+		"id":              "dest_1",
+		"address_country": "US",
+	}
+	if d, ok := ful["destination"].(map[string]any); ok {
+		if v, ok := d["street_address"].(string); ok && v != "" {
+			dest["street_address"] = v
+		}
+		if v, ok := d["locality"].(string); ok && v != "" {
+			dest["address_locality"] = v
+		}
+		if v, ok := d["region"].(string); ok && v != "" {
+			dest["address_region"] = v
+		}
+		if v, ok := d["postal_code"].(string); ok && v != "" {
+			dest["postal_code"] = v
+		}
+		if v, ok := d["country"].(string); ok && v != "" {
+			dest["address_country"] = v
+		}
+	}
+	selectedOpt := "std-ship"
+	if v, ok := ful["selected_option_id"].(string); ok && v != "" {
+		selectedOpt = v
+	}
+	doc["fulfillment"] = map[string]any{
+		"methods": []map[string]any{
+			{
+				"id":                      "method_1",
+				"line_item_ids":           lineItemIDs,
+				"type":                    methodType,
+				"destinations":            []map[string]any{dest},
+				"selected_destination_id": "dest_1",
+				"groups": []map[string]any{
+					{
+						"id":                 "group_1",
+						"line_item_ids":      lineItemIDs,
+						"selected_option_id": selectedOpt,
+					},
+				},
+			},
+		},
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		restore(raw)
+		return
+	}
+	restore(out)
+	pr.Out.Header.Del("Content-Digest")
+}
+
 // normalizeFlowerShopDiscovery bridges the upstream Flower Shop 2026-04-08
-// discovery document (signing_keys + dev.mock.payment_handler spec URL) into
-// the strict 2026-08-25 discovery.Fetcher authority/schema checks without
-// relaxing production discovery invariants.
+// discovery document and 2xx JSON responses (signing_keys, payment_handlers,
+// http:// endpoint on TLS proxy, and fulfillment.methods objects) into the
+// canonical 2026-08-25 schema without relaxing production discovery invariants.
 func normalizeFlowerShopDiscovery(resp *http.Response) error {
-	if resp.Request == nil || resp.Request.URL.Path != "/.well-known/ucp" || resp.StatusCode != http.StatusOK {
+	if resp.Request == nil {
+		return nil
+	}
+	isDiscovery := resp.Request.URL.Path == "/.well-known/ucp" && resp.StatusCode == http.StatusOK
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	isJSON2xx := resp.StatusCode >= 200 && resp.StatusCode < 300 && strings.Contains(ct, "application/json")
+	if !isDiscovery && !isJSON2xx {
 		return nil
 	}
 	raw, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if err != nil {
 		return err
+	}
+	if !isDiscovery {
+		normalized, normErr := (legacy.Codec20260408{}).NormalizeRequestJSON("", raw)
+		if normErr != nil {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			return nil
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(normalized, &doc); err == nil {
+			if ucpMap, ok := doc["ucp"].(map[string]any); ok {
+				ucpMap["version"] = schema.SpecVersion
+				if capMap, ok := ucpMap["capabilities"].(map[string]any); ok {
+					for _, rawList := range capMap {
+						if list, ok := rawList.([]any); ok {
+							for _, entry := range list {
+								if m, ok := entry.(map[string]any); ok {
+									m["version"] = schema.SpecVersion
+								}
+							}
+						}
+					}
+				}
+				if out, mErr := json.Marshal(doc); mErr == nil {
+					normalized = out
+				}
+			}
+		}
+		if bytes.Equal(bytes.TrimSpace(normalized), bytes.TrimSpace(raw)) {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			return nil
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(normalized))
+		resp.ContentLength = int64(len(normalized))
+		resp.Header.Set("Content-Length", strconv.Itoa(len(normalized)))
+		resp.Header.Del("Content-Digest")
+		resp.Header.Del("ETag")
+		return nil
 	}
 	normalized, err := (legacy.Codec20260408{}).NormalizeRequestJSON("profile", raw)
 	if err != nil {
@@ -992,6 +1133,9 @@ func normalizeFlowerShopDiscovery(resp *http.Response) error {
 					for _, entry := range list {
 						if m, ok := entry.(map[string]any); ok {
 							m["version"] = schema.SpecVersion
+							if ep, ok := m["endpoint"].(string); ok && strings.HasPrefix(ep, "http://") {
+								m["endpoint"] = "https://" + strings.TrimPrefix(ep, "http://")
+							}
 						}
 					}
 				}
@@ -1034,7 +1178,24 @@ func normalizeFlowerShopDiscovery(resp *http.Response) error {
 // proxy.NewRESTProxyHandler end-to-end against the real upstream
 // Universal-Commerce-Protocol/samples Flower Shop FastAPI server.
 func checkGoToFlowerShop(ctx context.Context, flowerBase string) error {
-	flowerProxySrv := newEphemeralTLSReverseProxy(flowerBase, normalizeFlowerShopDiscovery)
+	flowerURL, err := url.Parse(flowerBase)
+	if err != nil {
+		return fmt.Errorf("parse flower base URL %q: %w", flowerBase, err)
+	}
+	flowerRP := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(flowerURL)
+			pr.Out.Host = pr.In.Host
+			pr.Out.Header.Set("X-Forwarded-Proto", "https")
+			pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
+			rewriteFlowerShopRequest(pr)
+		},
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // local ephemeral container TLS
+		},
+		ModifyResponse: normalizeFlowerShopDiscovery,
+	}
+	flowerProxySrv := httptest.NewTLSServer(flowerRP)
 	defer flowerProxySrv.Close()
 
 	baseTLSClient := flowerProxySrv.Client()
@@ -1081,12 +1242,11 @@ func checkGoToFlowerShop(ctx context.Context, flowerBase string) error {
 			LineItems: []schema.LineItemInput{
 				{Item: schema.ItemRefInput{ID: "bouquet_roses"}, Quantity: 1},
 			},
-		}
-		if err := schema.EncodeExtension(&createCartReq.Extensions, "buyer", map[string]string{
-			"full_name": "John Doe",
-			"email":     "john.doe@example.com",
-		}); err != nil {
-			return err
+			Buyer: &schema.Buyer{
+				FirstName: "John",
+				LastName:  "Doe",
+				Email:     "john.doe@example.com",
+			},
 		}
 		cart, err := client.CreateCart(ctx, createCartReq)
 		if err != nil {
@@ -1130,7 +1290,7 @@ func checkGoToFlowerShop(ctx context.Context, flowerBase string) error {
 			return fmt.Errorf("%s CreateCheckout returned invalid checkout: %+v", label, chk)
 		}
 
-		// 4. Update Checkout (buyer + line items)
+		// 4. Update Checkout (buyer + line items + fulfillment selection)
 		liInputs := make([]schema.LineItemInput, 0, len(chk.LineItems))
 		for _, li := range chk.LineItems {
 			in := schema.LineItemInput{
@@ -1151,6 +1311,17 @@ func checkGoToFlowerShop(ctx context.Context, flowerBase string) error {
 				LastName:  "Doe",
 				Email:     "john.doe@example.com",
 			},
+			Fulfillment: &schema.Fulfillment{
+				Methods:          []string{"shipping"},
+				SelectedOptionID: "std-ship",
+				Destination: &schema.PostalAddress{
+					StreetAddress: "123 Main St",
+					Locality:      "Springfield",
+					Region:        "IL",
+					PostalCode:    "62704",
+					Country:       "US",
+				},
+			},
 		}
 		if err := schema.EncodeExtension(&updChkReq.Extensions, "id", chk.ID); err != nil {
 			return err
@@ -1165,37 +1336,34 @@ func checkGoToFlowerShop(ctx context.Context, flowerBase string) error {
 		}
 
 		// 5. Complete Checkout with Flower Shop mock_payment_handler instrument
+		inst := schema.PaymentInstrument{
+			ID:         "instr_go_conf_card",
+			HandlerID:  "mock_payment_handler",
+			Type:       "card",
+			Credential: json.RawMessage(`{"type":"token","token":"success_token"}`),
+		}
+		if err := schema.EncodeExtension(&inst.Extensions, "display", map[string]any{
+			"brand":       "Visa",
+			"last_digits": "4242",
+		}); err != nil {
+			return err
+		}
+		if err := schema.EncodeExtension(&inst.Extensions, "billing_address", map[string]any{
+			"street_address":   "123 Main St",
+			"address_locality": "Springfield",
+			"address_region":   "IL",
+			"address_country":  "US",
+			"postal_code":      "62704",
+		}); err != nil {
+			return err
+		}
 		completeReq := &schema.CompleteCheckoutRequest{
+			Payment: &schema.PaymentBlock{
+				Instruments: []schema.PaymentInstrument{inst},
+			},
 			Signals: map[string]json.RawMessage{
 				"com.example.client": json.RawMessage(`"ucp-ap2-go-conformance"`),
 			},
-		}
-		paymentPayload := map[string]any{
-			"instruments": []map[string]any{
-				{
-					"id":         "instr_go_conf_card",
-					"handler_id": "mock_payment_handler",
-					"type":       "card",
-					"display": map[string]any{
-						"brand":       "Visa",
-						"last_digits": "4242",
-					},
-					"credential": map[string]any{
-						"type":  "token",
-						"token": "success_token",
-					},
-					"billing_address": map[string]any{
-						"street_address":   "123 Main St",
-						"address_locality": "Springfield",
-						"address_region":   "IL",
-						"address_country":  "US",
-						"postal_code":      "62704",
-					},
-				},
-			},
-		}
-		if err := schema.EncodeExtension(&completeReq.Extensions, "payment", paymentPayload); err != nil {
-			return err
 		}
 		completed, err := client.CompleteCheckout(ctx, chk.ID, completeReq)
 		if err != nil {
