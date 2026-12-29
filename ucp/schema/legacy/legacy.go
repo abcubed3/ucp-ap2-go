@@ -613,7 +613,7 @@ func normalizePaymentHandlers(raw json.RawMessage) (json.RawMessage, bool, error
 				idBytes, _ := json.Marshal(name)
 				itemUpdates["id"] = idBytes
 			}
-			applyPaymentHandlerAvailableInstruments(itemObj, itemUpdates, itemDeletes)
+			applyPaymentHandlerLegacyFields(itemObj, itemUpdates, itemDeletes)
 			cleaned, err := applyTopLevelEdits(elem, itemUpdates, itemDeletes)
 			if err != nil {
 				return nil, false, err
@@ -658,7 +658,7 @@ func normalizePaymentHandlers(raw json.RawMessage) (json.RawMessage, bool, error
 				}
 				itemUpdates := make(map[string]json.RawMessage)
 				itemDeletes := make(map[string]struct{})
-				if applyPaymentHandlerAvailableInstruments(itemObj, itemUpdates, itemDeletes) {
+				if applyPaymentHandlerLegacyFields(itemObj, itemUpdates, itemDeletes) {
 					elem, err = applyTopLevelEdits(elem, itemUpdates, itemDeletes)
 					if err != nil {
 						return nil, false, err
@@ -1506,6 +1506,29 @@ func filterSigningKeys(rawKeys json.RawMessage) (json.RawMessage, error) {
 		return nil, nil
 	}
 	return json.Marshal(out)
+}
+
+func applyPaymentHandlerLegacyFields(itemObj map[string]json.RawMessage, itemUpdates map[string]json.RawMessage, itemDeletes map[string]struct{}) bool {
+	changed := false
+	if _, hasName := itemObj["name"]; hasName {
+		itemDeletes["name"] = struct{}{}
+		changed = true
+	}
+	if rawCS, hasCS := itemObj["config_schema"]; hasCS {
+		itemDeletes["config_schema"] = struct{}{}
+		changed = true
+		if rawS, hasS := itemObj["schema"]; (!hasS || !isNonNull(rawS)) && isNonNull(rawCS) {
+			itemUpdates["schema"] = rawCS
+		}
+	}
+	if _, hasIS := itemObj["instrument_schemas"]; hasIS {
+		itemDeletes["instrument_schemas"] = struct{}{}
+		changed = true
+	}
+	if applyPaymentHandlerAvailableInstruments(itemObj, itemUpdates, itemDeletes) {
+		changed = true
+	}
+	return changed
 }
 
 func applyPaymentHandlerAvailableInstruments(itemObj map[string]json.RawMessage, itemUpdates map[string]json.RawMessage, itemDeletes map[string]struct{}) bool {

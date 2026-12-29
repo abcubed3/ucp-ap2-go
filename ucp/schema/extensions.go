@@ -258,6 +258,12 @@ var unmarshalV2Options = jsonv2.JoinOptions(
 	jsonv2.MatchCaseInsensitiveNames(false),
 )
 
+// unmarshalDecodeV2Options omits decoder-level jsontext.AllowDuplicateNames(false)
+// because jsonv2.UnmarshalDecode inherits that setting from the active outer decoder;
+// re-passing it inside nested UnmarshalJSONFrom calls corrupts the decoder's
+// namespace stack on type mismatches (masking errors with "object keyspace is in an invalid state").
+var unmarshalDecodeV2Options = jsonv2.MatchCaseInsensitiveNames(false)
+
 func unmarshalWithExtensions(data []byte, dst any, ext *map[string]json.RawMessage) (bool, error) {
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		return false, nil
@@ -276,8 +282,23 @@ func unmarshalWithExtensionsFrom(dec *jsontext.Decoder, dst any, ext *map[string
 		}
 		return false, nil
 	}
-	if err := jsonv2.UnmarshalDecode(dec, dst, unmarshalV2Options); err != nil {
-		return false, err
+	if dec.StackDepth() == 0 {
+		// Top-level calls (including encoding/json v1, which creates a decoder
+		// with AllowDuplicateNames(true)) decode on a fresh strict v2 decoder
+		// without mutating decoder-level options mid-stream; all nested
+		// UnmarshalJSONFrom calls then inherit AllowDuplicateNames(false) on
+		// the single-pass fast path below.
+		raw, err := dec.ReadValue()
+		if err != nil {
+			return false, err
+		}
+		if err := jsonv2.Unmarshal(raw, dst, unmarshalV2Options); err != nil {
+			return false, err
+		}
+	} else {
+		if err := jsonv2.UnmarshalDecode(dec, dst, unmarshalDecodeV2Options); err != nil {
+			return false, err
+		}
 	}
 	*ext = normalizeExtensions(*ext)
 	return true, nil

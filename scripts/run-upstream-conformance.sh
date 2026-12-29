@@ -518,6 +518,7 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/ucp/ap2bridge"
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
+	"github.com/abcubed3/ucp-ap2-go/ucp/schema/legacy"
 	"github.com/abcubed3/ucp-ap2-go/ucp/signing"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport"
 	"github.com/abcubed3/ucp-ap2-go/ucp/transport/mcp"
@@ -973,19 +974,40 @@ func normalizeFlowerShopDiscovery(resp *http.Response) error {
 	if err != nil {
 		return err
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	normalized, err := (legacy.Codec20260408{}).NormalizeRequestJSON("profile", raw)
+	if err != nil {
 		resp.Body = io.NopCloser(bytes.NewReader(raw))
 		return nil
 	}
-	if sk, ok := doc["signing_keys"]; ok {
-		if _, hasKeys := doc["keys"]; !hasKeys {
-			doc["keys"] = sk
-		}
-		delete(doc, "signing_keys")
+	var doc map[string]any
+	if err := json.Unmarshal(normalized, &doc); err != nil {
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		return nil
 	}
 	if ucpMap, ok := doc["ucp"].(map[string]any); ok {
 		ucpMap["version"] = schema.SpecVersion
+		if svcMap, ok := ucpMap["services"].(map[string]any); ok {
+			for _, rawList := range svcMap {
+				if list, ok := rawList.([]any); ok {
+					for _, entry := range list {
+						if m, ok := entry.(map[string]any); ok {
+							m["version"] = schema.SpecVersion
+						}
+					}
+				}
+			}
+		}
+		if capMap, ok := ucpMap["capabilities"].(map[string]any); ok {
+			for _, rawList := range capMap {
+				if list, ok := rawList.([]any); ok {
+					for _, entry := range list {
+						if m, ok := entry.(map[string]any); ok {
+							m["version"] = schema.SpecVersion
+						}
+					}
+				}
+			}
+		}
 		if phMap, ok := ucpMap["payment_handlers"].(map[string]any); ok {
 			if mockList, ok := phMap["dev.mock.payment_handler"].([]any); ok {
 				for _, entry := range mockList {

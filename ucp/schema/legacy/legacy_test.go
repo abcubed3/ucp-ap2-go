@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/discovery"
@@ -622,5 +623,132 @@ func TestLegacyMessagesContentTranslation(t *testing.T) {
 				t.Fatalf("expected content->message translation, got %s", norm)
 			}
 		})
+	}
+}
+
+func TestLegacy20260408FlowerShopProfileNormalization(t *testing.T) {
+	flowerRaw := []byte(`{
+		"ucp": {
+			"version": "2026-04-08",
+			"services": {
+				"dev.ucp.shopping": [
+					{
+						"version": "2026-04-08",
+						"spec": "https://ucp.dev/2026-04-08/specification/overview",
+						"transport": "rest",
+						"endpoint": "https://127.0.0.1:8182",
+						"schema": "https://ucp.dev/2026-04-08/services/shopping/rest.openapi.json"
+					}
+				]
+			},
+			"capabilities": {
+				"dev.ucp.shopping.checkout": [
+					{
+						"version": "2026-04-08",
+						"spec": "https://ucp.dev/2026-04-08/specification/checkout",
+						"schema": "https://ucp.dev/2026-04-08/schemas/shopping/checkout.json"
+					}
+				],
+				"dev.ucp.shopping.cart": [
+					{
+						"version": "2026-04-08",
+						"spec": "https://ucp.dev/2026-04-08/specification/cart",
+						"schema": "https://ucp.dev/2026-04-08/schemas/shopping/cart.json"
+					}
+				],
+				"dev.ucp.shopping.order": [
+					{
+						"version": "2026-04-08",
+						"spec": "https://ucp.dev/2026-04-08/specification/order",
+						"schema": "https://ucp.dev/2026-04-08/schemas/shopping/order.json"
+					}
+				],
+				"dev.ucp.shopping.discount": [
+					{
+						"version": "2026-04-08",
+						"spec": "https://ucp.dev/2026-04-08/specification/discount",
+						"schema": "https://ucp.dev/2026-04-08/schemas/shopping/discount.json",
+						"extends": ["dev.ucp.shopping.checkout", "dev.ucp.shopping.cart"]
+					}
+				],
+				"dev.ucp.shopping.fulfillment": [
+					{
+						"version": "2026-04-08",
+						"spec": "https://ucp.dev/2026-04-08/specification/fulfillment",
+						"schema": "https://ucp.dev/2026-04-08/schemas/shopping/fulfillment.json",
+						"extends": "dev.ucp.shopping.checkout"
+					}
+				],
+				"dev.ucp.shopping.buyer_consent": [
+					{
+						"version": "2026-04-08",
+						"spec": "https://ucp.dev/2026-04-08/specification/buyer-consent",
+						"schema": "https://ucp.dev/2026-04-08/schemas/shopping/buyer_consent.json",
+						"extends": "dev.ucp.shopping.checkout"
+					}
+				]
+			},
+			"payment_handlers": {
+				"dev.shopify.shop_pay": [
+					{
+						"id": "shop_pay",
+						"name": "com.shopify.shop_pay",
+						"version": "2026-04-08",
+						"spec": "https://shopify.dev/docs/agents/checkout/shop-pay-handler",
+						"config_schema": "https://shopify.dev/ucp/shop-pay-handler/2026-04-08/config.json",
+						"instrument_schemas": [
+							"https://shopify.dev/ucp/shop-pay-handler/2026-04-08/instrument.json"
+						],
+						"config": {"shop_id": "shop_1"}
+					}
+				],
+				"com.google.pay": [
+					{
+						"id": "google_pay",
+						"name": "com.google.pay",
+						"version": "2026-04-08",
+						"spec": "https://pay.google.com/gp/p/ucp/2026-04-08/",
+						"config_schema": "https://pay.google.com/gp/p/ucp/2026-04-08/schemas/config.json",
+						"instrument_schemas": [
+							"https://pay.google.com/gp/p/ucp/2026-04-08/schemas/card_payment_instrument.json"
+						],
+						"config": {"api_version": 2}
+					}
+				],
+				"dev.mock.payment_handler": [
+					{
+						"id": "mock_payment_handler",
+						"name": "mock_payment_handler",
+						"version": "2026-04-08",
+						"spec": "https://ucp.dev/2026-04-08/schemas/mock_payment_handler/spec",
+						"config": {}
+					}
+				]
+			}
+		},
+		"signing_keys": [{"kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256", "x": "abc", "y": "def"}]
+	}`)
+
+	norm, err := (legacy.Codec20260408{}).NormalizeRequestJSON("profile", flowerRaw)
+	if err != nil {
+		t.Fatalf("NormalizeRequestJSON(profile): %v", err)
+	}
+	if err := spec.DefaultRegistry().ValidateWirePayload(schema.SpecVersion, "profile", norm); err != nil {
+		t.Fatalf("ValidateWirePayload(profile): %v\nnorm=%s", err, norm)
+	}
+	var prof schema.Profile
+	if err := json.Unmarshal(norm, &prof); err != nil {
+		t.Fatalf("Unmarshal(norm): %v", err)
+	}
+	for _, capID := range []string{"dev.ucp.shopping.fulfillment", "dev.ucp.shopping.buyer_consent"} {
+		entries := prof.UCP.Capabilities[capID]
+		if len(entries) != 1 || !slices.Equal(entries[0].Extends, []string{schema.CapabilityCheckoutID}) {
+			t.Fatalf("%s extends = %+v, want [%s]", capID, entries, schema.CapabilityCheckoutID)
+		}
+	}
+	gpay := prof.UCP.PaymentHandlers["com.google.pay"]
+	const wantSchema = "https://pay.google.com/gp/p/ucp/2026-04-08/schemas/config.json"
+	if len(gpay) != 1 || gpay[0].Schema != wantSchema {
+		t.Fatalf("com.google.pay schema = %+v, want %q", gpay, wantSchema)
 	}
 }

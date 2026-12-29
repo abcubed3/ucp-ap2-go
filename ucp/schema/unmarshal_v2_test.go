@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"strings"
 	"testing"
 
 	"github.com/abcubed3/ucp-ap2-go/ucp/schema"
@@ -287,5 +288,47 @@ func TestUnmarshalCheckoutSinglePassAllocBudget(t *testing.T) {
 	const maxSinglePassAllocs = 130
 	if allocs > maxSinglePassAllocs {
 		t.Fatalf("Checkout Unmarshal allocs/run = %.0f, exceeds single-pass budget %d (double-unmarshal regression?)", allocs, maxSinglePassAllocs)
+	}
+}
+
+func TestUnmarshalV2NestedTypeMismatchDoesNotCorruptKeyspace(t *testing.T) {
+	typeMismatchRaw := []byte(`{"ucp":{"version":"2026-08-25","services":{},"capabilities":{"dev.ucp.shopping.fulfillment":[{"version":"2026-04-08","extends":"dev.ucp.shopping.checkout"}]},"payment_handlers":{}}}`)
+	for _, tc := range []struct {
+		name      string
+		unmarshal func([]byte, any) error
+	}{
+		{"encoding/json", json.Unmarshal},
+		{"encoding/json/v2", func(b []byte, v any) error { return jsonv2.Unmarshal(b, v) }},
+	} {
+		t.Run("type_mismatch_"+tc.name, func(t *testing.T) {
+			var p schema.Profile
+			err := tc.unmarshal(typeMismatchRaw, &p)
+			if err == nil {
+				t.Fatal("expected error for string extends, got nil")
+			}
+			msg := strings.ToLower(err.Error())
+			if strings.Contains(msg, "keyspace") || strings.Contains(msg, "namespace") {
+				t.Fatalf("error corrupted decoder namespace state: %v", err)
+			}
+			if !strings.Contains(msg, "extends") {
+				t.Fatalf("expected error to mention extends, got: %v", err)
+			}
+		})
+	}
+
+	nestedDupRaw := []byte(`{"ucp":{"version":"2026-08-25","services":{},"capabilities":{"dev.ucp.shopping.fulfillment":[{"version":"2026-04-08","extends":["a"],"extends":["b"]}]},"payment_handlers":{}}}`)
+	for _, tc := range []struct {
+		name      string
+		unmarshal func([]byte, any) error
+	}{
+		{"encoding/json", json.Unmarshal},
+		{"encoding/json/v2", func(b []byte, v any) error { return jsonv2.Unmarshal(b, v) }},
+	} {
+		t.Run("nested_dup_key_"+tc.name, func(t *testing.T) {
+			var p schema.Profile
+			if err := tc.unmarshal(nestedDupRaw, &p); err == nil {
+				t.Fatal("expected error for duplicate key inside nested CapabilityEntry, got nil")
+			}
+		})
 	}
 }
