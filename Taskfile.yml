@@ -77,9 +77,9 @@ tasks:
       - go run ./tools/cmd/repo check drift
 
   check:conformance:
-    desc: Run containerized 4-target upstream UCP/AP2 conformance suite
+    desc: Run containerized 4-target upstream UCP/AP2 conformance suite (Go + testcontainers-go)
     cmds:
-      - ./scripts/run-upstream-conformance.sh
+      - (cd conformance && GOWORK=off go test -v -count=1 -timeout=20m ./...)
 
   # --- Tagging ---
 

@@ -17,7 +17,6 @@ on:
       - "ucp/ucpcheck/**"
       - "ucp/testdata/**"
       - "conformance/**"
-      - "scripts/run-upstream-conformance.sh"
       - "tools/**"
       - ".github/workflows/conformance.yml"
   push:
@@ -62,7 +61,8 @@ jobs:
           DOCKER_BUILDKIT: "1"
         run: |
           mkdir -p "$HOME/.cache/ucp-ap2-conformance"
-          CONFORMANCE_CACHE_DIR="$HOME/.cache/ucp-ap2-conformance" ./scripts/run-upstream-conformance.sh
+          cd conformance
+          CONFORMANCE_CACHE_DIR="$HOME/.cache/ucp-ap2-conformance" GOWORK=off go test -v -count=1 -timeout=20m ./...
 
   ucp-schema:
     name: UCP Schema Lint & Golden Vector Validation
