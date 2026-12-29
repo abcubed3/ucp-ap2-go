@@ -261,4 +261,37 @@ func TestConformanceSimulationAndOrderWebhooks(t *testing.T) {
 	if err := gotOrd.Validate(); err != nil {
 		t.Fatalf("GetOrder.Validate(): %v", err)
 	}
+
+	// Simulation server opts into explicit {"type":"card"} credentials on complete and strips them from responses.
+	cardChk, err := client.CreateCheckout(t.Context(), &schema.CreateCheckoutRequest{
+		Currency: "USD",
+		LineItems: []schema.LineItemInput{
+			{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 1},
+		},
+		Fulfillment: &schema.Fulfillment{Methods: []string{"shipping"}},
+	})
+	if err != nil {
+		t.Fatalf("CreateCheckout(card): %v", err)
+	}
+	status, rawResp := doRawREST(
+		t,
+		merchantClient,
+		http.MethodPost,
+		srv.RESTEndpoint()+"/checkout-sessions/"+cardChk.ID+"/complete",
+		`profile="https://agent.example/profile.json"`,
+		`{"payment":{"instruments":[{"id":"instr_card","handler_id":"mock_payment_handler","type":"card","display":{"brand":"Visa","last_digits":"1111"},"credential":{"type":"card","card_number_type":"fpan","number":"4242424242424242","expiry_month":12,"expiry_year":2030,"cvc":"123","name":"John Doe"}}]}}`,
+	)
+	if status != http.StatusOK {
+		t.Fatalf("simulation card credential complete status=%d want 200 body=%s", status, rawResp)
+	}
+	var cardDone schema.Checkout
+	if err := json.Unmarshal(rawResp, &cardDone); err != nil {
+		t.Fatalf("unmarshal cardDone: %v", err)
+	}
+	if cardDone.Status != "completed" || cardDone.Payment == nil || len(cardDone.Payment.Instruments) != 1 {
+		t.Fatalf("unexpected cardDone: %s", rawResp)
+	}
+	if len(cardDone.Payment.Instruments[0].Credential) > 0 || cardDone.Payment.Instruments[0].Token != "" {
+		t.Fatalf("expected card credential stripped from response: %s", rawResp)
+	}
 }

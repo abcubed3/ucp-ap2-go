@@ -54,6 +54,7 @@ func TestWave1ConformanceAlignments(t *testing.T) {
 				schema.CapabilityCatalogLookupID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/catalog", Schema: "https://ucp.dev/" + schema.SpecVersion + "/schemas/catalog.schema.json"}},
 				schema.FulfillmentExtensionID:    {{Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/fulfillment", Schema: "https://ucp.dev/" + schema.SpecVersion + "/schemas/fulfillment.schema.json", Extends: []string{schema.CapabilityCheckoutID}}},
 				schema.DiscountExtensionID:       {{Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/discount", Schema: "https://ucp.dev/" + schema.SpecVersion + "/schemas/discount.schema.json", Extends: []string{schema.CapabilityCheckoutID}}},
+				schema.CapabilityOrderID:         {{Version: schema.SpecVersion, Spec: "https://ucp.dev/" + schema.SpecVersion + "/specification/order", Schema: "https://ucp.dev/" + schema.SpecVersion + "/schemas/order.schema.json"}},
 			},
 		},
 	}
@@ -451,10 +452,143 @@ func TestWave1ConformanceAlignments(t *testing.T) {
 			t.Fatalf("unsupported version status=%d want 422 body=%s", status, data)
 		}
 		var errBody struct {
-			Code string `json:"code"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+			Content string `json:"content"`
 		}
 		if err := json.Unmarshal(data, &errBody); err != nil || errBody.Code != "version_unsupported" {
 			t.Fatalf("unsupported version body=%s want code=version_unsupported", data)
+		}
+		if errBody.Content == "" || errBody.Content != errBody.Message {
+			t.Fatalf("unsupported version content=%q message=%q, want non-empty content == message", errBody.Content, errBody.Message)
+		}
+	})
+
+	t.Run("default server still rejects explicit raw PAN card credential with 400", func(t *testing.T) {
+		status, data := doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions", ucpAgent, `{
+			"line_items": [{"item": {"id": "sku_espresso"}, "quantity": 1}]
+		}`)
+		if status != http.StatusCreated {
+			t.Fatalf("create status=%d body=%s", status, data)
+		}
+		var chk schema.Checkout
+		if err := json.Unmarshal(data, &chk); err != nil {
+			t.Fatalf("unmarshal chk: %v", err)
+		}
+		status, data = doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions/"+chk.ID+"/complete", ucpAgent, `{
+			"payment": {
+				"instruments": [{
+					"id": "instr_card",
+					"handler_id": "mock_payment_handler",
+					"type": "card",
+					"credential": {
+						"type": "card",
+						"card_number_type": "fpan",
+						"number": "4242424242424242",
+						"expiry_month": 12,
+						"expiry_year": 2030,
+						"cvc": "123",
+						"name": "John Doe"
+					}
+				}]
+			}
+		}`)
+		if status != http.StatusBadRequest {
+			t.Fatalf("default server card credential status=%d want 400 body=%s", status, data)
+		}
+	})
+
+	t.Run("structured fulfillment persists selected option title in order expectation", func(t *testing.T) {
+		status, data := doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions", ucpAgent, `{
+			"line_items": [{"item": {"id": "sku_espresso"}, "quantity": 1}],
+			"fulfillment": {
+				"methods": [{
+					"type": "shipping",
+					"destinations": [{"id": "addr_1", "street_address": "100 Mercer St", "address_locality": "New York", "address_region": "NY", "postal_code": "10012", "address_country": "US"}],
+					"selected_destination_id": "addr_1"
+				}]
+			}
+		}`)
+		if status != http.StatusCreated {
+			t.Fatalf("create status=%d body=%s", status, data)
+		}
+		var chk schema.Checkout
+		if err := json.Unmarshal(data, &chk); err != nil {
+			t.Fatalf("unmarshal chk: %v", err)
+		}
+		status, data = doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions/"+chk.ID+"/complete", ucpAgent, `{
+			"payment": {"instruments": [{"id": "instr_1", "handler_id": "card", "type": "card", "credential": {"type": "token", "token": "tok_ok_visa"}}]}
+		}`)
+		if status != http.StatusOK {
+			t.Fatalf("complete status=%d body=%s", status, data)
+		}
+		var done schema.Checkout
+		if err := json.Unmarshal(data, &done); err != nil {
+			t.Fatalf("unmarshal done: %v", err)
+		}
+		if done.Order == nil || done.Order.Fulfillment == nil || len(done.Order.Fulfillment.Expectations) == 0 {
+			t.Fatalf("missing order fulfillment expectations: %s", data)
+		}
+		if got := done.Order.Fulfillment.Expectations[0].Description; got != "Standard Ground" {
+			t.Fatalf("expectation description = %q, want %q", got, "Standard Ground")
+		}
+	})
+
+	t.Run("invalid and malformed order adjustments return 422", func(t *testing.T) {
+		status, data := doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions", ucpAgent, `{
+			"line_items": [{"item": {"id": "sku_espresso"}, "quantity": 1}]
+		}`)
+		if status != http.StatusCreated {
+			t.Fatalf("create status=%d body=%s", status, data)
+		}
+		var chk schema.Checkout
+		if err := json.Unmarshal(data, &chk); err != nil {
+			t.Fatalf("unmarshal chk: %v", err)
+		}
+		status, data = doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions/"+chk.ID+"/complete", ucpAgent, `{
+			"payment": {"instruments": [{"id": "instr_1", "handler_id": "card", "type": "card", "credential": {"type": "token", "token": "tok_ok_visa"}}]}
+		}`)
+		if status != http.StatusOK {
+			t.Fatalf("complete status=%d body=%s", status, data)
+		}
+		var done schema.Checkout
+		if err := json.Unmarshal(data, &done); err != nil {
+			t.Fatalf("unmarshal done: %v", err)
+		}
+		if done.Order == nil || done.Order.ID == "" {
+			t.Fatalf("missing order id: %s", data)
+		}
+
+		// Invalid adjustment status + integer amount.
+		badAdj := *done.Order
+		badAdj.UCP = nil
+		rawBad, err := json.Marshal(&badAdj)
+		if err != nil {
+			t.Fatalf("marshal badAdj: %v", err)
+		}
+		var badMap map[string]any
+		if err := json.Unmarshal(rawBad, &badMap); err != nil {
+			t.Fatalf("unmarshal badMap: %v", err)
+		}
+		badMap["adjustments"] = []map[string]any{{
+			"id":          "adj_bad_1",
+			"type":        "refund",
+			"status":      "bogus_status",
+			"occurred_at": "2026-12-28T00:00:00Z",
+			"amount":      500,
+		}}
+		payload1, _ := json.Marshal(badMap)
+		status, data = doRawREST(t, httpClient, http.MethodPut, base+"/orders/"+done.Order.ID, ucpAgent, string(payload1))
+		if status != http.StatusUnprocessableEntity {
+			t.Fatalf("invalid adjustment status=%d want 422 body=%s", status, data)
+		}
+
+		// Malformed non-array adjustments payload.
+		badMap["adjustments"] = map[string]any{"not": "an array"}
+		payload2, _ := json.Marshal(badMap)
+		status, data = doRawREST(t, httpClient, http.MethodPut, base+"/orders/"+done.Order.ID, ucpAgent, string(payload2))
+		if status != http.StatusUnprocessableEntity {
+			t.Fatalf("malformed adjustment status=%d want 422 body=%s", status, data)
 		}
 	})
 }

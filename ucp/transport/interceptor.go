@@ -109,8 +109,9 @@ type wrapperConfig struct {
 	requireIdentityAll       bool
 	requireIdentityOps       map[string]bool
 	operationScopes          map[string][]string
-	strictCapabilityMatching bool
-	trustForwardedIdentity   bool
+	strictCapabilityMatching     bool
+	trustForwardedIdentity       bool
+	allowExplicitCardCredentials bool
 }
 
 func defaultWrapperConfig() wrapperConfig {
@@ -413,6 +414,15 @@ func WithStrictCapabilityMatching(strict bool) WrapperOption {
 // gateway or authenticated internal mesh.
 func WithTrustForwardedIdentity(trust bool) WrapperOption {
 	return func(c *wrapperConfig) { c.trustForwardedIdentity = trust }
+}
+
+// WithAllowExplicitCardCredentials opts in to accepting explicit UCP
+// CardCredential objects (`{"type":"card", ...}`) on checkout completion
+// requests without triggering raw-PAN rejection in [EnvelopeEngine].
+// Defaults to false (fail closed). Enable only for PCI-scoped card
+// handlers or UCP conformance testing.
+func WithAllowExplicitCardCredentials(allow bool) WrapperOption {
+	return func(c *wrapperConfig) { c.allowExplicitCardCredentials = allow }
 }
 
 // ServiceWrapper adapts typed [Handlers] / [MerchantService] implementations or
@@ -1403,10 +1413,10 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		}
 		req, err := decodeTypedRequest[schema.Order](codec, op, env.RawRequest, carrier, true)
 		if err != nil {
-			return nil, err
+			return nil, NewStatusError(http.StatusUnprocessableEntity, "invalid_request", err.Error(), ErrUnprocessable)
 		}
 		if err := req.Validate(); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+			return nil, NewStatusError(http.StatusUnprocessableEntity, "invalid_request", err.Error(), ErrUnprocessable)
 		}
 		if req.ID != env.ResourceID {
 			return nil, fmt.Errorf("%w: order id %q does not match path id %q", ErrInvalidRequest, req.ID, env.ResourceID)

@@ -922,9 +922,11 @@ func WriteJSONError(w http.ResponseWriter, err error) {
 	body, _ := json.Marshal(struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
+		Content string `json:"content,omitempty"`
 	}{
 		Code:    code,
 		Message: msg,
+		Content: msg,
 	})
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")

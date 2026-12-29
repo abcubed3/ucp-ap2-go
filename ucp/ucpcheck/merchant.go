@@ -469,6 +469,9 @@ func NewServer(opts ...Option) (*Server, error) {
 			wrapperOpts = append(wrapperOpts, transport.WithRequireLinkedIdentity(cfg.identityOpts.RequireIdentityOps...))
 		}
 	}
+	if cfg.simulationSecret != "" {
+		wrapperOpts = append(wrapperOpts, transport.WithAllowExplicitCardCredentials(true))
+	}
 	supportedSpecVersions := spec.DefaultRegistry().SupportedVersions()
 	for _, ver := range versions {
 		if !slices.Contains(supportedSpecVersions, ver) {
@@ -3184,13 +3187,26 @@ func buildInitialOrderFulfillment(orderID string, f *schema.Fulfillment, items [
 		methodType = "pickup"
 	}
 	desc := "Standard delivery"
-	for _, opt := range of.Options {
-		if opt.ID == of.SelectedOptionID && opt.Title != "" {
-			desc = opt.Title
-			if opt.EstimatedDelivery != "" {
-				desc += " (" + opt.EstimatedDelivery + ")"
+	var smTitle string
+	if f != nil {
+		var smType string
+		smType, smTitle = extractStructuredFulfillmentOption(f)
+		if smType != "" {
+			methodType = smType
+		}
+		if smTitle != "" {
+			desc = smTitle
+		}
+	}
+	if smTitle == "" {
+		for _, opt := range of.Options {
+			if opt.ID == of.SelectedOptionID && opt.Title != "" {
+				desc = opt.Title
+				if opt.EstimatedDelivery != "" {
+					desc += " (" + opt.EstimatedDelivery + ")"
+				}
+				break
 			}
-			break
 		}
 	}
 	var dest *schema.PostalAddress
@@ -3954,6 +3970,35 @@ func isExplicitCardCredential(raw json.RawMessage) bool {
 		Type string `json:"type"`
 	}
 	return json.Unmarshal(raw, &cred) == nil && cred.Type == "card"
+}
+
+func extractStructuredFulfillmentOption(f *schema.Fulfillment) (methodType, title string) {
+	methods, ok, err := f.StructuredMethods()
+	if err != nil || !ok || len(methods) == 0 {
+		return "", ""
+	}
+	for _, mt := range methods {
+		for _, g := range mt.Groups {
+			if g.SelectedOptionID == "" {
+				continue
+			}
+			for _, opt := range g.Options {
+				if opt.ID == g.SelectedOptionID && opt.Title != "" {
+					return mt.Type, opt.Title
+				}
+			}
+		}
+	}
+	for _, mt := range methods {
+		for _, g := range mt.Groups {
+			for _, opt := range g.Options {
+				if opt.Title != "" {
+					return mt.Type, opt.Title
+				}
+			}
+		}
+	}
+	return methods[0].Type, ""
 }
 
 func extractStructuredFulfillmentDestination(f *schema.Fulfillment) *schema.PostalAddress {

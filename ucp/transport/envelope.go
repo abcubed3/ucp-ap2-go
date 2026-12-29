@@ -275,7 +275,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		return nil, err
 	}
 	if op == OpCompleteCheckout && len(bytes.TrimSpace(env.RawRequest)) > 0 {
-		if err := validateCompleteRequestPaymentRaw(env.RawRequest, checkoutRec); err != nil {
+		if err := validateCompleteRequestPaymentRaw(env.RawRequest, checkoutRec, e.cfg.allowExplicitCardCredentials); err != nil {
 			ev.StatusCode = HTTPStatusForError(err)
 			ev.Err = err
 			return nil, err
@@ -613,6 +613,9 @@ func (e *EnvelopeEngine) validateRequest(specVersion, op string, session *negoti
 		if op == OpCompleteCheckout && session != nil && session.HasCapability(schema.AP2MandateExtensionID) &&
 			(strings.Contains(err.Error(), `missing required property "ap2"`) || strings.Contains(err.Error(), `missing required property "checkout_mandate"`)) {
 			return NewStatusError(http.StatusBadRequest, "mandate_required", err.Error(), ErrInvalidRequest)
+		}
+		if op == OpUpdateOrder {
+			return NewStatusError(http.StatusUnprocessableEntity, "invalid_request", err.Error(), ErrUnprocessable)
 		}
 		return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
@@ -1338,7 +1341,7 @@ func extractCheckoutAmounts(rawTotals, rawPayment json.RawMessage, currency stri
 	return res.FullTotal, res.AuthorizedAmount, terms, nil
 }
 
-func validateCompleteRequestPaymentRaw(raw []byte, rec *CheckoutSessionRecord) error {
+func validateCompleteRequestPaymentRaw(raw []byte, rec *CheckoutSessionRecord, allowExplicitCardCredentials bool) error {
 	var req schema.CompleteCheckoutRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return fmt.Errorf("%w: invalid complete checkout payload: %w", ErrInvalidRequest, err)
@@ -1346,6 +1349,15 @@ func validateCompleteRequestPaymentRaw(raw []byte, rec *CheckoutSessionRecord) e
 	instruments := payment.ExtractCompletionInstruments(&req)
 	if len(instruments) == 0 {
 		return nil
+	}
+	toValidate := instruments
+	if allowExplicitCardCredentials {
+		toValidate = slices.Clone(instruments)
+		for i := range toValidate {
+			if isExplicitCardCredentialJSON(toValidate[i].Credential) {
+				toValidate[i].Credential = nil
+			}
+		}
 	}
 	expectedAmt := int64(-1)
 	expectedCurrency := ""
@@ -1360,7 +1372,18 @@ func validateCompleteRequestPaymentRaw(raw []byte, rec *CheckoutSessionRecord) e
 			expectedAmt = rec.TotalAmount
 		}
 	}
-	return payment.ValidateSplitInstruments(instruments, expectedAmt, expectedCurrency, terms)
+	return payment.ValidateSplitInstruments(toValidate, expectedAmt, expectedCurrency, terms)
+}
+
+func isExplicitCardCredentialJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var cred struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(trimmed, &cred) == nil && cred.Type == "card"
 }
 
 func extractLineItemSKUs(rawLineItems json.RawMessage) []string {

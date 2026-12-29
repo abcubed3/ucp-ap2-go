@@ -1674,6 +1674,7 @@ func startGoConformanceTargets(simSecret string) (*httptest.Server, *httptest.Se
 			transport.WithMerchantProfile(proxyProfile),
 			transport.WithProfileFetcher(agentFetcher),
 			transport.WithAllowInsecureLoopback(true),
+			transport.WithAllowExplicitCardCredentials(true),
 		),
 	)
 	if err != nil {
@@ -1690,6 +1691,7 @@ func startGoConformanceTargets(simSecret string) (*httptest.Server, *httptest.Se
 			transport.WithMerchantProfile(proxyProfile),
 			transport.WithProfileFetcher(agentFetcher),
 			transport.WithAllowInsecureLoopback(true),
+			transport.WithAllowExplicitCardCredentials(true),
 		),
 	)
 	if err != nil {
