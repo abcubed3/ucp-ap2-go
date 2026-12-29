@@ -1,19 +1,13 @@
 const moduleOptions = {
   ucp: {
     command: "go get github.com/abcubed3/ucp-ap2-go/ucp@v0.2.0",
-    description: "Full UCP discovery, transports, merchant tools, and the AP2 bridge.",
+    description: "UCP discovery, transports, merchant tools, and protocol-aware tooling.",
     detail: "UCP 2026-08-25 · REST, MCP, proxy",
     packageURL: "https://pkg.go.dev/github.com/abcubed3/ucp-ap2-go/ucp",
   },
-  ap2: {
-    command: "go get github.com/abcubed3/ucp-ap2-go/ap2@v0.2.0",
-    description: "Standalone AP2 mandates, verification, and signed receipts. Standard library only.",
-    detail: "AP2 v0.2 · zero dependencies",
-    packageURL: "https://pkg.go.dev/github.com/abcubed3/ucp-ap2-go/ap2",
-  },
   otel: {
     command: "go get github.com/abcubed3/ucp-ap2-go/otel@v0.2.0",
-    description: "Optional OpenTelemetry adapters for AP2 and UCP tracing, metrics, and propagation.",
+    description: "Optional OpenTelemetry adapters for UCP tracing, metrics, and propagation.",
     detail: "Lockstep with UCP · API packages only",
     packageURL: "https://pkg.go.dev/github.com/abcubed3/ucp-ap2-go/otel",
   },
