@@ -478,7 +478,7 @@
     },
     "PaymentHandlerRef": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": [
         "id",
         "name"
@@ -494,6 +494,25 @@
         },
         "version": {
           "type": "string"
+        },
+        "spec": {
+          "type": "string",
+          "format": "uri"
+        },
+        "schema": {
+          "type": "string",
+          "format": "uri"
+        },
+        "config_schema": {
+          "type": "string",
+          "format": "uri"
+        },
+        "instrument_schemas": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uri"
+          }
         },
         "config": {}
       }
@@ -604,7 +623,7 @@
     },
     "PaymentBlock": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "properties": {
         "handlers": {
           "type": "array",

@@ -2529,6 +2529,10 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 		Payment:     payBlock,
 		Discounts:   discounts,
 		Loyalty:     loyalty,
+		Links: []schema.Link{
+			{Type: "privacy_policy", URL: m.baseURL + "/privacy", Title: "Privacy Policy"},
+			{Type: "terms_of_service", URL: m.baseURL + "/terms", Title: "Terms of Service"},
+		},
 		ExpiresAt:   m.clock().UTC().Add(30 * time.Minute).Format(time.RFC3339),
 	}
 
@@ -3544,6 +3548,7 @@ func cloneCheckoutValue(chk schema.Checkout) schema.Checkout {
 		chk.Order = &ord
 	}
 	chk.Messages = slices.Clone(chk.Messages)
+	chk.Links = slices.Clone(chk.Links)
 	chk.Actions = clonePaymentActions(chk.Actions)
 	chk.Extensions = schema.CloneExtensions(chk.Extensions)
 	chk.ClearWireJSON()

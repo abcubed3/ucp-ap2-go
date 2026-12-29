@@ -11,13 +11,13 @@
       "sha256": "6e3ab9869baee366000aa859cdd6243ead2e9cc24a718a4ad63142dc171cf03e"
     },
     "schemas/cart.schema.json": {
-      "sha256": "62468a7deed87a0e7e7b198098ef2d93a6aa21c5876a84beeb8260f8cc3ecfcf"
+      "sha256": "472f14c664861e3e4cd03c9237f55985a8ed95c59fc4fef2b23a599da1c2e9f7"
     },
     "schemas/catalog.schema.json": {
       "sha256": "1f5b499bd05325f7587d45a6e56bd73a967731b107e61a91ad9857a043772f3f"
     },
     "schemas/checkout.schema.json": {
-      "sha256": "3a928b3cddb76fc2ff1376642cdbd35793ae7d3b60bc21ab6ece5bbd018dc594"
+      "sha256": "1ba0f1d194db42e5b363e5359e6148b10398d653a363c47d64260fbe023f9cd8"
     },
     "schemas/discount.schema.json": {
       "sha256": "a601464be7a7666904570abaf34c99f63f53fba6b5f6c06e4915729e7418fffc"
@@ -35,7 +35,7 @@
       "sha256": "8c0fc85eca8bef10ea8b5ea022cf068f8d1a2a80bd4178465ca9f4c92ea97bbf"
     },
     "schemas/order.schema.json": {
-      "sha256": "f617c009ebdc3dc11808abd00e371f377baf1775ed6a9dda6805252615e4a706"
+      "sha256": "c74817ca51f747a78704741b0296600af9770f4d7c2d3a9079971d5483c1b30e"
     },
     "schemas/payment_ap2_mandate.schema.json": {
       "sha256": "26217fb7e9408ab9e1ba9c035df6b2e964c5aa42daf6e8e8286b926cbd31b4ba"

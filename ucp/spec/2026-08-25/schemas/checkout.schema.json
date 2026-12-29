@@ -318,7 +318,7 @@
     },
     "Buyer": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "properties": {
         "first_name": {
           "type": "string"
@@ -340,7 +340,7 @@
     },
     "PaymentHandlerRef": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": [
         "id",
         "name"
@@ -356,6 +356,25 @@
         },
         "version": {
           "type": "string"
+        },
+        "spec": {
+          "type": "string",
+          "format": "uri"
+        },
+        "schema": {
+          "type": "string",
+          "format": "uri"
+        },
+        "config_schema": {
+          "type": "string",
+          "format": "uri"
+        },
+        "instrument_schemas": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uri"
+          }
         },
         "config": {}
       }
@@ -466,7 +485,7 @@
     },
     "PaymentBlock": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "properties": {
         "handlers": {
           "type": "array",
@@ -1416,6 +1435,30 @@
         }
       }
     },
+    "Link": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "type",
+        "url"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "title": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      }
+    },
     "Checkout": {
       "type": "object",
       "additionalProperties": true,
@@ -1492,6 +1535,12 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/CheckoutMessage"
+          }
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Link"
           }
         },
         "actions": {

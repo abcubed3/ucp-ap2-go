@@ -515,7 +515,7 @@
     },
     "Buyer": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "properties": {
         "first_name": {
           "type": "string"

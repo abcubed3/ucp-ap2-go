@@ -313,4 +313,49 @@ func TestWave1ConformanceAlignments(t *testing.T) {
 			t.Fatalf("expected fulfillment total 500, got %d (totals=%+v)", fulTotal, chkWithOpts.Totals)
 		}
 	})
+
+	t.Run("checkout accepts payment handler schemas, extensible buyer, and returns links", func(t *testing.T) {
+		status, data := doRawREST(t, httpClient, http.MethodPost, base+"/checkout-sessions", ucpAgent, `{
+			"line_items": [{"item": {"id": "sku_espresso"}, "quantity": 1}],
+			"buyer": {
+				"email": "conformance-buyer@example.com",
+				"name": "Conformance Buyer",
+				"fullName": "Conformance Buyer"
+			},
+			"payment": {
+				"instruments": [],
+				"handlers": [{
+					"id": "google_pay",
+					"name": "google.pay",
+					"version": "2026-08-25",
+					"spec": "https://example.com/spec",
+					"config": {},
+					"config_schema": "https://example.com/schema",
+					"instrument_schemas": ["https://example.com/instrument_schema"]
+				}]
+			}
+		}`)
+		if status != http.StatusCreated {
+			t.Fatalf("POST /checkout-sessions status=%d body=%s", status, data)
+		}
+		var chk schema.Checkout
+		if err := json.Unmarshal(data, &chk); err != nil {
+			t.Fatalf("unmarshal chk: %v", err)
+		}
+		if len(chk.Links) < 2 {
+			t.Fatalf("expected privacy_policy and terms_of_service links, got %+v", chk.Links)
+		}
+		var hasPrivacy, hasTerms bool
+		for _, lnk := range chk.Links {
+			switch lnk.Type {
+			case "privacy_policy":
+				hasPrivacy = lnk.URL != ""
+			case "terms_of_service":
+				hasTerms = lnk.URL != ""
+			}
+		}
+		if !hasPrivacy || !hasTerms {
+			t.Fatalf("missing required link types in %+v", chk.Links)
+		}
+	})
 }

@@ -1145,10 +1145,14 @@ func (v *PaymentHandlerEntry) Validate() error {
 
 // PaymentHandlerRef represents the UCP PaymentHandlerRef schema type.
 type PaymentHandlerRef struct {
-	ID      string          `json:"id"`
-	Name    string          `json:"name"`
-	Version string          `json:"version,omitzero"`
-	Config  json.RawMessage `json:"config,omitzero"`
+	ID                string          `json:"id"`
+	Name              string          `json:"name"`
+	Version           string          `json:"version,omitzero"`
+	Spec              string          `json:"spec,omitzero"`
+	Schema            string          `json:"schema,omitzero"`
+	ConfigSchema      string          `json:"config_schema,omitzero"`
+	InstrumentSchemas []string        `json:"instrument_schemas,omitzero"`
+	Config            json.RawMessage `json:"config,omitzero"`
 }
 
 // Validate checks schema constraints on PaymentHandlerRef.
@@ -1162,6 +1166,21 @@ func (v *PaymentHandlerRef) Validate() error {
 	}
 	if v.Name == "" {
 		errs = append(errs, errors.New("name: required"))
+	}
+	if v.Spec != "" {
+		if err := validateStringFormat("spec", "uri", v.Spec); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.Schema != "" {
+		if err := validateStringFormat("schema", "uri", v.Schema); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v.ConfigSchema != "" {
+		if err := validateStringFormat("config_schema", "uri", v.ConfigSchema); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)

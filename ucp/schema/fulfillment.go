@@ -112,16 +112,29 @@ func (f *fulfillmentMethodsField) UnmarshalJSONFrom(dec *jsontext.Decoder) error
 		return err
 	}
 	if dec.PeekKind() == '"' {
-		var out []string
+		out := make([]string, 0, 2)
 		for dec.PeekKind() != ']' {
-			t, rErr := dec.ReadToken()
+			val, rErr := dec.ReadValue()
 			if rErr != nil {
 				return rErr
 			}
-			if t.Kind() != '"' {
-				return fmt.Errorf("schema: fulfillment.methods must contain strings or objects")
+			switch string(val) {
+			case `"shipping"`:
+				out = append(out, "shipping")
+			case `"pickup"`:
+				out = append(out, "pickup")
+			case `"digital"`:
+				out = append(out, "digital")
+			default:
+				if len(val) < 2 || val[0] != '"' {
+					return fmt.Errorf("schema: fulfillment.methods must contain strings or objects")
+				}
+				var s string
+				if err := jsonv2.Unmarshal(val, &s, unmarshalV2Options); err != nil {
+					return err
+				}
+				out = append(out, s)
 			}
-			out = append(out, t.String())
 		}
 		if _, err := dec.ReadToken(); err != nil {
 			return err

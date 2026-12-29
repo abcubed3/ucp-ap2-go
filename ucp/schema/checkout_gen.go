@@ -35,6 +35,7 @@ type Checkout struct {
 	OrderID     string                     `json:"order_id,omitzero"`
 	Order       *Order                     `json:"order,omitzero"`
 	Messages    []CheckoutMessage          `json:"messages,omitzero"`
+	Links       []Link                     `json:"links,omitzero"`
 	Actions     map[string][]PaymentAction `json:"actions,omitzero"`
 	ExpiresAt   string                     `json:"expires_at,omitzero"`
 	Extensions  map[string]json.RawMessage `json:"-"`
@@ -57,6 +58,7 @@ var checkoutKnownKeys = map[string]struct{}{
 	"order_id":     {},
 	"order":        {},
 	"messages":     {},
+	"links":        {},
 	"actions":      {},
 	"expires_at":   {},
 }
@@ -217,6 +219,11 @@ func (v *Checkout) Validate() error {
 			errs = append(errs, fmt.Errorf("messages[%d]: %w", i, err))
 		}
 	}
+	for i := range v.Links {
+		if err := v.Links[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("links[%d]: %w", i, err))
+		}
+	}
 	for _, k := range slices.Sorted(maps.Keys(v.Actions)) {
 		list := v.Actions[k]
 		if len(list) < 1 {
@@ -315,6 +322,7 @@ type CheckoutRequest struct {
 	Fulfillment *Fulfillment        `json:"fulfillment,omitzero"`
 	ID          string              `json:"id"`
 	LineItems   []LineItemRequest   `json:"line_items"`
+	Links       []Link              `json:"links,omitzero"`
 	Loyalty     *LoyaltyExtension   `json:"loyalty,omitzero"`
 	Messages    []CheckoutMessage   `json:"messages,omitzero"`
 	Order       *OrderRequest       `json:"order,omitzero"`
@@ -379,6 +387,11 @@ func (v *CheckoutRequest) Validate() error {
 	for i := range v.LineItems {
 		if err := v.LineItems[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("line_items[%d]: %w", i, err))
+		}
+	}
+	for i := range v.Links {
+		if err := v.Links[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("links[%d]: %w", i, err))
 		}
 	}
 	if v.Loyalty != nil {
@@ -661,6 +674,37 @@ func (v *LineItemRequest) Validate() error {
 	for i := range v.Totals {
 		if err := v.Totals[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("totals[%d]: %w", i, err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// Link represents the UCP Link schema type.
+type Link struct {
+	Type  string `json:"type"`
+	URL   string `json:"url"`
+	Title string `json:"title,omitzero"`
+	ID    string `json:"id,omitzero"`
+}
+
+// Validate checks schema constraints on Link.
+func (v *Link) Validate() error {
+	if v == nil {
+		return errors.New("Link: nil value")
+	}
+	var errs []error
+	if v.Type == "" {
+		errs = append(errs, errors.New("type: required"))
+	}
+	if v.URL == "" {
+		errs = append(errs, errors.New("url: required"))
+	}
+	if v.URL != "" {
+		if err := validateStringFormat("url", "uri", v.URL); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if len(errs) > 0 {
