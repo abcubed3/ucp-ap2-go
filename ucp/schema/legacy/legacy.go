@@ -8,6 +8,7 @@ package legacy
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"maps"
@@ -192,131 +193,125 @@ func normalizeLegacyPayload(version, _ string, raw []byte) ([]byte, error) {
 	if len(trimmed) == 0 {
 		return nil, nil
 	}
-	top, err := schema.ParseTopLevelEnvelope(trimmed)
+	top, err := schema.ParseOrderedTopLevelEnvelope(trimmed)
 	if err != nil {
 		return nil, fmt.Errorf("legacy(%s): parsing JSON object: %w", version, err)
 	}
 
-	updates := make(map[string]json.RawMessage)
-	deletes := make(map[string]struct{})
-
-	if rawUCP, ok := top["ucp"]; ok && isNonNull(rawUCP) {
+	if rawUCP, ok := top.Get("ucp"); ok && isNonNull(rawUCP) {
 		normUCP, changed, err := normalizeUCPBlock(rawUCP)
 		if err != nil {
 			return nil, fmt.Errorf("legacy(%s): normalizing ucp block: %w", version, err)
 		}
 		if changed {
-			updates["ucp"] = normUCP
+			top.SetRaw("ucp", normUCP)
 		}
 	}
 
-	if rawSigningKeys, hasSigningKeys := top["signing_keys"]; hasSigningKeys {
+	if rawSigningKeys, hasSigningKeys := top.Get("signing_keys"); hasSigningKeys {
 		// Always delete top-level "signing_keys" (even when null or alongside "keys")
 		// to satisfy canonical 2026-08-25 profile.schema.json.
-		deletes["signing_keys"] = struct{}{}
+		top.Delete("signing_keys")
 		if isNonNull(rawSigningKeys) {
-			if rawKeys, hasKeys := top["keys"]; !hasKeys || !isNonNull(rawKeys) {
-				updates["keys"] = rawSigningKeys
+			if rawKeys, hasKeys := top.Get("keys"); !hasKeys || !isNonNull(rawKeys) {
+				top.SetRaw("keys", rawSigningKeys)
 			} else {
 				mergedKeys, merged, err := mergeSigningKeysIntoKeys(rawKeys, rawSigningKeys)
 				if err != nil {
 					return nil, fmt.Errorf("legacy(%s): merging signing_keys into keys: %w", version, err)
 				}
 				if merged {
-					updates["keys"] = mergedKeys
+					top.SetRaw("keys", mergedKeys)
 				}
 			}
 		}
 	}
 
-	if rawItems, ok := top["line_items"]; ok && isNonNull(rawItems) {
+	if rawItems, ok := top.Get("line_items"); ok && isNonNull(rawItems) {
 		normItems, changed, err := normalizeLineItems(rawItems)
 		if err != nil {
 			return nil, fmt.Errorf("legacy(%s): normalizing line_items: %w", version, err)
 		}
 		if changed {
-			updates["line_items"] = normItems
+			top.SetRaw("line_items", normItems)
 		}
 	}
 
-	if rawBuyer, ok := top["buyer"]; ok && isNonNull(rawBuyer) {
+	if rawBuyer, ok := top.Get("buyer"); ok && isNonNull(rawBuyer) {
 		normBuyer, changed, err := normalizeBuyer(rawBuyer)
 		if err != nil {
 			return nil, fmt.Errorf("legacy(%s): normalizing buyer: %w", version, err)
 		}
 		if changed {
-			updates["buyer"] = normBuyer
+			top.SetRaw("buyer", normBuyer)
 		}
 	}
 
-	if rawFulfillment, ok := top["fulfillment"]; ok && isNonNull(rawFulfillment) {
+	if rawFulfillment, ok := top.Get("fulfillment"); ok && isNonNull(rawFulfillment) {
 		normFulfillment, changed, err := normalizeFulfillment(rawFulfillment)
 		if err != nil {
 			return nil, fmt.Errorf("legacy(%s): normalizing fulfillment: %w", version, err)
 		}
 		if changed {
-			updates["fulfillment"] = normFulfillment
+			top.SetRaw("fulfillment", normFulfillment)
 		}
 	}
 
-	if rawPaymentData, ok := top["payment_data"]; ok && isNonNull(rawPaymentData) {
+	if rawPaymentData, ok := top.Get("payment_data"); ok && isNonNull(rawPaymentData) {
 		normPD, changed, err := normalizePaymentInstrument(rawPaymentData)
 		if err != nil {
 			return nil, fmt.Errorf("legacy(%s): normalizing payment_data: %w", version, err)
 		}
 		if changed {
-			updates["payment_data"] = normPD
+			top.SetRaw("payment_data", normPD)
 		}
 	}
 
-	if rawPayment, ok := top["payment"]; ok && isNonNull(rawPayment) {
+	if rawPayment, ok := top.Get("payment"); ok && isNonNull(rawPayment) {
 		normPay, changed, err := normalizePaymentBlock(rawPayment)
 		if err != nil {
 			return nil, fmt.Errorf("legacy(%s): normalizing payment: %w", version, err)
 		}
 		if changed {
-			updates["payment"] = normPay
+			top.SetRaw("payment", normPay)
 		}
 	}
 
-	if rawTotals, ok := top["totals"]; ok && isNonNull(rawTotals) {
+	if rawTotals, ok := top.Get("totals"); ok && isNonNull(rawTotals) {
 		normTotals, changed, err := normalizeTotals(rawTotals)
 		if err != nil {
 			return nil, fmt.Errorf("legacy(%s): normalizing totals: %w", version, err)
 		}
 		if changed {
-			updates["totals"] = normTotals
+			top.SetRaw("totals", normTotals)
 		}
 	}
 
-	if rawCodes, hasCodes := top["discount_codes"]; hasCodes && isNonNull(rawCodes) {
-		if _, hasDiscounts := top["discounts"]; !hasDiscounts {
+	if rawCodes, hasCodes := top.Get("discount_codes"); hasCodes && isNonNull(rawCodes) {
+		if !top.Has("discounts") {
 			var codes []string
 			if err := json.Unmarshal(rawCodes, &codes); err == nil {
 				discBytes, mErr := json.Marshal(map[string]any{"codes": codes})
 				if mErr != nil {
 					return nil, mErr
 				}
-				updates["discounts"] = discBytes
-				deletes["discount_codes"] = struct{}{}
+				top.SetRaw("discounts", discBytes)
+				top.Delete("discount_codes")
 			}
 		}
 	}
 
-	if rawMsgs, hasMsgs := top["messages"]; hasMsgs && isNonNull(rawMsgs) {
+	if rawMsgs, hasMsgs := top.Get("messages"); hasMsgs && isNonNull(rawMsgs) {
 		normMsgs, changed, err := normalizeMessages(rawMsgs)
 		if err != nil {
 			return nil, fmt.Errorf("legacy(%s): normalizing messages: %w", version, err)
 		}
 		if changed {
-			updates["messages"] = normMsgs
+			top.SetRaw("messages", normMsgs)
 		}
 	}
 
-	if len(updates) == 0 && len(deletes) == 0 {
-		return slices.Clone(trimmed), nil
-	}
-	return applyTopLevelEdits(trimmed, updates, deletes)
+	return top.Bytes()
 }
 
 func downconvertPayload(version string, canonicalRaw []byte) ([]byte, error) {
@@ -324,117 +319,110 @@ func downconvertPayload(version string, canonicalRaw []byte) ([]byte, error) {
 	if len(trimmed) == 0 {
 		return nil, nil
 	}
-	top, err := schema.ParseTopLevelEnvelope(trimmed)
+	top, err := schema.ParseOrderedTopLevelEnvelope(trimmed)
 	if err != nil {
 		return nil, fmt.Errorf("legacy(%s): parsing canonical JSON object: %w", version, err)
 	}
 
-	updates := make(map[string]json.RawMessage)
-	deletes := make(map[string]struct{})
-
-	if rawUCP, ok := top["ucp"]; ok && isNonNull(rawUCP) {
+	if rawUCP, ok := top.Get("ucp"); ok && isNonNull(rawUCP) {
 		downUCP, changed, err := downconvertUCPBlock(version, rawUCP)
 		if err != nil {
 			return nil, fmt.Errorf("legacy(%s): down-converting ucp block: %w", version, err)
 		}
 		if changed {
-			updates["ucp"] = downUCP
+			top.SetRaw("ucp", downUCP)
 		}
 	}
 
 	if version == Version20260408 || version == Version20260123 {
-		if rawKeys, hasKeys := top["keys"]; hasKeys && isNonNull(rawKeys) {
-			if _, hasSigningKeys := top["signing_keys"]; !hasSigningKeys {
+		if rawKeys, hasKeys := top.Get("keys"); hasKeys && isNonNull(rawKeys) {
+			if !top.Has("signing_keys") {
 				sigKeys, err := filterSigningKeys(rawKeys)
 				if err != nil {
 					return nil, fmt.Errorf("legacy(%s): filtering signing_keys: %w", version, err)
 				}
 				if len(sigKeys) > 0 {
-					updates["signing_keys"] = sigKeys
+					top.SetRaw("signing_keys", sigKeys)
 				}
 			}
 		}
 	}
 
 	if version == Version20260111 {
-		if rawKeys, hasKeys := top["keys"]; hasKeys && isNonNull(rawKeys) {
-			if _, hasSigningKeys := top["signing_keys"]; !hasSigningKeys {
+		if rawKeys, hasKeys := top.Get("keys"); hasKeys && isNonNull(rawKeys) {
+			if !top.Has("signing_keys") {
 				sigKeys, err := filterSigningKeys(rawKeys)
 				if err != nil {
 					return nil, fmt.Errorf("legacy(%s): filtering signing_keys: %w", version, err)
 				}
 				if len(sigKeys) > 0 {
-					updates["signing_keys"] = sigKeys
+					top.SetRaw("signing_keys", sigKeys)
 				}
-				deletes["keys"] = struct{}{}
+				top.Delete("keys")
 			}
 		}
-		if rawItems, ok := top["line_items"]; ok && isNonNull(rawItems) {
+		if rawItems, ok := top.Get("line_items"); ok && isNonNull(rawItems) {
 			downItems, changed, err := downconvertLineItems20260111(rawItems)
 			if err != nil {
 				return nil, fmt.Errorf("legacy(%s): down-converting line_items: %w", version, err)
 			}
 			if changed {
-				updates["line_items"] = downItems
+				top.SetRaw("line_items", downItems)
 			}
 		}
 	}
 
-	if rawMsgs, hasMsgs := top["messages"]; hasMsgs && isNonNull(rawMsgs) {
+	if rawMsgs, hasMsgs := top.Get("messages"); hasMsgs && isNonNull(rawMsgs) {
 		downMsgs, changed, err := downconvertMessages(rawMsgs)
 		if err != nil {
 			return nil, fmt.Errorf("legacy(%s): down-converting messages: %w", version, err)
 		}
 		if changed {
-			updates["messages"] = downMsgs
+			top.SetRaw("messages", downMsgs)
 		}
 	}
 
-	if len(updates) == 0 && len(deletes) == 0 {
-		return slices.Clone(trimmed), nil
-	}
-	return applyTopLevelEdits(trimmed, updates, deletes)
+	return top.Bytes()
 }
 
 func normalizeUCPBlock(raw json.RawMessage) (json.RawMessage, bool, error) {
-	obj, err := schema.ParseTopLevelEnvelope(raw)
+	obj, err := schema.ParseOrderedTopLevelEnvelope(raw)
 	if err != nil {
 		return nil, false, err
 	}
-	updates := make(map[string]json.RawMessage)
 
-	if rawCaps, ok := obj["capabilities"]; ok && isNonNull(rawCaps) {
+	if rawCaps, ok := obj.Get("capabilities"); ok && isNonNull(rawCaps) {
 		normCaps, changed, err := normalizeCapabilities(rawCaps)
 		if err != nil {
 			return nil, false, err
 		}
 		if changed {
-			updates["capabilities"] = normCaps
+			obj.SetRaw("capabilities", normCaps)
 		}
 	}
-	if rawPH, ok := obj["payment_handlers"]; ok && isNonNull(rawPH) {
+	if rawPH, ok := obj.Get("payment_handlers"); ok && isNonNull(rawPH) {
 		normPH, changed, err := normalizePaymentHandlers(rawPH)
 		if err != nil {
 			return nil, false, err
 		}
 		if changed {
-			updates["payment_handlers"] = normPH
+			obj.SetRaw("payment_handlers", normPH)
 		}
 	}
-	if rawSvcs, ok := obj["services"]; ok && isNonNull(rawSvcs) {
+	if rawSvcs, ok := obj.Get("services"); ok && isNonNull(rawSvcs) {
 		normSvcs, changed, err := normalizeServices(rawSvcs)
 		if err != nil {
 			return nil, false, err
 		}
 		if changed {
-			updates["services"] = normSvcs
+			obj.SetRaw("services", normSvcs)
 		}
 	}
 
-	if len(updates) == 0 {
+	if !obj.Dirty() {
 		return raw, false, nil
 	}
-	out, err := schema.SpliceTopLevelFields(raw, updates)
+	out, err := obj.Bytes()
 	if err != nil {
 		return nil, false, err
 	}
@@ -448,30 +436,30 @@ func normalizeCapabilities(raw json.RawMessage) (json.RawMessage, bool, error) {
 	}
 	switch trimmed[0] {
 	case '[':
-		var list []json.RawMessage
-		if err := json.Unmarshal(trimmed, &list); err != nil {
+		list, err := schema.SplitJSONArray(trimmed)
+		if err != nil {
 			return nil, false, err
 		}
 		out := make(map[string][]json.RawMessage, len(list))
 		for _, elem := range list {
-			itemObj, err := schema.ParseTopLevelEnvelope(elem)
+			itemObj, err := schema.ParseOrderedTopLevelEnvelope(elem)
 			if err != nil {
 				return nil, false, err
 			}
-			name := strings.ToLower(strings.TrimSpace(decodeJSONString(itemObj["name"])))
+			rawName, _ := itemObj.Get("name")
+			name := strings.ToLower(strings.TrimSpace(decodeJSONString(rawName)))
 			if name == "" {
 				continue
 			}
-			itemUpdates := make(map[string]json.RawMessage)
-			itemDeletes := map[string]struct{}{"name": {}}
-			if rawExt, hasExt := itemObj["extends"]; hasExt && isNonNull(rawExt) {
+			itemObj.Delete("name")
+			if rawExt, hasExt := itemObj.Get("extends"); hasExt && isNonNull(rawExt) {
 				if normExt, extChanged, err := normalizeExtends(rawExt); err != nil {
 					return nil, false, err
 				} else if extChanged {
-					itemUpdates["extends"] = normExt
+					itemObj.SetRaw("extends", normExt)
 				}
 			}
-			cleaned, err := applyTopLevelEdits(elem, itemUpdates, itemDeletes)
+			cleaned, err := itemObj.Bytes()
 			if err != nil {
 				return nil, false, err
 			}
@@ -481,25 +469,27 @@ func normalizeCapabilities(raw json.RawMessage) (json.RawMessage, bool, error) {
 		return b, true, err
 
 	case '{':
-		m, err := schema.ParseTopLevelEnvelope(trimmed)
+		m, err := schema.ParseOrderedTopLevelEnvelope(trimmed)
 		if err != nil {
 			return nil, false, err
 		}
 		changed := false
-		out := make(map[string][]json.RawMessage, len(m))
-		for _, k := range slices.Sorted(maps.Keys(m)) {
+		out := make(map[string][]json.RawMessage, m.Len())
+		for _, field := range m.Fields() {
+			k := field.Key
 			lowerK := strings.ToLower(strings.TrimSpace(k))
 			if lowerK != k {
 				changed = true
 			}
-			val := bytes.TrimSpace(m[k])
+			val := bytes.TrimSpace(field.RawValue)
 			if len(val) == 0 || bytes.Equal(val, []byte("null")) {
 				continue
 			}
 			var entries []json.RawMessage
 			switch val[0] {
 			case '[':
-				if err := json.Unmarshal(val, &entries); err != nil {
+				entries, err = schema.SplitJSONArray(val)
+				if err != nil {
 					return nil, false, err
 				}
 			case '{':
@@ -509,26 +499,23 @@ func normalizeCapabilities(raw json.RawMessage) (json.RawMessage, bool, error) {
 				return nil, false, fmt.Errorf("unexpected capabilities[%q] JSON value", k)
 			}
 			for _, elem := range entries {
-				itemObj, err := schema.ParseTopLevelEnvelope(elem)
+				itemObj, err := schema.ParseOrderedTopLevelEnvelope(elem)
 				if err != nil {
 					return nil, false, err
 				}
-				itemUpdates := make(map[string]json.RawMessage)
-				itemDeletes := make(map[string]struct{})
-				if _, hasName := itemObj["name"]; hasName {
-					itemDeletes["name"] = struct{}{}
+				if itemObj.Delete("name") {
 					changed = true
 				}
-				if rawExt, hasExt := itemObj["extends"]; hasExt && isNonNull(rawExt) {
+				if rawExt, hasExt := itemObj.Get("extends"); hasExt && isNonNull(rawExt) {
 					if normExt, extChanged, err := normalizeExtends(rawExt); err != nil {
 						return nil, false, err
 					} else if extChanged {
-						itemUpdates["extends"] = normExt
+						itemObj.SetRaw("extends", normExt)
 						changed = true
 					}
 				}
-				if len(itemUpdates) > 0 || len(itemDeletes) > 0 {
-					elem, err = applyTopLevelEdits(elem, itemUpdates, itemDeletes)
+				if itemObj.Dirty() {
+					elem, err = itemObj.Bytes()
 					if err != nil {
 						return nil, false, err
 					}
@@ -589,32 +576,33 @@ func normalizePaymentHandlers(raw json.RawMessage) (json.RawMessage, bool, error
 	}
 	switch trimmed[0] {
 	case '[':
-		var list []json.RawMessage
-		if err := json.Unmarshal(trimmed, &list); err != nil {
+		list, err := schema.SplitJSONArray(trimmed)
+		if err != nil {
 			return nil, false, err
 		}
 		out := make(map[string][]json.RawMessage, len(list))
 		for _, elem := range list {
-			itemObj, err := schema.ParseTopLevelEnvelope(elem)
+			itemObj, err := schema.ParseOrderedTopLevelEnvelope(elem)
 			if err != nil {
 				return nil, false, err
 			}
-			name := strings.ToLower(strings.TrimSpace(decodeJSONString(itemObj["name"])))
-			id := strings.TrimSpace(decodeJSONString(itemObj["id"]))
+			rawName, _ := itemObj.Get("name")
+			rawID, _ := itemObj.Get("id")
+			name := strings.ToLower(strings.TrimSpace(decodeJSONString(rawName)))
+			id := strings.TrimSpace(decodeJSONString(rawID))
 			if name == "" {
 				name = strings.ToLower(id)
 			}
 			if name == "" {
 				continue
 			}
-			itemDeletes := map[string]struct{}{"name": {}}
-			itemUpdates := make(map[string]json.RawMessage)
+			itemObj.Delete("name")
 			if id == "" {
-				idBytes, _ := json.Marshal(name)
-				itemUpdates["id"] = idBytes
+				idBytes, _ := jsontext.AppendQuote(nil, name)
+				itemObj.SetRaw("id", idBytes)
 			}
-			applyPaymentHandlerLegacyFields(itemObj, itemUpdates, itemDeletes)
-			cleaned, err := applyTopLevelEdits(elem, itemUpdates, itemDeletes)
+			applyPaymentHandlerLegacyFields(itemObj)
+			cleaned, err := itemObj.Bytes()
 			if err != nil {
 				return nil, false, err
 			}
@@ -624,25 +612,27 @@ func normalizePaymentHandlers(raw json.RawMessage) (json.RawMessage, bool, error
 		return b, true, err
 
 	case '{':
-		m, err := schema.ParseTopLevelEnvelope(trimmed)
+		m, err := schema.ParseOrderedTopLevelEnvelope(trimmed)
 		if err != nil {
 			return nil, false, err
 		}
 		changed := false
-		out := make(map[string][]json.RawMessage, len(m))
-		for _, k := range slices.Sorted(maps.Keys(m)) {
+		out := make(map[string][]json.RawMessage, m.Len())
+		for _, field := range m.Fields() {
+			k := field.Key
 			lowerK := strings.ToLower(strings.TrimSpace(k))
 			if lowerK != k {
 				changed = true
 			}
-			val := bytes.TrimSpace(m[k])
+			val := bytes.TrimSpace(field.RawValue)
 			if len(val) == 0 || bytes.Equal(val, []byte("null")) {
 				continue
 			}
 			var entries []json.RawMessage
 			switch val[0] {
 			case '[':
-				if err := json.Unmarshal(val, &entries); err != nil {
+				entries, err = schema.SplitJSONArray(val)
+				if err != nil {
 					return nil, false, err
 				}
 			case '{':
@@ -652,14 +642,12 @@ func normalizePaymentHandlers(raw json.RawMessage) (json.RawMessage, bool, error
 				continue
 			}
 			for _, elem := range entries {
-				itemObj, err := schema.ParseTopLevelEnvelope(elem)
+				itemObj, err := schema.ParseOrderedTopLevelEnvelope(elem)
 				if err != nil {
 					return nil, false, err
 				}
-				itemUpdates := make(map[string]json.RawMessage)
-				itemDeletes := make(map[string]struct{})
-				if applyPaymentHandlerLegacyFields(itemObj, itemUpdates, itemDeletes) {
-					elem, err = applyTopLevelEdits(elem, itemUpdates, itemDeletes)
+				if applyPaymentHandlerLegacyFields(itemObj) {
+					elem, err = itemObj.Bytes()
 					if err != nil {
 						return nil, false, err
 					}
@@ -684,24 +672,25 @@ func normalizeServices(raw json.RawMessage) (json.RawMessage, bool, error) {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return raw, false, nil
 	}
-	m, err := schema.ParseTopLevelEnvelope(trimmed)
+	m, err := schema.ParseOrderedTopLevelEnvelope(trimmed)
 	if err != nil {
 		return nil, false, err
 	}
 	changed := false
-	out := make(map[string][]json.RawMessage, len(m))
-	for _, k := range slices.Sorted(maps.Keys(m)) {
+	out := make(map[string][]json.RawMessage, m.Len())
+	for _, field := range m.Fields() {
+		k := field.Key
 		lowerK := strings.ToLower(strings.TrimSpace(k))
 		if lowerK != k {
 			changed = true
 		}
-		val := bytes.TrimSpace(m[k])
+		val := bytes.TrimSpace(field.RawValue)
 		if len(val) == 0 || bytes.Equal(val, []byte("null")) {
 			continue
 		}
 		if val[0] == '[' {
-			var entries []json.RawMessage
-			if err := json.Unmarshal(val, &entries); err != nil {
+			entries, err := schema.SplitJSONArray(val)
+			if err != nil {
 				return nil, false, err
 			}
 			out[lowerK] = append(out[lowerK], entries...)
@@ -711,34 +700,39 @@ func normalizeServices(raw json.RawMessage) (json.RawMessage, bool, error) {
 			continue
 		}
 		// Legacy 2026-01-11 service object shape: {"version": "...", "spec": "...", "rest": {"endpoint": "...", "schema": "..."}, "mcp": {...}}
-		svcObj, err := schema.ParseTopLevelEnvelope(val)
+		svcObj, err := schema.ParseOrderedTopLevelEnvelope(val)
 		if err != nil {
 			return nil, false, err
 		}
-		ver := decodeJSONString(svcObj["version"])
-		specURL := decodeJSONString(svcObj["spec"])
+		rawVer, _ := svcObj.Get("version")
+		rawSpec, _ := svcObj.Get("spec")
+		ver := decodeJSONString(rawVer)
+		specURL := decodeJSONString(rawSpec)
 		var bindings []json.RawMessage
 		for _, trName := range []string{"rest", "mcp", "a2a", "embedded"} {
-			rawTr, hasTr := svcObj[trName]
+			rawTr, hasTr := svcObj.Get(trName)
 			if !hasTr || !isNonNull(rawTr) {
 				continue
 			}
-			trObj, err := schema.ParseTopLevelEnvelope(rawTr)
+			trObj, err := schema.ParseOrderedTopLevelEnvelope(rawTr)
 			if err != nil {
 				continue
 			}
+			rawSchema, _ := trObj.Get("schema")
+			rawEndpoint, _ := trObj.Get("endpoint")
+			rawContinue, _ := trObj.Get("continue_url")
 			binding := schema.ServiceBinding{
 				Version:     ver,
 				Spec:        specURL,
 				Transport:   trName,
-				Schema:      decodeJSONString(trObj["schema"]),
-				Endpoint:    decodeJSONString(trObj["endpoint"]),
-				ContinueURL: decodeJSONString(trObj["continue_url"]),
+				Schema:      decodeJSONString(rawSchema),
+				Endpoint:    decodeJSONString(rawEndpoint),
+				ContinueURL: decodeJSONString(rawContinue),
 			}
-			if rawOrigins, ok := trObj["allowed_origins"]; ok && isNonNull(rawOrigins) {
+			if rawOrigins, ok := trObj.Get("allowed_origins"); ok && isNonNull(rawOrigins) {
 				_ = json.Unmarshal(rawOrigins, &binding.AllowedOrigins)
 			}
-			if rawCfg, ok := trObj["config"]; ok && isNonNull(rawCfg) {
+			if rawCfg, ok := trObj.Get("config"); ok && isNonNull(rawCfg) {
 				binding.Config = rawCfg
 			}
 			b, err := json.Marshal(binding)
@@ -767,172 +761,195 @@ func normalizeLineItems(raw json.RawMessage) (json.RawMessage, bool, error) {
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return raw, false, nil
 	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(trimmed, &items); err != nil {
+	items, err := schema.SplitJSONArray(trimmed)
+	if err != nil {
 		return nil, false, err
 	}
-	changed := false
-	out := make([]json.RawMessage, len(items))
+	var buf []byte
 	for i, elem := range items {
-		normElem, elemChanged, err := normalizeSingleLineItem(elem)
+		editedObj, elemChanged, err := normalizeSingleLineItem(elem)
 		if err != nil {
 			return nil, false, err
 		}
-		if elemChanged {
-			changed = true
+		if !elemChanged {
+			if buf != nil {
+				buf = append(buf, ',')
+				buf = append(buf, elem...)
+			}
+			continue
 		}
-		out[i] = normElem
+		if buf == nil {
+			buf = make([]byte, 0, len(trimmed)+len(items)*24)
+			buf = append(buf, '[')
+			for j := range i {
+				if j > 0 {
+					buf = append(buf, ',')
+				}
+				buf = append(buf, items[j]...)
+			}
+		}
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf, err = editedObj.AppendJSON(buf)
+		if err != nil {
+			return nil, false, err
+		}
 	}
-	if !changed {
+	if buf == nil {
 		return raw, false, nil
 	}
-	b, err := json.Marshal(out)
-	return b, true, err
+	buf = append(buf, ']')
+	return buf, true, nil
 }
 
-func normalizeSingleLineItem(raw json.RawMessage) (json.RawMessage, bool, error) {
-	obj, err := schema.ParseTopLevelEnvelope(raw)
+func normalizeSingleLineItem(raw json.RawMessage) (*schema.TopLevelEnvelope, bool, error) {
+	obj, err := schema.ParseOrderedTopLevelEnvelope(raw)
 	if err != nil {
-		return raw, false, nil
+		return nil, false, nil
 	}
 
-	rawItem, hasItem := obj["item"]
-	hasFlat := hasNonNull(obj, "item_id") || hasNonNull(obj, "sku") ||
-		hasNonNull(obj, "title") || hasNonNull(obj, "price") ||
-		hasNonNull(obj, "unit_price") || hasNonNull(obj, "image_url")
+	rawItem, hasItem := obj.Get("item")
+	hasFlat := hasNonNullEnv(obj, "item_id") || hasNonNullEnv(obj, "sku") ||
+		hasNonNullEnv(obj, "title") || hasNonNullEnv(obj, "price") ||
+		hasNonNullEnv(obj, "unit_price") || hasNonNullEnv(obj, "image_url")
 	if !hasFlat {
-		return raw, false, nil
+		return nil, false, nil
 	}
 
 	var itemFields map[string]json.RawMessage
 	if hasItem && isNonNull(rawItem) {
-		parsed, err := schema.ParseTopLevelEnvelope(rawItem)
+		parsed, err := schema.ParseOrderedTopLevelEnvelope(rawItem)
 		if err != nil {
 			return nil, false, err
 		}
-		itemFields = parsed
+		itemFields = make(map[string]json.RawMessage, parsed.Len()+4)
+		for _, f := range parsed.Fields() {
+			itemFields[f.Key] = f.RawValue
+		}
 	} else {
 		itemFields = make(map[string]json.RawMessage, 4)
 	}
 
-	deletes := make(map[string]struct{}, 6)
 	if !hasNonNull(itemFields, "id") {
-		if v, ok := obj["item_id"]; ok && isNonNull(v) {
+		if v, ok := obj.Get("item_id"); ok && isNonNull(v) {
 			itemFields["id"] = v
-			deletes["item_id"] = struct{}{}
-		} else if v, ok := obj["sku"]; ok && isNonNull(v) {
+			obj.Delete("item_id")
+		} else if v, ok := obj.Get("sku"); ok && isNonNull(v) {
 			itemFields["id"] = v
-			deletes["sku"] = struct{}{}
+			obj.Delete("sku")
 		}
 	} else {
-		if hasNonNull(obj, "item_id") {
-			deletes["item_id"] = struct{}{}
+		if hasNonNullEnv(obj, "item_id") {
+			obj.Delete("item_id")
 		}
-		if hasNonNull(obj, "sku") {
-			deletes["sku"] = struct{}{}
+		if hasNonNullEnv(obj, "sku") {
+			obj.Delete("sku")
 		}
 	}
 	if !hasNonNull(itemFields, "title") {
-		if v, ok := obj["title"]; ok && isNonNull(v) {
+		if v, ok := obj.Get("title"); ok && isNonNull(v) {
 			itemFields["title"] = v
-			deletes["title"] = struct{}{}
+			obj.Delete("title")
 		}
-	} else if hasNonNull(obj, "title") {
-		deletes["title"] = struct{}{}
+	} else if hasNonNullEnv(obj, "title") {
+		obj.Delete("title")
 	}
 	if !hasNonNull(itemFields, "price") {
-		if v, ok := obj["price"]; ok && isNonNull(v) {
+		if v, ok := obj.Get("price"); ok && isNonNull(v) {
 			itemFields["price"] = v
-			deletes["price"] = struct{}{}
-		} else if v, ok := obj["unit_price"]; ok && isNonNull(v) {
+			obj.Delete("price")
+		} else if v, ok := obj.Get("unit_price"); ok && isNonNull(v) {
 			itemFields["price"] = v
-			deletes["unit_price"] = struct{}{}
+			obj.Delete("unit_price")
 		}
 	} else {
-		if hasNonNull(obj, "price") {
-			deletes["price"] = struct{}{}
+		if hasNonNullEnv(obj, "price") {
+			obj.Delete("price")
 		}
-		if hasNonNull(obj, "unit_price") {
-			deletes["unit_price"] = struct{}{}
+		if hasNonNullEnv(obj, "unit_price") {
+			obj.Delete("unit_price")
 		}
 	}
 	if !hasNonNull(itemFields, "image_url") {
-		if v, ok := obj["image_url"]; ok && isNonNull(v) {
+		if v, ok := obj.Get("image_url"); ok && isNonNull(v) {
 			itemFields["image_url"] = v
-			deletes["image_url"] = struct{}{}
+			obj.Delete("image_url")
 		}
-	} else if hasNonNull(obj, "image_url") {
-		deletes["image_url"] = struct{}{}
+	} else if hasNonNullEnv(obj, "image_url") {
+		obj.Delete("image_url")
 	}
 
 	itemBytes, err := marshalSortedRawMap(itemFields)
 	if err != nil {
 		return nil, false, err
 	}
-	edited, err := applyTopLevelEdits(raw, map[string]json.RawMessage{"item": itemBytes}, deletes)
-	if err != nil {
-		return nil, false, err
-	}
-	return edited, true, nil
+	obj.SetRaw("item", itemBytes)
+	return obj, true, nil
 }
 
 func normalizeBuyer(raw json.RawMessage) (json.RawMessage, bool, error) {
-	obj, err := schema.ParseTopLevelEnvelope(raw)
+	obj, err := schema.ParseOrderedTopLevelEnvelope(raw)
 	if err != nil {
 		return raw, false, nil
 	}
-	updates := make(map[string]json.RawMessage)
-	deletes := make(map[string]struct{})
 
-	if v, ok := obj["phone"]; ok && isNonNull(v) && !hasNonNull(obj, "phone_number") {
-		updates["phone_number"] = v
-		deletes["phone"] = struct{}{}
+	if v, ok := obj.Get("phone"); ok && isNonNull(v) && !hasNonNullEnv(obj, "phone_number") {
+		obj.SetRaw("phone_number", v)
+		obj.Delete("phone")
 	}
-	if fullName := strings.TrimSpace(decodeJSONString(obj["full_name"])); fullName != "" &&
-		!hasNonNull(obj, "first_name") && !hasNonNull(obj, "last_name") {
+	rawFullName, _ := obj.Get("full_name")
+	if fullName := strings.TrimSpace(decodeJSONString(rawFullName)); fullName != "" &&
+		!hasNonNullEnv(obj, "first_name") && !hasNonNullEnv(obj, "last_name") {
 		first, last, hasLast := strings.Cut(fullName, " ")
-		if b, err := json.Marshal(strings.TrimSpace(first)); err == nil {
-			updates["first_name"] = b
+		if b, err := jsontext.AppendQuote(nil, strings.TrimSpace(first)); err == nil {
+			obj.SetRaw("first_name", b)
 		}
 		if hasLast && strings.TrimSpace(last) != "" {
-			if b, err := json.Marshal(strings.TrimSpace(last)); err == nil {
-				updates["last_name"] = b
+			if b, err := jsontext.AppendQuote(nil, strings.TrimSpace(last)); err == nil {
+				obj.SetRaw("last_name", b)
 			}
 		}
-		deletes["full_name"] = struct{}{}
+		obj.Delete("full_name")
 	}
 
-	if len(updates) == 0 && len(deletes) == 0 {
+	if !obj.Dirty() {
 		return raw, false, nil
 	}
-	out, err := applyTopLevelEdits(raw, updates, deletes)
+	out, err := obj.Bytes()
 	return out, true, err
 }
 
 func normalizeFulfillment(raw json.RawMessage) (json.RawMessage, bool, error) {
-	obj, err := schema.ParseTopLevelEnvelope(raw)
+	obj, err := schema.ParseOrderedTopLevelEnvelope(raw)
 	if err != nil {
 		return raw, false, nil
 	}
-	updates := make(map[string]json.RawMessage)
-	deletes := make(map[string]struct{})
 
-	if v, ok := obj["shipping_address"]; ok && isNonNull(v) && !hasNonNull(obj, "destination") {
+	hasOrigDest := hasNonNullEnv(obj, "destination")
+	hasOrigSelectedOpt := hasNonNullEnv(obj, "selected_option_id")
+	hasOrigOptions := hasNonNullEnv(obj, "options")
+	hasOrigLocationID := hasNonNullEnv(obj, "location_id")
+	setDest := false
+	setSelectedOpt := false
+	setOptions := false
+
+	if v, ok := obj.Get("shipping_address"); ok && isNonNull(v) && !hasOrigDest {
 		if normAddr, _, err := normalizePostalAddress(v); err == nil {
-			updates["destination"] = normAddr
+			obj.SetRaw("destination", normAddr)
 		} else {
-			updates["destination"] = v
+			obj.SetRaw("destination", v)
 		}
-		deletes["shipping_address"] = struct{}{}
-	} else if v, ok := obj["destination"]; ok && isNonNull(v) {
+		setDest = true
+		obj.Delete("shipping_address")
+	} else if v, ok := obj.Get("destination"); ok && isNonNull(v) {
 		if normAddr, addrChanged, err := normalizePostalAddress(v); err == nil && addrChanged {
-			updates["destination"] = normAddr
+			obj.SetRaw("destination", normAddr)
 		}
 	}
 
-	if rawMethods, ok := obj["methods"]; ok && isNonNull(rawMethods) {
-		var elems []json.RawMessage
-		if err := json.Unmarshal(rawMethods, &elems); err == nil && len(elems) > 0 {
+	if rawMethods, ok := obj.Get("methods"); ok && isNonNull(rawMethods) {
+		if elems, err := schema.SplitJSONArray(rawMethods); err == nil && len(elems) > 0 {
 			hasObjMethod := false
 			for _, el := range elems {
 				if tr := bytes.TrimSpace(el); len(tr) > 0 && tr[0] == '{' {
@@ -948,459 +965,564 @@ func normalizeFulfillment(raw json.RawMessage) (json.RawMessage, bool, error) {
 						continue
 					}
 					if tr[0] == '"' {
-						var s string
-						if err := json.Unmarshal(tr, &s); err == nil && s != "" {
+						if s := decodeJSONString(tr); s != "" {
 							methodNames = append(methodNames, s)
 						}
 						continue
 					}
-					mObj, err := schema.ParseTopLevelEnvelope(tr)
+					mObj, err := schema.ParseOrderedTopLevelEnvelope(tr)
 					if err != nil {
 						continue
 					}
-					if t := decodeJSONString(mObj["type"]); t != "" {
-						methodNames = append(methodNames, t)
-					}
-					if v, ok := mObj["selected_option_id"]; ok && isNonNull(v) && !hasNonNull(obj, "selected_option_id") {
-						updates["selected_option_id"] = v
-					}
-					if v, ok := mObj["options"]; ok && isNonNull(v) && !hasNonNull(obj, "options") {
-						updates["options"] = v
-					}
-					if v, ok := mObj["destination"]; ok && isNonNull(v) && !hasNonNull(obj, "destination") {
-						if _, already := updates["destination"]; !already {
-							if normAddr, _, err := normalizePostalAddress(v); err == nil {
-								updates["destination"] = normAddr
-							} else {
-								updates["destination"] = v
-							}
+					if rawType, ok := mObj.Get("type"); ok {
+						if t := decodeJSONString(rawType); t != "" {
+							methodNames = append(methodNames, t)
 						}
 					}
-					if !hasNonNull(obj, "destination") {
-						if _, already := updates["destination"]; !already {
-							if rawDests, ok := mObj["destinations"]; ok && isNonNull(rawDests) {
-								if picked, found := pickSelectedDestination(rawDests, decodeJSONString(mObj["selected_destination_id"])); found {
-									if normAddr, _, err := normalizePostalAddress(picked); err == nil {
-										updates["destination"] = normAddr
-									} else {
-										updates["destination"] = picked
-									}
+					if v, ok := mObj.Get("selected_option_id"); ok && isNonNull(v) && !hasOrigSelectedOpt {
+						obj.SetRaw("selected_option_id", v)
+						setSelectedOpt = true
+					}
+					if v, ok := mObj.Get("options"); ok && isNonNull(v) && !hasOrigOptions {
+						obj.SetRaw("options", v)
+						setOptions = true
+					}
+					if v, ok := mObj.Get("destination"); ok && isNonNull(v) && !hasOrigDest && !setDest {
+						if normAddr, _, err := normalizePostalAddress(v); err == nil {
+							obj.SetRaw("destination", normAddr)
+						} else {
+							obj.SetRaw("destination", v)
+						}
+						setDest = true
+					}
+					if !hasOrigDest && !setDest {
+						if rawDests, ok := mObj.Get("destinations"); ok && isNonNull(rawDests) {
+							rawSelDestID, _ := mObj.Get("selected_destination_id")
+							if picked, found := pickSelectedDestination(rawDests, decodeJSONString(rawSelDestID)); found {
+								if normAddr, _, err := normalizePostalAddress(picked); err == nil {
+									obj.SetRaw("destination", normAddr)
+								} else {
+									obj.SetRaw("destination", picked)
 								}
+								setDest = true
 							}
 						}
 					}
-					if v, ok := mObj["location_id"]; ok && isNonNull(v) && !hasNonNull(obj, "location_id") {
-						updates["location_id"] = v
+					if v, ok := mObj.Get("location_id"); ok && isNonNull(v) && !hasOrigLocationID {
+						obj.SetRaw("location_id", v)
 					}
-					if rawGroups, ok := mObj["groups"]; ok && isNonNull(rawGroups) {
-						var groups []json.RawMessage
-						if err := json.Unmarshal(rawGroups, &groups); err == nil {
+					if rawGroups, ok := mObj.Get("groups"); ok && isNonNull(rawGroups) {
+						if groups, err := schema.SplitJSONArray(rawGroups); err == nil {
 							for _, g := range groups {
-								gObj, gErr := schema.ParseTopLevelEnvelope(g)
+								gObj, gErr := schema.ParseOrderedTopLevelEnvelope(g)
 								if gErr != nil {
 									continue
 								}
-								if v, ok := gObj["selected_option_id"]; ok && isNonNull(v) && !hasNonNull(obj, "selected_option_id") {
-									if _, already := updates["selected_option_id"]; !already {
-										updates["selected_option_id"] = v
-									}
+								if v, ok := gObj.Get("selected_option_id"); ok && isNonNull(v) && !hasOrigSelectedOpt && !setSelectedOpt {
+									obj.SetRaw("selected_option_id", v)
+									setSelectedOpt = true
 								}
-								if v, ok := gObj["options"]; ok && isNonNull(v) && !hasNonNull(obj, "options") {
-									if _, already := updates["options"]; !already {
-										updates["options"] = v
-									}
+								if v, ok := gObj.Get("options"); ok && isNonNull(v) && !hasOrigOptions && !setOptions {
+									obj.SetRaw("options", v)
+									setOptions = true
 								}
 							}
 						}
 					}
 				}
 				if b, err := json.Marshal(methodNames); err == nil {
-					updates["methods"] = b
+					obj.SetRaw("methods", b)
 				}
 			}
 		}
 	}
 
-	if len(updates) == 0 && len(deletes) == 0 {
+	if !obj.Dirty() {
 		return raw, false, nil
 	}
-	out, err := applyTopLevelEdits(raw, updates, deletes)
+	out, err := obj.Bytes()
 	return out, true, err
 }
 
 func normalizePaymentInstrument(raw json.RawMessage) (json.RawMessage, bool, error) {
-	obj, err := schema.ParseTopLevelEnvelope(raw)
+	obj, err := schema.ParseOrderedTopLevelEnvelope(raw)
 	if err != nil {
 		return raw, false, nil
 	}
-	v, hasHandler := obj["handler"]
-	if !hasHandler || !isNonNull(v) || hasNonNull(obj, "handler_id") {
+	v, hasHandler := obj.Get("handler")
+	if !hasHandler || !isNonNull(v) || hasNonNullEnv(obj, "handler_id") {
 		return raw, false, nil
 	}
-	out, err := applyTopLevelEdits(raw, map[string]json.RawMessage{"handler_id": v}, map[string]struct{}{"handler": {}})
+	obj.SetRaw("handler_id", v)
+	obj.Delete("handler")
+	out, err := obj.Bytes()
 	return out, true, err
 }
 
 func normalizePaymentBlock(raw json.RawMessage) (json.RawMessage, bool, error) {
-	obj, err := schema.ParseTopLevelEnvelope(raw)
+	obj, err := schema.ParseOrderedTopLevelEnvelope(raw)
 	if err != nil {
 		return raw, false, nil
 	}
-	updates := make(map[string]json.RawMessage)
 
-	if rawInstrs, ok := obj["instruments"]; ok && isNonNull(rawInstrs) {
-		var list []json.RawMessage
-		if err := json.Unmarshal(rawInstrs, &list); err == nil {
-			changed := false
+	if rawInstrs, ok := obj.Get("instruments"); ok && isNonNull(rawInstrs) {
+		if list, err := schema.SplitJSONArray(rawInstrs); err == nil {
+			var buf []byte
 			for i, el := range list {
 				normEl, elChanged, err := normalizePaymentInstrument(el)
 				if err != nil {
 					return nil, false, err
 				}
-				if elChanged {
-					list[i] = normEl
-					changed = true
+				if !elChanged {
+					if buf != nil {
+						buf = append(buf, ',')
+						buf = append(buf, el...)
+					}
+					continue
 				}
+				if buf == nil {
+					buf = make([]byte, 0, len(rawInstrs)+len(list)*16)
+					buf = append(buf, '[')
+					for j := range i {
+						if j > 0 {
+							buf = append(buf, ',')
+						}
+						buf = append(buf, list[j]...)
+					}
+				}
+				if i > 0 {
+					buf = append(buf, ',')
+				}
+				buf = append(buf, normEl...)
 			}
-			if changed {
-				b, err := json.Marshal(list)
-				if err != nil {
-					return nil, false, err
-				}
-				updates["instruments"] = b
+			if buf != nil {
+				buf = append(buf, ']')
+				obj.SetRaw("instruments", buf)
 			}
 		}
 	}
-	if rawHandlers, ok := obj["handlers"]; ok && isNonNull(rawHandlers) {
-		var list []json.RawMessage
-		if err := json.Unmarshal(rawHandlers, &list); err == nil {
-			changed := false
+	if rawHandlers, ok := obj.Get("handlers"); ok && isNonNull(rawHandlers) {
+		if list, err := schema.SplitJSONArray(rawHandlers); err == nil {
+			var buf []byte
 			for i, el := range list {
-				hObj, hErr := schema.ParseTopLevelEnvelope(el)
+				hObj, hErr := schema.ParseOrderedTopLevelEnvelope(el)
 				if hErr != nil {
+					if buf != nil {
+						buf = append(buf, ',')
+						buf = append(buf, el...)
+					}
 					continue
 				}
-				if hid, hasHID := hObj["handler_id"]; hasHID && isNonNull(hid) && !hasNonNull(hObj, "id") {
-					edited, eErr := applyTopLevelEdits(el, map[string]json.RawMessage{"id": hid}, map[string]struct{}{"handler_id": {}})
-					if eErr != nil {
-						return nil, false, eErr
+				if hid, hasHID := hObj.Get("handler_id"); hasHID && isNonNull(hid) && !hasNonNullEnv(hObj, "id") {
+					hObj.SetRaw("id", hid)
+					hObj.Delete("handler_id")
+					if buf == nil {
+						buf = make([]byte, 0, len(rawHandlers)+len(list)*16)
+						buf = append(buf, '[')
+						for j := range i {
+							if j > 0 {
+								buf = append(buf, ',')
+							}
+							buf = append(buf, list[j]...)
+						}
 					}
-					list[i] = edited
-					changed = true
+					if i > 0 {
+						buf = append(buf, ',')
+					}
+					var aErr error
+					buf, aErr = hObj.AppendJSON(buf)
+					if aErr != nil {
+						return nil, false, aErr
+					}
+				} else if buf != nil {
+					buf = append(buf, ',')
+					buf = append(buf, el...)
 				}
 			}
-			if changed {
-				b, err := json.Marshal(list)
-				if err != nil {
-					return nil, false, err
-				}
-				updates["handlers"] = b
+			if buf != nil {
+				buf = append(buf, ']')
+				obj.SetRaw("handlers", buf)
 			}
 		}
 	}
 
-	if len(updates) == 0 {
+	if !obj.Dirty() {
 		return raw, false, nil
 	}
-	out, err := schema.SpliceTopLevelFields(raw, updates)
+	out, err := obj.Bytes()
 	return out, true, err
 }
 
 func normalizeTotals(raw json.RawMessage) (json.RawMessage, bool, error) {
-	var list []json.RawMessage
-	if err := json.Unmarshal(raw, &list); err != nil {
+	list, err := schema.SplitJSONArray(raw)
+	if err != nil {
 		return raw, false, nil
 	}
-	changed := false
+	var buf []byte
 	for i, el := range list {
-		tObj, err := schema.ParseTopLevelEnvelope(el)
+		tObj, err := schema.ParseOrderedTopLevelEnvelope(el)
 		if err != nil {
+			if buf != nil {
+				buf = append(buf, ',')
+				buf = append(buf, el...)
+			}
 			continue
 		}
-		if decodeJSONString(tObj["type"]) == "shipping" {
-			edited, err := schema.SpliceTopLevelFields(el, map[string]json.RawMessage{"type": json.RawMessage(`"fulfillment"`)})
-			if err != nil {
-				return nil, false, err
+		rawType, _ := tObj.Get("type")
+		if decodeJSONString(rawType) == "shipping" {
+			tObj.SetRaw("type", json.RawMessage(`"fulfillment"`))
+			if buf == nil {
+				buf = make([]byte, 0, len(raw)+len(list)*8)
+				buf = append(buf, '[')
+				for j := range i {
+					if j > 0 {
+						buf = append(buf, ',')
+					}
+					buf = append(buf, list[j]...)
+				}
 			}
-			list[i] = edited
-			changed = true
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			var aErr error
+			buf, aErr = tObj.AppendJSON(buf)
+			if aErr != nil {
+				return nil, false, aErr
+			}
+		} else if buf != nil {
+			buf = append(buf, ',')
+			buf = append(buf, el...)
 		}
 	}
-	if !changed {
+	if buf == nil {
 		return raw, false, nil
 	}
-	b, err := json.Marshal(list)
-	return b, true, err
+	buf = append(buf, ']')
+	return buf, true, nil
+}
+
+func versionJSONBytes(version string) json.RawMessage {
+	switch version {
+	case Version20260408:
+		return json.RawMessage(`"2026-04-08"`)
+	case Version20260123:
+		return json.RawMessage(`"2026-01-23"`)
+	case Version20260111:
+		return json.RawMessage(`"2026-01-11"`)
+	default:
+		b, _ := jsontext.AppendQuote(nil, version)
+		return b
+	}
 }
 
 func downconvertUCPBlock(version string, raw json.RawMessage) (json.RawMessage, bool, error) {
-	obj, err := schema.ParseTopLevelEnvelope(raw)
+	obj, err := schema.ParseOrderedTopLevelEnvelope(raw)
 	if err != nil {
 		return nil, false, err
 	}
-	updates := make(map[string]json.RawMessage)
-	deletes := make(map[string]struct{})
 
-	verBytes, _ := json.Marshal(version)
-	if decodeJSONString(obj["version"]) != version {
-		updates["version"] = verBytes
+	verBytes := versionJSONBytes(version)
+	rawVer, _ := obj.Get("version")
+	if decodeJSONString(rawVer) != version {
+		obj.SetRaw("version", verBytes)
 	}
 
 	if version == Version20260408 || version == Version20260123 {
-		if _, hasMapOrder := obj["map_order"]; hasMapOrder {
-			deletes["map_order"] = struct{}{}
-		}
-		if rawCaps, ok := obj["capabilities"]; ok && isNonNull(rawCaps) {
+		obj.Delete("map_order")
+		if rawCaps, ok := obj.Get("capabilities"); ok && isNonNull(rawCaps) {
 			if tr := bytes.TrimSpace(rawCaps); len(tr) > 0 && tr[0] == '{' {
 				collapsed, capsChanged, err := collapseSingleExtendsInMap(tr)
 				if err != nil {
 					return nil, false, err
 				}
 				if capsChanged {
-					updates["capabilities"] = collapsed
+					obj.SetRaw("capabilities", collapsed)
 				}
 			}
 		}
 	}
 
 	if version == Version20260111 {
-		if _, hasMapOrder := obj["map_order"]; hasMapOrder {
-			deletes["map_order"] = struct{}{}
-		}
-		if rawCaps, ok := obj["capabilities"]; ok && isNonNull(rawCaps) {
+		obj.Delete("map_order")
+		if rawCaps, ok := obj.Get("capabilities"); ok && isNonNull(rawCaps) {
 			if tr := bytes.TrimSpace(rawCaps); len(tr) > 0 && tr[0] == '{' {
 				arrBytes, err := downconvertCapabilitiesToArray(version, tr)
 				if err != nil {
 					return nil, false, err
 				}
-				updates["capabilities"] = arrBytes
+				obj.SetRaw("capabilities", arrBytes)
 			}
 		}
-		if rawPH, ok := obj["payment_handlers"]; ok && isNonNull(rawPH) {
+		if rawPH, ok := obj.Get("payment_handlers"); ok && isNonNull(rawPH) {
 			if tr := bytes.TrimSpace(rawPH); len(tr) > 0 && tr[0] == '{' {
 				arrBytes, err := downconvertPaymentHandlersToArray(version, tr)
 				if err != nil {
 					return nil, false, err
 				}
-				updates["payment_handlers"] = arrBytes
+				obj.SetRaw("payment_handlers", arrBytes)
 			}
 		}
 	}
 
-	if len(updates) == 0 && len(deletes) == 0 {
+	if !obj.Dirty() {
 		return raw, false, nil
 	}
-	out, err := applyTopLevelEdits(raw, updates, deletes)
+	out, err := obj.Bytes()
 	return out, true, err
 }
 
 func downconvertCapabilitiesToArray(version string, rawMap []byte) (json.RawMessage, error) {
-	m, err := schema.ParseTopLevelEnvelope(rawMap)
+	m, err := schema.ParseOrderedTopLevelEnvelope(rawMap)
 	if err != nil {
 		return nil, err
 	}
-	verBytes, _ := json.Marshal(version)
-	var out []json.RawMessage
-	for _, name := range slices.Sorted(maps.Keys(m)) {
-		val := bytes.TrimSpace(m[name])
+	fields := m.Fields()
+	if len(fields) == 0 {
+		return json.RawMessage(`[]`), nil
+	}
+	sortedFields := slices.Clone(fields)
+	if len(sortedFields) > 1 {
+		slices.SortFunc(sortedFields, func(a, b schema.TopLevelField) int {
+			return strings.Compare(a.Key, b.Key)
+		})
+	}
+	verBytes := versionJSONBytes(version)
+	buf := make([]byte, 0, len(rawMap)+len(sortedFields)*32)
+	buf = append(buf, '[')
+	wrote := false
+	for _, field := range sortedFields {
+		val := bytes.TrimSpace(field.RawValue)
 		if len(val) == 0 || bytes.Equal(val, []byte("null")) {
 			continue
 		}
 		var entries []json.RawMessage
 		switch val[0] {
 		case '[':
-			if err := json.Unmarshal(val, &entries); err != nil {
+			entries, err = schema.SplitJSONArray(val)
+			if err != nil {
 				return nil, err
 			}
 		case '{':
 			entries = []json.RawMessage{val}
 		}
-		nameBytes, _ := json.Marshal(name)
+		nameBytes, _ := jsontext.AppendQuote(nil, field.Key)
 		for _, elem := range entries {
-			itemObj, err := schema.ParseTopLevelEnvelope(elem)
+			itemObj, err := schema.ParseOrderedTopLevelEnvelope(elem)
 			if err != nil {
 				return nil, err
 			}
-			itemUpdates := map[string]json.RawMessage{
-				"name": nameBytes,
+			itemObj.SetRaw("name", nameBytes)
+			if !hasNonNullEnv(itemObj, "version") {
+				itemObj.SetRaw("version", verBytes)
 			}
-			if !hasNonNull(itemObj, "version") {
-				itemUpdates["version"] = verBytes
-			}
-			if rawExt, ok := itemObj["extends"]; ok && isNonNull(rawExt) {
+			if rawExt, ok := itemObj.Get("extends"); ok && isNonNull(rawExt) {
 				var exts []string
 				if err := json.Unmarshal(rawExt, &exts); err == nil && len(exts) == 1 {
-					singleExt, _ := json.Marshal(exts[0])
-					itemUpdates["extends"] = singleExt
+					singleExt, _ := jsontext.AppendQuote(nil, exts[0])
+					itemObj.SetRaw("extends", singleExt)
 				}
 			}
-			spliced, err := schema.SpliceTopLevelFields(elem, itemUpdates)
+			if wrote {
+				buf = append(buf, ',')
+			}
+			wrote = true
+			buf, err = itemObj.AppendJSON(buf)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, spliced)
 		}
 	}
-	if out == nil {
-		out = []json.RawMessage{}
-	}
-	return json.Marshal(out)
+	buf = append(buf, ']')
+	return buf, nil
 }
 
 func downconvertPaymentHandlersToArray(version string, rawMap []byte) (json.RawMessage, error) {
-	m, err := schema.ParseTopLevelEnvelope(rawMap)
+	m, err := schema.ParseOrderedTopLevelEnvelope(rawMap)
 	if err != nil {
 		return nil, err
 	}
-	verBytes, _ := json.Marshal(version)
-	var out []json.RawMessage
-	for _, name := range slices.Sorted(maps.Keys(m)) {
-		val := bytes.TrimSpace(m[name])
+	fields := m.Fields()
+	if len(fields) == 0 {
+		return json.RawMessage(`[]`), nil
+	}
+	sortedFields := slices.Clone(fields)
+	if len(sortedFields) > 1 {
+		slices.SortFunc(sortedFields, func(a, b schema.TopLevelField) int {
+			return strings.Compare(a.Key, b.Key)
+		})
+	}
+	verBytes := versionJSONBytes(version)
+	buf := make([]byte, 0, len(rawMap)+len(sortedFields)*32)
+	buf = append(buf, '[')
+	wrote := false
+	for _, field := range sortedFields {
+		val := bytes.TrimSpace(field.RawValue)
 		if len(val) == 0 || bytes.Equal(val, []byte("null")) {
 			continue
 		}
 		var entries []json.RawMessage
 		switch val[0] {
 		case '[':
-			if err := json.Unmarshal(val, &entries); err != nil {
+			entries, err = schema.SplitJSONArray(val)
+			if err != nil {
 				return nil, err
 			}
 		case '{':
 			entries = []json.RawMessage{val}
 		}
-		nameBytes, _ := json.Marshal(name)
+		nameBytes, _ := jsontext.AppendQuote(nil, field.Key)
 		for _, elem := range entries {
-			itemObj, err := schema.ParseTopLevelEnvelope(elem)
+			itemObj, err := schema.ParseOrderedTopLevelEnvelope(elem)
 			if err != nil {
 				return nil, err
 			}
-			itemUpdates := map[string]json.RawMessage{
-				"name": nameBytes,
+			itemObj.SetRaw("name", nameBytes)
+			if !hasNonNullEnv(itemObj, "version") {
+				itemObj.SetRaw("version", verBytes)
 			}
-			if !hasNonNull(itemObj, "version") {
-				itemUpdates["version"] = verBytes
+			if wrote {
+				buf = append(buf, ',')
 			}
-			spliced, err := schema.SpliceTopLevelFields(elem, itemUpdates)
+			wrote = true
+			buf, err = itemObj.AppendJSON(buf)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, spliced)
 		}
 	}
-	if out == nil {
-		out = []json.RawMessage{}
-	}
-	return json.Marshal(out)
+	buf = append(buf, ']')
+	return buf, nil
 }
 
 func downconvertLineItems20260111(raw json.RawMessage) (json.RawMessage, bool, error) {
-	var items []json.RawMessage
-	if err := json.Unmarshal(raw, &items); err != nil {
+	items, err := schema.SplitJSONArray(raw)
+	if err != nil {
 		return raw, false, nil
 	}
-	changed := false
-	out := make([]json.RawMessage, len(items))
+	var buf []byte
 	for i, el := range items {
-		obj, err := schema.ParseTopLevelEnvelope(el)
+		obj, err := schema.ParseOrderedTopLevelEnvelope(el)
 		if err != nil {
-			out[i] = el
+			if buf != nil {
+				buf = append(buf, ',')
+				buf = append(buf, el...)
+			}
 			continue
 		}
-		rawItem, hasItem := obj["item"]
+		rawItem, hasItem := obj.Get("item")
 		if !hasItem || !isNonNull(rawItem) {
-			out[i] = el
+			if buf != nil {
+				buf = append(buf, ',')
+				buf = append(buf, el...)
+			}
 			continue
 		}
-		itemObj, err := schema.ParseTopLevelEnvelope(rawItem)
+		itemObj, err := schema.ParseOrderedTopLevelEnvelope(rawItem)
 		if err != nil {
-			out[i] = el
+			if buf != nil {
+				buf = append(buf, ',')
+				buf = append(buf, el...)
+			}
 			continue
 		}
-		updates := make(map[string]json.RawMessage, len(itemObj)+4)
-		for k, v := range itemObj {
-			if !isNonNull(v) {
+		obj.Delete("item")
+		for _, f := range itemObj.Fields() {
+			if !isNonNull(f.RawValue) {
 				continue
 			}
-			switch k {
+			switch f.Key {
 			case "id":
-				updates["item_id"] = v
+				obj.SetRaw("item_id", f.RawValue)
 			case "title":
-				updates["title"] = v
+				obj.SetRaw("title", f.RawValue)
 			case "price":
-				updates["unit_price"] = v
+				obj.SetRaw("unit_price", f.RawValue)
 			case "image_url":
-				updates["image_url"] = v
+				obj.SetRaw("image_url", f.RawValue)
 			default:
-				if _, exists := obj[k]; !exists {
-					updates[k] = v
+				if !obj.Has(f.Key) {
+					obj.SetRaw(f.Key, f.RawValue)
 				}
 			}
 		}
-		edited, err := applyTopLevelEdits(el, updates, map[string]struct{}{"item": {}})
+		if buf == nil {
+			buf = make([]byte, 0, len(raw)+len(items)*16)
+			buf = append(buf, '[')
+			for j := range i {
+				if j > 0 {
+					buf = append(buf, ',')
+				}
+				buf = append(buf, items[j]...)
+			}
+		}
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf, err = obj.AppendJSON(buf)
 		if err != nil {
 			return nil, false, err
 		}
-		out[i] = edited
-		changed = true
 	}
-	if !changed {
+	if buf == nil {
 		return raw, false, nil
 	}
-	b, err := json.Marshal(out)
-	return b, true, err
-}
-
-func applyTopLevelEdits(raw []byte, updates map[string]json.RawMessage, deletes map[string]struct{}) ([]byte, error) {
-	if len(deletes) == 0 {
-		return schema.SpliceTopLevelFields(raw, updates)
-	}
-	removals := make([]string, 0, len(deletes))
-	for k := range deletes {
-		removals = append(removals, k)
-	}
-	return schema.SpliceTopLevelFields(raw, updates, removals...)
+	buf = append(buf, ']')
+	return buf, true, nil
 }
 
 func marshalSortedRawMap(m map[string]json.RawMessage) (json.RawMessage, error) {
-	var buf bytes.Buffer
-	buf.WriteByte('{')
+	est := 2
+	for k, v := range m {
+		est += len(k) + len(v) + 4
+	}
+	buf := make([]byte, 0, est)
+	buf = append(buf, '{')
 	for i, k := range slices.Sorted(maps.Keys(m)) {
 		if i > 0 {
-			buf.WriteByte(',')
+			buf = append(buf, ',')
 		}
-		kb, err := json.Marshal(k)
+		var err error
+		buf, err = jsontext.AppendQuote(buf, k)
 		if err != nil {
 			return nil, err
 		}
-		buf.Write(kb)
-		buf.WriteByte(':')
-		buf.Write(bytes.TrimSpace(m[k]))
+		buf = append(buf, ':')
+		buf = append(buf, bytes.TrimSpace(m[k])...)
 	}
-	buf.WriteByte('}')
-	return buf.Bytes(), nil
+	buf = append(buf, '}')
+	return buf, nil
 }
 
 func marshalSortedMapOfSlices(m map[string][]json.RawMessage) (json.RawMessage, error) {
-	var buf bytes.Buffer
-	buf.WriteByte('{')
+	est := 2
+	for k, slice := range m {
+		est += len(k) + 6
+		for _, v := range slice {
+			est += len(v) + 1
+		}
+	}
+	buf := make([]byte, 0, est)
+	buf = append(buf, '{')
 	for i, k := range slices.Sorted(maps.Keys(m)) {
 		if i > 0 {
-			buf.WriteByte(',')
+			buf = append(buf, ',')
 		}
-		kb, err := json.Marshal(k)
+		var err error
+		buf, err = jsontext.AppendQuote(buf, k)
 		if err != nil {
 			return nil, err
 		}
-		buf.Write(kb)
-		buf.WriteByte(':')
-		arrBytes, err := json.Marshal(m[k])
-		if err != nil {
-			return nil, err
+		buf = append(buf, ':', '[')
+		for j, v := range m[k] {
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, bytes.TrimSpace(v)...)
 		}
-		buf.Write(arrBytes)
+		buf = append(buf, ']')
 	}
-	buf.WriteByte('}')
-	return buf.Bytes(), nil
+	buf = append(buf, '}')
+	return buf, nil
 }
 
 func isNonNull(raw json.RawMessage) bool {
@@ -1413,24 +1535,34 @@ func hasNonNull(m map[string]json.RawMessage, k string) bool {
 	return ok && isNonNull(v)
 }
 
+func hasNonNullEnv(env *schema.TopLevelEnvelope, k string) bool {
+	v, ok := env.Get(k)
+	return ok && isNonNull(v)
+}
+
 func decodeJSONString(raw json.RawMessage) string {
-	if !isNonNull(raw) {
+	tr := bytes.TrimSpace(raw)
+	if len(tr) < 2 || tr[0] != '"' || tr[len(tr)-1] != '"' {
 		return ""
 	}
+	inner := tr[1 : len(tr)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return string(inner)
+	}
 	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
+	if err := json.Unmarshal(tr, &s); err != nil {
 		return ""
 	}
 	return s
 }
 
 func mergeSigningKeysIntoKeys(rawKeys, rawSigningKeys json.RawMessage) (json.RawMessage, bool, error) {
-	var keys []json.RawMessage
-	if err := json.Unmarshal(bytes.TrimSpace(rawKeys), &keys); err != nil {
+	keys, err := schema.SplitJSONArray(rawKeys)
+	if err != nil {
 		return nil, false, err
 	}
-	var sigKeys []json.RawMessage
-	if err := json.Unmarshal(bytes.TrimSpace(rawSigningKeys), &sigKeys); err != nil {
+	sigKeys, err := schema.SplitJSONArray(rawSigningKeys)
+	if err != nil {
 		return nil, false, err
 	}
 	type kidUse struct {
@@ -1442,9 +1574,11 @@ func mergeSigningKeysIntoKeys(rawKeys, rawSigningKeys json.RawMessage) (json.Raw
 	for _, k := range keys {
 		trimmed := string(bytes.TrimSpace(k))
 		seenRaw[trimmed] = struct{}{}
-		if obj, err := schema.ParseTopLevelEnvelope(k); err == nil {
-			if kid := decodeJSONString(obj["kid"]); kid != "" {
-				use := decodeJSONString(obj["use"])
+		if obj, err := schema.ParseOrderedTopLevelEnvelope(k); err == nil {
+			rawKid, _ := obj.Get("kid")
+			if kid := decodeJSONString(rawKid); kid != "" {
+				rawUse, _ := obj.Get("use")
+				use := decodeJSONString(rawUse)
 				if use == "" {
 					use = "sig"
 				}
@@ -1456,9 +1590,11 @@ func mergeSigningKeysIntoKeys(rawKeys, rawSigningKeys json.RawMessage) (json.Raw
 	for _, sk := range sigKeys {
 		trimmed := string(bytes.TrimSpace(sk))
 		var kid, use string
-		if obj, err := schema.ParseTopLevelEnvelope(sk); err == nil {
-			kid = decodeJSONString(obj["kid"])
-			use = decodeJSONString(obj["use"])
+		if obj, err := schema.ParseOrderedTopLevelEnvelope(sk); err == nil {
+			rawKid, _ := obj.Get("kid")
+			rawUse, _ := obj.Get("use")
+			kid = decodeJSONString(rawKid)
+			use = decodeJSONString(rawUse)
 		}
 		if use == "" {
 			use = "sig"
@@ -1481,79 +1617,95 @@ func mergeSigningKeysIntoKeys(rawKeys, rawSigningKeys json.RawMessage) (json.Raw
 	if !merged {
 		return rawKeys, false, nil
 	}
-	b, err := json.Marshal(keys)
-	return b, true, err
+	est := len(rawKeys) + len(rawSigningKeys) + 4
+	buf := make([]byte, 0, est)
+	buf = append(buf, '[')
+	for i, k := range keys {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, bytes.TrimSpace(k)...)
+	}
+	buf = append(buf, ']')
+	return buf, true, nil
 }
 
 func filterSigningKeys(rawKeys json.RawMessage) (json.RawMessage, error) {
-	var keys []json.RawMessage
-	if err := json.Unmarshal(bytes.TrimSpace(rawKeys), &keys); err != nil {
+	keys, err := schema.SplitJSONArray(rawKeys)
+	if err != nil {
 		return nil, err
 	}
-	var out []json.RawMessage
+	var buf []byte
 	for _, k := range keys {
-		obj, err := schema.ParseTopLevelEnvelope(k)
+		obj, err := schema.ParseOrderedTopLevelEnvelope(k)
 		if err != nil {
 			continue
 		}
-		use := decodeJSONString(obj["use"])
+		rawUse, _ := obj.Get("use")
+		use := decodeJSONString(rawUse)
 		if use != "" && use != "sig" {
 			continue
 		}
-		out = append(out, k)
+		if buf == nil {
+			buf = make([]byte, 0, len(rawKeys))
+			buf = append(buf, '[')
+		} else {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, bytes.TrimSpace(k)...)
 	}
-	if len(out) == 0 {
+	if buf == nil {
 		return nil, nil
 	}
-	return json.Marshal(out)
+	buf = append(buf, ']')
+	return buf, nil
 }
 
-func applyPaymentHandlerLegacyFields(itemObj map[string]json.RawMessage, itemUpdates map[string]json.RawMessage, itemDeletes map[string]struct{}) bool {
+func applyPaymentHandlerLegacyFields(itemObj *schema.TopLevelEnvelope) bool {
 	changed := false
-	if _, hasName := itemObj["name"]; hasName {
-		itemDeletes["name"] = struct{}{}
+	if itemObj.Delete("name") {
 		changed = true
 	}
-	if rawCS, hasCS := itemObj["config_schema"]; hasCS {
-		itemDeletes["config_schema"] = struct{}{}
+	if rawCS, hasCS := itemObj.Get("config_schema"); hasCS {
+		itemObj.Delete("config_schema")
 		changed = true
-		if rawS, hasS := itemObj["schema"]; (!hasS || !isNonNull(rawS)) && isNonNull(rawCS) {
-			itemUpdates["schema"] = rawCS
+		if rawS, hasS := itemObj.Get("schema"); (!hasS || !isNonNull(rawS)) && isNonNull(rawCS) {
+			itemObj.SetRaw("schema", rawCS)
 		}
 	}
-	if _, hasIS := itemObj["instrument_schemas"]; hasIS {
-		itemDeletes["instrument_schemas"] = struct{}{}
+	if itemObj.Delete("instrument_schemas") {
 		changed = true
 	}
-	if applyPaymentHandlerAvailableInstruments(itemObj, itemUpdates, itemDeletes) {
+	if applyPaymentHandlerAvailableInstruments(itemObj) {
 		changed = true
 	}
 	return changed
 }
 
-func applyPaymentHandlerAvailableInstruments(itemObj map[string]json.RawMessage, itemUpdates map[string]json.RawMessage, itemDeletes map[string]struct{}) bool {
-	rawAI, hasAI := itemObj["available_instruments"]
+func applyPaymentHandlerAvailableInstruments(itemObj *schema.TopLevelEnvelope) bool {
+	rawAI, hasAI := itemObj.Get("available_instruments")
 	if !hasAI {
 		return false
 	}
-	itemDeletes["available_instruments"] = struct{}{}
+	itemObj.Delete("available_instruments")
 	if !isNonNull(rawAI) {
 		return true
 	}
-	rawCfg, hasCfg := itemObj["config"]
+	rawCfg, hasCfg := itemObj.Get("config")
 	if !hasCfg || !isNonNull(rawCfg) {
 		if b, err := marshalSortedRawMap(map[string]json.RawMessage{"available_instruments": rawAI}); err == nil {
-			itemUpdates["config"] = b
+			itemObj.SetRaw("config", b)
 		}
 		return true
 	}
 	trimmedCfg := bytes.TrimSpace(rawCfg)
 	if len(trimmedCfg) > 0 && trimmedCfg[0] == '{' {
-		cfgObj, err := schema.ParseTopLevelEnvelope(trimmedCfg)
+		cfgObj, err := schema.ParseOrderedTopLevelEnvelope(trimmedCfg)
 		if err == nil {
-			if _, exists := cfgObj["available_instruments"]; !exists {
-				if spliced, sErr := schema.SpliceTopLevelFields(trimmedCfg, map[string]json.RawMessage{"available_instruments": rawAI}); sErr == nil {
-					itemUpdates["config"] = spliced
+			if !cfgObj.Has("available_instruments") {
+				cfgObj.SetRaw("available_instruments", rawAI)
+				if spliced, sErr := cfgObj.Bytes(); sErr == nil {
+					itemObj.SetRaw("config", spliced)
 				}
 			}
 		}
@@ -1562,17 +1714,18 @@ func applyPaymentHandlerAvailableInstruments(itemObj map[string]json.RawMessage,
 }
 
 func pickSelectedDestination(rawDests json.RawMessage, selectedID string) (json.RawMessage, bool) {
-	var dests []json.RawMessage
-	if err := json.Unmarshal(bytes.TrimSpace(rawDests), &dests); err != nil || len(dests) == 0 {
+	dests, err := schema.SplitJSONArray(rawDests)
+	if err != nil || len(dests) == 0 {
 		return nil, false
 	}
 	if selectedID != "" {
 		for _, d := range dests {
-			obj, err := schema.ParseTopLevelEnvelope(d)
+			obj, err := schema.ParseOrderedTopLevelEnvelope(d)
 			if err != nil {
 				continue
 			}
-			if decodeJSONString(obj["id"]) == selectedID {
+			rawID, _ := obj.Get("id")
+			if decodeJSONString(rawID) == selectedID {
 				return d, true
 			}
 		}
@@ -1589,30 +1742,30 @@ var canonicalPostalAddressKeys = map[string]struct{}{
 }
 
 func normalizePostalAddress(raw json.RawMessage) (json.RawMessage, bool, error) {
-	obj, err := schema.ParseTopLevelEnvelope(raw)
+	obj, err := schema.ParseOrderedTopLevelEnvelope(raw)
 	if err != nil {
 		return raw, false, err
 	}
 	changed := false
 	out := make(map[string]json.RawMessage, len(canonicalPostalAddressKeys))
-	for k, v := range obj {
-		if _, ok := canonicalPostalAddressKeys[k]; ok {
-			out[k] = v
+	for _, f := range obj.Fields() {
+		if _, ok := canonicalPostalAddressKeys[f.Key]; ok {
+			out[f.Key] = f.RawValue
 			continue
 		}
 		changed = true
-		switch k {
+		switch f.Key {
 		case "address_country":
-			if !hasNonNull(obj, "country") && isNonNull(v) {
-				out["country"] = v
+			if !hasNonNullEnv(obj, "country") && isNonNull(f.RawValue) {
+				out["country"] = f.RawValue
 			}
 		case "address_locality":
-			if !hasNonNull(obj, "locality") && isNonNull(v) {
-				out["locality"] = v
+			if !hasNonNullEnv(obj, "locality") && isNonNull(f.RawValue) {
+				out["locality"] = f.RawValue
 			}
 		case "address_region":
-			if !hasNonNull(obj, "region") && isNonNull(v) {
-				out["region"] = v
+			if !hasNonNullEnv(obj, "region") && isNonNull(f.RawValue) {
+				out["region"] = f.RawValue
 			}
 		}
 	}
@@ -1624,58 +1777,74 @@ func normalizePostalAddress(raw json.RawMessage) (json.RawMessage, bool, error) 
 }
 
 func collapseSingleExtendsInMap(rawMap []byte) (json.RawMessage, bool, error) {
-	m, err := schema.ParseTopLevelEnvelope(rawMap)
+	m, err := schema.ParseOrderedTopLevelEnvelope(rawMap)
 	if err != nil {
 		return nil, false, err
 	}
 	changed := false
-	out := make(map[string]json.RawMessage, len(m))
-	for _, name := range slices.Sorted(maps.Keys(m)) {
-		val := bytes.TrimSpace(m[name])
+	for _, field := range m.Fields() {
+		val := bytes.TrimSpace(field.RawValue)
 		if len(val) == 0 || bytes.Equal(val, []byte("null")) || val[0] != '[' {
-			out[name] = val
 			continue
 		}
-		var entries []json.RawMessage
-		if err := json.Unmarshal(val, &entries); err != nil {
+		entries, err := schema.SplitJSONArray(val)
+		if err != nil {
 			return nil, false, err
 		}
-		entryChanged := false
+		var buf []byte
 		for i, elem := range entries {
-			itemObj, err := schema.ParseTopLevelEnvelope(elem)
+			itemObj, err := schema.ParseOrderedTopLevelEnvelope(elem)
 			if err != nil {
+				if buf != nil {
+					buf = append(buf, ',')
+					buf = append(buf, elem...)
+				}
 				continue
 			}
-			rawExt, ok := itemObj["extends"]
+			rawExt, ok := itemObj.Get("extends")
 			if !ok || !isNonNull(rawExt) {
+				if buf != nil {
+					buf = append(buf, ',')
+					buf = append(buf, elem...)
+				}
 				continue
 			}
 			var exts []string
 			if err := json.Unmarshal(rawExt, &exts); err == nil && len(exts) == 1 {
-				singleExt, _ := json.Marshal(exts[0])
-				spliced, err := schema.SpliceTopLevelFields(elem, map[string]json.RawMessage{"extends": singleExt})
+				singleExt, _ := jsontext.AppendQuote(nil, exts[0])
+				itemObj.SetRaw("extends", singleExt)
+				if buf == nil {
+					buf = make([]byte, 0, len(val))
+					buf = append(buf, '[')
+					for j := range i {
+						if j > 0 {
+							buf = append(buf, ',')
+						}
+						buf = append(buf, entries[j]...)
+					}
+				}
+				if i > 0 {
+					buf = append(buf, ',')
+				}
+				buf, err = itemObj.AppendJSON(buf)
 				if err != nil {
 					return nil, false, err
 				}
-				entries[i] = spliced
-				entryChanged = true
+			} else if buf != nil {
+				buf = append(buf, ',')
+				buf = append(buf, elem...)
 			}
 		}
-		if entryChanged {
-			b, err := json.Marshal(entries)
-			if err != nil {
-				return nil, false, err
-			}
-			out[name] = b
+		if buf != nil {
+			buf = append(buf, ']')
+			m.SetRaw(field.Key, buf)
 			changed = true
-		} else {
-			out[name] = val
 		}
 	}
 	if !changed {
 		return rawMap, false, nil
 	}
-	b, err := marshalSortedRawMap(out)
+	b, err := m.Bytes()
 	return b, true, err
 }
 
@@ -1692,33 +1861,51 @@ func renameMessageFieldInArray(raw json.RawMessage, fromKey, toKey string) (json
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return raw, false, nil
 	}
-	var elems []json.RawMessage
-	if err := json.Unmarshal(trimmed, &elems); err != nil {
+	elems, err := schema.SplitJSONArray(trimmed)
+	if err != nil {
 		return nil, false, err
 	}
-	changed := false
+	var buf []byte
 	for i, elem := range elems {
-		obj, err := schema.ParseTopLevelEnvelope(elem)
+		obj, err := schema.ParseOrderedTopLevelEnvelope(elem)
 		if err != nil {
+			if buf != nil {
+				buf = append(buf, ',')
+				buf = append(buf, elem...)
+			}
 			continue
 		}
-		fromVal, hasFrom := obj[fromKey]
-		if !hasFrom {
+		fromVal, hasFrom := obj.Get(fromKey)
+		if !hasFrom || obj.Has(toKey) {
+			if buf != nil {
+				buf = append(buf, ',')
+				buf = append(buf, elem...)
+			}
 			continue
 		}
-		if _, hasTo := obj[toKey]; hasTo {
-			continue
+		obj.Delete(fromKey)
+		obj.SetRaw(toKey, fromVal)
+		if buf == nil {
+			buf = make([]byte, 0, len(trimmed)+len(elems)*8)
+			buf = append(buf, '[')
+			for j := range i {
+				if j > 0 {
+					buf = append(buf, ',')
+				}
+				buf = append(buf, elems[j]...)
+			}
 		}
-		spliced, err := applyTopLevelEdits(elem, map[string]json.RawMessage{toKey: fromVal}, map[string]struct{}{fromKey: {}})
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf, err = obj.AppendJSON(buf)
 		if err != nil {
 			return nil, false, err
 		}
-		elems[i] = spliced
-		changed = true
 	}
-	if !changed {
+	if buf == nil {
 		return raw, false, nil
 	}
-	out, err := json.Marshal(elems)
-	return out, true, err
+	buf = append(buf, ']')
+	return buf, true, nil
 }

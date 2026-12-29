@@ -28,6 +28,16 @@ import (
 // specification version (for example injected by reverse proxies).
 const HeaderNegotiatedVersion = "UCP-Negotiated-Version"
 
+type canonicalPayloadCarrierKey struct{}
+
+type canonicalPayloadCarrier struct {
+	specVersion     string
+	reqCanonical    []byte
+	respCanonical   []byte
+	respUCP         *schema.UCPMeta
+	respWireMutated bool
+}
+
 // OperationEnvelope carries a transport-agnostic inbound UCP operation
 // request and negotiated protocol metadata through [EnvelopeEngine].
 type OperationEnvelope struct {
@@ -269,10 +279,18 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 			return nil, err
 		}
 	}
-	if err := e.validateRequest(env.SpecVersion, op, env.Session, env.RawRequest); err != nil {
+	reqCanonical, err := e.validateRequest(env.SpecVersion, op, env.Session, env.RawRequest)
+	if err != nil {
 		ev.StatusCode = HTTPStatusForError(err)
 		ev.Err = err
 		return nil, err
+	}
+	var canonCarrier *canonicalPayloadCarrier
+	if env.SpecVersion != "" && env.SpecVersion != schema.SpecVersion {
+		canonCarrier = &canonicalPayloadCarrier{
+			specVersion:  env.SpecVersion,
+			reqCanonical: reqCanonical,
+		}
 	}
 	if op == OpCompleteCheckout && len(bytes.TrimSpace(env.RawRequest)) > 0 {
 		if err := validateCompleteRequestPaymentRaw(env.RawRequest, checkoutRec, e.cfg.allowExplicitCardCredentials); err != nil {
@@ -302,6 +320,9 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 	})
 	if linkedID != nil {
 		callCtx = identity.ContextWithIdentity(callCtx, linkedID)
+	}
+	if canonCarrier != nil {
+		callCtx = context.WithValue(callCtx, canonicalPayloadCarrierKey{}, canonCarrier)
 	}
 
 	var idemLease *IdempotencyLease
@@ -370,7 +391,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 				ev.Err = recErr
 				return nil, recErr
 			}
-			if vErr := e.validateResponse(env.SpecVersion, op, env.Session, recRes.RawBody); vErr != nil {
+			if vErr := e.validateResponse(env.SpecVersion, op, env.Session, recRes.RawBody, nil); vErr != nil {
 				ev.StatusCode = HTTPStatusForError(vErr)
 				ev.Err = vErr
 				return nil, vErr
@@ -421,7 +442,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 			}
 			res.RawBody = raw
 		}
-		if vErr := e.validateResponse(env.SpecVersion, op, env.Session, res.RawBody); vErr != nil {
+		if vErr := e.validateResponse(env.SpecVersion, op, env.Session, res.RawBody, nil); vErr != nil {
 			ev.StatusCode = HTTPStatusForError(vErr)
 			ev.Err = vErr
 			return nil, vErr
@@ -441,13 +462,13 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 	}
 
 	if isCheckoutOperation(op) {
-		if err := e.processCheckoutResponse(spanCtx, merchantID, resID, op, env.SpecVersion, res, session, urlOpts); err != nil {
+		if err := e.processCheckoutResponse(spanCtx, merchantID, resID, op, env.SpecVersion, res, session, urlOpts, canonCarrier); err != nil {
 			ev.StatusCode = HTTPStatusForError(err)
 			ev.Err = err
 			return nil, err
 		}
 	} else if op == OpAsk {
-		if err := e.processAskResponse(env.SpecVersion, res, session, linkedID, urlOpts); err != nil {
+		if err := e.processAskResponse(env.SpecVersion, res, session, linkedID, urlOpts, canonCarrier); err != nil {
 			ev.StatusCode = HTTPStatusForError(err)
 			ev.Err = err
 			return nil, err
@@ -458,7 +479,11 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		return nil, err
 	}
 
-	if vErr := e.validateResponse(env.SpecVersion, op, env.Session, res.RawBody); vErr != nil {
+	var canonicalResp []byte
+	if canonCarrier != nil && !canonCarrier.respWireMutated && len(canonCarrier.respCanonical) > 0 {
+		canonicalResp = canonCarrier.respCanonical
+	}
+	if vErr := e.validateResponse(env.SpecVersion, op, env.Session, res.RawBody, canonicalResp); vErr != nil {
 		ev.StatusCode = HTTPStatusForError(vErr)
 		ev.Err = vErr
 		return nil, vErr
@@ -581,23 +606,25 @@ func (e *EnvelopeEngine) verifyLinkedIdentity(ctx context.Context, op string, me
 	return linked.Clone(), telemetry.AuthOutcomeAuthenticated, nil
 }
 
-func (e *EnvelopeEngine) validateRequest(specVersion, op string, session *negotiate.NegotiatedSession, raw []byte) error {
+func (e *EnvelopeEngine) validateRequest(specVersion, op string, session *negotiate.NegotiatedSession, raw []byte) ([]byte, error) {
 	if e.cfg.specRegistry == nil || e.cfg.wireValidationMode == WireValidationDisabled {
-		return nil
+		return nil, nil
 	}
 	valVersion := specVersion
 	valRaw := raw
+	var canonicalReq []byte
 	if !slices.Contains(e.cfg.specRegistry.SupportedVersions(), specVersion) {
 		if rc, ok := e.rawCodecFor(specVersion); ok {
 			normalized, normErr := rc.NormalizeRequestJSON(op, raw)
 			if normErr != nil {
 				if e.cfg.wireValidationMode == WireValidationWarnOnly {
-					return nil
+					return nil, nil
 				}
-				return fmt.Errorf("%w: %w", ErrInvalidRequest, normErr)
+				return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, normErr)
 			}
 			valVersion = schema.SpecVersion
 			valRaw = normalized
+			canonicalReq = normalized
 		}
 	}
 	var err error
@@ -608,21 +635,21 @@ func (e *EnvelopeEngine) validateRequest(specVersion, op string, session *negoti
 	}
 	if err != nil {
 		if e.cfg.wireValidationMode == WireValidationWarnOnly {
-			return nil
+			return canonicalReq, nil
 		}
 		if op == OpCompleteCheckout && session != nil && session.HasCapability(schema.AP2MandateExtensionID) &&
 			(strings.Contains(err.Error(), `missing required property "ap2"`) || strings.Contains(err.Error(), `missing required property "checkout_mandate"`)) {
-			return NewStatusError(http.StatusBadRequest, "mandate_required", err.Error(), ErrInvalidRequest)
+			return nil, NewStatusError(http.StatusBadRequest, "mandate_required", err.Error(), ErrInvalidRequest)
 		}
 		if op == OpUpdateOrder {
-			return NewStatusError(http.StatusUnprocessableEntity, "invalid_request", err.Error(), ErrUnprocessable)
+			return nil, NewStatusError(http.StatusUnprocessableEntity, "invalid_request", err.Error(), ErrUnprocessable)
 		}
-		return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
-	return nil
+	return canonicalReq, nil
 }
 
-func (e *EnvelopeEngine) validateResponse(specVersion, op string, session *negotiate.NegotiatedSession, raw []byte) error {
+func (e *EnvelopeEngine) validateResponse(specVersion, op string, session *negotiate.NegotiatedSession, raw, canonicalRaw []byte) error {
 	if e.cfg.specRegistry == nil ||
 		e.cfg.wireValidationMode == WireValidationDisabled ||
 		e.cfg.wireValidationMode == WireValidationRequestOnly {
@@ -631,7 +658,10 @@ func (e *EnvelopeEngine) validateResponse(specVersion, op string, session *negot
 	valVersion := specVersion
 	valRaw := raw
 	if !slices.Contains(e.cfg.specRegistry.SupportedVersions(), specVersion) {
-		if rc, ok := e.rawCodecFor(specVersion); ok {
+		if len(canonicalRaw) > 0 {
+			valVersion = schema.SpecVersion
+			valRaw = canonicalRaw
+		} else if rc, ok := e.rawCodecFor(specVersion); ok {
 			normalized, normErr := rc.NormalizeRequestJSON(op, raw)
 			if normErr != nil {
 				if e.cfg.wireValidationMode == WireValidationWarnOnly {
@@ -816,6 +846,7 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 	res *RawCallResult,
 	session *negotiate.NegotiatedSession,
 	urlOpts discovery.URLValidationOptions,
+	canonCarrier *canonicalPayloadCarrier,
 ) error {
 	top, err := schema.ParseTopLevelEnvelope(res.RawBody)
 	if err != nil {
@@ -883,14 +914,19 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 
 	var existingUCP *schema.UCPMeta
 	if rawUCP, hasUCP := top["ucp"]; hasUCP && isNonNullJSON(rawUCP) {
-		ucpMeta, uErr := e.unmarshalResponseUCPMeta(specVersion, op, rawUCP)
-		if uErr != nil {
-			return fmt.Errorf("%w: invalid checkout ucp metadata: %w", ErrInvalidRequest, uErr)
+		if canonCarrier != nil && canonCarrier.respUCP != nil && !canonCarrier.respWireMutated &&
+			(session == nil || canonCarrier.respUCP.Version == "" || canonCarrier.respUCP.Version == session.Version) {
+			existingUCP = canonCarrier.respUCP
+		} else {
+			ucpMeta, uErr := e.unmarshalResponseUCPMeta(specVersion, op, rawUCP)
+			if uErr != nil {
+				return fmt.Errorf("%w: invalid checkout ucp metadata: %w", ErrInvalidRequest, uErr)
+			}
+			if session != nil && ucpMeta.Version != "" && ucpMeta.Version != session.Version {
+				return fmt.Errorf("%w: response ucp.version %q does not match negotiated %q", negotiate.ErrVersionMismatch, ucpMeta.Version, session.Version)
+			}
+			existingUCP = ucpMeta
 		}
-		if session != nil && ucpMeta.Version != "" && ucpMeta.Version != session.Version {
-			return fmt.Errorf("%w: response ucp.version %q does not match negotiated %q", negotiate.ErrVersionMismatch, ucpMeta.Version, session.Version)
-		}
-		existingUCP = ucpMeta
 	} else if session != nil {
 		ucpMeta := session.ToUCPMeta(checkoutID)
 		ucpBytes, mErr := e.marshalVersionedUCPMeta(specVersion, op, ucpMeta)
@@ -910,6 +946,9 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 			return fmt.Errorf("transport: splicing checkout fields: %w", sErr)
 		}
 		res.RawBody = spliced
+		if canonCarrier != nil {
+			canonCarrier.respWireMutated = true
+		}
 		if len(spliceRemovals) > 0 {
 			if err := schema.ValidateFoodCheckoutRaw(res.RawBody); err != nil {
 				return fmt.Errorf("%w: %w", ErrInvalidResponse, err)
@@ -982,6 +1021,7 @@ func (e *EnvelopeEngine) processAskResponse(
 	session *negotiate.NegotiatedSession,
 	linkedID *identity.LinkedIdentity,
 	urlOpts discovery.URLValidationOptions,
+	canonCarrier *canonicalPayloadCarrier,
 ) error {
 	if len(bytes.TrimSpace(res.RawBody)) == 0 {
 		return nil
@@ -1046,12 +1086,15 @@ func (e *EnvelopeEngine) processAskResponse(
 	}
 
 	if rawUCP, hasUCP := top["ucp"]; hasUCP && isNonNullJSON(rawUCP) {
-		ucpMeta, uErr := e.unmarshalResponseUCPMeta(specVersion, OpAsk, rawUCP)
-		if uErr != nil {
-			return fmt.Errorf("%w: invalid ask ucp metadata: %w", ErrInvalidResponse, uErr)
-		}
-		if session != nil && ucpMeta.Version != "" && ucpMeta.Version != session.Version {
-			return fmt.Errorf("%w: response ucp.version %q does not match negotiated %q", negotiate.ErrVersionMismatch, ucpMeta.Version, session.Version)
+		if canonCarrier == nil || canonCarrier.respUCP == nil || canonCarrier.respWireMutated ||
+			(session != nil && canonCarrier.respUCP.Version != "" && canonCarrier.respUCP.Version != session.Version) {
+			ucpMeta, uErr := e.unmarshalResponseUCPMeta(specVersion, OpAsk, rawUCP)
+			if uErr != nil {
+				return fmt.Errorf("%w: invalid ask ucp metadata: %w", ErrInvalidResponse, uErr)
+			}
+			if session != nil && ucpMeta.Version != "" && ucpMeta.Version != session.Version {
+				return fmt.Errorf("%w: response ucp.version %q does not match negotiated %q", negotiate.ErrVersionMismatch, ucpMeta.Version, session.Version)
+			}
 		}
 	} else if session != nil {
 		ucpMeta := session.ToUCPMeta("")
@@ -1071,6 +1114,9 @@ func (e *EnvelopeEngine) processAskResponse(
 			return fmt.Errorf("transport: splicing ask fields: %w", sErr)
 		}
 		res.RawBody = spliced
+		if canonCarrier != nil {
+			canonCarrier.respWireMutated = true
+		}
 	}
 	return nil
 }
