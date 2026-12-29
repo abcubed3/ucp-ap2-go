@@ -297,7 +297,7 @@ func verifyEmbeddedCheckoutBinding(
 
 	var canonEmbedded []byte
 	if merchPub != nil || in.MerchantProfile != nil || in.MerchantKeyResolver != nil {
-		_, canonEmbedded, err = verifyMerchantAuthorizationRawCanon(merchPub, embeddedRaw, authOpts...)
+		_, _, canonEmbedded, err = verifyMerchantAuthorizationRawCanon(merchPub, embeddedRaw, authOpts...)
 		if err != nil {
 			return nil, err
 		}

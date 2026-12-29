@@ -19,7 +19,7 @@ The repository uses a single **Go `1.27+`** `go.work` workspace at the repo root
 | `./tools` | Unpublished / untagged | **None (stdlib-only)** | Zero `require`, zero `replace`; consolidates repo checks, versioning, changelog, tagging, and 3-wave release CLI (`go run ./tools/cmd/repo`). |
 
 ### Sources of Truth
-- **Go version**: `go.work` (`1.27`), read dynamically by `tools/internal/repoctx`, `scripts/run-upstream-conformance.sh`, and GitHub workflows (`go-version-file: go.work`).
+- **Go version**: `go.work` (`1.27`), read dynamically by `tools/internal/repoctx` and GitHub workflows (`go-version-file: go.work`).
 - **Release semver**: derived from `CHANGELOG.md` and VCS tags (inspect via `task version:show` or `task version:next`; no `./VERSION` file).
 - **Pinned specs**: AP2 `v0.2` (`ap2/spec/lock.json`), UCP `2026-08-25` (`ucp/spec/2026-08-25/lock.json`), upstream conformance repos (`conformance/upstream-lock.json`).
 - **Gitignored local docs**: `docs/internal/` is gitignored; do not commit files under it.
@@ -127,7 +127,7 @@ done
 
 ### Conformance & Live Integration Tests
 - **Offline golden vectors** run automatically during `go test` (`ap2/conformance_vectors_test.go`, `ucp/conformance_vectors_test.go`).
-- **Upstream bidirectional Docker conformance**: `./scripts/run-upstream-conformance.sh` (set `SKIP_DOCKER_CONFORMANCE=1` locally only when Docker is intentionally unavailable; CI leaves it unset).
+- **Upstream bidirectional Docker conformance**: `task check:conformance` (or `cd conformance && GOWORK=off go test -v -count=1 -timeout=20m ./...`, powered by `testcontainers-go`; set `SKIP_DOCKER_CONFORMANCE=1` locally only when Docker is intentionally unavailable; CI leaves it unset).
 - **Upstream drift check**: `task check:drift` (or `go run ./tools/cmd/repo check drift`) inspects all six targets in `conformance/upstream-lock.json` against upstream GitHub releases and branches (supports `--format json`, `--json-out`, `--markdown-out`, `--fail-on-drift`, and `GITHUB_TOKEN` to avoid unauthenticated API rate limits).
 - **Live integration tests** (`ucp/ucpcheck/live_integration_test.go`) are gated by `//go:build integration` and env vars (`UCP_SMOKE_URL`, `UCP_LIVE_PROXY_UPSTREAM`, `UCP_LIVE_ALLOW_LOOPBACK`).
 

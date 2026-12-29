@@ -19,7 +19,7 @@ Thank you for contributing to `ucp-ap2-go`! This guide covers the `go.work` mult
   * [Task](https://taskfile.dev/) (`task`)
   * [GitHub CLI](https://cli.github.com/) (`gh`, authenticated via `gh auth login`)
   * `gorelease` (`go install golang.org/x/exp/cmd/gorelease@latest`)
-* Docker (optional, for containerized cross-language conformance checks via `./scripts/run-upstream-conformance.sh`).
+* Docker (optional, for containerized cross-language conformance checks via `task check:conformance` / `./conformance`).
 
 ---
 
@@ -120,7 +120,9 @@ Cross-language wire compatibility is verified at two tiers:
    * Upstream UCP (`Universal-Commerce-Protocol/ucp`) and AP2 (`google-agentic-commerce/AP2`) commits and SHA-256 tarball digests are pinned in `conformance/upstream-lock.json`.
    * Run bidirectional client/server/proxy checks locally (with Docker running) via:
      ```sh
-     ./scripts/run-upstream-conformance.sh
+     task check:conformance
+     # or directly:
+     (cd conformance && GOWORK=off go test -v -count=1 -timeout=20m ./...)
      ```
    * When Docker is intentionally unavailable in a local environment, set `SKIP_DOCKER_CONFORMANCE=1` (CI leaves this unset so missing Docker fails loudly).
 

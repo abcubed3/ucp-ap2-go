@@ -358,6 +358,212 @@ func CloneExtensions(ext map[string]json.RawMessage) map[string]json.RawMessage 
 	return out
 }
 
+// EnvelopeField represents a single top-level JSON object entry in original
+// wire order.
+type EnvelopeField struct {
+	Key string
+	Raw json.RawMessage
+}
+
+// ParsedEnvelope holds the top-level fields of a JSON object in original wire
+// order alongside an index for O(1) key lookup.
+type ParsedEnvelope struct {
+	raw    []byte
+	fields []EnvelopeField
+	index  map[string]int
+}
+
+// Get returns the trimmed raw JSON bytes for key and true if key exists in e.
+func (e *ParsedEnvelope) Get(key string) (json.RawMessage, bool) {
+	if e == nil {
+		return nil, false
+	}
+	idx, ok := e.index[key]
+	if !ok {
+		return nil, false
+	}
+	return e.fields[idx].Raw, true
+}
+
+// Has reports whether key exists at the top level of e.
+func (e *ParsedEnvelope) Has(key string) bool {
+	if e == nil {
+		return false
+	}
+	_, ok := e.index[key]
+	return ok
+}
+
+// Len returns the number of top-level fields in e.
+func (e *ParsedEnvelope) Len() int {
+	if e == nil {
+		return 0
+	}
+	return len(e.fields)
+}
+
+// Map returns a newly allocated map of top-level keys to their raw JSON values.
+func (e *ParsedEnvelope) Map() map[string]json.RawMessage {
+	if e == nil {
+		return nil
+	}
+	out := make(map[string]json.RawMessage, len(e.fields))
+	for _, f := range e.fields {
+		out[f.Key] = f.Raw
+	}
+	return out
+}
+
+// ParseEnvelope performs a shallow JSON object parse of raw, recording
+// top-level keys in original wire order with their raw JSON value slices
+// without decoding nested values. It strictly rejects duplicate top-level keys
+// and trailing tokens.
+func ParseEnvelope(raw []byte) (*ParsedEnvelope, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("schema: expected top-level JSON object")
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), jsontext.AllowDuplicateNames(false))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '{' {
+		if err != nil {
+			return nil, fmt.Errorf("schema: invalid top-level JSON object: %w", err)
+		}
+		return nil, errors.New("schema: expected top-level JSON object")
+	}
+	fields := make([]EnvelopeField, 0, 12)
+	index := make(map[string]int, 12)
+	for dec.PeekKind() != '}' {
+		kt, err := dec.ReadToken()
+		if err != nil {
+			return nil, fmt.Errorf("schema: invalid top-level JSON object: %w", err)
+		}
+		if kt.Kind() != '"' {
+			return nil, errors.New("schema: expected string JSON object key")
+		}
+		key := kt.String()
+		if _, dup := index[key]; dup {
+			return nil, fmt.Errorf("schema: duplicate top-level JSON key %q", key)
+		}
+		val, err := dec.ReadValue()
+		if err != nil {
+			return nil, fmt.Errorf("schema: invalid top-level JSON object: %w", err)
+		}
+		index[key] = len(fields)
+		fields = append(fields, EnvelopeField{
+			Key: key,
+			Raw: bytes.Clone(bytes.TrimSpace(val)),
+		})
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return nil, fmt.Errorf("schema: closing JSON object: %w", err)
+	}
+	if dec.PeekKind() != 0 {
+		return nil, errors.New("schema: trailing JSON data after object")
+	}
+	return &ParsedEnvelope{
+		raw:    raw,
+		fields: fields,
+		index:  index,
+	}, nil
+}
+
+// Splice applies top-level field removals and updates directly onto e's
+// ordered entries without re-scanning raw JSON bytes. Untouched fields preserve
+// their exact wire bytes and ordering; newly inserted keys are appended in
+// lexicographical order, matching [SpliceTopLevelFields].
+func (e *ParsedEnvelope) Splice(updates map[string]json.RawMessage, removals ...string) ([]byte, error) {
+	if e == nil {
+		return nil, errors.New("schema: expected top-level JSON object")
+	}
+
+	var validatedUpdates map[string]json.RawMessage
+	extraCap := 0
+	if len(updates) > 0 {
+		validatedUpdates = make(map[string]json.RawMessage, len(updates))
+		for k, v := range updates {
+			tv := bytes.TrimSpace(v)
+			if len(tv) == 0 || !json.Valid(tv) {
+				return nil, fmt.Errorf("schema: invalid JSON for top-level field %q", k)
+			}
+			validatedUpdates[k] = tv
+			extraCap += len(k) + len(tv) + 4
+		}
+	}
+
+	var removeSet map[string]struct{}
+	if len(removals) > 0 {
+		removeSet = make(map[string]struct{}, len(removals))
+		for _, r := range removals {
+			removeSet[r] = struct{}{}
+		}
+	}
+
+	if len(validatedUpdates) == 0 && len(removeSet) == 0 {
+		return bytes.Clone(e.raw), nil
+	}
+
+	capHint := len(e.raw) + extraCap + 16
+	out := make([]byte, 0, capHint)
+	out = append(out, '{')
+	wrote := false
+	var err error
+
+	for _, f := range e.fields {
+		if newVal, hasUpdate := validatedUpdates[f.Key]; hasUpdate {
+			if wrote {
+				out = append(out, ',')
+			}
+			wrote = true
+			out, err = jsontext.AppendQuote(out, f.Key)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, ':')
+			out = append(out, newVal...)
+			continue
+		}
+		if _, removed := removeSet[f.Key]; removed {
+			continue
+		}
+		if wrote {
+			out = append(out, ',')
+		}
+		wrote = true
+		out, err = jsontext.AppendQuote(out, f.Key)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ':')
+		out = append(out, f.Raw...)
+	}
+
+	if len(validatedUpdates) > 0 {
+		var newKeys []string
+		for k := range validatedUpdates {
+			if _, ok := e.index[k]; !ok {
+				newKeys = append(newKeys, k)
+			}
+		}
+		slices.Sort(newKeys)
+		for _, k := range newKeys {
+			if wrote {
+				out = append(out, ',')
+			}
+			wrote = true
+			out, err = jsontext.AppendQuote(out, k)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, ':')
+			out = append(out, validatedUpdates[k]...)
+		}
+	}
+
+	out = append(out, '}')
+	return out, nil
+}
+
 const (
 	maxJSONScanDepth       = 10000
 	smallEnvelopeThreshold = 16
@@ -1108,9 +1314,7 @@ func SpliceTopLevelFields(raw []byte, updates map[string]json.RawMessage, remova
 		parsed.SetRaw(k, v)
 	}
 
-	if !parsed.Dirty() {
-		return bytes.Clone(raw), nil
-	}
+	parsed.dirty = true
 	return parsed.Bytes()
 }
 
