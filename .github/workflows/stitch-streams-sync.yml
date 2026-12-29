@@ -1,0 +1,105 @@
+name: Stitch SDK Data Streams Sync
+
+on:
+  schedule:
+    - cron: "37 4 * * *"
+  workflow_dispatch:
+    inputs:
+      stream:
+        description: "Data stream(s) to sync"
+        type: choice
+        options:
+          - all
+          - protocol-drift-conformance
+          - security-lint-invariants
+          - benchmarks-test-coverage
+          - release-docs-oss-health
+        default: all
+      dry_run:
+        description: "Validate schema and preview payload without updating Stitch Loop"
+        type: boolean
+        default: false
+      benchtime:
+        description: "Benchmark duration passed to go test -benchtime"
+        type: string
+        default: "50ms"
+
+permissions:
+  contents: read
+  actions: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: stitch-sdk-streams-sync
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: Collect SDK Data Streams and Sync Stitch Loop Contexts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install pinned golangci-lint v2, govulncheck, and gorelease
+        run: |
+          set -euo pipefail
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          go install golang.org/x/exp/cmd/gorelease@v0.0.0-20261221221335-b60be12c2001
+
+      - name: Install Stitch CLI and enable Loop
+        run: |
+          npm install -g @google/stitch
+          stitch --version
+          stitch enable loop
+
+      - name: Collect SDK data streams and sync rolling Stitch Loop contexts
+        env:
+          STITCH_API_KEY: ${{ secrets.STITCH_API_KEY }}
+          STITCH_BASE_URL: https://stitch.googleapis.com/v2alpha
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STREAM: ${{ inputs.stream || 'all' }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          BENCHTIME: ${{ inputs.benchtime || '50ms' }}
+        run: |
+          set -euo pipefail
+          flags=(
+            --stream "$STREAM"
+            --benchtime "$BENCHTIME"
+            --out-dir /tmp/stitch-streams
+          )
+          if [ "$DRY_RUN" = "true" ]; then
+            flags+=(--dry-run)
+            if [ -z "${STITCH_API_KEY:-}" ]; then
+              echo "STITCH_API_KEY not set; running offline dry-run with --skip-remote-lookup."
+              flags+=(--skip-remote-lookup)
+            fi
+          elif [ -z "${STITCH_API_KEY:-}" ]; then
+            echo "ERROR: STITCH_API_KEY repository secret is not configured. Add it under Settings > Secrets and variables > Actions." >&2
+            exit 1
+          fi
+          ./scripts/sync-stitch-sdk-streams.sh "${flags[@]}"
+
+      - name: Write stream summary to step summary
+        if: always()
+        run: |
+          if [ -f /tmp/stitch-streams/summary.md ]; then
+            cat /tmp/stitch-streams/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No Stitch SDK data-stream summary report was produced." >> "$GITHUB_STEP_SUMMARY"
+          fi

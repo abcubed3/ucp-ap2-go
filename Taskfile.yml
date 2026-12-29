@@ -196,7 +196,7 @@ tasks:
     cmds:
       - go run ./tools/cmd/repo release publish --github-release --target "{{.TARGET}}"{{if eq .AUTO "true"}} --auto{{end}}{{if eq .PR_MODE "true"}} --pr-mode{{end}}{{if eq .RESUME "true"}} --resume{{end}}{{if eq .DRAFT "true"}} --draft{{end}}{{if eq .PRERELEASE "true"}} --prerelease{{end}}{{if eq .SKIP_PREFLIGHT "true"}} --skip-preflight{{end}}{{if eq .SKIP_SMOKE "true"}} --skip-smoke{{end}} {{.VERSION}}
 
-  # --- Sites / Stitch Loop ---
+  # --- Stitch Loop Data Streams ---
 
   stitch:sites-a11y:dry-run:
     desc: Audit sites/ap2 and sites/ucp and preview Stitch Loop context sync
@@ -217,3 +217,42 @@ tasks:
       WORKSPACE: '{{.WORKSPACE | default ""}}'
     cmds:
       - ./scripts/sync-stitch-sites-a11y.sh{{if eq .DRY_RUN "true"}} --dry-run{{end}}{{if .JSON_OUT}} --json-out "{{.JSON_OUT}}"{{end}}{{if .MARKDOWN_OUT}} --markdown-out "{{.MARKDOWN_OUT}}"{{end}}{{if .WORKSPACE}} --workspace "{{.WORKSPACE}}"{{end}}
+
+  stitch:streams:dry-run:
+    desc: 'Collect SDK data streams and preview Stitch Loop sync (STREAM=all|..., BENCHTIME=50ms)'
+    vars:
+      STREAM: '{{.STREAM | default "all"}}'
+      BENCHTIME: '{{.BENCHTIME | default "50ms"}}'
+      OUT_DIR: '{{.OUT_DIR | default ""}}'
+      WORKSPACE: '{{.WORKSPACE | default ""}}'
+      SKIP_REMOTE_LOOKUP: '{{.SKIP_REMOTE_LOOKUP | default "false"}}'
+    cmds:
+      - ./scripts/sync-stitch-sdk-streams.sh --dry-run --stream "{{.STREAM}}" --benchtime "{{.BENCHTIME}}"{{if .OUT_DIR}} --out-dir "{{.OUT_DIR}}"{{end}}{{if .WORKSPACE}} --workspace "{{.WORKSPACE}}"{{end}}{{if eq .SKIP_REMOTE_LOOKUP "true"}} --skip-remote-lookup{{end}}
+
+  stitch:streams:sync:
+    desc: 'Collect SDK data streams and refresh rolling Stitch Loop contexts (STREAM=all|..., BENCHTIME=50ms)'
+    vars:
+      STREAM: '{{.STREAM | default "all"}}'
+      DRY_RUN: '{{.DRY_RUN | default "false"}}'
+      BENCHTIME: '{{.BENCHTIME | default "50ms"}}'
+      OUT_DIR: '{{.OUT_DIR | default ""}}'
+      WORKSPACE: '{{.WORKSPACE | default ""}}'
+    cmds:
+      - ./scripts/sync-stitch-sdk-streams.sh --stream "{{.STREAM}}" --benchtime "{{.BENCHTIME}}"{{if eq .DRY_RUN "true"}} --dry-run{{end}}{{if .OUT_DIR}} --out-dir "{{.OUT_DIR}}"{{end}}{{if .WORKSPACE}} --workspace "{{.WORKSPACE}}"{{end}}
+
+  stitch:sync:all:
+    desc: Refresh sites accessibility audit and all SDK data streams in Stitch Loop
+    vars:
+      DRY_RUN: '{{.DRY_RUN | default "false"}}'
+      BENCHTIME: '{{.BENCHTIME | default "50ms"}}'
+      WORKSPACE: '{{.WORKSPACE | default ""}}'
+    cmds:
+      - task: stitch:sites-a11y:sync
+        vars:
+          DRY_RUN: '{{.DRY_RUN}}'
+          WORKSPACE: '{{.WORKSPACE}}'
+      - task: stitch:streams:sync
+        vars:
+          DRY_RUN: '{{.DRY_RUN}}'
+          BENCHTIME: '{{.BENCHTIME}}'
+          WORKSPACE: '{{.WORKSPACE}}'
