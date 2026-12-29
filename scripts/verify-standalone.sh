@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/verify-standalone.sh [--write-proxy-dir <dir>] [--version <semver>] [--check-docs]
+Usage: ./scripts/verify-standalone.sh [--write-proxy-dir <dir>] [--version <semver>] [--target all|ap2|ucp] [--check-docs]
 
 Verifies standalone (GOWORK=off) module isolation, dependency hygiene, docs and
 GoDoc drift guards, builds, and tests for ./ap2, ./ucp, ./otel/ap2, ./otel/ucp,
@@ -16,6 +16,8 @@ Options:
   --version <semver>       Module version to publish into the local proxy
                            archive (defaults to ./VERSION, pinned ucp/go.mod
                            ap2 version, or v0.1.0).
+  --target <all|ap2|ucp>   Module family to check during version alignment
+                           (default: all).
   --check-docs             Run only README/examples version sync, GoDoc
                            Example* coverage, and doc.go link checks, then exit.
   -h, --help               Show this help message.
@@ -24,6 +26,7 @@ EOF
 
 WRITE_PROXY_DIR=""
 CHECK_DOCS_ONLY=0
+TARGET="all"
 VERSION="${STANDALONE_VERSION:-}"
 
 while [ "$#" -gt 0 ]; do
@@ -60,6 +63,18 @@ while [ "$#" -gt 0 ]; do
       fi
       shift
       ;;
+    --target)
+      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "ERROR: --target requires one of: all, ap2, ucp" >&2
+        exit 2
+      fi
+      TARGET="$2"
+      shift 2
+      ;;
+    --target=*)
+      TARGET="${1#*=}"
+      shift
+      ;;
     --check-docs)
       CHECK_DOCS_ONLY=1
       shift
@@ -76,8 +91,69 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+case "$TARGET" in
+  all|ap2|ucp) ;;
+  *)
+    echo "ERROR: invalid --target '$TARGET' (expected all, ap2, or ucp)" >&2
+    exit 2
+    ;;
+esac
+
 ROOT_DIR="$(jj --no-pager root 2>/dev/null || git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
 cd "$ROOT_DIR"
+
+USE_JJ=0
+if command -v jj >/dev/null 2>&1 && [ -d "${ROOT_DIR}/.jj" ]; then
+  USE_JJ=1
+fi
+
+sort_tags_desc() {
+  awk '
+    NF {
+      tag = $0
+      ver = tag
+      sub(/^.*\//, "", ver)
+      sub(/^v/, "", ver)
+      pre = ""
+      if (index(ver, "-") > 0) {
+        pre = substr(ver, index(ver, "-") + 1)
+        ver = substr(ver, 1, index(ver, "-") - 1)
+        is_final = 0
+      } else {
+        is_final = 1
+      }
+      split(ver, p, ".")
+      printf "%010d.%010d.%010d.%d.%s\t%s\n", p[1] + 0, p[2] + 0, p[3] + 0, is_final, pre, tag
+    }
+  ' | LC_ALL=C sort -r | cut -f2-
+}
+
+latest_mod_tag_ver() {
+  local mod="$1"
+  local tag=""
+  if [ "$USE_JJ" -eq 1 ]; then
+    tag="$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "glob:${mod}/v*" 2>/dev/null | sort_tags_desc | head -n 1 || true)"
+  else
+    tag="$(git tag -l "${mod}/v*" | sort_tags_desc | head -n 1 || true)"
+  fi
+  if [ -n "$tag" ]; then
+    printf '%s\n' "${tag#${mod}/}"
+  fi
+}
+
+max_semver() {
+  local a="$1"
+  local b="$2"
+  if [ -z "$b" ]; then
+    printf '%s\n' "$a"
+    return 0
+  fi
+  if [ -z "$a" ]; then
+    printf '%s\n' "$b"
+    return 0
+  fi
+  printf '%s\n%s\n' "$a" "$b" | sort_tags_desc | head -n 1
+}
 
 GO_VERSION="$(awk '/^go[[:space:]]+/ { print $2; exit }' go.work 2>/dev/null || true)"
 GO_VERSION="${GO_VERSION:-1.27}"
@@ -94,9 +170,21 @@ if [ -z "$VERSION" ] && [ -f ucp/go.mod ]; then
 fi
 VERSION="${VERSION:-v0.1.0}"
 
+AP2_VER="$VERSION"
+UCP_VER="$VERSION"
+UCP_AP2_VER="$VERSION"
+if [ "$TARGET" = "all" ]; then
+  AP2_VER="$(max_semver "$VERSION" "$(latest_mod_tag_ver ap2)")"
+  UCP_VER="$(max_semver "$VERSION" "$(latest_mod_tag_ver ucp)")"
+  if [ "$AP2_VER" != "$UCP_VER" ] && [ -f ucp/go.mod ]; then
+    UCP_AP2_VER="$(awk '$0 !~ /=>/ && $1 == "ap2.abcubed3.dev" { print $2; exit }' ucp/go.mod)"
+    UCP_AP2_VER="${UCP_AP2_VER:-$AP2_VER}"
+  fi
+fi
+
 PROXY_VERSIONS="$(
   {
-    printf '%s\n' "$VERSION"
+    printf '%s\n' "$VERSION" "$AP2_VER" "$UCP_VER"
     awk '$1 == "ap2.abcubed3.dev" || $1 == "ucp.abcubed3.dev" { print $2 }' ucp/go.mod otel/ap2/go.mod otel/ucp/go.mod connect/go.mod 2>/dev/null || true
   } | awk 'NF && !seen[$0]++' | paste -sd, -
 )"
@@ -556,52 +644,78 @@ assert_module_hygiene() {
 }
 
 assert_readme_and_examples_versions() {
-  echo "=== Checking README and examples/go.mod version alignment (${VERSION}) ==="
-  local ver_no_v="${VERSION#v}"
+  echo "=== Checking README and examples/go.mod version alignment (target=${TARGET}, version=${VERSION}, ap2=${AP2_VER}, ucp=${UCP_VER}) ==="
+  local ap2_no_v="${AP2_VER#v}"
+  local ucp_no_v="${UCP_VER#v}"
   local fail=0
 
   check_contains() {
     local file="$1"
     local expected="$2"
+    local exp_ver="$3"
     if ! grep -Fq -- "$expected" "$file"; then
-      echo "ERROR: ${file} must contain '${expected}' (matching VERSION=${VERSION})" >&2
+      echo "ERROR: ${file} must contain '${expected}' (expected ${exp_ver})" >&2
       fail=1
     fi
   }
 
-  check_contains "README.md" "go get ap2.abcubed3.dev@${VERSION}"
-  check_contains "README.md" "go get ap2.abcubed3.dev/otel@${VERSION}"
-  check_contains "README.md" "go get ucp.abcubed3.dev@${VERSION}"
-  check_contains "README.md" "go get ucp.abcubed3.dev/otel@${VERSION}"
-  check_contains "README.md" "go get ucp.abcubed3.dev/connect@${VERSION}"
-  check_contains "ap2/README.md" "go get ap2.abcubed3.dev@${VERSION}"
-  check_contains "ucp/README.md" "go get ucp.abcubed3.dev@${VERSION}"
-  check_contains "ucp/README.md" "ap2.abcubed3.dev ${VERSION}"
-  check_contains "otel/ap2/README.md" "go get ap2.abcubed3.dev/otel@${VERSION}"
-  check_contains "otel/ap2/README.md" "ap2otel.WithInstrumentationVersion(\"${ver_no_v}\")"
-  check_contains "otel/ucp/README.md" "go get ucp.abcubed3.dev/otel@${VERSION}"
-  check_contains "otel/ucp/README.md" "ucpotel.WithInstrumentationVersion(\"${ver_no_v}\")"
-  check_contains "connect/README.md" "go get ucp.abcubed3.dev/connect@${VERSION}"
-
-  for pkg in ap2.abcubed3.dev ap2.abcubed3.dev/otel ucp.abcubed3.dev ucp.abcubed3.dev/otel ucp.abcubed3.dev/connect; do
-    if ! awk -v pkg="$pkg" -v ver="$VERSION" '
+  check_example_req() {
+    local pkg="$1"
+    local ver="$2"
+    if ! awk -v pkg="$pkg" -v ver="$ver" '
       $0 !~ /=>/ && $1 == pkg && $2 == ver { found = 1 }
       END { exit(found ? 0 : 1) }
     ' examples/go.mod; then
-      echo "ERROR: examples/go.mod must require ${pkg} ${VERSION}" >&2
+      echo "ERROR: examples/go.mod must require ${pkg} ${ver}" >&2
       fail=1
     fi
-  done
+  }
 
-  for readme in README.md ap2/README.md ucp/README.md otel/ap2/README.md otel/ucp/README.md connect/README.md; do
-    local mismatched
-    mismatched="$(grep -Eo '(ap2\.abcubed3\.dev(/otel)?|ucp\.abcubed3\.dev(/(otel|connect))?)@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' "$readme" | grep -Fv "@${VERSION}" || true)"
-    if [ -n "$mismatched" ]; then
-      echo "ERROR: ${readme} contains mismatched module version tag(s) (expected ${VERSION}):" >&2
-      echo "$mismatched" >&2
-      fail=1
+  if [ "$TARGET" = "all" ] || [ "$TARGET" = "ap2" ]; then
+    check_contains "README.md" "go get ap2.abcubed3.dev@${AP2_VER}" "$AP2_VER"
+    check_contains "README.md" "go get ap2.abcubed3.dev/otel@${AP2_VER}" "$AP2_VER"
+    check_contains "ap2/README.md" "go get ap2.abcubed3.dev@${AP2_VER}" "$AP2_VER"
+    check_contains "otel/ap2/README.md" "go get ap2.abcubed3.dev/otel@${AP2_VER}" "$AP2_VER"
+    check_contains "otel/ap2/README.md" "ap2otel.WithInstrumentationVersion(\"${ap2_no_v}\")" "$AP2_VER"
+    check_example_req "ap2.abcubed3.dev" "$AP2_VER"
+    check_example_req "ap2.abcubed3.dev/otel" "$AP2_VER"
+
+    for readme in README.md ap2/README.md otel/ap2/README.md; do
+      local mismatched_ap2
+      mismatched_ap2="$(grep -Eo 'ap2\.abcubed3\.dev(/otel)?@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' "$readme" | grep -Fv "@${AP2_VER}" || true)"
+      if [ -n "$mismatched_ap2" ]; then
+        echo "ERROR: ${readme} contains mismatched AP2 module version tag(s) (expected ${AP2_VER}):" >&2
+        echo "$mismatched_ap2" >&2
+        fail=1
+      fi
+    done
+  fi
+
+  if [ "$TARGET" = "all" ] || [ "$TARGET" = "ucp" ]; then
+    check_contains "README.md" "go get ucp.abcubed3.dev@${UCP_VER}" "$UCP_VER"
+    check_contains "README.md" "go get ucp.abcubed3.dev/otel@${UCP_VER}" "$UCP_VER"
+    check_contains "README.md" "go get ucp.abcubed3.dev/connect@${UCP_VER}" "$UCP_VER"
+    check_contains "ucp/README.md" "go get ucp.abcubed3.dev@${UCP_VER}" "$UCP_VER"
+    if [ "$TARGET" = "all" ]; then
+      check_contains "ucp/README.md" "ap2.abcubed3.dev ${UCP_AP2_VER}" "$UCP_AP2_VER"
     fi
-  done
+    check_contains "otel/ucp/README.md" "go get ucp.abcubed3.dev/otel@${UCP_VER}" "$UCP_VER"
+    check_contains "otel/ucp/README.md" "ucpotel.WithInstrumentationVersion(\"${ucp_no_v}\")" "$UCP_VER"
+    check_contains "connect/README.md" "go get ucp.abcubed3.dev/connect@${UCP_VER}" "$UCP_VER"
+    check_example_req "ucp.abcubed3.dev" "$UCP_VER"
+    check_example_req "ucp.abcubed3.dev/otel" "$UCP_VER"
+    check_example_req "ucp.abcubed3.dev/connect" "$UCP_VER"
+
+    for readme in README.md ucp/README.md otel/ucp/README.md connect/README.md; do
+      local mismatched_ucp
+      mismatched_ucp="$(grep -Eo 'ucp\.abcubed3\.dev(/(otel|connect))?@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' "$readme" | grep -Fv "@${UCP_VER}" || true)"
+      if [ -n "$mismatched_ucp" ]; then
+        echo "ERROR: ${readme} contains mismatched UCP module version tag(s) (expected ${UCP_VER}):" >&2
+        echo "$mismatched_ucp" >&2
+        fail=1
+      fi
+    done
+  fi
 
   if [ "$fail" -ne 0 ]; then
     exit 1

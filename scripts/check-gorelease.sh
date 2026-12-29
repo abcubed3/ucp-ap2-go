@@ -33,11 +33,18 @@ tag_module_path() {
 
 usage() {
   cat <<EOF
-Usage: ./scripts/check-gorelease.sh [v0.x.y]
+Usage: ./scripts/check-gorelease.sh [--target all|ap2|ucp] [v0.x.y]
 
-Runs gorelease API compatibility checks across ./ap2, ./ucp, ./otel/ap2,
-./otel/ucp, and ./connect using an ephemeral local GOPROXY archive for
-unreleased inter-module dependencies.
+Runs gorelease API compatibility checks across the selected module family:
+  - all (default): ./ap2, ./ucp, ./otel/ap2, ./otel/ucp, ./connect
+  - ap2:           ./ap2, ./otel/ap2
+  - ucp:           ./ucp, ./otel/ucp, ./connect
+
+Uses an ephemeral local GOPROXY archive for unreleased inter-module dependencies.
+
+Options:
+  --target <all|ap2|ucp>  Module family to check (default: all)
+  -h, --help              Show this help message
 
 Fails if:
   - gorelease reports errors for the target VERSION
@@ -47,12 +54,48 @@ Fails if:
 EOF
 }
 
-if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-  usage
-  exit 0
-fi
+TARGET="all"
+POSITIONAL=()
 
-if [ "$#" -gt 1 ]; then
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --target)
+      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "ERROR: --target requires one of: all, ap2, ucp" >&2
+        exit 2
+      fi
+      TARGET="$2"
+      shift 2
+      ;;
+    --target=*)
+      TARGET="${1#*=}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      echo "ERROR: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      POSITIONAL+=("$1")
+      shift
+      ;;
+  esac
+done
+
+case "$TARGET" in
+  all|ap2|ucp) ;;
+  *)
+    echo "ERROR: invalid --target '$TARGET' (expected all, ap2, or ucp)" >&2
+    exit 2
+    ;;
+esac
+
+if [ "${#POSITIONAL[@]}" -gt 1 ]; then
   usage >&2
   exit 2
 fi
@@ -65,7 +108,7 @@ if command -v jj >/dev/null 2>&1 && [ -d "${ROOT_DIR}/.jj" ]; then
   USE_JJ=1
 fi
 
-VERSION="${1:-}"
+VERSION="${POSITIONAL[0]:-}"
 if [ -z "$VERSION" ] && [ -f VERSION ]; then
   VERSION="$(tr -d '[:space:]' < VERSION)"
 fi
@@ -174,10 +217,25 @@ list_mod_tags_desc() {
   fi
 }
 
-echo "=== Running gorelease API compatibility checks (${VERSION}) ==="
+case "$TARGET" in
+  all) TARGET_MODULES="ap2 ucp otel/ap2 otel/ucp connect" ;;
+  ap2) TARGET_MODULES="ap2 otel/ap2" ;;
+  ucp) TARGET_MODULES="ucp otel/ucp connect" ;;
+esac
+
+AP2_DEP_VER="$VERSION"
+if [ "$TARGET" = "ucp" ]; then
+  AP2_DEP_VER="$(awk '$0 !~ /=>/ && $1 == "ap2.abcubed3.dev" { print $2; exit }' ucp/go.mod)"
+  if [ -z "$AP2_DEP_VER" ]; then
+    echo "ERROR: could not determine pinned ap2.abcubed3.dev version from ucp/go.mod" >&2
+    exit 1
+  fi
+fi
+
+echo "=== Running gorelease API compatibility checks (target=${TARGET}, version=${VERSION}, ap2_dep=${AP2_DEP_VER}) ==="
 fail=0
 
-for mod in ap2 ucp otel/ap2 otel/ucp connect; do
+for mod in $TARGET_MODULES; do
   latest_tag="$(list_mod_tags_desc "$mod" | head -n 1 || true)"
   prev_tag="$(list_mod_tags_desc "$mod" | grep -Fxv "${mod}/${VERSION}" | head -n 1 || true)"
 
@@ -199,7 +257,14 @@ for mod in ap2 ucp otel/ap2 otel/ucp connect; do
     fi
   fi
   mod_unreleased_proxy="$BASE_PROXY_FALLBACK"
-  if [ "$mod" = "ucp" ] || [ "$mod" = "otel/ap2" ]; then
+  if [ "$TARGET" = "ucp" ]; then
+    if [ "$mod" = "otel/ucp" ] || [ "$mod" = "connect" ]; then
+      mod_proxy_dir="$TMP_DIR/proxy-${mod_slug}"
+      mkdir -p "$mod_proxy_dir"
+      cp -R "$PRE_PROXY_DIR/${UCP_MODULE}" "$mod_proxy_dir/${UCP_MODULE}"
+      mod_unreleased_proxy="file://${mod_proxy_dir},${BASE_PROXY_FALLBACK}"
+    fi
+  elif [ "$mod" = "ucp" ] || [ "$mod" = "otel/ap2" ]; then
     mod_proxy_dir="$TMP_DIR/proxy-${mod_slug}"
     mkdir -p "$mod_proxy_dir"
     cp -R "$PRE_PROXY_DIR/${AP2_MODULE}" "$mod_proxy_dir/${AP2_MODULE}"
@@ -216,20 +281,22 @@ for mod in ap2 ucp otel/ap2 otel/ucp connect; do
     tidy_proxy="$PUBLISHED_PROXY_CHAIN"
   fi
 
-  # Point inter-module requirements in the scratch copy to $VERSION so ucp,
-  # otel/ap2, otel/ucp, and connect compile against the target working-tree APIs
-  # without shadowing published base versions or polluting the global GOMODCACHE.
+  # Point inter-module requirements in the scratch copy to $AP2_DEP_VER / $VERSION
+  # so ucp, otel/ap2, otel/ucp, and connect compile against the target working-tree
+  # APIs without shadowing published base versions or polluting the global GOMODCACHE.
   (
     cd "$scratch_mod"
     if [ "$mod" = "ucp" ] || [ "$mod" = "otel/ap2" ]; then
-      GOWORK=off "$GO_BIN" mod edit -require="${AP2_MODULE}@${VERSION}"
-      GOWORK=off GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" GOSUMDB=off \
-        GOMODCACHE="$ISOLATED_GOMODCACHE" GOFLAGS="-modcacherw" \
-        GOPROXY="$tidy_proxy" \
-        "$GO_BIN" mod tidy
+      if [ "$TARGET" != "ucp" ]; then
+        GOWORK=off "$GO_BIN" mod edit -require="${AP2_MODULE}@${AP2_DEP_VER}"
+        GOWORK=off GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" GOSUMDB=off \
+          GOMODCACHE="$ISOLATED_GOMODCACHE" GOFLAGS="-modcacherw" \
+          GOPROXY="$tidy_proxy" \
+          "$GO_BIN" mod tidy
+      fi
     elif [ "$mod" = "otel/ucp" ] || [ "$mod" = "connect" ]; then
       GOWORK=off "$GO_BIN" mod edit \
-        -require="${AP2_MODULE}@${VERSION}" \
+        -require="${AP2_MODULE}@${AP2_DEP_VER}" \
         -require="${UCP_MODULE}@${VERSION}"
       GOWORK=off GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" GOSUMDB=off \
         GOMODCACHE="$ISOLATED_GOMODCACHE" GOFLAGS="-modcacherw" \

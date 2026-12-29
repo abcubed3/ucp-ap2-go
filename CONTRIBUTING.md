@@ -130,26 +130,30 @@ When updating schemas or conformance vectors:
 
 ## Versioning, Tagging & Releasing (`Taskfile.yml`)
 
-`./VERSION` supplies the default version for [Taskfile.yml](Taskfile.yml), [scripts/verify-standalone.sh](scripts/verify-standalone.sh), [scripts/release.sh](scripts/release.sh), and [.github/workflows/release.yml](.github/workflows/release.yml). Any `task` command can override it inline with `VERSION=v0.x.y`.
+`./VERSION` supplies the default version for [Taskfile.yml](Taskfile.yml), [scripts/verify-standalone.sh](scripts/verify-standalone.sh), [scripts/release.sh](scripts/release.sh), and [.github/workflows/release.yml](.github/workflows/release.yml). Any `task` command can override it inline with `VERSION=v0.x.y`. All release commands support `TARGET=all|ap2|ucp` (default `all`).
 
 | Task | Purpose |
 | --- | --- |
 | `task version:show` | Show `./VERSION`, latest [CHANGELOG.md](CHANGELOG.md) entry, and latest tags |
 | `task version:bump` | Bump semver in `./VERSION` (`BUMP=patch\|minor\|major`, `DRY_RUN=true`) |
-| `task version:set VERSION=v0.x.y` | Write an explicit semver to `./VERSION` |
-| `task changelog:add [DRY_RUN=true]` | Generate and prepend a [CHANGELOG.md](CHANGELOG.md) section from git commits |
-| `task release:prepare [BUMP=patch\|minor\|major] [COMMIT=true]` | Bump `./VERSION`, update [CHANGELOG.md](CHANGELOG.md), run `release:verify`, and optionally commit |
-| `task tag:list` | List existing git tags across `root`, `ap2`, `ucp`, and `otel` |
-| `task tag:add [MOD=root\|ap2\|ucp\|otel\|all] [PUSH=true]` | Create (and optionally push) annotated git tag(s) |
+| `task version:set VERSION=v0.x.y` | Write an explicit semver to `./VERSION` and sync READMEs/examples |
+| `task version:sync [TARGET=all\|ap2\|ucp]` | Sync READMEs and `examples/go.mod` for a module family |
+| `task changelog:add [DRY_RUN=true]` | Generate and prepend a [CHANGELOG.md](CHANGELOG.md) section from `jj` commits |
+| `task release:prepare [TARGET=...] [BUMP=patch\|minor\|major] [COMMIT=true]` | Bump/sync, update [CHANGELOG.md](CHANGELOG.md), verify, and optionally commit |
+| `task tag:list` | List existing tags across `root`, `ap2`, `ucp`, `otel/ap2`, `otel/ucp`, and `connect` |
+| `task tag:add [MOD=root\|ap2\|ucp\|otel/ap2\|otel/ucp\|connect\|all] [PUSH=true]` | Create (and optionally push) tag(s) with `jj` |
 | `task release:verify` | Run schema codegen drift check, `verify-standalone.sh`, and `-race` tests |
-| `task release:publish` | Run two-wave tagging (`ap2` -> `ucp` -> `otel`), proxy smoke test, and `gh` releases |
-| `task release:workflow` | Dispatch [.github/workflows/release.yml](.github/workflows/release.yml) via `gh` |
-| `task release:github` | Create GitHub Releases from [CHANGELOG.md](CHANGELOG.md) for existing remote tags |
+| `task release:publish [TARGET=...] [PR_MODE=true] [RESUME=true]` | Run 3-wave grouped release, proxy smoke test, and 1 umbrella GitHub Release |
+| `task release:workflow [TARGET=...] [MODE=direct\|pr-gated\|prepare-pr] [RESUME=true]` | Dispatch [.github/workflows/release.yml](.github/workflows/release.yml) via `gh` |
+| `task release:github [TARGET=...]` | Create 1 umbrella GitHub Release from [CHANGELOG.md](CHANGELOG.md) for existing remote tags |
 
 ### Release Order & Retractions
 
-1. **Two-wave tag order:** Publish `ap2/v0.x.y` first and wait for `proxy.golang.org` indexing, then tag `ucp/v0.x.y` (pinning `ap2`), wait for indexing, and tag `otel/v0.x.y` at the same semver (automated by `task release:publish` or `./scripts/release.sh`).
-2. **Retractions:** **Never delete, overwrite, or force-push a published Go module tag** (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`), because `sum.golang.org` caches immutable checksums. If a published version has a regression, fix it on `main`, add a `retract v0.x.y // reason` directive to the affected `go.mod` file(s), update `CHANGELOG.md`, and release a forward patch version.
+1. **3-wave grouped tag order:** [scripts/release.sh](scripts/release.sh) publishes:
+   * **Wave 1:** `ap2/v0.x.y` -> wait for `proxy.golang.org` indexing.
+   * **Wave 2:** pin `ap2` in `ucp` and `otel/ap2` in **1 commit**, push `main` first, tag `ucp/v0.x.y` and `otel/ap2/v0.x.y` -> wait for indexing.
+   * **Wave 3:** pin `ap2` + `ucp` in `otel/ucp` and `connect` in **1 commit**, push `main` first, tag `otel/ucp/v0.x.y`, `connect/v0.x.y`, and the umbrella root tag `v0.x.y` (for `target=all`) -> wait for indexing -> create 1 umbrella GitHub Release.
+2. **Retractions:** **Never delete, overwrite, or force-push a published Go module tag** (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/ap2/v0.x.y`, `otel/ucp/v0.x.y`, `connect/v0.x.y`, or legacy `otel/v0.x.y`), because `sum.golang.org` caches immutable checksums. If a published version has a regression, fix it on `main`, add a `retract v0.x.y // reason` directive to the affected `go.mod` file(s), update `CHANGELOG.md`, and release a forward patch version.
 
 ---
 
