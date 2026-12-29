@@ -293,3 +293,110 @@ func TestRESTOrderLinkedIdentityOwnership(t *testing.T) {
 		t.Fatalf("UpdateOrder(buyer B) err = %v, want ErrForbidden", err)
 	}
 }
+
+func TestRESTSignedBodylessGETAndBodyPOSTDigestPolicy(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+
+	keyA, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(A): %v", err)
+	}
+	jwkA, _ := signing.ECDSAPublicKeyToJWK("agent-a-k1", &keyA.PublicKey)
+	profA := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogSearchID: {{Version: schema.SpecVersion}},
+				schema.CapabilityCheckoutID:      {{Version: schema.SpecVersion}},
+				schema.CapabilityOrderID:         {{Version: schema.SpecVersion}},
+			},
+		},
+		Keys: []discovery.SigningKey{jwkA},
+	}
+
+	srv, err := ucpcheck.NewServer(
+		ucpcheck.WithBaseURL("https://merchant.example"),
+		ucpcheck.WithClock(func() time.Time { return now }),
+		ucpcheck.WithRequireSignatures(true),
+		ucpcheck.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+			return profA, nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("ucpcheck.NewServer: %v", err)
+	}
+
+	ts := httptest.NewTestServer(t, srv)
+	clientA, err := rest.NewClient(
+		"https://merchant.example/ucp",
+		rest.WithHTTPClient(ts.Client()),
+		rest.WithAgentProfileURL("https://agent-a.example/.well-known/ucp"),
+		rest.WithSigningKey("agent-a-k1", keyA),
+		rest.WithClock(func() time.Time { return now }),
+	)
+	if err != nil {
+		t.Fatalf("rest.NewClient: %v", err)
+	}
+	chk, err := clientA.CreateCheckout(ctx, &schema.CreateCheckoutRequest{
+		Currency:  "USD",
+		LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 1}},
+	})
+	if err != nil {
+		t.Fatalf("CreateCheckout: %v", err)
+	}
+	comp, err := clientA.CompleteCheckout(ctx, chk.ID, &schema.CompleteCheckoutRequest{})
+	if err != nil || comp.Order == nil {
+		t.Fatalf("CompleteCheckout = (%+v, %v)", comp, err)
+	}
+
+	// Bodyless GET /orders/{id} signed without Content-Digest must succeed (200).
+	getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://merchant.example/ucp/orders/"+comp.Order.ID, nil)
+	if err != nil {
+		t.Fatalf("NewRequest(GET): %v", err)
+	}
+	getReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+	if err := signing.SignRequest(getReq, signing.SignOptions{
+		KeyID:             "agent-a-k1",
+		PrivateKey:        keyA,
+		Clock:             func() time.Time { return now },
+		CoveredComponents: []string{"@method", "@authority", "@path", "ucp-agent"},
+	}); err != nil {
+		t.Fatalf("SignRequest(GET): %v", err)
+	}
+	getReq.Header.Del("Content-Digest")
+	getResp, err := ts.Client().Do(getReq)
+	if err != nil {
+		t.Fatalf("Do(GET): %v", err)
+	}
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("signed bodyless GET without Content-Digest status = %d, want 200", getResp.StatusCode)
+	}
+
+	// Body-bearing POST /catalog/search signed without Content-Digest must be rejected (401).
+	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://merchant.example/ucp/catalog/search", bytes.NewBufferString(`{"limit":1}`))
+	if err != nil {
+		t.Fatalf("NewRequest(POST): %v", err)
+	}
+	postReq.Header.Set("Content-Type", "application/json")
+	postReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+	if err := signing.SignRequest(postReq, signing.SignOptions{
+		KeyID:             "agent-a-k1",
+		PrivateKey:        keyA,
+		Clock:             func() time.Time { return now },
+		CoveredComponents: []string{"@method", "@authority", "@path", "ucp-agent"},
+	}); err != nil {
+		t.Fatalf("SignRequest(POST): %v", err)
+	}
+	postReq.Header.Del("Content-Digest")
+	postResp, err := ts.Client().Do(postReq)
+	if err != nil {
+		t.Fatalf("Do(POST): %v", err)
+	}
+	_ = postResp.Body.Close()
+	if postResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("signed POST without Content-Digest status = %d, want 401", postResp.StatusCode)
+	}
+}

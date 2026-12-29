@@ -265,8 +265,9 @@ func (s *restServer) verifyRequest(r *http.Request) ([]byte, bool, context.Conte
 	if !s.requireSignatures && s.verifyOpts == nil {
 		return nil, false, ctx, nil
 	}
+	requireDigest := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodDelete
 	opts := signing.VerifyOptions{
-		RequireContentDigest: true,
+		RequireContentDigest: requireDigest,
 		MaxBodyBytes:         s.maxBodyBytes,
 		Clock:                s.wrapper.Clock(),
 	}
@@ -277,6 +278,9 @@ func (s *restServer) verifyRequest(r *http.Request) ([]byte, bool, context.Conte
 		}
 		if opts.Clock == nil {
 			opts.Clock = s.wrapper.Clock()
+		}
+		if !requireDigest && r.ContentLength <= 0 && r.Header.Get("Content-Digest") == "" {
+			opts.RequireContentDigest = false
 		}
 	}
 	var (

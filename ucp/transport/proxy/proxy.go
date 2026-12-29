@@ -541,7 +541,7 @@ func NewRESTProxyHandler(upstreamURL string, opts ...Option) (http.Handler, erro
 			verifyRes, _, nextCtx, verifiedBody, err := verifyInboundRequest(
 				r,
 				resolved.cfg.MaxBodyBytes,
-				true,
+				r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodDelete,
 				resolved.cfg.VerifyOptions,
 				resolved.wrapper,
 				transport.TransportREST,
