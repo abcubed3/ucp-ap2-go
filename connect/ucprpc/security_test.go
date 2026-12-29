@@ -2,7 +2,9 @@ package ucprpc_test
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -13,9 +15,12 @@ import (
 
 	"connectrpc.com/connect"
 
+	ucpconnect "ucp.abcubed3.dev/connect"
 	"ucp.abcubed3.dev/connect/gen/ucprpcv1"
 	"ucp.abcubed3.dev/connect/ucprpc"
 	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
 	"ucp.abcubed3.dev/transport"
 )
 
@@ -135,5 +140,62 @@ func TestSecurityHardening(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "alice@example.com") {
 		t.Fatalf("expected PII email redacted, got %q", err.Error())
+	}
+}
+
+func TestVerifyResponsesFailClosed(t *testing.T) {
+	t.Parallel()
+
+	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	verifyOpts := signing.VerifyOptions{
+		PublicKey: &srvKey.PublicKey,
+	}
+
+	// ProtocolGRPC must be rejected with ErrInvalidRequest.
+	if _, err := ucprpc.NewClient(
+		"https://merchant.example",
+		ucprpc.WithProtocol(ucpconnect.ProtocolGRPC),
+		ucprpc.WithVerifyResponses(verifyOpts),
+	); !errors.Is(err, transport.ErrInvalidRequest) {
+		t.Fatalf("ProtocolGRPC with WithVerifyResponses err = %v, want ErrInvalidRequest", err)
+	}
+
+	// ProtocolGRPCWeb must be rejected with ErrInvalidRequest.
+	if _, err := ucprpc.NewClient(
+		"https://merchant.example",
+		ucprpc.WithProtocol(ucpconnect.ProtocolGRPCWeb),
+		ucprpc.WithVerifyResponses(verifyOpts),
+	); !errors.Is(err, transport.ErrInvalidRequest) {
+		t.Fatalf("ProtocolGRPCWeb with WithVerifyResponses err = %v, want ErrInvalidRequest", err)
+	}
+
+	// WithUseStreaming(true) must be rejected with ErrInvalidRequest.
+	if _, err := ucprpc.NewClient(
+		"https://merchant.example",
+		ucprpc.WithProtocol(ucpconnect.ProtocolConnect),
+		ucprpc.WithUseStreaming(true),
+		ucprpc.WithVerifyResponses(verifyOpts),
+	); !errors.Is(err, transport.ErrInvalidRequest) {
+		t.Fatalf("WithUseStreaming(true) with WithVerifyResponses err = %v, want ErrInvalidRequest", err)
+	}
+
+	// gRPC-only discovery profile must be rejected with ErrInvalidRequest.
+	grpcOnlyProfile, err := transport.BuildMerchantProfile(
+		"https://merchant.example",
+		schema.SpecVersion,
+		transport.Handlers{Checkout: newFakeMerchant()},
+		transport.WithProfileGRPCEndpoint("https://merchant.example/grpc"),
+	)
+	if err != nil {
+		t.Fatalf("BuildMerchantProfile: %v", err)
+	}
+	if _, err := ucprpc.NewClientFromProfile(
+		grpcOnlyProfile,
+		ucprpc.WithVerifyResponses(verifyOpts),
+	); !errors.Is(err, transport.ErrInvalidRequest) {
+		t.Fatalf("NewClientFromProfile gRPC-only with WithVerifyResponses err = %v, want ErrInvalidRequest", err)
 	}
 }

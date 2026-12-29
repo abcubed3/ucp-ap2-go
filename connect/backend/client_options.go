@@ -253,6 +253,10 @@ func newClientRuntime(endpoint string, opts ...ClientOption) (*clientRuntime, er
 		(cfg.protocol == ucpconnect.ProtocolGRPC || cfg.protocol == ucpconnect.ProtocolGRPCWeb) {
 		return nil, fmt.Errorf("%w: RFC 9421 request signing requires ProtocolConnect (not %s)", transport.ErrInvalidRequest, cfg.protocol)
 	}
+	if cfg.verifyResponses != nil &&
+		(cfg.protocol == ucpconnect.ProtocolGRPC || cfg.protocol == ucpconnect.ProtocolGRPCWeb) {
+		return nil, fmt.Errorf("%w: RFC 9421 response verification requires ProtocolConnect (not %s)", transport.ErrInvalidRequest, cfg.protocol)
+	}
 	baseURL, err := validateBackendEndpoint(endpoint, cfg.allowPrivateNetworks, cfg.allowInsecureLoopback)
 	if err != nil {
 		return nil, err

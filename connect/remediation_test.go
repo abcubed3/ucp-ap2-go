@@ -278,3 +278,56 @@ func TestKeyRotationRefreshRetryAndResponseVerification(t *testing.T) {
 		t.Fatalf("DoWithRetry = (%q, %v), attempts=%d", val, err, attempts.Load())
 	}
 }
+
+func TestVerifyResponsesFailsClosedOnUnsupportedMediaTypes(t *testing.T) {
+	t.Parallel()
+
+	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	mediaTypes := []string{
+		"application/grpc",
+		"application/grpc+proto",
+		"application/grpc-web+proto",
+		"application/connect+proto",
+	}
+
+	for _, ct := range mediaTypes {
+		t.Run(ct, func(t *testing.T) {
+			t.Parallel()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", ct)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("payload"))
+			}))
+			defer srv.Close()
+
+			cli := ucpconnect.NewClientHTTPClientWithOptions(&transport.HTTPClientConfig{
+				AllowPrivateNetworks:  true,
+				AllowInsecureLoopback: true,
+			}, ucpconnect.ClientTransportOptions{
+				VerifyResponses: &signing.VerifyOptions{
+					PublicKey: &srvKey.PublicKey,
+				},
+			})
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/rpc", bytes.NewReader([]byte(`{}`)))
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+
+			resp, err := cli.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+				t.Fatalf("expected response verification on %q to fail closed", ct)
+			}
+			if !errors.Is(err, transport.ErrUnauthorized) {
+				t.Fatalf("expected errors.Is(err, transport.ErrUnauthorized) for %q, got %v", ct, err)
+			}
+		})
+	}
+}
