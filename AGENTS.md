@@ -6,14 +6,15 @@ Pure-Go multi-module SDK for the **Universal Commerce Protocol (UCP `2026-08-25`
 
 ## 1. Multi-Module Workspace & Hard Dependency Invariants
 
-The repository uses a single **Go `1.27+`** `go.work` workspace at the repo root with **no root `go.mod`**. Because there is no root `go.mod`, run workspace commands with explicit module package paths from the repo root (e.g., `./ap2/... ./ucp/... ./otel/... ./examples/...`) or `cd` into a module directory.
+The repository uses a single **Go `1.27+`** `go.work` workspace at the repo root with **no root `go.mod`**. Because there is no root `go.mod`, run workspace commands with explicit module package paths from the repo root (e.g., `./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/...`) or `cd` into a module directory.
 
 | Module | Published Tag | Allowed Direct Dependencies | Hard Invariants |
 | --- | --- | --- | --- |
-| `./ap2` | `ap2/v0.x.y` | **None (stdlib-only)** | Zero `require`, zero `replace`; must **never** import `ucp` or `otel` (including tests). |
+| `./ap2` | `ap2/v0.x.y` | **None (stdlib-only)** | Zero `require`, zero `replace`; must **never** import `ucp`, `otel`, or `connect` (including tests). |
 | `./ucp` | `ucp/v0.x.y` | `ap2.abcubed3.dev` and `github.com/modelcontextprotocol/go-sdk` **only** | Zero `replace` directives; no additional direct `require` entries. |
-| `./otel` | `otel/v0.x.y` (lockstep with `ucp`) | `ap2`, `ucp`, and `go.opentelemetry.io/otel` **API packages only** (`otel`, `trace`, `metric`, `propagation`, `attribute`, `codes`) | Zero `replace`; must **never** depend on or import `go.opentelemetry.io/otel/sdk` (including tests — use API spy providers in `otel/` and put real SDK exporter tests in `examples/otel_sdk_test.go`). |
-| `./connect` | `connect/v0.x.y` (lockstep with `ucp`) | `ap2`, `ucp`, `connectrpc.com/connect`, and `google.golang.org/protobuf` | Zero `replace`; must **never** depend on or import `go.opentelemetry.io/otel/sdk`. |
+| `./otel/ap2` | `otel/ap2/v0.x.y` (`ap2.abcubed3.dev/otel`, lockstep with `ap2`) | `ap2.abcubed3.dev` and `go.opentelemetry.io/otel` **API packages only** | Zero `replace`; must **never** depend on or import `ucp.abcubed3.dev`, `github.com/modelcontextprotocol/go-sdk`, or `go.opentelemetry.io/otel/sdk`. |
+| `./otel/ucp` | `otel/ucp/v0.x.y` (`ucp.abcubed3.dev/otel`, lockstep with `ucp`) | `ap2.abcubed3.dev`, `ucp.abcubed3.dev`, and `go.opentelemetry.io/otel` **API packages only** | Zero `replace`; must **never** depend on or import `go.opentelemetry.io/otel/sdk` (put real SDK exporter tests in `examples/otel_sdk_test.go`). |
+| `./connect` | `connect/v0.x.y` (`ucp.abcubed3.dev/connect`, lockstep with `ucp`) | `ap2.abcubed3.dev`, `ucp.abcubed3.dev`, `connectrpc.com/connect`, and `google.golang.org/protobuf` | Zero `replace`; must **never** depend on or import `go.opentelemetry.io/otel/sdk`. |
 | `./examples` | Unpublished / untagged | Workspace modules + `go.opentelemetry.io/otel/sdk` | Only module allowed to contain local `replace` directives or `otel/sdk`. |
 
 ### Sources of Truth
@@ -28,7 +29,8 @@ The repository uses a single **Go `1.27+`** `go.work` workspace at the repo root
 
 - **`ap2/`**: Root (`SpecVersion = "v0.2"`), `spec` (embedded official AP2 v0.2 JSON Schemas + SHA-256 `lock.json` verification), `jcs` (RFC 8785 canonicalization, UTF-16 sorting, duplicate-key rejection, `CanonicalizeExcluding`, `DigestSHA256Base64URLExcluding`), `mandate` (`Open*V2`/`CheckoutMandate`/`PaymentMandate` + v0.1 compatibility structs, `int64` minor-unit `Amount`/`Money`, fluent `New*Builder()`), `vdc` (JWK, JWS & detached JWS, RFC 9901 SD-JWT / `dSD-JWT` chains + `kb+jwt`, `Issue*Mandate`, `DelegateMandate`, `SignCheckoutJWT`, `NewCachedPublicKeySigner`), `verify` (stateless `VerifyDirectContext` / `VerifyAutonomousContext`, `VerifyDispute` 5-step auditor), `receipt` (signed Success & Rejection `CheckoutReceipt` / `PaymentReceipt`), `delegation` (OpenID4VP `com.emvco.dpc` transaction-data verifier & Agent↔Provider delegations), `agent` (`MandateSigner`, escalation & anti-double-spend `MandateStore` leases + Rejection Receipt unlock), `provider` (`CredentialProvider`, `PaymentTokenStore` with optional `CommitAt` clock stamping, payment credentials + receipt binding), `processor` (MPP `Processor` verify & settle + pluggable `SettlementStore` replay guard), `a2a` (A2A v1 `DataPart` mandate/receipt/action envelopes), `telemetry` (`Observer`, `SpanObserver`, `RoleObserver`, `StartRoleOp`, `SlogObserver`, `MultiObserver`).
 - **`ucp/`**: Root (`SpecVersion = "2026-08-25"`), `spec` (embedded `//go:embed` Draft 2020-12 snapshots, SHA-256 lockfile verification, `Registry`), `schema` (generated canonical structs `*_gen.go`, lossless `Extensions`, `ParseTopLevelEnvelope`, `SpliceTopLevelFields`, `VersionCodec`/`CodecRegistry`), `schema/legacy` (`2026-04-08` and `2026-01-11` down-level `VersionCodec` / `RawVersionCodec` adapters), `discovery` (SSRF-hardened `/.well-known/ucp` `Fetcher`, ETag/TTL LRU cache, singleflight, semaphore, negative-cache ring, `VerifyAuthority`, `ScrubURLForTelemetry`), `negotiate` (`IntersectMultiContext` keyed by `CapabilityKey{Name, Version}`, cycle-checked `extends` DAG, AP2 session lock errors), `payment` (completion instrument extraction, payment terms & split validation, auth action discovery, Luhn raw-PAN guard), `signing` (RFC 8941 `UCP-Agent`, RFC 9421 `ecdsa-p256-sha256` request & response signing `SignResponse`/`NewResponseSigningMiddleware`, RFC 9530 `Content-Digest`, mTLS, `ValidateP256Signer`), `transport` (raw-JSON `EnvelopeEngine`, `ServiceWrapper`, capability-split `Handlers`, `AskService`, `OrderService`, `CheckoutWireFinalizer`, `BuildMerchantProfile`, `CheckoutSessionStore`, `IdempotencyStore`, `SanitizeMessage`), `transport/rest`, `transport/mcp` (official `go-sdk` Streamable HTTP + `SessionStore` stateless mode), `transport/a2a` (A2A v1.0 JSON-RPC 2.0 server/client, Agent Cards, `a2a.ucp.*` / AP2 `DataPart` marshaling), `transport/embedded` (Embedded Action Protocol JSON-RPC 2.0 `ActionHostSession` + `ReconcileActionOutcome`), `transport/proxy` (HTTP/MCP/SSE reverse proxy), `identity` (OAuth 2.0 identity linking: RFC 8414 metadata, PKCE S256, `private_key_jwt`, revocation, DCR, Accelerated IdP Chaining), `permalink` (deterministic browser intent permalink URL builder, parser, and GET redirect handler), `catalogfeed` (bulk catalog feed discovery, SSRF-hardened streaming fetcher, SHA-256 verification, gzipped JSONL codecs), `ap2bridge` (`WrapCheckoutService`, `WrapEnvelopeHandler`, `SignCheckout[Raw]`, `VerifyCompletion`, `AttachReceipts[Raw]`, `RedemptionStore`), `webhooks` (RFC 9421 `Sender` & `NewReceiverHandler` + `DeduplicationStore`), `google` (Google UCP merchant integration SDK), `cmd/ucp` (Google UCP merchant CLI), `telemetry` (`Hook`, `SpanHook`, `PropagationHook`, `EventHook`, `PaymentActionHook`), `ucpcheck` (in-memory reference merchant & conformance suite), `internal/cmd/ucpgen`, `internal/schematest`.
-- **`otel/`**: `ap2otel` (`NewObserver` implementing `SpanObserver` + `RoleObserver`), `ucpotel` (`NewHook` implementing `Hook` + `PaymentActionHook`).
+- **`otel/ap2/`**: `ap2.abcubed3.dev/otel` (`package ap2otel`: `NewObserver` implementing `SpanObserver` + `RoleObserver`; standalone AP2 + OpenTelemetry APIs only).
+- **`otel/ucp/`**: `ucp.abcubed3.dev/otel` (`package ucpotel`: `NewHook` implementing `Hook` + `PaymentActionHook`; W3C Trace Context propagation + URL hygiene).
 - **`connect/`**: Root (protocol modes, HTTP/2 & h2c helpers, error mapping, RFC 9421 middleware), `a2agrpc` (A2A v1.0 gRPC/ConnectRPC binding with lossless `DataPart.RawJson` + Struct interop), `ucprpc` (custom 23-method `ucp.rpc.v1.UCPService` binding over `EnvelopeEngine`), `backend` (internal microservice server, raw `EnvelopeHandler`, capability-split `NewHandlers`), `gen/a2av1`, `gen/ucprpcv1`.
 - **`examples/`**: Runnable demos (`ucp-merchant-server`, `ucp-agent-checkout`, `ucp-reverse-proxy`, `ap2-autonomous-flow`), `e2e_test.go`, `e2e_a2a_test.go`, `e2e_connect_test.go`, `otel_sdk_test.go`.
 
@@ -99,12 +101,13 @@ task release:verify
 
 # Or individually:
 (cd ucp && GOWORK=off go generate ./schema/... && test -z "$(jj --no-pager diff --summary -- schema)")
-go test -race ./ap2/... ./ucp/... ./otel/... ./connect/... ./examples/...
+go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/...
 ./scripts/verify-standalone.sh
 
 # 2. Per-module lint (.golangci.yml v2: standard + errorlint, gocritic, revive, gosec) & vuln scan
-for mod in ./ap2 ./ucp ./otel ./connect ./examples; do
-  (cd "$mod" && golangci-lint run -c ../.golangci.yml ./... && govulncheck ./...)
+ROOT="$PWD"
+for mod in ./ap2 ./ucp ./otel/ap2 ./otel/ucp ./connect ./examples; do
+  (cd "$ROOT/$mod" && golangci-lint run -c "$ROOT/.golangci.yml" ./... && govulncheck ./...)
 done
 ```
 
@@ -134,5 +137,5 @@ done
 - **Always use Jujutsu (`jj`) instead of raw `git`** for all version control operations (`status`, `diff`, `log`, `commit`/`describe`/`new`, `bookmark`, `rebase`, `tag`, `git fetch`, `git push`), always passing `--no-pager` (e.g., `jj --no-pager status`, `jj --no-pager diff`, `jj --no-pager git push --bookmark main`). Default to the `main` bookmark (never `master`). In a clone without `.jj/`, do not silently fall back to `git` — ask whether to colocate with `jj git init --colocate`.
 - **Colocated `.jj/` + `.git/` scripts**: `Taskfile.yml` uses `jj --no-pager` directly (including `task release:prepare COMMIT=true`, which commits via `jj --no-pager commit`), and `scripts/release.sh` / helper scripts automatically use `jj --no-pager` in `.jj/` workspaces (falling back to `git` only in non-`jj` CI runners such as GitHub Actions; override in `scripts/release.sh` with `VCS_BACKEND=jj|git`).
 - Use **Conventional Commits** (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `ci:`, `chore:`) so `task changelog:add` sorts entries into `Added` / `Fixed` / `Changed` accurately.
-- **Never** delete, overwrite, or force-push published `ap2/v*`, `ucp/v*`, or `otel/v*` tags (`sum.golang.org` caches immutable checksums). Fix regressions with a forward patch release and `retract` directives in `go.mod`.
-- For full versioning, changelog generation, two-wave tagging (`ap2` -> `ucp` -> `otel`), proxy smoke testing, and GitHub Releases, follow the workspace skill `.agents/skills/ucp-ap2-go-release/SKILL.md`.
+- **Never** delete, overwrite, or force-push published `ap2/v*`, `ucp/v*`, `otel/v*`, `otel/ap2/v*`, `otel/ucp/v*`, or `connect/v*` tags (`sum.golang.org` caches immutable checksums). Fix regressions with a forward patch release and `retract` directives in `go.mod`.
+- For full versioning, changelog generation, two-wave tagging (`ap2` -> `ucp` / `otel/ap2` -> `otel/ucp` / `connect`), proxy smoke testing, and GitHub Releases, follow the workspace skill `.agents/skills/ucp-ap2-go-release/SKILL.md`.

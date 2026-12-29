@@ -4,6 +4,7 @@ use (
 	./ap2
 	./connect
 	./examples
-	./otel
+	./otel/ap2
+	./otel/ucp
 	./ucp
 )

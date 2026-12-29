@@ -26,7 +26,7 @@ import (
 	"ap2.abcubed3.dev/mandate"
 	"github.com/abcubed3/ucp-ap2-go/examples/agent"
 	"github.com/abcubed3/ucp-ap2-go/examples/merchant"
-	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
+	ucpotel "ucp.abcubed3.dev/otel"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"

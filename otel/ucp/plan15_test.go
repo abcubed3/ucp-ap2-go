@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
+	ucpotel "ucp.abcubed3.dev/otel"
 	"go.opentelemetry.io/otel/attribute"
 	ucptelemetry "ucp.abcubed3.dev/telemetry"
 )

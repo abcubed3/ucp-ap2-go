@@ -12,9 +12,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/connect"
-	"github.com/abcubed3/ucp-ap2-go/connect/gen/ucprpcv1"
-	"github.com/abcubed3/ucp-ap2-go/connect/ucprpc"
+	"ucp.abcubed3.dev/connect"
+	"ucp.abcubed3.dev/connect/gen/ucprpcv1"
+	"ucp.abcubed3.dev/connect/ucprpc"
 	"ucp.abcubed3.dev/discovery"
 	"ucp.abcubed3.dev/schema"
 	"ucp.abcubed3.dev/telemetry"

@@ -2,16 +2,18 @@
 
 ## Supported Versions
 
-`ucp-ap2-go` is pre-1.0 (`v0.x`). Security fixes are provided for the latest minor release series across the three published Go modules:
+`ucp-ap2-go` is pre-1.0 (`v0.x`). Security fixes are provided for the latest minor release series across the five published Go modules:
 
 | Module | Import Path | Supported Versions | Notes |
 | --- | --- | --- | --- |
-| `ap2` | `ap2.abcubed3.dev` | `v0.1.x` | Stdlib-only (`go 1.27+`) |
-| `ucp` | `ucp.abcubed3.dev` | `v0.1.x` | Includes `ucp/ap2bridge` and `ucp/transport/proxy` |
-| `otel` | `github.com/abcubed3/ucp-ap2-go/otel` | `v0.1.x` | Lockstep version with `ucp` |
+| `ap2` | `ap2.abcubed3.dev` | `v0.3.x` | Stdlib-only (`go 1.27+`) |
+| `otel/ap2` | `ap2.abcubed3.dev/otel` | `v0.3.x` | Lockstep with `ap2`; zero `ucp` / `otel/sdk` |
+| `ucp` | `ucp.abcubed3.dev` | `v0.3.x` | Includes `ucp/ap2bridge` and `ucp/transport/proxy` |
+| `otel/ucp` | `ucp.abcubed3.dev/otel` | `v0.3.x` | Lockstep with `ucp`; zero `otel/sdk` |
+| `connect` | `ucp.abcubed3.dev/connect` | `v0.3.x` | Lockstep with `ucp`; zero `otel/sdk` |
 | `examples` | — | Not published | Demo binaries and integration tests only |
 
-Security advisories and patches are backported only to the active `v0.1.x` line until the next minor release supersedes it.
+Security advisories and patches are backported only to the active `v0.3.x` line until the next minor release supersedes it.
 
 ## Reporting a Vulnerability
 
@@ -21,7 +23,7 @@ Please report vulnerabilities privately using **GitHub Private Vulnerability Rep
 
 When submitting a report, please include:
 
-- Affected module(s) (`ap2`, `ucp`, `otel`) and exact version tag or commit SHA.
+- Affected module(s) (`ap2`, `otel/ap2`, `ucp`, `otel/ucp`, `connect`) and exact version tag or commit SHA.
 - Affected package or protocol surface (e.g., `ap2/vdc`, `ucp/discovery`, `ucp/signing`, `ucp/transport/proxy`, `ucp/ap2bridge`, `ucp/webhooks`).
 - Clear reproduction steps, a minimal Go test or redacted wire payload (never include live credentials, private keys, or buyer PII), and the security impact (e.g., signature bypass, SSRF, session-lock downgrade, replay, DoS).
 
@@ -29,7 +31,7 @@ When submitting a report, please include:
 
 - **Acknowledgment:** Within 3 business days of report receipt.
 - **Triage & Assessment:** Initial severity assessment and remediation plan within 7 business days.
-- **Coordinated Disclosure:** We aim to publish patched module tags (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`) and a corresponding security advisory before public disclosure, coordinating timelines with reporters when more time is needed for downstream adopters.
+- **Coordinated Disclosure:** We aim to publish patched module tags (`ap2/v0.x.y`, `otel/ap2/v0.x.y`, `ucp/v0.x.y`, `otel/ucp/v0.x.y`, `connect/v0.x.y`) and a corresponding security advisory before public disclosure, coordinating timelines with reporters when more time is needed for downstream adopters.
 
 ---
 

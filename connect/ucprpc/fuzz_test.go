@@ -3,7 +3,7 @@ package ucprpc
 import (
 	"testing"
 
-	"github.com/abcubed3/ucp-ap2-go/connect/gen/ucprpcv1"
+	"ucp.abcubed3.dev/connect/gen/ucprpcv1"
 	"ucp.abcubed3.dev/discovery"
 )
 

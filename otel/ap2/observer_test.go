@@ -16,7 +16,7 @@ import (
 	ap2telemetry "ap2.abcubed3.dev/telemetry"
 	"ap2.abcubed3.dev/vdc"
 	"ap2.abcubed3.dev/verify"
-	"github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
+	ap2otel "ap2.abcubed3.dev/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"

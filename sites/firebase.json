@@ -21,6 +21,22 @@
             ],
             "rewrites": [
                 {
+                    "source": "/connect",
+                    "destination": "/_go/connect.html"
+                },
+                {
+                    "source": "/connect/**",
+                    "destination": "/_go/connect.html"
+                },
+                {
+                    "source": "/otel",
+                    "destination": "/_go/otel.html"
+                },
+                {
+                    "source": "/otel/**",
+                    "destination": "/_go/otel.html"
+                },
+                {
                     "source": "**",
                     "destination": "/index.html"
                 }
@@ -46,6 +62,14 @@
                 }
             ],
             "rewrites": [
+                {
+                    "source": "/otel",
+                    "destination": "/_go/otel.html"
+                },
+                {
+                    "source": "/otel/**",
+                    "destination": "/_go/otel.html"
+                },
                 {
                     "source": "**",
                     "destination": "/index.html"

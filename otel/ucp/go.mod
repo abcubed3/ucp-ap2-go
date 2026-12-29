@@ -1,4 +1,4 @@
-module github.com/abcubed3/ucp-ap2-go/otel
+module ucp.abcubed3.dev/otel
 
 go 1.27
 

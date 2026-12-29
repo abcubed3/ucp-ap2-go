@@ -4,15 +4,40 @@ set -euo pipefail
 GORELEASE_VERSION="v0.0.0-20261221221335-b60be12c2001"
 AP2_MODULE="ap2.abcubed3.dev"
 UCP_MODULE="ucp.abcubed3.dev"
-MODULE_ROOT="github.com/abcubed3/ucp-ap2-go"
+AP2_OTEL_MODULE="ap2.abcubed3.dev/otel"
+UCP_OTEL_MODULE="ucp.abcubed3.dev/otel"
+CONNECT_MODULE="ucp.abcubed3.dev/connect"
+
+current_module_path() {
+  case "$1" in
+    ap2) printf '%s\n' "$AP2_MODULE" ;;
+    ucp) printf '%s\n' "$UCP_MODULE" ;;
+    otel/ap2) printf '%s\n' "$AP2_OTEL_MODULE" ;;
+    otel/ucp) printf '%s\n' "$UCP_OTEL_MODULE" ;;
+    connect) printf '%s\n' "$CONNECT_MODULE" ;;
+    *) return 1 ;;
+  esac
+}
+
+tag_module_path() {
+  local tag="$1"
+  local mod="$2"
+  local gomod_content=""
+  if [ "$USE_JJ" -eq 1 ]; then
+    gomod_content="$(jj --no-pager file show -r "$tag" "${mod}/go.mod" 2>/dev/null || true)"
+  else
+    gomod_content="$(git show "${tag}:${mod}/go.mod" 2>/dev/null || true)"
+  fi
+  printf '%s\n' "$gomod_content" | awk '$1 == "module" { print $2; exit }'
+}
 
 usage() {
   cat <<EOF
 Usage: ./scripts/check-gorelease.sh [v0.x.y]
 
-Runs gorelease API compatibility checks across ./ap2, ./ucp, ./otel, and
-./connect using an ephemeral local GOPROXY archive for unreleased inter-module
-dependencies.
+Runs gorelease API compatibility checks across ./ap2, ./ucp, ./otel/ap2,
+./otel/ucp, and ./connect using an ephemeral local GOPROXY archive for
+unreleased inter-module dependencies.
 
 Fails if:
   - gorelease reports errors for the target VERSION
@@ -124,7 +149,7 @@ sort_tags_desc() {
     NF {
       tag = $0
       ver = tag
-      sub(/^[^\/]*\//, "", ver)
+      sub(/^.*\//, "", ver)
       sub(/^v/, "", ver)
       pre = ""
       if (index(ver, "-") > 0) {
@@ -152,49 +177,57 @@ list_mod_tags_desc() {
 echo "=== Running gorelease API compatibility checks (${VERSION}) ==="
 fail=0
 
-for mod in ap2 ucp otel connect; do
+for mod in ap2 ucp otel/ap2 otel/ucp connect; do
   latest_tag="$(list_mod_tags_desc "$mod" | head -n 1 || true)"
   prev_tag="$(list_mod_tags_desc "$mod" | grep -Fxv "${mod}/${VERSION}" | head -n 1 || true)"
 
+  mod_slug="${mod//\//-}"
   scratch_mod="$TMP_DIR/src/$mod"
-  mkdir -p "$TMP_DIR/src"
+  mkdir -p "$(dirname "$scratch_mod")"
   cp -R "$ROOT_DIR/$mod" "$scratch_mod"
   rm -rf "$scratch_mod/.git" "$scratch_mod/.jj"
 
+  cur_mod_path="$(current_module_path "$mod")"
+
   is_published=0
+  published_migrated=0
   if [ -n "$latest_tag" ] && [ "$latest_tag" = "${mod}/${VERSION}" ]; then
     is_published=1
+    tag_path="$(tag_module_path "$latest_tag" "$mod")"
+    if [ -n "$tag_path" ] && [ "$tag_path" != "$cur_mod_path" ]; then
+      published_migrated=1
+    fi
   fi
   mod_unreleased_proxy="$BASE_PROXY_FALLBACK"
-  if [ "$mod" = "ucp" ]; then
-    mod_proxy_dir="$TMP_DIR/proxy-${mod}"
+  if [ "$mod" = "ucp" ] || [ "$mod" = "otel/ap2" ]; then
+    mod_proxy_dir="$TMP_DIR/proxy-${mod_slug}"
     mkdir -p "$mod_proxy_dir"
     cp -R "$PRE_PROXY_DIR/${AP2_MODULE}" "$mod_proxy_dir/${AP2_MODULE}"
     mod_unreleased_proxy="file://${mod_proxy_dir},${BASE_PROXY_FALLBACK}"
-  elif [ "$mod" = "otel" ] || [ "$mod" = "connect" ]; then
-    mod_proxy_dir="$TMP_DIR/proxy-${mod}"
+  elif [ "$mod" = "otel/ucp" ] || [ "$mod" = "connect" ]; then
+    mod_proxy_dir="$TMP_DIR/proxy-${mod_slug}"
     mkdir -p "$mod_proxy_dir"
     cp -R "$PRE_PROXY_DIR/${AP2_MODULE}" "$mod_proxy_dir/${AP2_MODULE}"
     cp -R "$PRE_PROXY_DIR/${UCP_MODULE}" "$mod_proxy_dir/${UCP_MODULE}"
     mod_unreleased_proxy="file://${mod_proxy_dir},${BASE_PROXY_FALLBACK}"
   fi
   tidy_proxy="$mod_unreleased_proxy"
-  if [ "$is_published" -eq 1 ]; then
+  if [ "$is_published" -eq 1 ] && [ "$published_migrated" -eq 0 ]; then
     tidy_proxy="$PUBLISHED_PROXY_CHAIN"
   fi
 
   # Point inter-module requirements in the scratch copy to $VERSION so ucp,
-  # otel, and connect compile against the target working-tree APIs without
-  # shadowing published base versions or polluting the global GOMODCACHE.
+  # otel/ap2, otel/ucp, and connect compile against the target working-tree APIs
+  # without shadowing published base versions or polluting the global GOMODCACHE.
   (
     cd "$scratch_mod"
-    if [ "$mod" = "ucp" ]; then
+    if [ "$mod" = "ucp" ] || [ "$mod" = "otel/ap2" ]; then
       GOWORK=off "$GO_BIN" mod edit -require="${AP2_MODULE}@${VERSION}"
       GOWORK=off GOTOOLCHAIN="$ACTIVE_GOTOOLCHAIN" GOSUMDB=off \
         GOMODCACHE="$ISOLATED_GOMODCACHE" GOFLAGS="-modcacherw" \
         GOPROXY="$tidy_proxy" \
         "$GO_BIN" mod tidy
-    elif [ "$mod" = "otel" ] || [ "$mod" = "connect" ]; then
+    elif [ "$mod" = "otel/ucp" ] || [ "$mod" = "connect" ]; then
       GOWORK=off "$GO_BIN" mod edit \
         -require="${AP2_MODULE}@${VERSION}" \
         -require="${UCP_MODULE}@${VERSION}"
@@ -205,9 +238,9 @@ for mod in ap2 ucp otel connect; do
     fi
   )
 
-  out_file="$TMP_DIR/gorelease-${mod}.out"
+  out_file="$TMP_DIR/gorelease-${mod_slug}.out"
 
-  if [ "$is_published" -eq 1 ]; then
+  if [ "$is_published" -eq 1 ] && [ "$published_migrated" -eq 0 ]; then
     # VERSION is still pinned to an already-published tag. Check whether HEAD
     # introduced incompatible API changes relative to that published tag.
     echo "Checking ${mod} against published tag ${mod}/${VERSION} (VERSION unchanged)..."
@@ -234,8 +267,17 @@ for mod in ap2 ucp otel connect; do
     continue
   fi
 
-  if [ -n "$prev_tag" ]; then
-    base_ver="${prev_tag#${mod}/}"
+  if [ "$published_migrated" -eq 1 ]; then
+    base_ver="none"
+    echo "Note: ${mod} module path migrated since ${latest_tag}; checking with -base=none."
+  elif [ -n "$prev_tag" ]; then
+    prev_path="$(tag_module_path "$prev_tag" "$mod")"
+    if [ -n "$prev_path" ] && [ "$prev_path" != "$cur_mod_path" ]; then
+      base_ver="none"
+      echo "Note: ${mod} module path migrated since ${prev_tag}; checking with -base=none."
+    else
+      base_ver="${prev_tag#${mod}/}"
+    fi
   else
     base_ver="none"
   fi

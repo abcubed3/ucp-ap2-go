@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"ap2.abcubed3.dev/verify"
-	"github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
+	ucpotel "ucp.abcubed3.dev/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"

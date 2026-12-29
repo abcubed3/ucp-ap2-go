@@ -3,7 +3,7 @@ package backend_test
 import (
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/connect/backend"
+	"ucp.abcubed3.dev/connect/backend"
 )
 
 func ExampleNewHandlers() {

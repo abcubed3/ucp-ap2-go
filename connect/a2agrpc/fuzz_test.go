@@ -5,8 +5,8 @@ import (
 
 	"google.golang.org/protobuf/types/known/structpb"
 
-	"github.com/abcubed3/ucp-ap2-go/connect/a2agrpc"
-	"github.com/abcubed3/ucp-ap2-go/connect/gen/a2av1"
+	"ucp.abcubed3.dev/connect/a2agrpc"
+	"ucp.abcubed3.dev/connect/gen/a2av1"
 )
 
 func FuzzProtoToPart(f *testing.F) {

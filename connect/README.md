@@ -1,6 +1,6 @@
 # connect — ConnectRPC & gRPC Transports for `ucp-ap2-go`
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/abcubed3/ucp-ap2-go/connect.svg)](https://pkg.go.dev/github.com/abcubed3/ucp-ap2-go/connect)
+[![Go Reference](https://pkg.go.dev/badge/ucp.abcubed3.dev/connect.svg)](https://pkg.go.dev/ucp.abcubed3.dev/connect)
 
 ConnectRPC, gRPC (HTTP/2 TLS and h2c), and gRPC-Web bindings for the **Universal Commerce Protocol (UCP `2026-08-25`)** and **Agent2Agent (A2A `v1.0`)**, plus internal microservice fan-out adapters for edge gateways.
 
@@ -9,19 +9,19 @@ ConnectRPC, gRPC (HTTP/2 TLS and h2c), and gRPC-Web bindings for the **Universal
 `connect` is released in **lockstep semver** with `ucp` and `ap2`:
 
 ```sh
-go get github.com/abcubed3/ucp-ap2-go/connect@v0.3.0
+go get ucp.abcubed3.dev/connect@v0.3.0
 ```
 
 ## Architecture & Dependencies
 
 | Package | Purpose |
 | --- | --- |
-| `github.com/abcubed3/ucp-ap2-go/connect` | Shared protocol modes (`ProtocolConnect`, `ProtocolGRPC`, `ProtocolGRPCWeb`), SSRF-hardened HTTP/2 & h2c client/server helpers, transport↔Connect error mapping with PII scrubbing, and RFC 9421 ECDSA P-256 middleware. |
-| `github.com/abcubed3/ucp-ap2-go/connect/a2agrpc` | A2A v1.0 gRPC/ConnectRPC binding (`a2a.v1.A2AService`) with lossless raw-JSON `DataPart` preservation, Struct-only client interop, Agent Card `GRPC` discovery, streaming `SendStreamingMessage`, and JSON-RPC mux fallback. |
-| `github.com/abcubed3/ucp-ap2-go/connect/ucprpc` | Custom UCP ConnectRPC/gRPC transport (`ucp.rpc.v1.UCPService`, 23 procedures) backed directly by `transport.EnvelopeEngine` with capability gating, OK-status recoverable declines, and server-streaming pagination. |
-| `github.com/abcubed3/ucp-ap2-go/connect/backend` | Internal microservice adapters exposing `transport.Handlers` over `ucp.rpc.v1.UCPService` (`NewServer`) and forwarding edge gateway traffic via `NewEnvelopeHandler` or capability-split `NewHandlers`. |
-| `github.com/abcubed3/ucp-ap2-go/connect/gen/a2av1` | Generated Protobuf message types for `a2a.v1` (`a2a.proto`). |
-| `github.com/abcubed3/ucp-ap2-go/connect/gen/ucprpcv1` | Generated Protobuf message types for `ucp.rpc.v1` (`commerce.proto`). |
+| `ucp.abcubed3.dev/connect` | Shared protocol modes (`ProtocolConnect`, `ProtocolGRPC`, `ProtocolGRPCWeb`), SSRF-hardened HTTP/2 & h2c client/server helpers, transport↔Connect error mapping with PII scrubbing, and RFC 9421 ECDSA P-256 middleware. |
+| `ucp.abcubed3.dev/connect/a2agrpc` | A2A v1.0 gRPC/ConnectRPC binding (`a2a.v1.A2AService`) with lossless raw-JSON `DataPart` preservation, Struct-only client interop, Agent Card `GRPC` discovery, streaming `SendStreamingMessage`, and JSON-RPC mux fallback. |
+| `ucp.abcubed3.dev/connect/ucprpc` | Custom UCP ConnectRPC/gRPC transport (`ucp.rpc.v1.UCPService`, 23 procedures) backed directly by `transport.EnvelopeEngine` with capability gating, OK-status recoverable declines, and server-streaming pagination. |
+| `ucp.abcubed3.dev/connect/backend` | Internal microservice adapters exposing `transport.Handlers` over `ucp.rpc.v1.UCPService` (`NewServer`) and forwarding edge gateway traffic via `NewEnvelopeHandler` or capability-split `NewHandlers`. |
+| `ucp.abcubed3.dev/connect/gen/a2av1` | Generated Protobuf message types for `a2a.v1` (`a2a.proto`). |
+| `ucp.abcubed3.dev/connect/gen/ucprpcv1` | Generated Protobuf message types for `ucp.rpc.v1` (`commerce.proto`). |
 
 Direct dependencies in `connect/go.mod`:
 
@@ -45,8 +45,8 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/abcubed3/ucp-ap2-go/connect"
-	"github.com/abcubed3/ucp-ap2-go/connect/a2agrpc"
+	"ucp.abcubed3.dev/connect"
+	"ucp.abcubed3.dev/connect/a2agrpc"
 	"ucp.abcubed3.dev/transport"
 	"ucp.abcubed3.dev/transport/a2a"
 )
@@ -67,7 +67,7 @@ func runA2AGRPC(ctx context.Context, a2aSrv *a2a.Server, card *a2a.AgentCard) (*
 }
 ```
 
-`a2agrpc.PartToProto` writes exact `json.RawMessage` bytes into `Part.RawJson` (field 100, from `github.com/abcubed3/ucp-ap2-go/connect/gen/a2av1`) alongside the standard A2A v1.0 `Part.data` (`google.protobuf.Value`) so AP2 `merchant_authorization` and `int64` minor-unit amounts round-trip losslessly while staying wire-compatible with external Struct/Value-only A2A v1.0 gRPC clients.
+`a2agrpc.PartToProto` writes exact `json.RawMessage` bytes into `Part.RawJson` (field 100, from `ucp.abcubed3.dev/connect/gen/a2av1`) alongside the standard A2A v1.0 `Part.data` (`google.protobuf.Value`) so AP2 `merchant_authorization` and `int64` minor-unit amounts round-trip losslessly while staying wire-compatible with external Struct/Value-only A2A v1.0 gRPC clients.
 
 ### 2. Custom UCP ConnectRPC / gRPC Transport (`connect/ucprpc`)
 
@@ -77,8 +77,8 @@ package main
 import (
 	"net/http"
 
-	"github.com/abcubed3/ucp-ap2-go/connect"
-	"github.com/abcubed3/ucp-ap2-go/connect/ucprpc"
+	"ucp.abcubed3.dev/connect"
+	"ucp.abcubed3.dev/connect/ucprpc"
 	"ucp.abcubed3.dev/transport"
 )
 
@@ -94,7 +94,7 @@ func wireUCPRPC(handlers transport.Handlers) (string, http.Handler, *ucprpc.Clie
 }
 ```
 
-Recoverable declines are returned inside `OperationResponse.RecoverableError` or `StreamItem.RecoverableError` (from `github.com/abcubed3/ucp-ap2-go/connect/gen/ucprpcv1`) with an `OK` RPC status and PII-scrubbed messages.
+Recoverable declines are returned inside `OperationResponse.RecoverableError` or `StreamItem.RecoverableError` (from `ucp.abcubed3.dev/connect/gen/ucprpcv1`) with an `OK` RPC status and PII-scrubbed messages.
 
 ### 3. Edge Gateway Fan-Out to Split Microservices (`connect/backend`)
 
@@ -104,8 +104,8 @@ package main
 import (
 	"net/http"
 
-	"github.com/abcubed3/ucp-ap2-go/connect"
-	"github.com/abcubed3/ucp-ap2-go/connect/backend"
+	"ucp.abcubed3.dev/connect"
+	"ucp.abcubed3.dev/connect/backend"
 	"ucp.abcubed3.dev/transport"
 	"ucp.abcubed3.dev/transport/rest"
 )

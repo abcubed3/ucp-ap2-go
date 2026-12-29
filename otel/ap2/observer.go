@@ -20,7 +20,7 @@ import (
 // OpenTelemetry span, metric, and instrumentation defaults for AP2 verification
 // and v0.2 role operations.
 const (
-	DefaultInstrumentationName = "github.com/abcubed3/ucp-ap2-go/otel/ap2otel"
+	DefaultInstrumentationName = "ap2.abcubed3.dev/otel"
 
 	SpanVerifyChain      = "ap2.verify.chain"
 	SpanRoleOperation    = "ap2.role.operation"

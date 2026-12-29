@@ -4,7 +4,9 @@ set -euo pipefail
 GORELEASE_VERSION="v0.0.0-20261221221335-b60be12c2001"
 AP2_MODULE="ap2.abcubed3.dev"
 UCP_MODULE="ucp.abcubed3.dev"
-MODULE_ROOT="github.com/abcubed3/ucp-ap2-go"
+AP2_OTEL_MODULE="ap2.abcubed3.dev/otel"
+UCP_OTEL_MODULE="ucp.abcubed3.dev/otel"
+CONNECT_MODULE="ucp.abcubed3.dev/connect"
 
 module_path() {
   case "$1" in
@@ -14,8 +16,18 @@ module_path() {
     ucp)
       printf '%s\n' "$UCP_MODULE"
       ;;
+    otel/ap2)
+      printf '%s\n' "$AP2_OTEL_MODULE"
+      ;;
+    otel/ucp)
+      printf '%s\n' "$UCP_OTEL_MODULE"
+      ;;
+    connect)
+      printf '%s\n' "$CONNECT_MODULE"
+      ;;
     *)
-      printf '%s/%s\n' "$MODULE_ROOT" "$1"
+      echo "ERROR: unknown module '$1'" >&2
+      return 1
       ;;
   esac
 }
@@ -28,15 +40,17 @@ Executes branch-protection-safe, PR-gated two-wave Go module release stages
 for ucp-ap2-go without ever pushing commits directly to main:
 
 Stages:
-  prepare-pr      Update VERSION, READMEs, and examples/go.mod on a release PR branch
-  preflight       Run clean-tree, changelog, invariants, standalone, and gorelease checks
-  wave1-ap2       Tag and push ap2/<version> on the current commit, then poll proxy.golang.org
-  wave2a-ucp-pin  Pin ap2@<version> in ucp/go.mod, run GOWORK=off go test ./..., commit on PR branch
-  wave2a-ucp-tag  Verify ucp/go.mod pins ap2@<version>, test, tag and push ucp/<version>, poll proxy
-  wave2b-otel-pin    Pin ap2@<version> & ucp@<version> in otel/go.mod, run GOWORK=off go test ./..., commit on PR branch
-  wave2b-otel-tag    Verify otel/go.mod pins ap2@<version> & ucp@<version>, test, tag and push otel/<version>, poll proxy
-  wave2b-connect-pin Pin ap2@<version> & ucp@<version> in connect/go.mod, run GOWORK=off go test ./..., commit on PR branch
-  wave2b-connect-tag Verify connect/go.mod pins ap2@<version> & ucp@<version>, test, tag and push connect/<version>, poll proxy
+  prepare-pr          Update VERSION, READMEs, and examples/go.mod on a release PR branch
+  preflight           Run clean-tree, changelog, invariants, standalone, and gorelease checks
+  wave1-ap2           Tag and push ap2/<version> on the current commit, then poll proxy.golang.org
+  wave2a-ucp-pin      Pin ap2@<version> in ucp/go.mod, run GOWORK=off go test ./..., commit on PR branch
+  wave2a-ucp-tag      Verify ucp/go.mod pins ap2@<version>, test, tag and push ucp/<version>, poll proxy
+  wave2a-ap2-otel-pin Pin ap2@<version> in otel/ap2/go.mod, run GOWORK=off go test ./..., commit on PR branch
+  wave2a-ap2-otel-tag Verify otel/ap2/go.mod pins ap2@<version>, test, tag and push otel/ap2/<version>, poll proxy
+  wave2b-ucp-otel-pin Pin ap2@<version> & ucp@<version> in otel/ucp/go.mod, run GOWORK=off go test ./..., commit on PR branch
+  wave2b-ucp-otel-tag Verify otel/ucp/go.mod pins ap2@<version> & ucp@<version>, test, tag and push otel/ucp/<version>, poll proxy
+  wave2b-connect-pin  Pin ap2@<version> & ucp@<version> in connect/go.mod, run GOWORK=off go test ./..., commit on PR branch
+  wave2b-connect-tag  Verify connect/go.mod pins ap2@<version> & ucp@<version>, test, tag and push connect/<version>, poll proxy
 
 Options:
   --stage <stage>   Release stage to execute (required)
@@ -235,18 +249,20 @@ assert_module_invariants() {
     echo "ERROR: ap2/go.mod must contain zero require directives" >&2
     exit 1
   fi
-  for mod in ap2 ucp otel connect; do
+  for mod in ap2 ucp otel/ap2 otel/ucp connect; do
     if grep -Eq '^[[:space:]]*replace([[:space:]]|\()' "${mod}/go.mod"; then
       echo "ERROR: ${mod}/go.mod must contain zero replace directives" >&2
       exit 1
     fi
   done
-  if grep -Eq 'go\.opentelemetry\.io/otel/sdk' otel/go.mod; then
-    echo "ERROR: otel/go.mod must not depend on go.opentelemetry.io/otel/sdk" >&2
-    exit 1
-  fi
-  if grep -Eq 'go\.opentelemetry\.io/otel/sdk' connect/go.mod; then
-    echo "ERROR: connect/go.mod must not depend on go.opentelemetry.io/otel/sdk" >&2
+  for mod in otel/ap2 otel/ucp connect; do
+    if grep -Eq 'go\.opentelemetry\.io/otel/sdk' "${mod}/go.mod"; then
+      echo "ERROR: ${mod}/go.mod must not depend on go.opentelemetry.io/otel/sdk" >&2
+      exit 1
+    fi
+  done
+  if grep -Eq 'ucp\.abcubed3\.dev|github\.com/modelcontextprotocol/go-sdk' otel/ap2/go.mod; then
+    echo "ERROR: otel/ap2/go.mod must not depend on ucp.abcubed3.dev or github.com/modelcontextprotocol/go-sdk" >&2
     exit 1
   fi
 }
@@ -377,7 +393,7 @@ run_preflight() {
   assert_clean_tree
   ./scripts/check-changelog.sh "$VERSION"
 
-  for mod in ap2 ucp otel connect; do
+  for mod in ap2 ucp otel/ap2 otel/ucp connect; do
     assert_tag_absent "${mod}/${VERSION}"
   done
 
@@ -395,9 +411,9 @@ run_preflight() {
     cd examples
     GOWORK=off go mod tidy
   )
-  if paths_dirty README.md ap2/README.md ucp/README.md otel/README.md connect/README.md examples/go.mod examples/go.sum; then
+  if paths_dirty README.md ap2/README.md ucp/README.md otel/ap2/README.md otel/ucp/README.md connect/README.md examples/go.mod examples/go.sum; then
     echo "ERROR: READMEs or examples/go.mod were out of sync with ${VERSION}; run './scripts/sync-version.sh ${VERSION}' and commit via PR before releasing." >&2
-    show_paths_status README.md ap2/README.md ucp/README.md otel/README.md connect/README.md examples/go.mod examples/go.sum
+    show_paths_status README.md ap2/README.md ucp/README.md otel/ap2/README.md otel/ucp/README.md connect/README.md examples/go.mod examples/go.sum
     exit 1
   fi
 
@@ -426,7 +442,7 @@ case "$STAGE" in
     )
     ./scripts/check-changelog.sh "$VERSION"
     assert_module_invariants
-    if ! commit_pr_paths "$branch" "chore(release): prepare ${VERSION}" VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md connect/README.md examples/go.mod examples/go.sum; then
+    if ! commit_pr_paths "$branch" "chore(release): prepare ${VERSION}" VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/ap2/README.md otel/ucp/README.md connect/README.md examples/go.mod examples/go.sum; then
       echo "No release preparation changes to commit on ${branch}."
     fi
     if [ "$PUSH_BRANCH" -eq 1 ]; then
@@ -485,15 +501,52 @@ case "$STAGE" in
     poll_proxy "ucp"
     ;;
 
-  wave2b-otel-pin)
-    echo "=== Wave 2b (PR): Pinning ap2@${VERSION} and ucp@${VERSION} in otel/go.mod ==="
+  wave2a-ap2-otel-pin)
+    echo "=== Wave 2a (PR): Pinning ap2@${VERSION} in otel/ap2/go.mod ==="
+    assert_clean_tree
+    poll_proxy "ap2"
+    branch="${PR_BRANCH:-release/${VERSION}-wave2a-ap2-otel}"
+    prepare_pr_branch "$branch"
+    (
+      cd otel/ap2
+      unset GOSUMDB
+      GOWORK=off go mod edit -require="${AP2_MODULE}@${VERSION}"
+      GOWORK=off GOPROXY="${PROXY_URL},direct" go get "${AP2_MODULE}@${VERSION}"
+      GOWORK=off GOPROXY="${PROXY_URL},direct" go mod tidy
+      GOWORK=off go test ./...
+    )
+    assert_module_invariants
+    if ! commit_pr_paths "$branch" "chore(ap2-otel): pin ap2@${VERSION}" otel/ap2/go.mod otel/ap2/go.sum; then
+      echo "otel/ap2/go.mod and otel/ap2/go.sum already pin ap2@${VERSION}."
+    fi
+    if [ "$PUSH_BRANCH" -eq 1 ]; then
+      push_pr_branch "$branch"
+    fi
+    ;;
+
+  wave2a-ap2-otel-tag)
+    echo "=== Wave 2a (Tag): Tagging merged main commit as otel/ap2/${VERSION} ==="
+    assert_clean_tree
+    assert_tag_absent "otel/ap2/${VERSION}"
+    assert_gomod_pins "otel/ap2/go.mod" "${AP2_MODULE}" "$VERSION"
+    assert_module_invariants
+    (
+      cd otel/ap2
+      GOWORK=off go test ./...
+    )
+    create_and_push_tag "otel/ap2/${VERSION}"
+    poll_proxy "otel/ap2"
+    ;;
+
+  wave2b-ucp-otel-pin)
+    echo "=== Wave 2b (PR): Pinning ap2@${VERSION} and ucp@${VERSION} in otel/ucp/go.mod ==="
     assert_clean_tree
     poll_proxy "ap2"
     poll_proxy "ucp"
-    branch="${PR_BRANCH:-release/${VERSION}-wave2b-otel}"
+    branch="${PR_BRANCH:-release/${VERSION}-wave2b-ucp-otel}"
     prepare_pr_branch "$branch"
     (
-      cd otel
+      cd otel/ucp
       unset GOSUMDB
       GOWORK=off go mod edit -require="${AP2_MODULE}@${VERSION}" -require="${UCP_MODULE}@${VERSION}"
       GOWORK=off GOPROXY="${PROXY_URL},direct" go get "${AP2_MODULE}@${VERSION}" "${UCP_MODULE}@${VERSION}"
@@ -501,27 +554,27 @@ case "$STAGE" in
       GOWORK=off go test ./...
     )
     assert_module_invariants
-    if ! commit_pr_paths "$branch" "chore(otel): pin ap2@${VERSION} and ucp@${VERSION}" otel/go.mod otel/go.sum; then
-      echo "otel/go.mod and otel/go.sum already pin ap2@${VERSION} and ucp@${VERSION}."
+    if ! commit_pr_paths "$branch" "chore(ucp-otel): pin ap2@${VERSION} and ucp@${VERSION}" otel/ucp/go.mod otel/ucp/go.sum; then
+      echo "otel/ucp/go.mod and otel/ucp/go.sum already pin ap2@${VERSION} and ucp@${VERSION}."
     fi
     if [ "$PUSH_BRANCH" -eq 1 ]; then
       push_pr_branch "$branch"
     fi
     ;;
 
-  wave2b-otel-tag)
-    echo "=== Wave 2b (Tag): Tagging merged main commit as otel/${VERSION} ==="
+  wave2b-ucp-otel-tag)
+    echo "=== Wave 2b (Tag): Tagging merged main commit as otel/ucp/${VERSION} ==="
     assert_clean_tree
-    assert_tag_absent "otel/${VERSION}"
-    assert_gomod_pins "otel/go.mod" "${AP2_MODULE}" "$VERSION"
-    assert_gomod_pins "otel/go.mod" "${UCP_MODULE}" "$VERSION"
+    assert_tag_absent "otel/ucp/${VERSION}"
+    assert_gomod_pins "otel/ucp/go.mod" "${AP2_MODULE}" "$VERSION"
+    assert_gomod_pins "otel/ucp/go.mod" "${UCP_MODULE}" "$VERSION"
     assert_module_invariants
     (
-      cd otel
+      cd otel/ucp
       GOWORK=off go test ./...
     )
-    create_and_push_tag "otel/${VERSION}"
-    poll_proxy "otel"
+    create_and_push_tag "otel/ucp/${VERSION}"
+    poll_proxy "otel/ucp"
     ;;
 
   wave2b-connect-pin)

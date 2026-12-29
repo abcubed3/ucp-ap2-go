@@ -413,7 +413,7 @@ const file_ucp_rpc_v1_commerce_proto_rawDesc = "" +
 	"\x0eCancelCheckout\x12\x1c.ucp.rpc.v1.OperationRequest\x1a\x1d.ucp.rpc.v1.OperationResponse\x12G\n" +
 	"\bGetOrder\x12\x1c.ucp.rpc.v1.OperationRequest\x1a\x1d.ucp.rpc.v1.OperationResponse\x12J\n" +
 	"\vUpdateOrder\x12\x1c.ucp.rpc.v1.OperationRequest\x1a\x1d.ucp.rpc.v1.OperationResponse\x12J\n" +
-	"\vCancelOrder\x12\x1c.ucp.rpc.v1.OperationRequest\x1a\x1d.ucp.rpc.v1.OperationResponseB>Z<github.com/abcubed3/ucp-ap2-go/connect/gen/ucprpcv1;ucprpcv1b\x06proto3"
+	"\vCancelOrder\x12\x1c.ucp.rpc.v1.OperationRequest\x1a\x1d.ucp.rpc.v1.OperationResponseB0Z.ucp.abcubed3.dev/connect/gen/ucprpcv1;ucprpcv1b\x06proto3"
 
 var (
 	file_ucp_rpc_v1_commerce_proto_rawDescOnce sync.Once

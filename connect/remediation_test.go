@@ -20,7 +20,7 @@ import (
 
 	"connectrpc.com/connect"
 
-	ucpconnect "github.com/abcubed3/ucp-ap2-go/connect"
+	ucpconnect "ucp.abcubed3.dev/connect"
 	"ucp.abcubed3.dev/discovery"
 	"ucp.abcubed3.dev/identity"
 	"ucp.abcubed3.dev/negotiate"

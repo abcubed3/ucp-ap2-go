@@ -9,5 +9,5 @@
 // gRPC clients.
 //
 // Shared protocol modes, HTTP/2 (h2c) helpers, error mapping, and RFC 9421
-// middleware live in the parent [github.com/abcubed3/ucp-ap2-go/connect] package.
+// middleware live in the parent [ucp.abcubed3.dev/connect] package.
 package a2agrpc

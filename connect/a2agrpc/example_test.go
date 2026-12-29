@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/abcubed3/ucp-ap2-go/connect/a2agrpc"
+	"ucp.abcubed3.dev/connect/a2agrpc"
 	"ucp.abcubed3.dev/transport"
 )
 

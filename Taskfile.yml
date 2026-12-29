@@ -3,10 +3,12 @@ version: '3'
 vars:
   REMOTE: '{{.REMOTE | default "origin"}}'
   AP2_MODULE: 'ap2.abcubed3.dev'
+  AP2_OTEL_MODULE: 'ap2.abcubed3.dev/otel'
   UCP_MODULE: 'ucp.abcubed3.dev'
-  MODULE_ROOT: 'github.com/abcubed3/ucp-ap2-go'
+  UCP_OTEL_MODULE: 'ucp.abcubed3.dev/otel'
+  CONNECT_MODULE: 'ucp.abcubed3.dev/connect'
   GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC | default "https://proxy.golang.org"}}'
-  MODULES: 'ap2 ucp otel connect'
+  MODULES: 'ap2 ucp otel/ap2 otel/ucp connect'
   GO_VERSION:
     sh: "awk '/^go[[:space:]]+/ { print $2; exit }' go.work"
   VERSION:
@@ -58,7 +60,7 @@ tasks:
             NF {
               tag = $0
               ver = tag
-              sub(/^[^\/]*\//, "", ver)
+              sub(/^.*\//, "", ver)
               sub(/^v/, "", ver)
               pre = ""
               if (index(ver, "-") > 0) {
@@ -205,7 +207,7 @@ tasks:
         fi
 
   tag:list:
-    desc: List existing tags across root, ap2, ucp, otel, and connect
+    desc: List existing tags across root, ap2, ucp, otel/ap2, otel/ucp, and connect
     silent: true
     env:
       MODULES: '{{.MODULES}}'
@@ -217,7 +219,7 @@ tasks:
             NF {
               tag = $0
               ver = tag
-              sub(/^[^\/]*\//, "", ver)
+              sub(/^.*\//, "", ver)
               sub(/^v/, "", ver)
               pre = ""
               if (index(ver, "-") > 0) {
@@ -242,7 +244,7 @@ tasks:
         done
 
   tag:add:
-    desc: Create tag(s) with jj (MOD=root|ap2|ucp|otel|connect|all, PUSH=true to push, REV=<revset>)
+    desc: Create tag(s) with jj (MOD=root|ap2|ucp|otel/ap2|otel/ucp|connect|all, PUSH=true to push, REV=<revset>)
     vars:
       MOD: '{{.MOD | default "root"}}'
       PUSH: '{{.PUSH | default "false"}}'
@@ -266,13 +268,13 @@ tasks:
 
         case "$MOD" in
           root) tags="$VERSION" ;;
-          ap2|ucp|otel|connect) tags="${MOD}/${VERSION}" ;;
+          ap2|ucp|otel/ap2|otel/ucp|connect) tags="${MOD}/${VERSION}" ;;
           all)
-            tags="ap2/${VERSION} ucp/${VERSION} otel/${VERSION} connect/${VERSION}"
-            echo "Note: for published Go module releases, prefer 'task tag:release' so ucp, otel, and connect pin upstream wave versions in go.mod."
+            tags="ap2/${VERSION} ucp/${VERSION} otel/ap2/${VERSION} otel/ucp/${VERSION} connect/${VERSION}"
+            echo "Note: for published Go module releases, prefer 'task tag:release' so ucp, otel/ap2, otel/ucp, and connect pin upstream wave versions in go.mod."
             ;;
           *)
-            echo "ERROR: invalid MOD '$MOD' (expected root, ap2, ucp, otel, connect, or all)" >&2
+            echo "ERROR: invalid MOD '$MOD' (expected root, ap2, ucp, otel/ap2, otel/ucp, connect, or all)" >&2
             exit 2
             ;;
         esac
@@ -318,7 +320,7 @@ tasks:
 
   tag:release:
     aliases: [tag:all]
-    desc: Run a PR-gated release stage via scripts/release.sh (STAGE=prepare-pr|preflight|wave1-ap2|wave2a-ucp-pin|wave2a-ucp-tag|wave2b-otel-pin|wave2b-otel-tag|wave2b-connect-pin|wave2b-connect-tag)
+    desc: Run a PR-gated release stage via scripts/release.sh (STAGE=prepare-pr|preflight|wave1-ap2|wave2a-ucp-pin|wave2a-ucp-tag|wave2a-ap2-otel-pin|wave2a-ap2-otel-tag|wave2b-ucp-otel-pin|wave2b-ucp-otel-tag|wave2b-connect-pin|wave2b-connect-tag)
     vars:
       STAGE: '{{.STAGE | default "wave1-ap2"}}'
     prompt: 'Run release stage {{.STAGE}} for {{.VERSION}} against {{.REMOTE}}?'
@@ -394,7 +396,7 @@ tasks:
 
         jj --no-pager log --no-graph -r "(${range}) & ~merges() & ~root()" -T 'if(description.first_line() != "", description.first_line() ++ " (" ++ commit_id.short(7) ++ ")\n")' | while IFS= read -r msg || [ -n "$msg" ]; do
           [ -z "$msg" ] && continue
-          if printf '%s\n' "$msg" | grep -Eq '^chore\((ucp|otel|connect)\): pin |^chore\(release\): prepare '; then
+          if printf '%s\n' "$msg" | grep -Eq '^chore\((ucp|ap2-otel|ucp-otel|otel|connect)\): pin |^chore\(release\): prepare '; then
             continue
           fi
           if printf '%s\n' "$msg" | grep -Eq '^feat(\([^)]*\))?!?:'; then
@@ -441,7 +443,7 @@ tasks:
 
         All notable changes to this project will be documented in this file.
 
-        The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/v0.x.y`, `connect/v0.x.y`).
+        The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/ap2/v0.x.y`, `otel/ucp/v0.x.y`, `connect/v0.x.y`).
         EOF
         fi
 
@@ -501,7 +503,7 @@ tasks:
         if [ -z "$bump" ]; then
           tagged=0
           if [ -n "$current" ]; then
-            for t in "$current" "ap2/${current}" "ucp/${current}" "otel/${current}" "connect/${current}"; do
+            for t in "$current" "ap2/${current}" "ucp/${current}" "otel/ap2/${current}" "otel/ucp/${current}" "connect/${current}"; do
               if [ -n "$(jj --no-pager tag list -T 'if(!remote, name ++ "\n")' "exact:${t}" 2>/dev/null)" ]; then
                 tagged=1
                 break
@@ -536,7 +538,7 @@ tasks:
         task release:verify
 
         if [ "$INPUT_COMMIT" = "true" ]; then
-          release_paths=(VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/README.md connect/README.md examples/go.mod examples/go.sum)
+          release_paths=(VERSION CHANGELOG.md README.md ap2/README.md ucp/README.md otel/ap2/README.md otel/ucp/README.md connect/README.md examples/go.mod examples/go.sum)
           if [ -n "$(jj --no-pager diff --summary -- "${release_paths[@]}")" ]; then
             jj --no-pager commit -m "chore(release): prepare ${next_ver}" "${release_paths[@]}"
           else
@@ -559,7 +561,7 @@ tasks:
           exit 1
         fi
       - ./scripts/verify-standalone.sh
-      - go test -race ./ap2/... ./ucp/... ./otel/... ./connect/... ./examples/...
+      - go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/...
 
   release:notes:
     desc: Extract and print CHANGELOG.md release notes for VERSION
@@ -599,8 +601,10 @@ tasks:
       VERSION: '{{.VERSION}}'
       GO_VERSION: '{{.GO_VERSION}}'
       AP2_MODULE: '{{.AP2_MODULE}}'
+      AP2_OTEL_MODULE: '{{.AP2_OTEL_MODULE}}'
       UCP_MODULE: '{{.UCP_MODULE}}'
-      MODULE_ROOT: '{{.MODULE_ROOT}}'
+      UCP_OTEL_MODULE: '{{.UCP_OTEL_MODULE}}'
+      CONNECT_MODULE: '{{.CONNECT_MODULE}}'
       GOPROXY_PUBLIC: '{{.GOPROXY_PUBLIC}}'
       MODULES: '{{.MODULES}}'
     cmds:
@@ -617,13 +621,13 @@ tasks:
 
         import (
         	_ "${AP2_MODULE}"
-        	_ "${MODULE_ROOT}/connect"
-        	_ "${MODULE_ROOT}/connect/a2agrpc"
-        	_ "${MODULE_ROOT}/connect/backend"
-        	_ "${MODULE_ROOT}/connect/ucprpc"
-        	_ "${MODULE_ROOT}/otel/ap2otel"
-        	_ "${MODULE_ROOT}/otel/ucpotel"
+        	_ "${AP2_OTEL_MODULE}"
+        	_ "${CONNECT_MODULE}"
+        	_ "${CONNECT_MODULE}/a2agrpc"
+        	_ "${CONNECT_MODULE}/backend"
+        	_ "${CONNECT_MODULE}/ucprpc"
         	_ "${UCP_MODULE}"
+        	_ "${UCP_OTEL_MODULE}"
         )
 
         func main() {}
@@ -635,24 +639,22 @@ tasks:
         GOWORK=off go mod edit -go="${GO_VERSION:-1.27}"
         GOWORK=off GOPROXY="${proxy_url},direct" go get \
           "${AP2_MODULE}@${VERSION}" \
+          "${AP2_OTEL_MODULE}@${VERSION}" \
           "${UCP_MODULE}@${VERSION}" \
-          "${MODULE_ROOT}/otel@${VERSION}" \
-          "${MODULE_ROOT}/connect@${VERSION}"
+          "${UCP_OTEL_MODULE}@${VERSION}" \
+          "${CONNECT_MODULE}@${VERSION}"
         GOWORK=off GOPROXY="${proxy_url},direct" go mod tidy
         GOWORK=off go build ./...
 
         mod_list="$(GOWORK=off go list -m all)"
         echo "$mod_list"
-        for mod in $MODULES; do
-          mod_path="${MODULE_ROOT}/${mod}"
-          [ "$mod" = "ap2" ] && mod_path="${AP2_MODULE}"
-          [ "$mod" = "ucp" ] && mod_path="${UCP_MODULE}"
+        for mod_path in "$AP2_MODULE" "$AP2_OTEL_MODULE" "$UCP_MODULE" "$UCP_OTEL_MODULE" "$CONNECT_MODULE"; do
           if ! printf '%s\n' "$mod_list" | grep -Fqx "${mod_path} ${VERSION}"; then
             echo "ERROR: expected ${mod_path} ${VERSION} in smoke module list" >&2
             exit 1
           fi
         done
-        if printf '%s\n' "$mod_list" | grep -Eq "^(${AP2_MODULE}|${UCP_MODULE}|${MODULE_ROOT}/).*v0\.0\.0"; then
+        if printf '%s\n' "$mod_list" | grep -Eq "^(${AP2_MODULE}|${UCP_MODULE}).*v0\.0\.0"; then
           echo "ERROR: unexpected v0.0.0 pseudo-version leaked into external consumer module" >&2
           exit 1
         fi
@@ -667,7 +669,7 @@ tasks:
         echo "OK: external smoke test passed for ${VERSION}."
 
   release:github:
-    desc: Create GitHub Releases for ap2, ucp, otel, and connect from CHANGELOG.md (optional DRAFT=true, PRERELEASE=true)
+    desc: Create GitHub Releases for ap2, ucp, otel/ap2, otel/ucp, and connect from CHANGELOG.md (optional DRAFT=true, PRERELEASE=true)
     vars:
       DRAFT: '{{.DRAFT | default "false"}}'
       PRERELEASE: '{{.PRERELEASE | default ""}}'
@@ -723,7 +725,7 @@ tasks:
 
   release:workflow:
     aliases: [release:github:workflow]
-    desc: Dispatch the GitHub Actions Release workflow (.github/workflows/release.yml) via gh CLI (STAGE=prepare-pr|wave1-ap2|wave2a-ucp|wave2b-otel|github-releases)
+    desc: Dispatch the GitHub Actions Release workflow (.github/workflows/release.yml) via gh CLI (STAGE=prepare-pr|wave1-ap2|wave2a-ucp|wave2a-ap2-otel|wave2b-ucp-otel|wave2b-connect|github-releases)
     vars:
       STAGE: '{{.STAGE | default "wave1-ap2"}}'
     preconditions:

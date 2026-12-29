@@ -1,4 +1,4 @@
-module github.com/abcubed3/ucp-ap2-go/connect
+module ucp.abcubed3.dev/connect
 
 go 1.27
 

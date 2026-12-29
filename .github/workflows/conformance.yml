@@ -25,6 +25,8 @@ on:
       - "ap2/v*"
       - "ucp/v*"
       - "otel/v*"
+      - "otel/ap2/v*"
+      - "otel/ucp/v*"
       - "connect/v*"
   schedule:
     - cron: "17 3 * * *"

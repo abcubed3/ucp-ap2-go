@@ -24,7 +24,7 @@ import (
 
 // OpenTelemetry span, metric, and instrumentation defaults for UCP subsystems.
 const (
-	DefaultInstrumentationName = "github.com/abcubed3/ucp-ap2-go/otel/ucpotel"
+	DefaultInstrumentationName = "ucp.abcubed3.dev/otel"
 
 	SpanDiscoveryFetch     = "ucp.discovery.fetch"
 	SpanNegotiateIntersect = "ucp.negotiate.intersect"

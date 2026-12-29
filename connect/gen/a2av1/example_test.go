@@ -3,7 +3,7 @@ package a2av1_test
 import (
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/connect/gen/a2av1"
+	"ucp.abcubed3.dev/connect/gen/a2av1"
 )
 
 func ExampleTask() {

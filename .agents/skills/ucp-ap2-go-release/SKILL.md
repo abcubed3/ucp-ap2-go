@@ -25,11 +25,13 @@ Project-specific developer workflow for committing, verifying, versioning, taggi
 - **Go toolchain version**: [go.work](../../../go.work) (`GO_VERSION` is read dynamically by [Taskfile.yml](../../../Taskfile.yml), [scripts/verify-standalone.sh](../../../scripts/verify-standalone.sh), [scripts/run-upstream-conformance.sh](../../../scripts/run-upstream-conformance.sh), and GitHub workflows via `go-version-file: go.work`).
 - **Module release version**: [VERSION](../../../VERSION) supplies the default `VERSION` for `task` commands, `scripts/verify-standalone.sh`, `scripts/release.sh`, and `.github/workflows/release.yml`. Override inline with `VERSION=v0.x.y`.
 - **Two-wave module topology**:
-  1. `ap2/v0.x.y` — stdlib-only; **zero** `require` and **zero** `replace` directives; never imports `ucp` or `otel`.
-  2. `ucp/v0.x.y` — requires `ap2 v0.x.y` and `github.com/modelcontextprotocol/go-sdk` only; **zero** `replace` directives.
-  3. `otel/v0.x.y` — lockstep with `ucp`; requires `ap2 v0.x.y`, `ucp v0.x.y`, and OpenTelemetry APIs only; **zero** `go.opentelemetry.io/otel/sdk` and **zero** `replace` directives.
-  4. `examples` — unpublished/untagged workspace module.
-- **Immutable Go tags**: **Never** delete, overwrite, or force-push published `ap2/v*`, `ucp/v*`, or `otel/v*` tags indexed on `proxy.golang.org` / `sum.golang.org`. Remediate regressions only with a forward patch release + `retract` directives (see [CONTRIBUTING.md](../../../CONTRIBUTING.md#release-order--retractions)).
+  1. `ap2/v0.x.y` (`ap2.abcubed3.dev`) — stdlib-only; **zero** `require` and **zero** `replace` directives; never imports `ucp`, `otel`, or `connect`.
+  2. `otel/ap2/v0.x.y` (`ap2.abcubed3.dev/otel`) — lockstep with `ap2`; requires `ap2 v0.x.y` and OpenTelemetry APIs only; **zero** `ucp`, `mcp/go-sdk`, `go.opentelemetry.io/otel/sdk`, and `replace` directives.
+  3. `ucp/v0.x.y` (`ucp.abcubed3.dev`) — requires `ap2 v0.x.y` and `github.com/modelcontextprotocol/go-sdk` only; **zero** `replace` directives.
+  4. `otel/ucp/v0.x.y` (`ucp.abcubed3.dev/otel`) — lockstep with `ucp`; requires `ap2 v0.x.y`, `ucp v0.x.y`, and OpenTelemetry APIs only; **zero** `go.opentelemetry.io/otel/sdk` and **zero** `replace` directives.
+  5. `connect/v0.x.y` (`ucp.abcubed3.dev/connect`) — lockstep with `ucp`; requires `ap2 v0.x.y`, `ucp v0.x.y`, `connectrpc.com/connect`, and `google.golang.org/protobuf`; **zero** `go.opentelemetry.io/otel/sdk` and **zero** `replace` directives.
+  6. `examples` — unpublished/untagged workspace module.
+- **Immutable Go tags**: **Never** delete, overwrite, or force-push published `ap2/v*`, `ucp/v*`, `otel/v*`, `otel/ap2/v*`, `otel/ucp/v*`, or `connect/v*` tags indexed on `proxy.golang.org` / `sum.golang.org`. Remediate regressions only with a forward patch release + `retract` directives (see [CONTRIBUTING.md](../../../CONTRIBUTING.md#release-order--retractions)).
 
 ## Developer Commit Flow
 
@@ -43,7 +45,7 @@ Write commit subjects using Conventional Commits so `task changelog:add` classif
 
 Reserved prefixes filtered out automatically by `task changelog:add`:
 
-- `chore(ucp): pin ...` and `chore(otel): pin ...` (created by [scripts/release.sh](../../../scripts/release.sh) during Wave 2)
+- `chore(ucp): pin ...`, `chore(ap2-otel): pin ...`, `chore(ucp-otel): pin ...`, `chore(otel): pin ...`, and `chore(connect): pin ...` (created by [scripts/release.sh](../../../scripts/release.sh) during Wave 2)
 - `chore(release): prepare ...` (created via `jj --no-pager commit` after `task release:prepare`, or by `scripts/release.sh --stage prepare-pr`)
 
 ### Committing & Pushing with `jj`
@@ -78,7 +80,7 @@ Run before committing or opening a PR:
 (cd ucp && GOWORK=off go generate ./schema/... && test -z "$(jj --no-pager diff --summary -- schema)")
 
 # 2. Run workspace race tests
-go test -race ./ap2/... ./ucp/... ./otel/... ./examples/...
+go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/...
 
 # 3. Verify standalone GOWORK=off builds, tests, and module/import invariants
 ./scripts/verify-standalone.sh
@@ -169,10 +171,10 @@ jj --no-pager git push --tag <tag>
 For tags via `Taskfile.yml` (`jj --no-pager tag set` / `jj --no-pager git push --tag`):
 
 ```sh
-task tag:add [VERSION=v0.x.y] [MOD=root|ap2|ucp|otel|all] [PUSH=true] [REV=<revset>]
+task tag:add [VERSION=v0.x.y] [MOD=root|ap2|ucp|otel/ap2|otel/ucp|connect|all] [PUSH=true] [REV=<revset>]
 ```
 
-> Use `task tag:release` (alias `task tag:all`) or `task release:publish` rather than `task tag:add MOD=all` for Go module releases, because `scripts/release.sh` waits for `proxy.golang.org` indexing and pins `ap2@v0.x.y` / `ucp@v0.x.y` in `ucp/go.mod` and `otel/go.mod` between waves.
+> Use `task tag:release` (alias `task tag:all`) or `task release:publish` rather than `task tag:add MOD=all` for Go module releases, because `scripts/release.sh` waits for `proxy.golang.org` indexing and pins `ap2@v0.x.y` / `ucp@v0.x.y` in `ucp/go.mod`, `otel/ap2/go.mod`, `otel/ucp/go.mod`, and `connect/go.mod` between waves.
 
 ## Quick Command Reference & Verification
 

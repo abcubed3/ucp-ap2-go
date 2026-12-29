@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"slices"
 
-	ucprpcv1 "github.com/abcubed3/ucp-ap2-go/connect/gen/ucprpcv1"
+	ucprpcv1 "ucp.abcubed3.dev/connect/gen/ucprpcv1"
 	"ucp.abcubed3.dev/transport"
 )
 

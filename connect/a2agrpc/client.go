@@ -19,8 +19,8 @@ import (
 	"connectrpc.com/connect"
 
 	ap2a2a "ap2.abcubed3.dev/a2a"
-	ucpconnect "github.com/abcubed3/ucp-ap2-go/connect"
-	"github.com/abcubed3/ucp-ap2-go/connect/gen/a2av1"
+	ucpconnect "ucp.abcubed3.dev/connect"
+	"ucp.abcubed3.dev/connect/gen/a2av1"
 	"ucp.abcubed3.dev/ap2bridge"
 	"ucp.abcubed3.dev/discovery"
 	"ucp.abcubed3.dev/identity"

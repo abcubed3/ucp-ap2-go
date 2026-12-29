@@ -6,10 +6,10 @@ const moduleOptions = {
     packageURL: "https://pkg.go.dev/ucp.abcubed3.dev",
   },
   otel: {
-    command: "go get github.com/abcubed3/ucp-ap2-go/otel@v0.3.0",
+    command: "go get ucp.abcubed3.dev/otel@v0.3.0",
     description: "Optional OpenTelemetry adapters for UCP hooks, trace context, and protocol events.",
     detail: "Lockstep with UCP · API packages only",
-    packageURL: "https://pkg.go.dev/github.com/abcubed3/ucp-ap2-go/otel",
+    packageURL: "https://pkg.go.dev/ucp.abcubed3.dev/otel",
   },
 };
 

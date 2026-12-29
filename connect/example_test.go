@@ -3,7 +3,7 @@ package connect_test
 import (
 	"fmt"
 
-	"github.com/abcubed3/ucp-ap2-go/connect"
+	"ucp.abcubed3.dev/connect"
 	"ucp.abcubed3.dev/transport/a2a"
 )
 

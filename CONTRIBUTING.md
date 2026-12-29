@@ -9,7 +9,7 @@ Thank you for contributing to `ucp-ap2-go`! This guide covers the `go.work` mult
 
 ## Prerequisites
 
-* **Go `1.27+`** (required across `go.work`, `ap2/go.mod`, `ucp/go.mod`, `otel/go.mod`, and `examples/go.mod`).
+* **Go `1.27+`** (required across `go.work`, `ap2/go.mod`, `ucp/go.mod`, `otel/ap2/go.mod`, `otel/ucp/go.mod`, `connect/go.mod`, and `examples/go.mod`).
 * Optional CI/verification tools:
   ```sh
   go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
@@ -25,22 +25,25 @@ Thank you for contributing to `ucp-ap2-go`! This guide covers the `go.work` mult
 
 ## Workspace (`go.work`) Workflow
 
-The repository root contains a `go.work` workspace (and no root `go.mod`) spanning four modules:
+The repository root contains a `go.work` workspace (and no root `go.mod`) spanning six modules:
 
-* `./ap2` — published (`ap2/v0.x.y`), **stdlib-only** (zero `require` or `replace` directives; must never import `ucp`).
-* `./ucp` — published (`ucp/v0.x.y`), requires `ap2` and `github.com/modelcontextprotocol/go-sdk` (zero `replace` directives).
-* `./otel` — published (`otel/v0.x.y`, lockstep with `ucp`), requires `ap2`, `ucp`, and OpenTelemetry APIs only (**must never** depend on `go.opentelemetry.io/otel/sdk`; zero `replace` directives).
+* `./ap2` — published (`ap2/v0.x.y`, `ap2.abcubed3.dev`), **stdlib-only** (zero `require` or `replace` directives; must never import `ucp`, `otel`, or `connect`).
+* `./ucp` — published (`ucp/v0.x.y`, `ucp.abcubed3.dev`), requires `ap2` and `github.com/modelcontextprotocol/go-sdk` (zero `replace` directives).
+* `./otel/ap2` — published (`otel/ap2/v0.x.y`, `ap2.abcubed3.dev/otel`, lockstep with `ap2`), requires `ap2` and OpenTelemetry APIs only (**must never** depend on `ucp`, `github.com/modelcontextprotocol/go-sdk`, or `go.opentelemetry.io/otel/sdk`; zero `replace` directives).
+* `./otel/ucp` — published (`otel/ucp/v0.x.y`, `ucp.abcubed3.dev/otel`, lockstep with `ucp`), requires `ap2`, `ucp`, and OpenTelemetry APIs only (**must never** depend on `go.opentelemetry.io/otel/sdk`; zero `replace` directives).
+* `./connect` — published (`connect/v0.x.y`, `ucp.abcubed3.dev/connect`, lockstep with `ucp`), requires `ap2`, `ucp`, `connectrpc.com/connect`, and `google.golang.org/protobuf` (**must never** depend on `go.opentelemetry.io/otel/sdk`; zero `replace` directives).
 * `./examples` — unpublished/untagged demo binaries and `otel/sdk` integration tests.
 
 Because there is no root `go.mod`, run workspace commands with explicit module package paths from the repository root (or inside each module directory):
 
 ```sh
 # Run race-enabled tests across the whole workspace
-go test -race ./ap2/... ./ucp/... ./otel/... ./examples/...
+go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/...
 
 # Run linters and vulnerability scans per module
-for mod in ./ap2 ./ucp ./otel ./examples; do
-  (cd "$mod" && golangci-lint run -c ../.golangci.yml ./... && govulncheck ./...)
+ROOT="$PWD"
+for mod in ./ap2 ./ucp ./otel/ap2 ./otel/ucp ./connect ./examples; do
+  (cd "$ROOT/$mod" && golangci-lint run -c "$ROOT/.golangci.yml" ./... && govulncheck ./...)
 done
 ```
 
@@ -71,11 +74,12 @@ External adopters install `ap2`, `ucp`, and `otel` with `GOWORK=off`, where Go i
 ./scripts/verify-standalone.sh
 ```
 
-This script reads the Go version from `go.work` and module version from `./VERSION` (or `ucp/go.mod`), packages local `./ap2`, `./ucp`, and `./otel` trees into an ephemeral `GOPROXY=file://...` directory, runs `CGO_ENABLED=0 GOWORK=off GOSUMDB=off go test -mod=mod ./...` in isolated scratch copies outside `go.work`, and asserts:
-1. `ap2/go.mod` has **zero** `require` directives and `ap2` packages never import `ucp` or `otel`.
+This script reads the Go version from `go.work` and module version from `./VERSION` (or `ucp/go.mod`), packages local `./ap2`, `./ucp`, `./otel/ap2`, `./otel/ucp`, and `./connect` trees into an ephemeral `GOPROXY=file://...` directory, runs `CGO_ENABLED=0 GOWORK=off GOSUMDB=off go test -mod=mod ./...` in isolated scratch copies outside `go.work`, and asserts:
+1. `ap2/go.mod` has **zero** `require` directives and `ap2` packages never import `ucp`, `otel`, or `connect`.
 2. `ucp/go.mod` directly requires only `ap2` and `github.com/modelcontextprotocol/go-sdk`.
-3. `otel/go.mod` contains **zero** `go.opentelemetry.io/otel/sdk` dependencies or imports.
-4. None of `ap2/go.mod`, `ucp/go.mod`, or `otel/go.mod` contain `replace` directives.
+3. `otel/ap2/go.mod` contains **zero** `ucp`, `github.com/modelcontextprotocol/go-sdk`, or `go.opentelemetry.io/otel/sdk` dependencies or imports.
+4. `otel/ucp/go.mod` and `connect/go.mod` contain **zero** `go.opentelemetry.io/otel/sdk` dependencies or imports.
+5. None of the five published modules contain `replace` directives.
 
 ---
 

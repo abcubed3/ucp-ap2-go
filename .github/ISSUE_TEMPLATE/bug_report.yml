@@ -29,12 +29,14 @@ body:
   - type: textarea
     id: module-versions
     attributes:
-      label: Module Versions (`ap2`, `ucp`, `otel`)
+      label: Module Versions (`ap2`, `ucp`, `otel/ap2`, `otel/ucp`, `connect`)
       description: Versions from `go.mod` / `go list -m` for the affected modules.
       placeholder: |
-        ap2.abcubed3.dev v0.1.0
-        ucp.abcubed3.dev v0.1.0
-        github.com/abcubed3/ucp-ap2-go/otel v0.1.0
+        ap2.abcubed3.dev v0.3.0
+        ap2.abcubed3.dev/otel v0.3.0
+        ucp.abcubed3.dev v0.3.0
+        ucp.abcubed3.dev/otel v0.3.0
+        ucp.abcubed3.dev/connect v0.3.0
     validations:
       required: true
 

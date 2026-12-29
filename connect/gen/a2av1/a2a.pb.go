@@ -2165,7 +2165,7 @@ const file_a2a_v1_a2a_proto_rawDesc = "" +
 	"\n" +
 	"CancelTask\x12\x19.a2a.v1.CancelTaskRequest\x1a\f.a2a.v1.Task\x12K\n" +
 	"\x0fSubscribeToTask\x12\x1e.a2a.v1.SubscribeToTaskRequest\x1a\x16.a2a.v1.StreamResponse0\x01\x12N\n" +
-	"\x14GetExtendedAgentCard\x12#.a2a.v1.GetExtendedAgentCardRequest\x1a\x11.a2a.v1.AgentCardB8Z6github.com/abcubed3/ucp-ap2-go/connect/gen/a2av1;a2av1b\x06proto3"
+	"\x14GetExtendedAgentCard\x12#.a2a.v1.GetExtendedAgentCardRequest\x1a\x11.a2a.v1.AgentCardB*Z(ucp.abcubed3.dev/connect/gen/a2av1;a2av1b\x06proto3"
 
 var (
 	file_a2a_v1_a2a_proto_rawDescOnce sync.Once
