@@ -1,5 +1,5 @@
-ap2.abcubed3.dev v0.3.0 h1:y1ziNnmCNPMSEZiFQTBXKjIYl3+CkQCgld5Ozljc5Pc=
-ap2.abcubed3.dev v0.3.0/go.mod h1:20fs3bOqiIlsKg5CrmwxFCUprt+Q2h87aXA/dTi1xhI=
+ap2.abcubed3.dev v0.4.0 h1:6CjkLzoZbwOGFz3cO06QCrKqAtljVz83blqO6uggBOY=
+ap2.abcubed3.dev v0.4.0/go.mod h1:20fs3bOqiIlsKg5CrmwxFCUprt+Q2h87aXA/dTi1xhI=
 github.com/golang-jwt/jwt/v5 v5.3.1 h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=
 github.com/golang-jwt/jwt/v5 v5.3.1/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
