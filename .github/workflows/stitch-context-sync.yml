@@ -1,0 +1,76 @@
+name: Stitch Sites A11y Context Sync
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "sites/**"
+      - "scripts/sync-stitch-sites-a11y.sh"
+      - ".github/workflows/stitch-context-sync.yml"
+      - ".stitch.json"
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Validate schema and preview payload without updating Stitch Loop"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stitch-sites-a11y-sync
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: Audit sites/ap2 & sites/ucp and Sync Stitch Loop Context
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install Stitch CLI and enable Loop
+        run: |
+          npm install -g @google/stitch
+          stitch --version
+          stitch enable loop
+
+      - name: Run sites accessibility audit and sync rolling Stitch Loop context
+        env:
+          STITCH_API_KEY: ${{ secrets.STITCH_API_KEY }}
+          STITCH_BASE_URL: https://stitch.googleapis.com/v2alpha
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          flags=(
+            --json-out /tmp/sites-a11y-audit.json
+            --markdown-out /tmp/sites-a11y-audit.md
+          )
+          if [ "$DRY_RUN" = "true" ]; then
+            flags+=(--dry-run)
+            if [ -z "${STITCH_API_KEY:-}" ]; then
+              echo "STITCH_API_KEY not set; running offline dry-run with --skip-remote-lookup."
+              flags+=(--skip-remote-lookup)
+            fi
+          elif [ -z "${STITCH_API_KEY:-}" ]; then
+            echo "ERROR: STITCH_API_KEY repository secret is not configured. Add it under Settings > Secrets and variables > Actions." >&2
+            exit 1
+          fi
+          ./scripts/sync-stitch-sites-a11y.sh "${flags[@]}"
+
+      - name: Write audit summary to step summary
+        if: always()
+        run: |
+          if [ -f /tmp/sites-a11y-audit.md ]; then
+            cat /tmp/sites-a11y-audit.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No audit Markdown report was produced." >> "$GITHUB_STEP_SUMMARY"
+          fi

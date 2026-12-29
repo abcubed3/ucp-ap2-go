@@ -731,3 +731,47 @@ tasks:
         [ "$SKIP_PREFLIGHT" = "true" ] && flags+=(--skip-preflight)
         [ "$SKIP_SMOKE" = "true" ] && flags+=(--skip-smoke)
         ./scripts/release.sh publish "${flags[@]}" "$VERSION"
+
+  stitch:sites-a11y:dry-run:
+    desc: Audit sites/ap2 and sites/ucp and preview Stitch Loop context sync (DRY_RUN, JSON_OUT, MARKDOWN_OUT, WORKSPACE, SKIP_REMOTE_LOOKUP)
+    vars:
+      JSON_OUT: '{{.JSON_OUT | default ""}}'
+      MARKDOWN_OUT: '{{.MARKDOWN_OUT | default ""}}'
+      WORKSPACE: '{{.WORKSPACE | default ""}}'
+      SKIP_REMOTE_LOOKUP: '{{.SKIP_REMOTE_LOOKUP | default "false"}}'
+    env:
+      JSON_OUT: '{{.JSON_OUT}}'
+      MARKDOWN_OUT: '{{.MARKDOWN_OUT}}'
+      WORKSPACE: '{{.WORKSPACE}}'
+      SKIP_REMOTE_LOOKUP: '{{.SKIP_REMOTE_LOOKUP}}'
+    cmds:
+      - |
+        set -euo pipefail
+        flags=(--dry-run)
+        [ -n "$JSON_OUT" ] && flags+=(--json-out "$JSON_OUT")
+        [ -n "$MARKDOWN_OUT" ] && flags+=(--markdown-out "$MARKDOWN_OUT")
+        [ -n "$WORKSPACE" ] && flags+=(--workspace "$WORKSPACE")
+        [ "$SKIP_REMOTE_LOOKUP" = "true" ] && flags+=(--skip-remote-lookup)
+        ./scripts/sync-stitch-sites-a11y.sh "${flags[@]}"
+
+  stitch:sites-a11y:sync:
+    desc: Audit sites/ap2 and sites/ucp and refresh rolling Stitch Loop context snapshot (DRY_RUN, JSON_OUT, MARKDOWN_OUT, WORKSPACE)
+    vars:
+      DRY_RUN: '{{.DRY_RUN | default "false"}}'
+      JSON_OUT: '{{.JSON_OUT | default ""}}'
+      MARKDOWN_OUT: '{{.MARKDOWN_OUT | default ""}}'
+      WORKSPACE: '{{.WORKSPACE | default ""}}'
+    env:
+      DRY_RUN: '{{.DRY_RUN}}'
+      JSON_OUT: '{{.JSON_OUT}}'
+      MARKDOWN_OUT: '{{.MARKDOWN_OUT}}'
+      WORKSPACE: '{{.WORKSPACE}}'
+    cmds:
+      - |
+        set -euo pipefail
+        flags=()
+        [ "$DRY_RUN" = "true" ] && flags+=(--dry-run)
+        [ -n "$JSON_OUT" ] && flags+=(--json-out "$JSON_OUT")
+        [ -n "$MARKDOWN_OUT" ] && flags+=(--markdown-out "$MARKDOWN_OUT")
+        [ -n "$WORKSPACE" ] && flags+=(--workspace "$WORKSPACE")
+        ./scripts/sync-stitch-sites-a11y.sh "${flags[@]}"
