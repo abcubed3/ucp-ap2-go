@@ -906,10 +906,10 @@ func buildMerchantProfileForVersion(
 	var mapOrder map[string][]string
 	if handlers.Checkout != nil {
 		paymentHandlers[payment.HandlerGooglePay] = []discovery.PaymentHandlerEntry{
-			{ID: "google_pay", Version: "2.0", Spec: "https://pay.google.com/ucp/handler"},
+			{ID: "google_pay", Version: ver, Spec: "https://pay.google.com/ucp/handler"},
 		}
 		paymentHandlers["com.example.card"] = []discovery.PaymentHandlerEntry{
-			{ID: "card", Version: "1.0", Spec: "https://example.com/ucp/card"},
+			{ID: "card", Version: ver, Spec: "https://example.com/ucp/card"},
 		}
 		paymentHandlers[schema.AP2MandateExtensionID] = []discovery.PaymentHandlerEntry{
 			{ID: "ap2_mandate", Version: ver, Spec: "https://ucp.dev/" + ver + "/specification/ap2-mandate"},
@@ -3783,8 +3783,8 @@ func (m *Merchant) normalizePayment(in *schema.PaymentBlock) *schema.PaymentBloc
 		cp := *in
 		if len(cp.Handlers) == 0 {
 			cp.Handlers = []schema.PaymentHandlerRef{
-				{ID: "google_pay", Name: payment.HandlerGooglePay, Version: "2.0"},
-				{ID: "card", Name: "com.example.card", Version: "1.0"},
+				{ID: "google_pay", Name: payment.HandlerGooglePay, Version: schema.SpecVersion},
+				{ID: "card", Name: "com.example.card", Version: schema.SpecVersion},
 				{ID: "ap2_mandate", Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion},
 			}
 		}
@@ -3792,8 +3792,8 @@ func (m *Merchant) normalizePayment(in *schema.PaymentBlock) *schema.PaymentBloc
 	}
 	return &schema.PaymentBlock{
 		Handlers: []schema.PaymentHandlerRef{
-			{ID: "google_pay", Name: payment.HandlerGooglePay, Version: "2.0"},
-			{ID: "card", Name: "com.example.card", Version: "1.0"},
+			{ID: "google_pay", Name: payment.HandlerGooglePay, Version: schema.SpecVersion},
+			{ID: "card", Name: "com.example.card", Version: schema.SpecVersion},
 			{ID: "ap2_mandate", Name: schema.AP2MandateExtensionID, Version: schema.SpecVersion},
 		},
 	}

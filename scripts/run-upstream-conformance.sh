@@ -1560,6 +1560,39 @@ func checkGoToSignedVerifier(ctx context.Context, proxyBaseURL string, tlsClient
 	return nil
 }
 
+type conformanceAgentProfileRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (rt *conformanceAgentProfileRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	base := rt.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(r)
+	if err != nil || resp == nil || resp.StatusCode != http.StatusOK {
+		return resp, err
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if !strings.Contains(ct, "application/json") || resp.Body == nil {
+		return resp, nil
+	}
+	raw, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	normalized, normErr := (legacy.Codec20260408{}).NormalizeRequestJSON("profile", raw)
+	if normErr != nil {
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		return resp, nil
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(normalized))
+	resp.ContentLength = int64(len(normalized))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(normalized)))
+	return resp, nil
+}
+
 // startGoConformanceTargets starts two TLS listeners on 0.0.0.0:
 //   1. Direct Go ucpcheck.Server (WithRequireSignatures(false) + opt-in simulation secret)
 //   2. Proxied Go Gateway (proxy.NewRESTProxyHandler + proxy.NewMCPProxyHandler fronting #1)
@@ -1585,8 +1618,13 @@ func startGoConformanceTargets(simSecret string) (*httptest.Server, *httptest.Se
 	_, proxyPort, _ := net.SplitHostPort(proxyLn.Addr().String())
 	proxyContainerBase := "https://host.docker.internal:" + proxyPort
 
-	// Allow fetching agent profile served by the conformance container over loopback.
+	// Allow fetching agent profile served by the conformance container over loopback
+	// and normalize upstream conformance's string-typed extends fields while preserving ucp.version.
 	agentFetcher := discovery.NewFetcher(
+		discovery.WithHTTPClient(&http.Client{
+			Transport: &conformanceAgentProfileRoundTripper{base: http.DefaultTransport},
+			Timeout:   10 * time.Second,
+		}),
 		discovery.WithAllowInsecureLoopback(true),
 		discovery.WithNegativeCache(0, 0),
 	)
@@ -1595,6 +1633,7 @@ func startGoConformanceTargets(simSecret string) (*httptest.Server, *httptest.Se
 		ucpcheck.WithBaseURL(directContainerBase),
 		ucpcheck.WithAllowInsecureLoopback(true),
 		ucpcheck.WithRequireSignatures(false),
+		ucpcheck.WithAP2(true),
 		ucpcheck.WithProfileFetcher(agentFetcher),
 		ucpcheck.WithConformanceSimulationSecret(simSecret),
 	)
@@ -1724,18 +1763,26 @@ func runUpstreamConformanceSuite(image string, baseCmd []string, targetBaseURL, 
 		"--conformance_input=/fixtures/conformance_input.json",
 		"--fixture_config=/fixtures/test_fixtures.json",
 		"--test_data_dir=/fixtures",
-		"--mock_agent_port=8285",
-		"--mock_webhook_port=8284",
+		fmt.Sprintf("--mock_agent_port=%d", agentPort),
+		fmt.Sprintf("--mock_webhook_port=%d", webhookPort),
 		fmt.Sprintf("--agent_profile_url=http://127.0.0.1:%d/profiles/agent.json", agentPort),
 		fmt.Sprintf("--webhook_base_url=http://127.0.0.1:%d", webhookPort),
 	)
-	return runDockerCheck(image, args, []string{
-		"-p", fmt.Sprintf("127.0.0.1:%d:8285", agentPort),
-		"-p", fmt.Sprintf("127.0.0.1:%d:8284", webhookPort),
+	wrappedCmd := append(
+		[]string{
+			"sh", "-c",
+			`python3 -c 'import certifi, pathlib; pathlib.Path("/tmp/ca-bundle.pem").write_text(pathlib.Path(certifi.where()).read_text() + "\n" + pathlib.Path("/certs/conf-ca.pem").read_text())' && exec "$@"`,
+			"--",
+		},
+		args...,
+	)
+	return runDockerCheck(image, wrappedCmd, []string{
+		"-p", fmt.Sprintf("127.0.0.1:%d:%d", agentPort, agentPort),
+		"-p", fmt.Sprintf("127.0.0.1:%d:%d", webhookPort, webhookPort),
 		"-v", certsDir + ":/certs:ro",
-		"-e", "SSL_CERT_FILE=/certs/conf-ca.pem",
-		"-e", "REQUESTS_CA_BUNDLE=/certs/conf-ca.pem",
-		"-e", "CURL_CA_BUNDLE=/certs/conf-ca.pem",
+		"-e", "SSL_CERT_FILE=/tmp/ca-bundle.pem",
+		"-e", "REQUESTS_CA_BUNDLE=/tmp/ca-bundle.pem",
+		"-e", "CURL_CA_BUNDLE=/tmp/ca-bundle.pem",
 	})
 }
 

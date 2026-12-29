@@ -12,6 +12,7 @@
   "currency": "USD",
   "allow_unreachable_urls": [
     "example.com/ucp/",
+    "pay.google.com/ucp/",
     "ucp.dev/2026-08-25/"
   ],
   "items": [
