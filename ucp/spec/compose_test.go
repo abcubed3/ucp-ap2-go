@@ -342,6 +342,102 @@ func TestCompositionCacheBoundsPurgeAndConcurrency(t *testing.T) {
 	}
 }
 
+func TestCompositionCacheClockEvictionAndPurge(t *testing.T) {
+	s1, err := schematest.Compile([]byte(`{"type":"object"}`))
+	if err != nil {
+		t.Fatalf("Compile s1: %v", err)
+	}
+	s2, err := schematest.Compile([]byte(`{"type":"object","additionalProperties":true}`))
+	if err != nil {
+		t.Fatalf("Compile s2: %v", err)
+	}
+
+	cache := newCompositionCache(3)
+	k1 := compositionCacheKey{version: "v1", op: "op1"}
+	k2 := compositionCacheKey{version: "v1", op: "op2"}
+	k3 := compositionCacheKey{version: "v2", op: "op3"}
+	k4 := compositionCacheKey{version: "v2", op: "op4"}
+
+	cache.put(k1, s1)
+	cache.put(k2, s1)
+	cache.put(k3, s1)
+
+	// Clear visited bits by triggering one eviction (k1 evicted after full sweep,
+	// leaving k2 and k3 with visited=false and k4 with visited=true).
+	cache.put(k4, s1)
+	if got := cache.len(); got != 3 {
+		t.Fatalf("len after first eviction = %d, want 3", got)
+	}
+	if _, ok := cache.get(k1); ok {
+		t.Fatal("expected k1 to be evicted")
+	}
+
+	// Access k2 so its visited bit is set to true (second chance), while k3 remains unvisited.
+	if got, ok := cache.get(k2); !ok || got != s1 {
+		t.Fatalf("expected k2 hit with s1, got ok=%v", ok)
+	}
+
+	// Inserting k5 should skip k2 (clearing its visited bit) and evict k3.
+	k5 := compositionCacheKey{version: "v2", op: "op5"}
+	cache.put(k5, s1)
+	if _, ok := cache.get(k2); !ok {
+		t.Fatal("expected k2 to survive via Clock second chance")
+	}
+	if _, ok := cache.get(k3); ok {
+		t.Fatal("expected unvisited k3 to be evicted")
+	}
+
+	// Updating an existing key must replace its schema without growing length.
+	cache.put(k2, s2)
+	if got := cache.len(); got != 3 {
+		t.Fatalf("len after overwrite = %d, want 3", got)
+	}
+	if got, ok := cache.get(k2); !ok || got != s2 {
+		t.Fatalf("expected k2 overwrite to return s2, got ok=%v", ok)
+	}
+
+	// Purging v1 removes only v1 entries (k2) while retaining v2 entries (k4, k5).
+	cache.purgeVersion("v1")
+	if got := cache.len(); got != 2 {
+		t.Fatalf("len after purgeVersion(v1) = %d, want 2", got)
+	}
+	if _, ok := cache.get(k2); ok {
+		t.Fatal("expected v1 entry k2 to be purged")
+	}
+	if _, ok := cache.get(k4); !ok {
+		t.Fatal("expected v2 entry k4 to remain after purgeVersion(v1)")
+	}
+	if _, ok := cache.get(k5); !ok {
+		t.Fatal("expected v2 entry k5 to remain after purgeVersion(v1)")
+	}
+
+	// Concurrent gets, overwrites, evictions, and purges must be race-free and never livelock.
+	small := newCompositionCache(2)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 200 {
+				k := compositionCacheKey{
+					version: fmt.Sprintf("v%d", i%2),
+					op:      fmt.Sprintf("op_%d", (g+i)%4),
+				}
+				switch {
+				case i%3 == 0:
+					small.put(k, s1)
+				case i%17 == 0:
+					small.purgeVersion("v0")
+				default:
+					small.get(k)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if got := small.len(); got > 2 {
+		t.Fatalf("small cache len = %d, exceeds capacity 2", got)
+	}
+}
+
 func BenchmarkValidateSessionOperation(b *testing.B) {
 	reg := DefaultRegistry()
 	exts := []string{"dev.ucp.shopping.discount", "dev.ucp.common.loyalty"}

@@ -2,13 +2,13 @@ package spec
 
 import (
 	"bytes"
-	"container/list"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"ucp.abcubed3.dev/internal/schematest"
 )
@@ -23,17 +23,22 @@ type compositionCacheKey struct {
 }
 
 type compositionCacheEntry struct {
-	key    compositionCacheKey
-	schema *schematest.Schema
+	key     compositionCacheKey
+	schema  *schematest.Schema
+	visited atomic.Bool
 }
 
-// compositionCache is a concurrency-safe bounded LRU cache for dynamically
-// composed and directionally resolved Draft 2020-12 schemas.
+// compositionCache is a concurrency-safe bounded cache for dynamically
+// composed and directionally resolved Draft 2020-12 schemas. Reads are
+// lock-free via sync.Map with an atomic Clock reference bit; mutations and
+// bounded Clock (second-chance) eviction are serialized by mu.
 type compositionCache struct {
-	mu       sync.RWMutex
+	entries  sync.Map // map[compositionCacheKey]*compositionCacheEntry
+	mu       sync.Mutex
 	capacity int
-	ll       *list.List
-	entries  map[compositionCacheKey]*list.Element
+	ring     []*compositionCacheEntry
+	hand     int
+	index    map[compositionCacheKey]int
 	inflight map[compositionCacheKey]*compositionCall
 }
 
@@ -49,67 +54,96 @@ func newCompositionCache(capacity int) *compositionCache {
 	}
 	return &compositionCache{
 		capacity: capacity,
-		ll:       list.New(),
-		entries:  make(map[compositionCacheKey]*list.Element, min(capacity, 64)),
+		ring:     make([]*compositionCacheEntry, 0, min(capacity, 64)),
+		index:    make(map[compositionCacheKey]int, min(capacity, 64)),
 	}
 }
 
 func (c *compositionCache) get(key compositionCacheKey) (*schematest.Schema, bool) {
-	c.mu.RLock()
-	elem, ok := c.entries[key]
+	v, ok := c.entries.Load(key)
 	if !ok {
-		c.mu.RUnlock()
 		return nil, false
 	}
-	s := elem.Value.(*compositionCacheEntry).schema
-	isFront := elem == c.ll.Front()
-	c.mu.RUnlock()
-	if isFront {
-		return s, true
+	entry := v.(*compositionCacheEntry)
+	if !entry.visited.Load() {
+		entry.visited.Store(true)
 	}
-	c.mu.Lock()
-	if cur, ok := c.entries[key]; ok {
-		c.ll.MoveToFront(cur)
-	}
-	c.mu.Unlock()
-	return s, true
+	return entry.schema, true
 }
 
 func (c *compositionCache) put(key compositionCacheKey, s *schematest.Schema) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if elem, ok := c.entries[key]; ok {
-		elem.Value.(*compositionCacheEntry).schema = s
-		c.ll.MoveToFront(elem)
+	c.putLocked(key, s)
+}
+
+func (c *compositionCache) putLocked(key compositionCacheKey, s *schematest.Schema) {
+	entry := &compositionCacheEntry{key: key, schema: s}
+	entry.visited.Store(true)
+
+	if idx, ok := c.index[key]; ok {
+		c.ring[idx] = entry
+		c.entries.Store(key, entry)
 		return
 	}
-	elem := c.ll.PushFront(&compositionCacheEntry{key: key, schema: s})
-	c.entries[key] = elem
-	for c.ll.Len() > c.capacity {
-		oldest := c.ll.Back()
-		if oldest == nil {
+
+	if len(c.ring) < c.capacity {
+		c.index[key] = len(c.ring)
+		c.ring = append(c.ring, entry)
+		c.entries.Store(key, entry)
+		return
+	}
+
+	n := len(c.ring)
+	if c.hand >= n {
+		c.hand = 0
+	}
+	for range n {
+		victim := c.ring[c.hand]
+		if !victim.visited.Swap(false) {
 			break
 		}
-		c.ll.Remove(oldest)
-		delete(c.entries, oldest.Value.(*compositionCacheEntry).key)
+		c.hand++
+		if c.hand == n {
+			c.hand = 0
+		}
+	}
+	victim := c.ring[c.hand]
+	c.entries.Delete(victim.key)
+	delete(c.index, victim.key)
+	c.ring[c.hand] = entry
+	c.index[key] = c.hand
+	c.entries.Store(key, entry)
+	c.hand++
+	if c.hand == n {
+		c.hand = 0
 	}
 }
 
 func (c *compositionCache) purgeVersion(version string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for k, elem := range c.entries {
-		if k.version == version {
-			c.ll.Remove(elem)
-			delete(c.entries, k)
+	kept := c.ring[:0]
+	for _, entry := range c.ring {
+		if entry.key.version == version {
+			c.entries.Delete(entry.key)
+			delete(c.index, entry.key)
+			continue
 		}
+		c.index[entry.key] = len(kept)
+		kept = append(kept, entry)
+	}
+	clear(c.ring[len(kept):])
+	c.ring = kept
+	if len(c.ring) == 0 || c.hand >= len(c.ring) {
+		c.hand = 0
 	}
 }
 
 func (c *compositionCache) len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.entries)
+	return len(c.ring)
 }
 
 // ValidateSessionOperationRequest validates a raw request payload for the named
@@ -201,10 +235,9 @@ func (r *Registry) getOrComposeSchema(
 	}
 
 	cache.mu.Lock()
-	if elem, ok := cache.entries[key]; ok {
-		s := elem.Value.(*compositionCacheEntry).schema
+	if cached, ok := cache.get(key); ok {
 		cache.mu.Unlock()
-		return s, nil
+		return cached, nil
 	}
 	if call, ok := cache.inflight[key]; ok {
 		cache.mu.Unlock()
@@ -231,21 +264,7 @@ func (r *Registry) getOrComposeSchema(
 	cache.mu.Lock()
 	delete(cache.inflight, key)
 	if err == nil {
-		if elem, ok := cache.entries[key]; ok {
-			elem.Value.(*compositionCacheEntry).schema = composed
-			cache.ll.MoveToFront(elem)
-		} else {
-			elem := cache.ll.PushFront(&compositionCacheEntry{key: key, schema: composed})
-			cache.entries[key] = elem
-			for cache.ll.Len() > cache.capacity {
-				oldest := cache.ll.Back()
-				if oldest == nil {
-					break
-				}
-				cache.ll.Remove(oldest)
-				delete(cache.entries, oldest.Value.(*compositionCacheEntry).key)
-			}
-		}
+		cache.putLocked(key, composed)
 	}
 	cache.mu.Unlock()
 	call.mu.Unlock()

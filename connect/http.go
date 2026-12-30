@@ -402,9 +402,21 @@ func (rt *clientRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	if err != nil {
 		return nil, err
 	}
-	if rt.verifyResponses != nil && canVerifyInboundResponse(resp) {
+	if rt.verifyResponses != nil {
+		if !canVerifyInboundResponse(resp) {
+			ct := ""
+			if resp != nil {
+				ct = parsedMediaType(resp.Header.Get("Content-Type"))
+				if resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+			}
+			return nil, fmt.Errorf("%w: RFC 9421 response verification is not supported for response media type %q", transport.ErrUnauthorized, ct)
+		}
 		if _, vErr := signing.VerifyResponse(resp, r, *rt.verifyResponses); vErr != nil {
-			_ = resp.Body.Close()
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			return nil, fmt.Errorf("%w: response signature verification failed: %w", transport.ErrUnauthorized, vErr)
 		}
 	}

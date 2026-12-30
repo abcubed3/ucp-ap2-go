@@ -265,6 +265,10 @@ func NewClient(endpoint string, opts ...ClientOption) (*Client, error) {
 		(c.protocol == ucpconnect.ProtocolGRPC || c.protocol == ucpconnect.ProtocolGRPCWeb) {
 		return nil, fmt.Errorf("%w: RFC 9421 request signing requires ProtocolConnect (not %s)", transport.ErrInvalidRequest, c.protocol)
 	}
+	if c.verifyResponses != nil &&
+		(c.protocol == ucpconnect.ProtocolGRPC || c.protocol == ucpconnect.ProtocolGRPCWeb) {
+		return nil, fmt.Errorf("%w: RFC 9421 response verification requires ProtocolConnect (not %s)", transport.ErrInvalidRequest, c.protocol)
+	}
 	if c.extensionURI == "" {
 		c.extensionURI = a2a.ExtensionURIForVersion(c.cfg.NegotiatedVersion)
 	}

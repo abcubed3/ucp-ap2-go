@@ -2,8 +2,12 @@ package backend_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +19,7 @@ import (
 	ucprpcv1 "ucp.abcubed3.dev/connect/gen/ucprpcv1"
 	"ucp.abcubed3.dev/identity"
 	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/signing"
 	"ucp.abcubed3.dev/transport"
 )
 
@@ -333,5 +338,54 @@ func TestRecoverableContinueURLValidation(t *testing.T) {
 	var recErr *transport.RecoverableError
 	if !errors.As(err, &recErr) || recErr.ContinueURL != "http://127.0.0.1:9999/continue" {
 		t.Fatalf("expected recoverable error with loopback continue_url, got %v", err)
+	}
+}
+
+func TestVerifyResponsesFailClosed(t *testing.T) {
+	t.Parallel()
+
+	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	verifyOpts := signing.VerifyOptions{
+		PublicKey: &srvKey.PublicKey,
+	}
+
+	// Default protocol (ProtocolGRPC) must be rejected with ErrInvalidRequest.
+	if _, err := backend.NewCheckoutService(
+		"https://backend.example",
+		backend.WithVerifyResponses(verifyOpts),
+	); !errors.Is(err, transport.ErrInvalidRequest) {
+		t.Fatalf("default ProtocolGRPC with WithVerifyResponses err = %v, want ErrInvalidRequest", err)
+	}
+
+	// Explicit ProtocolGRPCWeb must be rejected with ErrInvalidRequest.
+	if _, err := backend.NewCheckoutService(
+		"https://backend.example",
+		backend.WithProtocol(ucpconnect.ProtocolGRPCWeb),
+		backend.WithVerifyResponses(verifyOpts),
+	); !errors.Is(err, transport.ErrInvalidRequest) {
+		t.Fatalf("ProtocolGRPCWeb with WithVerifyResponses err = %v, want ErrInvalidRequest", err)
+	}
+
+	// ProtocolConnect succeeds construction and rejects unsigned responses.
+	pat, h := backend.NewServer(transport.Handlers{Checkout: &stubCheckout{}})
+	mux := http.NewServeMux()
+	mux.Handle(pat, h)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cli, err := backend.NewCheckoutService(
+		srv.URL,
+		backend.WithProtocol(ucpconnect.ProtocolConnect),
+		backend.WithAllowInsecureLoopback(true),
+		backend.WithVerifyResponses(verifyOpts),
+	)
+	if err != nil {
+		t.Fatalf("NewCheckoutService ProtocolConnect with WithVerifyResponses: %v", err)
+	}
+	if _, err := cli.GetCheckout(t.Context(), "chk_1"); err == nil {
+		t.Fatal("expected unsigned Connect response to be rejected when WithVerifyResponses is enabled")
 	}
 }

@@ -279,23 +279,14 @@ func extractUnverifiedRootIssuer(token string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	canon, err := jcs.Canonicalize(raw)
-	if err != nil {
+	if err := jcs.Validate(raw); err != nil {
 		return "", fmt.Errorf("%w: malformed root JWT payload: %w", ErrUntrustedProvider, err)
 	}
 	var claims struct {
 		ISS string `json:"iss"`
 	}
-	if err := json.Unmarshal(canon, &claims); err != nil {
+	if err := json.Unmarshal(raw, &claims); err != nil {
 		return "", err
 	}
 	return claims.ISS, nil
-}
-
-func decodeMapToStruct(v any, dst any) error {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(raw, dst)
 }

@@ -5,7 +5,6 @@ import (
 	"crypto"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -163,8 +162,8 @@ func VerifyCheckoutMandateChain(ctx context.Context, chainToken string, opts Cha
 		if vct != mandate.VCTOpenCheckoutMandate {
 			return nil, fmt.Errorf("%w: hop %d vct %q, want %q", ErrInvalidMandate, i, vct, mandate.VCTOpenCheckoutMandate)
 		}
-		var ocm mandate.OpenCheckoutMandate
-		if err := decodeMapViaJCS(payloadMap, &ocm); err != nil {
+		ocm, err := mandate.OpenCheckoutMandateFromMap(payloadMap)
+		if err != nil {
 			return nil, fmt.Errorf("%w: hop %d OpenCheckoutMandate: %w", ErrInvalidMandate, i, err)
 		}
 		if err := ocm.Validate(); err != nil {
@@ -184,8 +183,8 @@ func VerifyCheckoutMandateChain(ctx context.Context, chainToken string, opts Cha
 	if err != nil {
 		return nil, fmt.Errorf("terminal hop: %w", err)
 	}
-	var closed mandate.CheckoutMandate
-	if err := decodeMapViaJCS(termMap, &closed); err != nil {
+	closed, err := mandate.CheckoutMandateFromMap(termMap)
+	if err != nil {
 		return nil, fmt.Errorf("%w: terminal CheckoutMandate: %w", ErrInvalidMandate, err)
 	}
 	if err := closed.Validate(); err != nil {
@@ -290,8 +289,8 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 		if vct != mandate.VCTOpenPaymentMandate {
 			return nil, fmt.Errorf("%w: hop %d vct %q, want %q", ErrInvalidMandate, i, vct, mandate.VCTOpenPaymentMandate)
 		}
-		var opm mandate.OpenPaymentMandate
-		if err := decodeMapViaJCS(payloadMap, &opm); err != nil {
+		opm, err := mandate.OpenPaymentMandateFromMap(payloadMap)
+		if err != nil {
 			return nil, fmt.Errorf("%w: hop %d OpenPaymentMandate: %w", ErrInvalidMandate, i, err)
 		}
 		if err := opm.Validate(); err != nil {
@@ -311,8 +310,8 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 	if err != nil {
 		return nil, fmt.Errorf("terminal hop: %w", err)
 	}
-	var closed mandate.PaymentMandate
-	if err := decodeMapViaJCS(termMap, &closed); err != nil {
+	closed, err := mandate.PaymentMandateFromMap(termMap)
+	if err != nil {
 		return nil, fmt.Errorf("%w: terminal PaymentMandate: %w", ErrInvalidMandate, err)
 	}
 	if err := closed.Validate(); err != nil {
@@ -326,8 +325,9 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 	usage := opts.Usage
 	if usage == nil {
 		usage = &MandateUsageContext{
-			Now:      now,
-			Location: opts.Location,
+			Now:       now,
+			Location:  opts.Location,
+			ClockSkew: max(opts.ClockSkew, 0),
 		}
 	} else {
 		cp := *usage
@@ -336,6 +336,11 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 		}
 		if cp.Location == nil {
 			cp.Location = opts.Location
+		}
+		if cp.ClockSkew == 0 && opts.ClockSkew > 0 {
+			cp.ClockSkew = opts.ClockSkew
+		} else if cp.ClockSkew < 0 {
+			cp.ClockSkew = 0
 		}
 		usage = &cp
 	}
@@ -697,14 +702,6 @@ func selectMandatePayloadByVCT(hop vdc.ChainHop, wantVCT string) (map[string]any
 		return nil, fmt.Errorf("%w: vct %q, want %q", ErrInvalidMandate, vct, wantVCT)
 	}
 	return hop.Claims, nil
-}
-
-func decodeMapViaJCS(m map[string]any, dst any) error {
-	raw, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(raw, dst)
 }
 
 var _ = errors.Is

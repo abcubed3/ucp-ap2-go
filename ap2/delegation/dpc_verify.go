@@ -229,8 +229,8 @@ func extractAndVerifyDelegatedMandates(res *VerifiedDPCDelegation, walletHop vdc
 			if res.OpenCheckoutMandate != nil {
 				return fmt.Errorf("%w: duplicate delegated mandate vct %q", ErrDPCRootInvalid, itemVCT)
 			}
-			var ocm mandate.OpenCheckoutMandate
-			if err := decodeMapToStruct(item, &ocm); err != nil {
+			ocm, err := mandate.OpenCheckoutMandateFromMap(item)
+			if err != nil {
 				return fmt.Errorf("%w: OpenCheckoutMandate: %w", ErrDPCRootInvalid, err)
 			}
 			if err := ocm.Validate(); err != nil {
@@ -248,8 +248,8 @@ func extractAndVerifyDelegatedMandates(res *VerifiedDPCDelegation, walletHop vdc
 			if res.OpenPaymentMandate != nil {
 				return fmt.Errorf("%w: duplicate delegated mandate vct %q", ErrDPCRootInvalid, itemVCT)
 			}
-			var opm mandate.OpenPaymentMandate
-			if err := decodeMapToStruct(item, &opm); err != nil {
+			opm, err := mandate.OpenPaymentMandateFromMap(item)
+			if err != nil {
 				return fmt.Errorf("%w: OpenPaymentMandate: %w", ErrDPCRootInvalid, err)
 			}
 			if err := opm.Validate(); err != nil {
@@ -267,8 +267,8 @@ func extractAndVerifyDelegatedMandates(res *VerifiedDPCDelegation, walletHop vdc
 			if res.CheckoutMandate != nil {
 				return fmt.Errorf("%w: duplicate delegated mandate vct %q", ErrDPCRootInvalid, itemVCT)
 			}
-			var cm mandate.CheckoutMandate
-			if err := decodeMapToStruct(item, &cm); err != nil {
+			cm, err := mandate.CheckoutMandateFromMap(item)
+			if err != nil {
 				return fmt.Errorf("%w: CheckoutMandate: %w", ErrDPCRootInvalid, err)
 			}
 			if err := cm.Validate(); err != nil {
@@ -279,8 +279,8 @@ func extractAndVerifyDelegatedMandates(res *VerifiedDPCDelegation, walletHop vdc
 			if res.PaymentMandate != nil {
 				return fmt.Errorf("%w: duplicate delegated mandate vct %q", ErrDPCRootInvalid, itemVCT)
 			}
-			var pm mandate.PaymentMandate
-			if err := decodeMapToStruct(item, &pm); err != nil {
+			pm, err := mandate.PaymentMandateFromMap(item)
+			if err != nil {
 				return fmt.Errorf("%w: PaymentMandate: %w", ErrDPCRootInvalid, err)
 			}
 			if err := pm.Validate(); err != nil {
@@ -311,9 +311,21 @@ func checkCNFJWK(cnf map[string]any, expectedThumb string) (*vdc.JWK, error) {
 		}
 		return nil, nil
 	}
-	var jwk vdc.JWK
-	if err := decodeMapToStruct(rawJWK, &jwk); err != nil {
-		return nil, fmt.Errorf("%w: invalid mandate cnf.jwk: %w", ErrAgentKeyBindingMismatch, err)
+	var jwk *vdc.JWK
+	switch v := rawJWK.(type) {
+	case map[string]any:
+		var err error
+		jwk, err = vdc.JWKFromMap(v)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid mandate cnf.jwk: %w", ErrAgentKeyBindingMismatch, err)
+		}
+	case *vdc.JWK:
+		if v == nil {
+			return nil, fmt.Errorf("%w: invalid mandate cnf.jwk: nil", ErrAgentKeyBindingMismatch)
+		}
+		jwk = v
+	default:
+		return nil, fmt.Errorf("%w: invalid mandate cnf.jwk: expected object", ErrAgentKeyBindingMismatch)
 	}
 	thumb, err := jwk.Thumbprint()
 	if err != nil {
@@ -322,7 +334,7 @@ func checkCNFJWK(cnf map[string]any, expectedThumb string) (*vdc.JWK, error) {
 	if expectedThumb != "" && subtle.ConstantTimeCompare([]byte(thumb), []byte(expectedThumb)) != 1 {
 		return nil, fmt.Errorf("%w: mandate cnf.jwk thumbprint %q != expected agent key %q", ErrAgentKeyBindingMismatch, thumb, expectedThumb)
 	}
-	return &jwk, nil
+	return jwk, nil
 }
 
 func verifyTransactionDataHashesClaim(claims map[string]any, encodedTD []string, decoded *DecodedTransactionData) error {

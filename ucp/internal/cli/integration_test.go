@@ -405,7 +405,11 @@ func TestServeAndValidateEndpointSmokeE2E(t *testing.T) {
 	}
 
 	// Verify API key protection is active on REST endpoints while /.well-known/ucp stays public.
-	httpClient := &http.Client{Timeout: 5 * time.Second}
+	httpClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: http.DefaultTransport.(*http.Transport).Clone(),
+	}
+	defer httpClient.CloseIdleConnections()
 	unauthReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+"/ucp/v1/checkout-sessions", strings.NewReader(`{"currency":"USD","line_items":[{"item":{"id":"sku_espresso"},"quantity":1}]}`))
 	unauthReq.Header.Set("Content-Type", "application/json")
 	resp, err := httpClient.Do(unauthReq)
@@ -413,6 +417,7 @@ func TestServeAndValidateEndpointSmokeE2E(t *testing.T) {
 		cancel()
 		t.Fatalf("POST checkout (unauth): %v", err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		cancel()
@@ -429,11 +434,16 @@ func TestServeAndValidateEndpointSmokeE2E(t *testing.T) {
 		cancel()
 		t.Fatalf("POST /mcp (auth): %v", err)
 	}
+	_, _ = io.Copy(io.Discard, mcpResp.Body)
 	_ = mcpResp.Body.Close()
 	if mcpResp.StatusCode != http.StatusOK {
 		cancel()
 		t.Fatalf("authenticated MCP status = %d, want 200", mcpResp.StatusCode)
 	}
+
+	// Close client keep-alive connections before graceful shutdown so no in-flight
+	// connection read races with ucp serve's shutdown timeout.
+	httpClient.CloseIdleConnections()
 
 	// Trigger graceful shutdown via ctx cancel and assert exit 0.
 	cancel()

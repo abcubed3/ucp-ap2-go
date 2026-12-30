@@ -320,3 +320,94 @@ func TestResolveDisclosuresRejectsTamperedInputs(t *testing.T) {
 		}
 	})
 }
+
+func TestIssueSDJWTNormalizationPreNormalizedAndTypedStructs(t *testing.T) {
+	t.Parallel()
+
+	issuerPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	now := time.Unix(1700000000, 0)
+
+	type address struct {
+		Street string `json:"street"`
+		City   string `json:"city"`
+	}
+	type item struct {
+		SKU   string `json:"sku"`
+		Price int64  `json:"price"`
+	}
+	type payloadStruct struct {
+		IAT     int64   `json:"iat"`
+		EXP     int64   `json:"exp"`
+		Address address `json:"address"`
+		Items   []item  `json:"items"`
+	}
+
+	rawObj := payloadStruct{
+		IAT:     now.Unix(),
+		EXP:     now.Add(time.Hour).Unix(),
+		Address: address{Street: "123 Main St", City: "Metropolis"},
+		Items: []item{
+			{SKU: "sku-1", Price: 1500},
+			{SKU: "sku-2", Price: 2500},
+		},
+	}
+
+	spec := &vdc.DisclosureSpec{
+		Children: map[string]*vdc.DisclosureSpec{
+			"address": {SDKeys: []string{"street"}},
+			"items":   {DiscloseAll: true},
+		},
+	}
+
+	preNorm, err := vdc.ClaimsMap(rawObj)
+	if err != nil {
+		t.Fatalf("ClaimsMap: %v", err)
+	}
+
+	rawClaims := map[string]any{
+		"iat":     rawObj.IAT,
+		"exp":     rawObj.EXP,
+		"address": rawObj.Address,
+		"items":   rawObj.Items,
+	}
+
+	for _, tc := range []struct {
+		name   string
+		claims map[string]any
+	}{
+		{name: "pre_normalized_claims_map", claims: preNorm},
+		{name: "raw_typed_structs_and_slices", claims: rawClaims},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tok, err := vdc.IssueSDJWT(issuerPriv, tc.claims, vdc.IssueOptions{
+				DisclosureSpec: spec,
+			})
+			if err != nil {
+				t.Fatalf("IssueSDJWT(%s): %v", tc.name, err)
+			}
+			parsed, err := vdc.ParseAndVerifySDJWT(tok, vdc.VerifySDJWTOptions{
+				IssuerKey: &issuerPriv.PublicKey,
+				Now:       now,
+			})
+			if err != nil {
+				t.Fatalf("ParseAndVerifySDJWT(%s): %v", tc.name, err)
+			}
+			addrMap, ok := parsed.Claims["address"].(map[string]any)
+			if !ok || addrMap["street"] != "123 Main St" || addrMap["city"] != "Metropolis" {
+				t.Fatalf("%s: unexpected address claims: %#v", tc.name, parsed.Claims["address"])
+			}
+			itemsArr, ok := parsed.Claims["items"].([]any)
+			if !ok || len(itemsArr) != 2 {
+				t.Fatalf("%s: unexpected items claims: %#v", tc.name, parsed.Claims["items"])
+			}
+			if itemsArr[0].(map[string]any)["sku"] != "sku-1" || itemsArr[1].(map[string]any)["sku"] != "sku-2" {
+				t.Fatalf("%s: unexpected item entries: %#v", tc.name, itemsArr)
+			}
+		})
+	}
+}
+

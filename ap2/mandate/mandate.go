@@ -19,7 +19,7 @@ type CheckoutMandate struct {
 
 // UnmarshalJSON decodes CheckoutMandate strictly, rejecting duplicate JSON keys.
 func (m *CheckoutMandate) UnmarshalJSON(data []byte) error {
-	if _, err := jcs.Canonicalize(data); err != nil {
+	if err := jcs.Validate(data); err != nil {
 		return fmt.Errorf("%w: CheckoutMandate JSON: %w", ErrInvalidMandate, err)
 	}
 	type checkoutMandatePlain CheckoutMandate
@@ -66,7 +66,7 @@ type PaymentMandate struct {
 // UnmarshalJSON decodes PaymentMandate strictly, rejecting duplicate JSON keys
 // and floating-point monetary amounts.
 func (m *PaymentMandate) UnmarshalJSON(data []byte) error {
-	if _, err := jcs.Canonicalize(data); err != nil {
+	if err := jcs.Validate(data); err != nil {
 		return fmt.Errorf("%w: PaymentMandate JSON: %w", ErrInvalidMandate, err)
 	}
 	var wire struct {
@@ -179,7 +179,7 @@ func (m OpenCheckoutMandate) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON decodes OpenCheckoutMandate from AP2 v0.2 JSON, rejecting
 // duplicate JSON keys and floating-point amounts/quantities.
 func (m *OpenCheckoutMandate) UnmarshalJSON(data []byte) error {
-	if _, err := jcs.Canonicalize(data); err != nil {
+	if err := jcs.Validate(data); err != nil {
 		return fmt.Errorf("%w: OpenCheckoutMandate JSON: %w", ErrInvalidMandate, err)
 	}
 	var wire struct {
@@ -293,7 +293,7 @@ func (m OpenPaymentMandate) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON decodes OpenPaymentMandate from AP2 v0.2 JSON, rejecting
 // duplicate JSON keys and floating-point monetary amounts.
 func (m *OpenPaymentMandate) UnmarshalJSON(data []byte) error {
-	if _, err := jcs.Canonicalize(data); err != nil {
+	if err := jcs.Validate(data); err != nil {
 		return fmt.Errorf("%w: OpenPaymentMandate JSON: %w", ErrInvalidMandate, err)
 	}
 	var wire struct {
