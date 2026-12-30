@@ -21,6 +21,7 @@ Direct dependencies of `ucp.abcubed3.dev`:
 | Package | Purpose |
 | --- | --- |
 | `ucp.abcubed3.dev` | Exports `SpecVersion = "2026-08-25"` and `SupportedSpecVersions()` |
+| `ucp.abcubed3.dev/agent` | High-level autonomous shopping agent `Client` and `MerchantSession` encapsulating discovery, negotiation, REST/MCP clients, `ap2.merchant_authorization` verification, Open-to-Closed mandate binding, and receipt verification |
 | `ucp.abcubed3.dev/spec` | Versioned embedded JSON Schema Draft 2020-12 snapshots (`2026-08-25/`) and `Registry` (`DefaultRegistry()`, `ValidateOperationRequest`, `ValidateOperationResponse`) |
 | `ucp.abcubed3.dev/schema` | Generated canonical UCP structs (`Catalog`, `Location`, `Cart`, `Checkout`, `Order`, `Discounts`, `Loyalty`, `RecoverableError`), `WireJSON`/`SetWireJSON`/`ClearWireJSON`, `SpliceTopLevelFields`, and `VersionCodec` / `CodecRegistry` |
 | `ucp.abcubed3.dev/schema/legacy` | Deterministic `VersionCodec` and `RawVersionCodec` adapters (`Codec20260408`, `Codec20260111`) translating down-level `"2026-04-08"` and `"2026-01-11"` UCP wire formats to/from canonical `"2026-08-25"` structs while preserving extensions |
@@ -43,6 +44,47 @@ Direct dependencies of `ucp.abcubed3.dev`:
 | `ucp.abcubed3.dev/cmd/ucp` | Standalone Google UCP merchant CLI (`keygen`, `init`, `serve`, `validate`, `webhook`, `feed`, `mtls`, `version`) |
 | `ucp.abcubed3.dev/telemetry` | Zero-dependency `Hook`, `SpanHook`, `PropagationHook`, `EventHook`, and `PaymentActionHook` (`StartPaymentAction` / `RecordPaymentAction`) interfaces |
 | `ucp.abcubed3.dev/ucpcheck` | In-memory reference merchant and protocol conformance test suite |
+
+---
+
+## Autonomous Shopping Agent Client (`ucp/agent`)
+
+Build an autonomous UCP + AP2 shopping agent with a single `agent.Client` coordinating discovery, negotiation, signed REST or MCP transport, `ap2.merchant_authorization` verification, Open-to-Closed mandate delegation, and signed receipt verification:
+
+```go
+client, err := agent.NewClient(
+	agent.WithProfileURL("https://agent.example/.well-known/ucp"),
+	agent.WithHTTPSigner("agent-http-k1", p256Signer),
+	agent.WithAP2Signer("agent-ap2-k1", ap2Signer),
+)
+if err != nil {
+	return err
+}
+
+sess, err := client.Connect(ctx, "https://merchant.example", agent.WithRequireAP2(true))
+if err != nil {
+	return err
+}
+defer func() { _ = sess.Close() }()
+
+chk, err := sess.Commerce().CreateCheckout(ctx, &schema.CreateCheckoutRequest{
+	Currency:  "USD",
+	LineItems: []schema.LineItemInput{{Item: schema.ItemRefInput{ID: "sku_espresso"}, Quantity: 1}},
+})
+if err != nil {
+	return err
+}
+
+res, err := sess.CompleteAutonomousCheckout(ctx, chk, agent.AutonomousCompletionInput{
+	MandateBindingInput: agent.MandateBindingInput{
+		OpenCheckoutVDC: openCheckoutVDC,
+		OpenPaymentVDC:  openPaymentVDC,
+		Instrument:      mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card"},
+	},
+})
+```
+
+For custom retry policies, caching, or non-AP2 flows, compose `discovery.NewFetcher`, `negotiate.IntersectContext`, `rest.NewClient`, and `mcp.NewClient` directly. See [Agent Client Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/agent-client-guide.md) for both the high-level and low-level paths.
 
 ---
 
@@ -193,6 +235,7 @@ Run all UCP benchmarks:
 ## Links
 
 - [Repository](https://github.com/abcubed3/ucp-ap2-go)
+- [Agent Client Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/agent-client-guide.md)
 - [Merchant Server Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/merchant-server-guide.md)
 - [Google UCP Integration Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/google-ucp-integration.md)
 - [Gateway Proxy Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/gateway-proxy-guide.md)

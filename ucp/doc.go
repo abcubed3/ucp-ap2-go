@@ -7,6 +7,9 @@
 // multi-version negotiation, cryptography, capability-split transports,
 // identity linking, bulk catalog feeds, permalinks, and AP2 mandate bridging:
 //
+//   - [ucp.abcubed3.dev/agent]: High-level autonomous shopping
+//     agent client coordinating discovery, negotiation, REST/MCP transport,
+//     AP2 mandate binding, and signed receipt verification.
 //   - [ucp.abcubed3.dev/spec]: Versioned embedded JSON Schema
 //     Draft 2020-12 snapshots and SHA-256 lockfile verification.
 //   - [ucp.abcubed3.dev/schema]: Generated canonical UCP
