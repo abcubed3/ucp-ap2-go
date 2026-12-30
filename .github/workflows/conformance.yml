@@ -1,7 +1,9 @@
 name: Upstream Conformance
 
 on:
-  pull_request:
+  push:
+    branches:
+      - main
     paths:
       - "ap2/**"
       - "ucp/spec/**"
@@ -19,7 +21,6 @@ on:
       - "conformance/**"
       - "tools/**"
       - ".github/workflows/conformance.yml"
-  push:
     tags:
       - "ap2/v*"
       - "ucp/v*"
