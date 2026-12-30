@@ -12,7 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"ap2.abcubed3.dev/mandate"
@@ -25,6 +24,55 @@ import (
 	"ucp.abcubed3.dev/transport/mcp"
 	"ucp.abcubed3.dev/webhooks"
 )
+
+type suiteConfig struct {
+	skipCapacityCheck  bool
+	realClock          bool
+	clockSkewTolerance time.Duration
+}
+
+// SuiteOption customizes execution of the reusable contract test suites in this package.
+type SuiteOption func(*suiteConfig)
+
+// WithSkipCapacityCheck disables bounded-capacity rejection and fixed-size
+// eviction assertions for unbounded durable backends (for example, Redis,
+// PostgreSQL, or Cloud Spanner).
+func WithSkipCapacityCheck() SuiteOption {
+	return func(c *suiteConfig) {
+		c.skipCapacityCheck = true
+	}
+}
+
+// WithRealClock anchors test timestamps and ExpiresAt values to time.Now().UTC()
+// and uses short real-time TTLs and bounded waits instead of synthetic clock
+// jumps. Enable this when verifying stores backed by external databases that
+// rely on server wall-clock time (for example, Redis PX/PEXPIRE, PostgreSQL
+// NOW(), or Cloud Spanner CURRENT_TIMESTAMP()).
+func WithRealClock() SuiteOption {
+	return func(c *suiteConfig) {
+		c.realClock = true
+	}
+}
+
+// WithClockSkewTolerance configures additional clock-skew and roundtrip
+// tolerance for real-clock expiry waits. Negative durations are ignored.
+func WithClockSkewTolerance(d time.Duration) SuiteOption {
+	return func(c *suiteConfig) {
+		if d > 0 {
+			c.clockSkewTolerance = d
+		}
+	}
+}
+
+func resolveSuiteConfig(opts ...SuiteOption) suiteConfig {
+	var cfg suiteConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
 
 // CheckoutSessionStoreFactory constructs a fresh [transport.CheckoutSessionStore]
 // bounded to maxEntries with defaultTTL and using clock for expiration checks.
@@ -97,19 +145,70 @@ func checkoutSessionCRUDFixture(now time.Time) transport.CheckoutSessionRecord {
 	}
 }
 
+const realClockWaitMargin = 80 * time.Millisecond
+
+type suiteClock struct {
+	real      bool
+	tolerance time.Duration
+	synthetic *controllableClock
+}
+
+func newSuiteClock(cfg suiteConfig, syntheticStart time.Time) *suiteClock {
+	if cfg.realClock {
+		return &suiteClock{
+			real:      true,
+			tolerance: cfg.clockSkewTolerance,
+		}
+	}
+	return &suiteClock{
+		synthetic: newControllableClock(syntheticStart),
+	}
+}
+
+func (c *suiteClock) Now() time.Time {
+	if c.real {
+		return time.Now().UTC()
+	}
+	return c.synthetic.Now()
+}
+
+func (c *suiteClock) Advance(d time.Duration) {
+	if c.real {
+		time.Sleep(d)
+		return
+	}
+	c.synthetic.Advance(d)
+}
+
+func (c *suiteClock) TTL(synthetic, wall time.Duration) time.Duration {
+	if c.real {
+		return wall
+	}
+	return synthetic
+}
+
+func (c *suiteClock) WaitPast(syntheticAdvance, realTTL time.Duration) {
+	if c.real {
+		time.Sleep(realTTL + realClockWaitMargin + c.tolerance)
+		return
+	}
+	c.synthetic.Advance(syntheticAdvance)
+}
 // RunCheckoutSessionStoreSuite verifies that a [transport.CheckoutSessionStore]
 // implementation satisfies UCP session lock monotonicity, tenant scoping,
-// deterministic TTL expiration, priority eviction, capacity enforcement,
-// context cancellation, and concurrent access under -race.
-func RunCheckoutSessionStoreSuite(t *testing.T, factory CheckoutSessionStoreFactory) {
+// deterministic TTL expiration, priority eviction and capacity enforcement
+// (unless [WithSkipCapacityCheck] is set), context cancellation, and concurrent
+// access under -race.
+func RunCheckoutSessionStoreSuite(t *testing.T, factory CheckoutSessionStoreFactory, opts ...SuiteOption) {
 	t.Helper()
 	if factory == nil {
 		t.Fatal("RunCheckoutSessionStoreSuite: factory is nil")
 	}
+	cfg := resolveSuiteConfig(opts...)
 
 	t.Run("ValidationAndCRUD", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, 30*time.Second, clk.Now)
 
 		if err := store.UpsertAndLock(ctx, transport.SessionKey{MerchantID: "m1"}, transport.CheckoutSessionRecord{}); !errors.Is(err, transport.ErrInvalidRequest) {
@@ -165,7 +264,7 @@ func RunCheckoutSessionStoreSuite(t *testing.T, factory CheckoutSessionStoreFact
 
 	t.Run("TenantScopingAndLockMonotonicity", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, 30*time.Second, clk.Now)
 
 		kA := transport.SessionKey{MerchantID: "merchant-a", CheckoutID: "chk_shared"}
@@ -203,35 +302,46 @@ func RunCheckoutSessionStoreSuite(t *testing.T, factory CheckoutSessionStoreFact
 
 	t.Run("TTLExpiryAndCapacityPriorityEviction", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
-		store := factory(t, 2, 30*time.Second, clk.Now)
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
+		explicitTTL := clk.TTL(10*time.Second, 150*time.Millisecond+cfg.clockSkewTolerance)
+		defaultTTL := clk.TTL(30*time.Second, 320*time.Millisecond+2*cfg.clockSkewTolerance)
+		store := factory(t, 2, defaultTTL, clk.Now)
 
 		k1 := transport.SessionKey{MerchantID: "m1", CheckoutID: "c1"}
 		k2 := transport.SessionKey{MerchantID: "m1", CheckoutID: "c2"}
 		k3 := transport.SessionKey{MerchantID: "m1", CheckoutID: "c3"}
-
-		// 1 unlocked + 1 locked: inserting a 3rd locked entry evicts the unlocked entry.
-		if err := store.UpsertAndLock(ctx, k1, transport.CheckoutSessionRecord{AP2Locked: false}); err != nil {
-			t.Fatalf("UpsertAndLock(k1 unlocked): %v", err)
-		}
-		if err := store.UpsertAndLock(ctx, k2, transport.CheckoutSessionRecord{AP2Locked: true, ExpiresAt: clk.Now().Add(10 * time.Second)}); err != nil {
-			t.Fatalf("UpsertAndLock(k2 locked): %v", err)
-		}
-		if err := store.UpsertAndLock(ctx, k3, transport.CheckoutSessionRecord{AP2Locked: true}); err != nil {
-			t.Fatalf("UpsertAndLock(k3 locked should evict unlocked k1): %v", err)
-		}
-		if _, found, err := store.Get(ctx, k1); err != nil || found {
-			t.Fatalf("Get(evicted k1) = (found=%v, err=%v), want (false, nil)", found, err)
-		}
-
-		// Both slots now hold unexpired AP2-locked entries: 3rd insert must fail closed.
 		k4 := transport.SessionKey{MerchantID: "m1", CheckoutID: "c4"}
-		if err := store.UpsertAndLock(ctx, k4, transport.CheckoutSessionRecord{AP2Locked: true}); !errors.Is(err, transport.ErrCapacityExceeded) {
-			t.Fatalf("UpsertAndLock(k4 full locked) err = %v, want transport.ErrCapacityExceeded", err)
+
+		if !cfg.skipCapacityCheck {
+			// 1 unlocked + 1 locked: inserting a 3rd locked entry evicts the unlocked entry.
+			if err := store.UpsertAndLock(ctx, k1, transport.CheckoutSessionRecord{AP2Locked: false}); err != nil {
+				t.Fatalf("UpsertAndLock(k1 unlocked): %v", err)
+			}
+			if err := store.UpsertAndLock(ctx, k2, transport.CheckoutSessionRecord{AP2Locked: true, ExpiresAt: clk.Now().Add(explicitTTL)}); err != nil {
+				t.Fatalf("UpsertAndLock(k2 locked): %v", err)
+			}
+			if err := store.UpsertAndLock(ctx, k3, transport.CheckoutSessionRecord{AP2Locked: true}); err != nil {
+				t.Fatalf("UpsertAndLock(k3 locked should evict unlocked k1): %v", err)
+			}
+			if _, found, err := store.Get(ctx, k1); err != nil || found {
+				t.Fatalf("Get(evicted k1) = (found=%v, err=%v), want (false, nil)", found, err)
+			}
+
+			// Both slots now hold unexpired AP2-locked entries: 3rd insert must fail closed.
+			if err := store.UpsertAndLock(ctx, k4, transport.CheckoutSessionRecord{AP2Locked: true}); !errors.Is(err, transport.ErrCapacityExceeded) {
+				t.Fatalf("UpsertAndLock(k4 full locked) err = %v, want transport.ErrCapacityExceeded", err)
+			}
+		} else {
+			if err := store.UpsertAndLock(ctx, k2, transport.CheckoutSessionRecord{AP2Locked: true, ExpiresAt: clk.Now().Add(explicitTTL)}); err != nil {
+				t.Fatalf("UpsertAndLock(k2 locked): %v", err)
+			}
+			if err := store.UpsertAndLock(ctx, k3, transport.CheckoutSessionRecord{AP2Locked: true}); err != nil {
+				t.Fatalf("UpsertAndLock(k3 locked): %v", err)
+			}
 		}
 
-		// Advance clock past k2's explicit 10s TTL (k3 has default 30s TTL).
-		clk.Advance(11 * time.Second)
+		// Advance clock past k2's explicit TTL (k3 has defaultTTL).
+		clk.WaitPast(11*time.Second, explicitTTL)
 		if _, found, err := store.Get(ctx, k2); err != nil || found {
 			t.Fatalf("Get(expired k2) = (found=%v, err=%v), want (false, nil)", found, err)
 		}
@@ -239,8 +349,13 @@ func RunCheckoutSessionStoreSuite(t *testing.T, factory CheckoutSessionStoreFact
 		if err := store.UpsertAndLock(ctx, k4, transport.CheckoutSessionRecord{AP2Locked: true}); err != nil {
 			t.Fatalf("UpsertAndLock(k4 after k2 expiry): %v", err)
 		}
+		if cfg.skipCapacityCheck {
+			if err := store.UpsertAndLock(ctx, k2, transport.CheckoutSessionRecord{AP2Locked: false}); err != nil {
+				t.Fatalf("UpsertAndLock(k2 unlocked after expiry): %v", err)
+			}
+		}
 		// Advance past defaultTTL so k3 expires as well.
-		clk.Advance(25 * time.Second)
+		clk.WaitPast(25*time.Second, defaultTTL-explicitTTL)
 		if _, found, err := store.Get(ctx, k3); err != nil || found {
 			t.Fatalf("Get(expired k3) = (found=%v, err=%v), want (false, nil)", found, err)
 		}
@@ -248,7 +363,7 @@ func RunCheckoutSessionStoreSuite(t *testing.T, factory CheckoutSessionStoreFact
 
 	t.Run("CallerMutationIsolation", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 4, 5*time.Minute, clk.Now)
 
 		key := transport.SessionKey{MerchantID: "m-iso", CheckoutID: "chk-iso"}
@@ -286,7 +401,7 @@ func RunCheckoutSessionStoreSuite(t *testing.T, factory CheckoutSessionStoreFact
 	})
 
 	t.Run("ContextCancellation", func(t *testing.T) {
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 4, 30*time.Second, clk.Now)
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -305,7 +420,7 @@ func RunCheckoutSessionStoreSuite(t *testing.T, factory CheckoutSessionStoreFact
 
 	t.Run("Concurrency", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 64, 5*time.Minute, clk.Now)
 
 		const workers = 16
@@ -336,20 +451,23 @@ func RunCheckoutSessionStoreSuite(t *testing.T, factory CheckoutSessionStoreFact
 // RunIdempotencyStoreSuite verifies that a [transport.IdempotencyStore]
 // implementation satisfies atomic leasing, replay caching, JCS hash mismatch
 // detection, 5-tuple key scoping, expired-lease takeover, lease-token fencing,
-// capacity enforcement, and concurrent access under -race.
-func RunIdempotencyStoreSuite(t *testing.T, factory IdempotencyStoreFactory) {
+// capacity enforcement (unless [WithSkipCapacityCheck] is set), and concurrent
+// access under -race.
+func RunIdempotencyStoreSuite(t *testing.T, factory IdempotencyStoreFactory, opts ...SuiteOption) {
 	t.Helper()
 	if factory == nil {
 		t.Fatal("RunIdempotencyStoreSuite: factory is nil")
 	}
+	cfg := resolveSuiteConfig(opts...)
 
 	hashA := sha256.Sum256([]byte(`{"amount":1000}`))
 	hashB := sha256.Sum256([]byte(`{"amount":2000}`))
 
 	t.Run("LifecycleConflictMismatchAndReplay", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
+		recordTTL := clk.TTL(time.Minute, 150*time.Millisecond)
 
 		key := transport.IdempotencyKey{
 			MerchantID: "m1",
@@ -377,11 +495,11 @@ func RunIdempotencyStoreSuite(t *testing.T, factory IdempotencyStoreFactory) {
 			Body:       json.RawMessage(`{"id":"chk_1"}`),
 			Headers:    map[string]string{"X-Test": "ok"},
 		}
-		if err := store.Complete(ctx, lease, resp, time.Minute); err != nil {
+		if err := store.Complete(ctx, lease, resp, recordTTL); err != nil {
 			t.Fatalf("Complete: %v", err)
 		}
 		// Duplicate Complete on already-completed lease returns ErrConflict.
-		if err := store.Complete(ctx, lease, resp, time.Minute); !errors.Is(err, transport.ErrConflict) {
+		if err := store.Complete(ctx, lease, resp, recordTTL); !errors.Is(err, transport.ErrConflict) {
 			t.Fatalf("Complete(duplicate) err = %v, want transport.ErrConflict", err)
 		}
 		// Replay with matching hash returns cached response.
@@ -395,7 +513,7 @@ func RunIdempotencyStoreSuite(t *testing.T, factory IdempotencyStoreFactory) {
 		}
 
 		// After completed TTL expires, a fresh lease can be acquired.
-		clk.Advance(61 * time.Second)
+		clk.WaitPast(61*time.Second, recordTTL)
 		lease3, cached3, err := store.Acquire(ctx, key, hashB, 30*time.Second)
 		if err != nil || lease3 == nil || cached3 != nil {
 			t.Fatalf("Acquire(after record expiry) = (%+v, %+v, %v), want fresh lease", lease3, cached3, err)
@@ -404,7 +522,7 @@ func RunIdempotencyStoreSuite(t *testing.T, factory IdempotencyStoreFactory) {
 
 	t.Run("KeyScoping", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 16, clk.Now)
 
 		base := transport.IdempotencyKey{
@@ -432,8 +550,9 @@ func RunIdempotencyStoreSuite(t *testing.T, factory IdempotencyStoreFactory) {
 
 	t.Run("AbortExpiredTakeoverAndTokenFencing", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 4, clk.Now)
+		leaseTTL := clk.TTL(10*time.Second, 150*time.Millisecond)
 
 		key := transport.IdempotencyKey{MerchantID: "m1", Operation: transport.OpCreateCart, Key: "fence-1"}
 		lease1, _, err := store.Acquire(ctx, key, hashA, 10*time.Second)
@@ -445,11 +564,11 @@ func RunIdempotencyStoreSuite(t *testing.T, factory IdempotencyStoreFactory) {
 		}
 
 		// Re-acquire after Abort, then let lease2 expire.
-		lease2, _, err := store.Acquire(ctx, key, hashA, 10*time.Second)
+		lease2, _, err := store.Acquire(ctx, key, hashA, leaseTTL)
 		if err != nil || lease2 == nil {
 			t.Fatalf("Acquire(lease2): %v", err)
 		}
-		clk.Advance(11 * time.Second)
+		clk.WaitPast(11*time.Second, leaseTTL)
 
 		// Expired lease takeover returns a new lease with a distinct token.
 		lease3, cached3, err := store.Acquire(ctx, key, hashA, 10*time.Second)
@@ -480,8 +599,11 @@ func RunIdempotencyStoreSuite(t *testing.T, factory IdempotencyStoreFactory) {
 	})
 
 	t.Run("CapacityEnforcement", func(t *testing.T) {
+		if cfg.skipCapacityCheck {
+			t.Skip("capacity check skipped via WithSkipCapacityCheck")
+		}
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 2, clk.Now)
 
 		l1, _, err := store.Acquire(ctx, transport.IdempotencyKey{MerchantID: "m1", Key: "k1"}, hashA, time.Minute)
@@ -505,7 +627,7 @@ func RunIdempotencyStoreSuite(t *testing.T, factory IdempotencyStoreFactory) {
 	})
 
 	t.Run("ContextCancellation", func(t *testing.T) {
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 4, clk.Now)
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -524,7 +646,7 @@ func RunIdempotencyStoreSuite(t *testing.T, factory IdempotencyStoreFactory) {
 
 	t.Run("ConcurrencySingleWinner", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 32, clk.Now)
 		key := transport.IdempotencyKey{MerchantID: "m1", Operation: transport.OpCompleteCheckout, Key: "race-1"}
 
@@ -561,16 +683,18 @@ func RunIdempotencyStoreSuite(t *testing.T, factory IdempotencyStoreFactory) {
 // RunRedemptionStoreSuite verifies that an [ap2bridge.RedemptionStore]
 // implementation satisfies two-phase Reserve/Commit/Release semantics, closed
 // mandate anti-replay, cumulative Autonomous Open Mandate budgets, tenantID
-// scoping, lease expiration, fail-closed capacity limits, and concurrency under -race.
-func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
+// scoping, lease expiration, fail-closed capacity limits (unless
+// [WithSkipCapacityCheck] is set), and concurrency under -race.
+func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory, opts ...SuiteOption) {
 	t.Helper()
 	if factory == nil {
 		t.Fatal("RunRedemptionStoreSuite: factory is nil")
 	}
+	cfg := resolveSuiteConfig(opts...)
 
 	t.Run("ReplayProtectionAndTwoPhaseRollback", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 16, 10*time.Minute, clk.Now)
 
 		if _, err := store.Reserve(ctx, "tenant-a", nil, 30*time.Second); !errors.Is(err, ap2bridge.ErrReplayDetected) {
@@ -641,15 +765,17 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 
 	t.Run("LeaseExpiryAndRetentionExpiry", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
-		store := factory(t, 8, 1*time.Minute, clk.Now)
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
+		retentionTTL := clk.TTL(1*time.Minute, 150*time.Millisecond)
+		leaseTTL := clk.TTL(10*time.Second, 150*time.Millisecond)
+		store := factory(t, 8, retentionTTL, clk.Now)
 
 		sum := &ap2bridge.VerifiedSummary{ClosedCheckoutJTI: "cc_exp_1"}
-		lease, err := store.Reserve(ctx, "t1", sum, 10*time.Second)
+		lease, err := store.Reserve(ctx, "t1", sum, leaseTTL)
 		if err != nil {
 			t.Fatalf("Reserve: %v", err)
 		}
-		clk.Advance(11 * time.Second)
+		clk.WaitPast(11*time.Second, leaseTTL)
 		if err := lease.Commit(ctx); !errors.Is(err, ap2bridge.ErrLeaseExpired) {
 			t.Fatalf("Commit(expired lease) err = %v, want ap2bridge.ErrLeaseExpired", err)
 		}
@@ -662,8 +788,8 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 		if err := lease2.Commit(ctx); err != nil {
 			t.Fatalf("Commit(lease2): %v", err)
 		}
-		// Advance past defaultTTL (1m) -> committed entry expires.
-		clk.Advance(61 * time.Second)
+		// Advance past defaultTTL -> committed entry expires.
+		clk.WaitPast(61*time.Second, retentionTTL)
 		lease3, err := store.Reserve(ctx, "t1", sum, 10*time.Second)
 		if err != nil {
 			t.Fatalf("Reserve(after retention expiry): %v", err)
@@ -673,7 +799,7 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 
 	t.Run("CumulativeOpenMandateBudgetAndTenantScoping", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 16, 10*time.Minute, clk.Now)
 
 		mkOpen := func(jti string, amount int64, currency string) *ap2bridge.VerifiedSummary {
@@ -727,9 +853,13 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 	})
 
 	t.Run("FailClosedCapacity", func(t *testing.T) {
+		if cfg.skipCapacityCheck {
+			t.Skip("capacity check skipped via WithSkipCapacityCheck")
+		}
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
-		store := factory(t, 2, 1*time.Minute, clk.Now)
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
+		retentionTTL := clk.TTL(1*time.Minute, 150*time.Millisecond)
+		store := factory(t, 2, retentionTTL, clk.Now)
 
 		for _, jti := range []string{"cap_1", "cap_2"} {
 			l, err := store.Reserve(ctx, "t1", &ap2bridge.VerifiedSummary{ClosedCheckoutJTI: jti}, 30*time.Second)
@@ -745,7 +875,7 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 		}
 
 		// Advancing past defaultTTL allows new reservations.
-		clk.Advance(61 * time.Second)
+		clk.WaitPast(61*time.Second, retentionTTL)
 		l3, err := store.Reserve(ctx, "t1", &ap2bridge.VerifiedSummary{ClosedCheckoutJTI: "cap_3"}, 30*time.Second)
 		if err != nil {
 			t.Fatalf("Reserve(cap_3 after expiry): %v", err)
@@ -754,7 +884,7 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 	})
 
 	t.Run("ContextCancellation", func(t *testing.T) {
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 4, time.Minute, clk.Now)
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -766,7 +896,7 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 
 	t.Run("ConcurrencyReplayAndBudget", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 64, 10*time.Minute, clk.Now)
 
 		// 1. Concurrent replay race: only 1 winner.
@@ -829,8 +959,9 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 
 	t.Run("SecurityNegativeOverflowAndLeaseExpiry", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 4, 30*time.Second, clk.Now)
+		leaseTTL := clk.TTL(5*time.Second, 150*time.Millisecond)
 
 		// Negative cumulative payment amount must be rejected.
 		if _, err := store.Reserve(ctx, "t-sec", &ap2bridge.VerifiedSummary{
@@ -870,12 +1001,12 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 			OpenPaymentSDHash:    "open_exp",
 			OpenPaymentMaxAmount: mandate.Amount{Amount: 1000, Currency: "USD"},
 			Amount:               mandate.Amount{Amount: 1000, Currency: "USD"},
-		}, 5*time.Second)
+		}, leaseTTL)
 		if err != nil {
 			t.Fatalf("Reserve(exp_reclaim): %v", err)
 		}
 		_ = lExp
-		clk.Advance(6 * time.Second)
+		clk.WaitPast(6*time.Second, leaseTTL)
 		lRe, err := store.Reserve(ctx, "t-sec", &ap2bridge.VerifiedSummary{
 			ClosedCheckoutJTI:    "exp_reclaim_jti",
 			OpenPaymentSDHash:    "open_exp",
@@ -894,23 +1025,26 @@ func RunRedemptionStoreSuite(t *testing.T, factory RedemptionStoreFactory) {
 // RunDeduplicationStoreSuite verifies that a [webhooks.DeduplicationStore]
 // implementation satisfies event.MerchantID scoping, duplicate acknowledgment,
 // Release rollback, lease expiration and token fencing, in-flight contention
-// (webhooks.ErrDeduplicationInFlight), and concurrent access under -race.
-func RunDeduplicationStoreSuite(t *testing.T, factory DeduplicationStoreFactory) {
+// (webhooks.ErrDeduplicationInFlight), bounded capacity (unless
+// [WithSkipCapacityCheck] is set), and concurrent access under -race.
+func RunDeduplicationStoreSuite(t *testing.T, factory DeduplicationStoreFactory, opts ...SuiteOption) {
 	t.Helper()
 	if factory == nil {
 		t.Fatal("RunDeduplicationStoreSuite: factory is nil")
 	}
+	cfg := resolveSuiteConfig(opts...)
 
 	t.Run("LifecycleScopingAndExpiry", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
+		processedTTL := clk.TTL(time.Minute, 150*time.Millisecond)
 
 		lease, acquired, err := store.TryAcquire(ctx, "merchant-a", "evt_1", 30*time.Second)
 		if err != nil || !acquired || lease == nil {
 			t.Fatalf("TryAcquire(initial) = (%v, %v, %v), want acquired=true", lease, acquired, err)
 		}
-		if err := lease.MarkProcessed(ctx, time.Minute); err != nil {
+		if err := lease.MarkProcessed(ctx, processedTTL); err != nil {
 			t.Fatalf("MarkProcessed: %v", err)
 		}
 		// Processed event returns (nil, false, nil) duplicate ack.
@@ -935,7 +1069,7 @@ func RunDeduplicationStoreSuite(t *testing.T, factory DeduplicationStoreFactory)
 		_ = reLease.Release(ctx)
 
 		// After processed TTL expires, merchant-a can acquire evt_1 again.
-		clk.Advance(61 * time.Second)
+		clk.WaitPast(61*time.Second, processedTTL)
 		freshLease, freshAcquired, err := store.TryAcquire(ctx, "merchant-a", "evt_1", 30*time.Second)
 		if err != nil || !freshAcquired || freshLease == nil {
 			t.Fatalf("TryAcquire(after TTL expiry) = (%v, %v, %v), want acquired=true", freshLease, freshAcquired, err)
@@ -945,15 +1079,16 @@ func RunDeduplicationStoreSuite(t *testing.T, factory DeduplicationStoreFactory)
 
 	t.Run("LeaseExpiryAndTokenFencing", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
+		leaseTTL := clk.TTL(10*time.Second, 150*time.Millisecond)
 
-		lease1, acquired1, err := store.TryAcquire(ctx, "merchant-a", "evt_fence", 10*time.Second)
+		lease1, acquired1, err := store.TryAcquire(ctx, "merchant-a", "evt_fence", leaseTTL)
 		if err != nil || !acquired1 || lease1 == nil {
 			t.Fatalf("TryAcquire(lease1) = (%v, %v, %v)", lease1, acquired1, err)
 		}
 		// Expire lease1 so worker 2 takes over with a fresh token.
-		clk.Advance(11 * time.Second)
+		clk.WaitPast(11*time.Second, leaseTTL)
 
 		lease2, acquired2, err := store.TryAcquire(ctx, "merchant-a", "evt_fence", 10*time.Second)
 		if err != nil || !acquired2 || lease2 == nil {
@@ -981,72 +1116,84 @@ func RunDeduplicationStoreSuite(t *testing.T, factory DeduplicationStoreFactory)
 	})
 
 	t.Run("InFlightCapacityAndContention", func(t *testing.T) {
-		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
-		store := factory(t, 2, clk.Now)
+		if !cfg.skipCapacityCheck {
+			ctx := t.Context()
+			clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
+			store := factory(t, 2, clk.Now)
 
-		l1, ok1, err := store.TryAcquire(ctx, "m1", "evt_cap_1", time.Minute)
-		if err != nil || !ok1 {
-			t.Fatalf("TryAcquire(evt_cap_1) = (%v, %v)", ok1, err)
-		}
-		l2, ok2, err := store.TryAcquire(ctx, "m1", "evt_cap_2", time.Minute)
-		if err != nil || !ok2 {
-			t.Fatalf("TryAcquire(evt_cap_2) = (%v, %v)", ok2, err)
-		}
-		// All capacity slots are active in-flight -> 3rd event returns ErrDeduplicationInFlight.
-		if _, _, err := store.TryAcquire(ctx, "m1", "evt_cap_3", time.Minute); !errors.Is(err, webhooks.ErrDeduplicationInFlight) {
-			t.Fatalf("TryAcquire(full in-flight) err = %v, want webhooks.ErrDeduplicationInFlight", err)
-		}
-		// Marking l1 processed allows evicting the processed entry for evt_cap_3.
-		if err := l1.MarkProcessed(ctx, time.Minute); err != nil {
-			t.Fatalf("MarkProcessed(l1): %v", err)
-		}
-		l3, ok3, err := store.TryAcquire(ctx, "m1", "evt_cap_3", time.Minute)
-		if err != nil || !ok3 {
-			t.Fatalf("TryAcquire(evt_cap_3 after MarkProcessed) = (%v, %v)", ok3, err)
-		}
-		_ = l2.Release(ctx)
-		_ = l3.Release(ctx)
-
-		// Deterministic concurrent same-key contention using testing/synctest:
-		// a store may either return ErrDeduplicationInFlight immediately or block
-		// until the holder finishes and then return (nil, false, nil).
-		synctest.Test(t, func(t *testing.T) {
-			sCtx := t.Context()
-			sClk := newControllableClock(time.Unix(1_700_000_000, 0))
-			sStore := factory(t, 8, sClk.Now)
-
-			holder, acquired, err := sStore.TryAcquire(sCtx, "m1", "evt_sync", 30*time.Second)
-			if err != nil || !acquired {
-				t.Fatalf("holder TryAcquire = (%v, %v)", acquired, err)
+			l1, ok1, err := store.TryAcquire(ctx, "m1", "evt_cap_1", time.Minute)
+			if err != nil || !ok1 {
+				t.Fatalf("TryAcquire(evt_cap_1) = (%v, %v)", ok1, err)
 			}
-
-			type secondResult struct {
-				acquired bool
-				err      error
+			l2, ok2, err := store.TryAcquire(ctx, "m1", "evt_cap_2", time.Minute)
+			if err != nil || !ok2 {
+				t.Fatalf("TryAcquire(evt_cap_2) = (%v, %v)", ok2, err)
 			}
-			resCh := make(chan secondResult, 1)
-			go func() {
-				_, acq, tErr := sStore.TryAcquire(sCtx, "m1", "evt_sync", 30*time.Second)
-				resCh <- secondResult{acquired: acq, err: tErr}
-			}()
+			// All capacity slots are active in-flight -> 3rd event returns ErrDeduplicationInFlight.
+			if _, _, err := store.TryAcquire(ctx, "m1", "evt_cap_3", time.Minute); !errors.Is(err, webhooks.ErrDeduplicationInFlight) {
+				t.Fatalf("TryAcquire(full in-flight) err = %v, want webhooks.ErrDeduplicationInFlight", err)
+			}
+			// Marking l1 processed allows evicting the processed entry for evt_cap_3.
+			if err := l1.MarkProcessed(ctx, time.Minute); err != nil {
+				t.Fatalf("MarkProcessed(l1): %v", err)
+			}
+			l3, ok3, err := store.TryAcquire(ctx, "m1", "evt_cap_3", time.Minute)
+			if err != nil || !ok3 {
+				t.Fatalf("TryAcquire(evt_cap_3 after MarkProcessed) = (%v, %v)", ok3, err)
+			}
+			_ = l2.Release(ctx)
+			_ = l3.Release(ctx)
+		}
 
-			synctest.Wait()
+		// Concurrent same-key contention using standard goroutines and channels
+		// (avoiding testing/synctest bubbles so stores backed by pooled TCP/HTTP
+		// connections never hang): a store may either return
+		// ErrDeduplicationInFlight immediately or block until the holder finishes
+		// and then return (nil, false, nil).
+		sCtx := t.Context()
+		sClk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
+		sStore := factory(t, 8, sClk.Now)
+
+		holder, acquired, err := sStore.TryAcquire(sCtx, "m1", "evt_sync", 30*time.Second)
+		if err != nil || !acquired {
+			t.Fatalf("holder TryAcquire = (%v, %v)", acquired, err)
+		}
+
+		type secondResult struct {
+			acquired bool
+			err      error
+		}
+		started := make(chan struct{})
+		resCh := make(chan secondResult, 1)
+		go func() {
+			close(started)
+			_, acq, tErr := sStore.TryAcquire(sCtx, "m1", "evt_sync", 30*time.Second)
+			resCh <- secondResult{acquired: acq, err: tErr}
+		}()
+
+		<-started
+		var res secondResult
+		select {
+		case res = <-resCh:
 			if err := holder.MarkProcessed(sCtx, time.Minute); err != nil {
 				t.Fatalf("holder MarkProcessed: %v", err)
 			}
-			res := <-resCh
-			if res.acquired {
-				t.Fatal("second concurrent TryAcquire must not acquire while holder is active or after MarkProcessed")
+		case <-time.After(25 * time.Millisecond):
+			if err := holder.MarkProcessed(sCtx, time.Minute); err != nil {
+				t.Fatalf("holder MarkProcessed: %v", err)
 			}
-			if res.err != nil && !errors.Is(res.err, webhooks.ErrDeduplicationInFlight) {
-				t.Fatalf("second concurrent TryAcquire err = %v, want nil (duplicate) or ErrDeduplicationInFlight", res.err)
-			}
-		})
+			res = <-resCh
+		}
+		if res.acquired {
+			t.Fatal("second concurrent TryAcquire must not acquire while holder is active or after MarkProcessed")
+		}
+		if res.err != nil && !errors.Is(res.err, webhooks.ErrDeduplicationInFlight) {
+			t.Fatalf("second concurrent TryAcquire err = %v, want nil (duplicate) or ErrDeduplicationInFlight", res.err)
+		}
 	})
 
 	t.Run("ContextCancellation", func(t *testing.T) {
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 4, clk.Now)
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -1058,7 +1205,7 @@ func RunDeduplicationStoreSuite(t *testing.T, factory DeduplicationStoreFactory)
 
 	t.Run("Concurrency", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 32, clk.Now)
 
 		const workers = 16
@@ -1095,17 +1242,18 @@ func RunDeduplicationStoreSuite(t *testing.T, factory DeduplicationStoreFactory)
 
 // RunMCPSessionStoreSuite verifies that an [mcp.SessionStore] implementation
 // satisfies session ID validation, owner enforcement, empty-owner handling,
-// sliding idle-timeout expiration, LRU eviction, context cancellation, and
-// concurrent access under -race.
-func RunMCPSessionStoreSuite(t *testing.T, factory MCPSessionStoreFactory) {
+// sliding idle-timeout expiration, LRU eviction (unless [WithSkipCapacityCheck]
+// is set), context cancellation, and concurrent access under -race.
+func RunMCPSessionStoreSuite(t *testing.T, factory MCPSessionStoreFactory, opts ...SuiteOption) {
 	t.Helper()
 	if factory == nil {
 		t.Fatal("RunMCPSessionStoreSuite: factory is nil")
 	}
+	cfg := resolveSuiteConfig(opts...)
 
 	t.Run("ValidationOwnerAndEmptyOwner", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
 
 		if err := store.Create(ctx, mcp.SessionRecord{ID: ""}, time.Minute); !errors.Is(err, transport.ErrInvalidRequest) {
@@ -1164,61 +1312,66 @@ func RunMCPSessionStoreSuite(t *testing.T, factory MCPSessionStoreFactory) {
 
 	t.Run("SlidingTTLAndLRUEviction", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 2, clk.Now)
+		slidingTTL := clk.TTL(10*time.Second, 240*time.Millisecond)
+		step := clk.TTL(7*time.Second, 130*time.Millisecond)
 
-		if err := store.Create(ctx, mcp.SessionRecord{ID: "s1", Owner: "a1"}, 10*time.Second); err != nil {
+		if err := store.Create(ctx, mcp.SessionRecord{ID: "s1", Owner: "a1"}, slidingTTL); err != nil {
 			t.Fatalf("Create(s1): %v", err)
 		}
-		clk.Advance(7 * time.Second)
-		// Touch extends s1 expiry to t+17s.
-		if err := store.ValidateAndTouch(ctx, "s1", "a1", 10*time.Second); err != nil {
-			t.Fatalf("ValidateAndTouch(s1 at +7s): %v", err)
+		clk.Advance(step)
+		// Touch extends s1 expiry past the initial TTL.
+		if err := store.ValidateAndTouch(ctx, "s1", "a1", slidingTTL); err != nil {
+			t.Fatalf("ValidateAndTouch(s1 after first step): %v", err)
 		}
-		clk.Advance(7 * time.Second) // t+14s (past original t+10s, within t+17s)
-		if err := store.ValidateAndTouch(ctx, "s1", "a1", 10*time.Second); err != nil {
-			t.Fatalf("ValidateAndTouch(s1 at +14s): %v", err)
+		clk.Advance(step) // past original TTL, within extended TTL
+		if err := store.ValidateAndTouch(ctx, "s1", "a1", slidingTTL); err != nil {
+			t.Fatalf("ValidateAndTouch(s1 after second step): %v", err)
 		}
-		clk.Advance(11 * time.Second) // t+25s (past t+24s)
-		if err := store.ValidateAndTouch(ctx, "s1", "a1", 10*time.Second); !errors.Is(err, transport.ErrNotFound) {
+		clk.WaitPast(11*time.Second, slidingTTL)
+		if err := store.ValidateAndTouch(ctx, "s1", "a1", slidingTTL); !errors.Is(err, transport.ErrNotFound) {
 			t.Fatalf("ValidateAndTouch(expired s1) err = %v, want transport.ErrNotFound", err)
 		}
 
 		// Delete on expired session returns ErrNotFound.
-		if err := store.Create(ctx, mcp.SessionRecord{ID: "s-exp", Owner: "a1"}, 5*time.Second); err != nil {
+		expTTL := clk.TTL(5*time.Second, 150*time.Millisecond)
+		if err := store.Create(ctx, mcp.SessionRecord{ID: "s-exp", Owner: "a1"}, expTTL); err != nil {
 			t.Fatalf("Create(s-exp): %v", err)
 		}
-		clk.Advance(6 * time.Second)
+		clk.WaitPast(6*time.Second, expTTL)
 		if err := store.Delete(ctx, "s-exp", "a1"); !errors.Is(err, transport.ErrNotFound) {
 			t.Fatalf("Delete(expired s-exp) err = %v, want transport.ErrNotFound", err)
 		}
 
-		// LRU eviction with capacity=2: touch sA so sB is evicted when sC is added.
-		if err := store.Create(ctx, mcp.SessionRecord{ID: "sA", Owner: "a1"}, time.Minute); err != nil {
-			t.Fatalf("Create(sA): %v", err)
-		}
-		if err := store.Create(ctx, mcp.SessionRecord{ID: "sB", Owner: "a1"}, time.Minute); err != nil {
-			t.Fatalf("Create(sB): %v", err)
-		}
-		if err := store.ValidateAndTouch(ctx, "sA", "a1", time.Minute); err != nil {
-			t.Fatalf("ValidateAndTouch(sA): %v", err)
-		}
-		if err := store.Create(ctx, mcp.SessionRecord{ID: "sC", Owner: "a1"}, time.Minute); err != nil {
-			t.Fatalf("Create(sC): %v", err)
-		}
-		if err := store.ValidateAndTouch(ctx, "sB", "a1", time.Minute); !errors.Is(err, transport.ErrNotFound) {
-			t.Fatalf("ValidateAndTouch(evicted sB) err = %v, want transport.ErrNotFound", err)
-		}
-		if err := store.ValidateAndTouch(ctx, "sA", "a1", time.Minute); err != nil {
-			t.Fatalf("ValidateAndTouch(sA): %v", err)
-		}
-		if err := store.ValidateAndTouch(ctx, "sC", "a1", time.Minute); err != nil {
-			t.Fatalf("ValidateAndTouch(sC): %v", err)
+		if !cfg.skipCapacityCheck {
+			// LRU eviction with capacity=2: touch sA so sB is evicted when sC is added.
+			if err := store.Create(ctx, mcp.SessionRecord{ID: "sA", Owner: "a1"}, time.Minute); err != nil {
+				t.Fatalf("Create(sA): %v", err)
+			}
+			if err := store.Create(ctx, mcp.SessionRecord{ID: "sB", Owner: "a1"}, time.Minute); err != nil {
+				t.Fatalf("Create(sB): %v", err)
+			}
+			if err := store.ValidateAndTouch(ctx, "sA", "a1", time.Minute); err != nil {
+				t.Fatalf("ValidateAndTouch(sA): %v", err)
+			}
+			if err := store.Create(ctx, mcp.SessionRecord{ID: "sC", Owner: "a1"}, time.Minute); err != nil {
+				t.Fatalf("Create(sC): %v", err)
+			}
+			if err := store.ValidateAndTouch(ctx, "sB", "a1", time.Minute); !errors.Is(err, transport.ErrNotFound) {
+				t.Fatalf("ValidateAndTouch(evicted sB) err = %v, want transport.ErrNotFound", err)
+			}
+			if err := store.ValidateAndTouch(ctx, "sA", "a1", time.Minute); err != nil {
+				t.Fatalf("ValidateAndTouch(sA): %v", err)
+			}
+			if err := store.ValidateAndTouch(ctx, "sC", "a1", time.Minute); err != nil {
+				t.Fatalf("ValidateAndTouch(sC): %v", err)
+			}
 		}
 	})
 
 	t.Run("ContextCancellation", func(t *testing.T) {
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 4, clk.Now)
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -1236,7 +1389,7 @@ func RunMCPSessionStoreSuite(t *testing.T, factory MCPSessionStoreFactory) {
 
 	t.Run("Concurrency", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 64, clk.Now)
 
 		const workers = 16
@@ -1266,16 +1419,18 @@ func RunMCPSessionStoreSuite(t *testing.T, factory MCPSessionStoreFactory) {
 
 // RunA2ATaskStoreSuite verifies that an [a2a.TaskStore] implementation satisfies
 // task ID validation, owner isolation (transport.ErrUnauthorized), TTL expiry,
-// bounded LRU eviction, context cancellation, and concurrent access under -race.
-func RunA2ATaskStoreSuite(t *testing.T, factory A2ATaskStoreFactory) {
+// bounded LRU eviction (unless [WithSkipCapacityCheck] is set), context
+// cancellation, and concurrent access under -race.
+func RunA2ATaskStoreSuite(t *testing.T, factory A2ATaskStoreFactory, opts ...SuiteOption) {
 	t.Helper()
 	if factory == nil {
 		t.Fatal("RunA2ATaskStoreSuite: factory is nil")
 	}
+	cfg := resolveSuiteConfig(opts...)
 
 	t.Run("ValidationAndOwnerIsolation", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
 
 		if err := store.Put(ctx, a2a.TaskRecord{Owner: "agent-a"}, time.Minute); !errors.Is(err, transport.ErrInvalidRequest) {
@@ -1307,40 +1462,43 @@ func RunA2ATaskStoreSuite(t *testing.T, factory A2ATaskStoreFactory) {
 
 	t.Run("TTLExpiryAndEviction", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 2, clk.Now)
+		expTTL := clk.TTL(10*time.Second, 150*time.Millisecond)
 
-		if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: "t-exp"}, Owner: "a"}, 10*time.Second); err != nil {
+		if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: "t-exp"}, Owner: "a"}, expTTL); err != nil {
 			t.Fatalf("Put(t-exp): %v", err)
 		}
-		clk.Advance(11 * time.Second)
+		clk.WaitPast(11*time.Second, expTTL)
 		if _, err := store.Get(ctx, "t-exp", "a"); !errors.Is(err, a2a.ErrTaskNotFound) {
 			t.Fatalf("Get(expired) err = %v, want a2a.ErrTaskNotFound", err)
 		}
 
-		// With maxTasks=2, adding a 3rd task evicts the non-checkout task before active checkout tasks.
-		if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: "t-chk"}, Owner: "a", Operation: transport.OpCreateCheckout}, time.Minute); err != nil {
-			t.Fatalf("Put(t-chk): %v", err)
-		}
-		if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: "t-cat"}, Owner: "a", Operation: transport.OpSearchCatalog}, time.Minute); err != nil {
-			t.Fatalf("Put(t-cat): %v", err)
-		}
-		if _, err := store.Get(ctx, "t-chk", "a"); err != nil {
-			t.Fatalf("Get(t-chk): %v", err)
-		}
-		if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: "t-new"}, Owner: "a", Operation: transport.OpSearchCatalog}, time.Minute); err != nil {
-			t.Fatalf("Put(t-new): %v", err)
-		}
-		if _, err := store.Get(ctx, "t-cat", "a"); !errors.Is(err, a2a.ErrTaskNotFound) {
-			t.Fatalf("expected non-checkout task t-cat to be evicted, got err = %v", err)
-		}
-		if _, err := store.Get(ctx, "t-chk", "a"); err != nil {
-			t.Fatalf("expected checkout task t-chk to survive eviction, got err = %v", err)
+		if !cfg.skipCapacityCheck {
+			// With maxTasks=2, adding a 3rd task evicts the non-checkout task before active checkout tasks.
+			if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: "t-chk"}, Owner: "a", Operation: transport.OpCreateCheckout}, time.Minute); err != nil {
+				t.Fatalf("Put(t-chk): %v", err)
+			}
+			if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: "t-cat"}, Owner: "a", Operation: transport.OpSearchCatalog}, time.Minute); err != nil {
+				t.Fatalf("Put(t-cat): %v", err)
+			}
+			if _, err := store.Get(ctx, "t-chk", "a"); err != nil {
+				t.Fatalf("Get(t-chk): %v", err)
+			}
+			if err := store.Put(ctx, a2a.TaskRecord{Task: a2a.Task{ID: "t-new"}, Owner: "a", Operation: transport.OpSearchCatalog}, time.Minute); err != nil {
+				t.Fatalf("Put(t-new): %v", err)
+			}
+			if _, err := store.Get(ctx, "t-cat", "a"); !errors.Is(err, a2a.ErrTaskNotFound) {
+				t.Fatalf("expected non-checkout task t-cat to be evicted, got err = %v", err)
+			}
+			if _, err := store.Get(ctx, "t-chk", "a"); err != nil {
+				t.Fatalf("expected checkout task t-chk to survive eviction, got err = %v", err)
+			}
 		}
 	})
 
 	t.Run("ContextCancellationAndConcurrency", func(t *testing.T) {
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 64, clk.Now)
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
