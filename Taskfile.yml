@@ -30,7 +30,7 @@ tasks:
       - go run ./tools/cmd/repo version next --bump "{{.BUMP}}"{{if .FROM}} --from "{{.FROM}}"{{end}}
 
   version:sync:
-    desc: 'Sync READMEs and examples/go.mod to VERSION (defaults to current derived version; TARGET=all|ap2|ucp)'
+    desc: 'Sync READMEs and local go.mod files (examples, conformance, samples) to VERSION (TARGET=all|ap2|ucp)'
     cmds:
       - go run ./tools/cmd/repo version sync --target "{{.TARGET}}" {{.VERSION}}
 
@@ -77,9 +77,16 @@ tasks:
       - go run ./tools/cmd/repo check drift
 
   check:conformance:
-    desc: Run containerized 4-target upstream UCP/AP2 conformance suite (Go + testcontainers-go)
+    desc: Run containerized 6-target upstream UCP/AP2 conformance suite (Go + testcontainers-go)
     cmds:
       - (cd conformance && GOWORK=off go test -v -count=1 -timeout=20m ./...)
+
+  check:fuzz:
+    desc: 'Discover and run all Go fuzz targets across workspace modules (FUZZTIME=15s)'
+    vars:
+      FUZZTIME: '{{.FUZZTIME | default "15s"}}'
+    cmds:
+      - go run ./tools/cmd/repo check fuzz --fuzztime "{{.FUZZTIME}}"
 
   # --- Tagging ---
 
@@ -117,14 +124,25 @@ tasks:
   # --- Release Pipeline ---
 
   release:verify:
-    desc: Run pre-release verification (schema codegen, standalone isolation, race tests)
+    desc: Run pre-release verification (schema + connect codegen, standalone isolation, race tests, conformance, samples, fuzz)
+    vars:
+      FUZZTIME: '{{.FUZZTIME | default "15s"}}'
     cmds:
       - |
         set -euo pipefail
         (cd ucp && GOWORK=off go generate ./schema/...)
         test -z "$(jj --no-pager diff --summary -- ucp/schema)"
+      - |
+        set -euo pipefail
+        (cd connect && GOWORK=off go generate ./gen/...)
+        test -z "$(jj --no-pager diff --summary -- connect/gen)"
       - go run ./tools/cmd/repo check standalone
       - go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...
+      - (cd conformance && GOWORK=off SKIP_DOCKER_CONFORMANCE=1 go test ./... && GOWORK=off golangci-lint run -c ../.golangci.yml ./...)
+      - task: check:samples
+      - task: check:fuzz
+        vars:
+          FUZZTIME: '{{.FUZZTIME}}'
 
   release:prepare:
     desc: 'Prep release metadata & verify (prompts on TTY, or BUMP=auto|patch|minor|major, AUTO=true, TARGET=all|ap2|ucp, COMMIT=true, DRY_RUN=true)'

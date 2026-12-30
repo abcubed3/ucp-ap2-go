@@ -107,6 +107,8 @@ func TestSyncTargetScoping(t *testing.T) {
 	write("otel/ap2/README.md", "go get ap2.abcubed3.dev/otel@v0.4.0\nap2otel.WithInstrumentationVersion(\"0.4.0\")\n")
 	write("ucp/README.md", "go get ucp.abcubed3.dev@v0.4.0\n* `ap2.abcubed3.dev v0.4.0`\n")
 	write("examples/go.mod", "require (\n\tap2.abcubed3.dev v0.4.0\n\tucp.abcubed3.dev v0.4.0\n)\nreplace ap2.abcubed3.dev => ../ap2\n")
+	write("conformance/go.mod", "require (\n\tap2.abcubed3.dev v0.4.0\n\tucp.abcubed3.dev v0.0.0\n)\nreplace (\n\tap2.abcubed3.dev => ../ap2\n\tucp.abcubed3.dev => ../ucp\n)\n")
+	write("samples/go.mod", "require (\n\tap2.abcubed3.dev v0.4.0\n\tucp.abcubed3.dev v0.0.0-00010101000000-000000000000\n)\nreplace (\n\tap2.abcubed3.dev => ../ap2\n\tucp.abcubed3.dev => ../ucp\n)\n")
 
 	if err := Sync(root, "ap2", "v0.4.1"); err != nil {
 		t.Fatal(err)
@@ -121,8 +123,26 @@ func TestSyncTargetScoping(t *testing.T) {
 	if !strings.Contains(read("ucp/README.md"), "ap2.abcubed3.dev v0.4.0") {
 		t.Fatal("ucp/README.md ap2 ref should not change during ap2-only sync")
 	}
-	ex := read("examples/go.mod")
-	if !strings.Contains(ex, "ap2.abcubed3.dev v0.4.1") || !strings.Contains(ex, "ucp.abcubed3.dev v0.4.0") {
-		t.Fatalf("unexpected examples/go.mod:\n%s", ex)
+	for _, relMod := range []string{"examples/go.mod", "conformance/go.mod", "samples/go.mod"} {
+		got := read(relMod)
+		if !strings.Contains(got, "ap2.abcubed3.dev v0.4.1") {
+			t.Fatalf("%s did not update ap2 version:\n%s", relMod, got)
+		}
+		if strings.Contains(got, "ucp.abcubed3.dev v0.4.1") {
+			t.Fatalf("%s should not update ucp version during ap2-only sync:\n%s", relMod, got)
+		}
+		if !strings.Contains(got, "ap2.abcubed3.dev => ../ap2") {
+			t.Fatalf("%s replace directive was corrupted:\n%s", relMod, got)
+		}
+	}
+
+	if err := Sync(root, "all", "v0.6.0"); err != nil {
+		t.Fatal(err)
+	}
+	for _, relMod := range []string{"examples/go.mod", "conformance/go.mod", "samples/go.mod"} {
+		got := read(relMod)
+		if !strings.Contains(got, "ap2.abcubed3.dev v0.6.0") || !strings.Contains(got, "ucp.abcubed3.dev v0.6.0") {
+			t.Fatalf("%s did not sync both ap2 and ucp to v0.6.0:\n%s", relMod, got)
+		}
 	}
 }

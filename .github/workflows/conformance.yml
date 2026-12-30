@@ -36,7 +36,7 @@ permissions:
 
 jobs:
   conformance:
-    name: Four-Target Upstream UCP, Samples, Schema & AP2 Conformance
+    name: Six-Target Upstream UCP, Conformance, Samples, Python SDK, Schema & AP2 Conformance
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -59,7 +59,7 @@ jobs:
       - name: Verify Docker is available
         run: docker info
 
-      - name: Run four-target containerized upstream conformance suite
+      - name: Run six-target containerized upstream conformance suite
         env:
           DOCKER_BUILDKIT: "1"
         run: |
@@ -152,7 +152,7 @@ jobs:
 
       - name: Sync deduplicated upstream-drift tracking issue
         if: always()
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const fs = require('fs');

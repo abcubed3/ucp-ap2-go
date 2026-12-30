@@ -336,10 +336,10 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		}
 	}
 
-	checkExampleReq := func(pkg, expVer string) {
-		got, err := repoctx.ReadGoModRequire(filepath.Join(root, "examples", "go.mod"), pkg)
+	checkLocalGoModReq := func(relMod, pkg, expVer string) {
+		got, err := repoctx.ReadGoModRequire(filepath.Join(root, filepath.FromSlash(relMod)), pkg)
 		if err != nil || got != expVer {
-			errs = append(errs, fmt.Sprintf("examples/go.mod must require %s %s (got %q)", pkg, expVer, got))
+			errs = append(errs, fmt.Sprintf("%s must require %s %s (got %q)", relMod, pkg, expVer, got))
 		}
 	}
 
@@ -349,8 +349,10 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		checkContains("ap2/README.md", "go get ap2.abcubed3.dev@"+ap2Ver, ap2Ver)
 		checkContains("otel/ap2/README.md", "go get ap2.abcubed3.dev/otel@"+ap2Ver, ap2Ver)
 		checkContains("otel/ap2/README.md", fmt.Sprintf(`ap2otel.WithInstrumentationVersion(%q)`, ap2NoV), ap2Ver)
-		checkExampleReq(repoctx.AP2Module, ap2Ver)
-		checkExampleReq(repoctx.AP2OtelModule, ap2Ver)
+		checkLocalGoModReq("examples/go.mod", repoctx.AP2Module, ap2Ver)
+		checkLocalGoModReq("examples/go.mod", repoctx.AP2OtelModule, ap2Ver)
+		checkLocalGoModReq("conformance/go.mod", repoctx.AP2Module, ap2Ver)
+		checkLocalGoModReq("samples/go.mod", repoctx.AP2Module, ap2Ver)
 
 		for _, readme := range []string{"README.md", "ap2/README.md", "otel/ap2/README.md"} {
 			if bad := findMismatchedTags(filepath.Join(root, filepath.FromSlash(readme)), reAP2TagAt, "@"+ap2Ver); len(bad) > 0 {
@@ -370,9 +372,11 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		checkContains("otel/ucp/README.md", "go get ucp.abcubed3.dev/otel@"+ucpVer, ucpVer)
 		checkContains("otel/ucp/README.md", fmt.Sprintf(`ucpotel.WithInstrumentationVersion(%q)`, ucpNoV), ucpVer)
 		checkContains("connect/README.md", "go get ucp.abcubed3.dev/connect@"+ucpVer, ucpVer)
-		checkExampleReq(repoctx.UCPModule, ucpVer)
-		checkExampleReq(repoctx.UCPOtelModule, ucpVer)
-		checkExampleReq(repoctx.ConnectModule, ucpVer)
+		checkLocalGoModReq("examples/go.mod", repoctx.UCPModule, ucpVer)
+		checkLocalGoModReq("examples/go.mod", repoctx.UCPOtelModule, ucpVer)
+		checkLocalGoModReq("examples/go.mod", repoctx.ConnectModule, ucpVer)
+		checkLocalGoModReq("conformance/go.mod", repoctx.UCPModule, ucpVer)
+		checkLocalGoModReq("samples/go.mod", repoctx.UCPModule, ucpVer)
 
 		for _, readme := range []string{"README.md", "ucp/README.md", "otel/ucp/README.md", "connect/README.md"} {
 			if bad := findMismatchedTags(filepath.Join(root, filepath.FromSlash(readme)), reUCPTagAt, "@"+ucpVer); len(bad) > 0 {

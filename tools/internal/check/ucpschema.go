@@ -75,12 +75,13 @@ func RunUCPSchema(ctx context.Context, root string, opts UCPSchemaOptions) error
 	if ucpSpecVer == "" {
 		ucpSpecVer = "2026-08-25"
 	}
-	schemasDir := filepath.Join(root, "ucp", "spec", ucpSpecVer, "schemas")
+	lintDirs, err := schemaLintDirs(root, ucpSpecVer)
+	if err != nil {
+		return err
+	}
+	schemasDir := lintDirs[0]
 	vectorsFile := filepath.Join(root, "ucp", "testdata", "vectors", "ucp_checkout_vectors.json")
 
-	if info, err := os.Stat(schemasDir); err != nil || !info.IsDir() { //nolint:gosec // repo-relative spec dir
-		return fmt.Errorf("UCP schemas directory not found at %s", schemasDir)
-	}
 	if _, err := os.Stat(vectorsFile); err != nil {
 		return fmt.Errorf("golden vectors file not found at %s", vectorsFile)
 	}
@@ -116,9 +117,11 @@ func RunUCPSchema(ctx context.Context, root string, opts UCPSchemaOptions) error
 		}
 	}
 
-	fmt.Printf("=== Linting %s with ucp-schema ===\n", schemasDir)
-	if err := repoctx.Run(ctx, root, nil, cliPath, "lint", schemasDir); err != nil {
-		return err
+	for _, dir := range lintDirs {
+		fmt.Printf("=== Linting %s with ucp-schema ===\n", dir)
+		if err := repoctx.Run(ctx, root, nil, cliPath, "lint", dir); err != nil {
+			return err
+		}
 	}
 
 	workDir, err := os.MkdirTemp("", "ucp-schema-vectors-*")
@@ -146,6 +149,19 @@ func RunUCPSchema(ctx context.Context, root string, opts UCPSchemaOptions) error
 	}
 	fmt.Println("OK: ucp-schema lint, golden vector validation, and pure-Go checks passed.")
 	return nil
+}
+
+func schemaLintDirs(root, ucpSpecVer string) ([]string, error) {
+	dirs := []string{
+		filepath.Join(root, "ucp", "spec", ucpSpecVer, "schemas"),
+		filepath.Join(root, "ucp", "spec", "draft", "schemas"),
+	}
+	for _, dir := range dirs {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() { //nolint:gosec // repo-relative spec dir
+			return nil, fmt.Errorf("UCP schemas directory not found at %s", dir)
+		}
+	}
+	return dirs, nil
 }
 
 type extractedVector struct {
