@@ -345,3 +345,51 @@ func TestMultiHookFanOutAndFlattening(t *testing.T) {
 		t.Fatalf("slogHook received %d records, want 5", got)
 	}
 }
+
+type wireWarnCountHook struct {
+	telemetry.NopHook
+	mu     sync.Mutex
+	events []telemetry.WireValidationWarningEvent
+}
+
+func (h *wireWarnCountHook) OnWireValidationWarning(_ context.Context, ev telemetry.WireValidationWarningEvent) {
+	h.mu.Lock()
+	h.events = append(h.events, ev)
+	h.mu.Unlock()
+}
+
+func TestSlogHookAndMultiHookWireValidationWarning(t *testing.T) {
+	ch := newCaptureHandler(slog.LevelWarn)
+	slogHook := telemetry.NewSlogHook(slog.New(ch))
+	spy := &wireWarnCountHook{}
+	composed := telemetry.NewMultiHook(spy, slogHook)
+
+	ev := telemetry.WireValidationWarningEvent{
+		Transport:   "rest",
+		Operation:   "create_checkout",
+		Direction:   "request",
+		SpecVersion: "2026-08-25",
+		Err:         errors.New("invalid email alice@example.com in payload"),
+	}
+	telemetry.RecordWireValidationWarning(t.Context(), composed, ev)
+
+	if len(spy.events) != 1 || spy.events[0].Direction != "request" || spy.events[0].Operation != "create_checkout" {
+		t.Fatalf("spy events = %+v, want 1 request warning", spy.events)
+	}
+	recs := ch.all()
+	if len(recs) != 1 {
+		t.Fatalf("slog records = %d, want 1", len(recs))
+	}
+	if recs[0].Level != slog.LevelWarn || recs[0].Message != "ucp.wire_validation_warning" {
+		t.Fatalf("slog record = (%v, %q), want (WARN, ucp.wire_validation_warning)", recs[0].Level, recs[0].Message)
+	}
+	if recs[0].Attrs["transport"] != "rest" ||
+		recs[0].Attrs["operation"] != "create_checkout" ||
+		recs[0].Attrs["direction"] != "request" ||
+		recs[0].Attrs["spec_version"] != "2026-08-25" {
+		t.Fatalf("unexpected slog attrs: %+v", recs[0].Attrs)
+	}
+	if errStr, _ := recs[0].Attrs["error"].(string); strings.Contains(errStr, "alice@example.com") {
+		t.Fatalf("slog error attr leaked PII: %q", errStr)
+	}
+}
