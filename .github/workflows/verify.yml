@@ -108,6 +108,9 @@ jobs:
       - name: Validate CHANGELOG.md
         run: go run ./tools/cmd/repo check changelog
 
+      - name: Check demo accessibility stylesheet sync
+        run: ./scripts/check-demo-a11y-sync.sh
+
       - name: Verify standalone modules and invariants
         run: go run ./tools/cmd/repo check standalone
 

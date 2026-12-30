@@ -4,10 +4,12 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AP2 Mission Control — Interactive 4-Role Studio</title>
-    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="./demo-a11y.css" />
+    <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <header class="topbar" id="topbar">
+    <a class="skip-link" href="#main">Skip to interactive studio</a>
+    <header class="topbar" id="topbar" data-surface="dark">
       <div class="topbar-inner">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -22,7 +24,7 @@
       </div>
     </header>
 
-    <main class="studio">
+    <main class="studio" id="main" tabindex="-1">
       <!-- Left Column: ADK Agent Chat, Wallet Drawer, Chaos Bar -->
       <section class="pane pane-left">
         <div class="card wallet-card">
@@ -116,7 +118,7 @@
 
       <!-- Right Column: Topology Swimlane + Crypto X-Ray Inspector -->
       <section class="pane pane-right">
-        <div class="card topology-card">
+        <div class="card topology-card" data-surface="dark">
           <div class="card-head">
             <div>
               <span class="eyebrow">LIVE 4-ROLE PROTOCOL TOPOLOGY</span>

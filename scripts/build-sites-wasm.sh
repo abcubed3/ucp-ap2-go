@@ -13,17 +13,28 @@ if [[ ! -f "${WASM_EXEC}" ]]; then
   exit 1
 fi
 
+SHARED_A11Y_CSS="${ROOT_DIR}/samples/shared/demo-a11y.css"
+if [[ ! -f "${SHARED_A11Y_CSS}" ]]; then
+  echo "ERROR: could not find shared stylesheet at ${SHARED_A11Y_CSS}" >&2
+  exit 1
+fi
+
 AP2_OUT="${ROOT_DIR}/sites/ap2/demo"
 UCP_OUT="${ROOT_DIR}/sites/ucp/demo"
 mkdir -p "${AP2_OUT}" "${UCP_OUT}"
 
-echo "=== Copying runtime assets (wasm_exec.js, styles.css, app.js) ==="
+echo "=== Copying runtime assets (wasm_exec.js, demo-a11y.css, styles.css, app.js) ==="
+install -m 0644 "${SHARED_A11Y_CSS}" "${ROOT_DIR}/samples/ap2-mission-control/web/demo-a11y.css"
+install -m 0644 "${SHARED_A11Y_CSS}" "${ROOT_DIR}/samples/ucp-deal-hunter/web/demo-a11y.css"
+
 rm -f "${AP2_OUT}/wasm_exec.js" "${UCP_OUT}/wasm_exec.js"
 install -m 0644 "${WASM_EXEC}" "${AP2_OUT}/wasm_exec.js"
+install -m 0644 "${SHARED_A11Y_CSS}" "${AP2_OUT}/demo-a11y.css"
 install -m 0644 "${ROOT_DIR}/samples/ap2-mission-control/web/styles.css" "${AP2_OUT}/styles.css"
 install -m 0644 "${ROOT_DIR}/samples/ap2-mission-control/web/app.js" "${AP2_OUT}/app.js"
 
 install -m 0644 "${WASM_EXEC}" "${UCP_OUT}/wasm_exec.js"
+install -m 0644 "${SHARED_A11Y_CSS}" "${UCP_OUT}/demo-a11y.css"
 install -m 0644 "${ROOT_DIR}/samples/ucp-deal-hunter/web/styles.css" "${UCP_OUT}/styles.css"
 install -m 0644 "${ROOT_DIR}/samples/ucp-deal-hunter/web/app.js" "${UCP_OUT}/app.js"
 

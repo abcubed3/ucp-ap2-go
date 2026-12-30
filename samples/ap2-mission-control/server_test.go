@@ -164,7 +164,7 @@ func TestOTPChallengeFlow(t *testing.T) {
 func TestHTTPStateAndEmbeddedUI(t *testing.T) {
 	_, _, handler := newTestMissionStack(t)
 
-	for _, path := range []string{"/", "/styles.css", "/app.js", "/api/state", "/healthz"} {
+	for _, path := range []string{"/", "/demo-a11y.css", "/styles.css", "/app.js", "/api/state", "/healthz"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
