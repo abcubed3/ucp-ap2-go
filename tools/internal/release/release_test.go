@@ -44,7 +44,6 @@ func TestReleasePathsForTarget(t *testing.T) {
 			t.Fatalf("ap2Paths should not contain %q: %v", forbid, ap2Paths)
 		}
 	}
-
 	ucpPaths := releasePathsForTarget("ucp")
 	if len(ucpPaths) == 0 || ucpPaths[0] != "CHANGELOG.md" {
 		t.Fatalf("CHANGELOG.md must be first entry in ucpPaths: %v", ucpPaths)
@@ -61,6 +60,38 @@ func TestReleasePathsForTarget(t *testing.T) {
 	for _, forbid := range []string{"ap2/README.md", "sites/ap2/index.html"} {
 		if slices.Contains(ucpPaths, forbid) {
 			t.Fatalf("ucpPaths should not contain %q: %v", forbid, ucpPaths)
+		}
+	}
+}
+
+func TestWavePinPathsIncludeLocalModules(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		wave   string
+		target string
+		want   []string
+	}{
+		{
+			wave:   "wave2",
+			target: "all",
+			want:   []string{"ucp/go.mod", "otel/ap2/go.mod", "examples/go.mod", "examples/go.sum", "conformance/go.mod", "conformance/go.sum", "samples/go.mod", "samples/go.sum"},
+		},
+		{
+			wave:   "wave2",
+			target: "ap2",
+			want:   []string{"otel/ap2/go.mod", "conformance/go.mod", "conformance/go.sum", "samples/go.mod", "samples/go.sum"},
+		},
+		{
+			wave:   "wave3",
+			target: "all",
+			want:   []string{"otel/ucp/go.mod", "connect/go.mod", "examples/go.mod", "conformance/go.mod", "samples/go.mod"},
+		},
+	} {
+		got := wavePinPaths(tc.wave, tc.target)
+		for _, want := range tc.want {
+			if !slices.Contains(got, want) {
+				t.Fatalf("wavePinPaths(%q, %q) missing %q: %v", tc.wave, tc.target, want, got)
+			}
 		}
 	}
 }

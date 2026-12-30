@@ -72,7 +72,7 @@ Groups:
   version    show | next | sync
   changelog  add
   tag        list | add
-  check      changelog | standalone | gorelease | ucp-schema | drift
+  check      changelog | standalone | gorelease | ucp-schema | drift | fuzz
   release    prepare | preflight | prepare-pr | wave1 | wave2 | wave3 | publish | smoke | notes | github-release
 
 Run "<group> --help" for group commands and flags.`)
@@ -179,7 +179,7 @@ func runTag(ctx context.Context, root string, args []string) (int, error) {
 
 func runCheck(ctx context.Context, root string, args []string) (int, error) {
 	if len(args) == 0 || isHelp(args[0]) {
-		fmt.Println("Usage: repo check <changelog|standalone|gorelease|ucp-schema|drift> [flags]")
+		fmt.Println("Usage: repo check <changelog|standalone|gorelease|ucp-schema|drift|fuzz> [flags]")
 		return 0, nil
 	}
 	switch args[0] {
@@ -257,6 +257,17 @@ func runCheck(ctx context.Context, root string, args []string) (int, error) {
 			MaxRetries:    *maxRetries,
 			RetryDelay:    time.Duration(*retryDelay * float64(time.Second)),
 			Timeout:       time.Duration(*timeout * float64(time.Second)),
+		})
+	case "fuzz":
+		fs := flag.NewFlagSet("check fuzz", flag.ContinueOnError)
+		fuzzTime := fs.String("fuzztime", "15s", "Duration or iteration budget passed to go test -fuzztime")
+		listOnly := fs.Bool("list", false, "List discovered fuzz targets and exit")
+		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
+			return 2, err
+		}
+		return 0, check.RunFuzz(ctx, root, check.FuzzOptions{
+			FuzzTime: *fuzzTime,
+			ListOnly: *listOnly,
 		})
 	default:
 		return 2, fmt.Errorf("unknown check subcommand %q", args[0])
@@ -379,7 +390,7 @@ func isBoolFlagName(flagArg string) bool {
 	case "dry-run", "commit", "auto", "yes", "pr-mode", "pin-only", "tag-only", "push-branch",
 		"resume", "github-release", "with-modules", "draft", "prerelease",
 		"skip-preflight", "skip-smoke", "check-docs", "print-version",
-		"fail-on-drift", "push", "help", "h":
+		"fail-on-drift", "list", "push", "help", "h":
 		return true
 	default:
 		return false

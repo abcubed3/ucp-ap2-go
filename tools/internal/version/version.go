@@ -261,6 +261,52 @@ func Show(ctx context.Context, root string, v *repoctx.VCS, w io.Writer) error {
 	return nil
 }
 
+// LocalGoModPaths lists the unpublished local go.mod files that track published
+// module versions via require + local replace directives.
+var LocalGoModPaths = []string{
+	"examples/go.mod",
+	"conformance/go.mod",
+	"samples/go.mod",
+}
+
+// SyncLocalGoMods updates module version references across examples/go.mod,
+// conformance/go.mod, and samples/go.mod scoped to target ("all", "ap2", or "ucp").
+func SyncLocalGoMods(root, target, ver string) error {
+	if err := repoctx.ValidateTarget(target); err != nil {
+		return err
+	}
+	if !repoctx.IsValidSemver(ver) {
+		return fmt.Errorf("invalid version %q (expected semver with leading 'v', e.g. v0.5.0)", ver)
+	}
+	syncAP2 := target == "all" || target == "ap2"
+	syncUCP := target == "all" || target == "ucp"
+
+	for _, relPath := range LocalGoModPaths {
+		if err := rewriteFile(root, relPath, ver, func(s string) string {
+			lines := strings.Split(s, "\n")
+			for i, line := range lines {
+				if strings.Contains(line, "=>") {
+					continue
+				}
+				if syncAP2 {
+					line = reAP2Space.ReplaceAllString(line, repoctx.AP2Module+" "+ver)
+					line = reAP2OtelSpace.ReplaceAllString(line, repoctx.AP2OtelModule+" "+ver)
+				}
+				if syncUCP {
+					line = reUCPSpace.ReplaceAllString(line, repoctx.UCPModule+" "+ver)
+					line = reUCPOtelSpace.ReplaceAllString(line, repoctx.UCPOtelModule+" "+ver)
+					line = reConnectSpace.ReplaceAllString(line, repoctx.ConnectModule+" "+ver)
+				}
+				lines[i] = line
+			}
+			return strings.Join(lines, "\n")
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Sync updates module version references across READMEs, consumer go.mod files
 // (examples, conformance, samples), public marketing sites, and SECURITY.md,
 // scoped to target ("all", "ap2", or "ucp").
@@ -373,34 +419,7 @@ func Sync(root, target, ver string) error {
 		return err
 	}
 
-	for _, goModPath := range []string{"examples/go.mod", "conformance/go.mod", "samples/go.mod"} {
-		if err := syncConsumerGoMod(root, goModPath, ver, syncAP2, syncUCP); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func syncConsumerGoMod(root, relPath, ver string, syncAP2, syncUCP bool) error {
-	return rewriteFile(root, relPath, ver, func(s string) string {
-		lines := strings.Split(s, "\n")
-		for i, line := range lines {
-			if strings.Contains(line, "=>") {
-				continue
-			}
-			if syncAP2 {
-				line = reAP2Space.ReplaceAllString(line, repoctx.AP2Module+" "+ver)
-				line = reAP2OtelSpace.ReplaceAllString(line, repoctx.AP2OtelModule+" "+ver)
-			}
-			if syncUCP {
-				line = reUCPSpace.ReplaceAllString(line, repoctx.UCPModule+" "+ver)
-				line = reUCPOtelSpace.ReplaceAllString(line, repoctx.UCPOtelModule+" "+ver)
-				line = reConnectSpace.ReplaceAllString(line, repoctx.ConnectModule+" "+ver)
-			}
-			lines[i] = line
-		}
-		return strings.Join(lines, "\n")
-	})
+	return SyncLocalGoMods(root, target, ver)
 }
 
 func readRequiredDep(root, goModRel, dep string) (string, error) {

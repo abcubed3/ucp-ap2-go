@@ -97,31 +97,37 @@ Use Go `1.27` standard library idioms (`t.Context()`, `testing/synctest` for det
 
 ### Standard Verification Gates (run before commits / PRs)
 ```sh
-# 1. Codegen drift + standalone isolation + race tests (combined Task target)
+# 1. Full local pre-release gate (ucp/schema + connect/gen codegen, standalone isolation,
+#    workspace race tests, conformance & samples GOWORK=off checks, dynamic fuzz discovery)
 task release:verify
 
 # Or individually:
 (cd ucp && GOWORK=off go generate ./schema/... && test -z "$(jj --no-pager diff --summary -- schema)")
+(cd connect && GOWORK=off go generate ./gen/... && test -z "$(jj --no-pager diff --summary -- gen)")
 go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...
 go run ./tools/cmd/repo check standalone
+go run ./tools/cmd/repo check standalone --check-docs
+go run ./tools/cmd/repo check changelog
+go run ./tools/cmd/repo check gorelease
 
 # 2. Per-module lint (.golangci.yml v2: standard + errorlint, gocritic, revive, gosec) & vuln scan
 ROOT="$PWD"
 for mod in ./ap2 ./ucp ./otel/ap2 ./otel/ucp ./connect ./examples ./tools; do
   (cd "$ROOT/$mod" && golangci-lint run -c "$ROOT/.golangci.yml" ./... && govulncheck ./...)
 done
+(cd "$ROOT/conformance" && GOWORK=off golangci-lint run -c "$ROOT/.golangci.yml" ./... && GOWORK=off govulncheck ./...)
+task check:samples
 ```
 
+Active `Taskfile.yml` verification gates: `task check:standalone`, `task check:docs`, `task check:changelog`, `task check:gorelease`, `task check:ucp-schema`, `task check:drift`, `task check:conformance`, `task check:samples`, and `task check:fuzz`.
+
 ### Fuzz Testing (must target ONE package per invocation)
+Run all 8 workspace fuzz targets (`FuzzCanonicalize`, `FuzzParseVDC`, `FuzzVerifyChain`, `FuzzVerifyHTTPSignature`, `FuzzVerifyHTTPResponseSignature`, `FuzzErrorRoundTrip`, `FuzzProtoToPart`, `FuzzRecoverableAndStreamPage`) dynamically via `tools/cmd/repo`:
+
 ```sh
-# Discover and run every Fuzz* target across all workspace modules (default FUZZTIME=15s)
-./scripts/run-fuzz.sh
-
-# Override per-target duration for quick local checks
-FUZZTIME=5s ./scripts/run-fuzz.sh
-
-# Run a single package fuzz target directly during local debugging
-(cd ucp && go test -run=^$ -fuzz=^FuzzVerifyHTTPResponseSignature$ -fuzztime=15s ./signing)
+task check:fuzz
+# or directly (defaults to --fuzztime 15s; pass --list to inspect discovered targets):
+go run ./tools/cmd/repo check fuzz --fuzztime 15s
 ```
 
 ### Benchmarks (`ap2`)
@@ -129,9 +135,10 @@ FUZZTIME=5s ./scripts/run-fuzz.sh
 (cd ap2 && GOWORK=off go test -run=^$ -bench=. -benchmem ./...)
 ```
 
-### Conformance & Live Integration Tests
+### Conformance, Schema Linting & Live Integration Tests
 - **Offline golden vectors** run automatically during `go test` (`ap2/conformance_vectors_test.go`, `ucp/conformance_vectors_test.go`).
-- **Upstream bidirectional Docker conformance**: `task check:conformance` (or `cd conformance && GOWORK=off go test -v -count=1 -timeout=20m ./...`, powered by `testcontainers-go`; set `SKIP_DOCKER_CONFORMANCE=1` locally only when Docker is intentionally unavailable; CI leaves it unset).
+- **UCP schema linting & golden vector validation**: `task check:ucp-schema` (or `go run ./tools/cmd/repo check ucp-schema`) lints both `ucp/spec/2026-08-25/schemas` and `ucp/spec/draft/schemas` with pinned `ucp-schema` (set `INSTALL_UCP_SCHEMA=1` to install via `cargo`, or `SKIP_UCP_SCHEMA=1` locally for pure-Go checks only).
+- **Upstream 6-target bidirectional Docker conformance**: `task check:conformance` (or `cd conformance && GOWORK=off go test -v -count=1 -timeout=20m ./...`, powered by `testcontainers-go`; set `SKIP_DOCKER_CONFORMANCE=1` locally only when Docker is intentionally unavailable; CI leaves it unset).
 - **Upstream drift check**: `task check:drift` (or `go run ./tools/cmd/repo check drift`) inspects all six targets in `conformance/upstream-lock.json` against upstream GitHub releases and branches (supports `--format json`, `--json-out`, `--markdown-out`, `--fail-on-drift`, and `GITHUB_TOKEN` to avoid unauthenticated API rate limits).
 - **Live integration tests** (`ucp/ucpcheck/live_integration_test.go`) are gated by `//go:build integration` and env vars (`UCP_SMOKE_URL`, `UCP_LIVE_PROXY_UPSTREAM`, `UCP_LIVE_ALLOW_LOOPBACK`).
 

@@ -89,7 +89,7 @@ jobs:
           )
 
       - name: Run bounded fuzz targets
-        run: ./scripts/run-fuzz.sh
+        run: go run ./tools/cmd/repo check fuzz --fuzztime 15s
 
       - name: Verify docs, doc-drift, SECURITY.md versions, GoDoc examples, and standalone examples (GOWORK=off)
         run: |
