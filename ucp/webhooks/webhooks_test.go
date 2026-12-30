@@ -1267,3 +1267,116 @@ func TestWebhookDeliveryWithQueryStringCoversAndRequiresQuery(t *testing.T) {
 		t.Fatalf("missing @query status = %d, want 400", respMissing.StatusCode)
 	}
 }
+
+func TestMemoryDeduplicationStoreDualLRUAndExpiryHeap(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	store := webhooks.NewMemoryDeduplicationStore(3, clock)
+	const scope = "https://merchant.example"
+
+	// Fill capacity=3 with in-flight leases.
+	l1, ok, err := store.TryAcquire(ctx, scope, "e1", 20*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("TryAcquire(e1) = (%v, %v)", ok, err)
+	}
+	l2, ok, err := store.TryAcquire(ctx, scope, "e2", 10*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("TryAcquire(e2) = (%v, %v)", ok, err)
+	}
+	if _, ok, err := store.TryAcquire(ctx, scope, "e3", 30*time.Second); err != nil || !ok {
+		t.Fatalf("TryAcquire(e3) = (%v, %v)", ok, err)
+	}
+
+	// All 3 in-flight non-expired -> ErrDeduplicationInFlight.
+	if _, ok, err := store.TryAcquire(ctx, scope, "e4", 30*time.Second); !errors.Is(err, webhooks.ErrDeduplicationInFlight) || ok {
+		t.Fatalf("TryAcquire(e4 saturated) = (%v, %v), want ErrDeduplicationInFlight", ok, err)
+	}
+
+	// Mark e1 and e2 processed; processedLRU is [e2 (front), e1 (back)].
+	if err := l1.MarkProcessed(ctx, 60*time.Second); err != nil {
+		t.Fatalf("MarkProcessed(e1): %v", err)
+	}
+	if err := l2.MarkProcessed(ctx, 60*time.Second); err != nil {
+		t.Fatalf("MarkProcessed(e2): %v", err)
+	}
+
+	// Repeated MarkProcessed on already-processed e1 must touch processedLRU and fix heap cleanly.
+	if err := l1.MarkProcessed(ctx, 120*time.Second); err != nil {
+		t.Fatalf("MarkProcessed(e1 repeat): %v", err)
+	}
+
+	// Acquire e4 at capacity -> evicts oldest processed (e2), preserving e1 and in-flight e3.
+	l4, ok, err := store.TryAcquire(ctx, scope, "e4", 30*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("TryAcquire(e4) = (%v, %v)", ok, err)
+	}
+	// e1 must still be deduplicated (acquired=false, err=nil).
+	if _, ok, err := store.TryAcquire(ctx, scope, "e1", 30*time.Second); err != nil || ok {
+		t.Fatalf("TryAcquire(e1 duplicate) = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// Release e4 frees a slot so e5 succeeds without evicting e1.
+	if err := l4.Release(ctx); err != nil {
+		t.Fatalf("Release(e4): %v", err)
+	}
+	if _, ok, err := store.TryAcquire(ctx, scope, "e5", 15*time.Second); err != nil || !ok {
+		t.Fatalf("TryAcquire(e5) = (%v, %v)", ok, err)
+	}
+	if _, ok, err := store.TryAcquire(ctx, scope, "e1", 30*time.Second); err != nil || ok {
+		t.Fatalf("TryAcquire(e1 after e5) = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// Verify expired in-flight eviction via expiry heap closes ent.done and unblocks waiters.
+	waiterStore := webhooks.NewMemoryDeduplicationStore(2, clock)
+	if _, ok, err := waiterStore.TryAcquire(ctx, scope, "w1", 5*time.Second); err != nil || !ok {
+		t.Fatalf("TryAcquire(w1) = (%v, %v)", ok, err)
+	}
+	lw2, ok, err := waiterStore.TryAcquire(ctx, scope, "w2", 60*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("TryAcquire(w2) = (%v, %v)", ok, err)
+	}
+	if err := lw2.MarkProcessed(ctx, 60*time.Second); err != nil {
+		t.Fatalf("MarkProcessed(w2): %v", err)
+	}
+
+	waiterDone := make(chan error, 1)
+	go func() {
+		lease, acquired, wErr := waiterStore.TryAcquire(ctx, scope, "w1", 30*time.Second)
+		if wErr != nil {
+			waiterDone <- wErr
+			return
+		}
+		if !acquired || lease == nil {
+			waiterDone <- errors.New("expected waiter to acquire w1 after expiry eviction")
+			return
+		}
+		waiterDone <- lease.Release(ctx)
+	}()
+
+	// Give the waiter goroutine a moment to park on w1.done, then expire w1 and trigger heap eviction via w3.
+	time.Sleep(10 * time.Millisecond)
+	advance(6 * time.Second)
+	if _, ok, err := waiterStore.TryAcquire(ctx, scope, "w3", 30*time.Second); err != nil || !ok {
+		t.Fatalf("TryAcquire(w3 triggering w1 expiry eviction) = (%v, %v)", ok, err)
+	}
+	select {
+	case wErr := <-waiterDone:
+		if wErr != nil {
+			t.Fatalf("waiter failed: %v", wErr)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for expired in-flight waiter to unblock via closed done channel")
+	}
+}

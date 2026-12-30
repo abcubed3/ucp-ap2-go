@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -57,18 +58,27 @@ func EnvelopeCheckoutFetcher(engine *transport.EnvelopeEngine, meta transport.Re
 		if res == nil {
 			return nil, fmt.Errorf("%w: empty checkout response from EnvelopeEngine", ErrCompletionNotVerified)
 		}
+		urlOpts := discovery.URLValidationOptions{AllowInsecureLoopback: engine.AllowInsecureLoopback()}
 		if res.Recoverable != nil {
+			if res.Recoverable.ContinueURL != "" {
+				if _, vErr := transport.ValidateContinueURLWithOptions(res.Recoverable.ContinueURL, urlOpts); vErr != nil {
+					return nil, fmt.Errorf("%w: validating recoverable checkout response: %w", ErrCompletionNotVerified, vErr)
+				}
+			}
 			return nil, transport.NewRecoverableError(res.Recoverable)
 		}
 		if len(bytes.TrimSpace(res.RawBody)) == 0 {
 			return nil, fmt.Errorf("%w: empty checkout response from EnvelopeEngine", ErrCompletionNotVerified)
 		}
-		var chk schema.Checkout
-		if err := json.Unmarshal(res.RawBody, &chk); err != nil {
+		chk, err := transport.DecodeCheckoutResponseWithOptions(res.RawBody, urlOpts)
+		if err != nil {
+			if errors.Is(err, transport.ErrRecoverableDecline) {
+				return nil, err
+			}
 			return nil, fmt.Errorf("%w: decoding checkout response: %w", ErrCompletionNotVerified, err)
 		}
 		chk.SetWireJSON(bytes.Clone(res.RawBody))
-		return &chk, nil
+		return chk, nil
 	})
 }
 

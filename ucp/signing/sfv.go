@@ -264,12 +264,24 @@ func VerifyContentDigest(header string, body []byte) error {
 	return nil
 }
 
+const (
+	// Defensive bounds on untrusted RFC 8941 Structured Field Value inputs.
+	sfvMaxInputBytes        = 64 * 1024
+	sfvMaxDictionaryMembers = 256
+	sfvMaxListElements      = 256
+	sfvMaxInnerListItems    = 256
+	sfvMaxParams            = 64
+)
+
 // ParseDictionary parses an RFC 8941 Section 4.2.2 Dictionary string.
 func ParseDictionary(input string) (Dictionary, error) {
 	return parseDictionary(input, false)
 }
 
 func parseDictionary(input string, allowDuplicates bool) (Dictionary, error) {
+	if len(input) > sfvMaxInputBytes {
+		return Dictionary{}, fmt.Errorf("%w: input exceeds maximum length of %d bytes", ErrMalformedSFV, sfvMaxInputBytes)
+	}
 	p := sfvParser{s: input}
 	p.skipOWS()
 	if p.eof() {
@@ -283,7 +295,12 @@ func parseDictionary(input string, allowDuplicates bool) (Dictionary, error) {
 		idxByKey = make(map[string]int)
 	}
 
+	memberCount := 0
 	for {
+		memberCount++
+		if memberCount > sfvMaxDictionaryMembers {
+			return Dictionary{}, fmt.Errorf("%w: dictionary exceeds maximum of %d members", ErrMalformedSFV, sfvMaxDictionaryMembers)
+		}
 		key, err := p.parseKey()
 		if err != nil {
 			return Dictionary{}, err
@@ -363,6 +380,9 @@ type sfvListElem struct {
 }
 
 func parseList(input string) ([]sfvListElem, error) {
+	if len(input) > sfvMaxInputBytes {
+		return nil, fmt.Errorf("%w: input exceeds maximum length of %d bytes", ErrMalformedSFV, sfvMaxInputBytes)
+	}
 	p := sfvParser{s: input}
 	p.skipOWS()
 	if p.eof() {
@@ -371,6 +391,9 @@ func parseList(input string) ([]sfvListElem, error) {
 
 	var elems []sfvListElem
 	for {
+		if len(elems) >= sfvMaxListElements {
+			return nil, fmt.Errorf("%w: list exceeds maximum of %d elements", ErrMalformedSFV, sfvMaxListElements)
+		}
 		var elem sfvListElem
 		if !p.eof() && p.peek() == '(' {
 			items, params, err := p.parseInnerList()
@@ -408,6 +431,9 @@ func parseList(input string) ([]sfvListElem, error) {
 }
 
 func parseSingleItem(input string) (SFVItem, error) {
+	if len(input) > sfvMaxInputBytes {
+		return SFVItem{}, fmt.Errorf("%w: input exceeds maximum length of %d bytes", ErrMalformedSFV, sfvMaxInputBytes)
+	}
 	p := sfvParser{s: input}
 	p.skipOWS()
 	if p.eof() {
@@ -491,6 +517,9 @@ func (p *sfvParser) parseInnerList() ([]SFVItem, []SFVParam, error) {
 			}
 			return items, params, nil
 		}
+		if len(items) >= sfvMaxInnerListItems {
+			return nil, nil, fmt.Errorf("%w: inner list exceeds maximum of %d items", ErrMalformedSFV, sfvMaxInnerListItems)
+		}
 		item, err := p.parseItem()
 		if err != nil {
 			return nil, nil, err
@@ -567,41 +596,64 @@ func (p *sfvParser) parseBareItem() (SFVItem, error) {
 func (p *sfvParser) parseString() (string, error) {
 	p.pos++ // skip opening '"'
 	start := p.pos
-	var out strings.Builder
-	escaped := false
 	for !p.eof() {
 		c := p.peek()
 		if c == '"' {
 			end := p.pos
 			p.pos++
-			if !escaped {
-				return p.s[start:end], nil
-			}
-			return out.String(), nil
+			return p.s[start:end], nil
 		}
 		if c == '\\' {
-			if !escaped {
-				out.Grow(len(p.s) - start)
-				out.WriteString(p.s[start:p.pos])
-				escaped = true
+			// Pre-scan to the closing quote to validate escapes/characters and
+			// compute the exact unescaped length so we only allocate for this
+			// string rather than the remainder of the header.
+			exactLen := p.pos - start
+			closePos := -1
+			for i := p.pos; i < len(p.s); {
+				ch := p.s[i]
+				if ch == '"' {
+					closePos = i
+					break
+				}
+				if ch == '\\' {
+					if i+1 >= len(p.s) {
+						return "", fmt.Errorf("%w: dangling escape in string", ErrMalformedSFV)
+					}
+					esc := p.s[i+1]
+					if esc != '"' && esc != '\\' {
+						return "", fmt.Errorf("%w: invalid escape \\%c", ErrMalformedSFV, esc)
+					}
+					exactLen++
+					i += 2
+					continue
+				}
+				if ch < 0x20 || ch > 0x7e {
+					return "", fmt.Errorf("%w: invalid char 0x%02x in string", ErrMalformedSFV, ch)
+				}
+				exactLen++
+				i++
 			}
-			p.pos++
-			if p.eof() {
-				return "", fmt.Errorf("%w: dangling escape in string", ErrMalformedSFV)
+			if closePos < 0 {
+				return "", fmt.Errorf("%w: unterminated string", ErrMalformedSFV)
 			}
-			esc := p.peek()
-			if esc != '"' && esc != '\\' {
-				return "", fmt.Errorf("%w: invalid escape \\%c", ErrMalformedSFV, esc)
+
+			var out strings.Builder
+			out.Grow(exactLen)
+			out.WriteString(p.s[start:p.pos])
+			for j := p.pos; j < closePos; {
+				if p.s[j] == '\\' {
+					out.WriteByte(p.s[j+1])
+					j += 2
+					continue
+				}
+				out.WriteByte(p.s[j])
+				j++
 			}
-			out.WriteByte(esc)
-			p.pos++
-			continue
+			p.pos = closePos + 1
+			return out.String(), nil
 		}
 		if c < 0x20 || c > 0x7e {
 			return "", fmt.Errorf("%w: invalid char 0x%02x in string", ErrMalformedSFV, c)
-		}
-		if escaped {
-			out.WriteByte(c)
 		}
 		p.pos++
 	}
@@ -721,6 +773,9 @@ func isTokenChar(c byte) bool {
 func (p *sfvParser) parseParams() ([]SFVParam, error) {
 	var params []SFVParam
 	for !p.eof() && p.peek() == ';' {
+		if len(params) >= sfvMaxParams {
+			return nil, fmt.Errorf("%w: parameters exceed maximum of %d", ErrMalformedSFV, sfvMaxParams)
+		}
 		p.pos++
 		p.skipSP()
 		key, err := p.parseKey()
@@ -1012,6 +1067,9 @@ func serializeSFVList(elems []sfvListElem) (string, error) {
 }
 
 func canonicalizeStructuredField(raw string) (string, error) {
+	if len(raw) > sfvMaxInputBytes {
+		return "", fmt.Errorf("%w: input exceeds maximum length of %d bytes", ErrMalformedSFV, sfvMaxInputBytes)
+	}
 	if strings.TrimSpace(raw) == "" {
 		return "", nil
 	}

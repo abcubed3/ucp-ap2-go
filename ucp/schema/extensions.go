@@ -10,6 +10,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // Standard UCP 2026-08-25 capability and extension identifiers.
@@ -563,46 +564,712 @@ func (e *ParsedEnvelope) Splice(updates map[string]json.RawMessage, removals ...
 	return out, nil
 }
 
-// ParseTopLevelEnvelope performs a shallow JSON object parse of raw, returning
-// top-level keys mapped to their raw JSON bytes without decoding nested values.
-// It strictly rejects duplicate top-level keys and trailing tokens.
-func ParseTopLevelEnvelope(raw []byte) (map[string]json.RawMessage, error) {
+const (
+	maxJSONScanDepth       = 10000
+	smallEnvelopeThreshold = 16
+)
+
+// TopLevelField represents a single top-level key/value member of a parsed
+// JSON object in source order. RawValue references the trimmed JSON value
+// bytes in the source buffer without cloning.
+type TopLevelField struct {
+	Key      string
+	rawKey   []byte
+	RawValue json.RawMessage
+}
+
+// TopLevelEnvelope is an ordered, shallow-parsed JSON object that records
+// top-level member slices without cloning untouched values. It supports
+// direct lookup, in-place field updates/removals, and single-pass
+// serialization without re-decoding the source JSON.
+type TopLevelEnvelope struct {
+	raw     []byte
+	fields  []TopLevelField
+	index   map[string]int
+	removed []bool
+	added   []TopLevelField
+	dirty   bool
+}
+
+// ParseOrderedTopLevelEnvelope scans raw once as a top-level JSON object,
+// strictly rejecting duplicate top-level keys, malformed JSON, and trailing
+// tokens. Untouched value slices reference raw directly without cloning.
+func ParseOrderedTopLevelEnvelope(raw []byte) (*TopLevelEnvelope, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, errors.New("schema: expected top-level JSON object")
 	}
-	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), jsontext.AllowDuplicateNames(false))
-	tok, err := dec.ReadToken()
-	if err != nil || tok.Kind() != '{' {
-		if err != nil {
-			return nil, fmt.Errorf("schema: invalid top-level JSON object: %w", err)
-		}
-		return nil, errors.New("schema: expected top-level JSON object")
+
+	env := &TopLevelEnvelope{
+		raw:    trimmed,
+		fields: make([]TopLevelField, 0, 12),
 	}
-	env := make(map[string]json.RawMessage, 12)
-	for dec.PeekKind() != '}' {
-		kt, err := dec.ReadToken()
-		if err != nil {
-			return nil, fmt.Errorf("schema: invalid top-level JSON object: %w", err)
+
+	pos := skipJSONSpace(trimmed, 1)
+	if pos >= len(trimmed) {
+		return nil, errors.New("schema: invalid top-level JSON object: unexpected EOF")
+	}
+	if trimmed[pos] == '}' {
+		pos = skipJSONSpace(trimmed, pos+1)
+		if pos != len(trimmed) {
+			return nil, errors.New("schema: trailing JSON data after object")
 		}
-		if kt.Kind() != '"' {
+		return env, nil
+	}
+
+	for {
+		if pos >= len(trimmed) || trimmed[pos] != '"' {
 			return nil, errors.New("schema: expected string JSON object key")
 		}
-		key := kt.String()
-		if _, dup := env[key]; dup {
-			return nil, fmt.Errorf("schema: duplicate top-level JSON key %q", key)
-		}
-		val, err := dec.ReadValue()
+		keyStart := pos
+		keyEnd, hasEscape, err := scanJSONString(trimmed, pos)
 		if err != nil {
 			return nil, fmt.Errorf("schema: invalid top-level JSON object: %w", err)
 		}
-		env[key] = bytes.Clone(bytes.TrimSpace(val))
+		var key string
+		var rawKey []byte
+		if !hasEscape {
+			key = string(trimmed[keyStart+1 : keyEnd-1])
+			rawKey = trimmed[keyStart:keyEnd]
+		} else {
+			if err := json.Unmarshal(trimmed[keyStart:keyEnd], &key); err != nil {
+				return nil, fmt.Errorf("schema: invalid top-level JSON object: %w", err)
+			}
+		}
+
+		if env.findFieldIndex(key) >= 0 {
+			return nil, fmt.Errorf("schema: duplicate top-level JSON key %q", key)
+		}
+
+		pos = skipJSONSpace(trimmed, keyEnd)
+		if pos >= len(trimmed) || trimmed[pos] != ':' {
+			return nil, errors.New("schema: invalid top-level JSON object: expected ':'")
+		}
+		pos = skipJSONSpace(trimmed, pos+1)
+		if pos >= len(trimmed) {
+			return nil, errors.New("schema: invalid top-level JSON object: unexpected EOF")
+		}
+		valStart := pos
+		valEnd, err := scanJSONValue(trimmed, pos, 1)
+		if err != nil {
+			return nil, fmt.Errorf("schema: invalid top-level JSON object: %w", err)
+		}
+
+		idx := len(env.fields)
+		env.fields = append(env.fields, TopLevelField{
+			Key:      key,
+			rawKey:   rawKey,
+			RawValue: trimmed[valStart:valEnd],
+		})
+		if env.index != nil {
+			env.index[key] = idx
+		} else if len(env.fields) == smallEnvelopeThreshold+1 {
+			env.index = make(map[string]int, len(env.fields)*2)
+			for i := range env.fields {
+				env.index[env.fields[i].Key] = i
+			}
+		}
+
+		pos = skipJSONSpace(trimmed, valEnd)
+		if pos >= len(trimmed) {
+			return nil, errors.New("schema: closing JSON object: unexpected EOF")
+		}
+		if trimmed[pos] == ',' {
+			pos = skipJSONSpace(trimmed, pos+1)
+			continue
+		}
+		if trimmed[pos] == '}' {
+			pos = skipJSONSpace(trimmed, pos+1)
+			if pos != len(trimmed) {
+				return nil, errors.New("schema: trailing JSON data after object")
+			}
+			return env, nil
+		}
+		return nil, errors.New("schema: closing JSON object: expected ',' or '}'")
 	}
-	if _, err := dec.ReadToken(); err != nil {
-		return nil, fmt.Errorf("schema: closing JSON object: %w", err)
+}
+
+func (e *TopLevelEnvelope) findFieldIndex(key string) int {
+	if e.index != nil {
+		if idx, ok := e.index[key]; ok {
+			return idx
+		}
+		return -1
 	}
-	if dec.PeekKind() != 0 {
-		return nil, errors.New("schema: trailing JSON data after object")
+	for i := range e.fields {
+		if e.fields[i].Key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+// Get returns the raw JSON value for key if present and not deleted.
+func (e *TopLevelEnvelope) Get(key string) (json.RawMessage, bool) {
+	if e == nil {
+		return nil, false
+	}
+	if idx := e.findFieldIndex(key); idx >= 0 {
+		if len(e.removed) > idx && e.removed[idx] {
+			return nil, false
+		}
+		return e.fields[idx].RawValue, true
+	}
+	for i := range e.added {
+		if e.added[i].Key == key {
+			return e.added[i].RawValue, true
+		}
+	}
+	return nil, false
+}
+
+// Has reports whether key is present and not deleted.
+func (e *TopLevelEnvelope) Has(key string) bool {
+	_, ok := e.Get(key)
+	return ok
+}
+
+// Len returns the number of active top-level fields.
+func (e *TopLevelEnvelope) Len() int {
+	if e == nil {
+		return 0
+	}
+	n := len(e.fields) + len(e.added)
+	for _, r := range e.removed {
+		if r {
+			n--
+		}
+	}
+	return n
+}
+
+// Fields returns the parsed original top-level fields in source order.
+// Callers must not mutate the returned slice or its elements.
+func (e *TopLevelEnvelope) Fields() []TopLevelField {
+	if e == nil {
+		return nil
+	}
+	return e.fields
+}
+
+// Dirty reports whether any Set, SetRaw, or Delete operation modified the envelope.
+func (e *TopLevelEnvelope) Dirty() bool {
+	return e != nil && e.dirty
+}
+
+// Set validates rawVal as JSON and sets key to the trimmed value.
+func (e *TopLevelEnvelope) Set(key string, rawVal json.RawMessage) error {
+	tv := bytes.TrimSpace(rawVal)
+	if len(tv) == 0 || !json.Valid(tv) {
+		return fmt.Errorf("schema: invalid JSON for top-level field %q", key)
+	}
+	e.SetRaw(key, tv)
+	return nil
+}
+
+// SetRaw sets key to an already-validated JSON slice without re-running json.Valid.
+func (e *TopLevelEnvelope) SetRaw(key string, validRawVal json.RawMessage) {
+	tv := bytes.TrimSpace(validRawVal)
+	if idx := e.findFieldIndex(key); idx >= 0 {
+		if len(e.removed) > idx {
+			e.removed[idx] = false
+		}
+		e.fields[idx].RawValue = tv
+		e.dirty = true
+		return
+	}
+	for i := range e.added {
+		if e.added[i].Key == key {
+			e.added[i].RawValue = tv
+			e.dirty = true
+			return
+		}
+	}
+	e.added = append(e.added, TopLevelField{
+		Key:      key,
+		RawValue: tv,
+	})
+	e.dirty = true
+}
+
+// Delete removes key from the envelope if present, reporting whether it existed.
+func (e *TopLevelEnvelope) Delete(key string) bool {
+	if e == nil {
+		return false
+	}
+	if idx := e.findFieldIndex(key); idx >= 0 {
+		if len(e.removed) == 0 {
+			e.removed = make([]bool, len(e.fields))
+		}
+		if e.removed[idx] {
+			return false
+		}
+		e.removed[idx] = true
+		e.dirty = true
+		return true
+	}
+	for i := range e.added {
+		if e.added[i].Key == key {
+			e.added = slices.Delete(e.added, i, i+1)
+			e.dirty = true
+			return true
+		}
+	}
+	return false
+}
+
+// AppendJSON appends the serialized JSON object directly to dst.
+// Untouched envelopes append their trimmed source bytes directly.
+// Modified envelopes preserve source key order for existing keys and append
+// newly added keys in deterministic sorted order.
+func (e *TopLevelEnvelope) AppendJSON(dst []byte) ([]byte, error) {
+	if e == nil {
+		return append(dst, '{', '}'), nil
+	}
+	if !e.dirty {
+		return append(dst, e.raw...), nil
+	}
+	dst = append(dst, '{')
+	wrote := false
+	for i := range e.fields {
+		if len(e.removed) > i && e.removed[i] {
+			continue
+		}
+		if wrote {
+			dst = append(dst, ',')
+		}
+		wrote = true
+		f := &e.fields[i]
+		if len(f.rawKey) > 0 {
+			dst = append(dst, f.rawKey...)
+		} else {
+			var err error
+			dst, err = jsontext.AppendQuote(dst, f.Key)
+			if err != nil {
+				return nil, err
+			}
+		}
+		dst = append(dst, ':')
+		dst = append(dst, f.RawValue...)
+	}
+	if len(e.added) > 0 {
+		if len(e.added) > 1 {
+			slices.SortFunc(e.added, func(a, b TopLevelField) int {
+				return strings.Compare(a.Key, b.Key)
+			})
+		}
+		for i := range e.added {
+			if wrote {
+				dst = append(dst, ',')
+			}
+			wrote = true
+			var err error
+			dst, err = jsontext.AppendQuote(dst, e.added[i].Key)
+			if err != nil {
+				return nil, err
+			}
+			dst = append(dst, ':')
+			dst = append(dst, e.added[i].RawValue...)
+		}
+	}
+	dst = append(dst, '}')
+	return dst, nil
+}
+
+// Bytes returns the serialized JSON object as a newly allocated byte slice.
+func (e *TopLevelEnvelope) Bytes() ([]byte, error) {
+	if e == nil {
+		return []byte("{}"), nil
+	}
+	if !e.dirty {
+		return bytes.Clone(e.raw), nil
+	}
+	est := len(e.raw) + 64
+	for i := range e.added {
+		est += len(e.added[i].Key) + len(e.added[i].RawValue) + 4
+	}
+	buf := make([]byte, 0, est)
+	return e.AppendJSON(buf)
+}
+
+// SplitJSONArray scans raw once as a JSON array and returns zero-copy slices
+// referencing each trimmed element in raw. It rejects malformed JSON and
+// trailing tokens.
+func SplitJSONArray(raw []byte) ([]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, errors.New("schema: expected JSON array")
+	}
+	pos := skipJSONSpace(trimmed, 1)
+	if pos >= len(trimmed) {
+		return nil, errors.New("schema: invalid JSON array: unexpected EOF")
+	}
+	if trimmed[pos] == ']' {
+		pos = skipJSONSpace(trimmed, pos+1)
+		if pos != len(trimmed) {
+			return nil, errors.New("schema: trailing JSON data after array")
+		}
+		return []json.RawMessage{}, nil
+	}
+	out := make([]json.RawMessage, 0, 8)
+	for {
+		if pos >= len(trimmed) {
+			return nil, errors.New("schema: invalid JSON array: unexpected EOF")
+		}
+		valStart := pos
+		valEnd, err := scanJSONValue(trimmed, pos, 1)
+		if err != nil {
+			return nil, fmt.Errorf("schema: invalid JSON array: %w", err)
+		}
+		out = append(out, trimmed[valStart:valEnd])
+		pos = skipJSONSpace(trimmed, valEnd)
+		if pos >= len(trimmed) {
+			return nil, errors.New("schema: closing JSON array: unexpected EOF")
+		}
+		if trimmed[pos] == ',' {
+			pos = skipJSONSpace(trimmed, pos+1)
+			continue
+		}
+		if trimmed[pos] == ']' {
+			pos = skipJSONSpace(trimmed, pos+1)
+			if pos != len(trimmed) {
+				return nil, errors.New("schema: trailing JSON data after array")
+			}
+			return out, nil
+		}
+		return nil, errors.New("schema: closing JSON array: expected ',' or ']'")
+	}
+}
+
+func skipJSONSpace(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// scanJSONString scans a JSON string starting at b[i] == '"' and returns the
+// index immediately after the closing '"', whether any backslash escape was
+// encountered, and any syntax/UTF-8 error.
+func scanJSONString(b []byte, i int) (int, bool, error) {
+	if i >= len(b) || b[i] != '"' {
+		return 0, false, errors.New("expected '\"'")
+	}
+	i++
+	hasEscape := false
+	for i < len(b) {
+		c := b[i]
+		if c == '"' {
+			return i + 1, hasEscape, nil
+		}
+		if c == '\\' {
+			hasEscape = true
+			i++
+			if i >= len(b) {
+				return 0, true, errors.New("unterminated string escape")
+			}
+			switch b[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			case 'u':
+				if i+4 >= len(b) {
+					return 0, true, errors.New("truncated \\u escape")
+				}
+				if !isHexDigit(b[i+1]) || !isHexDigit(b[i+2]) || !isHexDigit(b[i+3]) || !isHexDigit(b[i+4]) {
+					return 0, true, errors.New("invalid \\u hex escape")
+				}
+				i += 5
+			default:
+				return 0, true, errors.New("invalid string escape")
+			}
+			continue
+		}
+		if c < 0x20 {
+			return 0, hasEscape, errors.New("unescaped control character in string")
+		}
+		if c < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			return 0, hasEscape, errors.New("invalid UTF-8 in string")
+		}
+		i += size
+	}
+	return 0, hasEscape, errors.New("unterminated JSON string")
+}
+
+func scanJSONNumber(b []byte, i int) (int, error) {
+	if i < len(b) && b[i] == '-' {
+		i++
+	}
+	if i >= len(b) {
+		return 0, errors.New("invalid JSON number")
+	}
+	switch {
+	case b[i] == '0':
+		i++
+		if i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			return 0, errors.New("leading zero in JSON number")
+		}
+	case b[i] >= '1' && b[i] <= '9':
+		i++
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	default:
+		return 0, errors.New("invalid JSON number")
+	}
+	if i < len(b) && b[i] == '.' {
+		i++
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return 0, errors.New("invalid fraction in JSON number")
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < len(b) && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return 0, errors.New("invalid exponent in JSON number")
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	return i, nil
+}
+
+func scanJSONValue(b []byte, i, depth int) (int, error) {
+	if i >= len(b) {
+		return 0, errors.New("unexpected EOF")
+	}
+	switch b[i] {
+	case '"':
+		end, _, err := scanJSONString(b, i)
+		return end, err
+	case '{':
+		if depth >= maxJSONScanDepth {
+			return 0, errors.New("exceeded max JSON nesting depth")
+		}
+		i = skipJSONSpace(b, i+1)
+		if i >= len(b) {
+			return 0, errors.New("unterminated JSON object")
+		}
+		if b[i] == '}' {
+			return i + 1, nil
+		}
+		for {
+			if i >= len(b) || b[i] != '"' {
+				return 0, errors.New("expected string JSON object key")
+			}
+			var err error
+			i, _, err = scanJSONString(b, i)
+			if err != nil {
+				return 0, err
+			}
+			i = skipJSONSpace(b, i)
+			if i >= len(b) || b[i] != ':' {
+				return 0, errors.New("expected ':' after object key")
+			}
+			i = skipJSONSpace(b, i+1)
+			i, err = scanJSONValue(b, i, depth+1)
+			if err != nil {
+				return 0, err
+			}
+			i = skipJSONSpace(b, i)
+			if i >= len(b) {
+				return 0, errors.New("unterminated JSON object")
+			}
+			if b[i] == ',' {
+				i = skipJSONSpace(b, i+1)
+				continue
+			}
+			if b[i] == '}' {
+				return i + 1, nil
+			}
+			return 0, errors.New("expected ',' or '}' in JSON object")
+		}
+	case '[':
+		if depth >= maxJSONScanDepth {
+			return 0, errors.New("exceeded max JSON nesting depth")
+		}
+		i = skipJSONSpace(b, i+1)
+		if i >= len(b) {
+			return 0, errors.New("unterminated JSON array")
+		}
+		if b[i] == ']' {
+			return i + 1, nil
+		}
+		for {
+			var err error
+			i, err = scanJSONValue(b, i, depth+1)
+			if err != nil {
+				return 0, err
+			}
+			i = skipJSONSpace(b, i)
+			if i >= len(b) {
+				return 0, errors.New("unterminated JSON array")
+			}
+			if b[i] == ',' {
+				i = skipJSONSpace(b, i+1)
+				continue
+			}
+			if b[i] == ']' {
+				return i + 1, nil
+			}
+			return 0, errors.New("expected ',' or ']' in JSON array")
+		}
+	case 't':
+		if i+4 <= len(b) && b[i+1] == 'r' && b[i+2] == 'u' && b[i+3] == 'e' {
+			return i + 4, nil
+		}
+		return 0, errors.New("invalid JSON literal")
+	case 'f':
+		if i+5 <= len(b) && b[i+1] == 'a' && b[i+2] == 'l' && b[i+3] == 's' && b[i+4] == 'e' {
+			return i + 5, nil
+		}
+		return 0, errors.New("invalid JSON literal")
+	case 'n':
+		if i+4 <= len(b) && b[i+1] == 'u' && b[i+2] == 'l' && b[i+3] == 'l' {
+			return i + 4, nil
+		}
+		return 0, errors.New("invalid JSON literal")
+	default:
+		if b[i] == '-' || (b[i] >= '0' && b[i] <= '9') {
+			return scanJSONNumber(b, i)
+		}
+		return 0, errors.New("invalid JSON value")
+	}
+}
+
+// validateTopLevelObject validates a trimmed top-level JSON object in a single
+// pass with zero heap allocations for objects with <= 16 top-level keys.
+func validateTopLevelObject(trimmed []byte) error {
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("schema: expected top-level JSON object")
+	}
+	pos := skipJSONSpace(trimmed, 1)
+	if pos >= len(trimmed) {
+		return errors.New("schema: invalid top-level JSON object: unexpected EOF")
+	}
+	if trimmed[pos] == '}' {
+		pos = skipJSONSpace(trimmed, pos+1)
+		if pos != len(trimmed) {
+			return errors.New("schema: trailing JSON data after object")
+		}
+		return nil
+	}
+
+	var smallKeys [smallEnvelopeThreshold][]byte
+	smallCount := 0
+	var seenMap map[string]struct{}
+
+	for {
+		if pos >= len(trimmed) || trimmed[pos] != '"' {
+			return errors.New("schema: expected string JSON object key")
+		}
+		keyStart := pos
+		keyEnd, hasEscape, err := scanJSONString(trimmed, pos)
+		if err != nil {
+			return fmt.Errorf("schema: reading JSON object key: %w", err)
+		}
+
+		if !hasEscape && seenMap == nil {
+			rawKey := trimmed[keyStart+1 : keyEnd-1]
+			for j := range smallCount {
+				if bytes.Equal(smallKeys[j], rawKey) {
+					return fmt.Errorf("schema: duplicate top-level JSON key %q", string(rawKey))
+				}
+			}
+			if smallCount < smallEnvelopeThreshold {
+				smallKeys[smallCount] = rawKey
+				smallCount++
+			} else {
+				seenMap = make(map[string]struct{}, smallEnvelopeThreshold*2)
+				for j := range smallCount {
+					seenMap[string(smallKeys[j])] = struct{}{}
+				}
+				seenMap[string(rawKey)] = struct{}{}
+			}
+		} else {
+			var key string
+			if !hasEscape {
+				key = string(trimmed[keyStart+1 : keyEnd-1])
+			} else {
+				if err := json.Unmarshal(trimmed[keyStart:keyEnd], &key); err != nil {
+					return fmt.Errorf("schema: reading JSON object key: %w", err)
+				}
+			}
+			if seenMap == nil {
+				seenMap = make(map[string]struct{}, smallEnvelopeThreshold*2)
+				for j := range smallCount {
+					seenMap[string(smallKeys[j])] = struct{}{}
+				}
+			}
+			if _, dup := seenMap[key]; dup {
+				return fmt.Errorf("schema: duplicate top-level JSON key %q", key)
+			}
+			seenMap[key] = struct{}{}
+		}
+
+		pos = skipJSONSpace(trimmed, keyEnd)
+		if pos >= len(trimmed) || trimmed[pos] != ':' {
+			return errors.New("schema: invalid top-level JSON object: expected ':'")
+		}
+		pos = skipJSONSpace(trimmed, pos+1)
+		if pos >= len(trimmed) {
+			return errors.New("schema: invalid top-level JSON object: unexpected EOF")
+		}
+		pos, err = scanJSONValue(trimmed, pos, 1)
+		if err != nil {
+			return fmt.Errorf("schema: reading JSON value: %w", err)
+		}
+
+		pos = skipJSONSpace(trimmed, pos)
+		if pos >= len(trimmed) {
+			return errors.New("schema: closing JSON object: unexpected EOF")
+		}
+		if trimmed[pos] == ',' {
+			pos = skipJSONSpace(trimmed, pos+1)
+			continue
+		}
+		if trimmed[pos] == '}' {
+			pos = skipJSONSpace(trimmed, pos+1)
+			if pos != len(trimmed) {
+				return errors.New("schema: trailing JSON data after object")
+			}
+			return nil
+		}
+		return errors.New("schema: closing JSON object: expected ',' or '}'")
+	}
+}
+
+// ParseTopLevelEnvelope performs a shallow JSON object parse of raw, returning
+// top-level keys mapped to their raw JSON bytes without decoding nested values.
+// It strictly rejects duplicate top-level keys and trailing tokens.
+func ParseTopLevelEnvelope(raw []byte) (map[string]json.RawMessage, error) {
+	parsed, err := ParseOrderedTopLevelEnvelope(raw)
+	if err != nil {
+		return nil, err
+	}
+	env := make(map[string]json.RawMessage, len(parsed.fields))
+	for i := range parsed.fields {
+		env[parsed.fields[i].Key] = bytes.Clone(parsed.fields[i].RawValue)
 	}
 	return env, nil
 }
@@ -614,6 +1281,13 @@ func SpliceTopLevelFields(raw []byte, updates map[string]json.RawMessage, remova
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, errors.New("schema: expected top-level JSON object")
+	}
+
+	if len(updates) == 0 && len(removals) == 0 {
+		if err := validateTopLevelObject(trimmed); err != nil {
+			return nil, err
+		}
+		return bytes.Clone(raw), nil
 	}
 
 	var validatedUpdates map[string]json.RawMessage
@@ -628,113 +1302,20 @@ func SpliceTopLevelFields(raw []byte, updates map[string]json.RawMessage, remova
 		}
 	}
 
-	var removeSet map[string]struct{}
-	if len(removals) > 0 {
-		removeSet = make(map[string]struct{}, len(removals))
-		for _, r := range removals {
-			removeSet[r] = struct{}{}
-		}
-	}
-
-	noEdits := len(validatedUpdates) == 0 && len(removeSet) == 0
-	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), jsontext.AllowDuplicateNames(false))
-	tok, err := dec.ReadToken()
+	parsed, err := ParseOrderedTopLevelEnvelope(trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("schema: invalid top-level JSON object: %w", err)
-	}
-	if tok.Kind() != '{' {
-		return nil, errors.New("schema: expected top-level JSON object")
+		return nil, err
 	}
 
-	var out []byte
-	if !noEdits {
-		out = make([]byte, 0, len(trimmed)+64)
-		out = append(out, '{')
+	for _, r := range removals {
+		parsed.Delete(r)
 	}
-	seen := make(map[string]struct{}, 16)
-	wrote := false
-
-	for dec.PeekKind() != '}' {
-		kt, err := dec.ReadToken()
-		if err != nil {
-			return nil, fmt.Errorf("schema: reading JSON object key: %w", err)
-		}
-		if kt.Kind() != '"' {
-			return nil, errors.New("schema: expected string JSON object key")
-		}
-		key := kt.String()
-		if _, dup := seen[key]; dup {
-			return nil, fmt.Errorf("schema: duplicate top-level JSON key %q", key)
-		}
-		seen[key] = struct{}{}
-		val, err := dec.ReadValue()
-		if err != nil {
-			return nil, fmt.Errorf("schema: reading JSON value for %q: %w", key, err)
-		}
-		if noEdits {
-			continue
-		}
-		if newVal, hasUpdate := validatedUpdates[key]; hasUpdate {
-			if wrote {
-				out = append(out, ',')
-			}
-			wrote = true
-			out, err = jsontext.AppendQuote(out, key)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, ':')
-			out = append(out, newVal...)
-			continue
-		}
-		if _, removed := removeSet[key]; removed {
-			continue
-		}
-		if wrote {
-			out = append(out, ',')
-		}
-		wrote = true
-		out, err = jsontext.AppendQuote(out, key)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, ':')
-		out = append(out, bytes.TrimSpace(val)...)
-	}
-	if _, err := dec.ReadToken(); err != nil {
-		return nil, fmt.Errorf("schema: closing JSON object: %w", err)
-	}
-	if dec.PeekKind() != 0 {
-		return nil, errors.New("schema: trailing JSON data after object")
+	for k, v := range validatedUpdates {
+		parsed.SetRaw(k, v)
 	}
 
-	if noEdits {
-		return bytes.Clone(raw), nil
-	}
-
-	if len(validatedUpdates) > 0 {
-		var newKeys []string
-		for k := range validatedUpdates {
-			if _, ok := seen[k]; !ok {
-				newKeys = append(newKeys, k)
-			}
-		}
-		slices.Sort(newKeys)
-		for _, k := range newKeys {
-			if wrote {
-				out = append(out, ',')
-			}
-			wrote = true
-			out, err = jsontext.AppendQuote(out, k)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, ':')
-			out = append(out, validatedUpdates[k]...)
-		}
-	}
-	out = append(out, '}')
-	return out, nil
+	parsed.dirty = true
+	return parsed.Bytes()
 }
 
 func validateKnownExtensions(ext map[string]json.RawMessage) error {

@@ -1266,3 +1266,83 @@ func TestA2ARawEnvelopeEngineTaskStoreCancelAndRetries(t *testing.T) {
 		t.Fatalf("CancelTask = (%+v, %v)", canceledTask, err)
 	}
 }
+
+func TestMemoryTaskStorePartitionedLRUEvictionAndTransitions(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	store := a2a.NewMemoryTaskStore(3, func() time.Time { return now })
+
+	put := func(id, op string, ttl time.Duration) {
+		t.Helper()
+		if err := store.Put(ctx, a2a.TaskRecord{
+			Task:      a2a.Task{ID: id, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}},
+			Operation: op,
+		}, ttl); err != nil {
+			t.Fatalf("Put(%s, %s): %v", id, op, err)
+		}
+	}
+	assertPresent := func(id string) {
+		t.Helper()
+		if _, err := store.Get(ctx, id, ""); err != nil {
+			t.Fatalf("Get(%s) err = %v, want present", id, err)
+		}
+	}
+	assertMissing := func(id string) {
+		t.Helper()
+		if _, err := store.Get(ctx, id, ""); !errors.Is(err, a2a.ErrTaskNotFound) {
+			t.Fatalf("Get(%s) err = %v, want ErrTaskNotFound", id, err)
+		}
+	}
+
+	// Fill capacity=3 with 1 checkout task and 2 non-checkout tasks.
+	put("c1", transport.OpCreateCheckout, time.Hour)
+	put("o1", transport.OpGetOrder, time.Hour)
+	put("o2", transport.OpGetOrder, time.Hour)
+
+	// Touch o1 so o2 becomes the oldest non-checkout task.
+	assertPresent("o1")
+
+	// Inserting c2 must evict o2 (non-checkout) rather than older c1 (checkout) or touched o1.
+	put("c2", transport.OpCreateCheckout, time.Hour)
+	assertMissing("o2")
+	assertPresent("c1")
+	assertPresent("o1")
+	assertPresent("c2")
+
+	// Promote o1 from non-checkout to checkout via Put; otherLRU is now empty.
+	put("o1", transport.OpUpdateCheckout, time.Hour)
+
+	// Touch c2 and o1 so c1 is the oldest checkout task, then insert o3.
+	// Since otherLRU is empty, fallback must evict oldest checkout task c1.
+	assertPresent("c2")
+	assertPresent("o1")
+	put("o3", transport.OpGetOrder, time.Hour)
+	assertMissing("c1")
+	assertPresent("c2")
+	assertPresent("o1")
+	assertPresent("o3")
+
+	// Demote o1 back to non-checkout via Put; otherLRU now has [o1 (front), o3 (back)].
+	put("o1", transport.OpGetOrder, time.Hour)
+
+	// Inserting c3 must evict oldest non-checkout task o3.
+	put("c3", transport.OpCreateCheckout, time.Hour)
+	assertMissing("o3")
+	assertPresent("o1")
+	assertPresent("c2")
+	assertPresent("c3")
+
+	// Expire all entries and confirm Get removes from both partitions cleanly.
+	now = now.Add(2 * time.Hour)
+	assertMissing("o1")
+	assertMissing("c2")
+	assertMissing("c3")
+
+	// Store should now accept 3 fresh entries without evicting any.
+	put("n1", transport.OpCreateCheckout, time.Hour)
+	put("n2", transport.OpGetOrder, time.Hour)
+	put("n3", transport.OpCreateCheckout, time.Hour)
+	assertPresent("n1")
+	assertPresent("n2")
+	assertPresent("n3")
+}

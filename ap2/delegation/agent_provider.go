@@ -302,11 +302,3 @@ func extractUnverifiedRootIssuer(token string) (string, error) {
 	}
 	return claims.ISS, nil
 }
-
-func decodeMapToStruct(v any, dst any) error {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(raw, dst)
-}

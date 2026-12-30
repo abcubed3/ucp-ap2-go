@@ -6,7 +6,10 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
+	"math/big"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -445,5 +448,393 @@ func TestProcessorSharedSettlementStoreAcrossReplicas(t *testing.T) {
 	}
 	if res == nil || res.Approved || res.PaymentReceipt == "" {
 		t.Fatalf("expected signed rejection receipt on store error, got %+v", res)
+	}
+}
+
+func TestProcessorRejectsMalleatedHighSMandateChain(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+	mppPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(mpp): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "oc_highs"}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 5000}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(24 * time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPayment Build: %v", err)
+	}
+	opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, map[string]any{
+		"id":       "chk_highs",
+		"currency": "USD",
+		"merchant": map[string]any{"id": "merch_h", "name": "HighS Store"},
+		"totals":   []map[string]any{{"type": "total", "amount": 1200}},
+	}, vdc.CheckoutJWTConfig{KeyID: "merch-h"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT: %v", err)
+	}
+
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: "merch_h", Name: "HighS Store"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 1200}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_card", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build: %v", err)
+	}
+	chain, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://mpp.example",
+		Nonce:    "n_highs",
+		IssuedAt: now.Unix(),
+	}, pm)
+	if err != nil {
+		t.Fatalf("DelegateMandate: %v", err)
+	}
+
+	malleatedChain := malleateTerminalHopHighS(t, chain)
+
+	sharedStore := processor.NewMemorySettlementStore()
+	mppStrict, err := processor.New(processor.Config{
+		Issuer:          "https://mpp.example",
+		Signer:          mppPriv,
+		KeyID:           "mpp-highs",
+		SettlementStore: sharedStore,
+		Clock:           fixedClock,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("processor.New(strict): %v", err)
+	}
+
+	// 1. Canonical chain settles cleanly once.
+	res, err := mppStrict.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+		PaymentMandateChain: chain,
+		CheckoutJWT:         chkJWT,
+		OpenCheckoutSDHash:  "oc_highs",
+		MerchantPublicKey:   &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			return processor.AuthorizeDecision{
+				Approved:              true,
+				PaymentID:             "pay_canon",
+				PSPConfirmationID:     "psp_1",
+				NetworkConfirmationID: "net_1",
+			}, nil
+		},
+	})
+	if err != nil || res == nil || !res.Approved {
+		t.Fatalf("canonical settlement failed: res=%+v err=%v", res, err)
+	}
+
+	// 2. Malleated high-S terminal signature fails closed under strict verification before Authorizer.
+	if _, err := mppStrict.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+		PaymentMandateChain: malleatedChain,
+		CheckoutJWT:         chkJWT,
+		OpenCheckoutSDHash:  "oc_highs",
+		MerchantPublicKey:   &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			t.Fatal("Authorizer must NOT be called for high-S malleated chain")
+			return processor.AuthorizeDecision{}, nil
+		},
+	}); !errors.Is(err, verify.ErrSignatureInvalid) {
+		t.Fatalf("expected verify.ErrSignatureInvalid for high-S chain, got %v", err)
+	}
+
+	// 3. Defense in depth: even with AllowHighSECDSA=true, canonicalized ClosedPaymentReference blocks replay.
+	mppCompat, err := processor.New(processor.Config{
+		Issuer:          "https://mpp.example",
+		Signer:          mppPriv,
+		KeyID:           "mpp-highs-compat",
+		SettlementStore: sharedStore,
+		Clock:           fixedClock,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+			AllowHighSECDSA:              true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("processor.New(compat): %v", err)
+	}
+	if _, err := mppCompat.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+		PaymentMandateChain: malleatedChain,
+		CheckoutJWT:         chkJWT,
+		OpenCheckoutSDHash:  "oc_highs",
+		MerchantPublicKey:   &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			t.Fatal("Authorizer must NOT be called on malleated replay even in compat mode")
+			return processor.AuthorizeDecision{}, nil
+		},
+	}); !errors.Is(err, verify.ErrPaymentBindingMismatch) {
+		t.Fatalf("expected verify.ErrPaymentBindingMismatch on malleated replay in compat mode, got %v", err)
+	}
+}
+
+func malleateTerminalHopHighS(t *testing.T, chain string) string {
+	t.Helper()
+	hops := strings.Split(chain, "~~")
+	lastIdx := len(hops) - 1
+	jwtPart, rest, hasTilde := strings.Cut(hops[lastIdx], "~")
+	parts := strings.Split(jwtPart, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected 3 JWT segments, got %d", len(parts))
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("DecodeString: %v", err)
+	}
+	order := elliptic.P256().Params().N
+	highS := new(big.Int).Sub(order, new(big.Int).SetBytes(sig[32:]))
+	out := make([]byte, 64)
+	copy(out[:32], sig[:32])
+	highS.FillBytes(out[32:])
+	malleatedJWT := parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(out)
+	if hasTilde {
+		hops[lastIdx] = malleatedJWT + "~" + rest
+	} else {
+		hops[lastIdx] = malleatedJWT
+	}
+	return strings.Join(hops, "~~")
+}
+
+func TestProcessorExecutionDateEnforcement(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+	mppPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(mpp): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+
+	windowStart := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	windowEnd := time.Date(2026, 7, 10, 13, 0, 0, 0, time.UTC)
+
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "oc_exec"}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 5000}).
+		AddConstraint(mandate.PaymentExecutionDateConstraint{
+			NotBefore: windowStart.Format(time.RFC3339),
+			NotAfter:  windowEnd.Format(time.RFC3339),
+		}).
+		IssuedAt(windowStart.Add(-24 * time.Hour).Unix()).
+		ExpiresAt(windowEnd.Add(24 * time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPayment Build: %v", err)
+	}
+	opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, map[string]any{
+		"id":       "chk_exec",
+		"currency": "USD",
+		"merchant": map[string]any{"id": "merch_e", "name": "Exec Store"},
+		"totals":   []map[string]any{{"type": "total", "amount": 1500}},
+	}, vdc.CheckoutJWTConfig{KeyID: "merch-1"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT: %v", err)
+	}
+
+	makeChain := func(t *testing.T, at time.Time, execDate, nonce string) string {
+		t.Helper()
+		pm, err := mandate.NewPaymentMandateBuilder().
+			TransactionID(chkHash).
+			Payee(mandate.Merchant{ID: "merch_e", Name: "Exec Store"}).
+			PaymentAmount(mandate.Amount{Currency: "USD", Amount: 1500}).
+			PaymentInstrument(mandate.PaymentInstrument{ID: "pm_card", Type: "card"}).
+			ExecutionDate(execDate).
+			IssuedAt(at.Unix()).
+			ExpiresAt(at.Add(2 * time.Hour).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("PaymentMandate Build: %v", err)
+		}
+		chain, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+			Audience: "https://mpp.example",
+			Nonce:    nonce,
+			IssuedAt: at.Unix(),
+		}, pm)
+		if err != nil {
+			t.Fatalf("DelegateMandate: %v", err)
+		}
+		return chain
+	}
+
+	newProc := func(t *testing.T, at time.Time, skew time.Duration, allowScheduled bool) *processor.Processor {
+		t.Helper()
+		p, err := processor.New(processor.Config{
+			Issuer:                   "https://mpp.example",
+			Signer:                   mppPriv,
+			KeyID:                    "mpp-exec",
+			AllowScheduledSettlement: allowScheduled,
+			Clock:                    func() time.Time { return at },
+			ChainVerifyBase: verify.ChainVerifyOptions{
+				RootKey:                      &userPriv.PublicKey,
+				AllowMissingExpectedAudNonce: true,
+				ClockSkew:                    skew,
+			},
+		})
+		if err != nil {
+			t.Fatalf("processor.New: %v", err)
+		}
+		return p
+	}
+
+	inWindowExec := windowStart.Add(30 * time.Minute).Format(time.RFC3339)
+
+	// 1. now before not_before with in-window closed.ExecutionDate must fail before Authorizer.
+	earlyNow := windowStart.Add(-5 * time.Minute)
+	earlyProc := newProc(t, earlyNow, 0, false)
+	res, err := earlyProc.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+		PaymentMandateChain: makeChain(t, earlyNow, inWindowExec, "n_early"),
+		CheckoutJWT:         chkJWT,
+		OpenCheckoutSDHash:  "oc_exec",
+		MerchantPublicKey:   &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			t.Fatal("Authorizer must NOT be called before not_before")
+			return processor.AuthorizeDecision{}, nil
+		},
+	})
+	if !errors.Is(err, verify.ErrUnresolvedConstraint) || res == nil || res.PaymentReceipt == "" {
+		t.Fatalf("early settlement: got err=%v res=%+v, want ErrUnresolvedConstraint + signed rejection receipt", err, res)
+	}
+
+	// 2. now after not_after with in-window closed.ExecutionDate must fail before Authorizer.
+	lateNow := windowEnd.Add(5 * time.Minute)
+	lateProc := newProc(t, lateNow, 0, false)
+	res, err = lateProc.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+		PaymentMandateChain: makeChain(t, lateNow, inWindowExec, "n_late"),
+		CheckoutJWT:         chkJWT,
+		OpenCheckoutSDHash:  "oc_exec",
+		MerchantPublicKey:   &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			t.Fatal("Authorizer must NOT be called after not_after")
+			return processor.AuthorizeDecision{}, nil
+		},
+	})
+	if !errors.Is(err, verify.ErrUnresolvedConstraint) || res == nil || res.PaymentReceipt == "" {
+		t.Fatalf("late settlement: got err=%v res=%+v, want ErrUnresolvedConstraint + signed rejection receipt", err, res)
+	}
+
+	// 3. Future closed.ExecutionDate beyond ClockSkew must be rejected on immediate settlement.
+	inWindowNow := windowStart.Add(10 * time.Minute)
+	futureExec := inWindowNow.Add(15 * time.Minute).Format(time.RFC3339) // inside [windowStart, windowEnd], but 15m in future
+	immProc := newProc(t, inWindowNow, 30*time.Second, false)
+	futureChain := makeChain(t, inWindowNow, futureExec, "n_future")
+	res, err = immProc.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+		PaymentMandateChain: futureChain,
+		CheckoutJWT:         chkJWT,
+		OpenCheckoutSDHash:  "oc_exec",
+		MerchantPublicKey:   &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			t.Fatal("Authorizer must NOT be called for future ExecutionDate on immediate settlement")
+			return processor.AuthorizeDecision{}, nil
+		},
+	})
+	if !errors.Is(err, verify.ErrNotYetValid) || res == nil || res.PaymentReceipt == "" {
+		t.Fatalf("future immediate settlement: got err=%v res=%+v, want ErrNotYetValid + signed rejection receipt", err, res)
+	}
+
+	// 4. Future closed.ExecutionDate within ClockSkew succeeds and forwards ExecutionDate to Authorizer.
+	skewExec := inWindowNow.Add(15 * time.Second).Format(time.RFC3339)
+	var gotExecDate string
+	res, err = immProc.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+		PaymentMandateChain: makeChain(t, inWindowNow, skewExec, "n_skew"),
+		CheckoutJWT:         chkJWT,
+		OpenCheckoutSDHash:  "oc_exec",
+		MerchantPublicKey:   &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, in processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			gotExecDate = in.ExecutionDate
+			return processor.AuthorizeDecision{
+				Approved:              true,
+				PaymentID:             "pay_skew",
+				PSPConfirmationID:     "psp_skew",
+				NetworkConfirmationID: "net_skew",
+			}, nil
+		},
+	})
+	if err != nil || res == nil || !res.Approved {
+		t.Fatalf("within-skew settlement failed: err=%v res=%+v", err, res)
+	}
+	if gotExecDate != skewExec {
+		t.Fatalf("AuthorizeInput.ExecutionDate = %q, want %q", gotExecDate, skewExec)
+	}
+
+	// 5. Future closed.ExecutionDate succeeds when AllowScheduledSettlement is enabled and forwards ExecutionDate.
+	schedProc := newProc(t, inWindowNow, 0, true)
+	gotExecDate = ""
+	res, err = schedProc.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+		PaymentMandateChain: futureChain,
+		CheckoutJWT:         chkJWT,
+		OpenCheckoutSDHash:  "oc_exec",
+		MerchantPublicKey:   &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, in processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			gotExecDate = in.ExecutionDate
+			return processor.AuthorizeDecision{
+				Approved:              true,
+				PaymentID:             "pay_sched",
+				PSPConfirmationID:     "psp_sched",
+				NetworkConfirmationID: "net_sched",
+			}, nil
+		},
+	})
+	if err != nil || res == nil || !res.Approved {
+		t.Fatalf("scheduled settlement failed: err=%v res=%+v", err, res)
+	}
+	if gotExecDate != futureExec {
+		t.Fatalf("AuthorizeInput.ExecutionDate = %q, want %q", gotExecDate, futureExec)
 	}
 }

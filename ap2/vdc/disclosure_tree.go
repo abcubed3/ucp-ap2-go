@@ -1,7 +1,6 @@
 package vdc
 
 import (
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -351,14 +350,9 @@ func parseAnyDisclosure(enc, sdAlg string, strictSalt bool) (decodedDisclosure, 
 	if err != nil {
 		return decodedDisclosure{}, fmt.Errorf("%w: invalid base64url disclosure: %w", ErrDisclosureTampered, err)
 	}
-	if _, err := jcs.Canonicalize(raw); err != nil {
+	arr, err := jcs.DecodeArray(raw)
+	if err != nil {
 		return decodedDisclosure{}, fmt.Errorf("%w: malformed disclosure JSON: %w", ErrDisclosureTampered, err)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var arr []any
-	if err := dec.Decode(&arr); err != nil {
-		return decodedDisclosure{}, fmt.Errorf("%w: decoding disclosure array: %w", ErrDisclosureTampered, err)
 	}
 
 	var salt, name string
@@ -623,12 +617,9 @@ func SelectDisclosuresTree(sdJWT string, keep func(node DisclosureNode) bool) (s
 	if err != nil {
 		return "", fmt.Errorf("%w: decoding SD-JWT payload: %w", ErrDisclosureTampered, err)
 	}
-	if _, err := jcs.Canonicalize(payloadBytes); err != nil {
-		return "", fmt.Errorf("%w: malformed SD-JWT payload JSON: %w", ErrDisclosureTampered, err)
-	}
-	claims, err := decodeJSONMap(payloadBytes)
+	claims, err := jcs.DecodeObject(payloadBytes)
 	if err != nil {
-		return "", fmt.Errorf("%w: decoding SD-JWT claims: %w", ErrDisclosureTampered, err)
+		return "", fmt.Errorf("%w: malformed SD-JWT payload JSON: %w", ErrDisclosureTampered, err)
 	}
 
 	sdAlg := HashAlgSHA256

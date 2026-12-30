@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -94,6 +95,93 @@ func BenchmarkMemoryMandateStoreListActive(b *testing.B) {
 	for range b.N {
 		if _, err := store.ListActive(ctx, now); err != nil {
 			b.Fatalf("ListActive: %v", err)
+		}
+	}
+}
+
+func populateStoreWithExhaustedHistory(b *testing.B, now time.Time, exhaustedCount, activeCount int) *agent.MemoryMandateStore {
+	b.Helper()
+	store := agent.NewMemoryMandateStore()
+	ctx := b.Context()
+	for i := range exhaustedCount {
+		if _, err := store.Register(ctx, agent.StoredMandate{
+			ID:        agent.MandateHandleID(fmt.Sprintf("mnd_exh_%d", i)),
+			Kind:      agent.KindOpenCheckout,
+			RawToken:  "hdr.pay.sig~",
+			Status:    agent.StatusExhausted,
+			OneShot:   true,
+			ExpiresAt: now.Add(24 * time.Hour),
+			CreatedAt: now,
+		}); err != nil {
+			b.Fatalf("Register exhausted(%d): %v", i, err)
+		}
+	}
+	for i := range activeCount {
+		if _, err := store.Register(ctx, agent.StoredMandate{
+			ID:        agent.MandateHandleID(fmt.Sprintf("mnd_act_%d", i)),
+			Kind:      agent.KindOpenPayment,
+			RawToken:  "hdr.pay.sig~",
+			OneShot:   false,
+			ExpiresAt: now.Add(24 * time.Hour),
+			CreatedAt: now,
+		}); err != nil {
+			b.Fatalf("Register active(%d): %v", i, err)
+		}
+	}
+	return store
+}
+
+func BenchmarkMemoryMandateStoreListActiveWithExhaustedHistory(b *testing.B) {
+	b.ReportAllocs()
+	ctx := b.Context()
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	store := populateStoreWithExhaustedHistory(b, now, 50_000, 5)
+
+	b.ResetTimer()
+	for range b.N {
+		got, err := store.ListActive(ctx, now)
+		if err != nil {
+			b.Fatalf("ListActive: %v", err)
+		}
+		if len(got) != 5 {
+			b.Fatalf("expected 5 active handles, got %d", len(got))
+		}
+	}
+}
+
+func BenchmarkMemoryMandateStoreListActiveWithExhaustedHistoryExpiry(b *testing.B) {
+	b.ReportAllocs()
+	ctx := b.Context()
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	store := populateStoreWithExhaustedHistory(b, now, 50_000, 5)
+	added := 0
+
+	b.ResetTimer()
+	for i := range b.N {
+		if added >= 40_000 {
+			b.StopTimer()
+			store = populateStoreWithExhaustedHistory(b, now, 50_000, 5)
+			added = 0
+			b.StartTimer()
+		}
+		if _, err := store.Register(ctx, agent.StoredMandate{
+			ID:        agent.MandateHandleID("mnd_exp_" + strconv.Itoa(i)),
+			Kind:      agent.KindOpenCheckout,
+			RawToken:  "hdr.pay.sig~",
+			OneShot:   true,
+			ExpiresAt: now.Add(-time.Second),
+			CreatedAt: now.Add(-time.Minute),
+		}); err != nil {
+			b.Fatalf("Register expiring(%d): %v", i, err)
+		}
+		added++
+
+		got, err := store.ListActive(ctx, now)
+		if err != nil {
+			b.Fatalf("ListActive: %v", err)
+		}
+		if len(got) != 5 {
+			b.Fatalf("expected 5 active handles, got %d", len(got))
 		}
 	}
 }

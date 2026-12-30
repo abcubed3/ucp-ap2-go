@@ -1615,41 +1615,13 @@ func verifyInboundRequest(
 			opts.RequireContentDigest = false
 		}
 	}
-	var (
-		agentURL  string
-		agentProf *discovery.Profile
-		reqVer    string
-		err       error
-	)
-	if opts.Resolver == nil && opts.PublicKey == nil {
-		meta := transport.RequestMeta{
-			Transport:          kind,
-			AgentProfileHeader: r.Header.Get("UCP-Agent"),
-			Headers:            r.Header,
-		}
-		agentURL, agentProf, reqVer, err = wrapper.ResolveAgentProfileWithVersion(ctx, meta)
-		if err != nil {
-			telemetry.RecordSignatureReject(ctx, wrapper.TelemetryHook(), telemetry.SignatureRejectEvent{
-				Transport:  string(kind),
-				ReasonCode: signing.ErrorCode(err),
-				Err:        err,
-			})
-			return nil, nil, ctx, nil, err
-		}
-	}
 	verifyReq := r
 	if origURL, ok := ctx.Value(origRequestURLKey{}).(*url.URL); ok && origURL != nil {
 		cloned := r.Clone(ctx)
 		cloned.URL = origURL
 		verifyReq = cloned
 	}
-	res, err := transport.VerifyInboundHTTPRequestWithTelemetry(verifyReq, &opts, agentProf, kind, "", wrapper.TelemetryHook())
-	if err != nil && errors.Is(err, signing.ErrKeyNotFound) && opts.Resolver == nil && opts.PublicKey == nil && agentURL != "" {
-		if refreshed, didRefresh, refreshErr := wrapper.RefreshAgentProfile(ctx, agentURL); refreshErr == nil && didRefresh && refreshed != nil {
-			agentProf = refreshed
-			res, err = transport.VerifyInboundHTTPRequestWithTelemetry(verifyReq, &opts, agentProf, kind, "", wrapper.TelemetryHook())
-		}
-	}
+	verified, err := transport.VerifyInboundHTTPRequestLazy(verifyReq, &opts, wrapper, kind, "", wrapper.TelemetryHook())
 	if verifyReq != r {
 		r.Body = verifyReq.Body
 		r.GetBody = verifyReq.GetBody
@@ -1660,14 +1632,22 @@ func verifyInboundRequest(
 		}
 		return nil, nil, ctx, nil, err
 	}
-	var keyID string
-	var body []byte
-	if res != nil {
-		keyID = res.KeyID
-		body = res.Body
-	}
-	if agentURL != "" || agentProf != nil {
-		ctx = transport.ContextWithVerifiedAgent(ctx, agentURL, agentProf, keyID, reqVer)
+	var (
+		res       *signing.VerifyResult
+		agentProf *discovery.Profile
+		keyID     string
+		body      []byte
+	)
+	if verified != nil {
+		res = verified.VerifyResult
+		agentProf = verified.AgentProfile
+		if res != nil {
+			keyID = res.KeyID
+			body = res.Body
+		}
+		if verified.AgentURL != "" || agentProf != nil {
+			ctx = transport.ContextWithVerifiedAgent(ctx, verified.AgentURL, agentProf, keyID, verified.RequestVer)
+		}
 	}
 	return res, agentProf, ctx, body, nil
 }

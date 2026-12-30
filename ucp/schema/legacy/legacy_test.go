@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/negotiate"
 	"ucp.abcubed3.dev/schema"
 	"ucp.abcubed3.dev/schema/legacy"
 	"ucp.abcubed3.dev/spec"
@@ -751,4 +754,261 @@ func TestLegacy20260408FlowerShopProfileNormalization(t *testing.T) {
 	if len(gpay) != 1 || gpay[0].Schema != wantSchema {
 		t.Fatalf("com.google.pay schema = %+v, want %q", gpay, wantSchema)
 	}
+}
+
+type countingRawCodec struct {
+	inner            schema.RawVersionCodec
+	normalizeCalls   atomic.Int64
+	downconvertCalls atomic.Int64
+	decodeCalls      atomic.Int64
+	encodeCalls      atomic.Int64
+}
+
+func (c *countingRawCodec) Version() string { return c.inner.Version() }
+
+func (c *countingRawCodec) DecodeRequest(op string, raw []byte, dst any) error {
+	c.decodeCalls.Add(1)
+	return c.inner.DecodeRequest(op, raw, dst)
+}
+
+func (c *countingRawCodec) EncodeResponse(op string, src any) ([]byte, error) {
+	c.encodeCalls.Add(1)
+	return c.inner.EncodeResponse(op, src)
+}
+
+func (c *countingRawCodec) NormalizeRequestJSON(op string, raw []byte) ([]byte, error) {
+	c.normalizeCalls.Add(1)
+	return c.inner.NormalizeRequestJSON(op, raw)
+}
+
+func (c *countingRawCodec) DownconvertResponseJSON(op string, canonicalRaw []byte) ([]byte, error) {
+	c.downconvertCalls.Add(1)
+	return c.inner.DownconvertResponseJSON(op, canonicalRaw)
+}
+
+func TestEnvelopeEngineLegacySinglePassTransformCount(t *testing.T) {
+	svc := &legacyTestCheckoutSvc{}
+	profCanonical, err := transport.BuildMerchantProfile(
+		"https://shop.example",
+		schema.SpecVersion,
+		transport.Handlers{Checkout: svc},
+		transport.WithProfileRESTEndpoint("https://shop.example/ucp"),
+	)
+	if err != nil {
+		t.Fatalf("BuildMerchantProfile(canonical): %v", err)
+	}
+	profLegacy, err := transport.BuildMerchantProfile(
+		"https://shop.example",
+		legacy.Version20260111,
+		transport.Handlers{Checkout: svc},
+		transport.WithProfileRESTEndpoint("https://shop.example/ucp"),
+	)
+	if err != nil {
+		t.Fatalf("BuildMerchantProfile(2026-01-11): %v", err)
+	}
+
+	counter := &countingRawCodec{inner: legacy.Codec20260111{}}
+	reg := schema.DefaultCodecRegistry().Clone()
+	reg.Register(counter)
+
+	wrap := transport.NewServiceWrapperFromHandlers(
+		transport.Handlers{Checkout: svc},
+		transport.WithServerProfiles(profCanonical, profLegacy),
+		transport.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+			return profLegacy, nil
+		}),
+		transport.WithCodecRegistry(reg),
+	)
+
+	origRaw := []byte(`{"currency":"USD","line_items":[{"item_id":"sku_count","title":"Counted Tea","unit_price":1200,"quantity":2}]}`)
+	env := &transport.OperationEnvelope{
+		Operation: transport.OpCreateCheckout,
+		Meta: transport.RequestMeta{
+			Transport:          transport.TransportREST,
+			AgentProfileHeader: `profile="https://agent.example/.well-known/ucp", version="2026-01-11"`,
+		},
+		RawRequest: slices.Clone(origRaw),
+	}
+
+	res, err := wrap.HandleEnvelope(t.Context(), env)
+	if err != nil {
+		t.Fatalf("HandleEnvelope(2026-01-11): %v", err)
+	}
+	if !bytes.Equal(env.RawRequest, origRaw) {
+		t.Fatalf("env.RawRequest was mutated: got %s, want %s", env.RawRequest, origRaw)
+	}
+	if got := counter.normalizeCalls.Load(); got != 1 {
+		t.Fatalf("NormalizeRequestJSON calls = %d, want 1", got)
+	}
+	if got := counter.downconvertCalls.Load(); got != 1 {
+		t.Fatalf("DownconvertResponseJSON calls = %d, want 1", got)
+	}
+	if got := counter.decodeCalls.Load(); got != 0 {
+		t.Fatalf("DecodeRequest calls = %d, want 0 (canonical request should be reused)", got)
+	}
+	if got := counter.encodeCalls.Load(); got != 0 {
+		t.Fatalf("EncodeResponse calls = %d, want 0 (canonical response should be retained before DownconvertResponseJSON)", got)
+	}
+
+	top, err := schema.ParseTopLevelEnvelope(res.RawBody)
+	if err != nil {
+		t.Fatalf("ParseTopLevelEnvelope(res): %v", err)
+	}
+	if !bytes.HasPrefix(bytes.TrimSpace(top["line_items"]), []byte("[")) {
+		t.Fatalf("expected line_items array, got %s", top["line_items"])
+	}
+	if !bytes.Contains(top["line_items"], []byte(`"item_id":"sku_count"`)) {
+		t.Fatalf("expected downconverted flat line_items, got %s", top["line_items"])
+	}
+}
+
+type finalizingLegacyCheckoutSvc struct {
+	legacyTestCheckoutSvc
+	messages []schema.CheckoutMessage
+	finalize func(raw []byte) ([]byte, error)
+}
+
+func (s *finalizingLegacyCheckoutSvc) CreateCheckout(ctx context.Context, req *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
+	chk, err := s.legacyTestCheckoutSvc.CreateCheckout(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	chk.Messages = s.messages
+	return chk, nil
+}
+
+func (s *finalizingLegacyCheckoutSvc) FinalizeCheckoutWire(
+	_ context.Context,
+	_, _ string,
+	_ *schema.Checkout,
+	raw []byte,
+	_ *negotiate.NegotiatedSession,
+) ([]byte, error) {
+	if s.finalize != nil {
+		return s.finalize(raw)
+	}
+	return raw, nil
+}
+
+type messagePreservingCodec struct {
+	legacy.Codec20260111
+}
+
+func (c messagePreservingCodec) DownconvertResponseJSON(op string, canonicalRaw []byte) ([]byte, error) {
+	down, err := c.Codec20260111.DownconvertResponseJSON(op, canonicalRaw)
+	if err != nil {
+		return nil, err
+	}
+	// Keep "message" key so processCheckoutResponse message sanitization splices res.RawBody.
+	return bytes.ReplaceAll(down, []byte(`"content":`), []byte(`"message":`)), nil
+}
+
+func TestEnvelopeEngineLegacyPostDownconvertMutationsRevalidate(t *testing.T) {
+	newEngine := func(t *testing.T, svc transport.CheckoutService, inner schema.RawVersionCodec) (*transport.ServiceWrapper, *countingRawCodec) {
+		t.Helper()
+		profCanonical, err := transport.BuildMerchantProfile(
+			"https://shop.example",
+			schema.SpecVersion,
+			transport.Handlers{Checkout: svc},
+			transport.WithProfileRESTEndpoint("https://shop.example/ucp"),
+		)
+		if err != nil {
+			t.Fatalf("BuildMerchantProfile(canonical): %v", err)
+		}
+		profLegacy, err := transport.BuildMerchantProfile(
+			"https://shop.example",
+			legacy.Version20260111,
+			transport.Handlers{Checkout: svc},
+			transport.WithProfileRESTEndpoint("https://shop.example/ucp"),
+		)
+		if err != nil {
+			t.Fatalf("BuildMerchantProfile(2026-01-11): %v", err)
+		}
+		counter := &countingRawCodec{inner: inner}
+		reg := schema.DefaultCodecRegistry().Clone()
+		reg.Register(counter)
+
+		wrap := transport.NewServiceWrapperFromHandlers(
+			transport.Handlers{Checkout: svc},
+			transport.WithServerProfiles(profCanonical, profLegacy),
+			transport.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+				return profLegacy, nil
+			}),
+			transport.WithCodecRegistry(reg),
+		)
+		return wrap, counter
+	}
+
+	makeEnv := func() *transport.OperationEnvelope {
+		return &transport.OperationEnvelope{
+			Operation: transport.OpCreateCheckout,
+			Meta: transport.RequestMeta{
+				Transport:          transport.TransportREST,
+				AgentProfileHeader: `profile="https://agent.example/.well-known/ucp", version="2026-01-11"`,
+			},
+			RawRequest: json.RawMessage(`{"currency":"USD","line_items":[{"item_id":"sku_mut","title":"Mutated Tea","unit_price":1500,"quantity":1}]}`),
+		}
+	}
+
+	t.Run("CheckoutWireFinalizer_valid_mutation_revalidates", func(t *testing.T) {
+		svc := &finalizingLegacyCheckoutSvc{
+			finalize: func(raw []byte) ([]byte, error) {
+				return schema.SpliceTopLevelFields(raw, map[string]json.RawMessage{
+					"com.vendor.signed": json.RawMessage(`true`),
+				})
+			},
+		}
+		wrap, counter := newEngine(t, svc, legacy.Codec20260111{})
+		res, err := wrap.HandleEnvelope(t.Context(), makeEnv())
+		if err != nil {
+			t.Fatalf("HandleEnvelope: %v", err)
+		}
+		if !bytes.Contains(res.RawBody, []byte(`"com.vendor.signed":true`)) {
+			t.Fatalf("expected finalized extension in response: %s", res.RawBody)
+		}
+		// 1 for inbound request + 1 for unmarshalResponseUCPMeta + 1 for mutated response re-normalization.
+		if got := counter.normalizeCalls.Load(); got != 3 {
+			t.Fatalf("NormalizeRequestJSON calls = %d, want 3 (mutated response must re-normalize)", got)
+		}
+	})
+
+	t.Run("CheckoutWireFinalizer_invalid_mutation_rejected", func(t *testing.T) {
+		svc := &finalizingLegacyCheckoutSvc{
+			finalize: func(raw []byte) ([]byte, error) {
+				return schema.SpliceTopLevelFields(raw, map[string]json.RawMessage{
+					"status": json.RawMessage(`"not_a_valid_status"`),
+				})
+			},
+		}
+		wrap, counter := newEngine(t, svc, legacy.Codec20260111{})
+		_, err := wrap.HandleEnvelope(t.Context(), makeEnv())
+		if !errors.Is(err, transport.ErrInvalidResponse) {
+			t.Fatalf("HandleEnvelope error = %v, want %v", err, transport.ErrInvalidResponse)
+		}
+		if got := counter.normalizeCalls.Load(); got != 3 {
+			t.Fatalf("NormalizeRequestJSON calls = %d, want 3", got)
+		}
+	})
+
+	t.Run("messages_sanitization_splice_revalidates", func(t *testing.T) {
+		svc := &finalizingLegacyCheckoutSvc{
+			messages: []schema.CheckoutMessage{{
+				Type:    "info",
+				Code:    "contact_info",
+				Message: "Contact buyer@example.com for details",
+			}},
+		}
+		wrap, counter := newEngine(t, svc, messagePreservingCodec{})
+		res, err := wrap.HandleEnvelope(t.Context(), makeEnv())
+		if err != nil {
+			t.Fatalf("HandleEnvelope: %v", err)
+		}
+		if bytes.Contains(res.RawBody, []byte("buyer@example.com")) {
+			t.Fatalf("expected PII to be scrubbed from response: %s", res.RawBody)
+		}
+		// 1 for inbound request + 1 for spliced response re-normalization.
+		if got := counter.normalizeCalls.Load(); got != 2 {
+			t.Fatalf("NormalizeRequestJSON calls = %d, want 2 (spliced response must re-normalize)", got)
+		}
+	})
 }

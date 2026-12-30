@@ -507,7 +507,7 @@ type ConstraintList []Constraint
 
 // UnmarshalJSON decodes each constraint element according to its `type` field.
 func (cl *ConstraintList) UnmarshalJSON(data []byte) error {
-	if _, err := jcs.Canonicalize(data); err != nil {
+	if err := jcs.Validate(data); err != nil {
 		return fmt.Errorf("%w: constraints JSON: %w", ErrInvalidMandate, err)
 	}
 	return cl.unmarshalTrusted(data)
@@ -535,13 +535,10 @@ func (cl *ConstraintList) unmarshalTrusted(data []byte) error {
 }
 
 func decodeConstraintJSON(raw json.RawMessage) (Constraint, error) {
-	var head struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(raw, &head); err != nil {
+	typ, err := extractTopLevelType(raw)
+	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidMandate, err)
 	}
-	typ := head.Type
 	if typ == "" {
 		return nil, fmt.Errorf("%w: constraint missing non-empty type", ErrInvalidMandate)
 	}
@@ -743,4 +740,162 @@ func parseISO8601Time(s string) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("invalid ISO-8601 timestamp %q", s)
+}
+
+// extractTopLevelType scans a JCS-validated JSON object to extract the string
+// value of its top-level "type" field without running a full json.Unmarshal.
+func extractTopLevelType(raw []byte) (string, error) {
+	i := skipJSONWS(raw, 0)
+	if i >= len(raw) {
+		return "", fmt.Errorf("unexpected EOF")
+	}
+	if raw[i] == 'n' && bytes.HasPrefix(raw[i:], []byte("null")) {
+		return "", nil
+	}
+	if raw[i] != '{' {
+		return "", fmt.Errorf("expected JSON object")
+	}
+	i = skipJSONWS(raw, i+1)
+	if i < len(raw) && raw[i] == '}' {
+		return "", nil
+	}
+	for i < len(raw) {
+		if raw[i] != '"' {
+			return "", fmt.Errorf("expected object key")
+		}
+		keyStart := i + 1
+		keyEnd, hasEsc, next := scanJSONString(raw, i)
+		if next < 0 {
+			return "", fmt.Errorf("unterminated key string")
+		}
+		var isType bool
+		if !hasEsc {
+			isType = keyEnd-keyStart == 4 && string(raw[keyStart:keyEnd]) == "type"
+		} else {
+			var k string
+			if err := json.Unmarshal(raw[i:next], &k); err != nil {
+				return "", err
+			}
+			isType = k == "type"
+		}
+		i = skipJSONWS(raw, next)
+		if i >= len(raw) || raw[i] != ':' {
+			return "", fmt.Errorf("expected ':'")
+		}
+		i = skipJSONWS(raw, i+1)
+		if i >= len(raw) {
+			return "", fmt.Errorf("unexpected EOF")
+		}
+		if isType {
+			if raw[i] == 'n' && bytes.HasPrefix(raw[i:], []byte("null")) {
+				return "", nil
+			}
+			if raw[i] != '"' {
+				return "", fmt.Errorf("type must be a string")
+			}
+			valStart := i + 1
+			valEnd, valEsc, valNext := scanJSONString(raw, i)
+			if valNext < 0 {
+				return "", fmt.Errorf("unterminated type string")
+			}
+			if !valEsc {
+				return string(raw[valStart:valEnd]), nil
+			}
+			var s string
+			if err := json.Unmarshal(raw[i:valNext], &s); err != nil {
+				return "", err
+			}
+			return s, nil
+		}
+		nextVal := skipJSONValue(raw, i)
+		if nextVal < 0 {
+			return "", fmt.Errorf("malformed JSON value")
+		}
+		i = skipJSONWS(raw, nextVal)
+		if i >= len(raw) {
+			return "", fmt.Errorf("unterminated object")
+		}
+		if raw[i] == '}' {
+			return "", nil
+		}
+		if raw[i] != ',' {
+			return "", fmt.Errorf("expected ',' or '}'")
+		}
+		i = skipJSONWS(raw, i+1)
+	}
+	return "", fmt.Errorf("unterminated object")
+}
+
+func skipJSONWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONString(b []byte, i int) (end int, hasEscape bool, next int) {
+	i++ // skip opening '"'
+	for i < len(b) {
+		c := b[i]
+		if c == '"' {
+			return i, hasEscape, i + 1
+		}
+		if c == '\\' {
+			hasEscape = true
+			i += 2
+			continue
+		}
+		i++
+	}
+	return 0, false, -1
+}
+
+func skipJSONValue(b []byte, i int) int {
+	if i >= len(b) {
+		return -1
+	}
+	switch b[i] {
+	case '"':
+		_, _, next := scanJSONString(b, i)
+		return next
+	case '{', '[':
+		depth := 0
+		for i < len(b) {
+			switch b[i] {
+			case '"':
+				_, _, next := scanJSONString(b, i)
+				if next < 0 {
+					return -1
+				}
+				i = next
+			case '{', '[':
+				depth++
+				i++
+			case '}', ']':
+				depth--
+				i++
+				if depth == 0 {
+					return i
+				}
+			default:
+				i++
+			}
+		}
+		return -1
+	default:
+		for i < len(b) {
+			switch b[i] {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				return i
+			default:
+				i++
+			}
+		}
+		return i
+	}
 }

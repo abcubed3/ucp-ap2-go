@@ -22,7 +22,6 @@ import (
 
 	ap2a2a "ap2.abcubed3.dev/a2a"
 	"ucp.abcubed3.dev/ap2bridge"
-	"ucp.abcubed3.dev/discovery"
 	"ucp.abcubed3.dev/identity"
 	"ucp.abcubed3.dev/negotiate"
 	"ucp.abcubed3.dev/schema"
@@ -990,50 +989,27 @@ func (s *Server) verifyRequest(r *http.Request) (*signing.VerifyResult, context.
 			opts.RequireContentDigest = true
 		}
 	}
-	var (
-		agentURL  string
-		agentProf *discovery.Profile
-		reqVer    string
-		err       error
-	)
-	if opts.Resolver == nil && opts.PublicKey == nil && s.engine != nil {
-		meta := transport.RequestMeta{
-			Transport:          transport.TransportA2A,
-			AgentProfileHeader: r.Header.Get("UCP-Agent"),
-			Headers:            r.Header,
-		}
-		agentURL, agentProf, reqVer, err = s.engine.ResolveAgentProfileWithVersion(ctx, meta)
-		if err != nil {
-			telemetry.RecordSignatureReject(ctx, s.telemetryHook(), telemetry.SignatureRejectEvent{
-				Transport:  string(transport.TransportA2A),
-				ReasonCode: signing.ErrorCode(err),
-				Err:        err,
-			})
-			return nil, ctx, err
-		}
+	var profileResolver transport.InboundProfileResolver
+	if s.engine != nil {
+		profileResolver = s.engine
 	}
-	res, err := transport.VerifyInboundHTTPRequest(r, &opts, agentProf)
-	if err != nil && errors.Is(err, signing.ErrKeyNotFound) && opts.Resolver == nil && opts.PublicKey == nil && agentURL != "" && s.engine != nil {
-		if refreshed, didRefresh, refreshErr := s.engine.RefreshAgentProfile(ctx, agentURL); refreshErr == nil && didRefresh && refreshed != nil {
-			agentProf = refreshed
-			res, err = transport.VerifyInboundHTTPRequest(r, &opts, agentProf)
-		}
-	}
+	verified, err := transport.VerifyInboundHTTPRequestLazy(r, &opts, profileResolver, transport.TransportA2A, "", s.telemetryHook())
 	if err != nil {
-		telemetry.RecordSignatureReject(ctx, s.telemetryHook(), telemetry.SignatureRejectEvent{
-			Transport:  string(transport.TransportA2A),
-			ReasonCode: signing.ErrorCode(err),
-			Err:        err,
-		})
 		return nil, ctx, err
 	}
-	var keyID string
-	if res != nil {
-		keyID = res.KeyID
-		ctx = transport.ContextWithVerifyResult(ctx, res)
-	}
-	if agentURL != "" || agentProf != nil {
-		ctx = transport.ContextWithVerifiedAgent(ctx, agentURL, agentProf, keyID, reqVer)
+	var (
+		res   *signing.VerifyResult
+		keyID string
+	)
+	if verified != nil {
+		res = verified.VerifyResult
+		if res != nil {
+			keyID = res.KeyID
+			ctx = transport.ContextWithVerifyResult(ctx, res)
+		}
+		if verified.AgentURL != "" || verified.AgentProfile != nil {
+			ctx = transport.ContextWithVerifiedAgent(ctx, verified.AgentURL, verified.AgentProfile, keyID, verified.RequestVer)
+		}
 	}
 	return res, ctx, nil
 }
@@ -1276,11 +1252,12 @@ type memoryTaskEntry struct {
 }
 
 type memoryTaskStore struct {
-	mu       sync.Mutex
-	maxTasks int
-	clock    func() time.Time
-	tasks    map[string]*memoryTaskEntry
-	lru      *list.List
+	mu          sync.Mutex
+	maxTasks    int
+	clock       func() time.Time
+	tasks       map[string]*memoryTaskEntry
+	checkoutLRU *list.List
+	otherLRU    *list.List
 }
 
 // NewMemoryTaskStore constructs a bounded, concurrency-safe in-memory [TaskStore]
@@ -1293,11 +1270,19 @@ func NewMemoryTaskStore(maxTasks int, clock func() time.Time) TaskStore {
 		clock = time.Now
 	}
 	return &memoryTaskStore{
-		maxTasks: maxTasks,
-		clock:    clock,
-		tasks:    make(map[string]*memoryTaskEntry),
-		lru:      list.New(),
+		maxTasks:    maxTasks,
+		clock:       clock,
+		tasks:       make(map[string]*memoryTaskEntry),
+		checkoutLRU: list.New(),
+		otherLRU:    list.New(),
 	}
+}
+
+func (s *memoryTaskStore) lruForOp(op string) *list.List {
+	if isCheckoutOp(op) {
+		return s.checkoutLRU
+	}
+	return s.otherLRU
 }
 
 func (s *memoryTaskStore) Put(ctx context.Context, rec TaskRecord, ttl time.Duration) error {
@@ -1321,31 +1306,37 @@ func (s *memoryTaskStore) Put(ctx context.Context, rec TaskRecord, ttl time.Dura
 		if ent.rec.Owner != "" && ent.rec.Owner != rec.Owner {
 			return fmt.Errorf("%w: A2A task belongs to another agent", transport.ErrUnauthorized)
 		}
+		oldList := s.lruForOp(ent.rec.Operation)
+		newList := s.lruForOp(rec.Operation)
 		ent.rec = rec
-		s.lru.MoveToFront(ent.lruElem)
+		if oldList != newList {
+			if ent.lruElem != nil {
+				oldList.Remove(ent.lruElem)
+			}
+			ent.lruElem = newList.PushFront(ent)
+		} else if ent.lruElem != nil {
+			newList.MoveToFront(ent.lruElem)
+		}
 		return nil
 	}
-	if s.lru.Len() >= s.maxTasks {
+	if len(s.tasks) >= s.maxTasks {
 		// Prefer evicting the oldest non-checkout task before active checkout tasks.
-		var victim *list.Element
-		for el := s.lru.Back(); el != nil; el = el.Prev() {
-			if e, ok := el.Value.(*memoryTaskEntry); ok && !isCheckoutOp(e.rec.Operation) {
-				victim = el
-				break
-			}
-		}
+		victimList := s.otherLRU
+		victim := victimList.Back()
 		if victim == nil {
-			victim = s.lru.Back()
+			victimList = s.checkoutLRU
+			victim = victimList.Back()
 		}
 		if victim != nil {
 			if evicted, ok := victim.Value.(*memoryTaskEntry); ok {
 				delete(s.tasks, evicted.rec.Task.ID)
+				evicted.lruElem = nil
 			}
-			s.lru.Remove(victim)
+			victimList.Remove(victim)
 		}
 	}
 	ent := &memoryTaskEntry{rec: rec}
-	ent.lruElem = s.lru.PushFront(ent)
+	ent.lruElem = s.lruForOp(rec.Operation).PushFront(ent)
 	s.tasks[rec.Task.ID] = ent
 	return nil
 }
@@ -1364,13 +1355,18 @@ func (s *memoryTaskStore) Get(ctx context.Context, taskID, owner string) (*TaskR
 	now := s.clock()
 	if !ent.rec.ExpiresAt.IsZero() && !now.Before(ent.rec.ExpiresAt) {
 		delete(s.tasks, taskID)
-		s.lru.Remove(ent.lruElem)
+		if ent.lruElem != nil {
+			s.lruForOp(ent.rec.Operation).Remove(ent.lruElem)
+			ent.lruElem = nil
+		}
 		return nil, fmt.Errorf("%w: expired task %s", ErrTaskNotFound, taskID)
 	}
 	if ent.rec.Owner != "" && ent.rec.Owner != owner {
 		return nil, fmt.Errorf("%w: A2A task belongs to another agent", transport.ErrUnauthorized)
 	}
-	s.lru.MoveToFront(ent.lruElem)
+	if ent.lruElem != nil {
+		s.lruForOp(ent.rec.Operation).MoveToFront(ent.lruElem)
+	}
 	cp := ent.rec
 	return &cp, nil
 }

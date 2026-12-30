@@ -81,6 +81,7 @@ type VerifyOptions struct {
 	ExpectedTyp         string
 	AllowedAlgs         []string
 	HasReferenceInStore func(reference string) bool
+	AllowHighSECDSA     bool
 }
 
 // CheckoutReceipt records merchant confirmation or rejection of a checkout
@@ -265,6 +266,9 @@ func MandateReference(mandateTokenOrChain string) (string, error) {
 			sdAlg = parsedAlg
 		}
 	}
+	if canonJWT, err := vdc.CanonicalizeCompactJWS(leafJWT); err == nil {
+		leafJWT = canonJWT
+	}
 	return vdc.DigestTokenWithAlg(sdAlg, leafJWT)
 }
 
@@ -367,8 +371,9 @@ func VerifyCheckoutReceipt(pub crypto.PublicKey, token string, expectedReference
 // pub with optional reference, typ, and store-existence validation.
 func VerifyCheckoutReceiptWithOptions(pub crypto.PublicKey, token string, opts VerifyOptions) (*CheckoutReceipt, error) {
 	parsed, err := vdc.VerifyJWS(pub, token, vdc.JWSVerifyOptions{
-		AllowedAlgs: opts.AllowedAlgs,
-		ExpectedTyp: opts.ExpectedTyp,
+		AllowedAlgs:     opts.AllowedAlgs,
+		ExpectedTyp:     opts.ExpectedTyp,
+		AllowHighSECDSA: opts.AllowHighSECDSA,
 	})
 	if err != nil {
 		return nil, err
@@ -418,8 +423,9 @@ func VerifyPaymentReceipt(pub crypto.PublicKey, token string, expectedReference 
 // pub with optional reference, typ, and store-existence validation.
 func VerifyPaymentReceiptWithOptions(pub crypto.PublicKey, token string, opts VerifyOptions) (*PaymentReceipt, error) {
 	parsed, err := vdc.VerifyJWS(pub, token, vdc.JWSVerifyOptions{
-		AllowedAlgs: opts.AllowedAlgs,
-		ExpectedTyp: opts.ExpectedTyp,
+		AllowedAlgs:     opts.AllowedAlgs,
+		ExpectedTyp:     opts.ExpectedTyp,
+		AllowHighSECDSA: opts.AllowHighSECDSA,
 	})
 	if err != nil {
 		return nil, err

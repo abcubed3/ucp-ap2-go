@@ -93,6 +93,9 @@ type VerifyChainOptions struct {
 	MaxHops                int
 	StrictSaltEntropy      bool
 	AllowPendingDelegation bool
+	// AllowHighSECDSA opts into accepting non-canonical high-S (S > N/2) ECDSA
+	// signatures from external RFC 7515 signers. Defaults to false.
+	AllowHighSECDSA bool
 }
 
 // ClosedMandateJWT extracts the compact JWT (`header.payload.signature`, excluding
@@ -361,6 +364,7 @@ func VerifyChain(ctx context.Context, chainToken string, opts VerifyChainOptions
 		SupportedCrit:     opts.SupportedCrit,
 		MaxKeyBindingAge:  opts.MaxKeyBindingAge,
 		StrictSaltEntropy: opts.StrictSaltEntropy,
+		AllowHighSECDSA:   opts.AllowHighSECDSA,
 	}
 	if isSingleHop {
 		if rootParts.kbJWT != "" {
@@ -446,6 +450,7 @@ func VerifyChain(ctx context.Context, chainToken string, opts VerifyChainOptions
 			AllowedAlgs:       opts.AllowedAlgs,
 			SupportedCrit:     opts.SupportedCrit,
 			StrictSaltEntropy: opts.StrictSaltEntropy,
+			AllowHighSECDSA:   opts.AllowHighSECDSA,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("hop %d: %w", i, err)

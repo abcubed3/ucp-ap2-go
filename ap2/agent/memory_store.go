@@ -21,15 +21,20 @@ const (
 type storeRecord struct {
 	data        StoredMandate
 	usedPeriods map[string]struct{}
+	prev        *storeRecord
+	next        *storeRecord
+	inActive    bool
 }
 
 // MemoryMandateStore is a concurrency-safe, mutex-synchronized in-memory
 // implementation of [MandateStore] enforcing atomic leases, TTL expiry, and
 // recurrence-window deduplication.
 type MemoryMandateStore struct {
-	mu      sync.RWMutex
-	records map[MandateHandleID]*storeRecord
-	order   []MandateHandleID
+	mu          sync.RWMutex
+	records     map[MandateHandleID]*storeRecord
+	activeHead  *storeRecord
+	activeTail  *storeRecord
+	activeCount int
 }
 
 // NewMemoryMandateStore creates an empty [MemoryMandateStore].
@@ -83,11 +88,14 @@ func (s *MemoryMandateStore) Register(ctx context.Context, entry StoredMandate) 
 		cp.CreatedAt = time.Now().UTC()
 	}
 
-	s.records[id] = &storeRecord{
+	rec := &storeRecord{
 		data:        cp,
 		usedPeriods: make(map[string]struct{}),
 	}
-	s.order = append(s.order, id)
+	s.records[id] = rec
+	if isActiveStatus(rec.data.Status) {
+		s.linkActive(rec)
+	}
 	return id, nil
 }
 
@@ -119,30 +127,20 @@ func (s *MemoryMandateStore) ListActive(ctx context.Context, now time.Time) ([]H
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	// Fast path: scan under RLock; upgrade to write lock only if an active record is due to expire.
+	// Fast path: scan active list under RLock; upgrade to write lock only if an active record is due to expire.
 	s.mu.RLock()
 	needsExpire := false
-	for _, id := range s.order {
-		rec := s.records[id]
+	for rec := s.activeHead; rec != nil; rec = rec.next {
 		if rec.data.Status == StatusActive && !rec.data.ExpiresAt.IsZero() && !rec.data.ExpiresAt.After(now) {
 			needsExpire = true
 			break
 		}
 	}
 	if !needsExpire {
-		out := make([]HandleSummary, 0, len(s.order))
-		for _, id := range s.order {
-			rec := s.records[id]
-			if rec.data.Status == StatusActive || rec.data.Status == StatusInFlight {
-				out = append(out, HandleSummary{
-					ID:        rec.data.ID,
-					Kind:      rec.data.Kind,
-					Status:    rec.data.Status,
-					OneShot:   rec.data.OneShot,
-					ExpiresAt: rec.data.ExpiresAt,
-					Usage:     cloneUsageStats(rec.data.Usage),
-					InFlight:  rec.data.ActiveLease != nil,
-				})
+		out := make([]HandleSummary, 0, s.activeCount)
+		for rec := s.activeHead; rec != nil; rec = rec.next {
+			if isActiveStatus(rec.data.Status) {
+				out = append(out, summarizeRecord(rec))
 			}
 		}
 		s.mu.RUnlock()
@@ -153,21 +151,14 @@ func (s *MemoryMandateStore) ListActive(ctx context.Context, now time.Time) ([]H
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	out := make([]HandleSummary, 0, len(s.order))
-	for _, id := range s.order {
-		rec := s.records[id]
-		expireRecordIfDue(rec, now)
-		if rec.data.Status == StatusActive || rec.data.Status == StatusInFlight {
-			out = append(out, HandleSummary{
-				ID:        rec.data.ID,
-				Kind:      rec.data.Kind,
-				Status:    rec.data.Status,
-				OneShot:   rec.data.OneShot,
-				ExpiresAt: rec.data.ExpiresAt,
-				Usage:     cloneUsageStats(rec.data.Usage),
-				InFlight:  rec.data.ActiveLease != nil,
-			})
+	out := make([]HandleSummary, 0, s.activeCount)
+	for rec := s.activeHead; rec != nil; {
+		next := rec.next
+		s.expireRecordIfDue(rec, now)
+		if isActiveStatus(rec.data.Status) {
+			out = append(out, summarizeRecord(rec))
 		}
+		rec = next
 	}
 	return out, nil
 }
@@ -187,6 +178,7 @@ func (s *MemoryMandateStore) Revoke(ctx context.Context, id MandateHandleID) err
 		return ErrHandleNotFound
 	}
 	rec.data.Status = StatusRevoked
+	s.unlinkActive(rec)
 	return nil
 }
 
@@ -208,7 +200,7 @@ func (s *MemoryMandateStore) AcquireSignLease(ctx context.Context, id MandateHan
 	if !ok {
 		return "", ErrHandleNotFound
 	}
-	expireRecordIfDue(rec, now)
+	s.expireRecordIfDue(rec, now)
 	switch rec.data.Status {
 	case StatusRevoked:
 		return "", ErrHandleRevoked
@@ -340,7 +332,7 @@ func (s *MemoryMandateStore) RecordReceipt(ctx context.Context, id MandateHandle
 	if !isSuccess {
 		if rec.data.Status == StatusInFlight {
 			rec.data.Status = StatusActive
-			expireRecordIfDue(rec, now)
+			s.expireRecordIfDue(rec, now)
 		}
 		return nil
 	}
@@ -365,9 +357,13 @@ func (s *MemoryMandateStore) RecordReceipt(ctx context.Context, id MandateHandle
 	}
 	if rec.data.OneShot {
 		rec.data.Status = StatusExhausted
+		s.unlinkActive(rec)
 	} else {
 		rec.data.Status = StatusActive
-		expireRecordIfDue(rec, now)
+		s.expireRecordIfDue(rec, now)
+		if isActiveStatus(rec.data.Status) {
+			s.linkActive(rec)
+		}
 	}
 	return nil
 }
@@ -400,9 +396,62 @@ func (s *MemoryMandateStore) ConfirmNotExecuted(ctx context.Context, id MandateH
 	return nil
 }
 
-func expireRecordIfDue(rec *storeRecord, now time.Time) {
+func isActiveStatus(status HandleStatus) bool {
+	return status == StatusActive || status == StatusInFlight
+}
+
+func (s *MemoryMandateStore) linkActive(rec *storeRecord) {
+	if rec.inActive {
+		return
+	}
+	rec.prev = s.activeTail
+	rec.next = nil
+	if s.activeTail != nil {
+		s.activeTail.next = rec
+	} else {
+		s.activeHead = rec
+	}
+	s.activeTail = rec
+	rec.inActive = true
+	s.activeCount++
+}
+
+func (s *MemoryMandateStore) unlinkActive(rec *storeRecord) {
+	if !rec.inActive {
+		return
+	}
+	if rec.prev != nil {
+		rec.prev.next = rec.next
+	} else {
+		s.activeHead = rec.next
+	}
+	if rec.next != nil {
+		rec.next.prev = rec.prev
+	} else {
+		s.activeTail = rec.prev
+	}
+	rec.prev = nil
+	rec.next = nil
+	rec.inActive = false
+	s.activeCount--
+}
+
+func (s *MemoryMandateStore) expireRecordIfDue(rec *storeRecord, now time.Time) {
 	if rec.data.Status == StatusActive && !rec.data.ExpiresAt.IsZero() && !rec.data.ExpiresAt.After(now) {
 		rec.data.Status = StatusExpired
+		s.unlinkActive(rec)
+	}
+}
+
+func summarizeRecord(rec *storeRecord) HandleSummary {
+	return HandleSummary{
+		ID:        rec.data.ID,
+		Kind:      rec.data.Kind,
+		Status:    rec.data.Status,
+		OneShot:   rec.data.OneShot,
+		ExpiresAt: rec.data.ExpiresAt,
+		Usage:     cloneUsageStats(rec.data.Usage),
+		InFlight:  rec.data.ActiveLease != nil,
 	}
 }
 

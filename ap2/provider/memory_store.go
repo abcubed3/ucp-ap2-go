@@ -56,9 +56,11 @@ type TokenRecord struct {
 
 // BudgetReserveRequest describes a budget-checked token reservation request.
 type BudgetReserveRequest struct {
-	Record         TokenRecord
-	BudgetCurrency string
-	BudgetMax      int64
+	Record              TokenRecord
+	BudgetCurrency      string
+	BudgetMax           int64
+	RecurrenceFrequency string
+	RecurrenceLocation  *time.Location
 }
 
 // PaymentTokenStore defines the atomic reservation, lookup, and receipt settlement
@@ -73,12 +75,13 @@ type PaymentTokenStore interface {
 }
 
 type budgetLedger struct {
-	currency     string
-	reserved     int64
-	committed    int64
-	reservedUses int64
-	uses         int64
-	lastUsed     *time.Time
+	currency         string
+	reserved         int64
+	committed        int64
+	reservedUses     int64
+	uses             int64
+	lastUsed         *time.Time
+	activeReservedAt map[string]time.Time
 }
 
 // MemoryPaymentTokenStore is a concurrency-safe in-memory implementation of [PaymentTokenStore].
@@ -179,6 +182,30 @@ func (s *MemoryPaymentTokenStore) Reserve(ctx context.Context, req BudgetReserve
 		}
 	}
 
+	if rec.BudgetKey != "" && req.RecurrenceFrequency != "" && req.RecurrenceFrequency != mandate.FrequencyOnDemand {
+		if _, err := nextAllowedRecurrenceTime(now, req.RecurrenceFrequency, req.RecurrenceLocation); err != nil {
+			return TokenRecord{}, err
+		}
+		if ledger := s.budgets[rec.BudgetKey]; ledger != nil {
+			if len(ledger.activeReservedAt) > 0 || ledger.reservedUses > 0 {
+				return TokenRecord{}, fmt.Errorf("%w: concurrent reservation in flight for recurrence frequency %s", verify.ErrRecurrenceExceeded, req.RecurrenceFrequency)
+			}
+			if latest := latestUsedTimestamp(ledger); latest != nil && !latest.IsZero() {
+				nextAllowed, err := nextAllowedRecurrenceTime(*latest, req.RecurrenceFrequency, req.RecurrenceLocation)
+				if err != nil {
+					return TokenRecord{}, err
+				}
+				loc := req.RecurrenceLocation
+				if loc == nil {
+					loc = time.UTC
+				}
+				if now.In(loc).Before(nextAllowed) {
+					return TokenRecord{}, fmt.Errorf("%w: recurrence frequency %s requires waiting until %s", verify.ErrRecurrenceExceeded, req.RecurrenceFrequency, nextAllowed.Format(time.RFC3339))
+				}
+			}
+		}
+	}
+
 	if rec.BudgetKey != "" {
 		ledger := s.budgets[rec.BudgetKey]
 		if ledger != nil {
@@ -206,15 +233,22 @@ func (s *MemoryPaymentTokenStore) Reserve(ctx context.Context, req BudgetReserve
 	if rec.BudgetKey != "" {
 		ledger := s.budgets[rec.BudgetKey]
 		if ledger == nil {
-			ledger = &budgetLedger{currency: rec.Amount.Currency}
+			ledger = &budgetLedger{
+				currency:         rec.Amount.Currency,
+				activeReservedAt: make(map[string]time.Time, 1),
+			}
 			s.budgets[rec.BudgetKey] = ledger
 		} else if ledger.currency == "" && rec.Amount.Currency != "" {
 			ledger.currency = rec.Amount.Currency
+		}
+		if ledger.activeReservedAt == nil {
+			ledger.activeReservedAt = make(map[string]time.Time, 1)
 		}
 		ledger.reserved += rec.Amount.Amount
 		if ledger.reservedUses < math.MaxInt64 {
 			ledger.reservedUses++
 		}
+		ledger.activeReservedAt[rec.ClosedPaymentReference] = now.UTC()
 	}
 
 	return cp, nil
@@ -267,6 +301,7 @@ func (s *MemoryPaymentTokenStore) CommitAt(ctx context.Context, closedPaymentRef
 			if ledger.uses < math.MaxInt64 {
 				ledger.uses++
 			}
+			delete(ledger.activeReservedAt, closedPaymentReference)
 			ledger.lastUsed = &ts
 		}
 	}
@@ -303,6 +338,7 @@ func (s *MemoryPaymentTokenStore) Release(ctx context.Context, closedPaymentRefe
 			if ledger.reservedUses > 0 {
 				ledger.reservedUses--
 			}
+			delete(ledger.activeReservedAt, closedPaymentReference)
 		}
 	}
 	return *rec, nil
@@ -352,11 +388,7 @@ func (s *MemoryPaymentTokenStore) CommittedAndReservedSpend(ctx context.Context,
 		s.mu.RUnlock()
 		return 0, 0, nil, nil
 	}
-	var last *time.Time
-	if ledger.lastUsed != nil {
-		t := *ledger.lastUsed
-		last = &t
-	}
+	last := latestUsedTimestamp(ledger)
 	totalSpend, ok := addInt64Checked(ledger.reserved, ledger.committed)
 	if !ok {
 		totalSpend = math.MaxInt64
@@ -367,6 +399,52 @@ func (s *MemoryPaymentTokenStore) CommittedAndReservedSpend(ctx context.Context,
 	}
 	s.mu.RUnlock()
 	return totalSpend, totalUses, last, nil
+}
+
+func latestUsedTimestamp(ledger *budgetLedger) *time.Time {
+	if ledger == nil {
+		return nil
+	}
+	var latest time.Time
+	var has bool
+	if ledger.lastUsed != nil && !ledger.lastUsed.IsZero() {
+		latest = *ledger.lastUsed
+		has = true
+	}
+	for _, ts := range ledger.activeReservedAt {
+		if !ts.IsZero() && (!has || ts.After(latest)) {
+			latest = ts
+			has = true
+		}
+	}
+	if !has {
+		return nil
+	}
+	cp := latest
+	return &cp
+}
+
+func nextAllowedRecurrenceTime(lastUsed time.Time, frequency string, loc *time.Location) (time.Time, error) {
+	if loc == nil {
+		loc = time.UTC
+	}
+	lastLoc := lastUsed.In(loc)
+	switch frequency {
+	case mandate.FrequencyDaily:
+		return lastLoc.AddDate(0, 0, 1), nil
+	case mandate.FrequencyWeekly:
+		return lastLoc.AddDate(0, 0, 7), nil
+	case mandate.FrequencyBiweekly:
+		return lastLoc.AddDate(0, 0, 14), nil
+	case mandate.FrequencyMonthly:
+		return lastLoc.AddDate(0, 1, 0), nil
+	case mandate.FrequencyQuarterly:
+		return lastLoc.AddDate(0, 3, 0), nil
+	case mandate.FrequencyAnnually:
+		return lastLoc.AddDate(1, 0, 0), nil
+	default:
+		return time.Time{}, fmt.Errorf("%w: unsupported recurrence frequency %q", verify.ErrUnresolvedConstraint, frequency)
+	}
 }
 
 func addInt64Checked(a, b int64) (int64, bool) {
