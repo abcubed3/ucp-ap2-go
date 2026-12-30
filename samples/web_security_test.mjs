@@ -28,6 +28,10 @@ function makeElement(id = "") {
       toggle() {},
     },
     addEventListener() {},
+    setAttribute() {},
+    getAttribute() {
+      return null;
+    },
     append() {},
     appendChild() {},
     prepend() {},

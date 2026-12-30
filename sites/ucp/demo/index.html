@@ -41,7 +41,7 @@
             </div>
             <span class="badge" id="budget-badge" role="status" aria-live="polite" aria-atomic="true">$160.00 left</span>
           </div>
-          <div class="meter-track">
+          <div class="meter-track" id="budget-meter" role="progressbar" aria-label="Autonomous budget spent" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="$0.00 of $160.00 spent (0%)">
             <div class="meter-fill" id="budget-fill" style="width: 0%"></div>
           </div>
           <div class="meter-labels">
@@ -95,20 +95,20 @@
 
         <div class="card inspector-card">
           <div class="tabs" role="tablist" aria-label="Deal hunter inspector views">
-            <button type="button" class="tab is-active" data-tab="matrix" role="tab">Price &amp; Savings Matrix</button>
-            <button type="button" class="tab" data-tab="wire" role="tab">Live Wire Feed</button>
-            <button type="button" class="tab" data-tab="orders" role="tab">Orders &amp; Webhooks</button>
+            <button type="button" class="tab is-active" id="tab-btn-matrix" data-tab="matrix" role="tab" aria-selected="true" aria-controls="tab-matrix" tabindex="0">Price &amp; Savings Matrix</button>
+            <button type="button" class="tab" id="tab-btn-wire" data-tab="wire" role="tab" aria-selected="false" aria-controls="tab-wire" tabindex="-1">Live Wire Feed</button>
+            <button type="button" class="tab" id="tab-btn-orders" data-tab="orders" role="tab" aria-selected="false" aria-controls="tab-orders" tabindex="-1">Orders &amp; Webhooks</button>
           </div>
 
-          <div class="tab-panel is-active" id="tab-matrix">
+          <div class="tab-panel is-active" id="tab-matrix" role="tabpanel" aria-labelledby="tab-btn-matrix">
             <div id="matrix-root" class="empty-state">Click <strong>Compare Deals</strong> to query MCP, A2A, and Reverse-Proxy REST concurrently and calculate optimal split-cart savings.</div>
           </div>
 
-          <div class="tab-panel" id="tab-wire">
+          <div class="tab-panel" id="tab-wire" role="tabpanel" aria-labelledby="tab-btn-wire" hidden>
             <div class="timeline" id="timeline"></div>
           </div>
 
-          <div class="tab-panel" id="tab-orders">
+          <div class="tab-panel" id="tab-orders" role="tabpanel" aria-labelledby="tab-btn-orders" hidden>
             <div id="orders-root" class="empty-state">Execute a split checkout to inspect multi-merchant receipts and verified RFC 9421 order webhooks.</div>
           </div>
         </div>

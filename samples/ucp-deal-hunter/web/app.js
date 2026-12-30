@@ -297,12 +297,19 @@
     if (!next) return;
     setTextIfChanged($("llm-chip"), `LLM: ${next.llm_mode || "mock"}`);
     const b = next.budget || {};
+    const limitText = b.limit_text || usd(b.limit_cents);
+    const spentText = b.spent_text || "$0.00";
     $("budget-slider").value = b.limit_cents || 16000;
-    setTextIfChanged($("budget-limit"), b.limit_text || usd(b.limit_cents));
-    setTextIfChanged($("budget-spent"), b.spent_text || "$0.00");
+    setTextIfChanged($("budget-limit"), limitText);
+    setTextIfChanged($("budget-spent"), spentText);
     setTextIfChanged($("budget-badge"), `${b.remaining_text || usd(b.limit_cents)} left`);
-    const pct = b.limit_cents > 0 ? Math.min(100, Math.round((b.spent_cents / b.limit_cents) * 100)) : 0;
+    const pct = b.limit_cents > 0 ? Math.min(100, Math.round(((b.spent_cents || 0) / b.limit_cents) * 100)) : 0;
     $("budget-fill").style.width = `${pct}%`;
+    const meter = $("budget-meter") || document.querySelector(".meter-track");
+    if (meter) {
+      meter.setAttribute("aria-valuenow", String(pct));
+      meter.setAttribute("aria-valuetext", `${spentText} of ${limitText} spent (${pct}%)`);
+    }
     $("toggle-promo").checked = !!b.apply_promo;
     $("toggle-loyalty").checked = !!b.apply_loyalty;
 
@@ -311,11 +318,42 @@
     renderOrders(next.orders, next.webhooks);
   }
 
+  const tabs = [...document.querySelectorAll(".tab")];
+  const tabPanels = [...document.querySelectorAll(".tab-panel")];
+
   function activateTab(name) {
-    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("is-active", b.dataset.tab === name));
-    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("is-active", p.id === `tab-${name}`));
+    tabs.forEach((b) => {
+      const active = b.dataset.tab === name;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-selected", String(active));
+      b.tabIndex = active ? 0 : -1;
+    });
+    tabPanels.forEach((p) => {
+      const active = p.id === `tab-${name}`;
+      p.classList.toggle("is-active", active);
+      p.hidden = !active;
+    });
   }
-  document.querySelectorAll(".tab").forEach((btn) => btn.addEventListener("click", () => activateTab(btn.dataset.tab)));
+
+  tabs.forEach((btn, currentIndex) => {
+    btn.addEventListener("click", () => activateTab(btn.dataset.tab));
+    btn.addEventListener("keydown", (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const nextIndex = event.key === "ArrowRight"
+        ? (currentIndex + 1) % tabs.length
+        : event.key === "ArrowLeft"
+          ? (currentIndex - 1 + tabs.length) % tabs.length
+          : event.key === "Home"
+            ? 0
+            : event.key === "End"
+              ? tabs.length - 1
+              : -1;
+      if (nextIndex < 0) return;
+      event.preventDefault();
+      tabs[nextIndex].focus();
+      activateTab(tabs[nextIndex].dataset.tab);
+    });
+  });
 
   async function sendChat(text) {
     appendChat("user", text);
