@@ -10,7 +10,7 @@
 
 Go SDK for the **Universal Commerce Protocol (UCP)** and **Agent Payments Protocol (AP2)**.
 
-`ucp-ap2-go` lets AI shopping agents discover merchant capabilities, negotiate extensions across UCP spec versions, and authorize purchases with cryptographically bound mandates and signed settlement receipts—whether you are building a **Go merchant server**, a **multi-replica reverse-proxy gateway** in front of non-Go backends, or a **standalone AP2 verifier**.
+`ucp-ap2-go` lets AI shopping agents discover merchant capabilities, negotiate extensions across UCP spec versions, and authorize purchases with cryptographically bound mandates and signed settlement receipts—whether you are building an **autonomous shopping agent**, a **Go merchant server**, a **multi-replica reverse-proxy gateway** in front of non-Go backends, or a **standalone AP2 verifier**.
 
 Continuously verified in CI against the 4-target containerized upstream conformance suite: [`Universal-Commerce-Protocol/conformance`](https://github.com/Universal-Commerce-Protocol/conformance), [`Universal-Commerce-Protocol/ucp`](https://github.com/Universal-Commerce-Protocol/ucp), [`ucp-schema`](https://github.com/Universal-Commerce-Protocol/ucp-schema), and [`google-agentic-commerce/AP2`](https://github.com/google-agentic-commerce/AP2) (`v0.2`).
 
@@ -251,6 +251,16 @@ To evaluate `ucp/transport/proxy` in front of an upstream REST and MCP backend:
 (cd examples && go run ./ucp-agent-checkout -merchant http://127.0.0.1:8081)
 ```
 
+### Local ConnectRPC & gRPC Quickstart
+
+To run a self-contained in-process loopback h2c demo exercising `ucp.abcubed3.dev/connect` across `connect/ucprpc` (ConnectRPC & gRPC streaming), `connect/a2agrpc` (A2A v1.0 gRPC Agent Card discovery), and `connect/backend` (split Catalog + AP2-wrapped Checkout microservices behind an edge REST gateway):
+
+```sh
+(cd examples && GOWORK=off go run ./ucp-connect-quickstart)
+```
+
+See [examples/ucp-connect-quickstart](examples/ucp-connect-quickstart/main.go) and [connect/README.md](connect/README.md) for details.
+
 ### Standalone AP2 Flow (No UCP Required)
 
 To run a self-contained AP2 `v0.2` offline multi-role demo — OpenID4VP `com.emvco.dpc` delegation verification, Shopping Agent `MandateSigner` escalation & `unresolved_constraint` Rejection Receipt handle unlock, redacted `dSD-JWT` chains, Credential Provider token issuance, Merchant Checkout & Merchant Payment Processor receipts, 5-step `VerifyDispute`, and A2A v1 `DataPart` exchange — with zero UCP imports:
@@ -259,12 +269,18 @@ To run a self-contained AP2 `v0.2` offline multi-role demo — OpenID4VP `com.em
 (cd examples && go run ./ap2-autonomous-flow)
 ```
 
+### Interactive Go ADK & In-Browser WASM Demos
+
+To try interactive web studios powered by Google ADK for Go (zero API keys required, with optional live Gemini and in-browser Go WebAssembly builds) — **AP2 Mission Control** and **UCP Deal Hunter** — see [samples/README.md](samples/README.md).
+
 ---
 
 ## Documentation
 
 - **Module Guides (`pkg.go.dev`):** [ap2/README.md](ap2/README.md) · [ucp/README.md](ucp/README.md) · [otel/README.md](otel/README.md) · [connect/README.md](connect/README.md)
+- **Interactive Demos:** [samples/README.md](samples/README.md) — Zero-API-key Go ADK web studios (`ap2-mission-control` and `ucp-deal-hunter`) and in-browser WASM builds
 - **Guides:**
+  - [docs/agent-client-guide.md](docs/agent-client-guide.md) — Building an autonomous UCP + AP2 shopping agent with `ucp/agent` or low-level REST/MCP clients
   - [docs/merchant-server-guide.md](docs/merchant-server-guide.md) — Building a Go merchant server step by step
   - [docs/google-ucp-integration.md](docs/google-ucp-integration.md) — Integrating a merchant with Google UCP using the `ucp` CLI (`ucp/cmd/ucp`) and `ucp/google` SDK
   - [docs/gateway-proxy-guide.md](docs/gateway-proxy-guide.md) — Deploying a UCP + AP2 reverse-proxy gateway in front of non-Go backends

@@ -195,15 +195,21 @@
           <div class="start-copy">
             <span class="section-index">06 / ADD AP2 TO YOUR MODULE</span>
             <h2>One module.<br><span>No dependencies.</span></h2>
-            <p>Pure Go AP2 v0.2. Bring your own transport, payment rail, and durable storage.</p>
+            <p>Pure Go AP2 v0.2 with zero dependencies, or add the optional OpenTelemetry API adapter alongside it.</p>
             <div class="start-links"><a href="https://pkg.go.dev/ap2.abcubed3.dev" target="_blank" rel="noreferrer">Go package docs <span aria-hidden="true">↗</span></a><a href="https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/ap2-roles-guide.md" target="_blank" rel="noreferrer">Role-by-role guide <span aria-hidden="true">↗</span></a></div>
           </div>
           <div class="install-panel">
-            <div class="install-top"><span><i></i> INSTALL AP2</span><span>GO MODULE</span></div>
-            <p>Requires Go 1.27 or later</p>
-            <div class="command-row"><code id="install-command" tabindex="0" role="region" aria-label="Go install command">go get ap2.abcubed3.dev@v0.5.0</code><button class="copy-button" type="button" aria-label="Copy install command" data-copy><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="7" y="7" width="9" height="10" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M12 7V4.5A1.5 1.5 0 0 0 10.5 3h-6A1.5 1.5 0 0 0 3 4.5v8A1.5 1.5 0 0 0 4.5 14H7" stroke="currentColor" stroke-width="1.4"/></svg><span class="copy-label">Copy</span></button><span class="sr-only" id="copy-status" role="status" aria-live="polite"></span></div>
-            <div class="install-meta"><span><i></i> Standard library only</span><span>AP2 v0.2</span></div>
-            <a class="install-source" href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ap2" target="_blank" rel="noreferrer">Inspect the AP2 module <span aria-hidden="true">↗</span></a>
+            <div class="install-tabs" role="tablist" aria-label="Choose a Go module">
+              <button class="install-tab is-active" id="tab-ap2" type="button" role="tab" aria-selected="true" aria-controls="module-panel" tabindex="0" data-module="ap2">AP2</button>
+              <button class="install-tab" id="tab-otel" type="button" role="tab" aria-selected="false" aria-controls="module-panel" tabindex="-1" data-module="otel">OpenTelemetry</button>
+            </div>
+            <div class="install-content" id="module-panel" role="tabpanel" aria-labelledby="tab-ap2" tabindex="0">
+              <div class="install-caption"><span class="terminal-dot"></span> INSTALL THE MODULE</div>
+              <div class="command-row"><code id="install-command" tabindex="0" role="region" aria-label="Go install command">go get ap2.abcubed3.dev@v0.6.0</code><button class="copy-button" type="button" aria-label="Copy install command" data-copy><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="7" y="7" width="9" height="10" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M12 7V4.5A1.5 1.5 0 0 0 10.5 3h-6A1.5 1.5 0 0 0 3 4.5v8A1.5 1.5 0 0 0 4.5 14H7" stroke="currentColor" stroke-width="1.4"/></svg><span class="copy-label">Copy</span></button><span class="sr-only" id="copy-status" role="status" aria-live="polite"></span></div>
+              <p class="module-description" id="module-description">Pure-Go AP2 v0.2 mandates, verification, signed receipts, and A2A envelopes.</p>
+              <div class="install-footer"><span><i class="status-dot"></i> Go 1.27+</span><span id="module-detail">Standard library only · AP2 v0.2</span></div>
+            </div>
+            <div class="install-links"><a href="https://pkg.go.dev/ap2.abcubed3.dev" target="_blank" rel="noreferrer">Package docs <span aria-hidden="true">↗</span></a><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ap2" target="_blank" rel="noreferrer">AP2 source <span aria-hidden="true">↗</span></a></div>
           </div>
         </div>
       </section>

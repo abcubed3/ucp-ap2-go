@@ -247,16 +247,16 @@ func New(cfg Config) (*Processor, error) {
 		store = NewMemorySettlementStore()
 	}
 	return &Processor{
-		issuer:          cfg.Issuer,
-		signer:          cached,
-		keyID:           cfg.KeyID,
-		cpPub:           cfg.CPPublicKey,
-		tokenResolver:   cfg.TokenResolver,
-		settlementStore: store,
-		baseOpts:        cfg.ChainVerifyBase,
-		instRegistry:    cfg.InstrumentRegistry,
-		allowScheduled:  cfg.AllowScheduledSettlement,
-		clock:           clk,
+		issuer:               cfg.Issuer,
+		signer:               cached,
+		keyID:                cfg.KeyID,
+		cpPub:                cfg.CPPublicKey,
+		tokenResolver:        cfg.TokenResolver,
+		settlementStore:      store,
+		baseOpts:             cfg.ChainVerifyBase,
+		instRegistry:         cfg.InstrumentRegistry,
+		allowScheduled:       cfg.AllowScheduledSettlement,
+		clock:                clk,
 		onReceiptIssue:       cfg.OnReceiptIssued,
 		onSettlementStoreErr: cfg.OnSettlementStoreError,
 		observer:             telemetry.Safe(cfg.Observer),
@@ -271,28 +271,29 @@ func (p *Processor) PublicKey() crypto.PublicKey {
 // SettleRequest captures the inputs forwarded from a Merchant (or CP/PSP gateway)
 // to execute AP2 verification and payment settlement.
 type SettleRequest struct {
-	PaymentToken           string
-	PaymentMandateChain    string
-	CheckoutJWT            string
-	ExpectedCheckoutHash   string
-	CheckoutPayload        []byte
-	OpenCheckoutSDHash     string
-	ExpectedAudience       string
-	ExpectedNonce          string
-	MerchantPublicKey      crypto.PublicKey
-	MerchantKeyProvider    vdc.KeyProvider
-	AllowedCheckoutJWTAlgs []string
-	Authorizer             Authorizer
+	PaymentToken            string
+	PaymentMandateChain     string
+	CheckoutJWT             string
+	ExpectedCheckoutHash    string
+	CheckoutPayload         []byte
+	OpenCheckoutSDHash      string
+	ExpectedAudience        string
+	ExpectedNonce           string
+	MerchantPublicKey       crypto.PublicKey
+	MerchantKeyProvider     vdc.KeyProvider
+	AllowedCheckoutJWTAlgs  []string
+	RequireCheckoutMerchant bool
+	Authorizer              Authorizer
 }
 
 // SettleResult contains the signed `PaymentReceipt` (Success or Error), status,
 // verified chain summary (when verification passed), and reference digest.
 type SettleResult struct {
-	Approved        bool
-	PaymentReceipt  string
-	PaymentID       string
-	ClosedReference string
-	TransactionID   string
+	Approved           bool
+	PaymentReceipt     string
+	PaymentID          string
+	ClosedReference    string
+	TransactionID      string
 	ErrorCode          string
 	ErrorDesc          string
 	VerifiedPayment    *verify.VerifiedPaymentChain
@@ -357,7 +358,7 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 	}
 
 	sdAlg := extractChainSDAlg(chainToken)
-	checkoutHash, checkoutCtx, hasTotal, err := p.resolveCheckoutBinding(ctx, req, sdAlg, now)
+	checkoutHash, checkoutCtx, err := p.resolveCheckoutBinding(ctx, req, sdAlg, now)
 	if err != nil {
 		return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), mapVerifyErrCode(err), err.Error(), now, err)
 	}
@@ -392,16 +393,29 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 	}
 
 	if checkoutCtx != nil {
-		if hasTotal && verifiedPay.ClosedMandate.PaymentAmount.Amount != checkoutCtx.TotalAmount {
+		if !checkoutCtx.HasTotal {
+			amtErr := fmt.Errorf("%w: checkout payload missing total entry", verify.ErrPaymentBindingMismatch)
+			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, amtErr.Error(), now, amtErr)
+		}
+		if verifiedPay.ClosedMandate.PaymentAmount.Amount != checkoutCtx.TotalAmount {
 			amtErr := fmt.Errorf("%w: payment_amount %d != checkout total %d", verify.ErrPaymentBindingMismatch, verifiedPay.ClosedMandate.PaymentAmount.Amount, checkoutCtx.TotalAmount)
 			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, amtErr.Error(), now, amtErr)
 		}
-		if checkoutCtx.Currency != "" && verifiedPay.ClosedMandate.PaymentAmount.Currency != checkoutCtx.Currency {
+		if checkoutCtx.Currency == "" {
+			curErr := fmt.Errorf("%w: checkout payload missing currency", verify.ErrPaymentBindingMismatch)
+			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, curErr.Error(), now, curErr)
+		}
+		if verifiedPay.ClosedMandate.PaymentAmount.Currency != checkoutCtx.Currency {
 			curErr := fmt.Errorf("%w: payment currency %q != checkout currency %q", verify.ErrPaymentBindingMismatch, verifiedPay.ClosedMandate.PaymentAmount.Currency, checkoutCtx.Currency)
 			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, curErr.Error(), now, curErr)
 		}
-		if checkoutCtx.Merchant != nil && !verify.MerchantMatches(verifiedPay.ClosedMandate.Payee, *checkoutCtx.Merchant) {
-			payeeErr := fmt.Errorf("%w: payee %q != checkout merchant %q", verify.ErrPaymentBindingMismatch, verifiedPay.ClosedMandate.Payee.Name, checkoutCtx.Merchant.Name)
+		if checkoutCtx.Merchant != nil {
+			if !verify.MerchantMatches(verifiedPay.ClosedMandate.Payee, *checkoutCtx.Merchant) {
+				payeeErr := fmt.Errorf("%w: payee %q != checkout merchant %q", verify.ErrPaymentBindingMismatch, verifiedPay.ClosedMandate.Payee.Name, checkoutCtx.Merchant.Name)
+				return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, payeeErr.Error(), now, payeeErr)
+			}
+		} else if p.baseOpts.RequireCheckoutMerchant || req.RequireCheckoutMerchant {
+			payeeErr := fmt.Errorf("%w: checkout payload missing merchant", verify.ErrPaymentBindingMismatch)
 			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, payeeErr.Error(), now, payeeErr)
 		}
 	}
@@ -570,7 +584,7 @@ func (p *Processor) resolveChainToken(ctx context.Context, req SettleRequest, no
 	return "", "", "", "", fmt.Errorf("%w: PaymentMandateChain or resolvable PaymentToken is required", verify.ErrInvalidMandate)
 }
 
-func (p *Processor) resolveCheckoutBinding(ctx context.Context, req SettleRequest, sdAlg string, now time.Time) (string, *verify.CheckoutContext, bool, error) {
+func (p *Processor) resolveCheckoutBinding(ctx context.Context, req SettleRequest, sdAlg string, now time.Time) (string, *verify.CheckoutContext, error) {
 	if req.CheckoutJWT != "" {
 		merchPub := req.MerchantPublicKey
 		if merchPub == nil {
@@ -583,22 +597,22 @@ func (p *Processor) resolveCheckoutBinding(ctx context.Context, req SettleReques
 		if merchPub == nil && keyProv != nil {
 			hdr, err := vdc.ParseUnverifiedJWSHeader(req.CheckoutJWT)
 			if err != nil {
-				return "", nil, false, fmt.Errorf("%w: %w", verify.ErrSignatureInvalid, err)
+				return "", nil, fmt.Errorf("%w: %w", verify.ErrSignatureInvalid, err)
 			}
 			merchPub, err = keyProv.ResolveKey(ctx, hdr, now)
 			if err != nil {
-				return "", nil, false, fmt.Errorf("%w: %w", verify.ErrSignatureInvalid, err)
+				return "", nil, fmt.Errorf("%w: %w", verify.ErrSignatureInvalid, err)
 			}
 		}
 		if merchPub == nil {
-			return "", nil, false, fmt.Errorf("%w: MerchantPublicKey required to verify checkout_jwt", verify.ErrSignatureInvalid)
+			return "", nil, fmt.Errorf("%w: MerchantPublicKey required to verify checkout_jwt", verify.ErrSignatureInvalid)
 		}
 		if sdAlg == "" {
 			sdAlg = vdc.HashAlgSHA256
 		}
 		chkHash, err := vdc.DigestTokenWithAlg(sdAlg, req.CheckoutJWT)
 		if err != nil {
-			return "", nil, false, fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
+			return "", nil, fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
 		}
 		jwtCfg := p.baseOpts.CheckoutJWTConfig
 		if len(req.AllowedCheckoutJWTAlgs) > 0 {
@@ -606,61 +620,42 @@ func (p *Processor) resolveCheckoutBinding(ctx context.Context, req SettleReques
 		}
 		parsedJWT, err := vdc.VerifyCheckoutJWT(merchPub, req.CheckoutJWT, chkHash, sdAlg, jwtCfg)
 		if err != nil {
-			return "", nil, false, fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
+			return "", nil, fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
 		}
 		if req.ExpectedCheckoutHash != "" && subtle.ConstantTimeCompare([]byte(chkHash), []byte(req.ExpectedCheckoutHash)) != 1 {
-			return "", nil, false, fmt.Errorf("%w: checkout_jwt hash != ExpectedCheckoutHash", verify.ErrCheckoutDigestMismatch)
+			return "", nil, fmt.Errorf("%w: checkout_jwt hash != ExpectedCheckoutHash", verify.ErrCheckoutDigestMismatch)
 		}
 		chkCtx, err := verify.ExtractCheckoutContext(parsedJWT.Payload)
 		if err != nil {
-			return "", nil, false, err
+			return "", nil, err
 		}
-		return chkHash, chkCtx, payloadHasTotal(parsedJWT.Payload), nil
+		return chkHash, chkCtx, nil
 	}
 	if req.ExpectedCheckoutHash != "" {
 		var chkCtx *verify.CheckoutContext
-		hasTotal := false
 		if len(req.CheckoutPayload) > 0 {
 			canon, err := jcs.Canonicalize(req.CheckoutPayload)
 			if err != nil {
-				return "", nil, false, fmt.Errorf("%w: invalid checkout payload: %w", verify.ErrCheckoutDigestMismatch, err)
+				return "", nil, fmt.Errorf("%w: invalid checkout payload: %w", verify.ErrCheckoutDigestMismatch, err)
 			}
 			if sdAlg == "" {
 				sdAlg = vdc.HashAlgSHA256
 			}
 			payloadHash, err := vdc.DigestTokenWithAlg(sdAlg, string(canon))
 			if err != nil {
-				return "", nil, false, fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
+				return "", nil, fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
 			}
 			if subtle.ConstantTimeCompare([]byte(payloadHash), []byte(req.ExpectedCheckoutHash)) != 1 {
-				return "", nil, false, fmt.Errorf("%w: checkout_payload hash != ExpectedCheckoutHash", verify.ErrCheckoutDigestMismatch)
+				return "", nil, fmt.Errorf("%w: checkout_payload hash != ExpectedCheckoutHash", verify.ErrCheckoutDigestMismatch)
 			}
 			chkCtx, err = verify.ExtractCheckoutContext(req.CheckoutPayload)
 			if err != nil {
-				return "", nil, false, err
+				return "", nil, err
 			}
-			hasTotal = payloadHasTotal(req.CheckoutPayload)
 		}
-		return req.ExpectedCheckoutHash, chkCtx, hasTotal, nil
+		return req.ExpectedCheckoutHash, chkCtx, nil
 	}
-	return "", nil, false, verify.ErrMissingCheckoutBinding
-}
-
-func payloadHasTotal(payload []byte) bool {
-	var raw struct {
-		Totals []struct {
-			Type string `json:"type"`
-		} `json:"totals"`
-	}
-	if json.Unmarshal(payload, &raw) != nil {
-		return false
-	}
-	for _, t := range raw.Totals {
-		if t.Type == "total" {
-			return true
-		}
-	}
-	return false
+	return "", nil, verify.ErrMissingCheckoutBinding
 }
 
 func extractChainSDAlg(chainToken string) string {

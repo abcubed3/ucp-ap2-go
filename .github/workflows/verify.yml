@@ -93,17 +93,9 @@ jobs:
           )
 
       - name: Run bounded fuzz targets
-        run: |
-          set -euo pipefail
-          (cd ap2 && go test -run=^$ -fuzz=^FuzzCanonicalize$ -fuzztime=15s ./jcs)
-          (cd ap2 && go test -run=^$ -fuzz=^FuzzParseVDC$ -fuzztime=15s ./vdc)
-          (cd ap2 && go test -run=^$ -fuzz=^FuzzVerifyChain$ -fuzztime=15s ./verify)
-          (cd ucp && go test -run=^$ -fuzz=^FuzzVerifyHTTPSignature$ -fuzztime=15s ./signing)
-          (cd connect && go test -run=^$ -fuzz=^FuzzErrorRoundTrip$ -fuzztime=15s .)
-          (cd connect && go test -run=^$ -fuzz=^FuzzProtoToPart$ -fuzztime=15s ./a2agrpc)
-          (cd connect && go test -run=^$ -fuzz=^FuzzRecoverableAndStreamPage$ -fuzztime=15s ./ucprpc)
+        run: go run ./tools/cmd/repo check fuzz --fuzztime 15s
 
-      - name: Verify docs, GoDoc examples, and standalone examples (GOWORK=off)
+      - name: Verify docs, doc-drift, SECURITY.md versions, GoDoc examples, and standalone examples (GOWORK=off)
         run: |
           set -euo pipefail
           go run ./tools/cmd/repo check standalone --check-docs
@@ -112,8 +104,42 @@ jobs:
       - name: Validate CHANGELOG.md
         run: go run ./tools/cmd/repo check changelog
 
+      - name: Check demo accessibility stylesheet sync
+        run: ./scripts/check-demo-a11y-sync.sh
+
       - name: Verify standalone modules and invariants
         run: go run ./tools/cmd/repo check standalone
 
       - name: Check gorelease API compatibility
         run: go run ./tools/cmd/repo check gorelease
+
+  verify-samples-and-wasm:
+    name: Samples Race Tests, Lint, and Site WASM Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.work
+          cache-dependency-path: |
+            go.work.sum
+            samples/go.sum
+
+      - name: Install pinned golangci-lint v2
+        run: |
+          set -euo pipefail
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+
+      - name: Run samples race tests and lint (GOWORK=off)
+        run: |
+          set -euo pipefail
+          (cd samples && GOWORK=off go test -race ./... && GOWORK=off golangci-lint run -c ../.golangci.yml ./...)
+
+      - name: Build in-browser Go WASM demos
+        run: |
+          set -euo pipefail
+          ./scripts/build-sites-wasm.sh
+

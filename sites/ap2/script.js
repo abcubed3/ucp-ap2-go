@@ -1,4 +1,29 @@
+const moduleOptions = {
+  ap2: {
+    command: "go get ap2.abcubed3.dev@v0.6.0",
+    description: "Pure-Go AP2 v0.2 mandates, verification, signed receipts, and A2A envelopes.",
+    detail: "Standard library only · AP2 v0.2",
+    packageURL: "https://pkg.go.dev/ap2.abcubed3.dev",
+    sourceURL: "https://github.com/abcubed3/ucp-ap2-go/tree/main/ap2",
+    sourceLabel: "AP2 source",
+  },
+  otel: {
+    command: "go get ap2.abcubed3.dev/otel@v0.6.0",
+    description: "Optional OpenTelemetry API adapter for AP2 verification spans, role operations, and metrics.",
+    detail: "Lockstep with AP2 · API packages only",
+    packageURL: "https://pkg.go.dev/ap2.abcubed3.dev/otel",
+    sourceURL: "https://github.com/abcubed3/ucp-ap2-go/tree/main/otel/ap2",
+    sourceLabel: "OpenTelemetry source",
+  },
+};
+
+const tabs = [...document.querySelectorAll(".install-tab")];
 const command = document.querySelector("#install-command");
+const description = document.querySelector("#module-description");
+const detail = document.querySelector("#module-detail");
+const installLinks = document.querySelectorAll(".install-links a");
+const docsLink = installLinks[0];
+const sourceLink = installLinks[1];
 const copyButton = document.querySelector("[data-copy]");
 const copyStatus = document.querySelector("#copy-status");
 let copyTimeout;
@@ -9,6 +34,48 @@ function announceCopy(message) {
   setTimeout(() => {
     copyStatus.textContent = message;
   }, 10);
+}
+
+for (const tab of tabs) {
+  tab.addEventListener("click", () => {
+    const option = moduleOptions[tab.dataset.module];
+    if (!option) return;
+    for (const candidate of tabs) {
+      const active = candidate === tab;
+      candidate.classList.toggle("is-active", active);
+      candidate.setAttribute("aria-selected", String(active));
+      candidate.tabIndex = active ? 0 : -1;
+    }
+    command.textContent = option.command;
+    if (description) description.textContent = option.description;
+    if (detail) detail.textContent = option.detail;
+    if (docsLink) docsLink.href = option.packageURL;
+    if (sourceLink) {
+      sourceLink.href = option.sourceURL;
+      sourceLink.innerHTML = `${option.sourceLabel} <span aria-hidden="true">↗</span>`;
+    }
+    const panel = document.querySelector("#module-panel");
+    if (panel) panel.setAttribute("aria-labelledby", tab.id);
+    copyButton.querySelector(".copy-label").textContent = "Copy";
+    copyButton.setAttribute("aria-label", "Copy install command");
+  });
+
+  tab.addEventListener("keydown", (event) => {
+    const currentIndex = tabs.indexOf(tab);
+    const nextIndex = event.key === "ArrowRight"
+      ? (currentIndex + 1) % tabs.length
+      : event.key === "ArrowLeft"
+        ? (currentIndex - 1 + tabs.length) % tabs.length
+        : event.key === "Home"
+          ? 0
+          : event.key === "End"
+            ? tabs.length - 1
+            : -1;
+    if (nextIndex < 0) return;
+    event.preventDefault();
+    tabs[nextIndex].focus();
+    tabs[nextIndex].click();
+  });
 }
 
 copyButton.addEventListener("click", async () => {

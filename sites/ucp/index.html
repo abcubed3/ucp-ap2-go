@@ -201,17 +201,18 @@
           <div class="start-copy">
             <span class="section-index">06 / ADD UCP TO YOUR MODULE</span>
             <h2>Start with the protocol.<br><span>Add observability when ready.</span></h2>
-            <p>Install the UCP module on its own, or add the separate OpenTelemetry adapters alongside it.</p>
+            <p>Install the UCP module on its own, or add the separate OpenTelemetry and ConnectRPC/gRPC modules alongside it.</p>
             <div class="start-links"><a href="https://pkg.go.dev/ucp.abcubed3.dev" target="_blank" rel="noreferrer">UCP package docs <span aria-hidden="true">↗</span></a><a href="https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/google-ucp-integration.md" target="_blank" rel="noreferrer">Google UCP guide <span aria-hidden="true">↗</span></a></div>
           </div>
           <div class="install-panel">
             <div class="install-tabs" role="tablist" aria-label="Choose a Go module">
               <button class="install-tab is-active" id="tab-ucp" type="button" role="tab" aria-selected="true" aria-controls="module-panel" tabindex="0" data-module="ucp">UCP</button>
               <button class="install-tab" id="tab-otel" type="button" role="tab" aria-selected="false" aria-controls="module-panel" tabindex="-1" data-module="otel">OpenTelemetry</button>
+              <button class="install-tab" id="tab-connect" type="button" role="tab" aria-selected="false" aria-controls="module-panel" tabindex="-1" data-module="connect">Connect</button>
             </div>
             <div class="install-content" id="module-panel" role="tabpanel" aria-labelledby="tab-ucp" tabindex="0">
               <div class="install-caption"><span class="terminal-dot"></span> INSTALL THE MODULE</div>
-              <div class="command-row"><code id="install-command" tabindex="0" role="region" aria-label="Go install command">go get ucp.abcubed3.dev@v0.5.0</code><button class="copy-button" type="button" aria-label="Copy install command" data-copy><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="7" y="7" width="9" height="10" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M12 7V4.5A1.5 1.5 0 0 0 10.5 3h-6A1.5 1.5 0 0 0 3 4.5v8A1.5 1.5 0 0 0 4.5 14H7" stroke="currentColor" stroke-width="1.4"/></svg><span class="copy-label">Copy</span></button><span class="sr-only" id="copy-status" role="status" aria-live="polite"></span></div>
+              <div class="command-row"><code id="install-command" tabindex="0" role="region" aria-label="Go install command">go get ucp.abcubed3.dev@v0.6.0</code><button class="copy-button" type="button" aria-label="Copy install command" data-copy><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="7" y="7" width="9" height="10" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M12 7V4.5A1.5 1.5 0 0 0 10.5 3h-6A1.5 1.5 0 0 0 3 4.5v8A1.5 1.5 0 0 0 4.5 14H7" stroke="currentColor" stroke-width="1.4"/></svg><span class="copy-label">Copy</span></button><span class="sr-only" id="copy-status" role="status" aria-live="polite"></span></div>
               <p class="module-description" id="module-description">UCP discovery, typed schemas, merchant services, and protocol transports.</p>
               <div class="install-footer"><span><i class="status-dot"></i> Go 1.27+</span><span id="module-detail">UCP 2026-08-25 · REST, MCP, A2A</span></div>
             </div>

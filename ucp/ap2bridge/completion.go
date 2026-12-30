@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"ap2.abcubed3.dev/jcs"
+	"ap2.abcubed3.dev/mandate"
 	"ap2.abcubed3.dev/provider"
 	"ap2.abcubed3.dev/vdc"
 	"ap2.abcubed3.dev/verify"
@@ -259,6 +260,7 @@ func verifyEmbeddedCheckoutBinding(
 	vOpts verify.ChainVerifyOptions,
 	chkChain *verify.VerifiedCheckoutChain,
 	canonSessionPayload []byte,
+	effectiveCommitment *mandate.Amount,
 ) (json.RawMessage, error) {
 	embeddedVal, hasEmbedded := extractEmbeddedCheckoutClaim(chkChain)
 	if !hasEmbedded {
@@ -335,7 +337,7 @@ func verifyEmbeddedCheckoutBinding(
 		}
 	}
 
-	if err := verifyEmbeddedCheckoutTerms(embeddedRaw, in); err != nil {
+	if err := verifyEmbeddedCheckoutTerms(embeddedRaw, in, effectiveCommitment); err != nil {
 		return nil, err
 	}
 	return embeddedRaw, nil
@@ -379,7 +381,7 @@ func extractEmbeddedCheckoutClaim(chkChain *verify.VerifiedCheckoutChain) (any, 
 	return nil, false
 }
 
-func verifyEmbeddedCheckoutTerms(embeddedRaw []byte, in CompletionInput) error {
+func verifyEmbeddedCheckoutTerms(embeddedRaw []byte, in CompletionInput, effectiveCommitment *mandate.Amount) error {
 	embCtx, err := verify.ExtractCheckoutContext(embeddedRaw)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrMandateScopeMismatch, err)
@@ -392,21 +394,24 @@ func verifyEmbeddedCheckoutTerms(embeddedRaw []byte, in CompletionInput) error {
 		if in.Checkout.Currency != "" && embCtx.Currency != in.Checkout.Currency {
 			return fmt.Errorf("%w: embedded currency %q != %q", ErrMandateScopeMismatch, embCtx.Currency, in.Checkout.Currency)
 		}
-		if wantTotal, ok := findTotalEntry(in.Checkout.Totals); ok && embCtx.TotalAmount != wantTotal {
+		if wantTotal, ok := findTotalEntry(in.Checkout.Totals); ok && (!embCtx.HasTotal || embCtx.TotalAmount != wantTotal) {
 			return fmt.Errorf("%w: embedded total %d != %d", ErrMandateScopeMismatch, embCtx.TotalAmount, wantTotal)
 		}
 	}
 
-	expectedCommitment := in.ExpectedCommitmentTotal
+	expectedCommitment := effectiveCommitment
+	if expectedCommitment == nil {
+		expectedCommitment = in.ExpectedCommitmentTotal
+	}
 	if expectedCommitment == nil {
 		expectedCommitment = in.ExpectedTotal
 	}
 	if expectedCommitment != nil {
-		if embCtx.Currency != "" && embCtx.Currency != expectedCommitment.Currency {
+		if embCtx.Currency == "" || embCtx.Currency != expectedCommitment.Currency {
 			return fmt.Errorf("%w: embedded currency %q != expected %q", ErrMandateScopeMismatch, embCtx.Currency, expectedCommitment.Currency)
 		}
-		if in.ExpectedCommitmentTotal != nil && embCtx.TotalAmount != in.ExpectedCommitmentTotal.Amount {
-			return fmt.Errorf("%w: embedded total %d != expected %d", ErrMandateScopeMismatch, embCtx.TotalAmount, in.ExpectedCommitmentTotal.Amount)
+		if !embCtx.HasTotal || embCtx.TotalAmount != expectedCommitment.Amount {
+			return fmt.Errorf("%w: embedded total %d != expected %d", ErrMandateScopeMismatch, embCtx.TotalAmount, expectedCommitment.Amount)
 		}
 	}
 

@@ -1,0 +1,106 @@
+/* Shared WCAG 2.2 Level AA keyboard focus & scroll-clearance baseline for interactive demos.
+ * Single source of truth: samples/shared/demo-a11y.css
+ * Synced via scripts/build-sites-wasm.sh into:
+ *   - samples/ap2-mission-control/web/demo-a11y.css
+ *   - samples/ucp-deal-hunter/web/demo-a11y.css
+ *   - sites/ap2/demo/demo-a11y.css
+ *   - sites/ucp/demo/demo-a11y.css
+ *
+ * Consumers set palette tokens in :root:
+ *   --focus-ring-light, --focus-ring-dark, --skip-bg, --skip-ink
+ * and mark dark surfaces with data-surface="dark".
+ */
+
+/* WCAG 2.2 SC 2.4.11 (Technique C43): keep focused controls clear of sticky .topbar */
+html {
+  scroll-padding-top: 72px;
+}
+
+@media (max-width: 1024px) {
+  html {
+    scroll-padding-top: 132px;
+  }
+}
+
+html.is-embed,
+html:has(body.is-embed) {
+  scroll-padding-top: 0;
+}
+
+/* WCAG 2.2 SC 2.4.1 (Techniques C45 / C15): visually hidden until keyboard focus */
+.sr-only,
+.skip-link:not(:focus) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link:focus {
+  position: fixed;
+  z-index: 30;
+  top: 12px;
+  left: 12px;
+  padding: 10px 14px;
+  border-radius: 4px;
+  background: var(--skip-bg, #c7f36b);
+  color: var(--skip-ink, #192624);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-decoration: none;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 28%);
+  outline: 2px solid var(--skip-ink, #192624);
+  outline-offset: 2px;
+}
+
+/* WCAG 2.2 SC 2.4.7 (Technique C40): high-contrast 2px focus-visible rings on light surfaces */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+[tabindex]:not([tabindex="-1"]):focus-visible {
+  outline: 2px solid var(--focus-ring-light, #456a55);
+  outline-offset: 2px;
+}
+
+/* High-contrast focus rings on dark surfaces */
+[data-surface="dark"] a:focus-visible,
+[data-surface="dark"] button:focus-visible,
+[data-surface="dark"] input:focus-visible,
+[data-surface="dark"] select:focus-visible,
+[data-surface="dark"] textarea:focus-visible,
+[data-surface="dark"] summary:focus-visible,
+[data-surface="dark"] [tabindex]:not([tabindex="-1"]):focus-visible,
+[data-surface="dark"]:focus-visible,
+.topbar a:focus-visible,
+.topbar button:focus-visible,
+.topbar input:focus-visible,
+.topbar select:focus-visible,
+.topbar textarea:focus-visible,
+.topbar [tabindex]:not([tabindex="-1"]):focus-visible,
+.topology-card a:focus-visible,
+.topology-card button:focus-visible,
+.topology-card input:focus-visible,
+.topology-card [tabindex]:not([tabindex="-1"]):focus-visible,
+.merchants-card a:focus-visible,
+.merchants-card button:focus-visible,
+.merchants-card input:focus-visible,
+.merchants-card [tabindex]:not([tabindex="-1"]):focus-visible,
+.msg-user a:focus-visible,
+.msg-user button:focus-visible,
+.msg-user [tabindex]:not([tabindex="-1"]):focus-visible {
+  outline-color: var(--focus-ring-dark, #c7f36b);
+}
+
+/* Keep programmatic/skip-link focus on <main id="main" tabindex="-1"> unobtrusive */
+main[tabindex="-1"]:focus:not(:focus-visible) {
+  outline: none;
+}

@@ -29,7 +29,7 @@ The repository uses a single **Go `1.27+`** `go.work` workspace at the repo root
 ## 2. Package Map
 
 - **`ap2/`**: Root (`SpecVersion = "v0.2"`), `spec` (embedded official AP2 v0.2 JSON Schemas + SHA-256 `lock.json` verification), `jcs` (RFC 8785 canonicalization, UTF-16 sorting, duplicate-key rejection, `CanonicalizeExcluding`, `DigestSHA256Base64URLExcluding`), `mandate` (`Open*V2`/`CheckoutMandate`/`PaymentMandate` + v0.1 compatibility structs, `int64` minor-unit `Amount`/`Money`, fluent `New*Builder()`), `vdc` (JWK, JWS & detached JWS, RFC 9901 SD-JWT / `dSD-JWT` chains + `kb+jwt`, `Issue*Mandate`, `DelegateMandate`, `SignCheckoutJWT`, `NewCachedPublicKeySigner`), `verify` (stateless `VerifyDirectContext` / `VerifyAutonomousContext`, `VerifyDispute` 5-step auditor), `receipt` (signed Success & Rejection `CheckoutReceipt` / `PaymentReceipt`), `delegation` (OpenID4VP `com.emvco.dpc` transaction-data verifier & Agent↔Provider delegations), `agent` (`MandateSigner`, escalation & anti-double-spend `MandateStore` leases + `NewMemoryMandateStoreWithOptions` + Rejection Receipt unlock), `provider` (`CredentialProvider`, `PaymentTokenStore` with `NewMemoryPaymentTokenStoreWithOptions` + optional `RecurrencePaymentTokenStore`/`CommitAtPaymentTokenStore`/`ContextReferenceStore`, payment credentials + receipt binding), `processor` (MPP `Processor` verify & settle + pluggable `SettlementStore` replay guard + `NewMemorySettlementStoreWithOptions` + `OnSettlementStoreError`/`SettleResult.SettlementStoreErr`), `ap2check` (reusable contract test suites for `MandateStore`, `PaymentTokenStore`, and `SettlementStore`), `a2a` (A2A v1 `DataPart` mandate/receipt/action envelopes), `telemetry` (`Observer`, `SpanObserver`, `RoleObserver`, `StartRoleOp`, `SlogObserver`, `MultiObserver`).
-- **`ucp/`**: Root (`SpecVersion = "2026-08-25"`), `spec` (embedded `//go:embed` Draft 2020-12 snapshots, SHA-256 lockfile verification, `Registry`), `schema` (generated canonical structs `*_gen.go`, lossless `Extensions`, `ParseTopLevelEnvelope`, `SpliceTopLevelFields`, `VersionCodec`/`CodecRegistry`), `schema/legacy` (`2026-04-08` and `2026-01-11` down-level `VersionCodec` / `RawVersionCodec` adapters), `discovery` (SSRF-hardened `/.well-known/ucp` `Fetcher`, ETag/TTL LRU cache, singleflight, semaphore, negative-cache ring, `VerifyAuthority`, `ScrubURLForTelemetry`), `negotiate` (`IntersectMultiContext` keyed by `CapabilityKey{Name, Version}`, cycle-checked `extends` DAG, AP2 session lock errors), `payment` (completion instrument extraction, payment terms & split validation, auth action discovery, Luhn raw-PAN guard), `signing` (RFC 8941 `UCP-Agent`, RFC 9421 `ecdsa-p256-sha256` request & response signing `SignResponse`/`NewResponseSigningMiddleware`, RFC 9530 `Content-Digest`, mTLS, `ValidateP256Signer`), `transport` (raw-JSON `EnvelopeEngine`, `ServiceWrapper`, capability-split `Handlers`, `AskService`, `OrderService`, `CheckoutWireFinalizer`, `BuildMerchantProfile`, `CheckoutSessionStore`, `IdempotencyStore`, `SanitizeMessage`), `transport/rest`, `transport/mcp` (official `go-sdk` Streamable HTTP + `SessionStore` stateless mode), `transport/a2a` (A2A v1.0 JSON-RPC 2.0 server/client, Agent Cards, `a2a.ucp.*` / AP2 `DataPart` marshaling), `transport/embedded` (Embedded Action Protocol JSON-RPC 2.0 `ActionHostSession` + `ReconcileActionOutcome`), `transport/proxy` (HTTP/MCP/SSE reverse proxy), `identity` (OAuth 2.0 identity linking: RFC 8414 metadata, PKCE S256, `private_key_jwt`, revocation, DCR, Accelerated IdP Chaining), `permalink` (deterministic browser intent permalink URL builder, parser, and GET redirect handler), `catalogfeed` (bulk catalog feed discovery, SSRF-hardened streaming fetcher, SHA-256 verification, gzipped JSONL codecs), `ap2bridge` (`WrapCheckoutService`, `WrapEnvelopeHandler`, `SignCheckout[Raw]`, `VerifyCompletion`, `AttachReceipts[Raw]`, `RedemptionStore`), `webhooks` (RFC 9421 `Sender` & `NewReceiverHandler` + `DeduplicationStore`), `google` (Google UCP merchant integration SDK), `cmd/ucp` (Google UCP merchant CLI), `telemetry` (`Hook`, `SpanHook`, `PropagationHook`, `EventHook`, `PaymentActionHook`), `ucpcheck` (in-memory reference merchant & conformance suite), `internal/cmd/ucpgen`, `internal/schematest`.
+- **`ucp/`**: Root (`SpecVersion = "2026-08-25"`), `agent` (high-level autonomous shopping agent `Client` and `MerchantSession` encapsulating discovery, negotiation, REST/MCP clients, `ap2.merchant_authorization`, Open-to-Closed mandate binding, and receipt verification), `spec` (embedded `//go:embed` Draft 2020-12 snapshots, SHA-256 lockfile verification, `Registry`), `schema` (generated canonical structs `*_gen.go`, lossless `Extensions`, `ParseTopLevelEnvelope`, `SpliceTopLevelFields`, `VersionCodec`/`CodecRegistry`), `schema/legacy` (`2026-04-08` and `2026-01-11` down-level `VersionCodec` / `RawVersionCodec` adapters), `discovery` (SSRF-hardened `/.well-known/ucp` `Fetcher`, ETag/TTL LRU cache, singleflight, semaphore, negative-cache ring, `VerifyAuthority`, `ScrubURLForTelemetry`), `negotiate` (`IntersectMultiContext` keyed by `CapabilityKey{Name, Version}`, cycle-checked `extends` DAG, AP2 session lock errors), `payment` (completion instrument extraction, payment terms & split validation, auth action discovery, Luhn raw-PAN guard), `signing` (RFC 8941 `UCP-Agent`, RFC 9421 `ecdsa-p256-sha256` request & response signing `SignResponse`/`NewResponseSigningMiddleware`, RFC 9530 `Content-Digest`, mTLS, `ValidateP256Signer`), `transport` (raw-JSON `EnvelopeEngine`, `ServiceWrapper`, capability-split `Handlers`, `AskService`, `OrderService`, `CheckoutWireFinalizer`, `BuildMerchantProfile`, `CheckoutSessionStore`, `IdempotencyStore`, `SanitizeMessage`), `transport/rest`, `transport/mcp` (official `go-sdk` Streamable HTTP + `SessionStore` stateless mode), `transport/a2a` (A2A v1.0 JSON-RPC 2.0 server/client, Agent Cards, `a2a.ucp.*` / AP2 `DataPart` marshaling), `transport/embedded` (Embedded Action Protocol JSON-RPC 2.0 `ActionHostSession` + `ReconcileActionOutcome`), `transport/proxy` (HTTP/MCP/SSE reverse proxy), `identity` (OAuth 2.0 identity linking: RFC 8414 metadata, PKCE S256, `private_key_jwt`, revocation, DCR, Accelerated IdP Chaining), `permalink` (deterministic browser intent permalink URL builder, parser, and GET redirect handler), `catalogfeed` (bulk catalog feed discovery, SSRF-hardened streaming fetcher, SHA-256 verification, gzipped JSONL codecs), `ap2bridge` (`WrapCheckoutService`, `WrapEnvelopeHandler`, `SignCheckout[Raw]`, `VerifyCompletion`, `AttachReceipts[Raw]`, `RedemptionStore`), `webhooks` (RFC 9421 `Sender` & `NewReceiverHandler` + `DeduplicationStore`), `google` (Google UCP merchant integration SDK), `cmd/ucp` (Google UCP merchant CLI), `telemetry` (`Hook`, `SpanHook`, `PropagationHook`, `EventHook`, `PaymentActionHook`), `ucpcheck` (in-memory reference merchant & conformance suite), `internal/cmd/ucpgen`, `internal/schematest`.
 - **`otel/ap2/`**: `ap2.abcubed3.dev/otel` (`package ap2otel`: `NewObserver` implementing `SpanObserver` + `RoleObserver`; standalone AP2 + OpenTelemetry APIs only).
 - **`otel/ucp/`**: `ucp.abcubed3.dev/otel` (`package ucpotel`: `NewHook` implementing `Hook` + `PaymentActionHook`; W3C Trace Context propagation + URL hygiene).
 - **`connect/`**: Root (protocol modes, HTTP/2 & h2c helpers, error mapping, RFC 9421 middleware), `a2agrpc` (A2A v1.0 gRPC/ConnectRPC binding with lossless `DataPart.RawJson` + Struct interop), `ucprpc` (custom 23-method `ucp.rpc.v1.UCPService` binding over `EnvelopeEngine`), `backend` (internal microservice server, raw `EnvelopeHandler`, capability-split `NewHandlers`), `gen/a2av1`, `gen/ucprpcv1`.
@@ -71,7 +71,7 @@ The repository uses a single **Go `1.27+`** `go.work` workspace at the repo root
   - **AP2 Mandates, `merchant_authorization`, & Receipts (JWS / SD-JWT)**: **ECDSA P-256 (`ES256`)** or **Ed25519 (`EdDSA`)**. Wrap signers with `vdc.NewCachedPublicKeySigner` to avoid per-signature KMS `GetPublicKey` RPCs.
 - **Fail-closed JOSE & Verification**: Reject `alg: "none"`, unsupported `crit`, duplicate JSON keys, missing `kb+jwt`, non-`sig` JWK `use`, ambiguous empty `kid`, and missing checkout binding (`verify.ErrMissingCheckoutBinding` unless `AllowMissingCheckoutPayload` is explicitly set).
 - **SSRF & URL Hygiene**: Outbound URLs require `https://`, reject `userinfo` and redirects (`http.ErrUseLastResponse`), and enforce `SSRFDialControl` (blocking loopback, RFC 1918, link-local, ULA, CGNAT, NAT64, Teredo, 6to4) even when callers pass a custom `*http.Client`.
-  - `WithAllowPrivateNetworks(true)` is **test-harness only** (`ucpcheck`).
+  - `WithAllowPrivateNetworks(true)` is **test-harness only** (`ucpcheck`) for caller-influenced URLs (`UCP-Agent` discovery, webhooks, and general `ucp/discovery` fetchers); `proxy.WithAllowPrivateNetworks(true)` is allowed in production for operator-configured static private upstreams while `UCP-Agent` discovery stays fail-closed under `SSRFDialControl` (see `SECURITY.md`).
   - `WithAllowInsecureLoopback(true)` is **local dev / trusted loopback sidecar only**.
 - **PII & Money**:
   - `schema.RecoverableError.Error()` must never include buyer PII; sanitize messages via `transport.SanitizeMessage` / `SanitizeRecoverableError` (strips emails, phones, URL `userinfo`, Luhn-validated PANs).
@@ -97,27 +97,37 @@ Use Go `1.27` standard library idioms (`t.Context()`, `testing/synctest` for det
 
 ### Standard Verification Gates (run before commits / PRs)
 ```sh
-# 1. Codegen drift + standalone isolation + race tests (combined Task target)
+# 1. Full local pre-release gate (ucp/schema + connect/gen codegen, standalone isolation,
+#    workspace race tests, conformance & samples GOWORK=off checks, dynamic fuzz discovery)
 task release:verify
 
 # Or individually:
 (cd ucp && GOWORK=off go generate ./schema/... && test -z "$(jj --no-pager diff --summary -- schema)")
+(cd connect && GOWORK=off go generate ./gen/... && test -z "$(jj --no-pager diff --summary -- gen)")
 go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...
 go run ./tools/cmd/repo check standalone
+go run ./tools/cmd/repo check standalone --check-docs
+go run ./tools/cmd/repo check changelog
+go run ./tools/cmd/repo check gorelease
 
 # 2. Per-module lint (.golangci.yml v2: standard + errorlint, gocritic, revive, gosec) & vuln scan
 ROOT="$PWD"
 for mod in ./ap2 ./ucp ./otel/ap2 ./otel/ucp ./connect ./examples ./tools; do
   (cd "$ROOT/$mod" && golangci-lint run -c "$ROOT/.golangci.yml" ./... && govulncheck ./...)
 done
+(cd "$ROOT/conformance" && GOWORK=off golangci-lint run -c "$ROOT/.golangci.yml" ./... && GOWORK=off govulncheck ./...)
+task check:samples
 ```
 
+Active `Taskfile.yml` verification gates: `task check:standalone`, `task check:docs`, `task check:changelog`, `task check:gorelease`, `task check:ucp-schema`, `task check:drift`, `task check:conformance`, `task check:samples`, and `task check:fuzz`.
+
 ### Fuzz Testing (must target ONE package per invocation)
+Run all 8 workspace fuzz targets (`FuzzCanonicalize`, `FuzzParseVDC`, `FuzzVerifyChain`, `FuzzVerifyHTTPSignature`, `FuzzVerifyHTTPResponseSignature`, `FuzzErrorRoundTrip`, `FuzzProtoToPart`, `FuzzRecoverableAndStreamPage`) dynamically via `tools/cmd/repo`:
+
 ```sh
-(cd ap2 && GOWORK=off go test -run=^$ -fuzz=^FuzzCanonicalize$ -fuzztime=15s ./jcs)
-(cd ap2 && GOWORK=off go test -run=^$ -fuzz=^FuzzParseVDC$ -fuzztime=15s ./vdc)
-(cd ap2 && GOWORK=off go test -run=^$ -fuzz=^FuzzVerifyChain$ -fuzztime=15s ./verify)
-(cd ucp && GOWORK=off go test -run=^$ -fuzz=^FuzzVerifyHTTPSignature$ -fuzztime=15s ./signing)
+task check:fuzz
+# or directly (defaults to --fuzztime 15s; pass --list to inspect discovered targets):
+go run ./tools/cmd/repo check fuzz --fuzztime 15s
 ```
 
 ### Benchmarks (`ap2`)
@@ -125,9 +135,10 @@ done
 (cd ap2 && GOWORK=off go test -run=^$ -bench=. -benchmem ./...)
 ```
 
-### Conformance & Live Integration Tests
+### Conformance, Schema Linting & Live Integration Tests
 - **Offline golden vectors** run automatically during `go test` (`ap2/conformance_vectors_test.go`, `ucp/conformance_vectors_test.go`).
-- **Upstream bidirectional Docker conformance**: `task check:conformance` (or `cd conformance && GOWORK=off go test -v -count=1 -timeout=20m ./...`, powered by `testcontainers-go`; set `SKIP_DOCKER_CONFORMANCE=1` locally only when Docker is intentionally unavailable; CI leaves it unset).
+- **UCP schema linting & golden vector validation**: `task check:ucp-schema` (or `go run ./tools/cmd/repo check ucp-schema`) lints both `ucp/spec/2026-08-25/schemas` and `ucp/spec/draft/schemas` with pinned `ucp-schema` (set `INSTALL_UCP_SCHEMA=1` to install via `cargo`, or `SKIP_UCP_SCHEMA=1` locally for pure-Go checks only).
+- **Upstream 6-target bidirectional Docker conformance**: `task check:conformance` (or `cd conformance && GOWORK=off go test -v -count=1 -timeout=20m ./...`, powered by `testcontainers-go`; set `SKIP_DOCKER_CONFORMANCE=1` locally only when Docker is intentionally unavailable; CI leaves it unset).
 - **Upstream drift check**: `task check:drift` (or `go run ./tools/cmd/repo check drift`) inspects all six targets in `conformance/upstream-lock.json` against upstream GitHub releases and branches (supports `--format json`, `--json-out`, `--markdown-out`, `--fail-on-drift`, and `GITHUB_TOKEN` to avoid unauthenticated API rate limits).
 - **Live integration tests** (`ucp/ucpcheck/live_integration_test.go`) are gated by `//go:build integration` and env vars (`UCP_SMOKE_URL`, `UCP_LIVE_PROXY_UPSTREAM`, `UCP_LIVE_ALLOW_LOOPBACK`).
 

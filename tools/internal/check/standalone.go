@@ -33,7 +33,11 @@ var (
 	reOtelSDKImp       = regexp.MustCompile(`^go\.opentelemetry\.io/otel/sdk(/|$)`)
 	reAP2TagAt         = regexp.MustCompile(`ap2\.abcubed3\.dev(/otel)?@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?`)
 	reUCPTagAt         = regexp.MustCompile(`ucp\.abcubed3\.dev(/(otel|connect))?@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?`)
+	reMCPSDKSpace      = regexp.MustCompile(`github\.com/modelcontextprotocol/go-sdk v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?`)
+	reConnectRPCSpace  = regexp.MustCompile(`connectrpc\.com/connect v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?`)
+	reProtobufSpace    = regexp.MustCompile(`google\.golang\.org/protobuf v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?`)
 	reGoSumFilter      = regexp.MustCompile(`^(ap2\.abcubed3\.dev(/otel)? |ucp\.abcubed3\.dev(/(otel|connect))? |github\.com/abcubed3/ucp-ap2-go/)`)
+	reMinorSeriesToken = regexp.MustCompile("`v[0-9]+\\.[0-9]+\\.x`")
 )
 
 // StandaloneOptions configures RunStandalone.
@@ -182,6 +186,18 @@ func RunStandalone(ctx context.Context, root string, opts StandaloneOptions) err
 		return err
 	}
 
+	for _, mod := range []string{"conformance", "samples"} {
+		modDir := filepath.Join(root, mod)
+		if _, err := os.Stat(filepath.Join(modDir, "go.mod")); os.IsNotExist(err) {
+			continue
+		}
+		fmt.Printf("=== Verifying standalone %s manifest (GOWORK=off) ===\n", mod)
+		env := repoctx.MergeEnv(map[string]string{"GOWORK": "off"})
+		if err := repoctx.Run(ctx, modDir, env, goBin, "list", "-test", "-mod=readonly", "./..."); err != nil {
+			return fmt.Errorf("standalone %s manifest check failed (run GOWORK=off go mod tidy in %s): %w", mod, mod, err)
+		}
+	}
+
 	fmt.Println("=== All standalone module checks passed ===")
 	return nil
 }
@@ -324,9 +340,11 @@ func resolveFamilyVersions(ctx context.Context, root string, v *repoctx.VCS, tar
 }
 
 func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ver string) error {
-	fmt.Printf("=== Checking README and examples/go.mod version alignment (target=%s, version=%s, ap2=%s, ucp=%s) ===\n", target, ver, ap2Ver, ucpVer)
+	fmt.Printf("=== Checking README, consumer module, site, and SECURITY.md version alignment (target=%s, version=%s, ap2=%s, ucp=%s) ===\n", target, ver, ap2Ver, ucpVer)
 	ap2NoV := strings.TrimPrefix(ap2Ver, "v")
 	ucpNoV := strings.TrimPrefix(ucpVer, "v")
+	ap2Series := "v" + repoctx.SemverMajorMinor(ap2Ver) + ".x"
+	ucpSeries := "v" + repoctx.SemverMajorMinor(ucpVer) + ".x"
 	var errs []string
 
 	checkContains := func(rel, expected, expVer string) {
@@ -336,11 +354,47 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		}
 	}
 
-	checkExampleReq := func(pkg, expVer string) {
-		got, err := repoctx.ReadGoModRequire(filepath.Join(root, "examples", "go.mod"), pkg)
+	checkConsumerReq := func(modDir, pkg, expVer string) {
+		got, err := repoctx.ReadGoModRequire(filepath.Join(root, modDir, "go.mod"), pkg)
 		if err != nil || got != expVer {
-			errs = append(errs, fmt.Sprintf("examples/go.mod must require %s %s (got %q)", pkg, expVer, got))
+			errs = append(errs, fmt.Sprintf("%s/go.mod must require %s %s (got %q)", modDir, pkg, expVer, got))
 		}
+	}
+
+	checkThirdPartyReadmeDep := func(goModRel, readmeRel, dep string, re *regexp.Regexp) {
+		goModPath := filepath.Join(root, filepath.FromSlash(goModRel))
+		wantVer, err := repoctx.ReadGoModRequire(goModPath, dep)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("failed to read %s require for %s: %v", goModRel, dep, err))
+			return
+		}
+		if wantVer == "" {
+			errs = append(errs, fmt.Sprintf("%s is missing required dependency %s", goModRel, dep))
+			return
+		}
+		checkContains(readmeRel, dep+" "+wantVer, wantVer)
+		if bad := findMismatchedTags(filepath.Join(root, filepath.FromSlash(readmeRel)), re, " "+wantVer); len(bad) > 0 {
+			errs = append(errs, fmt.Sprintf("%s contains mismatched dependency version(s) for %s (expected %s): %s", readmeRel, dep, wantVer, strings.Join(bad, ", ")))
+		}
+	}
+
+	checkSecurityRow := func(modName, importPath, expSeries string) {
+		b, err := os.ReadFile(filepath.Join(root, "SECURITY.md")) //nolint:gosec // repo-relative path
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("SECURITY.md could not be read (expected %s %s)", modName, expSeries))
+			return
+		}
+		prefix := fmt.Sprintf("| `%s` | `%s` |", modName, importPath)
+		wantCell := "`" + expSeries + "`"
+		for line := range strings.SplitSeq(string(b), "\n") {
+			if strings.HasPrefix(line, prefix) {
+				if !strings.Contains(line, wantCell) {
+					errs = append(errs, fmt.Sprintf("SECURITY.md row for %s must list %s", modName, wantCell))
+				}
+				return
+			}
+		}
+		errs = append(errs, fmt.Sprintf("SECURITY.md missing supported versions row for %s (%s)", modName, importPath))
 	}
 
 	if target == "all" || target == "ap2" {
@@ -349,12 +403,17 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		checkContains("ap2/README.md", "go get ap2.abcubed3.dev@"+ap2Ver, ap2Ver)
 		checkContains("otel/ap2/README.md", "go get ap2.abcubed3.dev/otel@"+ap2Ver, ap2Ver)
 		checkContains("otel/ap2/README.md", fmt.Sprintf(`ap2otel.WithInstrumentationVersion(%q)`, ap2NoV), ap2Ver)
-		checkExampleReq(repoctx.AP2Module, ap2Ver)
-		checkExampleReq(repoctx.AP2OtelModule, ap2Ver)
+		checkContains("sites/ap2/index.html", "go get ap2.abcubed3.dev@"+ap2Ver, ap2Ver)
+		checkConsumerReq("examples", repoctx.AP2Module, ap2Ver)
+		checkConsumerReq("examples", repoctx.AP2OtelModule, ap2Ver)
+		checkConsumerReq("conformance", repoctx.AP2Module, ap2Ver)
+		checkConsumerReq("samples", repoctx.AP2Module, ap2Ver)
+		checkSecurityRow("ap2", repoctx.AP2Module, ap2Series)
+		checkSecurityRow("otel/ap2", repoctx.AP2OtelModule, ap2Series)
 
-		for _, readme := range []string{"README.md", "ap2/README.md", "otel/ap2/README.md"} {
-			if bad := findMismatchedTags(filepath.Join(root, filepath.FromSlash(readme)), reAP2TagAt, "@"+ap2Ver); len(bad) > 0 {
-				errs = append(errs, fmt.Sprintf("%s contains mismatched AP2 module version tag(s) (expected %s): %s", readme, ap2Ver, strings.Join(bad, ", ")))
+		for _, file := range []string{"README.md", "ap2/README.md", "otel/ap2/README.md", "sites/ap2/index.html"} {
+			if bad := findMismatchedTags(filepath.Join(root, filepath.FromSlash(file)), reAP2TagAt, "@"+ap2Ver); len(bad) > 0 {
+				errs = append(errs, fmt.Sprintf("%s contains mismatched AP2 module version tag(s) (expected %s): %s", file, ap2Ver, strings.Join(bad, ", ")))
 			}
 		}
 	}
@@ -370,21 +429,129 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		checkContains("otel/ucp/README.md", "go get ucp.abcubed3.dev/otel@"+ucpVer, ucpVer)
 		checkContains("otel/ucp/README.md", fmt.Sprintf(`ucpotel.WithInstrumentationVersion(%q)`, ucpNoV), ucpVer)
 		checkContains("connect/README.md", "go get ucp.abcubed3.dev/connect@"+ucpVer, ucpVer)
-		checkExampleReq(repoctx.UCPModule, ucpVer)
-		checkExampleReq(repoctx.UCPOtelModule, ucpVer)
-		checkExampleReq(repoctx.ConnectModule, ucpVer)
+		checkThirdPartyReadmeDep("ucp/go.mod", "ucp/README.md", "github.com/modelcontextprotocol/go-sdk", reMCPSDKSpace)
+		checkThirdPartyReadmeDep("connect/go.mod", "connect/README.md", "connectrpc.com/connect", reConnectRPCSpace)
+		checkThirdPartyReadmeDep("connect/go.mod", "connect/README.md", "google.golang.org/protobuf", reProtobufSpace)
+		checkContains("sites/ucp/index.html", "go get ucp.abcubed3.dev@"+ucpVer, ucpVer)
+		checkContains("sites/ucp/script.js", "go get ucp.abcubed3.dev@"+ucpVer, ucpVer)
+		checkContains("sites/ucp/script.js", "go get ucp.abcubed3.dev/otel@"+ucpVer, ucpVer)
+		checkConsumerReq("examples", repoctx.UCPModule, ucpVer)
+		checkConsumerReq("examples", repoctx.UCPOtelModule, ucpVer)
+		checkConsumerReq("examples", repoctx.ConnectModule, ucpVer)
+		checkConsumerReq("conformance", repoctx.UCPModule, ucpVer)
+		checkConsumerReq("samples", repoctx.UCPModule, ucpVer)
+		checkSecurityRow("ucp", repoctx.UCPModule, ucpSeries)
+		checkSecurityRow("otel/ucp", repoctx.UCPOtelModule, ucpSeries)
+		checkSecurityRow("connect", repoctx.ConnectModule, ucpSeries)
 
-		for _, readme := range []string{"README.md", "ucp/README.md", "otel/ucp/README.md", "connect/README.md"} {
-			if bad := findMismatchedTags(filepath.Join(root, filepath.FromSlash(readme)), reUCPTagAt, "@"+ucpVer); len(bad) > 0 {
-				errs = append(errs, fmt.Sprintf("%s contains mismatched UCP module version tag(s) (expected %s): %s", readme, ucpVer, strings.Join(bad, ", ")))
+		for _, file := range []string{"README.md", "ucp/README.md", "otel/ucp/README.md", "connect/README.md", "sites/ucp/index.html", "sites/ucp/script.js"} {
+			if bad := findMismatchedTags(filepath.Join(root, filepath.FromSlash(file)), reUCPTagAt, "@"+ucpVer); len(bad) > 0 {
+				errs = append(errs, fmt.Sprintf("%s contains mismatched UCP module version tag(s) (expected %s): %s", file, ucpVer, strings.Join(bad, ", ")))
 			}
 		}
 	}
+
+	if target == "all" && ap2Series == ucpSeries {
+		checkContains("SECURITY.md", fmt.Sprintf("the active `%s` line", ap2Series), ap2Series)
+	}
+	errs = append(errs, checkSecurityMDVersions(root, target, ap2Ver, ucpVer)...)
 
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "\n"))
 	}
 	return nil
+}
+
+func minorSeries(ver string) string {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(ver), "v")
+	parts := strings.Split(trimmed, ".")
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return ""
+	}
+	return "v" + parts[0] + "." + parts[1] + ".x"
+}
+
+func checkSecurityMDVersions(root, target, ap2Ver, ucpVer string) []string {
+	data, err := os.ReadFile(filepath.Join(root, "SECURITY.md")) //nolint:gosec // repo-relative path
+	if err != nil {
+		return []string{fmt.Sprintf("read SECURITY.md: %v", err)}
+	}
+	text := string(data)
+
+	// Inspect the Supported Versions section up to the next level-2 heading.
+	section := text
+	if idx := strings.Index(section, "## Supported Versions"); idx >= 0 {
+		section = section[idx+len("## Supported Versions"):]
+		if nextIdx := strings.Index(section, "\n## "); nextIdx >= 0 {
+			section = section[:nextIdx]
+		}
+	}
+
+	found := make(map[string]string)
+	for line := range strings.SplitSeq(section, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		cols := strings.Split(strings.Trim(trimmed, "|"), "|")
+		if len(cols) < 3 {
+			continue
+		}
+		mod := strings.Trim(strings.TrimSpace(cols[0]), "`")
+		verCol := strings.Trim(strings.TrimSpace(cols[2]), "`")
+		if mod == "" || mod == "Module" || strings.HasPrefix(mod, "-") {
+			continue
+		}
+		found[mod] = verCol
+	}
+
+	ap2Series := minorSeries(ap2Ver)
+	ucpSeries := minorSeries(ucpVer)
+
+	type modExpect struct {
+		mod    string
+		series string
+	}
+	var expected []modExpect
+	if target == "all" || target == "ap2" {
+		expected = append(expected,
+			modExpect{"ap2", ap2Series},
+			modExpect{"otel/ap2", ap2Series},
+		)
+	}
+	if target == "all" || target == "ucp" {
+		expected = append(expected,
+			modExpect{"ucp", ucpSeries},
+			modExpect{"otel/ucp", ucpSeries},
+			modExpect{"connect", ucpSeries},
+		)
+	}
+
+	var errs []string
+	for _, exp := range expected {
+		if exp.series == "" {
+			continue
+		}
+		got, ok := found[exp.mod]
+		if !ok {
+			errs = append(errs, fmt.Sprintf("SECURITY.md Supported Versions table is missing module row %q (expected %s)", exp.mod, exp.series))
+			continue
+		}
+		if got != exp.series {
+			errs = append(errs, fmt.Sprintf("SECURITY.md Supported Versions row for %q is %q, want %q (active minor release series)", exp.mod, got, exp.series))
+		}
+	}
+
+	if target == "all" && ap2Series != "" && ap2Series == ucpSeries {
+		wantToken := "`" + ap2Series + "`"
+		for _, tok := range reMinorSeriesToken.FindAllString(section, -1) {
+			if tok != wantToken {
+				errs = append(errs, fmt.Sprintf("SECURITY.md Supported Versions section contains stale version series %s (expected %s)", tok, wantToken))
+			}
+		}
+	}
+
+	return errs
 }
 
 func findMismatchedTags(path string, re *regexp.Regexp, expectedSuffix string) []string {

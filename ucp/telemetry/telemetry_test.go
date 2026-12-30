@@ -183,9 +183,47 @@ func TestNopAndSafeHelpers(t *testing.T) {
 		InjectMeta(ctx, h, nil)
 
 		RecordSignatureReject(ctx, h, SignatureRejectEvent{ReasonCode: "invalid_signature"})
+		RecordWireValidationWarning(ctx, h, WireValidationWarningEvent{Transport: "rest", Operation: "create_checkout", Direction: "request"})
 		RecordMCPSession(ctx, h, MCPSessionEvent{Event: "created"})
 		RecordAP2Bridge(ctx, h, AP2BridgeEvent{Operation: "complete"})
 	}
+
+	// Hook without OnWireValidationWarning must be a safe no-op.
+	RecordWireValidationWarning(ctx, spy, WireValidationWarningEvent{
+		Transport:   "rest",
+		Operation:   "create_checkout",
+		Direction:   "request",
+		SpecVersion: "2026-08-25",
+		Err:         errors.New("schema mismatch"),
+	})
+
+	// Hook implementing OnWireValidationWarning receives the event.
+	warnSpy := &wireWarnSpy{}
+	warnErr := errors.New("missing line_items")
+	RecordWireValidationWarning(ctx, warnSpy, WireValidationWarningEvent{
+		Transport:   "mcp",
+		Operation:   "create_checkout",
+		Direction:   "response",
+		SpecVersion: "2026-08-25",
+		Err:         warnErr,
+	})
+	if len(warnSpy.warnings) != 1 ||
+		warnSpy.warnings[0].Transport != "mcp" ||
+		warnSpy.warnings[0].Operation != "create_checkout" ||
+		warnSpy.warnings[0].Direction != "response" ||
+		warnSpy.warnings[0].SpecVersion != "2026-08-25" ||
+		!errors.Is(warnSpy.warnings[0].Err, warnErr) {
+		t.Fatalf("unexpected wire validation warnings: %+v", warnSpy.warnings)
+	}
+}
+
+type wireWarnSpy struct {
+	NopHook
+	warnings []WireValidationWarningEvent
+}
+
+func (s *wireWarnSpy) OnWireValidationWarning(_ context.Context, ev WireValidationWarningEvent) {
+	s.warnings = append(s.warnings, ev)
 }
 
 func TestStartFallbackToPostHocHook(t *testing.T) {
