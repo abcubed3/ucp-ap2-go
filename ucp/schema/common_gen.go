@@ -39,11 +39,13 @@ var actionKnownKeys = map[string]struct{}{
 	"continue_url": {},
 }
 
-type actionAlias Action
-
 type actionUnmarshal struct {
-	actionAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID          string                     `json:"id"`
+	Type        string                     `json:"type"`
+	Target      string                     `json:"target,omitzero"`
+	Config      json.RawMessage            `json:"config,omitzero"`
+	ContinueURL string                     `json:"continue_url,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -54,26 +56,25 @@ func (v Action) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *Action) UnmarshalJSON(data []byte) error {
-	var a actionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = Action{}
+	ok, err := unmarshalWithExtensions(data, (*actionUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = Action(a.actionAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *Action) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a actionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = Action(a.actionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = Action{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*actionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on Action.
@@ -128,11 +129,17 @@ var appliedDiscountKnownKeys = map[string]struct{}{
 	"eligibility": {},
 }
 
-type appliedDiscountAlias AppliedDiscount
-
 type appliedDiscountUnmarshal struct {
-	appliedDiscountAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Code        string                     `json:"code,omitzero"`
+	Title       string                     `json:"title"`
+	Amount      int64                      `json:"amount"`
+	Automatic   bool                       `json:"automatic,omitzero"`
+	Method      string                     `json:"method,omitzero"`
+	Allocations []DiscountAllocation       `json:"allocations,omitzero"`
+	Priority    int64                      `json:"priority,omitzero"`
+	Provisional bool                       `json:"provisional,omitzero"`
+	Eligibility string                     `json:"eligibility,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -143,26 +150,25 @@ func (v AppliedDiscount) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *AppliedDiscount) UnmarshalJSON(data []byte) error {
-	var a appliedDiscountUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = AppliedDiscount{}
+	ok, err := unmarshalWithExtensions(data, (*appliedDiscountUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = AppliedDiscount(a.appliedDiscountAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *AppliedDiscount) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a appliedDiscountUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = AppliedDiscount(a.appliedDiscountAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = AppliedDiscount{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*appliedDiscountUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on AppliedDiscount.
@@ -269,11 +275,20 @@ var buyerContextKnownKeys = map[string]struct{}{
 	"payment":         {},
 }
 
-type buyerContextAlias BuyerContext
-
 type buyerContextUnmarshal struct {
-	buyerContextAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	AddressCountry string                     `json:"address_country,omitzero"`
+	AddressRegion  string                     `json:"address_region,omitzero"`
+	Region         string                     `json:"region,omitzero"`
+	PostalCode     string                     `json:"postal_code,omitzero"`
+	Currency       string                     `json:"currency,omitzero"`
+	Locale         string                     `json:"locale,omitzero"`
+	Language       string                     `json:"language,omitzero"`
+	LocationID     string                     `json:"location_id,omitzero"`
+	Location       string                     `json:"location,omitzero"`
+	Intent         string                     `json:"intent,omitzero"`
+	Eligibility    []string                   `json:"eligibility,omitzero"`
+	Payment        []PaymentPreference        `json:"payment,omitzero"`
+	Extensions     map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -284,26 +299,25 @@ func (v BuyerContext) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *BuyerContext) UnmarshalJSON(data []byte) error {
-	var a buyerContextUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = BuyerContext{}
+	ok, err := unmarshalWithExtensions(data, (*buyerContextUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = BuyerContext(a.buyerContextAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *BuyerContext) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a buyerContextUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = BuyerContext(a.buyerContextAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = BuyerContext{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*buyerContextUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on BuyerContext.
@@ -366,10 +380,12 @@ var capabilityEntryKnownKeys = map[string]struct{}{
 	"config":  {},
 }
 
-type capabilityEntryAlias CapabilityEntry
-
 type capabilityEntryUnmarshal struct {
-	capabilityEntryAlias
+	Version    string                     `json:"version"`
+	Spec       string                     `json:"spec,omitzero"`
+	Schema     string                     `json:"schema,omitzero"`
+	Extends    []string                   `json:"extends,omitzero"`
+	Config     json.RawMessage            `json:"config,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -381,26 +397,25 @@ func (v CapabilityEntry) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CapabilityEntry) UnmarshalJSON(data []byte) error {
-	var a capabilityEntryUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CapabilityEntry{}
+	ok, err := unmarshalWithExtensions(data, (*capabilityEntryUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CapabilityEntry(a.capabilityEntryAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CapabilityEntry) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a capabilityEntryUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CapabilityEntry(a.capabilityEntryAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CapabilityEntry{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*capabilityEntryUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CapabilityEntry.
@@ -456,11 +471,14 @@ var consentEntryKnownKeys = map[string]struct{}{
 	"updated_at":  {},
 }
 
-type consentEntryAlias ConsentEntry
-
 type consentEntryUnmarshal struct {
-	consentEntryAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Granted     bool                           `json:"granted"`
+	Source      string                         `json:"source"`
+	Description string                         `json:"description,omitzero"`
+	Links       []LinkRef                      `json:"links,omitzero"`
+	Segments    map[string]ConsentSegmentState `json:"segments,omitzero"`
+	UpdatedAt   string                         `json:"updated_at,omitzero"`
+	Extensions  map[string]json.RawMessage     `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -471,26 +489,25 @@ func (v ConsentEntry) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *ConsentEntry) UnmarshalJSON(data []byte) error {
-	var a consentEntryUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = ConsentEntry{}
+	ok, err := unmarshalWithExtensions(data, (*consentEntryUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = ConsentEntry(a.consentEntryAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *ConsentEntry) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a consentEntryUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = ConsentEntry(a.consentEntryAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = ConsentEntry{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*consentEntryUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on ConsentEntry.
@@ -557,11 +574,13 @@ var consentSegmentStateKnownKeys = map[string]struct{}{
 	"updated_at":  {},
 }
 
-type consentSegmentStateAlias ConsentSegmentState
-
 type consentSegmentStateUnmarshal struct {
-	consentSegmentStateAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Granted     bool                       `json:"granted"`
+	Source      string                     `json:"source,omitzero"`
+	Description string                     `json:"description,omitzero"`
+	Links       []LinkRef                  `json:"links,omitzero"`
+	UpdatedAt   string                     `json:"updated_at,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -572,26 +591,25 @@ func (v ConsentSegmentState) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *ConsentSegmentState) UnmarshalJSON(data []byte) error {
-	var a consentSegmentStateUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = ConsentSegmentState{}
+	ok, err := unmarshalWithExtensions(data, (*consentSegmentStateUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = ConsentSegmentState(a.consentSegmentStateAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *ConsentSegmentState) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a consentSegmentStateUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = ConsentSegmentState(a.consentSegmentStateAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = ConsentSegmentState{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*consentSegmentStateUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on ConsentSegmentState.
@@ -650,11 +668,16 @@ var fulfillmentEventKnownKeys = map[string]struct{}{
 	"description":     {},
 }
 
-type fulfillmentEventAlias FulfillmentEvent
-
 type fulfillmentEventUnmarshal struct {
-	fulfillmentEventAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID             string                     `json:"id"`
+	OccurredAt     string                     `json:"occurred_at"`
+	Type           string                     `json:"type"`
+	LineItems      []OrderLineItemRef         `json:"line_items"`
+	TrackingNumber string                     `json:"tracking_number,omitzero"`
+	TrackingURL    string                     `json:"tracking_url,omitzero"`
+	Carrier        string                     `json:"carrier,omitzero"`
+	Description    string                     `json:"description,omitzero"`
+	Extensions     map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -665,26 +688,25 @@ func (v FulfillmentEvent) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FulfillmentEvent) UnmarshalJSON(data []byte) error {
-	var a fulfillmentEventUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FulfillmentEvent{}
+	ok, err := unmarshalWithExtensions(data, (*fulfillmentEventUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FulfillmentEvent(a.fulfillmentEventAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FulfillmentEvent) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a fulfillmentEventUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FulfillmentEvent(a.fulfillmentEventAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FulfillmentEvent{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*fulfillmentEventUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FulfillmentEvent.
@@ -749,11 +771,14 @@ var fulfillmentExpectationKnownKeys = map[string]struct{}{
 	"fulfillable_on": {},
 }
 
-type fulfillmentExpectationAlias FulfillmentExpectation
-
 type fulfillmentExpectationUnmarshal struct {
-	fulfillmentExpectationAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID            string                     `json:"id"`
+	LineItems     []OrderLineItemRef         `json:"line_items"`
+	MethodType    string                     `json:"method_type"`
+	Destination   *PostalAddress             `json:"destination,omitzero"`
+	Description   string                     `json:"description,omitzero"`
+	FulfillableOn string                     `json:"fulfillable_on,omitzero"`
+	Extensions    map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -764,26 +789,25 @@ func (v FulfillmentExpectation) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FulfillmentExpectation) UnmarshalJSON(data []byte) error {
-	var a fulfillmentExpectationUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FulfillmentExpectation{}
+	ok, err := unmarshalWithExtensions(data, (*fulfillmentExpectationUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FulfillmentExpectation(a.fulfillmentExpectationAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FulfillmentExpectation) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a fulfillmentExpectationUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FulfillmentExpectation(a.fulfillmentExpectationAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FulfillmentExpectation{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*fulfillmentExpectationUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FulfillmentExpectation.
@@ -883,10 +907,11 @@ var itemRefKnownKeys = map[string]struct{}{
 	"image_url": {},
 }
 
-type itemRefAlias ItemRef
-
 type itemRefUnmarshal struct {
-	itemRefAlias
+	ID         string                     `json:"id"`
+	Title      string                     `json:"title"`
+	Price      int64                      `json:"price"`
+	ImageURL   string                     `json:"image_url,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -898,26 +923,25 @@ func (v ItemRef) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *ItemRef) UnmarshalJSON(data []byte) error {
-	var a itemRefUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = ItemRef{}
+	ok, err := unmarshalWithExtensions(data, (*itemRefUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = ItemRef(a.itemRefAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *ItemRef) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a itemRefUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = ItemRef(a.itemRefAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = ItemRef{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*itemRefUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on ItemRef.
@@ -965,10 +989,11 @@ var itemRefInputKnownKeys = map[string]struct{}{
 	"image_url": {},
 }
 
-type itemRefInputAlias ItemRefInput
-
 type itemRefInputUnmarshal struct {
-	itemRefInputAlias
+	ID         string                     `json:"id"`
+	Title      string                     `json:"title,omitzero"`
+	Price      *int64                     `json:"price,omitzero"`
+	ImageURL   string                     `json:"image_url,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -980,26 +1005,25 @@ func (v ItemRefInput) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *ItemRefInput) UnmarshalJSON(data []byte) error {
-	var a itemRefInputUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = ItemRefInput{}
+	ok, err := unmarshalWithExtensions(data, (*itemRefInputUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = ItemRefInput(a.itemRefInputAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *ItemRefInput) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a itemRefInputUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = ItemRefInput(a.itemRefInputAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = ItemRefInput{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*itemRefInputUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on ItemRefInput.
@@ -1046,10 +1070,11 @@ var lineItemKnownKeys = map[string]struct{}{
 	"totals":   {},
 }
 
-type lineItemAlias LineItem
-
 type lineItemUnmarshal struct {
-	lineItemAlias
+	ID         string                     `json:"id"`
+	Item       ItemRef                    `json:"item"`
+	Quantity   int64                      `json:"quantity"`
+	Totals     []Total                    `json:"totals"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -1061,26 +1086,25 @@ func (v LineItem) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LineItem) UnmarshalJSON(data []byte) error {
-	var a lineItemUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = LineItem{}
+	ok, err := unmarshalWithExtensions(data, (*lineItemUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = LineItem(a.lineItemAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *LineItem) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a lineItemUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LineItem(a.lineItemAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LineItem{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*lineItemUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on LineItem.
@@ -1127,10 +1151,9 @@ var lineItemInputKnownKeys = map[string]struct{}{
 	"quantity": {},
 }
 
-type lineItemInputAlias LineItemInput
-
 type lineItemInputUnmarshal struct {
-	lineItemInputAlias
+	Item       ItemRefInput               `json:"item"`
+	Quantity   int64                      `json:"quantity"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -1142,26 +1165,25 @@ func (v LineItemInput) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LineItemInput) UnmarshalJSON(data []byte) error {
-	var a lineItemInputUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = LineItemInput{}
+	ok, err := unmarshalWithExtensions(data, (*lineItemInputUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = LineItemInput(a.lineItemInputAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *LineItemInput) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a lineItemInputUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LineItemInput(a.lineItemInputAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LineItemInput{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*lineItemInputUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on LineItemInput.
@@ -1272,8 +1294,14 @@ var paymentBlockKnownKeys = map[string]struct{}{
 type paymentBlockAlias PaymentBlock
 
 type paymentBlockUnmarshal struct {
-	paymentBlockAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Handlers             []PaymentHandlerRef        `json:"handlers,omitzero"`
+	SelectedInstrumentID string                     `json:"selected_instrument_id,omitzero"`
+	Instruments          []PaymentInstrument        `json:"instruments,omitzero"`
+	Terms                *PaymentTerms              `json:"terms,omitzero"`
+	Schedules            []InstallmentMilestone     `json:"schedules,omitzero"`
+	SelectedTermID       string                     `json:"selected_term_id,omitzero"`
+	AcceptedTerm         *SelectablePaymentTerm     `json:"accepted_term,omitzero"`
+	Extensions           map[string]json.RawMessage `json:",embed"`
 }
 
 // PaymentHandlerEntry represents the UCP PaymentHandlerEntry schema type.
@@ -1383,7 +1411,13 @@ var paymentInstrumentKnownKeys = map[string]struct{}{
 type paymentInstrumentAlias PaymentInstrument
 
 type paymentInstrumentUnmarshal struct {
-	paymentInstrumentAlias
+	ID         string                     `json:"id,omitzero"`
+	HandlerID  string                     `json:"handler_id"`
+	Type       string                     `json:"type"`
+	Token      string                     `json:"token,omitzero"`
+	Credential json.RawMessage            `json:"credential,omitzero"`
+	Amount     *Money                     `json:"amount,omitzero"`
+	ScheduleID string                     `json:"schedule_id,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -1399,10 +1433,9 @@ var paymentPreferenceKnownKeys = map[string]struct{}{
 	"types":   {},
 }
 
-type paymentPreferenceAlias PaymentPreference
-
 type paymentPreferenceUnmarshal struct {
-	paymentPreferenceAlias
+	Handler    string                     `json:"handler"`
+	Types      []string                   `json:"types,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -1414,26 +1447,25 @@ func (v PaymentPreference) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *PaymentPreference) UnmarshalJSON(data []byte) error {
-	var a paymentPreferenceUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = PaymentPreference{}
+	ok, err := unmarshalWithExtensions(data, (*paymentPreferenceUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = PaymentPreference(a.paymentPreferenceAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *PaymentPreference) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a paymentPreferenceUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = PaymentPreference(a.paymentPreferenceAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = PaymentPreference{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*paymentPreferenceUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on PaymentPreference.
@@ -1482,11 +1514,13 @@ var paymentScheduleKnownKeys = map[string]struct{}{
 	"amount":      {},
 }
 
-type paymentScheduleAlias PaymentSchedule
-
 type paymentScheduleUnmarshal struct {
-	paymentScheduleAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID          string                     `json:"id"`
+	Type        string                     `json:"type"`
+	Description RichDescription            `json:"description"`
+	DueAt       string                     `json:"due_at,omitzero"`
+	Amount      int64                      `json:"amount"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -1497,26 +1531,25 @@ func (v PaymentSchedule) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *PaymentSchedule) UnmarshalJSON(data []byte) error {
-	var a paymentScheduleUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = PaymentSchedule{}
+	ok, err := unmarshalWithExtensions(data, (*paymentScheduleUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = PaymentSchedule(a.paymentScheduleAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *PaymentSchedule) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a paymentScheduleUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = PaymentSchedule(a.paymentScheduleAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = PaymentSchedule{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*paymentScheduleUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on PaymentSchedule.
@@ -1568,11 +1601,14 @@ var paymentTermsKnownKeys = map[string]struct{}{
 	"schedule_id":    {},
 }
 
-type paymentTermsAlias PaymentTerms
-
 type paymentTermsUnmarshal struct {
-	paymentTermsAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Mode          string                     `json:"mode"`
+	Deposit       *Money                     `json:"deposit,omitzero"`
+	DeferredUntil string                     `json:"deferred_until,omitzero"`
+	DueNow        *Money                     `json:"due_now,omitzero"`
+	Installments  []InstallmentMilestone     `json:"installments,omitzero"`
+	ScheduleID    string                     `json:"schedule_id,omitzero"`
+	Extensions    map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -1583,26 +1619,25 @@ func (v PaymentTerms) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *PaymentTerms) UnmarshalJSON(data []byte) error {
-	var a paymentTermsUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = PaymentTerms{}
+	ok, err := unmarshalWithExtensions(data, (*paymentTermsUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = PaymentTerms(a.paymentTermsAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *PaymentTerms) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a paymentTermsUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = PaymentTerms(a.paymentTermsAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = PaymentTerms{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*paymentTermsUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on PaymentTerms.
@@ -1666,11 +1701,12 @@ var policyKnownKeys = map[string]struct{}{
 	"url":         {},
 }
 
-type policyAlias Policy
-
 type policyUnmarshal struct {
-	policyAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Type        string                     `json:"type"`
+	Description RichDescription            `json:"description"`
+	AppliesTo   []string                   `json:"applies_to,omitzero"`
+	URL         string                     `json:"url,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -1681,26 +1717,25 @@ func (v Policy) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *Policy) UnmarshalJSON(data []byte) error {
-	var a policyUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = Policy{}
+	ok, err := unmarshalWithExtensions(data, (*policyUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = Policy(a.policyAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *Policy) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a policyUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = Policy(a.policyAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = Policy{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*policyUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on Policy.
@@ -1789,11 +1824,12 @@ var selectablePaymentTermKnownKeys = map[string]struct{}{
 	"schedules":   {},
 }
 
-type selectablePaymentTermAlias SelectablePaymentTerm
-
 type selectablePaymentTermUnmarshal struct {
-	selectablePaymentTermAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID          string                     `json:"id"`
+	Title       string                     `json:"title"`
+	Description *RichDescription           `json:"description,omitzero"`
+	Schedules   []PaymentSchedule          `json:"schedules"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -1804,26 +1840,25 @@ func (v SelectablePaymentTerm) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *SelectablePaymentTerm) UnmarshalJSON(data []byte) error {
-	var a selectablePaymentTermUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = SelectablePaymentTerm{}
+	ok, err := unmarshalWithExtensions(data, (*selectablePaymentTermUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = SelectablePaymentTerm(a.selectablePaymentTermAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *SelectablePaymentTerm) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a selectablePaymentTermUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = SelectablePaymentTerm(a.selectablePaymentTermAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = SelectablePaymentTerm{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*selectablePaymentTermUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on SelectablePaymentTerm.
@@ -1968,11 +2003,15 @@ var uCPMetaKnownKeys = map[string]struct{}{
 	"map_order":        {},
 }
 
-type uCPMetaAlias UCPMeta
-
 type uCPMetaUnmarshal struct {
-	uCPMetaAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Version         string                           `json:"version"`
+	Profile         string                           `json:"profile,omitzero"`
+	SessionID       string                           `json:"session_id,omitzero"`
+	Services        map[string][]ServiceBinding      `json:"services,omitzero"`
+	Capabilities    map[string][]CapabilityEntry     `json:"capabilities,omitzero"`
+	PaymentHandlers map[string][]PaymentHandlerEntry `json:"payment_handlers,omitzero"`
+	MapOrder        map[string][]string              `json:"map_order,omitzero"`
+	Extensions      map[string]json.RawMessage       `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -1983,26 +2022,25 @@ func (v UCPMeta) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *UCPMeta) UnmarshalJSON(data []byte) error {
-	var a uCPMetaUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = UCPMeta{}
+	ok, err := unmarshalWithExtensions(data, (*uCPMetaUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = UCPMeta(a.uCPMetaAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *UCPMeta) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a uCPMetaUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = UCPMeta(a.uCPMetaAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = UCPMeta{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*uCPMetaUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on UCPMeta.

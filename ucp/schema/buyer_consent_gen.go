@@ -31,6 +31,12 @@ var buyerConsentExtensionKnownKeys = map[string]struct{}{
 type buyerConsentExtensionAlias BuyerConsentExtension
 
 type buyerConsentExtensionUnmarshal struct {
-	buyerConsentExtensionAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Granted     bool                           `json:"granted,omitzero"`
+	Source      string                         `json:"source,omitzero"`
+	Description string                         `json:"description,omitzero"`
+	Links       []LinkRef                      `json:"links,omitzero"`
+	Segments    map[string]ConsentSegmentState `json:"segments,omitzero"`
+	Entries     []ConsentEntry                 `json:"entries,omitzero"`
+	UpdatedAt   string                         `json:"updated_at,omitzero"`
+	Extensions  map[string]json.RawMessage     `json:",embed"`
 }

@@ -92,10 +92,9 @@ var askRequestKnownKeys = map[string]struct{}{
 	"context": {},
 }
 
-type askRequestAlias AskRequest
-
 type askRequestUnmarshal struct {
-	askRequestAlias
+	Query      string                     `json:"query"`
+	Context    *AskContext                `json:"context,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -107,26 +106,25 @@ func (v AskRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *AskRequest) UnmarshalJSON(data []byte) error {
-	var a askRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = AskRequest{}
+	ok, err := unmarshalWithExtensions(data, (*askRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = AskRequest(a.askRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *AskRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a askRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = AskRequest(a.askRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = AskRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*askRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on AskRequest.
@@ -170,11 +168,13 @@ var askResponseKnownKeys = map[string]struct{}{
 	"personalized": {},
 }
 
-type askResponseAlias AskResponse
-
 type askResponseUnmarshal struct {
-	askResponseAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	UCP          *UCPMeta                   `json:"ucp,omitzero"`
+	Answer       string                     `json:"answer"`
+	Citations    []AskCitation              `json:"citations,omitzero"`
+	Messages     []CheckoutMessage          `json:"messages,omitzero"`
+	Personalized bool                       `json:"personalized,omitzero"`
+	Extensions   map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -185,26 +185,25 @@ func (v AskResponse) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *AskResponse) UnmarshalJSON(data []byte) error {
-	var a askResponseUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = AskResponse{}
+	ok, err := unmarshalWithExtensions(data, (*askResponseUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = AskResponse(a.askResponseAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *AskResponse) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a askResponseUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = AskResponse(a.askResponseAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = AskResponse{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*askResponseUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on AskResponse.

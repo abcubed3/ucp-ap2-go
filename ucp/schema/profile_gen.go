@@ -24,10 +24,9 @@ var profileKnownKeys = map[string]struct{}{
 	"keys": {},
 }
 
-type profileAlias Profile
-
 type profileUnmarshal struct {
-	profileAlias
+	UCP        ProfileUCPMeta             `json:"ucp"`
+	Keys       []SigningKey               `json:"keys,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -39,26 +38,25 @@ func (v Profile) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *Profile) UnmarshalJSON(data []byte) error {
-	var a profileUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = Profile{}
+	ok, err := unmarshalWithExtensions(data, (*profileUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = Profile(a.profileAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *Profile) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a profileUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = Profile(a.profileAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = Profile{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*profileUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on Profile.
@@ -102,11 +100,13 @@ var profileUCPMetaKnownKeys = map[string]struct{}{
 	"map_order":        {},
 }
 
-type profileUCPMetaAlias ProfileUCPMeta
-
 type profileUCPMetaUnmarshal struct {
-	profileUCPMetaAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Version         string                           `json:"version"`
+	Services        map[string][]ServiceBinding      `json:"services"`
+	Capabilities    map[string][]CapabilityEntry     `json:"capabilities,omitzero"`
+	PaymentHandlers map[string][]PaymentHandlerEntry `json:"payment_handlers"`
+	MapOrder        map[string][]string              `json:"map_order,omitzero"`
+	Extensions      map[string]json.RawMessage       `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -117,26 +117,25 @@ func (v ProfileUCPMeta) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *ProfileUCPMeta) UnmarshalJSON(data []byte) error {
-	var a profileUCPMetaUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = ProfileUCPMeta{}
+	ok, err := unmarshalWithExtensions(data, (*profileUCPMetaUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = ProfileUCPMeta(a.profileUCPMetaAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *ProfileUCPMeta) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a profileUCPMetaUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = ProfileUCPMeta(a.profileUCPMetaAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = ProfileUCPMeta{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*profileUCPMetaUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on ProfileUCPMeta.

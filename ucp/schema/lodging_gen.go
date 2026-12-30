@@ -42,11 +42,15 @@ var cancellationPenaltyRuleKnownKeys = map[string]struct{}{
 	"description":            {},
 }
 
-type cancellationPenaltyRuleAlias CancellationPenaltyRule
-
 type cancellationPenaltyRuleUnmarshal struct {
-	cancellationPenaltyRuleAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Deadline             string                     `json:"deadline,omitzero"`
+	PenaltyAmount        *int64                     `json:"penalty_amount,omitzero"`
+	Currency             string                     `json:"currency,omitzero"`
+	PenaltyNights        *int64                     `json:"penalty_nights,omitzero"`
+	PenaltyPercentageBps *int64                     `json:"penalty_percentage_bps,omitzero"`
+	NoShow               bool                       `json:"no_show,omitzero"`
+	Description          string                     `json:"description,omitzero"`
+	Extensions           map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -57,26 +61,25 @@ func (v CancellationPenaltyRule) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CancellationPenaltyRule) UnmarshalJSON(data []byte) error {
-	var a cancellationPenaltyRuleUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CancellationPenaltyRule{}
+	ok, err := unmarshalWithExtensions(data, (*cancellationPenaltyRuleUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CancellationPenaltyRule(a.cancellationPenaltyRuleAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CancellationPenaltyRule) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a cancellationPenaltyRuleUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CancellationPenaltyRule(a.cancellationPenaltyRuleAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CancellationPenaltyRule{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*cancellationPenaltyRuleUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CancellationPenaltyRule.
@@ -197,11 +200,20 @@ var lodgingBookingKnownKeys = map[string]struct{}{
 	"applies_to":            {},
 }
 
-type lodgingBookingAlias LodgingBooking
-
 type lodgingBookingUnmarshal struct {
-	lodgingBookingAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Stay                StayPeriod                 `json:"stay"`
+	Occupancy           GuestOccupancy             `json:"occupancy"`
+	Property            *LodgingProperty           `json:"property,omitzero"`
+	Rooms               []LodgingRoomType          `json:"rooms,omitzero"`
+	RatePlanID          string                     `json:"rate_plan_id,omitzero"`
+	RatePlanName        string                     `json:"rate_plan_name,omitzero"`
+	RoomTypeID          string                     `json:"room_type_id,omitzero"`
+	RoomTypeName        string                     `json:"room_type_name,omitzero"`
+	RateBreakdown       *RateBreakdown             `json:"rate_breakdown,omitzero"`
+	CheckInInstructions string                     `json:"check_in_instructions,omitzero"`
+	SpecialRequests     string                     `json:"special_requests,omitzero"`
+	AppliesTo           string                     `json:"applies_to,omitzero"`
+	Extensions          map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -212,26 +224,25 @@ func (v LodgingBooking) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LodgingBooking) UnmarshalJSON(data []byte) error {
-	var a lodgingBookingUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = LodgingBooking{}
+	ok, err := unmarshalWithExtensions(data, (*lodgingBookingUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = LodgingBooking(a.lodgingBookingAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *LodgingBooking) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a lodgingBookingUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LodgingBooking(a.lodgingBookingAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LodgingBooking{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*lodgingBookingUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on LodgingBooking.
@@ -304,11 +315,16 @@ var lodgingCancellationPolicyKnownKeys = map[string]struct{}{
 	"policy_url":              {},
 }
 
-type lodgingCancellationPolicyAlias LodgingCancellationPolicy
-
 type lodgingCancellationPolicyUnmarshal struct {
-	lodgingCancellationPolicyAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Presentation          string                     `json:"presentation,omitzero"`
+	AppliesTo             string                     `json:"applies_to,omitzero"`
+	Refundability         Refundability              `json:"refundability"`
+	FreeCancellationUntil string                     `json:"free_cancellation_until,omitzero"`
+	Currency              string                     `json:"currency,omitzero"`
+	Penalties             []CancellationPenaltyRule  `json:"penalties,omitzero"`
+	Summary               string                     `json:"summary,omitzero"`
+	PolicyURL             string                     `json:"policy_url,omitzero"`
+	Extensions            map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -319,26 +335,25 @@ func (v LodgingCancellationPolicy) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LodgingCancellationPolicy) UnmarshalJSON(data []byte) error {
-	var a lodgingCancellationPolicyUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = LodgingCancellationPolicy{}
+	ok, err := unmarshalWithExtensions(data, (*lodgingCancellationPolicyUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = LodgingCancellationPolicy(a.lodgingCancellationPolicyAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *LodgingCancellationPolicy) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a lodgingCancellationPolicyUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LodgingCancellationPolicy(a.lodgingCancellationPolicyAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LodgingCancellationPolicy{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*lodgingCancellationPolicyUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on LodgingCancellationPolicy.
@@ -508,11 +523,18 @@ var lodgingPropertyKnownKeys = map[string]struct{}{
 	"links":                 {},
 }
 
-type lodgingPropertyAlias LodgingProperty
-
 type lodgingPropertyUnmarshal struct {
-	lodgingPropertyAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID                  string                     `json:"id"`
+	Name                string                     `json:"name"`
+	PropertyType        string                     `json:"property_type,omitzero"`
+	Address             *PostalAddress             `json:"address,omitzero"`
+	Timezone            string                     `json:"timezone,omitzero"`
+	CheckInTime         string                     `json:"check_in_time,omitzero"`
+	CheckOutTime        string                     `json:"check_out_time,omitzero"`
+	CheckInInstructions string                     `json:"check_in_instructions,omitzero"`
+	PropertyURL         string                     `json:"property_url,omitzero"`
+	Links               []LinkRef                  `json:"links,omitzero"`
+	Extensions          map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -523,26 +545,25 @@ func (v LodgingProperty) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LodgingProperty) UnmarshalJSON(data []byte) error {
-	var a lodgingPropertyUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = LodgingProperty{}
+	ok, err := unmarshalWithExtensions(data, (*lodgingPropertyUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = LodgingProperty(a.lodgingPropertyAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *LodgingProperty) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a lodgingPropertyUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LodgingProperty(a.lodgingPropertyAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LodgingProperty{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*lodgingPropertyUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on LodgingProperty.
@@ -629,11 +650,17 @@ var lodgingRoomTypeKnownKeys = map[string]struct{}{
 	"applies_to":        {},
 }
 
-type lodgingRoomTypeAlias LodgingRoomType
-
 type lodgingRoomTypeUnmarshal struct {
-	lodgingRoomTypeAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID               string                     `json:"id"`
+	Name             string                     `json:"name"`
+	Description      string                     `json:"description,omitzero"`
+	BedConfiguration string                     `json:"bed_configuration,omitzero"`
+	MaxOccupancy     int64                      `json:"max_occupancy,omitzero"`
+	RatePlanID       string                     `json:"rate_plan_id,omitzero"`
+	RatePlanName     string                     `json:"rate_plan_name,omitzero"`
+	BoardBasis       string                     `json:"board_basis,omitzero"`
+	AppliesTo        string                     `json:"applies_to,omitzero"`
+	Extensions       map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -644,26 +671,25 @@ func (v LodgingRoomType) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LodgingRoomType) UnmarshalJSON(data []byte) error {
-	var a lodgingRoomTypeUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = LodgingRoomType{}
+	ok, err := unmarshalWithExtensions(data, (*lodgingRoomTypeUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = LodgingRoomType(a.lodgingRoomTypeAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *LodgingRoomType) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a lodgingRoomTypeUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LodgingRoomType(a.lodgingRoomTypeAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LodgingRoomType{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*lodgingRoomTypeUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on LodgingRoomType.

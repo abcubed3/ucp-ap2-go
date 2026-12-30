@@ -26,10 +26,9 @@ var paymentActionKnownKeys = map[string]struct{}{
 	"config": {},
 }
 
-type paymentActionAlias PaymentAction
-
 type paymentActionUnmarshal struct {
-	paymentActionAlias
+	ID         string                     `json:"id"`
+	Config     PaymentActionConfig        `json:"config"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -41,26 +40,25 @@ func (v PaymentAction) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *PaymentAction) UnmarshalJSON(data []byte) error {
-	var a paymentActionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = PaymentAction{}
+	ok, err := unmarshalWithExtensions(data, (*paymentActionUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = PaymentAction(a.paymentActionAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *PaymentAction) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a paymentActionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = PaymentAction(a.paymentActionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = PaymentAction{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*paymentActionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on PaymentAction.
@@ -96,11 +94,10 @@ var paymentActionConfigKnownKeys = map[string]struct{}{
 	"url":                   {},
 }
 
-type paymentActionConfigAlias PaymentActionConfig
-
 type paymentActionConfigUnmarshal struct {
-	paymentActionConfigAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	PaymentInstrumentID string                     `json:"payment_instrument_id"`
+	URL                 string                     `json:"url"`
+	Extensions          map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -111,26 +108,25 @@ func (v PaymentActionConfig) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *PaymentActionConfig) UnmarshalJSON(data []byte) error {
-	var a paymentActionConfigUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = PaymentActionConfig{}
+	ok, err := unmarshalWithExtensions(data, (*paymentActionConfigUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = PaymentActionConfig(a.paymentActionConfigAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *PaymentActionConfig) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a paymentActionConfigUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = PaymentActionConfig(a.paymentActionConfigAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = PaymentActionConfig{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*paymentActionConfigUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on PaymentActionConfig.

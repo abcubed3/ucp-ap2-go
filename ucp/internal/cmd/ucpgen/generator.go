@@ -1281,8 +1281,7 @@ func renderStruct(body, patterns *strings.Builder, imps *importTracker, name str
 		reqSet[r] = true
 	}
 
-	fmt.Fprintf(body, "// %s represents the UCP %s schema type.\n", name, name)
-	fmt.Fprintf(body, "type %s struct {\n", name)
+	var fields strings.Builder
 	for _, propName := range s.Properties.order {
 		prop := s.Properties.m[propName]
 		req := reqSet[propName]
@@ -1292,8 +1291,12 @@ func renderStruct(body, patterns *strings.Builder, imps *importTracker, name str
 		if !req {
 			tag += ",omitzero"
 		}
-		fmt.Fprintf(body, "\t%s %s `json:%q`\n", goName, goType, tag)
+		fmt.Fprintf(&fields, "\t%s %s `json:%q`\n", goName, goType, tag)
 	}
+
+	fmt.Fprintf(body, "// %s represents the UCP %s schema type.\n", name, name)
+	fmt.Fprintf(body, "type %s struct {\n", name)
+	body.WriteString(fields.String())
 	if s.Extensible {
 		imps.add("encoding/json")
 		body.WriteString("\tExtensions map[string]json.RawMessage `json:\"-\"`\n")
@@ -1308,7 +1311,7 @@ func renderStruct(body, patterns *strings.Builder, imps *importTracker, name str
 		fmt.Fprintf(body, "func (%s) SchemaPresentation() string {\n\treturn %q\n}\n\n", name, s.UCPPresentation)
 	}
 	if s.Extensible {
-		renderExtensibleMethods(body, imps, name, s)
+		renderExtensibleMethods(body, imps, name, s, fields.String())
 	} else if s.RawJSON {
 		renderNonExtensibleRawJSONUnmarshal(body, imps, name)
 	}
@@ -1320,7 +1323,7 @@ func renderStruct(body, patterns *strings.Builder, imps *importTracker, name str
 	}
 }
 
-func renderExtensibleMethods(body *strings.Builder, imps *importTracker, name string, s *schemaNode) {
+func renderExtensibleMethods(body *strings.Builder, imps *importTracker, name string, s *schemaNode, fields string) {
 	imps.add("encoding/json")
 	if !s.CustomJSON {
 		imps.add("encoding/json/jsontext")
@@ -1339,10 +1342,15 @@ func renderExtensibleMethods(body *strings.Builder, imps *importTracker, name st
 	}
 	body.WriteString("}\n\n")
 
-	fmt.Fprintf(body, "type %s %s\n\n", aliasType, name)
+	if s.CustomJSON {
+		fmt.Fprintf(body, "type %s %s\n\n", aliasType, name)
+	}
 	fmt.Fprintf(body, "type %s struct {\n", unmarshalType)
-	fmt.Fprintf(body, "\t%s\n", aliasType)
+	body.WriteString(fields)
 	body.WriteString("\tExtensions map[string]json.RawMessage `json:\",embed\"`\n")
+	if s.RawJSON {
+		body.WriteString("\twireJSON []byte\n")
+	}
 	body.WriteString("}\n\n")
 
 	if s.CustomJSON {
@@ -1356,13 +1364,14 @@ func renderExtensibleMethods(body *strings.Builder, imps *importTracker, name st
 
 	fmt.Fprintf(body, "// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.\n")
 	fmt.Fprintf(body, "func (v *%s) UnmarshalJSON(data []byte) error {\n", name)
-	fmt.Fprintf(body, "\tvar a %s\n", unmarshalType)
-	body.WriteString("\tok, err := unmarshalWithExtensions(data, &a, &a.Extensions)\n")
+	body.WriteString("\tif isJSONNull(data) {\n")
+	body.WriteString("\t\treturn nil\n")
+	body.WriteString("\t}\n")
+	fmt.Fprintf(body, "\t*v = %s{}\n", name)
+	fmt.Fprintf(body, "\tok, err := unmarshalWithExtensions(data, (*%s)(v), &v.Extensions)\n", unmarshalType)
 	body.WriteString("\tif err != nil || !ok {\n")
 	body.WriteString("\t\treturn err\n")
 	body.WriteString("\t}\n")
-	fmt.Fprintf(body, "\t*v = %s(a.%s)\n", name, aliasType)
-	body.WriteString("\tv.Extensions = a.Extensions\n")
 	if s.RawJSON {
 		body.WriteString("\tv.wireJSON = slices.Clone(data)\n")
 	}
@@ -1381,14 +1390,12 @@ func renderExtensibleMethods(body *strings.Builder, imps *importTracker, name st
 		body.WriteString("\t}\n")
 		body.WriteString("\treturn v.UnmarshalJSON(raw)\n")
 	} else {
-		fmt.Fprintf(body, "\tvar a %s\n", unmarshalType)
-		body.WriteString("\tok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)\n")
-		body.WriteString("\tif err != nil || !ok {\n")
-		body.WriteString("\t\treturn err\n")
+		body.WriteString("\tif dec.PeekKind() == 'n' {\n")
+		body.WriteString("\t\treturn dec.SkipValue()\n")
 		body.WriteString("\t}\n")
-		fmt.Fprintf(body, "\t*v = %s(a.%s)\n", name, aliasType)
-		body.WriteString("\tv.Extensions = a.Extensions\n")
-		body.WriteString("\treturn nil\n")
+		fmt.Fprintf(body, "\t*v = %s{}\n", name)
+		fmt.Fprintf(body, "\t_, err := unmarshalWithExtensionsFrom(dec, (*%s)(v), &v.Extensions)\n", unmarshalType)
+		body.WriteString("\treturn err\n")
 	}
 	body.WriteString("}\n\n")
 }

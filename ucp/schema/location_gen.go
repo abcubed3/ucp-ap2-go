@@ -117,11 +117,19 @@ var locationKnownKeys = map[string]struct{}{
 	"distance_meters":  {},
 }
 
-type locationAlias Location
-
 type locationUnmarshal struct {
-	locationAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID              string                     `json:"id"`
+	Name            string                     `json:"name"`
+	Address         PostalAddress              `json:"address"`
+	GeoPoint        *GeoPoint                  `json:"geo_point,omitzero"`
+	Phone           string                     `json:"phone,omitzero"`
+	PickupEnabled   bool                       `json:"pickup_enabled,omitzero"`
+	DeliveryEnabled bool                       `json:"delivery_enabled,omitzero"`
+	Hours           string                     `json:"hours,omitzero"`
+	OperatingHours  *OperatingHours            `json:"operating_hours,omitzero"`
+	Amenities       []string                   `json:"amenities,omitzero"`
+	DistanceMeters  *int64                     `json:"distance_meters,omitzero"`
+	Extensions      map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -132,26 +140,25 @@ func (v Location) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *Location) UnmarshalJSON(data []byte) error {
-	var a locationUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = Location{}
+	ok, err := unmarshalWithExtensions(data, (*locationUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = Location(a.locationAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *Location) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a locationUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = Location(a.locationAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = Location{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*locationUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on Location.
@@ -239,10 +246,10 @@ var locationLookupRequestKnownKeys = map[string]struct{}{
 	"item_ids": {},
 }
 
-type locationLookupRequestAlias LocationLookupRequest
-
 type locationLookupRequestUnmarshal struct {
-	locationLookupRequestAlias
+	IDs        []string                   `json:"ids"`
+	Spatial    *SpatialRelation           `json:"spatial,omitzero"`
+	ItemIDs    []string                   `json:"item_ids,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -254,26 +261,25 @@ func (v LocationLookupRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LocationLookupRequest) UnmarshalJSON(data []byte) error {
-	var a locationLookupRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = LocationLookupRequest{}
+	ok, err := unmarshalWithExtensions(data, (*locationLookupRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = LocationLookupRequest(a.locationLookupRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *LocationLookupRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a locationLookupRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LocationLookupRequest(a.locationLookupRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LocationLookupRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*locationLookupRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on LocationLookupRequest.
@@ -325,11 +331,12 @@ var locationLookupResponseKnownKeys = map[string]struct{}{
 	"unmatched_ids": {},
 }
 
-type locationLookupResponseAlias LocationLookupResponse
-
 type locationLookupResponseUnmarshal struct {
-	locationLookupResponseAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	UCP          *UCPMeta                   `json:"ucp,omitzero"`
+	Locations    []Location                 `json:"locations"`
+	Inputs       []LocationLookupInput      `json:"inputs,omitzero"`
+	UnmatchedIDs []string                   `json:"unmatched_ids,omitzero"`
+	Extensions   map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -340,26 +347,25 @@ func (v LocationLookupResponse) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LocationLookupResponse) UnmarshalJSON(data []byte) error {
-	var a locationLookupResponseUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = LocationLookupResponse{}
+	ok, err := unmarshalWithExtensions(data, (*locationLookupResponseUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = LocationLookupResponse(a.locationLookupResponseAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *LocationLookupResponse) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a locationLookupResponseUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LocationLookupResponse(a.locationLookupResponseAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LocationLookupResponse{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*locationLookupResponseUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on LocationLookupResponse.
@@ -432,11 +438,20 @@ var locationSearchRequestKnownKeys = map[string]struct{}{
 	"limit":         {},
 }
 
-type locationSearchRequestAlias LocationSearchRequest
-
 type locationSearchRequestUnmarshal struct {
-	locationSearchRequestAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Query        string                     `json:"query,omitzero"`
+	PostalCode   string                     `json:"postal_code,omitzero"`
+	Country      string                     `json:"country,omitzero"`
+	Latitude     *float64                   `json:"latitude,omitzero"`
+	Longitude    *float64                   `json:"longitude,omitzero"`
+	RadiusMeters int64                      `json:"radius_meters,omitzero"`
+	Spatial      *SpatialRelation           `json:"spatial,omitzero"`
+	Amenities    []string                   `json:"amenities,omitzero"`
+	OpenNow      bool                       `json:"open_now,omitzero"`
+	ItemIDs      []string                   `json:"item_ids,omitzero"`
+	Cursor       string                     `json:"cursor,omitzero"`
+	Limit        int64                      `json:"limit,omitzero"`
+	Extensions   map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -447,26 +462,25 @@ func (v LocationSearchRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LocationSearchRequest) UnmarshalJSON(data []byte) error {
-	var a locationSearchRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = LocationSearchRequest{}
+	ok, err := unmarshalWithExtensions(data, (*locationSearchRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = LocationSearchRequest(a.locationSearchRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *LocationSearchRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a locationSearchRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LocationSearchRequest(a.locationSearchRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LocationSearchRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*locationSearchRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on LocationSearchRequest.
@@ -549,10 +563,10 @@ var locationSearchResponseKnownKeys = map[string]struct{}{
 	"next_cursor": {},
 }
 
-type locationSearchResponseAlias LocationSearchResponse
-
 type locationSearchResponseUnmarshal struct {
-	locationSearchResponseAlias
+	UCP        *UCPMeta                   `json:"ucp,omitzero"`
+	Locations  []Location                 `json:"locations"`
+	NextCursor string                     `json:"next_cursor,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -564,26 +578,25 @@ func (v LocationSearchResponse) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LocationSearchResponse) UnmarshalJSON(data []byte) error {
-	var a locationSearchResponseUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = LocationSearchResponse{}
+	ok, err := unmarshalWithExtensions(data, (*locationSearchResponseUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = LocationSearchResponse(a.locationSearchResponseAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *LocationSearchResponse) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a locationSearchResponseUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LocationSearchResponse(a.locationSearchResponseAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LocationSearchResponse{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*locationSearchResponseUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on LocationSearchResponse.

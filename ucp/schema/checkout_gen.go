@@ -69,11 +69,30 @@ var checkoutKnownKeys = map[string]struct{}{
 	"policies":     {},
 }
 
-type checkoutAlias Checkout
-
 type checkoutUnmarshal struct {
-	checkoutAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	UCP         *UCPMeta                   `json:"ucp,omitzero"`
+	ID          string                     `json:"id"`
+	Status      string                     `json:"status"`
+	Currency    string                     `json:"currency"`
+	LineItems   []LineItem                 `json:"line_items"`
+	Totals      []Total                    `json:"totals"`
+	Buyer       *Buyer                     `json:"buyer,omitzero"`
+	Fulfillment *Fulfillment               `json:"fulfillment,omitzero"`
+	Payment     *PaymentBlock              `json:"payment,omitzero"`
+	Discounts   *DiscountsExtension        `json:"discounts,omitzero"`
+	Loyalty     *LoyaltyExtension          `json:"loyalty,omitzero"`
+	ContinueURL string                     `json:"continue_url,omitzero"`
+	OrderID     string                     `json:"order_id,omitzero"`
+	Order       *Order                     `json:"order,omitzero"`
+	Messages    []CheckoutMessage          `json:"messages,omitzero"`
+	Links       []Link                     `json:"links,omitzero"`
+	Actions     map[string][]PaymentAction `json:"actions,omitzero"`
+	ExpiresAt   string                     `json:"expires_at,omitzero"`
+	Context     *BuyerContext              `json:"context,omitzero"`
+	Attribution map[string]string          `json:"attribution,omitzero"`
+	Policies    []Policy                   `json:"policies,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
+	wireJSON    []byte
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -84,13 +103,14 @@ func (v Checkout) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *Checkout) UnmarshalJSON(data []byte) error {
-	var a checkoutUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = Checkout{}
+	ok, err := unmarshalWithExtensions(data, (*checkoutUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = Checkout(a.checkoutAlias)
-	v.Extensions = a.Extensions
 	v.wireJSON = slices.Clone(data)
 	return nil
 }
@@ -490,11 +510,13 @@ var completeCheckoutRequestKnownKeys = map[string]struct{}{
 	"buyer":        {},
 }
 
-type completeCheckoutRequestAlias CompleteCheckoutRequest
-
 type completeCheckoutRequestUnmarshal struct {
-	completeCheckoutRequestAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	PaymentData *PaymentInstrument         `json:"payment_data,omitzero"`
+	Instruments []PaymentInstrument        `json:"instruments,omitzero"`
+	Payment     *PaymentBlock              `json:"payment,omitzero"`
+	Signals     map[string]json.RawMessage `json:"signals,omitzero"`
+	Buyer       *Buyer                     `json:"buyer,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -505,26 +527,25 @@ func (v CompleteCheckoutRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CompleteCheckoutRequest) UnmarshalJSON(data []byte) error {
-	var a completeCheckoutRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CompleteCheckoutRequest{}
+	ok, err := unmarshalWithExtensions(data, (*completeCheckoutRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CompleteCheckoutRequest(a.completeCheckoutRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CompleteCheckoutRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a completeCheckoutRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CompleteCheckoutRequest(a.completeCheckoutRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CompleteCheckoutRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*completeCheckoutRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CompleteCheckoutRequest.
@@ -592,11 +613,19 @@ var createCheckoutRequestKnownKeys = map[string]struct{}{
 	"attribution": {},
 }
 
-type createCheckoutRequestAlias CreateCheckoutRequest
-
 type createCheckoutRequestUnmarshal struct {
-	createCheckoutRequestAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	CartID      string                     `json:"cart_id,omitzero"`
+	Currency    string                     `json:"currency,omitzero"`
+	LineItems   []LineItemInput            `json:"line_items,omitzero"`
+	Buyer       *Buyer                     `json:"buyer,omitzero"`
+	Fulfillment *Fulfillment               `json:"fulfillment,omitzero"`
+	Payment     *PaymentBlock              `json:"payment,omitzero"`
+	Discounts   *DiscountsExtension        `json:"discounts,omitzero"`
+	Loyalty     *LoyaltyExtension          `json:"loyalty,omitzero"`
+	Signals     map[string]json.RawMessage `json:"signals,omitzero"`
+	Context     *BuyerContext              `json:"context,omitzero"`
+	Attribution map[string]string          `json:"attribution,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -607,26 +636,25 @@ func (v CreateCheckoutRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CreateCheckoutRequest) UnmarshalJSON(data []byte) error {
-	var a createCheckoutRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CreateCheckoutRequest{}
+	ok, err := unmarshalWithExtensions(data, (*createCheckoutRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CreateCheckoutRequest(a.createCheckoutRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CreateCheckoutRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a createCheckoutRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CreateCheckoutRequest(a.createCheckoutRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CreateCheckoutRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*createCheckoutRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CreateCheckoutRequest.
@@ -1052,11 +1080,17 @@ var updateCheckoutRequestKnownKeys = map[string]struct{}{
 	"attribution": {},
 }
 
-type updateCheckoutRequestAlias UpdateCheckoutRequest
-
 type updateCheckoutRequestUnmarshal struct {
-	updateCheckoutRequestAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	LineItems   []LineItemInput            `json:"line_items,omitzero"`
+	Buyer       *Buyer                     `json:"buyer,omitzero"`
+	Fulfillment *Fulfillment               `json:"fulfillment,omitzero"`
+	Payment     *PaymentBlock              `json:"payment,omitzero"`
+	Discounts   *DiscountsExtension        `json:"discounts,omitzero"`
+	Loyalty     *LoyaltyExtension          `json:"loyalty,omitzero"`
+	Signals     map[string]json.RawMessage `json:"signals,omitzero"`
+	Context     *BuyerContext              `json:"context,omitzero"`
+	Attribution map[string]string          `json:"attribution,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -1067,26 +1101,25 @@ func (v UpdateCheckoutRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *UpdateCheckoutRequest) UnmarshalJSON(data []byte) error {
-	var a updateCheckoutRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = UpdateCheckoutRequest{}
+	ok, err := unmarshalWithExtensions(data, (*updateCheckoutRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = UpdateCheckoutRequest(a.updateCheckoutRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *UpdateCheckoutRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a updateCheckoutRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = UpdateCheckoutRequest(a.updateCheckoutRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = UpdateCheckoutRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*updateCheckoutRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on UpdateCheckoutRequest.

@@ -55,11 +55,25 @@ var orderKnownKeys = map[string]struct{}{
 	"attribution":   {},
 }
 
-type orderAlias Order
-
 type orderUnmarshal struct {
-	orderAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	UCP          *UCPMeta                   `json:"ucp,omitzero"`
+	ID           string                     `json:"id"`
+	CheckoutID   string                     `json:"checkout_id,omitzero"`
+	PermalinkURL string                     `json:"permalink_url,omitzero"`
+	Status       string                     `json:"status"`
+	Currency     string                     `json:"currency"`
+	LineItems    []OrderLineItem            `json:"line_items"`
+	Totals       []Total                    `json:"totals"`
+	Fulfillment  *OrderFulfillment          `json:"fulfillment,omitzero"`
+	Adjustments  []OrderAdjustment          `json:"adjustments,omitzero"`
+	Payment      *PaymentBlock              `json:"payment,omitzero"`
+	Discounts    *DiscountsExtension        `json:"discounts,omitzero"`
+	Loyalty      *LoyaltyExtension          `json:"loyalty,omitzero"`
+	CreatedAt    string                     `json:"created_at,omitzero"`
+	UpdatedAt    string                     `json:"updated_at,omitzero"`
+	Policies     []Policy                   `json:"policies,omitzero"`
+	Attribution  map[string]string          `json:"attribution,omitzero"`
+	Extensions   map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -70,26 +84,25 @@ func (v Order) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *Order) UnmarshalJSON(data []byte) error {
-	var a orderUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = Order{}
+	ok, err := unmarshalWithExtensions(data, (*orderUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = Order(a.orderAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *Order) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a orderUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = Order(a.orderAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = Order{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*orderUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on Order.
@@ -222,11 +235,15 @@ var orderAdjustmentKnownKeys = map[string]struct{}{
 	"description": {},
 }
 
-type orderAdjustmentAlias OrderAdjustment
-
 type orderAdjustmentUnmarshal struct {
-	orderAdjustmentAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID          string                     `json:"id"`
+	Type        string                     `json:"type"`
+	Status      string                     `json:"status"`
+	OccurredAt  string                     `json:"occurred_at"`
+	Amount      *Money                     `json:"amount,omitzero"`
+	LineItems   []OrderLineItemRef         `json:"line_items,omitzero"`
+	Description string                     `json:"description,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -237,26 +254,25 @@ func (v OrderAdjustment) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *OrderAdjustment) UnmarshalJSON(data []byte) error {
-	var a orderAdjustmentUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = OrderAdjustment{}
+	ok, err := unmarshalWithExtensions(data, (*orderAdjustmentUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = OrderAdjustment(a.orderAdjustmentAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *OrderAdjustment) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a orderAdjustmentUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = OrderAdjustment(a.orderAdjustmentAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = OrderAdjustment{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*orderAdjustmentUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on OrderAdjustment.
@@ -343,11 +359,18 @@ var orderFulfillmentKnownKeys = map[string]struct{}{
 	"events":             {},
 }
 
-type orderFulfillmentAlias OrderFulfillment
-
 type orderFulfillmentUnmarshal struct {
-	orderFulfillmentAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Methods          []string                   `json:"methods,omitzero"`
+	SelectedOptionID string                     `json:"selected_option_id,omitzero"`
+	Options          []FulfillmentOption        `json:"options,omitzero"`
+	Destination      *PostalAddress             `json:"destination,omitzero"`
+	LocationID       string                     `json:"location_id,omitzero"`
+	Instructions     string                     `json:"instructions,omitzero"`
+	TimeWindow       *FulfillmentTimeWindow     `json:"time_window,omitzero"`
+	Groups           []FulfillmentGroup         `json:"groups,omitzero"`
+	Expectations     []FulfillmentExpectation   `json:"expectations,omitzero"`
+	Events           []FulfillmentEvent         `json:"events,omitzero"`
+	Extensions       map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -358,26 +381,25 @@ func (v OrderFulfillment) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *OrderFulfillment) UnmarshalJSON(data []byte) error {
-	var a orderFulfillmentUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = OrderFulfillment{}
+	ok, err := unmarshalWithExtensions(data, (*orderFulfillmentUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = OrderFulfillment(a.orderFulfillmentAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *OrderFulfillment) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a orderFulfillmentUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = OrderFulfillment(a.orderFulfillmentAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = OrderFulfillment{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*orderFulfillmentUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on OrderFulfillment.
@@ -450,10 +472,12 @@ var orderLineItemKnownKeys = map[string]struct{}{
 	"status":   {},
 }
 
-type orderLineItemAlias OrderLineItem
-
 type orderLineItemUnmarshal struct {
-	orderLineItemAlias
+	ID         string                     `json:"id"`
+	Item       ItemRef                    `json:"item"`
+	Quantity   OrderLineItemQuantity      `json:"quantity"`
+	Totals     []Total                    `json:"totals"`
+	Status     string                     `json:"status,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -465,26 +489,25 @@ func (v OrderLineItem) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *OrderLineItem) UnmarshalJSON(data []byte) error {
-	var a orderLineItemUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = OrderLineItem{}
+	ok, err := unmarshalWithExtensions(data, (*orderLineItemUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = OrderLineItem(a.orderLineItemAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *OrderLineItem) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a orderLineItemUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = OrderLineItem(a.orderLineItemAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = OrderLineItem{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*orderLineItemUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on OrderLineItem.

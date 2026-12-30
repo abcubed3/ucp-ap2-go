@@ -52,11 +52,23 @@ var cartKnownKeys = map[string]struct{}{
 	"policies":    {},
 }
 
-type cartAlias Cart
-
 type cartUnmarshal struct {
-	cartAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	UCP         *UCPMeta                   `json:"ucp,omitzero"`
+	ID          string                     `json:"id"`
+	Status      string                     `json:"status"`
+	Currency    string                     `json:"currency"`
+	LineItems   []LineItem                 `json:"line_items"`
+	Totals      []Total                    `json:"totals"`
+	Buyer       *Buyer                     `json:"buyer,omitzero"`
+	LocationID  string                     `json:"location_id,omitzero"`
+	Discounts   *DiscountsExtension        `json:"discounts,omitzero"`
+	Loyalty     *LoyaltyExtension          `json:"loyalty,omitzero"`
+	Actions     []Action                   `json:"actions,omitzero"`
+	ExpiresAt   string                     `json:"expires_at,omitzero"`
+	Context     *BuyerContext              `json:"context,omitzero"`
+	Attribution map[string]string          `json:"attribution,omitzero"`
+	Policies    []Policy                   `json:"policies,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -67,26 +79,25 @@ func (v Cart) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *Cart) UnmarshalJSON(data []byte) error {
-	var a cartUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = Cart{}
+	ok, err := unmarshalWithExtensions(data, (*cartUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = Cart(a.cartAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *Cart) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a cartUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = Cart(a.cartAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = Cart{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*cartUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on Cart.
@@ -213,11 +224,17 @@ var createCartRequestKnownKeys = map[string]struct{}{
 	"attribution":    {},
 }
 
-type createCartRequestAlias CreateCartRequest
-
 type createCartRequestUnmarshal struct {
-	createCartRequestAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Currency      string                     `json:"currency,omitzero"`
+	LineItems     []LineItemInput            `json:"line_items"`
+	Buyer         *Buyer                     `json:"buyer,omitzero"`
+	LocationID    string                     `json:"location_id,omitzero"`
+	DiscountCodes []string                   `json:"discount_codes,omitzero"`
+	Discounts     *DiscountsExtension        `json:"discounts,omitzero"`
+	Loyalty       *LoyaltyExtension          `json:"loyalty,omitzero"`
+	Context       *BuyerContext              `json:"context,omitzero"`
+	Attribution   map[string]string          `json:"attribution,omitzero"`
+	Extensions    map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -228,26 +245,25 @@ func (v CreateCartRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CreateCartRequest) UnmarshalJSON(data []byte) error {
-	var a createCartRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CreateCartRequest{}
+	ok, err := unmarshalWithExtensions(data, (*createCartRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CreateCartRequest(a.createCartRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CreateCartRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a createCartRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CreateCartRequest(a.createCartRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CreateCartRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*createCartRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CreateCartRequest.
@@ -333,11 +349,16 @@ var updateCartRequestKnownKeys = map[string]struct{}{
 	"attribution":    {},
 }
 
-type updateCartRequestAlias UpdateCartRequest
-
 type updateCartRequestUnmarshal struct {
-	updateCartRequestAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	LineItems     []LineItemInput            `json:"line_items,omitzero"`
+	Buyer         *Buyer                     `json:"buyer,omitzero"`
+	LocationID    string                     `json:"location_id,omitzero"`
+	DiscountCodes []string                   `json:"discount_codes,omitzero"`
+	Discounts     *DiscountsExtension        `json:"discounts,omitzero"`
+	Loyalty       *LoyaltyExtension          `json:"loyalty,omitzero"`
+	Context       *BuyerContext              `json:"context,omitzero"`
+	Attribution   map[string]string          `json:"attribution,omitzero"`
+	Extensions    map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -348,26 +369,25 @@ func (v UpdateCartRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *UpdateCartRequest) UnmarshalJSON(data []byte) error {
-	var a updateCartRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = UpdateCartRequest{}
+	ok, err := unmarshalWithExtensions(data, (*updateCartRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = UpdateCartRequest(a.updateCartRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *UpdateCartRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a updateCartRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = UpdateCartRequest(a.updateCartRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = UpdateCartRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*updateCartRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on UpdateCartRequest.

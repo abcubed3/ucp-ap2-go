@@ -29,11 +29,14 @@ var recoverableErrorKnownKeys = map[string]struct{}{
 	"continue_url": {},
 }
 
-type recoverableErrorAlias RecoverableError
-
 type recoverableErrorUnmarshal struct {
-	recoverableErrorAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Code        string                     `json:"code"`
+	Severity    string                     `json:"severity"`
+	Message     string                     `json:"message"`
+	Path        string                     `json:"path,omitzero"`
+	Retryable   bool                       `json:"retryable,omitzero"`
+	ContinueURL string                     `json:"continue_url,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -44,26 +47,25 @@ func (v RecoverableError) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *RecoverableError) UnmarshalJSON(data []byte) error {
-	var a recoverableErrorUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = RecoverableError{}
+	ok, err := unmarshalWithExtensions(data, (*recoverableErrorUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = RecoverableError(a.recoverableErrorAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *RecoverableError) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a recoverableErrorUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = RecoverableError(a.recoverableErrorAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = RecoverableError{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*recoverableErrorUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on RecoverableError.

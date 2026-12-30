@@ -57,10 +57,9 @@ var discountsExtensionKnownKeys = map[string]struct{}{
 	"applied": {},
 }
 
-type discountsExtensionAlias DiscountsExtension
-
 type discountsExtensionUnmarshal struct {
-	discountsExtensionAlias
+	Codes      []string                   `json:"codes,omitzero"`
+	Applied    []AppliedDiscount          `json:"applied,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -72,26 +71,25 @@ func (v DiscountsExtension) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *DiscountsExtension) UnmarshalJSON(data []byte) error {
-	var a discountsExtensionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = DiscountsExtension{}
+	ok, err := unmarshalWithExtensions(data, (*discountsExtensionUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = DiscountsExtension(a.discountsExtensionAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *DiscountsExtension) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a discountsExtensionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = DiscountsExtension(a.discountsExtensionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = DiscountsExtension{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*discountsExtensionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on DiscountsExtension.

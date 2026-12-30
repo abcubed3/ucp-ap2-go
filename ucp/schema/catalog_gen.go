@@ -55,10 +55,8 @@ var catalogFulfillmentKnownKeys = map[string]struct{}{
 	"methods": {},
 }
 
-type catalogFulfillmentAlias CatalogFulfillment
-
 type catalogFulfillmentUnmarshal struct {
-	catalogFulfillmentAlias
+	Methods    []CatalogFulfillmentMethod `json:"methods,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -70,26 +68,25 @@ func (v CatalogFulfillment) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogFulfillment) UnmarshalJSON(data []byte) error {
-	var a catalogFulfillmentUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CatalogFulfillment{}
+	ok, err := unmarshalWithExtensions(data, (*catalogFulfillmentUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogFulfillment(a.catalogFulfillmentAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CatalogFulfillment) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a catalogFulfillmentUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CatalogFulfillment(a.catalogFulfillmentAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CatalogFulfillment{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*catalogFulfillmentUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CatalogFulfillment.
@@ -130,11 +127,13 @@ var catalogFulfillmentMethodKnownKeys = map[string]struct{}{
 	"options":      {},
 }
 
-type catalogFulfillmentMethodAlias CatalogFulfillmentMethod
-
 type catalogFulfillmentMethodUnmarshal struct {
-	catalogFulfillmentMethodAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Type         string                     `json:"type"`
+	Description  *RichDescription           `json:"description,omitzero"`
+	Availability *Availability              `json:"availability,omitzero"`
+	Location     string                     `json:"location,omitzero"`
+	Options      []CatalogFulfillmentOption `json:"options,omitzero"`
+	Extensions   map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -145,26 +144,25 @@ func (v CatalogFulfillmentMethod) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogFulfillmentMethod) UnmarshalJSON(data []byte) error {
-	var a catalogFulfillmentMethodUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CatalogFulfillmentMethod{}
+	ok, err := unmarshalWithExtensions(data, (*catalogFulfillmentMethodUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogFulfillmentMethod(a.catalogFulfillmentMethodAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CatalogFulfillmentMethod) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a catalogFulfillmentMethodUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CatalogFulfillmentMethod(a.catalogFulfillmentMethodAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CatalogFulfillmentMethod{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*catalogFulfillmentMethodUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CatalogFulfillmentMethod.
@@ -209,11 +207,11 @@ var catalogFulfillmentOptionKnownKeys = map[string]struct{}{
 	"description": {},
 }
 
-type catalogFulfillmentOptionAlias CatalogFulfillmentOption
-
 type catalogFulfillmentOptionUnmarshal struct {
-	catalogFulfillmentOptionAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID          string                     `json:"id"`
+	Title       string                     `json:"title"`
+	Description *RichDescription           `json:"description,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -224,26 +222,25 @@ func (v CatalogFulfillmentOption) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogFulfillmentOption) UnmarshalJSON(data []byte) error {
-	var a catalogFulfillmentOptionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CatalogFulfillmentOption{}
+	ok, err := unmarshalWithExtensions(data, (*catalogFulfillmentOptionUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogFulfillmentOption(a.catalogFulfillmentOptionAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CatalogFulfillmentOption) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a catalogFulfillmentOptionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CatalogFulfillmentOption(a.catalogFulfillmentOptionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CatalogFulfillmentOption{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*catalogFulfillmentOptionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CatalogFulfillmentOption.
@@ -309,11 +306,25 @@ var catalogItemKnownKeys = map[string]struct{}{
 	"fulfillment":        {},
 }
 
-type catalogItemAlias CatalogItem
-
 type catalogItemUnmarshal struct {
-	catalogItemAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID                string                     `json:"id"`
+	SKU               string                     `json:"sku,omitzero"`
+	Title             string                     `json:"title"`
+	Description       string                     `json:"description,omitzero"`
+	Category          string                     `json:"category,omitzero"`
+	Price             Money                      `json:"price"`
+	InStock           bool                       `json:"in_stock,omitzero"`
+	QuantityAvailable int64                      `json:"quantity_available,omitzero"`
+	Availability      *Availability              `json:"availability,omitzero"`
+	ImageURL          string                     `json:"image_url,omitzero"`
+	Media             []MediaAsset               `json:"media,omitzero"`
+	Variants          []ProductVariant           `json:"variants,omitzero"`
+	Selected          map[string]string          `json:"selected,omitzero"`
+	LocationIDs       []string                   `json:"location_ids,omitzero"`
+	Actions           []Action                   `json:"actions,omitzero"`
+	Loyalty           *LoyaltyExtension          `json:"loyalty,omitzero"`
+	Fulfillment       *CatalogFulfillment        `json:"fulfillment,omitzero"`
+	Extensions        map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -324,26 +335,25 @@ func (v CatalogItem) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogItem) UnmarshalJSON(data []byte) error {
-	var a catalogItemUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CatalogItem{}
+	ok, err := unmarshalWithExtensions(data, (*catalogItemUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogItem(a.catalogItemAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CatalogItem) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a catalogItemUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CatalogItem(a.catalogItemAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CatalogItem{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*catalogItemUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CatalogItem.
@@ -429,10 +439,11 @@ var catalogLookupEntryKnownKeys = map[string]struct{}{
 	"loyalty": {},
 }
 
-type catalogLookupEntryAlias CatalogLookupEntry
-
 type catalogLookupEntryUnmarshal struct {
-	catalogLookupEntryAlias
+	Product    *CatalogItem               `json:"product,omitzero"`
+	Variant    *ProductVariant            `json:"variant,omitzero"`
+	Inputs     []string                   `json:"inputs"`
+	Loyalty    *LoyaltyExtension          `json:"loyalty,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -444,26 +455,25 @@ func (v CatalogLookupEntry) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogLookupEntry) UnmarshalJSON(data []byte) error {
-	var a catalogLookupEntryUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CatalogLookupEntry{}
+	ok, err := unmarshalWithExtensions(data, (*catalogLookupEntryUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogLookupEntry(a.catalogLookupEntryAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CatalogLookupEntry) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a catalogLookupEntryUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CatalogLookupEntry(a.catalogLookupEntryAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CatalogLookupEntry{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*catalogLookupEntryUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CatalogLookupEntry.
@@ -514,10 +524,8 @@ var catalogLookupInputRefKnownKeys = map[string]struct{}{
 	"id": {},
 }
 
-type catalogLookupInputRefAlias CatalogLookupInputRef
-
 type catalogLookupInputRefUnmarshal struct {
-	catalogLookupInputRefAlias
+	ID         string                     `json:"id"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -529,26 +537,25 @@ func (v CatalogLookupInputRef) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogLookupInputRef) UnmarshalJSON(data []byte) error {
-	var a catalogLookupInputRefUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CatalogLookupInputRef{}
+	ok, err := unmarshalWithExtensions(data, (*catalogLookupInputRefUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogLookupInputRef(a.catalogLookupInputRefAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CatalogLookupInputRef) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a catalogLookupInputRefUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CatalogLookupInputRef(a.catalogLookupInputRefAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CatalogLookupInputRef{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*catalogLookupInputRefUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CatalogLookupInputRef.
@@ -583,10 +590,10 @@ var catalogLookupRequestKnownKeys = map[string]struct{}{
 	"filters": {},
 }
 
-type catalogLookupRequestAlias CatalogLookupRequest
-
 type catalogLookupRequestUnmarshal struct {
-	catalogLookupRequestAlias
+	IDs        []string                   `json:"ids"`
+	Context    *BuyerContext              `json:"context,omitzero"`
+	Filters    map[string]any             `json:"filters,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -598,26 +605,25 @@ func (v CatalogLookupRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogLookupRequest) UnmarshalJSON(data []byte) error {
-	var a catalogLookupRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CatalogLookupRequest{}
+	ok, err := unmarshalWithExtensions(data, (*catalogLookupRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogLookupRequest(a.catalogLookupRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CatalogLookupRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a catalogLookupRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CatalogLookupRequest(a.catalogLookupRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CatalogLookupRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*catalogLookupRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CatalogLookupRequest.
@@ -668,11 +674,14 @@ var catalogLookupResponseKnownKeys = map[string]struct{}{
 	"loyalty":       {},
 }
 
-type catalogLookupResponseAlias CatalogLookupResponse
-
 type catalogLookupResponseUnmarshal struct {
-	catalogLookupResponseAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	UCP          *UCPMeta                   `json:"ucp,omitzero"`
+	Items        []CatalogLookupEntry       `json:"items"`
+	Products     []CatalogItem              `json:"products,omitzero"`
+	UnmatchedIDs []string                   `json:"unmatched_ids,omitzero"`
+	Actions      []Action                   `json:"actions,omitzero"`
+	Loyalty      *LoyaltyExtension          `json:"loyalty,omitzero"`
+	Extensions   map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -683,26 +692,25 @@ func (v CatalogLookupResponse) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogLookupResponse) UnmarshalJSON(data []byte) error {
-	var a catalogLookupResponseUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CatalogLookupResponse{}
+	ok, err := unmarshalWithExtensions(data, (*catalogLookupResponseUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogLookupResponse(a.catalogLookupResponseAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CatalogLookupResponse) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a catalogLookupResponseUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CatalogLookupResponse(a.catalogLookupResponseAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CatalogLookupResponse{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*catalogLookupResponseUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CatalogLookupResponse.
@@ -765,11 +773,10 @@ var catalogPaginationKnownKeys = map[string]struct{}{
 	"cursor":        {},
 }
 
-type catalogPaginationAlias CatalogPagination
-
 type catalogPaginationUnmarshal struct {
-	catalogPaginationAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	HasNextPage bool                       `json:"has_next_page"`
+	Cursor      string                     `json:"cursor,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -780,26 +787,25 @@ func (v CatalogPagination) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogPagination) UnmarshalJSON(data []byte) error {
-	var a catalogPaginationUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CatalogPagination{}
+	ok, err := unmarshalWithExtensions(data, (*catalogPaginationUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogPagination(a.catalogPaginationAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CatalogPagination) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a catalogPaginationUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CatalogPagination(a.catalogPaginationAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CatalogPagination{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*catalogPaginationUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CatalogPagination.
@@ -829,10 +835,9 @@ var catalogPaginationRequestKnownKeys = map[string]struct{}{
 	"cursor": {},
 }
 
-type catalogPaginationRequestAlias CatalogPaginationRequest
-
 type catalogPaginationRequestUnmarshal struct {
-	catalogPaginationRequestAlias
+	Limit      int64                      `json:"limit,omitzero"`
+	Cursor     string                     `json:"cursor,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -844,26 +849,25 @@ func (v CatalogPaginationRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogPaginationRequest) UnmarshalJSON(data []byte) error {
-	var a catalogPaginationRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CatalogPaginationRequest{}
+	ok, err := unmarshalWithExtensions(data, (*catalogPaginationRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogPaginationRequest(a.catalogPaginationRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CatalogPaginationRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a catalogPaginationRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CatalogPaginationRequest(a.catalogPaginationRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CatalogPaginationRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*catalogPaginationRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CatalogPaginationRequest.
@@ -911,10 +915,15 @@ var catalogSearchRequestKnownKeys = map[string]struct{}{
 	"context":     {},
 }
 
-type catalogSearchRequestAlias CatalogSearchRequest
-
 type catalogSearchRequestUnmarshal struct {
-	catalogSearchRequestAlias
+	Query      string                     `json:"query,omitzero"`
+	Category   string                     `json:"category,omitzero"`
+	LocationID string                     `json:"location_id,omitzero"`
+	Cursor     string                     `json:"cursor,omitzero"`
+	Limit      int64                      `json:"limit,omitzero"`
+	Pagination *CatalogPaginationRequest  `json:"pagination,omitzero"`
+	Filters    map[string]any             `json:"filters,omitzero"`
+	Context    *BuyerContext              `json:"context,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -926,26 +935,25 @@ func (v CatalogSearchRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogSearchRequest) UnmarshalJSON(data []byte) error {
-	var a catalogSearchRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CatalogSearchRequest{}
+	ok, err := unmarshalWithExtensions(data, (*catalogSearchRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogSearchRequest(a.catalogSearchRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CatalogSearchRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a catalogSearchRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CatalogSearchRequest(a.catalogSearchRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CatalogSearchRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*catalogSearchRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CatalogSearchRequest.
@@ -1003,10 +1011,15 @@ var catalogSearchResponseKnownKeys = map[string]struct{}{
 	"loyalty":     {},
 }
 
-type catalogSearchResponseAlias CatalogSearchResponse
-
 type catalogSearchResponseUnmarshal struct {
-	catalogSearchResponseAlias
+	UCP        *UCPMeta                   `json:"ucp,omitzero"`
+	Items      []CatalogItem              `json:"items"`
+	Products   []CatalogItem              `json:"products,omitzero"`
+	Pagination *CatalogPagination         `json:"pagination,omitzero"`
+	NextCursor string                     `json:"next_cursor,omitzero"`
+	Total      int64                      `json:"total,omitzero"`
+	Actions    []Action                   `json:"actions,omitzero"`
+	Loyalty    *LoyaltyExtension          `json:"loyalty,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -1018,26 +1031,25 @@ func (v CatalogSearchResponse) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *CatalogSearchResponse) UnmarshalJSON(data []byte) error {
-	var a catalogSearchResponseUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = CatalogSearchResponse{}
+	ok, err := unmarshalWithExtensions(data, (*catalogSearchResponseUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = CatalogSearchResponse(a.catalogSearchResponseAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *CatalogSearchResponse) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a catalogSearchResponseUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = CatalogSearchResponse(a.catalogSearchResponseAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = CatalogSearchResponse{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*catalogSearchResponseUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on CatalogSearchResponse.
@@ -1107,11 +1119,12 @@ var fulfillmentDestinationFilterKnownKeys = map[string]struct{}{
 	"location":        {},
 }
 
-type fulfillmentDestinationFilterAlias FulfillmentDestinationFilter
-
 type fulfillmentDestinationFilterUnmarshal struct {
-	fulfillmentDestinationFilterAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	AddressCountry string                     `json:"address_country,omitzero"`
+	AddressRegion  string                     `json:"address_region,omitzero"`
+	PostalCode     string                     `json:"postal_code,omitzero"`
+	Location       string                     `json:"location,omitzero"`
+	Extensions     map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -1122,26 +1135,25 @@ func (v FulfillmentDestinationFilter) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FulfillmentDestinationFilter) UnmarshalJSON(data []byte) error {
-	var a fulfillmentDestinationFilterUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FulfillmentDestinationFilter{}
+	ok, err := unmarshalWithExtensions(data, (*fulfillmentDestinationFilterUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FulfillmentDestinationFilter(a.fulfillmentDestinationFilterAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FulfillmentDestinationFilter) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a fulfillmentDestinationFilterUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FulfillmentDestinationFilter(a.fulfillmentDestinationFilterAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FulfillmentDestinationFilter{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*fulfillmentDestinationFilterUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FulfillmentDestinationFilter.
@@ -1188,10 +1200,12 @@ var getProductRequestKnownKeys = map[string]struct{}{
 	"filters":  {},
 }
 
-type getProductRequestAlias GetProductRequest
-
 type getProductRequestUnmarshal struct {
-	getProductRequestAlias
+	ID         string                     `json:"id"`
+	Options    map[string]string          `json:"options,omitzero"`
+	Selected   map[string]string          `json:"selected,omitzero"`
+	Context    *BuyerContext              `json:"context,omitzero"`
+	Filters    map[string]any             `json:"filters,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -1203,26 +1217,25 @@ func (v GetProductRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *GetProductRequest) UnmarshalJSON(data []byte) error {
-	var a getProductRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = GetProductRequest{}
+	ok, err := unmarshalWithExtensions(data, (*getProductRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = GetProductRequest(a.getProductRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *GetProductRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a getProductRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = GetProductRequest(a.getProductRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = GetProductRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*getProductRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on GetProductRequest.
@@ -1322,11 +1335,18 @@ var productVariantKnownKeys = map[string]struct{}{
 	"fulfillment":  {},
 }
 
-type productVariantAlias ProductVariant
-
 type productVariantUnmarshal struct {
-	productVariantAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID           string                     `json:"id"`
+	SKU          string                     `json:"sku,omitzero"`
+	Title        string                     `json:"title,omitzero"`
+	Options      map[string]string          `json:"options,omitzero"`
+	Price        Money                      `json:"price"`
+	Availability Availability               `json:"availability"`
+	Media        []MediaAsset               `json:"media,omitzero"`
+	LocationIDs  []string                   `json:"location_ids,omitzero"`
+	Inputs       []CatalogLookupInputRef    `json:"inputs,omitzero"`
+	Fulfillment  *CatalogFulfillment        `json:"fulfillment,omitzero"`
+	Extensions   map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -1337,26 +1357,25 @@ func (v ProductVariant) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *ProductVariant) UnmarshalJSON(data []byte) error {
-	var a productVariantUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = ProductVariant{}
+	ok, err := unmarshalWithExtensions(data, (*productVariantUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = ProductVariant(a.productVariantAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *ProductVariant) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a productVariantUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = ProductVariant(a.productVariantAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = ProductVariant{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*productVariantUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on ProductVariant.

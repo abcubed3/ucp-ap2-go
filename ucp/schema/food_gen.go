@@ -48,11 +48,19 @@ var foodCheckoutExtensionKnownKeys = map[string]struct{}{
 	"item_customizations":    {},
 }
 
-type foodCheckoutExtensionAlias FoodCheckoutExtension
-
 type foodCheckoutExtensionUnmarshal struct {
-	foodCheckoutExtensionAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	EstablishmentID      string                      `json:"establishment_id,omitzero"`
+	EstablishmentName    string                      `json:"establishment_name,omitzero"`
+	OrderMode            string                      `json:"order_mode,omitzero"`
+	ScheduledAt          string                      `json:"scheduled_at,omitzero"`
+	EstimatedPrepMinutes *int64                      `json:"estimated_prep_minutes,omitzero"`
+	ReadyAt              string                      `json:"ready_at,omitzero"`
+	KitchenInstructions  string                      `json:"kitchen_instructions,omitzero"`
+	UtensilsRequested    *bool                       `json:"utensils_requested,omitzero"`
+	NapkinsRequested     *bool                       `json:"napkins_requested,omitzero"`
+	AllergenNotes        string                      `json:"allergen_notes,omitzero"`
+	ItemCustomizations   []FoodLineItemCustomization `json:"item_customizations,omitzero"`
+	Extensions           map[string]json.RawMessage  `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -63,26 +71,25 @@ func (v FoodCheckoutExtension) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FoodCheckoutExtension) UnmarshalJSON(data []byte) error {
-	var a foodCheckoutExtensionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FoodCheckoutExtension{}
+	ok, err := unmarshalWithExtensions(data, (*foodCheckoutExtensionUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FoodCheckoutExtension(a.foodCheckoutExtensionAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FoodCheckoutExtension) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a foodCheckoutExtensionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FoodCheckoutExtension(a.foodCheckoutExtensionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FoodCheckoutExtension{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*foodCheckoutExtensionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FoodCheckoutExtension.
@@ -164,11 +171,15 @@ var foodCheckoutPayloadKnownKeys = map[string]struct{}{
 	"expires_at":   {},
 }
 
-type foodCheckoutPayloadAlias FoodCheckoutPayload
-
 type foodCheckoutPayloadUnmarshal struct {
-	foodCheckoutPayloadAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID          string                     `json:"id"`
+	Status      string                     `json:"status"`
+	Currency    string                     `json:"currency"`
+	LineItems   []any                      `json:"line_items"`
+	Totals      []FoodTotal                `json:"totals"`
+	ContinueURL string                     `json:"continue_url,omitzero"`
+	ExpiresAt   string                     `json:"expires_at,omitzero"`
+	Extensions  map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -179,26 +190,25 @@ func (v FoodCheckoutPayload) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FoodCheckoutPayload) UnmarshalJSON(data []byte) error {
-	var a foodCheckoutPayloadUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FoodCheckoutPayload{}
+	ok, err := unmarshalWithExtensions(data, (*foodCheckoutPayloadUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FoodCheckoutPayload(a.foodCheckoutPayloadAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FoodCheckoutPayload) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a foodCheckoutPayloadUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FoodCheckoutPayload(a.foodCheckoutPayloadAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FoodCheckoutPayload{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*foodCheckoutPayloadUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FoodCheckoutPayload.
@@ -274,10 +284,8 @@ var foodCompleteCheckoutRequestKnownKeys = map[string]struct{}{
 	"id": {},
 }
 
-type foodCompleteCheckoutRequestAlias FoodCompleteCheckoutRequest
-
 type foodCompleteCheckoutRequestUnmarshal struct {
-	foodCompleteCheckoutRequestAlias
+	ID         string                     `json:"id,omitzero"`
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
@@ -289,26 +297,25 @@ func (v FoodCompleteCheckoutRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FoodCompleteCheckoutRequest) UnmarshalJSON(data []byte) error {
-	var a foodCompleteCheckoutRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FoodCompleteCheckoutRequest{}
+	ok, err := unmarshalWithExtensions(data, (*foodCompleteCheckoutRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FoodCompleteCheckoutRequest(a.foodCompleteCheckoutRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FoodCompleteCheckoutRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a foodCompleteCheckoutRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FoodCompleteCheckoutRequest(a.foodCompleteCheckoutRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FoodCompleteCheckoutRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*foodCompleteCheckoutRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FoodCompleteCheckoutRequest.
@@ -343,11 +350,10 @@ var foodCreateCheckoutRequestKnownKeys = map[string]struct{}{
 	"food_checkout": {},
 }
 
-type foodCreateCheckoutRequestAlias FoodCreateCheckoutRequest
-
 type foodCreateCheckoutRequestUnmarshal struct {
-	foodCreateCheckoutRequestAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Currency     string                     `json:"currency"`
+	FoodCheckout *FoodCheckoutExtension     `json:"food_checkout,omitzero"`
+	Extensions   map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -358,26 +364,25 @@ func (v FoodCreateCheckoutRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FoodCreateCheckoutRequest) UnmarshalJSON(data []byte) error {
-	var a foodCreateCheckoutRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FoodCreateCheckoutRequest{}
+	ok, err := unmarshalWithExtensions(data, (*foodCreateCheckoutRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FoodCreateCheckoutRequest(a.foodCreateCheckoutRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FoodCreateCheckoutRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a foodCreateCheckoutRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FoodCreateCheckoutRequest(a.foodCreateCheckoutRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FoodCreateCheckoutRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*foodCreateCheckoutRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FoodCreateCheckoutRequest.
@@ -480,11 +485,14 @@ var foodExtensionKnownKeys = map[string]struct{}{
 	"modifier_selections":    {},
 }
 
-type foodExtensionAlias FoodExtension
-
 type foodExtensionUnmarshal struct {
-	foodExtensionAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	EstablishmentID      string                     `json:"establishment_id,omitzero"`
+	CuisineTypes         []string                   `json:"cuisine_types,omitzero"`
+	AcceptingOrders      *bool                      `json:"accepting_orders,omitzero"`
+	EstimatedPrepMinutes *int64                     `json:"estimated_prep_minutes,omitzero"`
+	MenuItem             *FoodMenuItemMetadata      `json:"menu_item,omitzero"`
+	ModifierSelections   []FoodModifierSelection    `json:"modifier_selections,omitzero"`
+	Extensions           map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -495,26 +503,25 @@ func (v FoodExtension) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FoodExtension) UnmarshalJSON(data []byte) error {
-	var a foodExtensionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FoodExtension{}
+	ok, err := unmarshalWithExtensions(data, (*foodExtensionUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FoodExtension(a.foodExtensionAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FoodExtension) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a foodExtensionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FoodExtension(a.foodExtensionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FoodExtension{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*foodExtensionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FoodExtension.
@@ -595,11 +602,23 @@ var foodFulfillmentExtensionKnownKeys = map[string]struct{}{
 	"currency":              {},
 }
 
-type foodFulfillmentExtensionAlias FoodFulfillmentExtension
-
 type foodFulfillmentExtensionUnmarshal struct {
-	foodFulfillmentExtensionAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Type                 string                     `json:"type"`
+	ScheduleMode         string                     `json:"schedule_mode,omitzero"`
+	ScheduledWindow      *FoodFulfillmentWindow     `json:"scheduled_window,omitzero"`
+	EstimatedReadyAt     string                     `json:"estimated_ready_at,omitzero"`
+	EstimatedDeliveryAt  string                     `json:"estimated_delivery_at,omitzero"`
+	HandoffPreference    string                     `json:"handoff_preference,omitzero"`
+	DeliveryInstructions string                     `json:"delivery_instructions,omitzero"`
+	PickupInstructions   string                     `json:"pickup_instructions,omitzero"`
+	DropoffLocation      *FoodGeoPoint              `json:"dropoff_location,omitzero"`
+	CurbsideVehicle      *FoodCurbsideVehicle       `json:"curbside_vehicle,omitzero"`
+	TableNumber          string                     `json:"table_number,omitzero"`
+	LocationID           string                     `json:"location_id,omitzero"`
+	Contactless          bool                       `json:"contactless,omitzero"`
+	DeliveryFee          *int64                     `json:"delivery_fee,omitzero"`
+	Currency             string                     `json:"currency,omitzero"`
+	Extensions           map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -610,26 +629,25 @@ func (v FoodFulfillmentExtension) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FoodFulfillmentExtension) UnmarshalJSON(data []byte) error {
-	var a foodFulfillmentExtensionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FoodFulfillmentExtension{}
+	ok, err := unmarshalWithExtensions(data, (*foodFulfillmentExtensionUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FoodFulfillmentExtension(a.foodFulfillmentExtensionAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FoodFulfillmentExtension) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a foodFulfillmentExtensionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FoodFulfillmentExtension(a.foodFulfillmentExtensionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FoodFulfillmentExtension{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*foodFulfillmentExtensionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FoodFulfillmentExtension.
@@ -810,11 +828,13 @@ var foodLineItemCustomizationKnownKeys = map[string]struct{}{
 	"for_person":           {},
 }
 
-type foodLineItemCustomizationAlias FoodLineItemCustomization
-
 type foodLineItemCustomizationUnmarshal struct {
-	foodLineItemCustomizationAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	LineItemID          string                     `json:"line_item_id,omitzero"`
+	Modifiers           []FoodModifierSelection    `json:"modifiers,omitzero"`
+	SpecialInstructions string                     `json:"special_instructions,omitzero"`
+	AllergenNotes       string                     `json:"allergen_notes,omitzero"`
+	ForPerson           string                     `json:"for_person,omitzero"`
+	Extensions          map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -825,26 +845,25 @@ func (v FoodLineItemCustomization) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FoodLineItemCustomization) UnmarshalJSON(data []byte) error {
-	var a foodLineItemCustomizationUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FoodLineItemCustomization{}
+	ok, err := unmarshalWithExtensions(data, (*foodLineItemCustomizationUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FoodLineItemCustomization(a.foodLineItemCustomizationAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FoodLineItemCustomization) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a foodLineItemCustomizationUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FoodLineItemCustomization(a.foodLineItemCustomizationAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FoodLineItemCustomization{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*foodLineItemCustomizationUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FoodLineItemCustomization.
@@ -915,11 +934,18 @@ var foodMenuItemMetadataKnownKeys = map[string]struct{}{
 	"age_restricted":      {},
 }
 
-type foodMenuItemMetadataAlias FoodMenuItemMetadata
-
 type foodMenuItemMetadataUnmarshal struct {
-	foodMenuItemMetadataAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ItemID             string                     `json:"item_id,omitzero"`
+	DietaryTags        []string                   `json:"dietary_tags,omitzero"`
+	Allergens          []string                   `json:"allergens,omitzero"`
+	AllergenDisclaimer string                     `json:"allergen_disclaimer,omitzero"`
+	SpiceLevel         string                     `json:"spice_level,omitzero"`
+	PrepTimeMinutes    *int64                     `json:"prep_time_minutes,omitzero"`
+	Nutrition          *FoodNutritionInfo         `json:"nutrition,omitzero"`
+	ModifierGroups     []FoodModifierGroup        `json:"modifier_groups,omitzero"`
+	Customizable       bool                       `json:"customizable,omitzero"`
+	AgeRestricted      bool                       `json:"age_restricted,omitzero"`
+	Extensions         map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -930,26 +956,25 @@ func (v FoodMenuItemMetadata) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FoodMenuItemMetadata) UnmarshalJSON(data []byte) error {
-	var a foodMenuItemMetadataUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FoodMenuItemMetadata{}
+	ok, err := unmarshalWithExtensions(data, (*foodMenuItemMetadataUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FoodMenuItemMetadata(a.foodMenuItemMetadataAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FoodMenuItemMetadata) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a foodMenuItemMetadataUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FoodMenuItemMetadata(a.foodMenuItemMetadataAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FoodMenuItemMetadata{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*foodMenuItemMetadataUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FoodMenuItemMetadata.
@@ -1033,11 +1058,14 @@ var foodModifierGroupKnownKeys = map[string]struct{}{
 	"options":        {},
 }
 
-type foodModifierGroupAlias FoodModifierGroup
-
 type foodModifierGroupUnmarshal struct {
-	foodModifierGroupAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID            string                     `json:"id"`
+	Title         string                     `json:"title"`
+	MinSelections int64                      `json:"min_selections,omitzero"`
+	MaxSelections int64                      `json:"max_selections,omitzero"`
+	Required      bool                       `json:"required,omitzero"`
+	Options       []FoodModifierOption       `json:"options"`
+	Extensions    map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -1048,26 +1076,25 @@ func (v FoodModifierGroup) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FoodModifierGroup) UnmarshalJSON(data []byte) error {
-	var a foodModifierGroupUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FoodModifierGroup{}
+	ok, err := unmarshalWithExtensions(data, (*foodModifierGroupUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FoodModifierGroup(a.foodModifierGroupAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FoodModifierGroup) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a foodModifierGroupUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FoodModifierGroup(a.foodModifierGroupAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FoodModifierGroup{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*foodModifierGroupUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FoodModifierGroup.
@@ -1133,11 +1160,18 @@ var foodModifierOptionKnownKeys = map[string]struct{}{
 	"available":        {},
 }
 
-type foodModifierOptionAlias FoodModifierOption
-
 type foodModifierOptionUnmarshal struct {
-	foodModifierOptionAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID              string                     `json:"id"`
+	Title           string                     `json:"title"`
+	Description     string                     `json:"description,omitzero"`
+	PriceDelta      *int64                     `json:"price_delta,omitzero"`
+	Currency        string                     `json:"currency,omitzero"`
+	MinQuantity     int64                      `json:"min_quantity,omitzero"`
+	MaxQuantity     int64                      `json:"max_quantity,omitzero"`
+	DefaultQuantity int64                      `json:"default_quantity,omitzero"`
+	Calories        int64                      `json:"calories,omitzero"`
+	Available       *bool                      `json:"available,omitzero"`
+	Extensions      map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -1148,26 +1182,25 @@ func (v FoodModifierOption) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FoodModifierOption) UnmarshalJSON(data []byte) error {
-	var a foodModifierOptionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FoodModifierOption{}
+	ok, err := unmarshalWithExtensions(data, (*foodModifierOptionUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FoodModifierOption(a.foodModifierOptionAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FoodModifierOption) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a foodModifierOptionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FoodModifierOption(a.foodModifierOptionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FoodModifierOption{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*foodModifierOptionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FoodModifierOption.
@@ -1236,11 +1269,15 @@ var foodModifierSelectionKnownKeys = map[string]struct{}{
 	"currency":          {},
 }
 
-type foodModifierSelectionAlias FoodModifierSelection
-
 type foodModifierSelectionUnmarshal struct {
-	foodModifierSelectionAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	GroupID         string                     `json:"group_id,omitzero"`
+	OptionID        string                     `json:"option_id"`
+	Title           string                     `json:"title,omitzero"`
+	Quantity        int64                      `json:"quantity"`
+	UnitPriceDelta  *int64                     `json:"unit_price_delta,omitzero"`
+	TotalPriceDelta *int64                     `json:"total_price_delta,omitzero"`
+	Currency        string                     `json:"currency,omitzero"`
+	Extensions      map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -1251,26 +1288,25 @@ func (v FoodModifierSelection) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FoodModifierSelection) UnmarshalJSON(data []byte) error {
-	var a foodModifierSelectionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FoodModifierSelection{}
+	ok, err := unmarshalWithExtensions(data, (*foodModifierSelectionUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FoodModifierSelection(a.foodModifierSelectionAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FoodModifierSelection) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a foodModifierSelectionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FoodModifierSelection(a.foodModifierSelectionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FoodModifierSelection{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*foodModifierSelectionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FoodModifierSelection.
@@ -1401,11 +1437,23 @@ var foodTipExtensionKnownKeys = map[string]struct{}{
 	"adjustments":                  {},
 }
 
-type foodTipExtensionAlias FoodTipExtension
-
 type foodTipExtensionUnmarshal struct {
-	foodTipExtensionAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Mode                      string                     `json:"mode,omitzero"`
+	SelectedPresetID          string                     `json:"selected_preset_id,omitzero"`
+	Amount                    *int64                     `json:"amount,omitzero"`
+	CustomAmount              *int64                     `json:"custom_amount,omitzero"`
+	PercentageBps             *int64                     `json:"percentage_bps,omitzero"`
+	Currency                  string                     `json:"currency,omitzero"`
+	Recipient                 string                     `json:"recipient,omitzero"`
+	Timing                    string                     `json:"timing,omitzero"`
+	Taxable                   bool                       `json:"taxable,omitzero"`
+	EditablePostCheckout      bool                       `json:"editable_post_checkout,omitzero"`
+	PostCheckoutWindowMinutes int64                      `json:"post_checkout_window_minutes,omitzero"`
+	MinAmount                 *int64                     `json:"min_amount,omitzero"`
+	MaxAmount                 *int64                     `json:"max_amount,omitzero"`
+	Presets                   []FoodTipPreset            `json:"presets,omitzero"`
+	Adjustments               []FoodTipAdjustment        `json:"adjustments,omitzero"`
+	Extensions                map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -1416,26 +1464,25 @@ func (v FoodTipExtension) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FoodTipExtension) UnmarshalJSON(data []byte) error {
-	var a foodTipExtensionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FoodTipExtension{}
+	ok, err := unmarshalWithExtensions(data, (*foodTipExtensionUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FoodTipExtension(a.foodTipExtensionAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FoodTipExtension) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a foodTipExtensionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FoodTipExtension(a.foodTipExtensionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FoodTipExtension{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*foodTipExtensionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FoodTipExtension.
@@ -1610,11 +1657,10 @@ var foodUpdateCheckoutRequestKnownKeys = map[string]struct{}{
 	"food_checkout": {},
 }
 
-type foodUpdateCheckoutRequestAlias FoodUpdateCheckoutRequest
-
 type foodUpdateCheckoutRequestUnmarshal struct {
-	foodUpdateCheckoutRequestAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID           string                     `json:"id,omitzero"`
+	FoodCheckout *FoodCheckoutExtension     `json:"food_checkout,omitzero"`
+	Extensions   map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -1625,26 +1671,25 @@ func (v FoodUpdateCheckoutRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FoodUpdateCheckoutRequest) UnmarshalJSON(data []byte) error {
-	var a foodUpdateCheckoutRequestUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FoodUpdateCheckoutRequest{}
+	ok, err := unmarshalWithExtensions(data, (*foodUpdateCheckoutRequestUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FoodUpdateCheckoutRequest(a.foodUpdateCheckoutRequestAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FoodUpdateCheckoutRequest) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a foodUpdateCheckoutRequestUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FoodUpdateCheckoutRequest(a.foodUpdateCheckoutRequestAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FoodUpdateCheckoutRequest{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*foodUpdateCheckoutRequestUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FoodUpdateCheckoutRequest.

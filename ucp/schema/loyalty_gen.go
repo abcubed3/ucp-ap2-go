@@ -27,11 +27,13 @@ var loyaltyAccountKnownKeys = map[string]struct{}{
 	"currency_value": {},
 }
 
-type loyaltyAccountAlias LoyaltyAccount
-
 type loyaltyAccountUnmarshal struct {
-	loyaltyAccountAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ProgramID     string                     `json:"program_id"`
+	MemberID      string                     `json:"member_id"`
+	Tier          string                     `json:"tier,omitzero"`
+	PointsBalance int64                      `json:"points_balance,omitzero"`
+	CurrencyValue *Money                     `json:"currency_value,omitzero"`
+	Extensions    map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -42,26 +44,25 @@ func (v LoyaltyAccount) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LoyaltyAccount) UnmarshalJSON(data []byte) error {
-	var a loyaltyAccountUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = LoyaltyAccount{}
+	ok, err := unmarshalWithExtensions(data, (*loyaltyAccountUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = LoyaltyAccount(a.loyaltyAccountAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *LoyaltyAccount) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a loyaltyAccountUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LoyaltyAccount(a.loyaltyAccountAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LoyaltyAccount{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*loyaltyAccountUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on LoyaltyAccount.
@@ -112,8 +113,11 @@ var loyaltyExtensionKnownKeys = map[string]struct{}{
 type loyaltyExtensionAlias LoyaltyExtension
 
 type loyaltyExtensionUnmarshal struct {
-	loyaltyExtensionAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Account      *LoyaltyAccount                `json:"account,omitzero"`
+	Programs     map[string]LoyaltyProgramEntry `json:"programs,omitzero"`
+	Redemptions  []LoyaltyRedemption            `json:"redemptions,omitzero"`
+	PointsEarned int64                          `json:"points_earned,omitzero"`
+	Extensions   map[string]json.RawMessage     `json:",embed"`
 }
 
 // LoyaltyProgramEntry represents the UCP LoyaltyProgramEntry schema type.
@@ -140,11 +144,16 @@ var loyaltyProgramEntryKnownKeys = map[string]struct{}{
 	"enrollment_url": {},
 }
 
-type loyaltyProgramEntryAlias LoyaltyProgramEntry
-
 type loyaltyProgramEntryUnmarshal struct {
-	loyaltyProgramEntryAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	MemberID      string                     `json:"member_id,omitzero"`
+	Tier          string                     `json:"tier,omitzero"`
+	PointsBalance int64                      `json:"points_balance,omitzero"`
+	PointsToEarn  int64                      `json:"points_to_earn,omitzero"`
+	PointsEarned  int64                      `json:"points_earned,omitzero"`
+	CurrencyValue *Money                     `json:"currency_value,omitzero"`
+	MemberPrice   *Money                     `json:"member_price,omitzero"`
+	EnrollmentURL string                     `json:"enrollment_url,omitzero"`
+	Extensions    map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -155,26 +164,25 @@ func (v LoyaltyProgramEntry) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LoyaltyProgramEntry) UnmarshalJSON(data []byte) error {
-	var a loyaltyProgramEntryUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = LoyaltyProgramEntry{}
+	ok, err := unmarshalWithExtensions(data, (*loyaltyProgramEntryUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = LoyaltyProgramEntry(a.loyaltyProgramEntryAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *LoyaltyProgramEntry) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a loyaltyProgramEntryUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LoyaltyProgramEntry(a.loyaltyProgramEntryAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LoyaltyProgramEntry{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*loyaltyProgramEntryUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on LoyaltyProgramEntry.
@@ -232,11 +240,12 @@ var loyaltyRedemptionKnownKeys = map[string]struct{}{
 	"status":           {},
 }
 
-type loyaltyRedemptionAlias LoyaltyRedemption
-
 type loyaltyRedemptionUnmarshal struct {
-	loyaltyRedemptionAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ProgramID      string                     `json:"program_id"`
+	PointsToRedeem int64                      `json:"points_to_redeem"`
+	DiscountAmount *Money                     `json:"discount_amount,omitzero"`
+	Status         string                     `json:"status,omitzero"`
+	Extensions     map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -247,26 +256,25 @@ func (v LoyaltyRedemption) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *LoyaltyRedemption) UnmarshalJSON(data []byte) error {
-	var a loyaltyRedemptionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = LoyaltyRedemption{}
+	ok, err := unmarshalWithExtensions(data, (*loyaltyRedemptionUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = LoyaltyRedemption(a.loyaltyRedemptionAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *LoyaltyRedemption) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a loyaltyRedemptionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LoyaltyRedemption(a.loyaltyRedemptionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LoyaltyRedemption{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*loyaltyRedemptionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on LoyaltyRedemption.

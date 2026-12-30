@@ -517,8 +517,12 @@ var unmarshalV2Options = jsonv2.JoinOptions(
 // namespace stack on type mismatches (masking errors with "object keyspace is in an invalid state").
 var unmarshalDecodeV2Options = jsonv2.MatchCaseInsensitiveNames(false)
 
+func isJSONNull(data []byte) bool {
+	return bytes.Equal(bytes.TrimSpace(data), []byte("null"))
+}
+
 func unmarshalWithExtensions(data []byte, dst any, ext *map[string]json.RawMessage) (bool, error) {
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+	if isJSONNull(data) {
 		return false, nil
 	}
 	if err := jsonv2.Unmarshal(data, dst, unmarshalV2Options); err != nil {

@@ -52,27 +52,23 @@ func (v BuyerConsentExtension) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON implements json.Unmarshaler for [BuyerConsentExtension] while
 // preserving strict duplicate-key rejection.
 func (v *BuyerConsentExtension) UnmarshalJSON(data []byte) error {
-	var a buyerConsentExtensionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if isJSONNull(data) {
+		return nil
 	}
-	*v = BuyerConsentExtension(a.buyerConsentExtensionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = BuyerConsentExtension{}
+	_, err := unmarshalWithExtensions(data, (*buyerConsentExtensionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom for
 // [BuyerConsentExtension] while preserving strict duplicate-key rejection.
 func (v *BuyerConsentExtension) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a buyerConsentExtensionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = BuyerConsentExtension(a.buyerConsentExtensionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = BuyerConsentExtension{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*buyerConsentExtensionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Purposes returns the decoded canonical UCP 2026-08-25 reverse-DNS purpose map

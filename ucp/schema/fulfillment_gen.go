@@ -39,8 +39,16 @@ var fulfillmentKnownKeys = map[string]struct{}{
 type fulfillmentAlias Fulfillment
 
 type fulfillmentUnmarshal struct {
-	fulfillmentAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Methods          []string                     `json:"methods,omitzero"`
+	SelectedOptionID string                       `json:"selected_option_id,omitzero"`
+	Options          []FulfillmentOption          `json:"options,omitzero"`
+	Destination      *PostalAddress               `json:"destination,omitzero"`
+	LocationID       string                       `json:"location_id,omitzero"`
+	Instructions     string                       `json:"instructions,omitzero"`
+	TimeWindow       *FulfillmentTimeWindow       `json:"time_window,omitzero"`
+	Groups           []FulfillmentGroup           `json:"groups,omitzero"`
+	AvailableMethods []FulfillmentAvailableMethod `json:"available_methods,omitzero"`
+	Extensions       map[string]json.RawMessage   `json:",embed"`
 }
 
 // FulfillmentAvailableMethod represents the UCP FulfillmentAvailableMethod schema type.
@@ -59,11 +67,12 @@ var fulfillmentAvailableMethodKnownKeys = map[string]struct{}{
 	"description":    {},
 }
 
-type fulfillmentAvailableMethodAlias FulfillmentAvailableMethod
-
 type fulfillmentAvailableMethodUnmarshal struct {
-	fulfillmentAvailableMethodAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	Type          string                     `json:"type"`
+	LineItemIDs   []string                   `json:"line_item_ids"`
+	FulfillableOn *string                    `json:"fulfillable_on,omitzero"`
+	Description   string                     `json:"description,omitzero"`
+	Extensions    map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -74,26 +83,25 @@ func (v FulfillmentAvailableMethod) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FulfillmentAvailableMethod) UnmarshalJSON(data []byte) error {
-	var a fulfillmentAvailableMethodUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FulfillmentAvailableMethod{}
+	ok, err := unmarshalWithExtensions(data, (*fulfillmentAvailableMethodUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FulfillmentAvailableMethod(a.fulfillmentAvailableMethodAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FulfillmentAvailableMethod) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a fulfillmentAvailableMethodUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FulfillmentAvailableMethod(a.fulfillmentAvailableMethodAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FulfillmentAvailableMethod{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*fulfillmentAvailableMethodUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FulfillmentAvailableMethod.
@@ -148,11 +156,17 @@ var fulfillmentGroupKnownKeys = map[string]struct{}{
 	"instructions":       {},
 }
 
-type fulfillmentGroupAlias FulfillmentGroup
-
 type fulfillmentGroupUnmarshal struct {
-	fulfillmentGroupAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	ID               string                     `json:"id"`
+	Method           string                     `json:"method,omitzero"`
+	LineItemIDs      []string                   `json:"line_item_ids"`
+	SelectedOptionID string                     `json:"selected_option_id,omitzero"`
+	Options          []FulfillmentOption        `json:"options,omitzero"`
+	Destination      *PostalAddress             `json:"destination,omitzero"`
+	LocationID       string                     `json:"location_id,omitzero"`
+	TimeWindow       *FulfillmentTimeWindow     `json:"time_window,omitzero"`
+	Instructions     string                     `json:"instructions,omitzero"`
+	Extensions       map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -163,26 +177,25 @@ func (v FulfillmentGroup) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *FulfillmentGroup) UnmarshalJSON(data []byte) error {
-	var a fulfillmentGroupUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = FulfillmentGroup{}
+	ok, err := unmarshalWithExtensions(data, (*fulfillmentGroupUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = FulfillmentGroup(a.fulfillmentGroupAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *FulfillmentGroup) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a fulfillmentGroupUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = FulfillmentGroup(a.fulfillmentGroupAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = FulfillmentGroup{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*fulfillmentGroupUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on FulfillmentGroup.

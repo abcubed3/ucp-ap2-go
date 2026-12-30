@@ -239,26 +239,22 @@ func (v LoyaltyExtension) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler for [LoyaltyExtension].
 func (v *LoyaltyExtension) UnmarshalJSON(data []byte) error {
-	var a loyaltyExtensionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if isJSONNull(data) {
+		return nil
 	}
-	*v = LoyaltyExtension(a.loyaltyExtensionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LoyaltyExtension{}
+	_, err := unmarshalWithExtensions(data, (*loyaltyExtensionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom for [LoyaltyExtension].
 func (v *LoyaltyExtension) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a loyaltyExtensionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = LoyaltyExtension(a.loyaltyExtensionAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = LoyaltyExtension{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*loyaltyExtensionUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Memberships decodes canonical UCP 2026-08-25 reverse-DNS keyed

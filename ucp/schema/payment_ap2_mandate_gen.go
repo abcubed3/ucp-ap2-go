@@ -27,11 +27,10 @@ var aP2EnvelopeKnownKeys = map[string]struct{}{
 	"checkout_mandate":       {},
 }
 
-type aP2EnvelopeAlias AP2Envelope
-
 type aP2EnvelopeUnmarshal struct {
-	aP2EnvelopeAlias
-	Extensions map[string]json.RawMessage `json:",embed"`
+	MerchantAuthorization string                     `json:"merchant_authorization,omitzero"`
+	CheckoutMandate       string                     `json:"checkout_mandate,omitzero"`
+	Extensions            map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
@@ -42,26 +41,25 @@ func (v AP2Envelope) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
 func (v *AP2Envelope) UnmarshalJSON(data []byte) error {
-	var a aP2EnvelopeUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if isJSONNull(data) {
+		return nil
+	}
+	*v = AP2Envelope{}
+	ok, err := unmarshalWithExtensions(data, (*aP2EnvelopeUnmarshal)(v), &v.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = AP2Envelope(a.aP2EnvelopeAlias)
-	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
 func (v *AP2Envelope) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a aP2EnvelopeUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
+	if dec.PeekKind() == 'n' {
+		return dec.SkipValue()
 	}
-	*v = AP2Envelope(a.aP2EnvelopeAlias)
-	v.Extensions = a.Extensions
-	return nil
+	*v = AP2Envelope{}
+	_, err := unmarshalWithExtensionsFrom(dec, (*aP2EnvelopeUnmarshal)(v), &v.Extensions)
+	return err
 }
 
 // Validate checks schema constraints on AP2Envelope.
