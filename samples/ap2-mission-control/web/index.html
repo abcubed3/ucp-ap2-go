@@ -4,10 +4,12 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AP2 Mission Control — Interactive 4-Role Studio</title>
-    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="./demo-a11y.css" />
+    <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <header class="topbar" id="topbar">
+    <a class="skip-link" href="#main">Skip to interactive studio</a>
+    <header class="topbar" id="topbar" data-surface="dark">
       <div class="topbar-inner">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -15,14 +17,14 @@
           <span class="chip chip-dark">AP2 v0.2 · UCP 2026-08-25</span>
         </div>
         <div class="topbar-actions">
-          <span class="status-pill"><i id="conn-dot"></i><span id="conn-label">Connecting SSE…</span></span>
+          <span class="status-pill"><i id="conn-dot"></i><span id="conn-label" role="status" aria-live="polite" aria-atomic="true">Connecting SSE…</span></span>
           <span class="chip" id="llm-chip">LLM: mock</span>
           <button type="button" class="btn-ghost" id="btn-reset">Reset Session</button>
         </div>
       </div>
     </header>
 
-    <main class="studio">
+    <main class="studio" id="main" tabindex="-1">
       <!-- Left Column: ADK Agent Chat, Wallet Drawer, Chaos Bar -->
       <section class="pane pane-left">
         <div class="card wallet-card">
@@ -31,7 +33,7 @@
               <span class="eyebrow">USER WALLET · OpenID4VP (com.emvco.dpc)</span>
               <h2>Delegation &amp; Guardrails</h2>
             </div>
-            <span class="badge" id="delegation-badge">Not Delegated</span>
+            <span class="badge" id="delegation-badge" role="status" aria-live="polite" aria-atomic="true">Not Delegated</span>
           </div>
           <div class="wallet-controls">
             <div class="mode-toggle" role="group" aria-label="Authorization mode">
@@ -56,6 +58,7 @@
               <h3>Inject Protocol Faults Live</h3>
             </div>
             <button type="button" class="btn-danger-outline" id="btn-replay">Replay Last Mandate <span id="replay-count"></span></button>
+            <span class="sr-only" id="replay-status" role="status" aria-live="polite" aria-atomic="true"></span>
           </div>
           <div class="chaos-grid">
             <label class="chaos-toggle">
@@ -116,7 +119,7 @@
 
       <!-- Right Column: Topology Swimlane + Crypto X-Ray Inspector -->
       <section class="pane pane-right">
-        <div class="card topology-card">
+        <div class="card topology-card" data-surface="dark">
           <div class="card-head">
             <div>
               <span class="eyebrow">LIVE 4-ROLE PROTOCOL TOPOLOGY</span>
@@ -180,6 +183,9 @@
         </div>
       </section>
     </main>
+
+    <div class="sr-only" id="status-region" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div class="sr-only" id="alert-region" role="alert" aria-live="assertive" aria-atomic="true"></div>
 
     <script src="app.js"></script>
   </body>

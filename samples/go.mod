@@ -6,7 +6,7 @@ require (
 	ap2.abcubed3.dev v0.6.0
 	google.golang.org/adk/v2 v2.11.0
 	google.golang.org/genai v1.82.0
-	ucp.abcubed3.dev v0.0.0-00010101000000-000000000000
+	ucp.abcubed3.dev v0.6.0
 )
 
 require (

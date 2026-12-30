@@ -351,54 +351,216 @@ func ValidateSplitPaymentCombination(instruments []schema.PaymentInstrument, cfg
 	return fmt.Errorf("%w: payment instrument types do not match any allowed split combination", ErrInvalidSplitAllocation)
 }
 
+const (
+	maxSplitFlowNodes = 4096
+	maxSplitFlowSteps = 1_000_000
+)
+
+type splitFlowEdge struct {
+	to  int
+	rev int
+	cap int
+}
+
+type splitDinicSolver struct {
+	adj   [][]splitFlowEdge
+	level []int
+	iter  []int
+	queue []int
+	steps int
+}
+
+func newSplitDinicSolver(n int) *splitDinicSolver {
+	return &splitDinicSolver{
+		adj:   make([][]splitFlowEdge, n),
+		level: make([]int, n),
+		iter:  make([]int, n),
+		queue: make([]int, 0, n),
+	}
+}
+
+func (d *splitDinicSolver) addEdge(from, to, capacity int) {
+	if capacity <= 0 {
+		return
+	}
+	fwd := splitFlowEdge{to: to, rev: len(d.adj[to]), cap: capacity}
+	rev := splitFlowEdge{to: from, rev: len(d.adj[from]), cap: 0}
+	d.adj[from] = append(d.adj[from], fwd)
+	d.adj[to] = append(d.adj[to], rev)
+}
+
+func (d *splitDinicSolver) bfs(src, sink int) bool {
+	for i := range d.level {
+		d.level[i] = -1
+	}
+	d.level[src] = 0
+	d.queue = append(d.queue[:0], src)
+	for head := 0; head < len(d.queue); head++ {
+		u := d.queue[head]
+		for _, e := range d.adj[u] {
+			if e.cap > 0 && d.level[e.to] < 0 {
+				d.level[e.to] = d.level[u] + 1
+				d.queue = append(d.queue, e.to)
+			}
+		}
+	}
+	return d.level[sink] >= 0
+}
+
+func (d *splitDinicSolver) dfs(u, sink, pushed int) int {
+	if u == sink || pushed == 0 {
+		return pushed
+	}
+	for ; d.iter[u] < len(d.adj[u]); d.iter[u]++ {
+		d.steps++
+		if d.steps > maxSplitFlowSteps {
+			return 0
+		}
+		e := &d.adj[u][d.iter[u]]
+		if e.cap <= 0 || d.level[e.to] != d.level[u]+1 {
+			continue
+		}
+		tr := d.dfs(e.to, sink, min(pushed, e.cap))
+		if tr > 0 {
+			e.cap -= tr
+			d.adj[e.to][e.rev].cap += tr
+			return tr
+		}
+	}
+	return 0
+}
+
+func (d *splitDinicSolver) maxFlow(src, sink, limit int) int {
+	flow := 0
+	maxPhases := len(d.adj)
+	for phase := 0; phase < maxPhases && flow < limit && d.steps <= maxSplitFlowSteps; phase++ {
+		if !d.bfs(src, sink) {
+			break
+		}
+		clear(d.iter)
+		for flow < limit && d.steps <= maxSplitFlowSteps {
+			pushed := d.dfs(src, sink, limit-flow)
+			if pushed == 0 {
+				break
+			}
+			flow += pushed
+		}
+	}
+	return flow
+}
+
 func matchInstrumentCombination(instruments []schema.PaymentInstrument, combo []schema.InstrumentGroup) bool {
-	counts := make([]int, len(combo))
+	total := len(instruments)
 	mins := make([]int, len(combo))
 	maxs := make([]int, len(combo))
+	sumMins := 0
+	sumMaxs := 0
 	for i, g := range combo {
+		minVal := 0
 		if g.Min != nil {
-			mins[i] = *g.Min
+			minVal = *g.Min
 		}
-		maxs[i] = 1
+		maxVal := 1
 		if g.Max != nil {
-			maxs[i] = *g.Max
+			maxVal = *g.Max
+		}
+		if minVal < 0 || maxVal < minVal {
+			return false
+		}
+		if minVal > total-sumMins {
+			return false
+		}
+		sumMins += minVal
+		if sumMaxs < total {
+			if maxVal >= total-sumMaxs {
+				sumMaxs = total
+			} else {
+				sumMaxs += maxVal
+			}
+		}
+		mins[i] = minVal
+		if maxVal > total {
+			maxVal = total
+		}
+		maxs[i] = maxVal
+	}
+	if total < sumMins || total > sumMaxs {
+		return false
+	}
+	if total == 0 {
+		return true
+	}
+
+	typeIndex := make(map[string]int, total)
+	typeCounts := make([]int, 0, total)
+	for i := range instruments {
+		t := instruments[i].Type
+		if idx, ok := typeIndex[t]; ok {
+			typeCounts[idx]++
+		} else {
+			typeIndex[t] = len(typeCounts)
+			typeCounts = append(typeCounts, 1)
 		}
 	}
 
-	var backtrack func(idx int) bool
-	backtrack = func(idx int) bool {
-		if idx == len(instruments) {
-			for i := range combo {
-				if counts[i] < mins[i] {
-					return false
-				}
-			}
-			return true
-		}
-		t := instruments[idx].Type
-		for i, g := range combo {
-			if counts[i] >= maxs[i] {
-				continue
-			}
-			matched := false
-			for _, gt := range g.Types {
-				if gt == t {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-			counts[i]++
-			if backtrack(idx + 1) {
-				return true
-			}
-			counts[i]--
-		}
+	numTypes := len(typeCounts)
+	numGroups := len(combo)
+	// Graph nodes: src (0), types [1..numTypes], groups [1+numTypes..numTypes+numGroups], slack, sink.
+	numNodes := 3 + numTypes + numGroups
+	if numNodes > maxSplitFlowNodes {
 		return false
 	}
-	return backtrack(0)
+
+	src := 0
+	typeBase := 1
+	groupBase := typeBase + numTypes
+	slack := groupBase + numGroups
+	sink := slack + 1
+
+	solver := newSplitDinicSolver(numNodes)
+	for tIdx, count := range typeCounts {
+		solver.addEdge(src, typeBase+tIdx, count)
+	}
+
+	lastSeenGroup := make([]int, numTypes)
+	for i := range lastSeenGroup {
+		lastSeenGroup[i] = -1
+	}
+	typeMatched := make([]bool, numTypes)
+
+	for gIdx, g := range combo {
+		groupNode := groupBase + gIdx
+		groupSupply := 0
+		for _, gt := range g.Types {
+			tIdx, ok := typeIndex[gt]
+			if !ok || lastSeenGroup[tIdx] == gIdx {
+				continue
+			}
+			lastSeenGroup[tIdx] = gIdx
+			typeMatched[tIdx] = true
+			groupSupply += typeCounts[tIdx]
+			solver.addEdge(typeBase+tIdx, groupNode, min(typeCounts[tIdx], maxs[gIdx]))
+		}
+		if groupSupply < mins[gIdx] {
+			return false
+		}
+		if mins[gIdx] > 0 {
+			solver.addEdge(groupNode, sink, mins[gIdx])
+		}
+		if maxs[gIdx] > mins[gIdx] {
+			solver.addEdge(groupNode, slack, maxs[gIdx]-mins[gIdx])
+		}
+	}
+	for _, matched := range typeMatched {
+		if !matched {
+			return false
+		}
+	}
+	if total > sumMins {
+		solver.addEdge(slack, sink, total-sumMins)
+	}
+
+	return solver.maxFlow(src, sink, total) == total
 }
 
 // ResolveSelectablePaymentTerm resolves canonical UCP 2026-08-25 selectable

@@ -54,3 +54,198 @@ func TestReadUCPSchemaVersion(t *testing.T) {
 		t.Fatalf("ReadUCPSchemaVersion = (%q, %v)", ver, err)
 	}
 }
+
+func writeSyncedRepoFixture(t *testing.T, ap2Ver, ucpVer string) string {
+	t.Helper()
+	root := t.TempDir()
+	ap2NoV := strings.TrimPrefix(ap2Ver, "v")
+	ucpNoV := strings.TrimPrefix(ucpVer, "v")
+	ap2Parts := strings.Split(ap2NoV, ".")
+	ucpParts := strings.Split(ucpNoV, ".")
+	ap2Series := "v" + ap2Parts[0] + "." + ap2Parts[1] + ".x"
+	ucpSeries := "v" + ucpParts[0] + "." + ucpParts[1] + ".x"
+
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("README.md", strings.Join([]string{
+		"go get ap2.abcubed3.dev@" + ap2Ver,
+		"go get ap2.abcubed3.dev/otel@" + ap2Ver,
+		"go get ucp.abcubed3.dev@" + ucpVer,
+		"go get ucp.abcubed3.dev/otel@" + ucpVer,
+		"go get ucp.abcubed3.dev/connect@" + ucpVer,
+	}, "\n")+"\n")
+	write("ap2/README.md", "go get ap2.abcubed3.dev@"+ap2Ver+"\n")
+	write("otel/ap2/README.md", "go get ap2.abcubed3.dev/otel@"+ap2Ver+"\nap2otel.WithInstrumentationVersion(\""+ap2NoV+"\")\n")
+	write("ucp/README.md", "go get ucp.abcubed3.dev@"+ucpVer+"\nap2.abcubed3.dev "+ap2Ver+"\n")
+	write("otel/ucp/README.md", "go get ucp.abcubed3.dev/otel@"+ucpVer+"\nucpotel.WithInstrumentationVersion(\""+ucpNoV+"\")\n")
+	write("connect/README.md", "go get ucp.abcubed3.dev/connect@"+ucpVer+"\n")
+	write("examples/go.mod", "module example.com/examples\n\ngo 1.27\n\nrequire (\n\tap2.abcubed3.dev "+ap2Ver+"\n\tap2.abcubed3.dev/otel "+ap2Ver+"\n\tucp.abcubed3.dev "+ucpVer+"\n\tucp.abcubed3.dev/otel "+ucpVer+"\n\tucp.abcubed3.dev/connect "+ucpVer+"\n)\n")
+	write("conformance/go.mod", "module example.com/conformance\n\ngo 1.27\n\nrequire (\n\tap2.abcubed3.dev "+ap2Ver+"\n\tucp.abcubed3.dev "+ucpVer+"\n)\n")
+	write("samples/go.mod", "module example.com/samples\n\ngo 1.27\n\nrequire (\n\tap2.abcubed3.dev "+ap2Ver+"\n\tucp.abcubed3.dev "+ucpVer+"\n)\n")
+	write("sites/ap2/index.html", `<code>go get ap2.abcubed3.dev@`+ap2Ver+`</code>`)
+	write("sites/ucp/index.html", `<code>go get ucp.abcubed3.dev@`+ucpVer+`</code>`)
+	write("sites/ucp/script.js", "const m = {\n  ucp: \"go get ucp.abcubed3.dev@"+ucpVer+"\",\n  otel: \"go get ucp.abcubed3.dev/otel@"+ucpVer+"\",\n};\n")
+	write("SECURITY.md", strings.Join([]string{
+		"| `ap2` | `ap2.abcubed3.dev` | `" + ap2Series + "` |",
+		"| `otel/ap2` | `ap2.abcubed3.dev/otel` | `" + ap2Series + "` |",
+		"| `ucp` | `ucp.abcubed3.dev` | `" + ucpSeries + "` |",
+		"| `otel/ucp` | `ucp.abcubed3.dev/otel` | `" + ucpSeries + "` |",
+		"| `connect` | `ucp.abcubed3.dev/connect` | `" + ucpSeries + "` |",
+		"",
+		"Security advisories and patches are backported only to the active `" + ap2Series + "` line until the next minor release supersedes it.",
+	}, "\n")+"\n")
+	return root
+}
+
+func TestAssertVersionAlignmentTargetsAndDrift(t *testing.T) {
+	t.Parallel()
+
+	t.Run("all aligned", func(t *testing.T) {
+		t.Parallel()
+		root := writeSyncedRepoFixture(t, "v0.6.0", "v0.6.0")
+		if err := assertReadmeAndExamplesVersions(root, "all", "v0.6.0", "v0.6.0", "v0.6.0", "v0.6.0"); err != nil {
+			t.Fatalf("expected aligned fixture to pass: %v", err)
+		}
+	})
+
+	t.Run("ap2 target ignores ucp version", func(t *testing.T) {
+		t.Parallel()
+		root := writeSyncedRepoFixture(t, "v0.6.1", "v0.5.0")
+		if err := assertReadmeAndExamplesVersions(root, "ap2", "v0.6.1", "v0.6.1", "v0.5.0", "v0.5.0"); err != nil {
+			t.Fatalf("expected ap2 target to pass: %v", err)
+		}
+	})
+
+	t.Run("ucp target ignores ap2 version", func(t *testing.T) {
+		t.Parallel()
+		root := writeSyncedRepoFixture(t, "v0.5.0", "v0.6.1")
+		if err := assertReadmeAndExamplesVersions(root, "ucp", "v0.6.1", "v0.5.0", "v0.6.1", "v0.5.0"); err != nil {
+			t.Fatalf("expected ucp target to pass: %v", err)
+		}
+	})
+
+	driftCases := []struct {
+		name        string
+		target      string
+		file        string
+		oldSubstr   string
+		newSubstr   string
+		wantErrPart string
+	}{
+		{
+			name:        "conformance ap2 drift",
+			target:      "all",
+			file:        "conformance/go.mod",
+			oldSubstr:   "ap2.abcubed3.dev v0.6.0",
+			newSubstr:   "ap2.abcubed3.dev v0.5.0",
+			wantErrPart: "conformance/go.mod must require ap2.abcubed3.dev v0.6.0",
+		},
+		{
+			name:        "conformance ucp drift",
+			target:      "ucp",
+			file:        "conformance/go.mod",
+			oldSubstr:   "ucp.abcubed3.dev v0.6.0",
+			newSubstr:   "ucp.abcubed3.dev v0.0.0",
+			wantErrPart: "conformance/go.mod must require ucp.abcubed3.dev v0.6.0",
+		},
+		{
+			name:        "samples ap2 drift",
+			target:      "ap2",
+			file:        "samples/go.mod",
+			oldSubstr:   "ap2.abcubed3.dev v0.6.0",
+			newSubstr:   "ap2.abcubed3.dev v0.5.0",
+			wantErrPart: "samples/go.mod must require ap2.abcubed3.dev v0.6.0",
+		},
+		{
+			name:        "samples ucp drift",
+			target:      "all",
+			file:        "samples/go.mod",
+			oldSubstr:   "ucp.abcubed3.dev v0.6.0",
+			newSubstr:   "ucp.abcubed3.dev v0.0.0-00010101000000-000000000000",
+			wantErrPart: "samples/go.mod must require ucp.abcubed3.dev v0.6.0",
+		},
+		{
+			name:        "sites ap2 index drift",
+			target:      "ap2",
+			file:        "sites/ap2/index.html",
+			oldSubstr:   "ap2.abcubed3.dev@v0.6.0",
+			newSubstr:   "ap2.abcubed3.dev@v0.5.0",
+			wantErrPart: "sites/ap2/index.html",
+		},
+		{
+			name:        "sites ucp index drift",
+			target:      "ucp",
+			file:        "sites/ucp/index.html",
+			oldSubstr:   "ucp.abcubed3.dev@v0.6.0",
+			newSubstr:   "ucp.abcubed3.dev@v0.5.0",
+			wantErrPart: "sites/ucp/index.html",
+		},
+		{
+			name:        "sites ucp script drift",
+			target:      "all",
+			file:        "sites/ucp/script.js",
+			oldSubstr:   "ucp.abcubed3.dev/otel@v0.6.0",
+			newSubstr:   "ucp.abcubed3.dev/otel@v0.5.0",
+			wantErrPart: "sites/ucp/script.js",
+		},
+		{
+			name:        "security policy ap2 row drift",
+			target:      "ap2",
+			file:        "SECURITY.md",
+			oldSubstr:   "| `ap2` | `ap2.abcubed3.dev` | `v0.6.x` |",
+			newSubstr:   "| `ap2` | `ap2.abcubed3.dev` | `v0.4.x` |",
+			wantErrPart: "SECURITY.md row for ap2 must list `v0.6.x`",
+		},
+		{
+			name:        "security policy ucp row drift",
+			target:      "ucp",
+			file:        "SECURITY.md",
+			oldSubstr:   "| `connect` | `ucp.abcubed3.dev/connect` | `v0.6.x` |",
+			newSubstr:   "| `connect` | `ucp.abcubed3.dev/connect` | `v0.4.x` |",
+			wantErrPart: "SECURITY.md row for connect must list `v0.6.x`",
+		},
+		{
+			name:        "security policy active line drift",
+			target:      "all",
+			file:        "SECURITY.md",
+			oldSubstr:   "the active `v0.6.x` line",
+			newSubstr:   "the active `v0.4.x` line",
+			wantErrPart: "SECURITY.md must contain \"the active `v0.6.x` line\"",
+		},
+	}
+
+	for _, tc := range driftCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := writeSyncedRepoFixture(t, "v0.6.0", "v0.6.0")
+			path := filepath.Join(root, filepath.FromSlash(tc.file))
+			b, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replaced := strings.Replace(string(b), tc.oldSubstr, tc.newSubstr, 1)
+			if replaced == string(b) {
+				t.Fatalf("fixture did not contain %q", tc.oldSubstr)
+			}
+			if err := os.WriteFile(path, []byte(replaced), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err = assertReadmeAndExamplesVersions(root, tc.target, "v0.6.0", "v0.6.0", "v0.6.0", "v0.6.0")
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrPart) {
+				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErrPart)
+			}
+		})
+	}
+}

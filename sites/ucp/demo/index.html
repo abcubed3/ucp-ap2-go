@@ -5,30 +5,32 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>UCP Deal Hunter — In-Browser Go WebAssembly Demo</title>
     <link rel="icon" href="../favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./demo-a11y.css" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <a class="sr-only" href="#main">Skip to interactive studio</a>
-    <header class="topbar" id="topbar">
+    <a class="skip-link" href="#main">Skip to interactive studio</a>
+    <header class="topbar" id="topbar" data-surface="dark">
       <div class="topbar-inner">
         <div class="brand">
-          <a href="../" aria-label="Back to UCP for Go" style="display:inline-flex;align-items:center;gap:8px;color:inherit;text-decoration:none">
+          <a href="../" style="display:inline-flex;align-items:center;gap:8px;color:inherit;text-decoration:none">
             <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
             <span>ucp<span class="brand-slash">/</span>go</span>
+            <span class="sr-only"> back to UCP for Go</span>
           </a>
           <span class="brand-slash">·</span>
           <span>deal-hunter</span>
           <span class="chip chip-coral">UCP 2026-08-25 · In-Browser WASM</span>
         </div>
         <div class="topbar-actions">
-          <span class="status-pill"><i id="conn-dot"></i><span id="conn-label">Loading Go WASM…</span></span>
+          <span class="status-pill"><i id="conn-dot"></i><span id="conn-label" role="status" aria-live="polite" aria-atomic="true">Loading Go WASM…</span></span>
           <span class="chip" id="llm-chip">LLM: wasm</span>
           <button type="button" class="btn-ghost" id="btn-reset">Reset Session</button>
         </div>
       </div>
     </header>
 
-    <main class="studio" id="main">
+    <main class="studio" id="main" tabindex="-1">
       <h1 class="sr-only">UCP Deal Hunter — Interactive Multi-Merchant WebAssembly Demo</h1>
       <section class="pane pane-left">
         <div class="card budget-card">
@@ -37,7 +39,7 @@
               <span class="eyebrow">SHARED AUTONOMOUS BUDGET · CREDENTIAL PROVIDER</span>
               <h2>Multi-Merchant Spend Guard</h2>
             </div>
-            <span class="badge" id="budget-badge">$160.00 left</span>
+            <span class="badge" id="budget-badge" role="status" aria-live="polite" aria-atomic="true">$160.00 left</span>
           </div>
           <div class="meter-track">
             <div class="meter-fill" id="budget-fill" style="width: 0%"></div>
@@ -80,7 +82,7 @@
       </section>
 
       <section class="pane pane-right">
-        <div class="card merchants-card">
+        <div class="card merchants-card" data-surface="dark">
           <div class="card-head">
             <div>
               <span class="eyebrow">LIVE HETEROGENEOUS TRANSPORTS</span>
@@ -112,6 +114,9 @@
         </div>
       </section>
     </main>
+
+    <div class="sr-only" id="status-region" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div class="sr-only" id="alert-region" role="alert" aria-live="assertive" aria-atomic="true"></div>
 
     <script>
       window.UCP_WASM_MODE = true;

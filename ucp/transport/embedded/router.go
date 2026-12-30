@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"ucp.abcubed3.dev/discovery"
 	"ucp.abcubed3.dev/negotiate"
 	"ucp.abcubed3.dev/payment"
 	"ucp.abcubed3.dev/schema"
@@ -881,7 +882,9 @@ func (r *HostRouter) executeMethod(ctx context.Context, req *Request) (any, erro
 		if err := decodeRequiredParams(req.Params, &params); err != nil {
 			return nil, err
 		}
-		if err := params.Validate(); err != nil {
+		if err := params.ValidateWithOptions(discovery.URLValidationOptions{
+			AllowInsecureLoopback: r.cfg.originOpts.AllowInsecureLoopback,
+		}); err != nil {
 			return nil, NewRPCError(CodeInvalidParams, err.Error(), ErrInvalidEnvelope)
 		}
 		key := r.resolveSessionKey(params.SessionID, params.CheckoutID)
