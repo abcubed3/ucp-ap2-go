@@ -82,9 +82,8 @@ Every custom backend must return (or wrap with `%w`) the exact sentinel errors b
 
 ### 6. `a2a.TaskStore`
 * **Key scoping & owner rules:** Key by `rec.Task.ID` bound to `rec.Owner`. Reject empty `rec.Task.ID` with `transport.ErrInvalidRequest`. When an existing task has a non-empty `rec.Owner`, both `Get` and overwriting `Put` must reject callers with a different `owner` using `transport.ErrUnauthorized`.
-* **TTL expiry & priority eviction:** Honor the `ttl` passed to `Put` (configured via `a2a.WithTaskTTL`, default `1h`) and return `a2a.ErrTaskNotFound` for missing or expired tasks. Bounded stores should evict non-checkout tasks before active checkout tasks.
+* **TTL expiry & priority eviction:** Honor the `ttl` passed to `Put` (configured via `a2a.WithTaskTTL`, default `1h`) and return `a2a.ErrTaskNotFound` for missing or expired tasks. Bounded stores should evict non-checkout tasks before active checkout tasks (`transport.OpCreateCheckout`, `OpUpdateCheckout`, `OpCompleteCheckout`). Durable external backends can enforce TTLs via database expiry policies and skip bounded eviction checks with `ucpcheck.WithSkipCapacityCheck()`.
 * **Wiring & stateless fallback:** Wire shared backends with `a2a.WithTaskStore` (and optional `a2a.WithTaskTTL`). When `TaskStore` is `nil`, the A2A server operates statelessly and resolves checkout tasks deterministically via `get_checkout`.
-
 ---
 
 ## Optional AP2 store extensions (reducing remote roundtrips)
@@ -168,7 +167,9 @@ Unlike the UCP stores whose key structs carry `MerchantID` / `TenantID`, AP2's `
 
 ## Verifying custom stores with `ucp/ucpcheck` and `ap2/ap2check`
 
-Both modules ship reusable contract test suites that verify concurrency, deterministic expiry, lease fencing, key scoping, and sentinel errors. Run them in your CI with `go test -race`:
+Both modules ship reusable contract test suites that verify concurrency, expiry, lease fencing, key scoping, and sentinel errors. By default, suites use a fast deterministic synthetic clock and enforce bounded-capacity limits for in-memory stores.
+
+When verifying **external databases** (Redis, PostgreSQL, Cloud Spanner) that rely on server wall-clock time (`PX`/`PEXPIRE`, `NOW()`, `CURRENT_TIMESTAMP()`) and unbounded storage, pass `WithRealClock()` and `WithSkipCapacityCheck()` (and optionally `WithClockSkewTolerance(d)` if your test database has measurable clock skew relative to the test runner). Run them in your CI with `go test -race`:
 
 ### AP2 role stores (`ap2/ap2check`)
 
@@ -186,22 +187,27 @@ import (
 )
 
 func TestCustomAP2StoreContracts(t *testing.T) {
+	opts := []ap2check.SuiteOption{
+		ap2check.WithRealClock(),
+		ap2check.WithSkipCapacityCheck(), // omit for bounded stores
+	}
+
 	t.Run("MandateStore", func(t *testing.T) {
 		ap2check.RunMandateStoreSuite(t, func(t *testing.T, maxEntries int, clock func() time.Time) agent.MandateStore {
 			return NewPostgresMandateStore(t, maxEntries, clock)
-		}, ap2check.WithSkipCapacityCheck()) // omit for bounded stores
+		}, opts...)
 	})
 
 	t.Run("PaymentTokenStore", func(t *testing.T) {
 		ap2check.RunPaymentTokenStoreSuite(t, func(t *testing.T, maxEntries int, clock func() time.Time) provider.PaymentTokenStore {
 			return NewPostgresPaymentTokenStore(t, maxEntries, clock)
-		}, ap2check.WithSkipCapacityCheck())
+		}, opts...)
 	})
 
 	t.Run("SettlementStore", func(t *testing.T) {
 		ap2check.RunSettlementStoreSuite(t, func(t *testing.T, maxSettledRefs int) processor.SettlementStore {
 			return NewPostgresSettlementStore(t, maxSettledRefs)
-		})
+		}, opts...)
 	})
 }
 ```
@@ -224,40 +230,45 @@ import (
 )
 
 func TestRedisStoreContracts(t *testing.T) {
+	opts := []ucpcheck.SuiteOption{
+		ucpcheck.WithRealClock(),
+		ucpcheck.WithSkipCapacityCheck(), // omit for bounded stores
+	}
+
 	t.Run("CheckoutSessionStore", func(t *testing.T) {
 		ucpcheck.RunCheckoutSessionStoreSuite(t, func(t *testing.T, maxEntries int, defaultTTL time.Duration, clock func() time.Time) transport.CheckoutSessionStore {
 			return NewRedisCheckoutSessionStore(t, maxEntries, defaultTTL, clock)
-		})
+		}, opts...)
 	})
 
 	t.Run("IdempotencyStore", func(t *testing.T) {
 		ucpcheck.RunIdempotencyStoreSuite(t, func(t *testing.T, maxEntries int, clock func() time.Time) transport.IdempotencyStore {
 			return NewRedisIdempotencyStore(t, maxEntries, clock)
-		})
+		}, opts...)
 	})
 
 	t.Run("RedemptionStore", func(t *testing.T) {
 		ucpcheck.RunRedemptionStoreSuite(t, func(t *testing.T, maxEntries int, defaultTTL time.Duration, clock func() time.Time) ap2bridge.RedemptionStore {
 			return NewPostgresRedemptionStore(t, maxEntries, defaultTTL, clock)
-		})
+		}, opts...)
 	})
 
 	t.Run("DeduplicationStore", func(t *testing.T) {
 		ucpcheck.RunDeduplicationStoreSuite(t, func(t *testing.T, maxEntries int, clock func() time.Time) webhooks.DeduplicationStore {
 			return NewRedisDeduplicationStore(t, maxEntries, clock)
-		})
+		}, opts...)
 	})
 
 	t.Run("MCPSessionStore", func(t *testing.T) {
 		ucpcheck.RunMCPSessionStoreSuite(t, func(t *testing.T, maxSessions int, clock func() time.Time) mcp.SessionStore {
 			return NewRedisMCPSessionStore(t, maxSessions, clock)
-		})
+		}, opts...)
 	})
 
 	t.Run("A2ATaskStore", func(t *testing.T) {
 		ucpcheck.RunA2ATaskStoreSuite(t, func(t *testing.T, maxTasks int, clock func() time.Time) a2a.TaskStore {
 			return NewRedisA2ATaskStore(t, maxTasks, clock)
-		})
+		}, opts...)
 	})
 }
 ```
