@@ -33,6 +33,9 @@ var (
 	reOtelSDKImp       = regexp.MustCompile(`^go\.opentelemetry\.io/otel/sdk(/|$)`)
 	reAP2TagAt         = regexp.MustCompile(`ap2\.abcubed3\.dev(/otel)?@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?`)
 	reUCPTagAt         = regexp.MustCompile(`ucp\.abcubed3\.dev(/(otel|connect))?@v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?`)
+	reMCPSDKSpace      = regexp.MustCompile(`github\.com/modelcontextprotocol/go-sdk v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?`)
+	reConnectRPCSpace  = regexp.MustCompile(`connectrpc\.com/connect v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?`)
+	reProtobufSpace    = regexp.MustCompile(`google\.golang\.org/protobuf v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?`)
 	reGoSumFilter      = regexp.MustCompile(`^(ap2\.abcubed3\.dev(/otel)? |ucp\.abcubed3\.dev(/(otel|connect))? |github\.com/abcubed3/ucp-ap2-go/)`)
 )
 
@@ -357,6 +360,23 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		}
 	}
 
+	checkThirdPartyReadmeDep := func(goModRel, readmeRel, dep string, re *regexp.Regexp) {
+		goModPath := filepath.Join(root, filepath.FromSlash(goModRel))
+		wantVer, err := repoctx.ReadGoModRequire(goModPath, dep)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("failed to read %s require for %s: %v", goModRel, dep, err))
+			return
+		}
+		if wantVer == "" {
+			errs = append(errs, fmt.Sprintf("%s is missing required dependency %s", goModRel, dep))
+			return
+		}
+		checkContains(readmeRel, dep+" "+wantVer, wantVer)
+		if bad := findMismatchedTags(filepath.Join(root, filepath.FromSlash(readmeRel)), re, " "+wantVer); len(bad) > 0 {
+			errs = append(errs, fmt.Sprintf("%s contains mismatched dependency version(s) for %s (expected %s): %s", readmeRel, dep, wantVer, strings.Join(bad, ", ")))
+		}
+	}
+
 	checkSecurityRow := func(modName, importPath, expSeries string) {
 		b, err := os.ReadFile(filepath.Join(root, "SECURITY.md")) //nolint:gosec // repo-relative path
 		if err != nil {
@@ -408,6 +428,9 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		checkContains("otel/ucp/README.md", "go get ucp.abcubed3.dev/otel@"+ucpVer, ucpVer)
 		checkContains("otel/ucp/README.md", fmt.Sprintf(`ucpotel.WithInstrumentationVersion(%q)`, ucpNoV), ucpVer)
 		checkContains("connect/README.md", "go get ucp.abcubed3.dev/connect@"+ucpVer, ucpVer)
+		checkThirdPartyReadmeDep("ucp/go.mod", "ucp/README.md", "github.com/modelcontextprotocol/go-sdk", reMCPSDKSpace)
+		checkThirdPartyReadmeDep("connect/go.mod", "connect/README.md", "connectrpc.com/connect", reConnectRPCSpace)
+		checkThirdPartyReadmeDep("connect/go.mod", "connect/README.md", "google.golang.org/protobuf", reProtobufSpace)
 		checkContains("sites/ucp/index.html", "go get ucp.abcubed3.dev@"+ucpVer, ucpVer)
 		checkContains("sites/ucp/script.js", "go get ucp.abcubed3.dev@"+ucpVer, ucpVer)
 		checkContains("sites/ucp/script.js", "go get ucp.abcubed3.dev/otel@"+ucpVer, ucpVer)

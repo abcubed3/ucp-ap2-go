@@ -18,27 +18,30 @@ import (
 	"github.com/abcubed3/ucp-ap2-go/tools/internal/repoctx"
 )
 
-const semverPattern = `v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?`
+const semverPattern = `v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?`
 
 var (
-	reAP2At        = regexp.MustCompile(`ap2\.abcubed3\.dev@` + semverPattern)
-	reAP2OtelAt    = regexp.MustCompile(`ap2\.abcubed3\.dev/otel@` + semverPattern)
-	reAP2Space     = regexp.MustCompile(`ap2\.abcubed3\.dev ` + semverPattern)
-	reAP2OtelSpace = regexp.MustCompile(`ap2\.abcubed3\.dev/otel ` + semverPattern)
-	reUCPAt        = regexp.MustCompile(`ucp\.abcubed3\.dev@` + semverPattern)
-	reUCPOtelAt    = regexp.MustCompile(`ucp\.abcubed3\.dev/otel@` + semverPattern)
-	reConnectAt    = regexp.MustCompile(`ucp\.abcubed3\.dev/connect@` + semverPattern)
-	reUCPSpace     = regexp.MustCompile(`ucp\.abcubed3\.dev ` + semverPattern)
-	reUCPOtelSpace = regexp.MustCompile(`ucp\.abcubed3\.dev/otel ` + semverPattern)
-	reConnectSpace = regexp.MustCompile(`ucp\.abcubed3\.dev/connect ` + semverPattern)
-	reAP2OtelInstr = regexp.MustCompile(`ap2otel\.WithInstrumentationVersion\("[^"]*"\)`)
-	reUCPOtelInstr = regexp.MustCompile(`ucpotel\.WithInstrumentationVersion\("[^"]*"\)`)
-	reMinorSeries  = regexp.MustCompile("`v[0-9]+\\.[0-9]+\\.x`")
-	reActiveLine   = regexp.MustCompile("the active `v[0-9]+\\.[0-9]+\\.x` line")
-	reSkipCommit   = regexp.MustCompile(`^chore\((ucp|ap2-otel|ucp-otel|otel|connect|release)\): (pin |prepare )`)
-	reBreakingSubj = regexp.MustCompile(`^[a-zA-Z]+(\([^)]*\))?!:`)
-	reBreakingBody = regexp.MustCompile(`(?m)^BREAKING[ -]CHANGE:`)
-	reFeatCommit   = regexp.MustCompile(`^feat(\([^)]*\))?:`)
+	reAP2At           = regexp.MustCompile(`ap2\.abcubed3\.dev@` + semverPattern)
+	reAP2OtelAt       = regexp.MustCompile(`ap2\.abcubed3\.dev/otel@` + semverPattern)
+	reAP2Space        = regexp.MustCompile(`ap2\.abcubed3\.dev ` + semverPattern)
+	reAP2OtelSpace    = regexp.MustCompile(`ap2\.abcubed3\.dev/otel ` + semverPattern)
+	reUCPAt           = regexp.MustCompile(`ucp\.abcubed3\.dev@` + semverPattern)
+	reUCPOtelAt       = regexp.MustCompile(`ucp\.abcubed3\.dev/otel@` + semverPattern)
+	reConnectAt       = regexp.MustCompile(`ucp\.abcubed3\.dev/connect@` + semverPattern)
+	reUCPSpace        = regexp.MustCompile(`ucp\.abcubed3\.dev ` + semverPattern)
+	reUCPOtelSpace    = regexp.MustCompile(`ucp\.abcubed3\.dev/otel ` + semverPattern)
+	reConnectSpace    = regexp.MustCompile(`ucp\.abcubed3\.dev/connect ` + semverPattern)
+	reMCPSDKSpace     = regexp.MustCompile(`github\.com/modelcontextprotocol/go-sdk ` + semverPattern)
+	reConnectRPCSpace = regexp.MustCompile(`connectrpc\.com/connect ` + semverPattern)
+	reProtobufSpace   = regexp.MustCompile(`google\.golang\.org/protobuf ` + semverPattern)
+	reAP2OtelInstr    = regexp.MustCompile(`ap2otel\.WithInstrumentationVersion\("[^"]*"\)`)
+	reUCPOtelInstr    = regexp.MustCompile(`ucpotel\.WithInstrumentationVersion\("[^"]*"\)`)
+	reMinorSeries     = regexp.MustCompile("`v[0-9]+\\.[0-9]+\\.x`")
+	reActiveLine      = regexp.MustCompile("the active `v[0-9]+\\.[0-9]+\\.x` line")
+	reSkipCommit      = regexp.MustCompile(`^chore\((ucp|ap2-otel|ucp-otel|otel|connect|release)\): (pin |prepare )`)
+	reBreakingSubj    = regexp.MustCompile(`^[a-zA-Z]+(\([^)]*\))?!:`)
+	reBreakingBody    = regexp.MustCompile(`(?m)^BREAKING[ -]CHANGE:`)
+	reFeatCommit      = regexp.MustCompile(`^feat(\([^)]*\))?:`)
 )
 
 // ResolveMode controls how ResolveTarget selects a version when none is passed explicitly.
@@ -309,11 +312,25 @@ func Sync(root, target, ver string) error {
 	}
 
 	if syncUCP {
+		mcpSDKVer, err := readRequiredDep(root, "ucp/go.mod", "github.com/modelcontextprotocol/go-sdk")
+		if err != nil {
+			return err
+		}
+		connectRPCVer, err := readRequiredDep(root, "connect/go.mod", "connectrpc.com/connect")
+		if err != nil {
+			return err
+		}
+		protobufVer, err := readRequiredDep(root, "connect/go.mod", "google.golang.org/protobuf")
+		if err != nil {
+			return err
+		}
+
 		if err := rewriteFile(root, "ucp/README.md", ver, func(s string) string {
 			s = reUCPAt.ReplaceAllString(s, repoctx.UCPModule+"@"+ver)
 			if target == "all" {
 				s = reAP2Space.ReplaceAllString(s, repoctx.AP2Module+" "+ver)
 			}
+			s = reMCPSDKSpace.ReplaceAllString(s, "github.com/modelcontextprotocol/go-sdk "+mcpSDKVer)
 			return s
 		}); err != nil {
 			return err
@@ -324,6 +341,8 @@ func Sync(root, target, ver string) error {
 			if target == "all" {
 				s = reAP2Space.ReplaceAllString(s, repoctx.AP2Module+" "+ver)
 			}
+			s = reConnectRPCSpace.ReplaceAllString(s, "connectrpc.com/connect "+connectRPCVer)
+			s = reProtobufSpace.ReplaceAllString(s, "google.golang.org/protobuf "+protobufVer)
 			return s
 		}); err != nil {
 			return err
@@ -382,6 +401,18 @@ func syncConsumerGoMod(root, relPath, ver string, syncAP2, syncUCP bool) error {
 		}
 		return strings.Join(lines, "\n")
 	})
+}
+
+func readRequiredDep(root, goModRel, dep string) (string, error) {
+	goModPath := filepath.Join(root, filepath.FromSlash(goModRel))
+	ver, err := repoctx.ReadGoModRequire(goModPath, dep)
+	if err != nil {
+		return "", fmt.Errorf("failed to read %s require for %s: %w", goModRel, dep, err)
+	}
+	if ver == "" {
+		return "", fmt.Errorf("%s is missing required dependency %s", goModRel, dep)
+	}
+	return ver, nil
 }
 
 func syncSecurityPolicy(root, target, ver string, syncAP2, syncUCP bool) error {

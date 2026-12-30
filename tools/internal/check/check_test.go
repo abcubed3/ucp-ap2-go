@@ -85,9 +85,35 @@ func writeSyncedRepoFixture(t *testing.T, ap2Ver, ucpVer string) string {
 	}, "\n")+"\n")
 	write("ap2/README.md", "go get ap2.abcubed3.dev@"+ap2Ver+"\n")
 	write("otel/ap2/README.md", "go get ap2.abcubed3.dev/otel@"+ap2Ver+"\nap2otel.WithInstrumentationVersion(\""+ap2NoV+"\")\n")
-	write("ucp/README.md", "go get ucp.abcubed3.dev@"+ucpVer+"\nap2.abcubed3.dev "+ap2Ver+"\n")
+	write("ucp/README.md", strings.Join([]string{
+		"go get ucp.abcubed3.dev@" + ucpVer,
+		"* `ap2.abcubed3.dev " + ap2Ver + "`",
+		"* `github.com/modelcontextprotocol/go-sdk v1.9.1`",
+	}, "\n")+"\n")
+	write("ucp/go.mod", strings.Join([]string{
+		"module ucp.abcubed3.dev",
+		"require (",
+		"\tap2.abcubed3.dev " + ap2Ver,
+		"\tgithub.com/modelcontextprotocol/go-sdk v1.9.1",
+		")",
+	}, "\n")+"\n")
 	write("otel/ucp/README.md", "go get ucp.abcubed3.dev/otel@"+ucpVer+"\nucpotel.WithInstrumentationVersion(\""+ucpNoV+"\")\n")
-	write("connect/README.md", "go get ucp.abcubed3.dev/connect@"+ucpVer+"\n")
+	write("connect/README.md", strings.Join([]string{
+		"go get ucp.abcubed3.dev/connect@" + ucpVer,
+		"* `ap2.abcubed3.dev " + ap2Ver + "`",
+		"* `ucp.abcubed3.dev " + ucpVer + "`",
+		"* `connectrpc.com/connect v1.21.1`",
+		"* `google.golang.org/protobuf v1.36.12`",
+	}, "\n")+"\n")
+	write("connect/go.mod", strings.Join([]string{
+		"module ucp.abcubed3.dev/connect",
+		"require (",
+		"\tap2.abcubed3.dev " + ap2Ver,
+		"\tconnectrpc.com/connect v1.21.1",
+		"\tgoogle.golang.org/protobuf v1.36.12",
+		"\tucp.abcubed3.dev " + ucpVer,
+		")",
+	}, "\n")+"\n")
 	write("examples/go.mod", "module example.com/examples\n\ngo 1.27\n\nrequire (\n\tap2.abcubed3.dev "+ap2Ver+"\n\tap2.abcubed3.dev/otel "+ap2Ver+"\n\tucp.abcubed3.dev "+ucpVer+"\n\tucp.abcubed3.dev/otel "+ucpVer+"\n\tucp.abcubed3.dev/connect "+ucpVer+"\n)\n")
 	write("conformance/go.mod", "module example.com/conformance\n\ngo 1.27\n\nrequire (\n\tap2.abcubed3.dev "+ap2Ver+"\n\tucp.abcubed3.dev "+ucpVer+"\n)\n")
 	write("samples/go.mod", "module example.com/samples\n\ngo 1.27\n\nrequire (\n\tap2.abcubed3.dev "+ap2Ver+"\n\tucp.abcubed3.dev "+ucpVer+"\n)\n")
@@ -104,6 +130,113 @@ func writeSyncedRepoFixture(t *testing.T, ap2Ver, ucpVer string) string {
 		"Security advisories and patches are backported only to the active `" + ap2Series + "` line until the next minor release supersedes it.",
 	}, "\n")+"\n")
 	return root
+}
+
+func applyFixtureOverrides(t *testing.T, root string, overrides map[string]string) {
+	t.Helper()
+	for rel, content := range overrides {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if content == "" {
+			if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAssertReadmeAndExamplesVersionsThirdParty(t *testing.T) {
+	t.Parallel()
+
+	t.Run("matching all", func(t *testing.T) {
+		t.Parallel()
+		root := writeSyncedRepoFixture(t, "v0.6.0", "v0.6.0")
+		if err := assertReadmeAndExamplesVersions(root, "all", "v0.6.0", "v0.6.0", "v0.6.0", "v0.6.0"); err != nil {
+			t.Fatalf("expected matching versions to pass, got: %v", err)
+		}
+	})
+
+	t.Run("matching ucp target", func(t *testing.T) {
+		t.Parallel()
+		root := writeSyncedRepoFixture(t, "v0.6.0", "v0.6.0")
+		if err := assertReadmeAndExamplesVersions(root, "ucp", "v0.6.0", "v0.6.0", "v0.6.0", "v0.6.0"); err != nil {
+			t.Fatalf("expected ucp target with matching versions to pass, got: %v", err)
+		}
+	})
+
+	t.Run("drifted ucp go-sdk", func(t *testing.T) {
+		t.Parallel()
+		root := writeSyncedRepoFixture(t, "v0.6.0", "v0.6.0")
+		applyFixtureOverrides(t, root, map[string]string{
+			"ucp/README.md": "go get ucp.abcubed3.dev@v0.6.0\n* `ap2.abcubed3.dev v0.6.0`\n* `github.com/modelcontextprotocol/go-sdk v1.9.0`\n",
+		})
+		err := assertReadmeAndExamplesVersions(root, "all", "v0.6.0", "v0.6.0", "v0.6.0", "v0.6.0")
+		if err == nil || !strings.Contains(err.Error(), "github.com/modelcontextprotocol/go-sdk v1.9.1") {
+			t.Fatalf("expected drifted go-sdk error, got: %v", err)
+		}
+	})
+
+	t.Run("prefix collision ucp go-sdk", func(t *testing.T) {
+		t.Parallel()
+		root := writeSyncedRepoFixture(t, "v0.6.0", "v0.6.0")
+		applyFixtureOverrides(t, root, map[string]string{
+			"ucp/README.md": "go get ucp.abcubed3.dev@v0.6.0\n* `ap2.abcubed3.dev v0.6.0`\n* `github.com/modelcontextprotocol/go-sdk v1.9.10`\n",
+		})
+		err := assertReadmeAndExamplesVersions(root, "ucp", "v0.6.0", "v0.6.0", "v0.6.0", "v0.6.0")
+		if err == nil || !strings.Contains(err.Error(), "github.com/modelcontextprotocol/go-sdk v1.9.10") {
+			t.Fatalf("expected mismatched go-sdk error for v1.9.10 vs v1.9.1, got: %v", err)
+		}
+	})
+
+	t.Run("drifted connect third-party deps", func(t *testing.T) {
+		t.Parallel()
+		root := writeSyncedRepoFixture(t, "v0.6.0", "v0.6.0")
+		applyFixtureOverrides(t, root, map[string]string{
+			"connect/README.md": strings.Join([]string{
+				"go get ucp.abcubed3.dev/connect@v0.6.0",
+				"* `ap2.abcubed3.dev v0.6.0`",
+				"* `ucp.abcubed3.dev v0.6.0`",
+				"* `connectrpc.com/connect v1.20.0`",
+				"* `google.golang.org/protobuf v1.36.0`",
+			}, "\n") + "\n",
+		})
+		err := assertReadmeAndExamplesVersions(root, "all", "v0.6.0", "v0.6.0", "v0.6.0", "v0.6.0")
+		if err == nil || !strings.Contains(err.Error(), "connectrpc.com/connect v1.21.1") || !strings.Contains(err.Error(), "google.golang.org/protobuf v1.36.12") {
+			t.Fatalf("expected drifted connect deps error, got: %v", err)
+		}
+	})
+
+	t.Run("missing entry in go.mod", func(t *testing.T) {
+		t.Parallel()
+		root := writeSyncedRepoFixture(t, "v0.6.0", "v0.6.0")
+		applyFixtureOverrides(t, root, map[string]string{
+			"ucp/go.mod": "module ucp.abcubed3.dev\nrequire ap2.abcubed3.dev v0.6.0\n",
+		})
+		err := assertReadmeAndExamplesVersions(root, "ucp", "v0.6.0", "v0.6.0", "v0.6.0", "v0.6.0")
+		if err == nil || !strings.Contains(err.Error(), "ucp/go.mod is missing required dependency github.com/modelcontextprotocol/go-sdk") {
+			t.Fatalf("expected missing dependency error, got: %v", err)
+		}
+	})
+
+	t.Run("ap2 target skips ucp and connect third-party checks", func(t *testing.T) {
+		t.Parallel()
+		root := writeSyncedRepoFixture(t, "v0.6.0", "v0.6.0")
+		applyFixtureOverrides(t, root, map[string]string{
+			"ucp/go.mod":        "",
+			"connect/go.mod":    "",
+			"ucp/README.md":     "go get ucp.abcubed3.dev@v0.6.0\n* `github.com/modelcontextprotocol/go-sdk v0.0.1`\n",
+			"connect/README.md": "go get ucp.abcubed3.dev/connect@v0.6.0\n* `connectrpc.com/connect v0.0.1`\n",
+		})
+		if err := assertReadmeAndExamplesVersions(root, "ap2", "v0.6.0", "v0.6.0", "v0.6.0", "v0.6.0"); err != nil {
+			t.Fatalf("expected ap2 target to skip ucp/connect third-party checks, got: %v", err)
+		}
+	})
 }
 
 func TestAssertVersionAlignmentTargetsAndDrift(t *testing.T) {

@@ -105,8 +105,10 @@ func TestSyncTargetScoping(t *testing.T) {
 	write("README.md", "go get ap2.abcubed3.dev@v0.4.0\ngo get ap2.abcubed3.dev/otel@v0.4.0\ngo get ucp.abcubed3.dev@v0.4.0\ngo get ucp.abcubed3.dev/otel@v0.4.0\ngo get ucp.abcubed3.dev/connect@v0.4.0\n")
 	write("ap2/README.md", "go get ap2.abcubed3.dev@v0.4.0\n")
 	write("otel/ap2/README.md", "go get ap2.abcubed3.dev/otel@v0.4.0\nap2otel.WithInstrumentationVersion(\"0.4.0\")\n")
+	write("ucp/go.mod", "module ucp.abcubed3.dev\nrequire (\n\tap2.abcubed3.dev v0.4.0\n\tgithub.com/modelcontextprotocol/go-sdk v1.9.1\n)\n")
 	write("ucp/README.md", "go get ucp.abcubed3.dev@v0.4.0\n* `ap2.abcubed3.dev v0.4.0`\n")
 	write("otel/ucp/README.md", "go get ucp.abcubed3.dev/otel@v0.4.0\nucpotel.WithInstrumentationVersion(\"0.4.0\")\n")
+	write("connect/go.mod", "module ucp.abcubed3.dev/connect\nrequire (\n\tap2.abcubed3.dev v0.4.0\n\tconnectrpc.com/connect v1.21.1\n\tgoogle.golang.org/protobuf v1.36.12\n\tucp.abcubed3.dev v0.4.0\n)\n")
 	write("connect/README.md", "go get ucp.abcubed3.dev/connect@v0.4.0\n* `ucp.abcubed3.dev v0.4.0`\n* `ap2.abcubed3.dev v0.4.0`\n")
 	write("examples/go.mod", "require (\n\tap2.abcubed3.dev v0.4.0\n\tap2.abcubed3.dev/otel v0.4.0\n\tucp.abcubed3.dev v0.4.0\n\tucp.abcubed3.dev/otel v0.4.0\n\tucp.abcubed3.dev/connect v0.4.0\n)\nreplace ap2.abcubed3.dev => ../ap2\n")
 	write("conformance/go.mod", "require (\n\tap2.abcubed3.dev v0.4.0\n\tucp.abcubed3.dev v0.0.0\n)\nreplace (\n\tap2.abcubed3.dev => ../ap2\n\tucp.abcubed3.dev => ../ucp\n)\n")
@@ -226,4 +228,67 @@ func TestSyncTargetScoping(t *testing.T) {
 			t.Fatalf("SECURITY.md missing %q after all sync:\n%s", want, sec)
 		}
 	}
+}
+
+func TestSyncThirdPartyDependencies(t *testing.T) {
+	t.Parallel()
+
+	writeFile := func(t *testing.T, root, rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readFile := func(t *testing.T, root, rel string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	t.Run("syncs ucp and connect third-party versions on all and ucp targets", func(t *testing.T) {
+		t.Parallel()
+		for _, target := range []string{"all", "ucp"} {
+			root := t.TempDir()
+			writeFile(t, root, "README.md", "go get ap2.abcubed3.dev@v0.5.0\ngo get ucp.abcubed3.dev@v0.5.0\ngo get ucp.abcubed3.dev/otel@v0.5.0\ngo get ucp.abcubed3.dev/connect@v0.5.0\n")
+			writeFile(t, root, "ucp/go.mod", "module ucp.abcubed3.dev\nrequire (\n\tap2.abcubed3.dev v0.6.0\n\tgithub.com/modelcontextprotocol/go-sdk v1.9.1\n)\n")
+			writeFile(t, root, "ucp/README.md", "go get ucp.abcubed3.dev@v0.5.0\n* `ap2.abcubed3.dev v0.5.0`\n* `github.com/modelcontextprotocol/go-sdk v1.9.0`\n")
+			writeFile(t, root, "connect/go.mod", "module ucp.abcubed3.dev/connect\nrequire (\n\tap2.abcubed3.dev v0.6.0\n\tconnectrpc.com/connect v1.21.1\n\tgoogle.golang.org/protobuf v1.36.12\n\tucp.abcubed3.dev v0.6.0\n)\n")
+			writeFile(t, root, "connect/README.md", "go get ucp.abcubed3.dev/connect@v0.5.0\n* `ap2.abcubed3.dev v0.5.0`\n* `ucp.abcubed3.dev v0.5.0`\n* `connectrpc.com/connect v1.20.0`\n* `google.golang.org/protobuf v1.36.0`\n")
+			writeFile(t, root, "otel/ucp/README.md", "go get ucp.abcubed3.dev/otel@v0.5.0\nucpotel.WithInstrumentationVersion(\"0.5.0\")\n")
+			writeFile(t, root, "examples/go.mod", "require (\n\tucp.abcubed3.dev v0.5.0\n\tucp.abcubed3.dev/otel v0.5.0\n\tucp.abcubed3.dev/connect v0.5.0\n)\n")
+
+			if err := Sync(root, target, "v0.6.0"); err != nil {
+				t.Fatalf("Sync(%q) failed: %v", target, err)
+			}
+
+			ucpRM := readFile(t, root, "ucp/README.md")
+			if !strings.Contains(ucpRM, "github.com/modelcontextprotocol/go-sdk v1.9.1") {
+				t.Fatalf("target=%s: ucp/README.md go-sdk not synced:\n%s", target, ucpRM)
+			}
+			connRM := readFile(t, root, "connect/README.md")
+			if !strings.Contains(connRM, "connectrpc.com/connect v1.21.1") || !strings.Contains(connRM, "google.golang.org/protobuf v1.36.12") {
+				t.Fatalf("target=%s: connect/README.md third-party deps not synced:\n%s", target, connRM)
+			}
+		}
+	})
+
+	t.Run("fails with clear error when go.mod entry is missing", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeFile(t, root, "README.md", "go get ucp.abcubed3.dev@v0.5.0\n")
+		writeFile(t, root, "ucp/go.mod", "module ucp.abcubed3.dev\nrequire ap2.abcubed3.dev v0.6.0\n")
+		writeFile(t, root, "connect/go.mod", "module ucp.abcubed3.dev/connect\nrequire (\n\tconnectrpc.com/connect v1.21.1\n\tgoogle.golang.org/protobuf v1.36.12\n)\n")
+
+		err := Sync(root, "ucp", "v0.6.0")
+		if err == nil || !strings.Contains(err.Error(), "ucp/go.mod is missing required dependency github.com/modelcontextprotocol/go-sdk") {
+			t.Fatalf("expected missing dependency error, got: %v", err)
+		}
+	})
 }
