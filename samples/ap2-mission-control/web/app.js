@@ -77,8 +77,11 @@
       $("event-detail").classList.add("hidden");
       return;
     }
-    const row = document.createElement("div");
+    const row = document.createElement("button");
+    row.type = "button";
     row.className = `ev-row is-${ev.status || "ok"}`;
+    row.setAttribute("aria-controls", "event-detail");
+    row.setAttribute("aria-pressed", "false");
     const proto = document.createElement("span");
     proto.className = "ev-proto";
     proto.textContent = ev.protocol || "EVENT";
@@ -89,6 +92,11 @@
     route.textContent = `${ev.from} → ${ev.to}`;
     row.append(proto, summary, route);
     row.addEventListener("click", () => {
+      const timeline = $("timeline");
+      timeline.querySelectorAll('.ev-row[aria-pressed="true"]').forEach((el) => {
+        el.setAttribute("aria-pressed", "false");
+      });
+      row.setAttribute("aria-pressed", "true");
       const box = $("event-detail");
       box.classList.remove("hidden");
       box.textContent = JSON.stringify(ev, null, 2);
