@@ -18,10 +18,7 @@ When running **multiple replicas** behind a load balancer—or when state must s
 
 > **Capacity planning note for `CheckoutSessionStore`:** Each `CheckoutSessionRecord` embeds `*negotiate.NegotiatedSession` (containing `Capabilities`, `CapabilityMap`, `ActiveCapabilities`, and `ActiveExtensions` alongside checkout digest, total, currency, `CompleteInProgress`, and line-item SKUs). Budget **~1–2 KB** per active checkout record (plus backend key/index overhead) rather than a minimal hash-only entry.
 >
-> **AP2 role storage SPIs (`ap2/agent`, `ap2/provider`, `ap2/processor`):**
-> - **`ap2/agent.MandateStore`** (default: bounded `agent.MemoryMandateStore`) — acquires exclusive anti-double-spend leases per Open Mandate handle before issuing closed chains and unlocks handles upon verified `unresolved_constraint` Rejection Receipts; implements optional `agent.SignLeaseUsageStore` (`AcquireSignLeaseWithUsage`) to return post-lock `UsageStats` in the same roundtrip.
-> - **`ap2/provider.PaymentTokenStore`** (default: bounded `provider.MemoryPaymentTokenStore` / `provider.NewMemoryPaymentTokenStoreWithClock`) — enforces atomic cumulative budget and `max_occurrences` reservation across concurrent token issuances; implements optional `provider.RecurrencePaymentTokenStore` (`ReserveWithRecurrence`) to enforce `max_occurrences` atomically in a single roundtrip and optional `CommitAt(ctx, ref, now)` so `CredentialProvider.RecordPaymentReceipt` stamps `lastUsed` deterministically from the provider `Clock`.
-> - **`ap2/processor.SettlementStore`** (default: bounded `processor.MemorySettlementStore`) — enforces atomic `BeginSettlement` / `FinishSettlement` replay and concurrent double-settlement protection keyed by `ClosedPaymentReference` across MPP replicas (`FinishSettlement` runs with `context.WithoutCancel(ctx)` so mid-flight client disconnects cannot strand in-flight locks).
+> **AP2 role storage SPIs (`ap2/agent`, `ap2/provider`, `ap2/processor`):** See the dedicated [AP2 role stores](#ap2-role-stores-ap2agent-ap2provider-ap2processor) section below for full sentinel-error tables, behavioral guarantees, multi-tenant scoping guidance, and the reusable `ap2/ap2check` contract suites.
 
 ---
 
@@ -95,11 +92,112 @@ Remote multi-replica implementations of `ap2/agent.MandateStore` and `ap2/provid
 * **Atomicity requirement:** When `maxOccurrences != nil`, implementations must check `committed_uses + reserved_uses >= *maxOccurrences` inside the **exact same atomic lock or transaction** as the `BudgetMax` check and fail with `verify.ErrRecurrenceExceeded` **before** inserting the token record or incrementing reserved spend/uses. Do not create a reservation and roll it back on breach.
 * **Roundtrip reduction & fallback:** Reduces recurring `CredentialProvider.IssuePaymentCredential` from 3 store calls (`CommittedAndReservedSpend`, `Reserve`, `CommittedAndReservedSpend`) to 2 (`CommittedAndReservedSpend`, `ReserveWithRecurrence`) on success, and from 4 calls (adding a compensating `Release`) to 2 calls on concurrent `max_occurrences` breaches. Stores that do not implement `RecurrencePaymentTokenStore` automatically retain the post-reserve `CommittedAndReservedSpend` check and compensating `Release`.
 
+### `provider.CommitAtPaymentTokenStore` (`CommitAt`)
+* **Signature:** `CommitAt(ctx context.Context, closedPaymentReference string, now time.Time) (TokenRecord, error)`
+* **Purpose:** Lets `CredentialProvider.RecordPaymentReceipt` stamp the ledger's `lastUsed` timestamp deterministically from the provider's configured `Clock`. Stores that do not implement `CommitAtPaymentTokenStore` automatically fall back to `PaymentTokenStore.Commit`.
+
+### `provider.ContextReferenceStore` (`HasReferenceContext`)
+* **Signature:** `HasReferenceContext(ctx context.Context, closedPaymentReference string) (bool, error)`
+* **Purpose:** Replaces the context-free `HasReference(ref string) bool` lookup during `CredentialProvider.RecordPaymentReceipt` so remote backends can honor deadlines, cancellation, trace spans, and distinguish backend outages from missing references. `CredentialProvider` verifies the receipt JWS signature and payload **before** calling `HasReferenceContext` so forged receipts cannot trigger backend queries. Non-nil errors propagate directly; `(false, nil)` maps to `receipt.ErrUnknownReference`.
+
 ---
 
-## Verifying custom stores with `ucp/ucpcheck`
+## AP2 role stores (`ap2/agent`, `ap2/provider`, `ap2/processor`)
 
-`ucp/ucpcheck` exports five reusable contract test suites that verify concurrency, deterministic TTL expiry, capacity limits, lease fencing, key scoping, and every sentinel error above. Run them in your CI with `go test -race`:
+The stdlib-only `ap2.abcubed3.dev` module defines three role storage SPIs with configurable bounded in-memory defaults (`NewMemoryMandateStoreWithOptions`, `NewMemoryPaymentTokenStoreWithOptions`, `NewMemorySettlementStoreWithOptions`):
+
+| Store | Package | Key Scope | What it shares across replicas | Optional Extensions |
+| --- | --- | --- | --- | --- |
+| `MandateStore` | `ap2/agent` | `MandateHandleID` (tenant-scoped in multi-tenant deployments) | Open Mandate handles, lifecycle status, exclusive `SignLease`, cumulative `UsageStats`, and committed `PeriodKey` history. | `SignLeaseUsageStore` (`AcquireSignLeaseWithUsage`) |
+| `PaymentTokenStore` | `ap2/provider` | `TokenID`, `ClosedPaymentReference`, `BudgetKey` | Scoped payment token records, `reserved` + `committed` budget/occurrence ledgers, and recurrence timestamps. | `RecurrencePaymentTokenStore`, `CommitAtPaymentTokenStore`, `ContextReferenceStore` |
+| `SettlementStore` | `ap2/processor` | `ClosedPaymentReference` | Atomic in-flight settlement locks and settled-reference replay protection across MPP replicas. | — |
+
+### AP2 sentinel errors and receipt/telemetry mapping
+
+| Store | Sentinel Error | Returned When | Caller / Receipt Mapping |
+| --- | --- | --- | --- |
+| `agent.MandateStore` | `agent.ErrInvalidHandle` | Empty `RawToken`, unsupported `Kind`, zero `ExpiresAt`, duplicate ID, negative amount, currency mismatch, empty `closedReference` / `ConfirmNotExecuted` reason, or bounded capacity reached. | Returned directly by `MandateSigner`. |
+| `agent.MandateStore` | `agent.ErrHandleNotFound` | Unknown `MandateHandleID`. | Returned directly by `MandateSigner`. |
+| `agent.MandateStore` | `agent.ErrHandleRevoked` / `agent.ErrHandleExpired` / `agent.ErrHandleExhausted` | `AcquireSignLease` targets a revoked, expired, or exhausted one-shot handle. | Returned directly by `MandateSigner`. |
+| `agent.MandateStore` | `agent.ErrDoubleSpendInFlight` / `agent.ErrDoubleSpendBlocked` | Active un-rejected lease already exists or `periodKey` was already committed by a prior successful receipt. | Returned directly by `MandateSigner` (blocks double-spend). |
+| `agent.MandateStore` | `agent.ErrLeaseMismatch` | Wrong `leaseID`, missing active lease, `ReleaseLeaseOnSignError` after `ClosedReference` was attached, or mismatched `closedReference` in `RecordReceipt`. | Returned directly by `MandateSigner`. |
+| `provider.PaymentTokenStore` | `provider.ErrInvalidConfig` | Empty `ClosedPaymentReference` or `TransactionID`, duplicate `TokenID`, or bounded capacity reached. | Rejection receipt (`invalid_mandate`). |
+| `provider.PaymentTokenStore` | `provider.ErrDuplicateReference` | `Reserve` sees an existing `ClosedPaymentReference`. | Rejection receipt (`invalid_mandate`). |
+| `provider.PaymentTokenStore` | `provider.ErrTokenNotFound` / `provider.ErrTokenAlreadySettled` | `Commit` or `Release` targets a missing or already-finalized (`committed`/`revoked`) token. | Returned by `RecordPaymentReceipt` / `RevokePaymentCredential`. |
+| `provider.PaymentTokenStore` | `verify.ErrBudgetExceeded` | `reserved + committed + amount > BudgetMax`, overflow, or currency mismatch. | Rejection receipt (`unresolved_constraint`). |
+| `provider.PaymentTokenStore` | `verify.ErrRecurrenceExceeded` | Concurrent recurrence reservation already in flight, waiting window not yet elapsed, or `max_occurrences` reached. | Rejection receipt (`unresolved_constraint`). |
+| `provider.PaymentTokenStore` | `verify.ErrUnresolvedConstraint` | Unsupported `RecurrenceFrequency`. | Rejection receipt (`unresolved_constraint`). |
+| `processor.SettlementStore` | `verify.ErrPaymentBindingMismatch` | `BeginSettlement` sees `closedReference` already settled or currently in flight. | Rejection receipt (`invalid_mandate`) and telemetry code `payment_binding_mismatch`. |
+
+### AP2 per-store behavioral guarantees
+
+#### 1. `agent.MandateStore`
+* **ID & defaults:** Generate a unique, unpredictable `MandateHandleID` (e.g. CSPRNG hex) when `entry.ID == ""`. Default empty `entry.Status` to `StatusActive` and zero `entry.CreatedAt` to the store clock.
+* **Status machine & `ListActive`:** `ListActive(ctx, now)` transitions `StatusActive` handles with `ExpiresAt <= now` to `StatusExpired` and returns non-sensitive summaries for **both** `StatusActive` and `StatusInFlight` handles (excluding raw tokens).
+* **Lease locking:** `AttachLeaseReference` binds `closedReference` to `leaseID` and rejects attempts to replace an existing non-matching reference with `ErrLeaseMismatch`. `ReleaseLeaseOnSignError` **must fail** with `ErrLeaseMismatch` once `ClosedReference` is attached so an issued presentation cannot be rolled back without a verified Rejection Receipt or explicit `ConfirmNotExecuted`.
+* **Receipt transitions:** `RecordReceipt` verifies `closedReference` matches the active lease (use constant-time comparison). On `isSuccess == false`, unlock to `StatusActive` (or `StatusExpired` if due) **without** updating `Usage` or recording `PeriodKey`. On `isSuccess == true`, increment `Usage.TotalUses`, add `lease.Amount` to `Usage.PastSpend` (setting `Usage.Currency` if empty), stamp `Usage.LastUsedAt`, record `lease.PeriodKey`, and transition `OneShot` handles to `StatusExhausted` (or recurring handles to `StatusActive` / `StatusExpired`).
+* **Orphan recovery:** `ConfirmNotExecuted(ctx, id, reason)` requires a non-empty `reason` and idempotently clears an active/in-flight lease after an out-of-band non-execution check.
+
+#### 2. `provider.PaymentTokenStore`
+* **ID & uniqueness:** Generate a unique, unpredictable `TokenID` when `req.Record.TokenID == ""`, and enforce uniqueness on both `ClosedPaymentReference` (`ErrDuplicateReference`) and `TokenID` (`ErrInvalidConfig`).
+* **Budget & recurrence atomicity:** Inside the same atomic lock/transaction as insertion, check `BudgetMax` across `reserved + committed` spend, currency equality, and (when `RecurrenceFrequency` is non-empty and not `"on_demand"`) reject concurrent in-flight reservations and waiting-window violations (`RecurrenceLocation`, defaulting to UTC) with `verify.ErrRecurrenceExceeded`.
+* **Finality & `lastUsed`:** `Commit` / `CommitAt` and `Release` only succeed from `TokenStatusReserved` and return `ErrTokenAlreadySettled` otherwise. `CommittedAndReservedSpend` must compute `lastUsed` as the latest timestamp across committed `lastUsed` and active reservation timestamps.
+* **Stale-reservation reclamation:** If a reserved token passes `rec.ExpiresAt` without receiving a `PaymentReceipt`, run a periodic background sweeper (with a grace buffer past `ExpiresAt` + clock skew) that releases expired `TokenStatusReserved` entries using an atomic conditional update (`WHERE status = 'reserved' AND expires_at < NOW()`) so abandoned reservations cannot permanently starve a mandate's budget. Never delete committed `ClosedPaymentReference` records before the mandate's expiry + skew window.
+
+#### 3. `processor.SettlementStore`
+* **Two-phase settlement lock:** `BeginSettlement` atomically claims `closedReference` before `Authorizer` runs and wraps `verify.ErrPaymentBindingMismatch` on duplicate/in-flight conflicts. `FinishSettlement` runs with `context.WithoutCancel(ctx)`: `approved == true` permanently blocks replays; `approved == false` releases the lock for retry.
+* **Error surfacing:** `Processor` captures `FinishSettlement` errors on `SettleResult.SettlementStoreErr` and invokes `Config.OnSettlementStoreError(ctx, closedReference, approved, err)` while still returning the signed `PaymentReceipt` so proof of the PSP outcome is never lost. Alert on any non-nil `SettlementStoreErr` and reconcile against the PSP ledger immediately.
+* **Retention & in-flight lock TTLs:** Durable backends should persist approved `closedReference` entries for at least the mandate retention window (mandate `exp` + clock skew, or longer for chargeback auditing) and avoid evicting recent settled references. In contrast to the default bounded 100,000-entry `MemorySettlementStore` FIFO ring, durable SQL/Spanner tables should use TTL/archival policies keyed by expiry rather than small fixed ring eviction. If using an in-flight lease TTL to recover from crashed MPP pods, ensure it exceeds your PSP authorizer timeout and reconcile any expired in-flight record with the PSP before allowing retry.
+
+### Multi-tenant scoping for AP2 stores
+
+Unlike the UCP stores whose key structs carry `MerchantID` / `TenantID`, AP2's `MandateStore`, `PaymentTokenStore`, and `SettlementStore` interfaces do not include a tenant field in every method signature. In multi-tenant services, either:
+* Instantiate one store handle per tenant (binding `tenantID` on construction), or
+* Carry the authenticated `tenantID` inside `ctx` and prefix every database key (`tenantID + ":" + key`) inside the store implementation (failing closed if `ctx` lacks a tenant ID).
+
+---
+
+## Verifying custom stores with `ucp/ucpcheck` and `ap2/ap2check`
+
+Both modules ship reusable contract test suites that verify concurrency, deterministic expiry, lease fencing, key scoping, and sentinel errors. Run them in your CI with `go test -race`:
+
+### AP2 role stores (`ap2/ap2check`)
+
+```go
+package myap2store_test
+
+import (
+	"testing"
+	"time"
+
+	"ap2.abcubed3.dev/agent"
+	"ap2.abcubed3.dev/ap2check"
+	"ap2.abcubed3.dev/processor"
+	"ap2.abcubed3.dev/provider"
+)
+
+func TestCustomAP2StoreContracts(t *testing.T) {
+	t.Run("MandateStore", func(t *testing.T) {
+		ap2check.RunMandateStoreSuite(t, func(t *testing.T, maxEntries int, clock func() time.Time) agent.MandateStore {
+			return NewPostgresMandateStore(t, maxEntries, clock)
+		}, ap2check.WithSkipCapacityCheck()) // omit for bounded stores
+	})
+
+	t.Run("PaymentTokenStore", func(t *testing.T) {
+		ap2check.RunPaymentTokenStoreSuite(t, func(t *testing.T, maxEntries int, clock func() time.Time) provider.PaymentTokenStore {
+			return NewPostgresPaymentTokenStore(t, maxEntries, clock)
+		}, ap2check.WithSkipCapacityCheck())
+	})
+
+	t.Run("SettlementStore", func(t *testing.T) {
+		ap2check.RunSettlementStoreSuite(t, func(t *testing.T, maxSettledRefs int) processor.SettlementStore {
+			return NewPostgresSettlementStore(t, maxSettledRefs)
+		})
+	})
+}
+```
+
+### UCP stores (`ucp/ucpcheck`)
 
 ```go
 package myredisstore_test

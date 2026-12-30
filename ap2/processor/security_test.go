@@ -838,3 +838,197 @@ func TestProcessorExecutionDateEnforcement(t *testing.T) {
 		t.Fatalf("AuthorizeInput.ExecutionDate = %q, want %q", gotExecDate, futureExec)
 	}
 }
+
+type failingFinishSettlementStore struct {
+	inner     *processor.MemorySettlementStore
+	finishErr error
+}
+
+func (s failingFinishSettlementStore) BeginSettlement(ctx context.Context, closedReference string) error {
+	return s.inner.BeginSettlement(ctx, closedReference)
+}
+
+func (s failingFinishSettlementStore) FinishSettlement(_ context.Context, _ string, _ bool) error {
+	return s.finishErr
+}
+
+func TestProcessorFinishSettlementErrorSurfacing(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+	mppPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(mpp): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, []byte(`{"merchant":{"id":"m_fin","name":"Fin Store"},"totals":[{"type":"total","amount":1500}],"currency":"USD"}`), vdc.CheckoutJWTConfig{KeyID: "merch-fin"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT: %v", err)
+	}
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "oc_fin"}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 5000}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPaymentMandateV2Builder: %v", err)
+	}
+	opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+
+	makeChain := func(t *testing.T, nonce string) string {
+		t.Helper()
+		pm, err := mandate.NewPaymentMandateBuilder().
+			TransactionID(chkHash).
+			Payee(mandate.Merchant{ID: "m_fin", Name: "Fin Store"}).
+			PaymentAmount(mandate.Amount{Currency: "USD", Amount: 1500}).
+			PaymentInstrument(mandate.PaymentInstrument{ID: "card_1", Type: "tokenized_card"}).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(30 * time.Minute).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("PaymentMandateBuilder: %v", err)
+		}
+		chain, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+			Audience: "https://mpp.example",
+			Nonce:    nonce,
+			IssuedAt: now.Unix(),
+		}, pm)
+		if err != nil {
+			t.Fatalf("DelegateMandate: %v", err)
+		}
+		return chain
+	}
+
+	tests := []struct {
+		name         string
+		approved     bool
+		authErr      error
+		wantApproved bool
+		wantErr      bool
+	}{
+		{name: "approved", approved: true, wantApproved: true},
+		{name: "declined", approved: false, wantApproved: false},
+		{name: "authorizer_error", authErr: errors.New("psp timeout"), wantApproved: false, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wantFinErr := errors.New("db write failed")
+			var hookCalled bool
+			var hookApproved bool
+			var hookRef string
+			var hookErr error
+			mpp, err := processor.New(processor.Config{
+				Issuer: "https://mpp.example",
+				Signer: mppPriv,
+				KeyID:  "mpp-fin",
+				SettlementStore: failingFinishSettlementStore{
+					inner:     processor.NewMemorySettlementStore(),
+					finishErr: wantFinErr,
+				},
+				Clock: fixedClock,
+				ChainVerifyBase: verify.ChainVerifyOptions{
+					RootKey:                      &userPriv.PublicKey,
+					AllowMissingExpectedAudNonce: true,
+				},
+				OnSettlementStoreError: func(_ context.Context, ref string, approved bool, err error) {
+					hookCalled = true
+					hookRef = ref
+					hookApproved = approved
+					hookErr = err
+				},
+			})
+			if err != nil {
+				t.Fatalf("processor.New: %v", err)
+			}
+
+			res, err := mpp.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+				PaymentMandateChain: makeChain(t, "n_"+tc.name),
+				CheckoutJWT:         chkJWT,
+				OpenCheckoutSDHash:  "oc_fin",
+				MerchantPublicKey:   &merchPriv.PublicKey,
+				Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+					if tc.authErr != nil {
+						return processor.AuthorizeDecision{}, tc.authErr
+					}
+					return processor.AuthorizeDecision{
+						Approved:              tc.approved,
+						PaymentID:             "pay_" + tc.name,
+						PSPConfirmationID:     "psp_1",
+						NetworkConfirmationID: "net_1",
+					}, nil
+				},
+			})
+			if tc.wantErr && !errors.Is(err, tc.authErr) {
+				t.Fatalf("err = %v, want %v", err, tc.authErr)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if res == nil || res.Approved != tc.wantApproved || res.PaymentReceipt == "" {
+				t.Fatalf("res = %+v, want approved=%v with signed receipt", res, tc.wantApproved)
+			}
+			if !errors.Is(res.SettlementStoreErr, wantFinErr) {
+				t.Fatalf("SettlementStoreErr = %v, want %v", res.SettlementStoreErr, wantFinErr)
+			}
+			if !hookCalled || hookRef != res.ClosedReference || hookApproved != tc.wantApproved || !errors.Is(hookErr, wantFinErr) {
+				t.Fatalf("hook mismatch: called=%v ref=%q (want %q) approved=%v (want %v) err=%v",
+					hookCalled, hookRef, res.ClosedReference, hookApproved, tc.wantApproved, hookErr)
+			}
+		})
+	}
+}
+
+func TestMemorySettlementStoreWithMaxSettledRefs(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := processor.NewMemorySettlementStoreWithOptions(processor.WithMaxSettledRefs(2))
+
+	for _, ref := range []string{"r1", "r2"} {
+		if err := store.BeginSettlement(ctx, ref); err != nil {
+			t.Fatalf("BeginSettlement(%s): %v", ref, err)
+		}
+		if err := store.FinishSettlement(ctx, ref, true); err != nil {
+			t.Fatalf("FinishSettlement(%s): %v", ref, err)
+		}
+	}
+	if err := store.BeginSettlement(ctx, "r1"); !errors.Is(err, verify.ErrPaymentBindingMismatch) {
+		t.Fatalf("expected r1 still settled, got %v", err)
+	}
+	if err := store.BeginSettlement(ctx, "r3"); err != nil {
+		t.Fatalf("BeginSettlement(r3): %v", err)
+	}
+	if err := store.FinishSettlement(ctx, "r3", true); err != nil {
+		t.Fatalf("FinishSettlement(r3): %v", err)
+	}
+	// Ring size is 2, so r1 should have been evicted while r2 and r3 remain settled.
+	if err := store.BeginSettlement(ctx, "r2"); !errors.Is(err, verify.ErrPaymentBindingMismatch) {
+		t.Fatalf("expected r2 still settled, got %v", err)
+	}
+	if err := store.BeginSettlement(ctx, "r1"); err != nil {
+		t.Fatalf("expected r1 evicted after r3 settled, got %v", err)
+	}
+}

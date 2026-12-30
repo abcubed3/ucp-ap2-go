@@ -29,9 +29,10 @@ go get ap2.abcubed3.dev@v0.5.0
 | `ap2.abcubed3.dev/verify` | Stateless `VerifyDirectContext`, `VerifyAutonomousContext`, and 5-step `VerifyDispute` verifiers supporting `CheckoutPayload`, `checkout_jwt`, or `ExpectedCheckoutDigest` + `ExpectedTotal` fast-path verification |
 | `ap2.abcubed3.dev/receipt` | Signed Success and Rejection (`Error`) `CheckoutReceipt` (`ap2-checkout-receipt+jwt`) and `PaymentReceipt` (`ap2-payment-receipt+jwt`) JWS issuance (`IssueCheckoutSuccessReceipt`, `IssueCheckoutErrorReceipt`, `IssuePaymentSuccessReceipt`, `IssuePaymentErrorReceipt`) and verification |
 | `ap2.abcubed3.dev/delegation` | OpenID4VP `com.emvco.dpc` delegation verification (`VerifyDPCDelegationResponse`), RFC 8785 transaction-data digests, high-entropy nonces, and Agent ↔ Credential Provider delegation proofs |
-| `ap2.abcubed3.dev/agent` | Shopping Agent `MandateSigner` with constraint-matching (`EscalationRequiredError`), atomic anti-double-spend `MandateStore` leases, and `unresolved_constraint` Rejection Receipt handle unlock |
-| `ap2.abcubed3.dev/provider` | Credential Provider `CredentialProvider` (`IssuePaymentCredential`, `RecordPaymentReceipt`), `PaymentTokenStore` (`NewMemoryPaymentTokenStoreWithClock`, `CommitAt`), atomic budget/use reservation, and `composite_jws` / `opaque` payment credentials |
-| `ap2.abcubed3.dev/processor` | Merchant Payment Processor (`Processor`) mandate verification, `SettlementStore` SPI (`NewMemorySettlementStore`) for atomic replay and concurrent double-settlement protection, authorization dispatch, and signed `PaymentReceipt` issuance |
+| `ap2.abcubed3.dev/agent` | Shopping Agent `MandateSigner` with constraint-matching (`EscalationRequiredError`), atomic anti-double-spend `MandateStore` leases (`NewMemoryMandateStoreWithOptions`), optional `SignLeaseUsageStore`, and `unresolved_constraint` Rejection Receipt handle unlock |
+| `ap2.abcubed3.dev/provider` | Credential Provider `CredentialProvider` (`IssuePaymentCredential`, `RecordPaymentReceipt`), `PaymentTokenStore` (`NewMemoryPaymentTokenStoreWithOptions`, `NewMemoryPaymentTokenStoreWithClock`), optional `RecurrencePaymentTokenStore`, `CommitAtPaymentTokenStore`, and `ContextReferenceStore`, atomic budget/use reservation, and `composite_jws` / `opaque` payment credentials |
+| `ap2.abcubed3.dev/processor` | Merchant Payment Processor (`Processor`) mandate verification, `SettlementStore` SPI (`NewMemorySettlementStoreWithOptions`, `NewMemorySettlementStore`) for atomic replay and concurrent double-settlement protection, `OnSettlementStoreError` / `SettleResult.SettlementStoreErr` error surfacing, authorization dispatch, and signed `PaymentReceipt` issuance |
+| `ap2.abcubed3.dev/ap2check` | Reusable contract test suites (`RunMandateStoreSuite`, `RunPaymentTokenStoreSuite`, `RunSettlementStoreSuite`) for verifying custom durable `MandateStore`, `PaymentTokenStore`, and `SettlementStore` implementations under `go test -race` |
 | `ap2.abcubed3.dev/a2a` | Agent2Agent (`A2A` v1) `DataPart` helpers (`EncodeV1MandateDataParts`, `ExtractMandatesFromDataParts`, `EncodeV1ReceiptDataPart`, `ExtractReceiptFromDataPart`) |
 | `ap2.abcubed3.dev/telemetry` | Zero-dependency `Observer`, active `SpanObserver`, v0.2 `RoleObserver` (`StartVerify`, `StartRoleOp`, `Nop`, `Safe`), `MultiObserver`, and `SlogObserver` (redacting JWTs, PANs, emails, auth headers, URL userinfo, and CRLF before 512-byte truncation) |
 
@@ -265,7 +266,10 @@ mpp, err := processor.New(processor.Config{
 	Signer:          processorPriv,
 	KeyID:           "proc-ed-k1",
 	CPPublicKey:     cpPub,
-	SettlementStore: settlementStore, // optional durable processor.SettlementStore; defaults to bounded processor.NewMemorySettlementStore()
+	SettlementStore: settlementStore, // optional durable processor.SettlementStore; defaults to bounded processor.NewMemorySettlementStoreWithOptions()
+	OnSettlementStoreError: func(ctx context.Context, ref string, approved bool, err error) {
+		// alert and reconcile against PSP ledger if FinishSettlement fails
+	},
 	ChainVerifyBase: chainVerifyBase,
 })
 res, err := mpp.VerifyAndSettlePayment(ctx, processor.SettleRequest{

@@ -26,22 +26,105 @@ type storeRecord struct {
 	inActive    bool
 }
 
+type memoryMandateStoreConfig struct {
+	maxEntries     int
+	maxUsedPeriods int
+	clock          func() time.Time
+}
+
+// MemoryMandateStoreOption configures [NewMemoryMandateStoreWithOptions].
+type MemoryMandateStoreOption func(*memoryMandateStoreConfig)
+
+// WithMaxMandateEntries sets the maximum number of registered mandate handles
+// retained by [MemoryMandateStore]. Values <= 0 fall back to the default (100,000).
+func WithMaxMandateEntries(n int) MemoryMandateStoreOption {
+	return func(c *memoryMandateStoreConfig) {
+		if n > 0 {
+			c.maxEntries = n
+		}
+	}
+}
+
+// WithMaxUsedPeriods sets the maximum number of committed recurrence period keys
+// retained per mandate handle. Values <= 0 fall back to the default (10,000).
+func WithMaxUsedPeriods(n int) MemoryMandateStoreOption {
+	return func(c *memoryMandateStoreConfig) {
+		if n > 0 {
+			c.maxUsedPeriods = n
+		}
+	}
+}
+
+// WithClock sets the clock used when callers omit timestamps (zero CreatedAt or
+// zero now). A nil clock falls back to time.Now().UTC().
+func WithClock(clock func() time.Time) MemoryMandateStoreOption {
+	return func(c *memoryMandateStoreConfig) {
+		if clock != nil {
+			c.clock = clock
+		}
+	}
+}
+
 // MemoryMandateStore is a concurrency-safe, mutex-synchronized in-memory
 // implementation of [MandateStore] enforcing atomic leases, TTL expiry, and
 // recurrence-window deduplication.
 type MemoryMandateStore struct {
-	mu          sync.RWMutex
-	records     map[MandateHandleID]*storeRecord
-	activeHead  *storeRecord
-	activeTail  *storeRecord
-	activeCount int
+	mu             sync.RWMutex
+	maxEntries     int
+	maxUsedPeriods int
+	clock          func() time.Time
+	records        map[MandateHandleID]*storeRecord
+	activeHead     *storeRecord
+	activeTail     *storeRecord
+	activeCount    int
 }
 
-// NewMemoryMandateStore creates an empty [MemoryMandateStore].
+// NewMemoryMandateStore creates an empty [MemoryMandateStore] using default
+// capacity bounds and the UTC system clock.
 func NewMemoryMandateStore() *MemoryMandateStore {
-	return &MemoryMandateStore{
-		records: make(map[MandateHandleID]*storeRecord),
+	return NewMemoryMandateStoreWithOptions()
+}
+
+// NewMemoryMandateStoreWithOptions creates an empty [MemoryMandateStore]
+// configured with opts.
+func NewMemoryMandateStoreWithOptions(opts ...MemoryMandateStoreOption) *MemoryMandateStore {
+	cfg := memoryMandateStoreConfig{
+		maxEntries:     defaultMaxMandateEntries,
+		maxUsedPeriods: defaultMaxUsedPeriods,
+		clock:          func() time.Time { return time.Now().UTC() },
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return &MemoryMandateStore{
+		maxEntries:     cfg.maxEntries,
+		maxUsedPeriods: cfg.maxUsedPeriods,
+		clock:          cfg.clock,
+		records:        make(map[MandateHandleID]*storeRecord),
+	}
+}
+
+func (s *MemoryMandateStore) now() time.Time {
+	if s.clock == nil {
+		return time.Now().UTC()
+	}
+	return s.clock().UTC()
+}
+
+func (s *MemoryMandateStore) entryLimit() int {
+	if s.maxEntries <= 0 {
+		return defaultMaxMandateEntries
+	}
+	return s.maxEntries
+}
+
+func (s *MemoryMandateStore) periodLimit() int {
+	if s.maxUsedPeriods <= 0 {
+		return defaultMaxUsedPeriods
+	}
+	return s.maxUsedPeriods
 }
 
 // Register stores an entry under an existing or newly generated CSPRNG [MandateHandleID].
@@ -75,7 +158,7 @@ func (s *MemoryMandateStore) Register(ctx context.Context, entry StoredMandate) 
 	if _, exists := s.records[id]; exists {
 		return "", fmt.Errorf("%w: duplicate handle id %q", ErrInvalidHandle, id)
 	}
-	if len(s.records) >= defaultMaxMandateEntries {
+	if len(s.records) >= s.entryLimit() {
 		return "", fmt.Errorf("%w: store capacity reached", ErrInvalidHandle)
 	}
 
@@ -85,7 +168,7 @@ func (s *MemoryMandateStore) Register(ctx context.Context, entry StoredMandate) 
 		cp.Status = StatusActive
 	}
 	if cp.CreatedAt.IsZero() {
-		cp.CreatedAt = time.Now().UTC()
+		cp.CreatedAt = s.now()
 	}
 
 	rec := &storeRecord{
@@ -125,7 +208,7 @@ func (s *MemoryMandateStore) ListActive(ctx context.Context, now time.Time) ([]H
 		}
 	}
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = s.now()
 	}
 	// Fast path: scan active list under RLock; upgrade to write lock only if an active record is due to expire.
 	s.mu.RLock()
@@ -204,7 +287,7 @@ func (s *MemoryMandateStore) AcquireSignLeaseWithUsage(ctx context.Context, id M
 		}
 	}
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = s.now()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -240,7 +323,7 @@ func (s *MemoryMandateStore) AcquireSignLeaseWithUsage(ctx context.Context, id M
 		if _, used := rec.usedPeriods[periodKey]; used {
 			return "", UsageStats{}, fmt.Errorf("%w: period %q already executed", ErrDoubleSpendBlocked, periodKey)
 		}
-		if len(rec.usedPeriods) >= defaultMaxUsedPeriods {
+		if len(rec.usedPeriods) >= s.periodLimit() {
 			return "", UsageStats{}, fmt.Errorf("%w: recurrence period history capacity reached", ErrInvalidHandle)
 		}
 	}
@@ -324,7 +407,7 @@ func (s *MemoryMandateStore) RecordReceipt(ctx context.Context, id MandateHandle
 		}
 	}
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = s.now()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -338,3 +338,68 @@ func TestMemoryMandateStoreListActiveCapacityBoundedByActiveCount(t *testing.T) 
 		t.Fatalf("cap(ListActive expiry) = %d, want %d (O(N_active))", cap(gotExp), activeCount+1)
 	}
 }
+
+func TestMemoryMandateStoreWithOptions(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fixedNow := time.Date(2026, 8, 1, 9, 0, 0, 0, time.UTC)
+
+	store := agent.NewMemoryMandateStoreWithOptions(
+		agent.WithMaxMandateEntries(2),
+		agent.WithMaxUsedPeriods(1),
+		agent.WithClock(func() time.Time { return fixedNow }),
+	)
+
+	id1, err := store.Register(ctx, agent.StoredMandate{
+		Kind:      agent.KindOpenPayment,
+		RawToken:  "hdr.pay.1~",
+		ExpiresAt: fixedNow.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("Register(1): %v", err)
+	}
+	got1, err := store.Get(ctx, id1)
+	if err != nil {
+		t.Fatalf("Get(1): %v", err)
+	}
+	if !got1.CreatedAt.Equal(fixedNow) {
+		t.Fatalf("CreatedAt = %v, want %v", got1.CreatedAt, fixedNow)
+	}
+
+	if _, err := store.Register(ctx, agent.StoredMandate{
+		Kind:      agent.KindOpenPayment,
+		RawToken:  "hdr.pay.2~",
+		ExpiresAt: fixedNow.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("Register(2): %v", err)
+	}
+	if _, err := store.Register(ctx, agent.StoredMandate{
+		Kind:      agent.KindOpenPayment,
+		RawToken:  "hdr.pay.3~",
+		ExpiresAt: fixedNow.Add(time.Hour),
+	}); !errors.Is(err, agent.ErrInvalidHandle) {
+		t.Fatalf("Register(3) err = %v, want ErrInvalidHandle (capacity reached)", err)
+	}
+
+	// Verify WithMaxUsedPeriods(1) allows first period commit and rejects second period key.
+	lease1, err := store.AcquireSignLease(ctx, id1, time.Time{}, mandate.Amount{Currency: "USD", Amount: 100}, "2026-08-01")
+	if err != nil {
+		t.Fatalf("AcquireSignLease(p1): %v", err)
+	}
+	if err := store.AttachLeaseReference(ctx, id1, lease1, "ref_p1"); err != nil {
+		t.Fatalf("AttachLeaseReference(p1): %v", err)
+	}
+	if err := store.RecordReceipt(ctx, id1, true, "ref_p1", time.Time{}); err != nil {
+		t.Fatalf("RecordReceipt(p1): %v", err)
+	}
+	gotAfter, err := store.Get(ctx, id1)
+	if err != nil {
+		t.Fatalf("Get(after): %v", err)
+	}
+	if gotAfter.Usage.LastUsedAt == nil || !gotAfter.Usage.LastUsedAt.Equal(fixedNow) {
+		t.Fatalf("LastUsedAt = %v, want %v", gotAfter.Usage.LastUsedAt, fixedNow)
+	}
+	if _, err := store.AcquireSignLease(ctx, id1, fixedNow, mandate.Amount{Currency: "USD", Amount: 100}, "2026-08-02"); !errors.Is(err, agent.ErrInvalidHandle) {
+		t.Fatalf("AcquireSignLease(p2) err = %v, want ErrInvalidHandle (period capacity reached)", err)
+	}
+}

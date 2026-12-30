@@ -68,24 +68,87 @@ type TokenResolver func(ctx context.Context, opaqueToken string) (paymentMandate
 
 // SettlementStore provides atomic replay and concurrent double-settlement
 // protection across MPP replicas keyed by ClosedPaymentReference.
+//
+// Multi-tenant deployments should isolate references by tenant (either via
+// per-tenant store instances or by scoping keys using a tenant identifier
+// carried in ctx).
 type SettlementStore interface {
+	// BeginSettlement atomically marks closedReference as in-flight before
+	// [Processor] invokes the payment Authorizer.
+	//
+	// Implementations must respect context cancellation when ctx is non-nil and
+	// return (or wrap with %w) [verify.ErrPaymentBindingMismatch] if
+	// closedReference is already settled or currently in flight.
 	BeginSettlement(ctx context.Context, closedReference string) error
+
+	// FinishSettlement finalizes an in-flight settlement after the Authorizer
+	// returns. [Processor] invokes FinishSettlement with context.WithoutCancel(ctx)
+	// so client disconnects cannot strand in-flight locks.
+	//
+	// When approved is true, implementations must promote closedReference to a
+	// settled state that blocks future replay attempts. When approved is false,
+	// implementations must release the in-flight lock so a legitimate retry can
+	// proceed. Errors returned here are surfaced on [SettleResult.SettlementStoreErr]
+	// and forwarded to [Config.OnSettlementStoreError] without dropping the signed
+	// PaymentReceipt.
 	FinishSettlement(ctx context.Context, closedReference string, approved bool) error
+}
+
+type memorySettlementStoreConfig struct {
+	maxSettledRefs int
+}
+
+// MemorySettlementStoreOption configures [NewMemorySettlementStoreWithOptions].
+type MemorySettlementStoreOption func(*memorySettlementStoreConfig)
+
+// WithMaxSettledRefs sets the maximum number of settled references retained in
+// the FIFO eviction ring of [MemorySettlementStore]. Values <= 0 fall back to
+// the default (100,000).
+func WithMaxSettledRefs(n int) MemorySettlementStoreOption {
+	return func(c *memorySettlementStoreConfig) {
+		if n > 0 {
+			c.maxSettledRefs = n
+		}
+	}
 }
 
 // MemorySettlementStore is a concurrency-safe bounded in-memory implementation
 // of [SettlementStore] for single-process MPPs and tests.
 type MemorySettlementStore struct {
-	mu          sync.Mutex
-	settlements map[string]settlementState
-	settledRing []string
+	mu             sync.Mutex
+	maxSettledRefs int
+	settlements    map[string]settlementState
+	settledRing    []string
 }
 
-// NewMemorySettlementStore creates an empty [MemorySettlementStore].
+// NewMemorySettlementStore creates an empty [MemorySettlementStore] using the
+// default settled-reference ring capacity (100,000).
 func NewMemorySettlementStore() *MemorySettlementStore {
-	return &MemorySettlementStore{
-		settlements: make(map[string]settlementState),
+	return NewMemorySettlementStoreWithOptions()
+}
+
+// NewMemorySettlementStoreWithOptions creates an empty [MemorySettlementStore]
+// configured with opts.
+func NewMemorySettlementStoreWithOptions(opts ...MemorySettlementStoreOption) *MemorySettlementStore {
+	cfg := memorySettlementStoreConfig{
+		maxSettledRefs: defaultMaxSettledRefs,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return &MemorySettlementStore{
+		maxSettledRefs: cfg.maxSettledRefs,
+		settlements:    make(map[string]settlementState),
+	}
+}
+
+func (s *MemorySettlementStore) settledLimit() int {
+	if s.maxSettledRefs <= 0 {
+		return defaultMaxSettledRefs
+	}
+	return s.maxSettledRefs
 }
 
 // BeginSettlement atomically marks closedReference as in-flight, returning
@@ -119,7 +182,7 @@ func (s *MemorySettlementStore) FinishSettlement(_ context.Context, closedRefere
 	}
 	s.settlements[closedReference] = stateSettled
 	s.settledRing = append(s.settledRing, closedReference)
-	if len(s.settledRing) > defaultMaxSettledRefs {
+	if len(s.settledRing) > s.settledLimit() {
 		oldest := s.settledRing[0]
 		s.settledRing = s.settledRing[1:]
 		if s.settlements[oldest] == stateSettled {
@@ -142,23 +205,25 @@ type Config struct {
 	AllowScheduledSettlement bool
 	Clock                    func() time.Time
 	OnReceiptIssued          func(ctx context.Context, res *SettleResult)
+	OnSettlementStoreError   func(ctx context.Context, closedReference string, approved bool, err error)
 	Observer                 telemetry.Observer
 }
 
 // Processor implements the AP2 v0.2 Merchant Payment Processor role.
 type Processor struct {
-	issuer          string
-	signer          crypto.Signer
-	keyID           string
-	cpPub           crypto.PublicKey
-	tokenResolver   TokenResolver
-	settlementStore SettlementStore
-	baseOpts        verify.ChainVerifyOptions
-	instRegistry    *mandate.InstrumentBinderRegistry
-	allowScheduled  bool
-	clock           func() time.Time
-	onReceiptIssue  func(ctx context.Context, res *SettleResult)
-	observer        telemetry.Observer
+	issuer               string
+	signer               crypto.Signer
+	keyID                string
+	cpPub                crypto.PublicKey
+	tokenResolver        TokenResolver
+	settlementStore      SettlementStore
+	baseOpts             verify.ChainVerifyOptions
+	instRegistry         *mandate.InstrumentBinderRegistry
+	allowScheduled       bool
+	clock                func() time.Time
+	onReceiptIssue       func(ctx context.Context, res *SettleResult)
+	onSettlementStoreErr func(ctx context.Context, closedReference string, approved bool, err error)
+	observer             telemetry.Observer
 }
 
 // New constructs an MPP [Processor].
@@ -192,8 +257,9 @@ func New(cfg Config) (*Processor, error) {
 		instRegistry:    cfg.InstrumentRegistry,
 		allowScheduled:  cfg.AllowScheduledSettlement,
 		clock:           clk,
-		onReceiptIssue:  cfg.OnReceiptIssued,
-		observer:        telemetry.Safe(cfg.Observer),
+		onReceiptIssue:       cfg.OnReceiptIssued,
+		onSettlementStoreErr: cfg.OnSettlementStoreError,
+		observer:             telemetry.Safe(cfg.Observer),
 	}, nil
 }
 
@@ -227,9 +293,10 @@ type SettleResult struct {
 	PaymentID       string
 	ClosedReference string
 	TransactionID   string
-	ErrorCode       string
-	ErrorDesc       string
-	VerifiedPayment *verify.VerifiedPaymentChain
+	ErrorCode          string
+	ErrorDesc          string
+	VerifiedPayment    *verify.VerifiedPaymentChain
+	SettlementStoreErr error
 }
 
 // VerifyAndSettlePayment verifies the forwarded CP token + PaymentMandateChain
@@ -369,7 +436,11 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 		TokenID:         tokenID,
 	})
 	if authErr != nil {
-		_ = p.settlementStore.FinishSettlement(context.WithoutCancel(ctx), verifiedPay.ClosedPaymentReference, false)
+		finCtx := context.WithoutCancel(ctx)
+		finErr := p.settlementStore.FinishSettlement(finCtx, verifiedPay.ClosedPaymentReference, false)
+		if finErr != nil && p.onSettlementStoreErr != nil {
+			p.onSettlementStoreErr(finCtx, verifiedPay.ClosedPaymentReference, false, finErr)
+		}
 		errRec, recErr := receipt.IssuePaymentRejectionReceipt(
 			p.signer,
 			p.issuer,
@@ -381,13 +452,14 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 			receipt.WithIssuedAt(now.Unix()),
 		)
 		res := &SettleResult{
-			Approved:        false,
-			PaymentReceipt:  errRec,
-			ClosedReference: verifiedPay.ClosedPaymentReference,
-			TransactionID:   checkoutHash,
-			ErrorCode:       receipt.ErrCodeInvalidCredential,
-			ErrorDesc:       authErr.Error(),
-			VerifiedPayment: verifiedPay,
+			Approved:           false,
+			PaymentReceipt:     errRec,
+			ClosedReference:    verifiedPay.ClosedPaymentReference,
+			TransactionID:      checkoutHash,
+			ErrorCode:          receipt.ErrCodeInvalidCredential,
+			ErrorDesc:          authErr.Error(),
+			VerifiedPayment:    verifiedPay,
+			SettlementStoreErr: finErr,
 		}
 		if recErr == nil && p.onReceiptIssue != nil {
 			p.onReceiptIssue(ctx, res)
@@ -395,7 +467,11 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 		return res, authErr
 	}
 
-	_ = p.settlementStore.FinishSettlement(context.WithoutCancel(ctx), verifiedPay.ClosedPaymentReference, decision.Approved)
+	finCtx := context.WithoutCancel(ctx)
+	finErr := p.settlementStore.FinishSettlement(finCtx, verifiedPay.ClosedPaymentReference, decision.Approved)
+	if finErr != nil && p.onSettlementStoreErr != nil {
+		p.onSettlementStoreErr(finCtx, verifiedPay.ClosedPaymentReference, decision.Approved, finErr)
+	}
 	payID := decision.PaymentID
 	if payID == "" {
 		payID = randomProcID("pay_", now)
@@ -423,14 +499,15 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 			return nil, recErr
 		}
 		res := &SettleResult{
-			Approved:        false,
-			PaymentReceipt:  recJWT,
-			PaymentID:       payID,
-			ClosedReference: verifiedPay.ClosedPaymentReference,
-			TransactionID:   checkoutHash,
-			ErrorCode:       code,
-			ErrorDesc:       desc,
-			VerifiedPayment: verifiedPay,
+			Approved:           false,
+			PaymentReceipt:     recJWT,
+			PaymentID:          payID,
+			ClosedReference:    verifiedPay.ClosedPaymentReference,
+			TransactionID:      checkoutHash,
+			ErrorCode:          code,
+			ErrorDesc:          desc,
+			VerifiedPayment:    verifiedPay,
+			SettlementStoreErr: finErr,
 		}
 		if p.onReceiptIssue != nil {
 			p.onReceiptIssue(ctx, res)
@@ -452,12 +529,13 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 		return nil, recErr
 	}
 	res := &SettleResult{
-		Approved:        true,
-		PaymentReceipt:  recJWT,
-		PaymentID:       payID,
-		ClosedReference: verifiedPay.ClosedPaymentReference,
-		TransactionID:   checkoutHash,
-		VerifiedPayment: verifiedPay,
+		Approved:           true,
+		PaymentReceipt:     recJWT,
+		PaymentID:          payID,
+		ClosedReference:    verifiedPay.ClosedPaymentReference,
+		TransactionID:      checkoutHash,
+		VerifiedPayment:    verifiedPay,
+		SettlementStoreErr: finErr,
 	}
 	if p.onReceiptIssue != nil {
 		p.onReceiptIssue(ctx, res)

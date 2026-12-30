@@ -571,3 +571,211 @@ func TestMemoryPaymentTokenStoreReserveWithRecurrenceEdgeCases(t *testing.T) {
 		t.Fatalf("expected spend=100 uses=1 after rejected second reserve, got spend=%d uses=%d", spend, uses)
 	}
 }
+
+type ctxRefTokenStore struct {
+	inner     *provider.MemoryPaymentTokenStore
+	refCalled bool
+	refErr    error
+	refFound  bool
+	useInner  bool
+	lastCtx   context.Context
+	commitAt  bool
+	lastNow   time.Time
+}
+
+var (
+	_ provider.PaymentTokenStore         = (*ctxRefTokenStore)(nil)
+	_ provider.CommitAtPaymentTokenStore = (*ctxRefTokenStore)(nil)
+	_ provider.ContextReferenceStore     = (*ctxRefTokenStore)(nil)
+)
+
+func (s *ctxRefTokenStore) Reserve(ctx context.Context, req provider.BudgetReserveRequest, now time.Time) (provider.TokenRecord, error) {
+	return s.inner.Reserve(ctx, req, now)
+}
+
+func (s *ctxRefTokenStore) Commit(ctx context.Context, ref string) (provider.TokenRecord, error) {
+	return s.inner.Commit(ctx, ref)
+}
+
+func (s *ctxRefTokenStore) CommitAt(ctx context.Context, ref string, now time.Time) (provider.TokenRecord, error) {
+	s.commitAt = true
+	s.lastNow = now
+	return s.inner.CommitAt(ctx, ref, now)
+}
+
+func (s *ctxRefTokenStore) Release(ctx context.Context, ref, reason string) (provider.TokenRecord, error) {
+	return s.inner.Release(ctx, ref, reason)
+}
+
+func (s *ctxRefTokenStore) LookupByTokenID(ctx context.Context, tokenID string) (provider.TokenRecord, bool, error) {
+	return s.inner.LookupByTokenID(ctx, tokenID)
+}
+
+func (s *ctxRefTokenStore) HasReference(ref string) bool {
+	return s.inner.HasReference(ref)
+}
+
+func (s *ctxRefTokenStore) HasReferenceContext(ctx context.Context, ref string) (bool, error) {
+	s.refCalled = true
+	s.lastCtx = ctx
+	if s.refErr != nil {
+		return false, s.refErr
+	}
+	if s.useInner {
+		return s.inner.HasReferenceContext(ctx, ref)
+	}
+	return s.refFound, nil
+}
+
+func (s *ctxRefTokenStore) CommittedAndReservedSpend(ctx context.Context, budgetKey string) (int64, int64, *time.Time, error) {
+	return s.inner.CommittedAndReservedSpend(ctx, budgetKey)
+}
+
+func TestContextReferenceAndCommitAtExtensions(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	mppPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(mpp): %v", err)
+	}
+	otherPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(other): %v", err)
+	}
+
+	t.Run("invalid signature skips HasReferenceContext", func(t *testing.T) {
+		t.Parallel()
+		store := &ctxRefTokenStore{inner: provider.NewMemoryPaymentTokenStore(), useInner: true}
+		fx := newRecurringProviderFixture(t, store, now, 1, 1)
+		badReceipt, err := receipt.IssuePaymentSuccessReceipt(otherPriv, "https://mpp.example", "pay_1", "psp_1", "net_1", fx.chains[0], receipt.WithIssuedAt(now.Unix()))
+		if err != nil {
+			t.Fatalf("IssuePaymentSuccessReceipt: %v", err)
+		}
+		if _, err := fx.cp.RecordPaymentReceipt(t.Context(), &mppPriv.PublicKey, badReceipt, nil); err == nil {
+			t.Fatal("expected signature verification failure")
+		}
+		if store.refCalled {
+			t.Fatal("HasReferenceContext must NOT be called when receipt signature is invalid")
+		}
+	})
+
+	t.Run("backend error propagates distinctly from ErrUnknownReference", func(t *testing.T) {
+		t.Parallel()
+		backendErr := errors.New("redis unavailable")
+		store := &ctxRefTokenStore{inner: provider.NewMemoryPaymentTokenStore(), refErr: backendErr}
+		fx := newRecurringProviderFixture(t, store, now, 1, 1)
+		recJWT, err := receipt.IssuePaymentSuccessReceipt(mppPriv, "https://mpp.example", "pay_2", "psp_2", "net_2", fx.chains[0], receipt.WithIssuedAt(now.Unix()))
+		if err != nil {
+			t.Fatalf("IssuePaymentSuccessReceipt: %v", err)
+		}
+		if _, err := fx.cp.RecordPaymentReceipt(t.Context(), &mppPriv.PublicKey, recJWT, nil); !errors.Is(err, backendErr) || errors.Is(err, receipt.ErrUnknownReference) {
+			t.Fatalf("err = %v, want backendErr (not ErrUnknownReference)", err)
+		}
+	})
+
+	t.Run("missing reference returns ErrUnknownReference", func(t *testing.T) {
+		t.Parallel()
+		store := &ctxRefTokenStore{inner: provider.NewMemoryPaymentTokenStore(), refFound: false}
+		fx := newRecurringProviderFixture(t, store, now, 1, 1)
+		recJWT, err := receipt.IssuePaymentSuccessReceipt(mppPriv, "https://mpp.example", "pay_3", "psp_3", "net_3", fx.chains[0], receipt.WithIssuedAt(now.Unix()))
+		if err != nil {
+			t.Fatalf("IssuePaymentSuccessReceipt: %v", err)
+		}
+		if _, err := fx.cp.RecordPaymentReceipt(t.Context(), &mppPriv.PublicKey, recJWT, nil); !errors.Is(err, receipt.ErrUnknownReference) {
+			t.Fatalf("err = %v, want receipt.ErrUnknownReference", err)
+		}
+	})
+
+	t.Run("valid receipt dispatches HasReferenceContext and CommitAt", func(t *testing.T) {
+		t.Parallel()
+		store := &ctxRefTokenStore{inner: provider.NewMemoryPaymentTokenStore(), useInner: true}
+		fx := newRecurringProviderFixture(t, store, now, 1, 1)
+		if _, rej, err := fx.cp.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+			PaymentMandateChain:      fx.chains[0],
+			ExpectedOpenCheckoutHash: "oc_rec_ext",
+		}); err != nil || rej != "" {
+			t.Fatalf("IssuePaymentCredential: err=%v rej=%q", err, rej)
+		}
+		recJWT, err := receipt.IssuePaymentSuccessReceipt(mppPriv, "https://mpp.example", "pay_4", "psp_4", "net_4", fx.chains[0], receipt.WithIssuedAt(now.Unix()))
+		if err != nil {
+			t.Fatalf("IssuePaymentSuccessReceipt: %v", err)
+		}
+		if _, err := fx.cp.RecordPaymentReceipt(t.Context(), &mppPriv.PublicKey, recJWT, nil); err != nil {
+			t.Fatalf("RecordPaymentReceipt: %v", err)
+		}
+		if !store.refCalled || store.lastCtx == nil {
+			t.Fatalf("expected HasReferenceContext with non-nil ctx, got called=%v ctx=%v", store.refCalled, store.lastCtx)
+		}
+		if !store.commitAt || !store.lastNow.Equal(now) {
+			t.Fatalf("expected CommitAt(%v), got called=%v now=%v", now, store.commitAt, store.lastNow)
+		}
+	})
+
+	t.Run("legacy store falls back to HasReference", func(t *testing.T) {
+		t.Parallel()
+		store := &countingLegacyTokenStore{inner: provider.NewMemoryPaymentTokenStore()}
+		if _, ok := any(store).(provider.ContextReferenceStore); ok {
+			t.Fatal("legacy wrapper unexpectedly implements ContextReferenceStore")
+		}
+		fx := newRecurringProviderFixture(t, store, now, 1, 1)
+		if _, rej, err := fx.cp.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+			PaymentMandateChain:      fx.chains[0],
+			ExpectedOpenCheckoutHash: "oc_rec_ext",
+		}); err != nil || rej != "" {
+			t.Fatalf("IssuePaymentCredential: err=%v rej=%q", err, rej)
+		}
+		store.resetCalls()
+		recJWT, err := receipt.IssuePaymentSuccessReceipt(mppPriv, "https://mpp.example", "pay_5", "psp_5", "net_5", fx.chains[0], receipt.WithIssuedAt(now.Unix()))
+		if err != nil {
+			t.Fatalf("IssuePaymentSuccessReceipt: %v", err)
+		}
+		if _, err := fx.cp.RecordPaymentReceipt(t.Context(), &mppPriv.PublicKey, recJWT, nil); err != nil {
+			t.Fatalf("RecordPaymentReceipt: %v", err)
+		}
+		want := []string{"HasReference", "Commit"}
+		if got := store.snapshotCalls(); !slices.Equal(got, want) {
+			t.Fatalf("legacy calls = %v, want %v", got, want)
+		}
+	})
+}
+
+func TestMemoryPaymentTokenStoreWithOptions(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fixedNow := time.Date(2026, 8, 1, 10, 30, 0, 0, time.UTC)
+	store := provider.NewMemoryPaymentTokenStoreWithOptions(
+		provider.WithMaxTokenEntries(2),
+		provider.WithClock(func() time.Time { return fixedNow }),
+	)
+
+	reserve := func(ref string) error {
+		_, err := store.Reserve(ctx, provider.BudgetReserveRequest{
+			Record: provider.TokenRecord{
+				ClosedPaymentReference: ref,
+				TransactionID:          "tx_" + ref,
+				BudgetKey:              "bk_" + ref,
+				Amount:                 mandate.Amount{Currency: "USD", Amount: 100},
+				IssuedAt:               fixedNow,
+				ExpiresAt:              fixedNow.Add(time.Minute),
+			},
+			BudgetMax: 500,
+		}, fixedNow)
+		return err
+	}
+	if err := reserve("r1"); err != nil {
+		t.Fatalf("reserve(r1): %v", err)
+	}
+	if err := reserve("r2"); err != nil {
+		t.Fatalf("reserve(r2): %v", err)
+	}
+	if err := reserve("r3"); !errors.Is(err, provider.ErrInvalidConfig) {
+		t.Fatalf("reserve(r3) err = %v, want ErrInvalidConfig (capacity reached)", err)
+	}
+	if _, err := store.Commit(ctx, "r1"); err != nil {
+		t.Fatalf("Commit(r1): %v", err)
+	}
+	_, _, lastUsed, err := store.CommittedAndReservedSpend(ctx, "bk_r1")
+	if err != nil || lastUsed == nil || !lastUsed.Equal(fixedNow) {
+		t.Fatalf("lastUsed = %v (err=%v), want %v", lastUsed, err, fixedNow)
+	}
+}

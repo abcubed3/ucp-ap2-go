@@ -407,18 +407,36 @@ func (p *CredentialProvider) RecordPaymentReceipt(ctx context.Context, mppPub cr
 }
 
 func (p *CredentialProvider) recordPaymentReceipt(ctx context.Context, mppPub crypto.PublicKey, receiptJWT string, allowedAlgs []string) (*receipt.PaymentReceipt, error) {
-	rec, err := receipt.VerifyPaymentReceiptWithOptions(mppPub, receiptJWT, receipt.VerifyOptions{
-		AllowedAlgs:         allowedAlgs,
-		HasReferenceInStore: p.store.HasReference,
-	})
-	if err != nil {
-		return nil, err
+	var rec *receipt.PaymentReceipt
+	var err error
+	if refStore, ok := p.store.(ContextReferenceStore); ok {
+		// Verify JWS signature and payload BEFORE calling HasReferenceContext so
+		// unauthenticated/forged receipts cannot trigger backend lookups.
+		rec, err = receipt.VerifyPaymentReceiptWithOptions(mppPub, receiptJWT, receipt.VerifyOptions{
+			AllowedAlgs: allowedAlgs,
+		})
+		if err != nil {
+			return nil, err
+		}
+		found, refErr := refStore.HasReferenceContext(ctx, rec.Reference)
+		if refErr != nil {
+			return nil, refErr
+		}
+		if !found {
+			return nil, fmt.Errorf("%w: %q", receipt.ErrUnknownReference, rec.Reference)
+		}
+	} else {
+		rec, err = receipt.VerifyPaymentReceiptWithOptions(mppPub, receiptJWT, receipt.VerifyOptions{
+			AllowedAlgs:         allowedAlgs,
+			HasReferenceInStore: p.store.HasReference,
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	switch rec.Status {
 	case receipt.StatusSuccess:
-		if ca, ok := p.store.(interface {
-			CommitAt(context.Context, string, time.Time) (TokenRecord, error)
-		}); ok {
+		if ca, ok := p.store.(CommitAtPaymentTokenStore); ok {
 			if _, err := ca.CommitAt(ctx, rec.Reference, p.clock()); err != nil {
 				return nil, err
 			}

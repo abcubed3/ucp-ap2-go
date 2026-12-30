@@ -40,6 +40,8 @@
 //     `v0.2` DataPart mandate and receipt serialization helpers.
 //   - [ap2.abcubed3.dev/telemetry]: Zero-dependency
 //     verification Observer, SpanObserver, RoleObserver, and SlogObserver hooks.
+//   - [ap2.abcubed3.dev/ap2check]: Reusable contract test suites for custom
+//     MandateStore, PaymentTokenStore, and SettlementStore implementations.
 package ap2
 
 // SpecVersion is the AP2 protocol specification version implemented by this module.

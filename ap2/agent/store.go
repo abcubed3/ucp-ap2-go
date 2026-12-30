@@ -103,15 +103,99 @@ type HandleSummary struct {
 }
 
 // MandateStore defines the atomic persistence SPI for multi-replica Shopping Agents.
+//
+// Implementations must respect context cancellation when ctx is non-nil and
+// return (or wrap with %w) the sentinel errors in this package so
+// [MandateSigner] and callers can distinguish invalid inputs, expired/revoked
+// handles, double-spend locks, and lease mismatches.
+//
+// Multi-tenant deployments should isolate handles by tenant (either via
+// per-tenant store instances or by scoping handle lookups using a tenant key
+// carried in ctx).
 type MandateStore interface {
+	// Register persists a new mandate handle and returns its handle ID.
+	//
+	// Preconditions:
+	//   - entry.RawToken must be non-empty.
+	//   - entry.Kind must be [KindOpenCheckout] or [KindOpenPayment].
+	//   - entry.ExpiresAt must be non-zero.
+	//
+	// When entry.ID is empty, implementations must generate a unique,
+	// unpredictable [MandateHandleID] (for example, CSPRNG hex). Empty
+	// entry.Status defaults to [StatusActive], and zero entry.CreatedAt defaults
+	// to the store clock's current UTC time. Implementations must return
+	// [ErrInvalidHandle] on invalid inputs, duplicate IDs, or when bounded
+	// capacity is reached.
 	Register(ctx context.Context, entry StoredMandate) (MandateHandleID, error)
+
+	// Get returns a defensive copy of the stored mandate identified by id, or
+	// [ErrHandleNotFound] if id does not exist. Mutating the returned struct or
+	// its pointer fields must not mutate stored state.
 	Get(ctx context.Context, id MandateHandleID) (*StoredMandate, error)
+
+	// ListActive returns non-sensitive [HandleSummary] metadata (excluding raw
+	// mandate tokens) for all handles whose status is [StatusActive] or
+	// [StatusInFlight]. Handles in [StatusActive] whose ExpiresAt <= now must
+	// be transitioned to [StatusExpired] and excluded. In-flight handles remain
+	// included until settled or explicitly released via [MandateStore.ConfirmNotExecuted].
 	ListActive(ctx context.Context, now time.Time) ([]HandleSummary, error)
+
+	// Revoke transitions the handle identified by id to [StatusRevoked] so
+	// future signing attempts fail closed with [ErrHandleRevoked]. Returns
+	// [ErrHandleNotFound] if id does not exist.
 	Revoke(ctx context.Context, id MandateHandleID) error
+
+	// AcquireSignLease atomically checks handle eligibility and acquires an
+	// exclusive in-flight lease on id, transitioning [StatusActive] -> [StatusInFlight].
+	//
+	// Implementations must enforce, in order:
+	//   - Return [ErrHandleNotFound] if id does not exist.
+	//   - Transition [StatusActive] -> [StatusExpired] when ExpiresAt <= now.
+	//   - Return [ErrHandleRevoked], [ErrHandleExpired], [ErrHandleExhausted],
+	//     or [ErrDoubleSpendInFlight] for non-active handles or an existing ActiveLease.
+	//   - Return [ErrInvalidHandle] for negative amounts, currency mismatches
+	//     against Usage.Currency (when both are non-empty and amount.Amount > 0),
+	//     or when bounded period-history capacity is reached.
+	//   - Return [ErrDoubleSpendBlocked] if periodKey is non-empty and was already
+	//     committed by a prior successful receipt.
 	AcquireSignLease(ctx context.Context, id MandateHandleID, now time.Time, amount mandate.Amount, periodKey string) (leaseID string, err error)
+
+	// AttachLeaseReference binds closedReference (the canonical ClosedMandateJWT
+	// digest) to the active leaseID on id. Returns [ErrHandleNotFound] if id is
+	// missing, [ErrInvalidHandle] if closedReference is empty, or
+	// [ErrLeaseMismatch] if there is no active lease, leaseID does not match, or
+	// a different ClosedReference was already attached.
 	AttachLeaseReference(ctx context.Context, id MandateHandleID, leaseID, closedReference string) error
+
+	// ReleaseLeaseOnSignError rolls back an unattached in-flight lease when local
+	// signing or post-lock constraint evaluation fails before a Closed presentation
+	// is returned to the caller. Returns [ErrHandleNotFound] if id is missing, or
+	// [ErrLeaseMismatch] if leaseID does not match the active lease OR if a
+	// ClosedReference has already been attached (once attached, a lease may only
+	// be cleared via [MandateStore.RecordReceipt] or [MandateStore.ConfirmNotExecuted]).
 	ReleaseLeaseOnSignError(ctx context.Context, id MandateHandleID, leaseID string) error
+
+	// RecordReceipt verifies that closedReference matches the handle's active
+	// lease (constant-time comparison recommended) and clears ActiveLease.
+	// Returns [ErrHandleNotFound] if id is missing, or [ErrLeaseMismatch] if
+	// there is no active lease, no ClosedReference is attached, or the reference
+	// does not match.
+	//
+	// State transitions:
+	//   - isSuccess == false (Rejection Receipt): unlock [StatusInFlight] -> [StatusActive]
+	//     (and transition to [StatusExpired] if ExpiresAt <= now) without mutating
+	//     Usage or recording PeriodKey.
+	//   - isSuccess == true (Success Receipt): increment Usage.TotalUses, add
+	//     lease.Amount to Usage.PastSpend (initializing Usage.Currency if empty),
+	//     set Usage.LastUsedAt = now, record lease.PeriodKey for future dedup,
+	//     and transition OneShot handles to [StatusExhausted] or recurring handles
+	//     to [StatusActive] (or [StatusExpired] if ExpiresAt <= now).
 	RecordReceipt(ctx context.Context, id MandateHandleID, isSuccess bool, closedReference string, now time.Time) error
+
+	// ConfirmNotExecuted explicitly unlocks an orphaned in-flight handle after an
+	// out-of-band check proves no settlement occurred (or on Human-Present override).
+	// Returns [ErrInvalidHandle] if reason is empty, or [ErrHandleNotFound] if id
+	// is missing. Calling it on a handle with no active lease is a no-op returning nil.
 	ConfirmNotExecuted(ctx context.Context, id MandateHandleID, reason string) error
 }
 

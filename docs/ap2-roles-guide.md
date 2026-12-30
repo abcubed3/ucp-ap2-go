@@ -212,6 +212,9 @@ mpp, err := processor.New(processor.Config{
 	KeyID:           "proc-ed-k1",
 	CPPublicKey:     cpPubKey,
 	SettlementStore: settlementStore, // optional durable processor.SettlementStore; defaults to bounded MemorySettlementStore
+	OnSettlementStoreError: func(ctx context.Context, ref string, approved bool, err error) {
+		// alert and reconcile against PSP ledger if FinishSettlement fails
+	},
 	ChainVerifyBase: chainVerifyBase,
 	Observer:        ap2Observer,
 })
@@ -281,5 +284,5 @@ evidence, err := verify.VerifyDispute(ctx, verify.DisputeBundle{
 
 - Runnable end-to-end CLI demo exercising all steps above (including A2A v1 `DataPart` serialization): [examples/ap2-autonomous-flow/main.go](../examples/ap2-autonomous-flow/main.go)
 - AP2 module overview and package map: [ap2/README.md](../ap2/README.md)
-- Production multi-replica state stores: [Scaling & State Stores](state-stores.md)
+- Production multi-replica state stores & `ap2/ap2check` contract suites: [Scaling & State Stores](state-stores.md)
 - KMS signing keys and signer caching: [Signing Keys & Cloud KMS](kms-signing.md)
