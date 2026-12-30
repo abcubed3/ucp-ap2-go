@@ -182,6 +182,18 @@ func RunStandalone(ctx context.Context, root string, opts StandaloneOptions) err
 		return err
 	}
 
+	for _, mod := range []string{"conformance", "samples"} {
+		modDir := filepath.Join(root, mod)
+		if _, err := os.Stat(filepath.Join(modDir, "go.mod")); os.IsNotExist(err) {
+			continue
+		}
+		fmt.Printf("=== Verifying standalone %s manifest (GOWORK=off) ===\n", mod)
+		env := repoctx.MergeEnv(map[string]string{"GOWORK": "off"})
+		if err := repoctx.Run(ctx, modDir, env, goBin, "list", "-test", "-mod=readonly", "./..."); err != nil {
+			return fmt.Errorf("standalone %s manifest check failed (run GOWORK=off go mod tidy in %s): %w", mod, mod, err)
+		}
+	}
+
 	fmt.Println("=== All standalone module checks passed ===")
 	return nil
 }
@@ -324,9 +336,11 @@ func resolveFamilyVersions(ctx context.Context, root string, v *repoctx.VCS, tar
 }
 
 func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ver string) error {
-	fmt.Printf("=== Checking README and examples/go.mod version alignment (target=%s, version=%s, ap2=%s, ucp=%s) ===\n", target, ver, ap2Ver, ucpVer)
+	fmt.Printf("=== Checking README, consumer module, site, and SECURITY.md version alignment (target=%s, version=%s, ap2=%s, ucp=%s) ===\n", target, ver, ap2Ver, ucpVer)
 	ap2NoV := strings.TrimPrefix(ap2Ver, "v")
 	ucpNoV := strings.TrimPrefix(ucpVer, "v")
+	ap2Series := "v" + repoctx.SemverMajorMinor(ap2Ver) + ".x"
+	ucpSeries := "v" + repoctx.SemverMajorMinor(ucpVer) + ".x"
 	var errs []string
 
 	checkContains := func(rel, expected, expVer string) {
@@ -336,11 +350,30 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		}
 	}
 
-	checkExampleReq := func(pkg, expVer string) {
-		got, err := repoctx.ReadGoModRequire(filepath.Join(root, "examples", "go.mod"), pkg)
+	checkConsumerReq := func(modDir, pkg, expVer string) {
+		got, err := repoctx.ReadGoModRequire(filepath.Join(root, modDir, "go.mod"), pkg)
 		if err != nil || got != expVer {
-			errs = append(errs, fmt.Sprintf("examples/go.mod must require %s %s (got %q)", pkg, expVer, got))
+			errs = append(errs, fmt.Sprintf("%s/go.mod must require %s %s (got %q)", modDir, pkg, expVer, got))
 		}
+	}
+
+	checkSecurityRow := func(modName, importPath, expSeries string) {
+		b, err := os.ReadFile(filepath.Join(root, "SECURITY.md")) //nolint:gosec // repo-relative path
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("SECURITY.md could not be read (expected %s %s)", modName, expSeries))
+			return
+		}
+		prefix := fmt.Sprintf("| `%s` | `%s` |", modName, importPath)
+		wantCell := "`" + expSeries + "`"
+		for line := range strings.SplitSeq(string(b), "\n") {
+			if strings.HasPrefix(line, prefix) {
+				if !strings.Contains(line, wantCell) {
+					errs = append(errs, fmt.Sprintf("SECURITY.md row for %s must list %s", modName, wantCell))
+				}
+				return
+			}
+		}
+		errs = append(errs, fmt.Sprintf("SECURITY.md missing supported versions row for %s (%s)", modName, importPath))
 	}
 
 	if target == "all" || target == "ap2" {
@@ -349,12 +382,17 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		checkContains("ap2/README.md", "go get ap2.abcubed3.dev@"+ap2Ver, ap2Ver)
 		checkContains("otel/ap2/README.md", "go get ap2.abcubed3.dev/otel@"+ap2Ver, ap2Ver)
 		checkContains("otel/ap2/README.md", fmt.Sprintf(`ap2otel.WithInstrumentationVersion(%q)`, ap2NoV), ap2Ver)
-		checkExampleReq(repoctx.AP2Module, ap2Ver)
-		checkExampleReq(repoctx.AP2OtelModule, ap2Ver)
+		checkContains("sites/ap2/index.html", "go get ap2.abcubed3.dev@"+ap2Ver, ap2Ver)
+		checkConsumerReq("examples", repoctx.AP2Module, ap2Ver)
+		checkConsumerReq("examples", repoctx.AP2OtelModule, ap2Ver)
+		checkConsumerReq("conformance", repoctx.AP2Module, ap2Ver)
+		checkConsumerReq("samples", repoctx.AP2Module, ap2Ver)
+		checkSecurityRow("ap2", repoctx.AP2Module, ap2Series)
+		checkSecurityRow("otel/ap2", repoctx.AP2OtelModule, ap2Series)
 
-		for _, readme := range []string{"README.md", "ap2/README.md", "otel/ap2/README.md"} {
-			if bad := findMismatchedTags(filepath.Join(root, filepath.FromSlash(readme)), reAP2TagAt, "@"+ap2Ver); len(bad) > 0 {
-				errs = append(errs, fmt.Sprintf("%s contains mismatched AP2 module version tag(s) (expected %s): %s", readme, ap2Ver, strings.Join(bad, ", ")))
+		for _, file := range []string{"README.md", "ap2/README.md", "otel/ap2/README.md", "sites/ap2/index.html"} {
+			if bad := findMismatchedTags(filepath.Join(root, filepath.FromSlash(file)), reAP2TagAt, "@"+ap2Ver); len(bad) > 0 {
+				errs = append(errs, fmt.Sprintf("%s contains mismatched AP2 module version tag(s) (expected %s): %s", file, ap2Ver, strings.Join(bad, ", ")))
 			}
 		}
 	}
@@ -370,15 +408,27 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		checkContains("otel/ucp/README.md", "go get ucp.abcubed3.dev/otel@"+ucpVer, ucpVer)
 		checkContains("otel/ucp/README.md", fmt.Sprintf(`ucpotel.WithInstrumentationVersion(%q)`, ucpNoV), ucpVer)
 		checkContains("connect/README.md", "go get ucp.abcubed3.dev/connect@"+ucpVer, ucpVer)
-		checkExampleReq(repoctx.UCPModule, ucpVer)
-		checkExampleReq(repoctx.UCPOtelModule, ucpVer)
-		checkExampleReq(repoctx.ConnectModule, ucpVer)
+		checkContains("sites/ucp/index.html", "go get ucp.abcubed3.dev@"+ucpVer, ucpVer)
+		checkContains("sites/ucp/script.js", "go get ucp.abcubed3.dev@"+ucpVer, ucpVer)
+		checkContains("sites/ucp/script.js", "go get ucp.abcubed3.dev/otel@"+ucpVer, ucpVer)
+		checkConsumerReq("examples", repoctx.UCPModule, ucpVer)
+		checkConsumerReq("examples", repoctx.UCPOtelModule, ucpVer)
+		checkConsumerReq("examples", repoctx.ConnectModule, ucpVer)
+		checkConsumerReq("conformance", repoctx.UCPModule, ucpVer)
+		checkConsumerReq("samples", repoctx.UCPModule, ucpVer)
+		checkSecurityRow("ucp", repoctx.UCPModule, ucpSeries)
+		checkSecurityRow("otel/ucp", repoctx.UCPOtelModule, ucpSeries)
+		checkSecurityRow("connect", repoctx.ConnectModule, ucpSeries)
 
-		for _, readme := range []string{"README.md", "ucp/README.md", "otel/ucp/README.md", "connect/README.md"} {
-			if bad := findMismatchedTags(filepath.Join(root, filepath.FromSlash(readme)), reUCPTagAt, "@"+ucpVer); len(bad) > 0 {
-				errs = append(errs, fmt.Sprintf("%s contains mismatched UCP module version tag(s) (expected %s): %s", readme, ucpVer, strings.Join(bad, ", ")))
+		for _, file := range []string{"README.md", "ucp/README.md", "otel/ucp/README.md", "connect/README.md", "sites/ucp/index.html", "sites/ucp/script.js"} {
+			if bad := findMismatchedTags(filepath.Join(root, filepath.FromSlash(file)), reUCPTagAt, "@"+ucpVer); len(bad) > 0 {
+				errs = append(errs, fmt.Sprintf("%s contains mismatched UCP module version tag(s) (expected %s): %s", file, ucpVer, strings.Join(bad, ", ")))
 			}
 		}
+	}
+
+	if target == "all" && ap2Series == ucpSeries {
+		checkContains("SECURITY.md", fmt.Sprintf("the active `%s` line", ap2Series), ap2Series)
 	}
 
 	if len(errs) > 0 {
