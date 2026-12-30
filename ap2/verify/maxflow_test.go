@@ -3,6 +3,7 @@ package verify_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
 	"ap2.abcubed3.dev/mandate"
@@ -216,6 +217,191 @@ func TestDinicMaxFlowLineItems(t *testing.T) {
 			{ID: "S3", Quantity: 15},
 		}, reqs); !errors.Is(err, verify.ErrUnresolvedConstraint) {
 			t.Fatalf("expected ErrUnresolvedConstraint for adversarial unsolvable partition, got %v", err)
+		}
+	})
+
+	t.Run("LargeDegreeTwoCycle", func(t *testing.T) {
+		t.Parallel()
+		const n = 250
+		cart := make([]verify.CartLineItem, n)
+		reqs := make([]mandate.LineItemRequirements, n)
+		for i := range n {
+			sku := fmt.Sprintf("SKU_%03d", i)
+			alt := fmt.Sprintf("SKU_%03d", (i+1)%n)
+			cart[i] = verify.CartLineItem{ID: sku, Quantity: 1}
+			reqs[i] = mandate.LineItemRequirements{
+				ID: fmt.Sprintf("req_%03d", i),
+				AcceptableItems: []mandate.Item{
+					{ID: sku, Title: sku},
+					{ID: alt, Title: alt},
+				},
+				Quantity: 1,
+			}
+		}
+		if err := verify.EvaluateLineItemsMaxFlow(cart, reqs); err != nil {
+			t.Fatalf("expected %d-item degree-2 cycle to pass, got %v", n, err)
+		}
+
+		// Shifting 2 units onto SKU_000 (qty 3, while only req_000 and req_249 accept it)
+		// keeps total qty equal but makes the cycle unsolvable.
+		badCart := append([]verify.CartLineItem(nil), cart...)
+		badCart[0].Quantity = 3
+		badCart[1].Quantity = 0
+		badCart[2].Quantity = 0
+		if err := verify.EvaluateLineItemsMaxFlow(badCart, reqs); !errors.Is(err, verify.ErrUnresolvedConstraint) {
+			t.Fatalf("expected ErrUnresolvedConstraint for imbalanced cycle, got %v", err)
+		}
+	})
+
+	t.Run("ReverseOrderedChainAndExactSumCascade", func(t *testing.T) {
+		t.Parallel()
+		const n = 250
+		cart := make([]verify.CartLineItem, n)
+		reqs := make([]mandate.LineItemRequirements, n)
+		for i := range n {
+			sku := fmt.Sprintf("CHAIN_%03d", i)
+			cart[i] = verify.CartLineItem{ID: sku, Quantity: 1}
+		}
+		for i := range n - 1 {
+			sku := fmt.Sprintf("CHAIN_%03d", i)
+			next := fmt.Sprintf("CHAIN_%03d", i+1)
+			reqs[i] = mandate.LineItemRequirements{
+				ID: fmt.Sprintf("chain_req_%03d", i),
+				AcceptableItems: []mandate.Item{
+					{ID: sku, Title: sku},
+					{ID: next, Title: next},
+				},
+				Quantity: 1,
+			}
+		}
+		// Place the sole degree-1 anchor at the end to exercise reverse propagation.
+		lastSKU := fmt.Sprintf("CHAIN_%03d", n-1)
+		reqs[n-1] = mandate.LineItemRequirements{
+			ID:              fmt.Sprintf("chain_req_%03d", n-1),
+			AcceptableItems: []mandate.Item{{ID: lastSKU, Title: lastSKU}},
+			Quantity:        1,
+		}
+		if err := verify.EvaluateLineItemsMaxFlow(cart, reqs); err != nil {
+			t.Fatalf("expected reverse-ordered %d-item chain to pass, got %v", n, err)
+		}
+
+		// Exact-sum SKU cascade: S0 (5) == r0 (2) + r1 (3) forces both onto S0,
+		// leaving S1 (4) == r2 (4), which then leaves S2 (3) == r3 (3).
+		cascadeReqs := []mandate.LineItemRequirements{
+			{ID: "r0", AcceptableItems: []mandate.Item{{ID: "S0", Title: "S0"}, {ID: "S1", Title: "S1"}}, Quantity: 2},
+			{ID: "r1", AcceptableItems: []mandate.Item{{ID: "S0", Title: "S0"}, {ID: "S2", Title: "S2"}}, Quantity: 3},
+			{ID: "r2", AcceptableItems: []mandate.Item{{ID: "S1", Title: "S1"}, {ID: "S2", Title: "S2"}}, Quantity: 4},
+			{ID: "r3", AcceptableItems: []mandate.Item{{ID: "S2", Title: "S2"}, {ID: "S1", Title: "S1"}}, Quantity: 3},
+		}
+		if err := verify.EvaluateLineItemsMaxFlow([]verify.CartLineItem{
+			{ID: "S0", Quantity: 5},
+			{ID: "S1", Quantity: 4},
+			{ID: "S2", Quantity: 3},
+		}, cascadeReqs); err != nil {
+			t.Fatalf("expected exact-sum SKU cascade to pass, got %v", err)
+		}
+	})
+
+	t.Run("MultiSlotBacktrackingWithPropagatedRollback", func(t *testing.T) {
+		t.Parallel()
+		// All requirements start with degree 2 and every SKU has surplus potential supply,
+		// so pre-DFS fixpoint does nothing. MRV picks r0 (qty 4). Branch r0 -> S0 triggers
+		// forced propagations (r1 -> S2, r2 -> S3, r3 -> S1) that collide on r4 (feasCount == 0),
+		// requiring exact undo-trail rollback before branch r0 -> S1 succeeds.
+		reqs := []mandate.LineItemRequirements{
+			{ID: "r0", AcceptableItems: []mandate.Item{{ID: "S0", Title: "S0"}, {ID: "S1", Title: "S1"}}, Quantity: 4},
+			{ID: "r1", AcceptableItems: []mandate.Item{{ID: "S0", Title: "S0"}, {ID: "S2", Title: "S2"}}, Quantity: 2},
+			{ID: "r2", AcceptableItems: []mandate.Item{{ID: "S0", Title: "S0"}, {ID: "S3", Title: "S3"}}, Quantity: 2},
+			{ID: "r3", AcceptableItems: []mandate.Item{{ID: "S1", Title: "S1"}, {ID: "S2", Title: "S2"}}, Quantity: 2},
+			{ID: "r4", AcceptableItems: []mandate.Item{{ID: "S1", Title: "S1"}, {ID: "S3", Title: "S3"}}, Quantity: 3},
+		}
+		cart := []verify.CartLineItem{
+			{ID: "S0", Quantity: 4},
+			{ID: "S1", Quantity: 4},
+			{ID: "S2", Quantity: 2},
+			{ID: "S3", Quantity: 3},
+		}
+		if err := verify.EvaluateLineItemsMaxFlow(cart, reqs); err != nil {
+			t.Fatalf("expected backtracking with propagated rollback to succeed, got %v", err)
+		}
+	})
+
+	t.Run("DuplicateCartSKUsZeroQtyAndDuplicateAcceptableItems", func(t *testing.T) {
+		t.Parallel()
+		reqs := []mandate.LineItemRequirements{
+			{
+				ID: "r1",
+				AcceptableItems: []mandate.Item{
+					{ID: ""},
+					{ID: "SKU_B", Title: "B"},
+					{ID: "SKU_A", Title: "A"},
+					{ID: "SKU_B", Title: "B dup"},
+				},
+				Quantity: 3,
+			},
+			{
+				ID: "r2",
+				AcceptableItems: []mandate.Item{
+					{ID: "SKU_A", Title: "A"},
+					{ID: "SKU_A", Title: "A dup"},
+					{ID: "SKU_B", Title: "B"},
+				},
+				Quantity: 2,
+			},
+		}
+		cart := []verify.CartLineItem{
+			{ID: "UNUSED_ZERO", Quantity: 0},
+			{ID: "SKU_B", Quantity: 1},
+			{ID: "SKU_A", Quantity: 2},
+			{ID: "SKU_B", Quantity: 2},
+			{ID: "SKU_A", Quantity: 0},
+		}
+		if err := verify.EvaluateLineItemsMaxFlow(cart, reqs); err != nil {
+			t.Fatalf("expected duplicate SKUs, zero-qty items, and duplicate acceptable_items to pass, got %v", err)
+		}
+
+		if err := verify.EvaluateLineItemsMaxFlow([]verify.CartLineItem{
+			{ID: "SKU_A", Quantity: 0},
+		}, reqs); !errors.Is(err, verify.ErrUnresolvedConstraint) {
+			t.Fatalf("expected ErrUnresolvedConstraint for zero-only cart, got %v", err)
+		}
+	})
+
+	t.Run("UnsolvablePartitionAndRepeatedDeterministicRuns", func(t *testing.T) {
+		t.Parallel()
+		unsolvableReqs := []mandate.LineItemRequirements{
+			{ID: "r0", AcceptableItems: []mandate.Item{{ID: "S0", Title: "S0"}, {ID: "S1", Title: "S1"}}, Quantity: 3},
+			{ID: "r1", AcceptableItems: []mandate.Item{{ID: "S0", Title: "S0"}, {ID: "S1", Title: "S1"}}, Quantity: 3},
+			{ID: "r2", AcceptableItems: []mandate.Item{{ID: "S1", Title: "S1"}, {ID: "S2", Title: "S2"}}, Quantity: 3},
+			{ID: "r3", AcceptableItems: []mandate.Item{{ID: "S0", Title: "S0"}, {ID: "S2", Title: "S2"}}, Quantity: 3},
+		}
+		unsolvableCart := []verify.CartLineItem{
+			{ID: "S0", Quantity: 4},
+			{ID: "S1", Quantity: 4},
+			{ID: "S2", Quantity: 4},
+		}
+
+		solvableReqs := []mandate.LineItemRequirements{
+			{ID: "r0", AcceptableItems: []mandate.Item{{ID: "S0", Title: "S0"}, {ID: "S1", Title: "S1"}}, Quantity: 4},
+			{ID: "r1", AcceptableItems: []mandate.Item{{ID: "S0", Title: "S0"}, {ID: "S2", Title: "S2"}}, Quantity: 2},
+			{ID: "r2", AcceptableItems: []mandate.Item{{ID: "S0", Title: "S0"}, {ID: "S3", Title: "S3"}}, Quantity: 2},
+			{ID: "r3", AcceptableItems: []mandate.Item{{ID: "S1", Title: "S1"}, {ID: "S2", Title: "S2"}}, Quantity: 2},
+			{ID: "r4", AcceptableItems: []mandate.Item{{ID: "S1", Title: "S1"}, {ID: "S3", Title: "S3"}}, Quantity: 3},
+		}
+		solvableCart := []verify.CartLineItem{
+			{ID: "S0", Quantity: 4},
+			{ID: "S1", Quantity: 4},
+			{ID: "S2", Quantity: 2},
+			{ID: "S3", Quantity: 3},
+		}
+
+		for i := range 20 {
+			if err := verify.EvaluateLineItemsMaxFlow(unsolvableCart, unsolvableReqs); !errors.Is(err, verify.ErrUnresolvedConstraint) {
+				t.Fatalf("run %d: expected ErrUnresolvedConstraint for unsolvable partition, got %v", i, err)
+			}
+			if err := verify.EvaluateLineItemsMaxFlow(solvableCart, solvableReqs); err != nil {
+				t.Fatalf("run %d: expected solvable partition to pass, got %v", i, err)
+			}
 		}
 	})
 }
