@@ -55,6 +55,64 @@ func TestReadUCPSchemaVersion(t *testing.T) {
 	}
 }
 
+func TestCheckSecurityMDVersions(t *testing.T) {
+	t.Parallel()
+
+	writeSecurity := func(t *testing.T, content string) string {
+		t.Helper()
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "SECURITY.md"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+
+	valid := `# Security Policy
+
+## Supported Versions
+
+| Module | Import Path | Supported Versions | Notes |
+| --- | --- | --- | --- |
+| ` + "`ap2`" + ` | ` + "`ap2.abcubed3.dev`" + ` | ` + "`v0.6.x`" + ` | Stdlib-only |
+| ` + "`otel/ap2`" + ` | ` + "`ap2.abcubed3.dev/otel`" + ` | ` + "`v0.6.x`" + ` | Lockstep |
+| ` + "`ucp`" + ` | ` + "`ucp.abcubed3.dev`" + ` | ` + "`v0.6.x`" + ` | Core |
+| ` + "`otel/ucp`" + ` | ` + "`ucp.abcubed3.dev/otel`" + ` | ` + "`v0.6.x`" + ` | Lockstep |
+| ` + "`connect`" + ` | ` + "`ucp.abcubed3.dev/connect`" + ` | ` + "`v0.6.x`" + ` | Lockstep |
+
+Backported only to the active ` + "`v0.6.x`" + ` line.
+
+## Reporting a Vulnerability
+`
+
+	t.Run("passes when all five modules and policy line match active minor series", func(t *testing.T) {
+		t.Parallel()
+		root := writeSecurity(t, valid)
+		if errs := checkSecurityMDVersions(root, "all", "v0.6.0", "v0.6.0"); len(errs) != 0 {
+			t.Fatalf("unexpected errors: %v", errs)
+		}
+	})
+
+	t.Run("fails when module rows are stale", func(t *testing.T) {
+		t.Parallel()
+		stale := strings.ReplaceAll(valid, "v0.6.x", "v0.4.x")
+		root := writeSecurity(t, stale)
+		errs := checkSecurityMDVersions(root, "all", "v0.6.0", "v0.6.0")
+		if len(errs) == 0 || !strings.Contains(strings.Join(errs, "\n"), `want "v0.6.x"`) {
+			t.Fatalf("expected stale version errors, got: %v", errs)
+		}
+	})
+
+	t.Run("fails when backport prose line is stale", func(t *testing.T) {
+		t.Parallel()
+		staleProse := strings.Replace(valid, "active `v0.6.x` line", "active `v0.4.x` line", 1)
+		root := writeSecurity(t, staleProse)
+		errs := checkSecurityMDVersions(root, "all", "v0.6.0", "v0.6.0")
+		if len(errs) != 1 || !strings.Contains(errs[0], "stale version series `v0.4.x`") {
+			t.Fatalf("expected stale prose error, got: %v", errs)
+		}
+	})
+}
+
 func writeSyncedRepoFixture(t *testing.T, ap2Ver, ucpVer string) string {
 	t.Helper()
 	root := t.TempDir()

@@ -91,7 +91,7 @@ jobs:
       - name: Run bounded fuzz targets
         run: ./scripts/run-fuzz.sh
 
-      - name: Verify docs, GoDoc examples, and standalone examples (GOWORK=off)
+      - name: Verify docs, doc-drift, SECURITY.md versions, GoDoc examples, and standalone examples (GOWORK=off)
         run: |
           set -euo pipefail
           go run ./tools/cmd/repo check standalone --check-docs

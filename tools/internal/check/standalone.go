@@ -37,6 +37,7 @@ var (
 	reConnectRPCSpace  = regexp.MustCompile(`connectrpc\.com/connect v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?`)
 	reProtobufSpace    = regexp.MustCompile(`google\.golang\.org/protobuf v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?`)
 	reGoSumFilter      = regexp.MustCompile(`^(ap2\.abcubed3\.dev(/otel)? |ucp\.abcubed3\.dev(/(otel|connect))? |github\.com/abcubed3/ucp-ap2-go/)`)
+	reMinorSeriesToken = regexp.MustCompile("`v[0-9]+\\.[0-9]+\\.x`")
 )
 
 // StandaloneOptions configures RunStandalone.
@@ -453,11 +454,104 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 	if target == "all" && ap2Series == ucpSeries {
 		checkContains("SECURITY.md", fmt.Sprintf("the active `%s` line", ap2Series), ap2Series)
 	}
+	errs = append(errs, checkSecurityMDVersions(root, target, ap2Ver, ucpVer)...)
 
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "\n"))
 	}
 	return nil
+}
+
+func minorSeries(ver string) string {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(ver), "v")
+	parts := strings.Split(trimmed, ".")
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return ""
+	}
+	return "v" + parts[0] + "." + parts[1] + ".x"
+}
+
+func checkSecurityMDVersions(root, target, ap2Ver, ucpVer string) []string {
+	data, err := os.ReadFile(filepath.Join(root, "SECURITY.md")) //nolint:gosec // repo-relative path
+	if err != nil {
+		return []string{fmt.Sprintf("read SECURITY.md: %v", err)}
+	}
+	text := string(data)
+
+	// Inspect the Supported Versions section up to the next level-2 heading.
+	section := text
+	if idx := strings.Index(section, "## Supported Versions"); idx >= 0 {
+		section = section[idx+len("## Supported Versions"):]
+		if nextIdx := strings.Index(section, "\n## "); nextIdx >= 0 {
+			section = section[:nextIdx]
+		}
+	}
+
+	found := make(map[string]string)
+	for line := range strings.SplitSeq(section, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		cols := strings.Split(strings.Trim(trimmed, "|"), "|")
+		if len(cols) < 3 {
+			continue
+		}
+		mod := strings.Trim(strings.TrimSpace(cols[0]), "`")
+		verCol := strings.Trim(strings.TrimSpace(cols[2]), "`")
+		if mod == "" || mod == "Module" || strings.HasPrefix(mod, "-") {
+			continue
+		}
+		found[mod] = verCol
+	}
+
+	ap2Series := minorSeries(ap2Ver)
+	ucpSeries := minorSeries(ucpVer)
+
+	type modExpect struct {
+		mod    string
+		series string
+	}
+	var expected []modExpect
+	if target == "all" || target == "ap2" {
+		expected = append(expected,
+			modExpect{"ap2", ap2Series},
+			modExpect{"otel/ap2", ap2Series},
+		)
+	}
+	if target == "all" || target == "ucp" {
+		expected = append(expected,
+			modExpect{"ucp", ucpSeries},
+			modExpect{"otel/ucp", ucpSeries},
+			modExpect{"connect", ucpSeries},
+		)
+	}
+
+	var errs []string
+	for _, exp := range expected {
+		if exp.series == "" {
+			continue
+		}
+		got, ok := found[exp.mod]
+		if !ok {
+			errs = append(errs, fmt.Sprintf("SECURITY.md Supported Versions table is missing module row %q (expected %s)", exp.mod, exp.series))
+			continue
+		}
+		if got != exp.series {
+			errs = append(errs, fmt.Sprintf("SECURITY.md Supported Versions row for %q is %q, want %q (active minor release series)", exp.mod, got, exp.series))
+		}
+	}
+
+	if target == "all" && ap2Series != "" && ap2Series == ucpSeries {
+		wantToken := "`" + ap2Series + "`"
+		for _, tok := range reMinorSeriesToken.FindAllString(section, -1) {
+			if tok != wantToken {
+				errs = append(errs, fmt.Sprintf("SECURITY.md Supported Versions section contains stale version series %s (expected %s)", tok, wantToken))
+			}
+		}
+	}
+
+	return errs
 }
 
 func findMismatchedTags(path string, re *regexp.Regexp, expectedSuffix string) []string {

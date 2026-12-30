@@ -6,17 +6,18 @@ When running **multiple replicas** behind a load balancer—or when state must s
 
 ---
 
-## The 5 pluggable stores
+## The 6 pluggable stores
 
 | Store | Package | Key Scope | What it shares across replicas | Typical Serialized Size |
 | --- | --- | --- | --- | --- |
-| `CheckoutSessionStore` | `ucp/transport` | `(MerchantID, CheckoutID)` | `*negotiate.NegotiatedSession` (`Capabilities`, `CapabilityMap`, `ActiveCapabilities`, `ActiveExtensions`), `AP2Locked`, `CompleteInProgress`, `CheckoutHash`, `TotalAmount`, `Currency`, `LineItemSKUs`, and `ExpiresAt`. | **~1–2 KB** per active checkout |
+| `CheckoutSessionStore` | `ucp/transport` | `(MerchantID, CheckoutID)` | `*negotiate.NegotiatedSession` (`Capabilities`, `CapabilityMap`, `ActiveCapabilities`, `ActiveExtensions`), `AP2Locked`, `Status`, `CompleteInProgress`, `CheckoutHash`, `TotalAmount`, `AuthorizedAmount`, `PaymentMode`, `PaymentTerms`, `Currency`, `LineItemSKUs`, and `ExpiresAt`. | **~1–2 KB** per active checkout |
 | `IdempotencyStore` | `ucp/transport` | `(MerchantID, AgentScope, Operation, ResourceID, Key)` | In-flight request leases (with fencing `Token`), JCS request hash, and cached responses. | ~0.5–4 KB (depends on cached response body) |
-| `RedemptionStore` | `ucp/ap2bridge` | `(tenantID, JTI \| digest \| openMandateKey)` | Two-phase closed-mandate replay protection and cumulative Autonomous Open Mandate spend ledgers. | ~128–256 bytes per entry |
+| `RedemptionStore` | `ucp/ap2bridge` | `(tenantID, JTI \| reference \| openMandateKey)` | Two-phase closed-mandate replay protection and cumulative Autonomous Open Mandate spend ledgers. | ~128–256 bytes per entry |
 | `DeduplicationStore` | `ucp/webhooks` | `(event.MerchantID, eventID)` | Webhook event processing leases (with internal token fencing) and processed-event markers. | ~64–128 bytes per event |
 | `SessionStore` | `ucp/transport/mcp` | `sessionID` (bound to `Owner`) | `Mcp-Session-Id` ownership, protocol version, and sliding idle timeouts across pods. | ~128–256 bytes per session |
+| `TaskStore` | `ucp/transport/a2a` | `taskID` (bound to `Owner`) | `a2a.TaskRecord` (`Task`, `Owner`, `Operation`, `ResourceID`, `UpdatedAt`, `ExpiresAt`) for A2A `tasks/get` lookups across pods. | ~0.5–4 KB (depends on task artifacts/status) |
 
-> **Capacity planning note for `CheckoutSessionStore`:** Each `CheckoutSessionRecord` embeds `*negotiate.NegotiatedSession` (containing `Capabilities`, `CapabilityMap`, `ActiveCapabilities`, and `ActiveExtensions` alongside checkout digest, total, currency, `CompleteInProgress`, and line-item SKUs). Budget **~1–2 KB** per active checkout record (plus backend key/index overhead) rather than a minimal hash-only entry.
+> **Capacity planning note for `CheckoutSessionStore`:** Each `CheckoutSessionRecord` embeds `*negotiate.NegotiatedSession` (containing `Capabilities`, `CapabilityMap`, `ActiveCapabilities`, and `ActiveExtensions` alongside `Status`, `CompleteInProgress`, `CheckoutHash`, `TotalAmount`, `AuthorizedAmount`, `PaymentMode`, `PaymentTerms`, `Currency`, and `LineItemSKUs`). Budget **~1–2 KB** per active checkout record (plus backend key/index overhead) rather than a minimal hash-only entry.
 >
 > **AP2 role storage SPIs (`ap2/agent`, `ap2/provider`, `ap2/processor`):** See the dedicated [AP2 role stores](#ap2-role-stores-ap2agent-ap2provider-ap2processor) section below for full sentinel-error tables, behavioral guarantees, multi-tenant scoping guidance, and the reusable `ap2/ap2check` contract suites.
 
@@ -35,7 +36,7 @@ Every custom backend must return (or wrap with `%w`) the exact sentinel errors b
 | `transport.IdempotencyStore` | `transport.ErrIdempotencyMismatch` (wraps `transport.ErrConflict`) | `409` | `Acquire` sees the same 5-tuple key with a different canonical JCS request hash (in-flight or completed). |
 | `transport.IdempotencyStore` | `transport.ErrConflict` | `409` | Concurrent in-flight `Acquire` with matching hash, or `Complete` called with a stale/unknown/already-completed `lease.Token`. |
 | `transport.IdempotencyStore` | `transport.ErrCapacityExceeded` | `503` | Bounded store is full of active in-flight leases and cannot evict a completed or expired entry. |
-| `ap2bridge.RedemptionStore` | `ap2bridge.ErrReplayDetected` | `409` | `Reserve` encounters a duplicate `ClosedCheckoutJTI`, `ClosedPaymentJTI`, `CheckoutMandateHash`, or `PaymentMandateHash` (in-flight or committed) within the same `tenantID`, or a `nil` summary. |
+| `ap2bridge.RedemptionStore` | `ap2bridge.ErrReplayDetected` | `409` | `Reserve` encounters a duplicate `ClosedCheckoutJTI`, `ClosedPaymentJTI`, `ClosedCheckoutReference`, or `ClosedPaymentReference` (in-flight or committed) within the same `tenantID`, or a `nil` summary. |
 | `ap2bridge.RedemptionStore` | `ap2bridge.ErrCumulativeBudgetExceeded` | `422` | `Reserve` would cause committed + pending Autonomous spend for `(tenantID, openMandateKey)` to exceed `OpenPaymentMaxAmount`, or currencies mismatch. |
 | `ap2bridge.RedemptionStore` | `ap2bridge.ErrLeaseExpired` | `409` | `Commit` called after the reservation's `leaseTTL` expired or after `Release`. |
 | `ap2bridge.RedemptionStore` | `ap2bridge.ErrCapacityExceeded` | `503` | Bounded table is full of unexpired replay-protection or budget entries (fail closed; never evict unexpired records). |
@@ -43,6 +44,9 @@ Every custom backend must return (or wrap with `%w`) the exact sentinel errors b
 | `mcp.SessionStore` | `transport.ErrInvalidRequest` | `400` | `Create` called with an empty `rec.ID`. |
 | `mcp.SessionStore` | `transport.ErrNotFound` | `404` | `ValidateAndTouch` or `Delete` targets an unknown or expired `sessionID`. |
 | `mcp.SessionStore` | `transport.ErrUnauthorized` | `401` | `ValidateAndTouch` or `Delete` caller `owner` does not match the non-empty recorded `rec.Owner`. |
+| `a2a.TaskStore` | `transport.ErrInvalidRequest` | `400` | `Put` called with an empty `rec.Task.ID`. |
+| `a2a.TaskStore` | `a2a.ErrTaskNotFound` | `404` | `Get` targets an unknown or expired `taskID`. |
+| `a2a.TaskStore` | `transport.ErrUnauthorized` | `401` | `Get` or overwriting `Put` caller `owner` does not match the non-empty recorded `rec.Owner`. |
 
 ---
 
@@ -62,7 +66,7 @@ Every custom backend must return (or wrap with `%w`) the exact sentinel errors b
 * **Capacity:** Bounded stores may evict completed or expired entries, but if full of active in-flight leases must fail with `transport.ErrCapacityExceeded`.
 
 ### 3. `ap2bridge.RedemptionStore`
-* **Key scoping:** Namespace all JTI (`ClosedCheckoutJTI`, `ClosedPaymentJTI`), digest (`CheckoutMandateHash`, `PaymentMandateHash`), and Open Mandate budget ledger entries by `tenantID`.
+* **Key scoping:** Namespace all JTI (`ClosedCheckoutJTI`, `ClosedPaymentJTI`), reference (`ClosedCheckoutReference`, `ClosedPaymentReference`), and Open Mandate budget ledger entries by `tenantID`.
 * **Two-phase `Reserve` → `Commit` / `Release`:** `Reserve` atomically checks replay tables, cumulative budget (committed + active pending reservations), and table capacity before mutating state. `Commit` promotes entries to mandate retention expiry (mandate `exp` + clock skew, or default TTL) and rejects expired or released leases with `ap2bridge.ErrLeaseExpired`. `Release` rolls back uncommitted JTI/digest entries and pending spend, is idempotent, and is a no-op after `Commit`.
 * **Fail-closed capacity:** Never evict unexpired replay-protection or budget entries; return `ap2bridge.ErrCapacityExceeded` when full.
 
@@ -75,6 +79,11 @@ Every custom backend must return (or wrap with `%w`) the exact sentinel errors b
 * **Key scoping & owner rules:** Key by `sessionID` bound to `rec.Owner` (typically the verified `UCP-Agent` profile URL). Reject empty `rec.ID` with `transport.ErrInvalidRequest`.
 * **Empty `Owner` handling:** When a session is created with `rec.Owner == ""` (unauthenticated/anonymous session), `ValidateAndTouch` and `Delete` permit any caller `owner`. When `rec.Owner != ""`, both `ValidateAndTouch` and `Delete` must return `transport.ErrUnauthorized` if the caller `owner` does not match.
 * **Sliding idle timeout:** `ValidateAndTouch` checks expiry first (returning `transport.ErrNotFound` for missing or expired sessions) and extends `ExpiresAt` to `now + ttl` on success. Configuring `mcp.SessionStore` (or using the MCP proxy) runs the underlying MCP SDK in stateless mode so requests can hit any pod.
+
+### 6. `a2a.TaskStore`
+* **Key scoping & owner rules:** Key by `rec.Task.ID` bound to `rec.Owner`. Reject empty `rec.Task.ID` with `transport.ErrInvalidRequest`. When an existing task has a non-empty `rec.Owner`, both `Get` and overwriting `Put` must reject callers with a different `owner` using `transport.ErrUnauthorized`.
+* **TTL expiry & priority eviction:** Honor the `ttl` passed to `Put` (configured via `a2a.WithTaskTTL`, default `1h`) and return `a2a.ErrTaskNotFound` for missing or expired tasks. Bounded stores should evict non-checkout tasks before active checkout tasks.
+* **Wiring & stateless fallback:** Wire shared backends with `a2a.WithTaskStore` (and optional `a2a.WithTaskTTL`). When `TaskStore` is `nil`, the A2A server operates statelessly and resolves checkout tasks deterministically via `get_checkout`.
 
 ---
 
@@ -208,6 +217,7 @@ import (
 
 	"ucp.abcubed3.dev/ap2bridge"
 	"ucp.abcubed3.dev/transport"
+	"ucp.abcubed3.dev/transport/a2a"
 	"ucp.abcubed3.dev/transport/mcp"
 	"ucp.abcubed3.dev/ucpcheck"
 	"ucp.abcubed3.dev/webhooks"
@@ -241,6 +251,12 @@ func TestRedisStoreContracts(t *testing.T) {
 	t.Run("MCPSessionStore", func(t *testing.T) {
 		ucpcheck.RunMCPSessionStoreSuite(t, func(t *testing.T, maxSessions int, clock func() time.Time) mcp.SessionStore {
 			return NewRedisMCPSessionStore(t, maxSessions, clock)
+		})
+	})
+
+	t.Run("A2ATaskStore", func(t *testing.T) {
+		ucpcheck.RunA2ATaskStoreSuite(t, func(t *testing.T, maxTasks int, clock func() time.Time) a2a.TaskStore {
+			return NewRedisA2ATaskStore(t, maxTasks, clock)
 		})
 	})
 }
