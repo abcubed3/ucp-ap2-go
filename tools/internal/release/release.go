@@ -155,7 +155,7 @@ func Prepare(ctx context.Context, root string, opts Options) error {
 		if err := version.Sync(root, target, nextVer); err != nil {
 			return err
 		}
-		if err := tidyConsumerModules(ctx, root); err != nil {
+		if err := tidyLocalModules(ctx, root); err != nil {
 			return err
 		}
 		if _, err := changelog.Add(ctx, root, vcs, nextVer, "", false); err != nil {
@@ -189,7 +189,7 @@ func Prepare(ctx context.Context, root string, opts Options) error {
 	if err := version.Sync(root, "all", nextVer); err != nil {
 		return err
 	}
-	if err := tidyConsumerModules(ctx, root); err != nil {
+	if err := tidyLocalModules(ctx, root); err != nil {
 		return err
 	}
 	if _, err := changelog.Add(ctx, root, vcs, nextVer, "", false); err != nil {
@@ -252,7 +252,7 @@ func PreparePR(ctx context.Context, root string, opts Options) error {
 	if err := version.Sync(e.root, e.opts.Target, e.ver); err != nil {
 		return err
 	}
-	if err := tidyConsumerModules(ctx, e.root); err != nil {
+	if err := tidyLocalModules(ctx, e.root); err != nil {
 		return err
 	}
 	if _, err := changelog.Add(ctx, e.root, e.vcs, e.ver, "", false); err != nil {
@@ -472,7 +472,7 @@ func (e *engine) preflight(ctx context.Context) error {
 	if err := version.Sync(e.root, e.opts.Target, e.ver); err != nil {
 		return err
 	}
-	if err := tidyConsumerModules(ctx, e.root); err != nil {
+	if err := tidyLocalModules(ctx, e.root); err != nil {
 		return err
 	}
 	dirty, err := e.vcs.PathsDirty(ctx, syncPaths...)
@@ -556,19 +556,19 @@ func (e *engine) wave2(ctx context.Context) error {
 	case "all":
 		waveTags = []string{"ucp/" + e.ver, "otel/ap2/" + e.ver}
 		waveMods = []string{"ucp", "otel/ap2"}
-		pinPaths = []string{"ucp/go.mod", "ucp/go.sum", "otel/ap2/go.mod", "otel/ap2/go.sum"}
+		pinPaths = wavePinPaths("wave2", "all")
 		commitMsg = fmt.Sprintf("chore(release): pin wave2 modules to ap2@%s", e.ver)
 		defaultBranch = fmt.Sprintf("release/%s-wave2", e.ver)
 		prTitle = commitMsg
-		prBody = fmt.Sprintf("Wave 2 dependency pin: updates `ucp/go.mod` and `otel/ap2/go.mod` (and their `go.sum` files) to require published `ap2@%s`.", e.ver)
+		prBody = fmt.Sprintf("Wave 2 dependency pin: updates `ucp/go.mod`, `otel/ap2/go.mod`, and local modules (`examples/`, `conformance/`, `samples/`) to require published `ap2@%s`.", e.ver)
 	case "ap2":
 		waveTags = []string{"otel/ap2/" + e.ver}
 		waveMods = []string{"otel/ap2"}
-		pinPaths = []string{"otel/ap2/go.mod", "otel/ap2/go.sum"}
+		pinPaths = wavePinPaths("wave2", "ap2")
 		commitMsg = fmt.Sprintf("chore(ap2-otel): pin ap2@%s", e.ver)
 		defaultBranch = fmt.Sprintf("release/%s-wave2-ap2", e.ver)
 		prTitle = commitMsg
-		prBody = fmt.Sprintf("Wave 2 dependency pin: updates `otel/ap2/go.mod` and `otel/ap2/go.sum` to require published `ap2@%s`.", e.ver)
+		prBody = fmt.Sprintf("Wave 2 dependency pin: updates `otel/ap2/go.mod` and local modules (`examples/`, `conformance/`, `samples/`) to require published `ap2@%s`.", e.ver)
 	case "ucp":
 		waveTags = []string{"ucp/" + e.ver}
 		waveMods = []string{"ucp"}
@@ -633,10 +633,10 @@ func (e *engine) wave3(ctx context.Context) error {
 	if e.opts.Target == "all" {
 		waveTags = append(waveTags, e.ver)
 	}
-	pinPaths := []string{"otel/ucp/go.mod", "otel/ucp/go.sum", "connect/go.mod", "connect/go.sum"}
+	pinPaths := wavePinPaths("wave3", e.opts.Target)
 	commitMsg := fmt.Sprintf("chore(release): pin wave3 modules to ucp@%s", e.ver)
 	defaultBranch := fmt.Sprintf("release/%s-wave3", e.ver)
-	prBody := fmt.Sprintf("Wave 3 dependency pin: updates `otel/ucp/go.mod` and `connect/go.mod` (and their `go.sum` files) to require published `ap2@%s` and `ucp@%s`.", e.ap2DepVer, e.ver)
+	prBody := fmt.Sprintf("Wave 3 dependency pin: updates `otel/ucp/go.mod`, `connect/go.mod`, and local modules (`examples/`, `conformance/`, `samples/`) to require published `ap2@%s` and `ucp@%s`.", e.ap2DepVer, e.ver)
 
 	if !e.opts.TagOnly {
 		shouldRun, err := e.checkWaveTags(ctx, "Wave 3", waveTags)
@@ -699,6 +699,12 @@ func (e *engine) runPinAndTagWave(
 					return err
 				}
 			}
+			if err := version.SyncLocalGoMods(e.root, e.opts.Target, e.ver); err != nil {
+				return err
+			}
+			if err := tidyLocalModules(ctx, e.root); err != nil {
+				return err
+			}
 			if err := check.AssertModuleInvariants(e.root); err != nil {
 				return err
 			}
@@ -724,6 +730,12 @@ func (e *engine) runPinAndTagWave(
 				if err := e.pinModule(ctx, m, depSpecs); err != nil {
 					return err
 				}
+			}
+			if err := version.SyncLocalGoMods(e.root, e.opts.Target, e.ver); err != nil {
+				return err
+			}
+			if err := tidyLocalModules(ctx, e.root); err != nil {
+				return err
 			}
 			if err := check.AssertModuleInvariants(e.root); err != nil {
 				return err
@@ -1109,6 +1121,32 @@ func (e *engine) githubRelease(ctx context.Context) error {
 	return nil
 }
 
+var localModuleDirs = []string{"examples", "conformance", "samples"}
+
+func localModulePaths() []string {
+	paths := make([]string, 0, len(localModuleDirs)*2)
+	for _, dir := range localModuleDirs {
+		paths = append(paths, dir+"/go.mod", dir+"/go.sum")
+	}
+	return paths
+}
+
+func wavePinPaths(wave, target string) []string {
+	var paths []string
+	switch wave {
+	case "wave2":
+		switch target {
+		case "all":
+			paths = []string{"ucp/go.mod", "ucp/go.sum", "otel/ap2/go.mod", "otel/ap2/go.sum"}
+		case "ap2":
+			paths = []string{"otel/ap2/go.mod", "otel/ap2/go.sum"}
+		}
+	case "wave3":
+		paths = []string{"otel/ucp/go.mod", "otel/ucp/go.sum", "connect/go.mod", "connect/go.sum"}
+	}
+	return append(paths, localModulePaths()...)
+}
+
 func releasePathsForTarget(target string) []string {
 	paths := []string{"CHANGELOG.md", "README.md", "SECURITY.md"}
 	switch target {
@@ -1122,24 +1160,23 @@ func releasePathsForTarget(target string) []string {
 	case "ucp":
 		paths = append(paths, "ucp/README.md", "otel/ucp/README.md", "connect/README.md", "sites/ucp/index.html", "sites/ucp/script.js")
 	}
-	paths = append(paths,
-		"examples/go.mod", "examples/go.sum",
-		"conformance/go.mod", "conformance/go.sum",
-		"samples/go.mod", "samples/go.sum",
-	)
+	paths = append(paths, localModulePaths()...)
 	return paths
 }
 
-func tidyConsumerModules(ctx context.Context, root string) error {
+func tidyLocalModules(ctx context.Context, root string) error {
 	env := repoctx.MergeEnv(map[string]string{"GOWORK": "off"})
 	goBin := repoctx.GoBin(ctx)
-	for _, mod := range []string{"examples", "conformance", "samples"} {
-		modDir := filepath.Join(root, mod)
-		if _, err := os.Stat(filepath.Join(modDir, "go.mod")); os.IsNotExist(err) {
-			continue
+	for _, dir := range localModuleDirs {
+		modDir := filepath.Join(root, filepath.FromSlash(dir))
+		if _, err := os.Stat(filepath.Join(modDir, "go.mod")); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
 		}
 		if err := repoctx.Run(ctx, modDir, env, goBin, "mod", "tidy"); err != nil {
-			return fmt.Errorf("go mod tidy in %s: %w", mod, err)
+			return fmt.Errorf("tidy %s: %w", dir, err)
 		}
 	}
 	return nil

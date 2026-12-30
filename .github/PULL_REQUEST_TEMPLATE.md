@@ -12,8 +12,10 @@
 
 ## Verification Checklist
 
-- [ ] **Schema codegen idempotency** (if schemas or `ucpgen` changed): `(cd ucp && GOWORK=off go generate ./schema/... && jj --no-pager diff --summary -- schema)` produces no diff.
-- [ ] **Standalone module isolation**: `task check:standalone` (or `go run ./tools/cmd/repo check standalone`) passes (`CGO_ENABLED=0 GOWORK=off GOSUMDB=off go test ./...` across all 5 published modules, with zero `replace` directives).
-- [ ] **Race-enabled tests**: `go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...` passes cleanly.
-- [ ] **Linters & vulnerability scan**: `golangci-lint run ./...` and `govulncheck ./...` pass per module.
-- [ ] **Spec-version compatibility**: Changes preserve UCP (`2026-08-25` and any registered multi-version codecs) and AP2 (`v0.2`) wire compatibility, including conformance vectors (`ap2/testdata/vectors/`, `ucp/testdata/vectors/`).
+- [ ] **Codegen idempotency** (if schemas, `ucpgen`, or `.proto` files changed):
+  - `(cd ucp && GOWORK=off go generate ./schema/... && jj --no-pager diff --summary -- schema)` produces no diff.
+  - `(cd connect && GOWORK=off go generate ./gen/... && jj --no-pager diff --summary -- gen)` produces no diff.
+- [ ] **Standalone module isolation & docs**: `task check:standalone`, `task check:docs`, `task check:changelog`, and `task check:gorelease` pass (`CGO_ENABLED=0 GOWORK=off GOSUMDB=off go test ./...` across all 5 published modules, with zero `replace` directives).
+- [ ] **Race-enabled tests & fuzzing**: `go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...` and `task check:fuzz` pass cleanly.
+- [ ] **Linters, vuln scan & standalone modules**: `golangci-lint run -c ../.golangci.yml ./...` and `govulncheck ./...` pass per workspace module, plus `GOWORK=off` lint/vuln checks in `./conformance` and `task check:samples`.
+- [ ] **Spec-version compatibility & schemas**: Changes preserve UCP (`2026-08-25` + draft vertical schemas) and AP2 (`v0.2`) wire compatibility, including conformance vectors (`ap2/testdata/vectors/`, `ucp/testdata/vectors/`) and `task check:ucp-schema` when schemas change.
