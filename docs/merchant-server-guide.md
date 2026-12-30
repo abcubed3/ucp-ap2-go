@@ -38,7 +38,12 @@ Both the REST and MCP servers read `handlers` and expose **only** the routes and
 Use `transport.BuildMerchantProfile` to generate and validate a discovery profile that matches `handlers`:
 
 ```go
-jwk, err := vdc.JWKFromPublicKey(kmsSigner.Public())
+cachedMerchantSigner, err := vdc.NewCachedPublicKeySigner(kmsSigner)
+if err != nil {
+	return err
+}
+
+jwk, err := vdc.JWKFromPublicKey(cachedMerchantSigner.Public())
 if err != nil {
 	return err
 }
@@ -79,7 +84,7 @@ If your checkout supports AP2 mandates, wrap your `CheckoutService` with `ap2bri
 
 ```go
 wrappedCheckout, err := ap2bridge.WrapCheckoutService(myCheckoutSvc, ap2bridge.CheckoutMiddlewareConfig{
-	MerchantSigner:       kmsSigner, // P-256 or Ed25519 crypto.Signer
+	MerchantSigner:       cachedMerchantSigner, // cached P-256 or Ed25519 crypto.Signer
 	MerchantKeyID:        "merch-k1",
 	ExpectedMerchantID:   "https://merchant.example",
 	ExpectedAudience:     "https://merchant.example",
@@ -93,7 +98,7 @@ wrappedCheckout, err := ap2bridge.WrapCheckoutService(myCheckoutSvc, ap2bridge.C
 		if err := json.Unmarshal(rawCompleted, &chk); err != nil {
 			return "", "", err
 		}
-		chkRcpt, err := receipt.SignCheckoutReceipt(kmsSigner, receipt.CheckoutReceipt{
+		chkRcpt, err := receipt.SignCheckoutReceipt(cachedMerchantSigner, receipt.CheckoutReceipt{
 			Status:    receipt.StatusSuccess,
 			ISS:       "https://merchant.example",
 			IAT:       time.Now().Unix(),
@@ -131,6 +136,7 @@ handlers := transport.Handlers{
 wrapper := transport.NewServiceWrapperFromHandlers(
 	handlers,
 	transport.WithMerchantProfile(prof),
+	transport.WithMerchantURL("https://merchant.example"), // must match ExpectedMerchantID above
 	transport.WithCheckoutSessionStore(sessionStore),
 	transport.WithTelemetryHook(ucpHook),
 	// Local http://127.0.0.1 / http://localhost development only:
@@ -160,6 +166,9 @@ mux.Handle(discovery.WellKnownPath, discoveryHandler)
 mux.Handle("/ucp/", restHandler)
 mux.Handle("/mcp", mcpHandler)
 ```
+
+> [!NOTE]
+> For single-merchant servers, pass `transport.WithMerchantURL("https://merchant.example")` with the same value as `ap2bridge.CheckoutMiddlewareConfig.ExpectedMerchantID` so `EnvelopeEngine` and `ap2bridge` share `CheckoutSessionStore` keys (omitting `WithMerchantURL` keys `EnvelopeEngine` with an empty `MerchantID`). Multi-tenant servers using `transport.WithMerchantProfileResolver` instead of a static `WithMerchantURL` return each tenant's `merchantID` dynamically from the resolver.
 
 ---
 

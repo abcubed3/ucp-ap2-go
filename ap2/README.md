@@ -27,13 +27,13 @@ go get ap2.abcubed3.dev@v0.6.0
 | `ap2.abcubed3.dev/mandate` | `OpenCheckoutMandateV2`, `OpenPaymentMandateV2`, `CheckoutMandate`, `PaymentMandate` (+ v0.1 compatibility types), integer minor-unit `Amount`/`Money` (`int64`), `Constraint` types, and fluent `New*Builder()` constructors |
 | `ap2.abcubed3.dev/vdc` | RFC 7517/7638 `JWK` (`ES256`/`ES384`/`ES512` and `EdDSA`), JWS & detached JWS, `NewCachedPublicKeySigner`, RFC 9901 SD-JWT & delegated `dSD-JWT` chains (`DelegateMandate`, `SelectMinimalMandateDisclosures`) + `kb+jwt`, `SignCheckoutJWT`, and `Issue*Mandate` helpers |
 | `ap2.abcubed3.dev/verify` | Stateless `VerifyDirectContext`, `VerifyAutonomousContext`, and 5-step `VerifyDispute` verifiers supporting `CheckoutPayload`, `checkout_jwt`, or `ExpectedCheckoutDigest` + `ExpectedTotal` fast-path verification |
-| `ap2.abcubed3.dev/receipt` | Signed Success and Rejection (`Error`) `CheckoutReceipt` (`ap2-checkout-receipt+jwt`) and `PaymentReceipt` (`ap2-payment-receipt+jwt`) JWS issuance (`IssueCheckoutSuccessReceipt`, `IssueCheckoutErrorReceipt`, `IssuePaymentSuccessReceipt`, `IssuePaymentErrorReceipt`) and verification |
+| `ap2.abcubed3.dev/receipt` | Signed Success and Rejection (`Error`) `CheckoutReceipt` (`ap2-checkout-receipt+jwt`) and `PaymentReceipt` (`ap2-payment-receipt+jwt`) JWS issuance (`IssueCheckoutSuccessReceipt`, `IssueCheckoutRejectionReceipt`, `IssuePaymentSuccessReceipt`, `IssuePaymentRejectionReceipt`) and verification |
 | `ap2.abcubed3.dev/delegation` | OpenID4VP `com.emvco.dpc` delegation verification (`VerifyDPCDelegationResponse`), RFC 8785 transaction-data digests, high-entropy nonces, and Agent ↔ Credential Provider delegation proofs |
 | `ap2.abcubed3.dev/agent` | Shopping Agent `MandateSigner` with constraint-matching (`EscalationRequiredError`), atomic anti-double-spend `MandateStore` leases (`NewMemoryMandateStoreWithOptions`), optional `SignLeaseUsageStore`, and `unresolved_constraint` Rejection Receipt handle unlock |
 | `ap2.abcubed3.dev/provider` | Credential Provider `CredentialProvider` (`IssuePaymentCredential`, `RecordPaymentReceipt`), `PaymentTokenStore` (`NewMemoryPaymentTokenStoreWithOptions`, `NewMemoryPaymentTokenStoreWithClock`), optional `RecurrencePaymentTokenStore`, `CommitAtPaymentTokenStore`, and `ContextReferenceStore`, atomic budget/use reservation, and `composite_jws` / `opaque` payment credentials |
 | `ap2.abcubed3.dev/processor` | Merchant Payment Processor (`Processor`) mandate verification, `SettlementStore` SPI (`NewMemorySettlementStoreWithOptions`, `NewMemorySettlementStore`) for atomic replay and concurrent double-settlement protection, `OnSettlementStoreError` / `SettleResult.SettlementStoreErr` error surfacing, authorization dispatch, and signed `PaymentReceipt` issuance |
 | `ap2.abcubed3.dev/ap2check` | Reusable contract test suites (`RunMandateStoreSuite`, `RunPaymentTokenStoreSuite`, `RunSettlementStoreSuite`) for verifying custom durable `MandateStore`, `PaymentTokenStore`, and `SettlementStore` implementations under `go test -race` |
-| `ap2.abcubed3.dev/a2a` | Agent2Agent (`A2A` v1) `DataPart` helpers (`EncodeV1MandateDataParts`, `ExtractMandatesFromDataParts`, `EncodeV1ReceiptDataPart`, `ExtractReceiptFromDataPart`) |
+| `ap2.abcubed3.dev/a2a` | Agent2Agent (`A2A` v1) `DataPart` helpers (`EncodeV1MandateDataParts`, `ExtractMandatesFromDataParts`, `EncodeV1ReceiptDataParts`, `ExtractReceiptsFromDataParts`) |
 | `ap2.abcubed3.dev/telemetry` | Zero-dependency `Observer`, active `SpanObserver`, v0.2 `RoleObserver` (`StartVerify`, `StartRoleOp`, `Nop`, `Safe`), `MultiObserver`, and `SlogObserver` (redacting JWTs, PANs, emails, auth headers, URL userinfo, and CRLF before 512-byte truncation) |
 
 ---
@@ -126,8 +126,8 @@ When a reverse proxy has already persisted `{CheckoutHash, TotalAmount, Currency
 
 ```go
 summary, err := verify.VerifyDirectContext(ctx, verify.DirectV2Input{
-	CheckoutMandate: directChkVDC,
-	PaymentMandate:  directPayVDC,
+	CheckoutMandateToken: directChkVDC,
+	PaymentMandateToken:  directPayVDC,
 }, verify.ChainVerifyOptions{
 	RootKey:                userSigner.Public(),
 	MerchantPublicKey:      merchantSigner.Public(),
@@ -139,7 +139,7 @@ summary, err := verify.VerifyDirectContext(ctx, verify.DirectV2Input{
 If neither `CheckoutPayload` nor both `ExpectedCheckoutDigest` and `ExpectedTotal` are supplied, `verify` fails closed with `verify.ErrMissingCheckoutBinding` unless `ChainVerifyOptions.AllowMissingCheckoutPayload` is explicitly set (for decoupled payment processors).
 
 > [!IMPORTANT]
-> `ap2/verify` is intentionally **pure and stateless**. Production merchants and processors must pair it with a durable anti-replay and cumulative-budget store (keyed by closed-mandate digests/`jti` for replay protection and the immutable issuer-signed `OpenPaymentIssuerHash`—not the presentation-dependent `OpenPaymentMandateHash`—for cumulative open-payment budget tracking)—see [State Stores Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/state-stores.md) and [Security Policy](https://github.com/abcubed3/ucp-ap2-go/blob/main/SECURITY.md).
+> `ap2/verify` is intentionally **pure and stateless**. Production merchants and processors must pair it with a durable anti-replay and cumulative-budget store (keyed by closed-mandate digests/`jti` for replay protection and the immutable issuer-signed `OpenPaymentSDHash`—the digest of the root `OpenPaymentMandate`'s issuer-signed JWT—for cumulative open-payment budget tracking)—see [State Stores Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/state-stores.md) and [Security Policy](https://github.com/abcubed3/ucp-ap2-go/blob/main/SECURITY.md).
 
 ---
 
@@ -296,11 +296,17 @@ res, err := mpp.VerifyAndSettlePayment(ctx, processor.SettleRequest{
 Serialize and extract AP2 v0.2 mandate and receipt payloads inside Agent2Agent (`A2A` v1) `DataPart` structures (`ExtensionURI = "https://github.com/google-agentic-commerce/ap2/tree/v0.2"`) with zero A2A SDK dependency:
 
 ```go
-mandateParts, err := a2a.EncodeV1MandateDataParts(chkChain, payChain, a2a.MediaTypeSDJWT)
+mandateParts, err := a2a.EncodeV1MandateDataParts(a2a.V1Mandates{
+	CheckoutMandateSDJWT: chkChain,
+	PaymentMandateSDJWT:  payChain,
+})
 extractedMandates, err := a2a.ExtractMandatesFromDataParts(mandateParts)
 
-receiptPart, err := a2a.EncodeV1ReceiptDataPart(payReceiptJWS, a2a.DataKeyPaymentReceipt, a2a.MediaTypePaymentReceiptJWT)
-extractedReceipt, err := a2a.ExtractReceiptFromDataPart(receiptPart, a2a.DataKeyPaymentReceipt)
+receiptParts, err := a2a.EncodeV1ReceiptDataParts(a2a.V1Receipts{
+	CheckoutReceipt: chkReceiptJWS,
+	PaymentReceipt:  payReceiptJWS,
+})
+extractedReceipts, err := a2a.ExtractReceiptsFromDataParts(receiptParts)
 ```
 
 For a complete end-to-end roles walkthrough and runnable CLI demonstration, see [AP2 Roles Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/ap2-roles-guide.md), [ap2-autonomous-flow](https://github.com/abcubed3/ucp-ap2-go/blob/main/examples/ap2-autonomous-flow/main.go), and [ap2/example_test.go](example_test.go).
