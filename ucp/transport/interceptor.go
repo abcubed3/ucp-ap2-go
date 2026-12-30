@@ -1042,7 +1042,14 @@ func (a *typedEnvelopeAdapter) codecFor(version string) (schema.VersionCodec, er
 	return nil, fmt.Errorf("%w: no VersionCodec registered for UCP version %q", ErrUnsupportedCodec, ver)
 }
 
-func decodeTypedRequest[R any](codec schema.VersionCodec, op string, raw []byte, carrier *typedCallCarrier, required bool) (*R, error) {
+func decodeTypedRequest[R any](
+	codec schema.VersionCodec,
+	op string,
+	raw []byte,
+	carrier *typedCallCarrier,
+	canonCarrier *canonicalPayloadCarrier,
+	required bool,
+) (*R, error) {
 	if carrier != nil {
 		if r, ok := carrier.req.(*R); ok && r != nil {
 			return r, nil
@@ -1053,7 +1060,12 @@ func decodeTypedRequest[R any](codec schema.VersionCodec, op string, raw []byte,
 	}
 	var dst R
 	if len(bytes.TrimSpace(raw)) > 0 {
-		if codec != nil {
+		if canonCarrier != nil && len(canonCarrier.reqCanonical) > 0 &&
+			(codec == nil || codec.Version() == canonCarrier.specVersion) {
+			if err := json.Unmarshal(canonCarrier.reqCanonical, &dst); err != nil {
+				return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+			}
+		} else if codec != nil {
 			if err := codec.DecodeRequest(op, raw, &dst); err != nil {
 				return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 			}
@@ -1064,15 +1076,84 @@ func decodeTypedRequest[R any](codec schema.VersionCodec, op string, raw []byte,
 	return &dst, nil
 }
 
-func encodeTypedResponse(codec schema.VersionCodec, op string, val any) ([]byte, error) {
+func encodeTypedResponse(codec schema.VersionCodec, op string, val any, canonCarrier *canonicalPayloadCarrier) ([]byte, error) {
 	if codec != nil {
+		if canonCarrier != nil && codec.Version() != schema.SpecVersion && val != nil {
+			if rc, ok := codec.(schema.RawVersionCodec); ok {
+				var canonicalRaw []byte
+				switch v := val.(type) {
+				case json.RawMessage:
+					canonicalRaw = v
+				case []byte:
+					canonicalRaw = v
+				default:
+					var err error
+					canonicalRaw, err = json.Marshal(val)
+					if err != nil {
+						return nil, err
+					}
+				}
+				canonCarrier.respCanonical = canonicalRaw
+				canonCarrier.respUCP = extractResponseUCPMeta(val)
+				return rc.DownconvertResponseJSON(op, canonicalRaw)
+			}
+		}
 		return codec.EncodeResponse(op, val)
 	}
 	return json.Marshal(val)
 }
 
+func extractResponseUCPMeta(val any) *schema.UCPMeta {
+	switch v := val.(type) {
+	case *schema.Checkout:
+		if v != nil {
+			return v.UCP
+		}
+	case *schema.AskResponse:
+		if v != nil {
+			return v.UCP
+		}
+	case *schema.Cart:
+		if v != nil {
+			return v.UCP
+		}
+	case *schema.Order:
+		if v != nil {
+			return v.UCP
+		}
+	case *schema.CatalogSearchResponse:
+		if v != nil {
+			return v.UCP
+		}
+	case *schema.CatalogLookupResponse:
+		if v != nil {
+			return v.UCP
+		}
+	case *schema.LocationSearchResponse:
+		if v != nil {
+			return v.UCP
+		}
+	case *schema.LocationLookupResponse:
+		if v != nil {
+			return v.UCP
+		}
+	}
+	return nil
+}
+
+func sameBytes(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 || &a[0] == &b[0] {
+		return true
+	}
+	return bytes.Equal(a, b)
+}
+
 func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *OperationEnvelope) (*RawCallResult, error) {
 	carrier, _ := ctx.Value(typedCallCarrierKey{}).(*typedCallCarrier)
+	canonCarrier, _ := ctx.Value(canonicalPayloadCarrierKey{}).(*canonicalPayloadCarrier)
 	codec, err := a.codecFor(env.SpecVersion)
 	if err != nil {
 		return nil, err
@@ -1086,7 +1167,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if searchSvc == nil {
 			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
 		}
-		req, err := decodeTypedRequest[schema.CatalogSearchRequest](codec, op, env.RawRequest, carrier, false)
+		req, err := decodeTypedRequest[schema.CatalogSearchRequest](codec, op, env.RawRequest, carrier, canonCarrier, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1100,14 +1181,14 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if resp != nil && resp.UCP == nil && session != nil {
 			resp.UCP = session.ToUCPMeta("")
 		}
-		return marshalTypedResult(codec, op, resp, carrier)
+		return marshalTypedResult(codec, op, resp, carrier, canonCarrier)
 
 	case OpLookupCatalog:
 		lookupSvc := a.handlers.catalogLookupService()
 		if lookupSvc == nil {
 			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
 		}
-		req, err := decodeTypedRequest[schema.CatalogLookupRequest](codec, op, env.RawRequest, carrier, true)
+		req, err := decodeTypedRequest[schema.CatalogLookupRequest](codec, op, env.RawRequest, carrier, canonCarrier, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1121,14 +1202,14 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if resp != nil && resp.UCP == nil && session != nil {
 			resp.UCP = session.ToUCPMeta("")
 		}
-		return marshalTypedResult(codec, op, resp, carrier)
+		return marshalTypedResult(codec, op, resp, carrier, canonCarrier)
 
 	case OpGetProduct:
 		lookupSvc := a.handlers.catalogLookupService()
 		if lookupSvc == nil {
 			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
 		}
-		req, err := decodeTypedRequest[schema.GetProductRequest](codec, op, env.RawRequest, carrier, false)
+		req, err := decodeTypedRequest[schema.GetProductRequest](codec, op, env.RawRequest, carrier, canonCarrier, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1142,7 +1223,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err != nil {
 			return nil, err
 		}
-		return marshalTypedResult(codec, op, resp, carrier)
+		return marshalTypedResult(codec, op, resp, carrier, canonCarrier)
 
 	case OpLookupCatalogItem:
 		if a.handlers.Catalog == nil {
@@ -1155,13 +1236,13 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err != nil {
 			return nil, err
 		}
-		return marshalTypedResult(codec, op, resp, carrier)
+		return marshalTypedResult(codec, op, resp, carrier, canonCarrier)
 
 	case OpSearchLocations:
 		if a.handlers.Location == nil {
 			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
 		}
-		req, err := decodeTypedRequest[schema.LocationSearchRequest](codec, op, env.RawRequest, carrier, false)
+		req, err := decodeTypedRequest[schema.LocationSearchRequest](codec, op, env.RawRequest, carrier, canonCarrier, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1175,7 +1256,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if resp != nil && resp.UCP == nil && session != nil {
 			resp.UCP = session.ToUCPMeta("")
 		}
-		return marshalTypedResult(codec, op, resp, carrier)
+		return marshalTypedResult(codec, op, resp, carrier, canonCarrier)
 
 	case OpLookupLocation:
 		if a.handlers.Location == nil {
@@ -1188,13 +1269,13 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err != nil {
 			return nil, err
 		}
-		return marshalTypedResult(codec, op, resp, carrier)
+		return marshalTypedResult(codec, op, resp, carrier, canonCarrier)
 
 	case OpLookupLocations:
 		if a.handlers.Location == nil {
 			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
 		}
-		req, err := decodeTypedRequest[schema.LocationLookupRequest](codec, op, env.RawRequest, carrier, true)
+		req, err := decodeTypedRequest[schema.LocationLookupRequest](codec, op, env.RawRequest, carrier, canonCarrier, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1208,13 +1289,13 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if resp != nil && resp.UCP == nil && session != nil {
 			resp.UCP = session.ToUCPMeta("")
 		}
-		return marshalTypedResult(codec, op, resp, carrier)
+		return marshalTypedResult(codec, op, resp, carrier, canonCarrier)
 
 	case OpAsk:
 		if a.handlers.Ask == nil {
 			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
 		}
-		req, err := decodeTypedRequest[schema.AskRequest](codec, op, env.RawRequest, carrier, true)
+		req, err := decodeTypedRequest[schema.AskRequest](codec, op, env.RawRequest, carrier, canonCarrier, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1228,13 +1309,13 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if resp != nil && resp.UCP == nil && session != nil {
 			resp.UCP = session.ToUCPMeta("")
 		}
-		return marshalTypedResult(codec, op, resp, carrier)
+		return marshalTypedResult(codec, op, resp, carrier, canonCarrier)
 
 	case OpCreateCart:
 		if a.handlers.Cart == nil {
 			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
 		}
-		req, err := decodeTypedRequest[schema.CreateCartRequest](codec, op, env.RawRequest, carrier, true)
+		req, err := decodeTypedRequest[schema.CreateCartRequest](codec, op, env.RawRequest, carrier, canonCarrier, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1248,7 +1329,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if cart != nil && cart.UCP == nil && session != nil {
 			cart.UCP = session.ToUCPMeta(cart.ID)
 		}
-		return marshalTypedResult(codec, op, cart, carrier)
+		return marshalTypedResult(codec, op, cart, carrier, canonCarrier)
 
 	case OpGetCart:
 		if a.handlers.Cart == nil {
@@ -1264,7 +1345,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if cart != nil && cart.UCP == nil && session != nil {
 			cart.UCP = session.ToUCPMeta(cart.ID)
 		}
-		return marshalTypedResult(codec, op, cart, carrier)
+		return marshalTypedResult(codec, op, cart, carrier, canonCarrier)
 
 	case OpUpdateCart:
 		if a.handlers.Cart == nil {
@@ -1273,7 +1354,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if env.ResourceID == "" {
 			return nil, fmt.Errorf("%w: cart id is required", ErrInvalidRequest)
 		}
-		req, err := decodeTypedRequest[schema.UpdateCartRequest](codec, op, env.RawRequest, carrier, true)
+		req, err := decodeTypedRequest[schema.UpdateCartRequest](codec, op, env.RawRequest, carrier, canonCarrier, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1287,7 +1368,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if cart != nil && cart.UCP == nil && session != nil {
 			cart.UCP = session.ToUCPMeta(cart.ID)
 		}
-		return marshalTypedResult(codec, op, cart, carrier)
+		return marshalTypedResult(codec, op, cart, carrier, canonCarrier)
 
 	case OpCancelCart:
 		if a.handlers.Cart == nil {
@@ -1303,13 +1384,13 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if cart != nil && cart.UCP == nil && session != nil {
 			cart.UCP = session.ToUCPMeta(cart.ID)
 		}
-		return marshalTypedResult(codec, op, cart, carrier)
+		return marshalTypedResult(codec, op, cart, carrier, canonCarrier)
 
 	case OpCreateCheckout:
 		if a.handlers.Checkout == nil {
 			return nil, fmt.Errorf("%w: operation %s not supported", ErrUnsupportedCapability, op)
 		}
-		req, err := decodeTypedRequest[schema.CreateCheckoutRequest](codec, op, env.RawRequest, carrier, true)
+		req, err := decodeTypedRequest[schema.CreateCheckoutRequest](codec, op, env.RawRequest, carrier, canonCarrier, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1320,7 +1401,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err != nil {
 			return nil, err
 		}
-		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier)
+		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier, canonCarrier)
 
 	case OpGetCheckout:
 		if a.handlers.Checkout == nil {
@@ -1333,7 +1414,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err != nil {
 			return nil, err
 		}
-		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier)
+		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier, canonCarrier)
 
 	case OpUpdateCheckout:
 		if a.handlers.Checkout == nil {
@@ -1342,7 +1423,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if env.ResourceID == "" {
 			return nil, fmt.Errorf("%w: checkout id is required", ErrInvalidRequest)
 		}
-		req, err := decodeTypedRequest[schema.UpdateCheckoutRequest](codec, op, env.RawRequest, carrier, true)
+		req, err := decodeTypedRequest[schema.UpdateCheckoutRequest](codec, op, env.RawRequest, carrier, canonCarrier, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1353,7 +1434,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err != nil {
 			return nil, err
 		}
-		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier)
+		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier, canonCarrier)
 
 	case OpCompleteCheckout:
 		if a.handlers.Checkout == nil {
@@ -1362,7 +1443,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if env.ResourceID == "" {
 			return nil, fmt.Errorf("%w: checkout id is required", ErrInvalidRequest)
 		}
-		req, err := decodeTypedRequest[schema.CompleteCheckoutRequest](codec, op, env.RawRequest, carrier, false)
+		req, err := decodeTypedRequest[schema.CompleteCheckoutRequest](codec, op, env.RawRequest, carrier, canonCarrier, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1373,7 +1454,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err != nil {
 			return nil, err
 		}
-		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier)
+		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier, canonCarrier)
 
 	case OpCancelCheckout:
 		if a.handlers.Checkout == nil {
@@ -1386,7 +1467,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if err != nil {
 			return nil, err
 		}
-		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier)
+		return a.finalizeCheckout(ctx, codec, op, chk, session, carrier, canonCarrier)
 
 	case OpGetOrder:
 		if a.handlers.Order == nil {
@@ -1402,7 +1483,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if ord != nil && ord.UCP == nil && session != nil {
 			ord.UCP = session.ToUCPMeta(ord.ID)
 		}
-		return marshalTypedResult(codec, op, ord, carrier)
+		return marshalTypedResult(codec, op, ord, carrier, canonCarrier)
 
 	case OpUpdateOrder:
 		if a.handlers.Order == nil {
@@ -1411,7 +1492,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if env.ResourceID == "" {
 			return nil, fmt.Errorf("%w: order id is required", ErrInvalidRequest)
 		}
-		req, err := decodeTypedRequest[schema.Order](codec, op, env.RawRequest, carrier, true)
+		req, err := decodeTypedRequest[schema.Order](codec, op, env.RawRequest, carrier, canonCarrier, true)
 		if err != nil {
 			return nil, NewStatusError(http.StatusUnprocessableEntity, "invalid_request", err.Error(), ErrUnprocessable)
 		}
@@ -1428,7 +1509,7 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if ord != nil && ord.UCP == nil && session != nil {
 			ord.UCP = session.ToUCPMeta(ord.ID)
 		}
-		return marshalTypedResult(codec, op, ord, carrier)
+		return marshalTypedResult(codec, op, ord, carrier, canonCarrier)
 
 	case OpCancelOrder:
 		if a.handlers.Order == nil {
@@ -1444,15 +1525,21 @@ func (a *typedEnvelopeAdapter) HandleEnvelope(ctx context.Context, env *Operatio
 		if ord != nil && ord.UCP == nil && session != nil {
 			ord.UCP = session.ToUCPMeta(ord.ID)
 		}
-		return marshalTypedResult(codec, op, ord, carrier)
+		return marshalTypedResult(codec, op, ord, carrier, canonCarrier)
 
 	default:
 		return nil, fmt.Errorf("%w: unknown operation %q", ErrInvalidRequest, op)
 	}
 }
 
-func marshalTypedResult(codec schema.VersionCodec, op string, val any, carrier *typedCallCarrier) (*RawCallResult, error) {
-	raw, err := encodeTypedResponse(codec, op, val)
+func marshalTypedResult(
+	codec schema.VersionCodec,
+	op string,
+	val any,
+	carrier *typedCallCarrier,
+	canonCarrier *canonicalPayloadCarrier,
+) (*RawCallResult, error) {
+	raw, err := encodeTypedResponse(codec, op, val, canonCarrier)
 	if err != nil {
 		return nil, fmt.Errorf("transport: marshaling %s response: %w", op, err)
 	}
@@ -1471,6 +1558,7 @@ func (a *typedEnvelopeAdapter) finalizeCheckout(
 	chk *schema.Checkout,
 	session *negotiate.NegotiatedSession,
 	carrier *typedCallCarrier,
+	canonCarrier *canonicalPayloadCarrier,
 ) (*RawCallResult, error) {
 	if chk == nil {
 		return nil, fmt.Errorf("%w: nil checkout returned by service", ErrInvalidRequest)
@@ -1482,7 +1570,7 @@ func (a *typedEnvelopeAdapter) finalizeCheckout(
 	if chk.UCP == nil && session != nil {
 		chk.UCP = session.ToUCPMeta(chk.ID)
 	}
-	raw, err := encodeTypedResponse(codec, op, chk)
+	raw, err := encodeTypedResponse(codec, op, chk, canonCarrier)
 	if err != nil {
 		return nil, fmt.Errorf("transport: marshaling checkout response: %w", err)
 	}
@@ -1497,6 +1585,9 @@ func (a *typedEnvelopeAdapter) finalizeCheckout(
 				return nil, fErr
 			}
 			if len(final) > 0 {
+				if canonCarrier != nil && !sameBytes(final, raw) {
+					canonCarrier.respWireMutated = true
+				}
 				raw = final
 			}
 		}
