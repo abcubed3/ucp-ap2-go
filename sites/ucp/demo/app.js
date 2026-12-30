@@ -1,6 +1,20 @@
 (() => {
+  function resolveApiBase(raw, origin = window.location.origin) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) return "";
+    try {
+      const parsed = new URL(trimmed, origin);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+      if (parsed.origin !== origin) return "";
+      const path = parsed.pathname.replace(/\/+$/, "");
+      return path ? parsed.origin + path : "";
+    } catch {
+      return "";
+    }
+  }
+
   const params = new URLSearchParams(window.location.search);
-  const apiBase = (params.get("api") || "").replace(/\/$/, "");
+  const apiBase = resolveApiBase(params.get("api"));
   const isEmbed = params.get("embed") === "1";
   const isWasmMode = window.UCP_WASM_MODE === true || params.get("wasm") === "1";
   const wasmURL = window.UCP_WASM_URL || "./ucp-deal-hunter.wasm";
@@ -47,13 +61,26 @@
   };
 
   const usd = (cents) => "$" + (Number(cents || 0) / 100).toFixed(2);
-  const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const esc = (s) =>
+    String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   const md = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/`([^`]+)`/g, "<code>$1</code>");
 
   let activeES = null;
 
   function highlightMerchant(id) {
-    const el = document.querySelector(`.merchant-tile[data-id="${id}"]`);
+    const target = String(id ?? "");
+    let el = null;
+    for (const node of document.querySelectorAll(".merchant-tile")) {
+      if (node.dataset.id === target) {
+        el = node;
+        break;
+      }
+    }
     if (!el) return;
     el.classList.add("is-active");
     setTimeout(() => el.classList.remove("is-active"), 1000);
@@ -140,7 +167,7 @@
           .map((c) => `<span class="cap-chip">${esc(c.replace("dev.ucp.shopping.", ""))}</span>`)
           .join("");
         return `<div class="merchant-tile ${m.discovered ? "is-discovered" : ""}" data-id="${esc(m.id)}">
-          <span class="tx-badge">${esc(m.transport.toUpperCase())}${m.discovered ? " · VERIFIED" : ""}</span>
+          <span class="tx-badge">${esc(String(m.transport ?? "").toUpperCase())}${m.discovered ? " · VERIFIED" : ""}</span>
           <strong>${esc(m.name)}</strong>
           <p>${esc(m.description)}</p>
           <div class="cap-chips">${caps || '<span class="cap-chip">not yet discovered</span>'}</div>
@@ -175,7 +202,7 @@
       .join("");
     root.innerHTML = `
       <div class="savings-banner">
-        <span>Optimal Split (${comp.merchant_leg_count} merchants): <strong>${esc(comp.split_total_text)}</strong></span>
+        <span>Optimal Split (${esc(comp.merchant_leg_count)} merchants): <strong>${esc(comp.split_total_text)}</strong></span>
         <span>Save <strong>${esc(comp.savings_text)}</strong> vs. ${esc(comp.single_best_name)} (${esc(comp.single_best_text)})</span>
       </div>
       <table class="matrix-table">
