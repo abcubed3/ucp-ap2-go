@@ -4,6 +4,53 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/ap2/v0.x.y`, `otel/ucp/v0.x.y`, `connect/v0.x.y`).
 
+## [0.6.0] - 2026-12-30
+
+### Added
+
+- feat(sites): port AP2 and UCP interactive demos to in-browser Go WASM (48dfdb6)
+- feat(samples): add interactive Go ADK AP2 Mission Control and UCP Deal Hunter samples (6bb5fd9)
+- feat(ap2): add ap2check store contract suites and configurable memory store options (70d9239)
+- feat(sites): add WebMCP tool support to ap2 and ucp sites (7e19276)
+- feat(ucp): close buyer consent, fulfillment, and 2026-08-25 spec gaps (62d1666)
+- feat(ap2): add opt-in post-lock and recurrence-aware store extensions (09f33e1)
+
+### Changed
+
+- docs: add UCP conformance badge and AP2 mandate architecture diagrams (e7c01fd)
+- ci(sites): remove GitHub Pages deploy job from static workflow (ec81a67)
+- ci: set setup-go cache-dependency-path for go.work workspace (3d0b8e1)
+- test(ucp/cli): drain responses and close idle connections before shutdown (26a18d4)
+- chore(stitch): add SDK data-stream sync workflow for UCP-AP2-Go (d8a0d24)
+- test(ucp/cli): drain responses and close idle connections before shutdown (d66b640)
+- test(proxy): rename unused handler parameter to satisfy revive lint (d362520)
+- perf(ap2/agent): track active handles in an intrusive doubly linked list (e10d68a)
+- perf(ap2): single-pass JCS decoding, direct map hydration, and lazy SD-JWT normalization (3860bfd)
+- refactor(transport): centralize lazy profile resolution in shared HTTP verifier (b5b939a)
+- perf(ap2): cache X.509 chain trust and share parsed verification state (82ce256)
+- perf(ucp/spec): use lock-free sync.Map reads with Clock eviction in compositionCache (a6d3413)
+- test(conformance): migrate upstream conformance suite to Go + testcontainers-go (fba5bb2)
+- perf(ucp): reuse canonical payloads in transport and splice legacy envelopes in one pass (0afa497)
+- perf(ucp): reuse parsed top-level envelopes and canonical bytes (aa4849a)
+- perf(ucp/schematest): validate raw JSON directly with streaming jsontext (4b1b5b1)
+- perf(ap2/verify): use incremental solver propagation and flat graph buffers (2814f59)
+- perf(ucp): partition store LRUs and index expirations with min-heaps (6726392)
+
+### Fixed
+
+- fix(ucp): decode extensible schema structs in-place to meet alloc budget (55fb1d9)
+- fix(ucp,sites): harden A2A/webhook/SSRF security and fix WCAG 2.2 site accessibility (dce0c50)
+- fix(conformance): canonicalize Python ES256 signatures (83fcf26)
+- fix(ap2): enforce canonical low-S ECDSA signatures and normalize mandate digests (649169a)
+- fix(signing): bound SFV string allocations and enforce parser limits (d6f43a8)
+- fix(ap2/provider): enforce recurrence frequency atomically during credential reservation (d0a84de)
+- fix(embedded): validate continue URL fallback on all reconciliation exits (c41c3c4)
+- fix(ap2): enforce actual execution time for payment execution_date constraints (9043928)
+- fix(connect): fail closed on unsupported response signature verification (f239ea7)
+- fix(ucp): resolve golangci-lint gocritic and staticcheck issues (95c7e24)
+- fix(tools): isolate GOMODCACHE in release smoke test (a2735fe)
+- fix(sites): introduce WCAG AA semantic color tokens (d407e3e)
+
 ## [0.5.0] - 2026-12-29
 
 ### Added
