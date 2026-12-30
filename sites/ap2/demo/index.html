@@ -43,8 +43,8 @@
           </div>
           <div class="wallet-controls">
             <div class="mode-toggle" role="group" aria-label="Authorization mode">
-              <button type="button" class="mode-btn is-active" data-mode="autonomous">Autonomous</button>
-              <button type="button" class="mode-btn" data-mode="direct">Human-Present</button>
+              <button type="button" class="mode-btn is-active" data-mode="autonomous" aria-pressed="true">Autonomous</button>
+              <button type="button" class="mode-btn" data-mode="direct" aria-pressed="false">Human-Present</button>
             </div>
             <label class="budget-control">
               <span>Autonomous Cap: <strong id="budget-value">$200.00</strong></span>
@@ -163,26 +163,26 @@
 
         <div class="card inspector-card">
           <div class="tabs" role="tablist" aria-label="Protocol inspector views">
-            <button type="button" class="tab is-active" data-tab="timeline" role="tab">Protocol Timeline</button>
-            <button type="button" class="tab" data-tab="privacy" role="tab">Privacy Diff</button>
-            <button type="button" class="tab" data-tab="artifacts" role="tab">Mandates &amp; Receipts</button>
-            <button type="button" class="tab" data-tab="dispute" role="tab">Dispute Audit</button>
+            <button type="button" class="tab is-active" id="tab-btn-timeline" data-tab="timeline" role="tab" aria-selected="true" aria-controls="tab-timeline" tabindex="0">Protocol Timeline</button>
+            <button type="button" class="tab" id="tab-btn-privacy" data-tab="privacy" role="tab" aria-selected="false" aria-controls="tab-privacy" tabindex="-1">Privacy Diff</button>
+            <button type="button" class="tab" id="tab-btn-artifacts" data-tab="artifacts" role="tab" aria-selected="false" aria-controls="tab-artifacts" tabindex="-1">Mandates &amp; Receipts</button>
+            <button type="button" class="tab" id="tab-btn-dispute" data-tab="dispute" role="tab" aria-selected="false" aria-controls="tab-dispute" tabindex="-1">Dispute Audit</button>
           </div>
 
-          <div class="tab-panel is-active" id="tab-timeline">
+          <div class="tab-panel is-active" id="tab-timeline" role="tabpanel" aria-labelledby="tab-btn-timeline">
             <div class="timeline" id="timeline"></div>
             <pre class="detail-box hidden" id="event-detail"></pre>
           </div>
 
-          <div class="tab-panel" id="tab-privacy">
+          <div class="tab-panel" id="tab-privacy" role="tabpanel" aria-labelledby="tab-btn-privacy" hidden>
             <div id="privacy-root" class="empty-state">Complete a purchase to inspect real selective-disclosure redactions across Wallet, Merchant, and Processor.</div>
           </div>
 
-          <div class="tab-panel" id="tab-artifacts">
+          <div class="tab-panel" id="tab-artifacts" role="tabpanel" aria-labelledby="tab-btn-artifacts" hidden>
             <div id="artifacts-root" class="empty-state">No mandates or receipts emitted yet. Run a checkout flow to inspect decoded dSD-JWT hops and signatures.</div>
           </div>
 
-          <div class="tab-panel" id="tab-dispute">
+          <div class="tab-panel" id="tab-dispute" role="tabpanel" aria-labelledby="tab-btn-dispute" hidden>
             <div id="dispute-root" class="empty-state">After settling a transaction, click <strong>Run 5-Step Dispute Audit</strong> to execute <code>verify.VerifyDispute</code>.</div>
           </div>
         </div>

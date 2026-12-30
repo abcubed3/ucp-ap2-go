@@ -240,8 +240,11 @@
     const w = next.wallet || {};
     $("budget-slider").value = w.budget_cents || 20000;
     setTextIfChanged($("budget-value"), usd(w.budget_cents || 20000));
+    const mode = w.mode || "autonomous";
     document.querySelectorAll(".mode-btn").forEach((btn) => {
-      btn.classList.toggle("is-active", btn.dataset.mode === w.mode);
+      const active = btn.dataset.mode === mode;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
     });
     const db = $("delegation-badge");
     const isDelegated = Boolean(w.delegated && w.delegation_verified);
@@ -385,13 +388,41 @@
     root.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><strong>Normative 5-Step Audit</strong>${badge}</div>${steps}`;
   }
 
+  const tabs = [...document.querySelectorAll(".tab")];
+  const tabPanels = [...document.querySelectorAll(".tab-panel")];
+
   function activateTab(tabName) {
-    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("is-active", b.dataset.tab === tabName));
-    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("is-active", p.id === `tab-${tabName}`));
+    tabs.forEach((b) => {
+      const active = b.dataset.tab === tabName;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-selected", String(active));
+      b.tabIndex = active ? 0 : -1;
+    });
+    tabPanels.forEach((p) => {
+      const active = p.id === `tab-${tabName}`;
+      p.classList.toggle("is-active", active);
+      p.hidden = !active;
+    });
   }
 
-  document.querySelectorAll(".tab").forEach((btn) => {
+  tabs.forEach((btn, currentIndex) => {
     btn.addEventListener("click", () => activateTab(btn.dataset.tab));
+    btn.addEventListener("keydown", (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const nextIndex = event.key === "ArrowRight"
+        ? (currentIndex + 1) % tabs.length
+        : event.key === "ArrowLeft"
+          ? (currentIndex - 1 + tabs.length) % tabs.length
+          : event.key === "Home"
+            ? 0
+            : event.key === "End"
+              ? tabs.length - 1
+              : -1;
+      if (nextIndex < 0) return;
+      event.preventDefault();
+      tabs[nextIndex].focus();
+      activateTab(tabs[nextIndex].dataset.tab);
+    });
   });
 
   async function sendChat(text) {
