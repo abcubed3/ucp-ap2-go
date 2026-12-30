@@ -108,6 +108,9 @@ Go fuzzing requires targeting a **single package** per invocation (`go test -run
 task check:fuzz
 # or directly (customize duration with --fuzztime or list targets with --list):
 go run ./tools/cmd/repo check fuzz --fuzztime 15s
+
+# Run a single package fuzz target directly during local debugging
+(cd ucp && go test -run=^$ -fuzz=^FuzzVerifyHTTPResponseSignature$ -fuzztime=15s ./signing)
 ```
 
 ---

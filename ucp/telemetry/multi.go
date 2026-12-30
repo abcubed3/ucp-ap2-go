@@ -278,3 +278,14 @@ func (m *MultiHook) OnPaymentAction(ctx context.Context, ev PaymentActionEvent) 
 		RecordPaymentAction(ctx, h, ev)
 	}
 }
+
+// OnWireValidationWarning forwards non-fatal wire validation warnings to every
+// composed hook that implements OnWireValidationWarning.
+func (m *MultiHook) OnWireValidationWarning(ctx context.Context, ev WireValidationWarningEvent) {
+	if m == nil {
+		return
+	}
+	for _, h := range m.hooks {
+		RecordWireValidationWarning(ctx, h, ev)
+	}
+}

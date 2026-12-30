@@ -44,20 +44,20 @@ type Options struct {
 }
 
 type engine struct {
-	root        string
-	vcs         *repoctx.VCS
-	opts        Options
-	ver         string
-	ap2DepVer   string
-	targetTags  []string
-	proxyURL    string
-	goVersion   string
-	goBin       string
-	pollMax     int
-	pollWait    time.Duration
-	prPollMax   int
-	prPollWait  time.Duration
-	httpClient  *http.Client
+	root       string
+	vcs        *repoctx.VCS
+	opts       Options
+	ver        string
+	ap2DepVer  string
+	targetTags []string
+	proxyURL   string
+	goVersion  string
+	goBin      string
+	pollMax    int
+	pollWait   time.Duration
+	prPollMax  int
+	prPollWait time.Duration
+	httpClient *http.Client
 }
 
 func newEngine(ctx context.Context, root string, opts Options, mode version.ResolveMode) (*engine, error) {
@@ -214,7 +214,7 @@ func Prepare(ctx context.Context, root string, opts Options) error {
 			fmt.Println("No release preparation changes to commit.")
 		}
 	} else {
-		fmt.Printf("Prepared %s. Review CHANGELOG.md, READMEs, and examples/go.mod, commit changes (or re-run with COMMIT=true), then run 'task release:publish' or 'task release:workflow'.\n", nextVer)
+		fmt.Printf("Prepared %s. Review CHANGELOG.md, READMEs, consumer go.mod/go.sum files, sites/, and SECURITY.md, commit changes (or re-run with COMMIT=true), then run 'task release:publish' or 'task release:workflow'.\n", nextVer)
 	}
 	return nil
 }
@@ -468,7 +468,7 @@ func (e *engine) preflight(ctx context.Context) error {
 
 	syncPaths := releasePathsForTarget(e.opts.Target)
 	syncPaths = syncPaths[1:] // exclude CHANGELOG.md from sync drift check
-	fmt.Printf("=== Verifying README and local go.mod version references (target=%s, version=%s) ===\n", e.opts.Target, e.ver)
+	fmt.Printf("=== Verifying README, consumer module, site, and SECURITY.md version references (target=%s, version=%s) ===\n", e.opts.Target, e.ver)
 	if err := version.Sync(e.root, e.opts.Target, e.ver); err != nil {
 		return err
 	}
@@ -481,7 +481,7 @@ func (e *engine) preflight(ctx context.Context) error {
 	}
 	if dirty {
 		status := e.vcs.PathsStatus(ctx, syncPaths...)
-		return fmt.Errorf("READMEs or local go.mod/go.sum files were out of sync with %s (target=%s); run 'task version:sync TARGET=%s VERSION=%s' and commit before releasing:\n%s", e.ver, e.opts.Target, e.opts.Target, e.ver, status)
+		return fmt.Errorf("release metadata files (READMEs, consumer go.mod/go.sum, sites/, or SECURITY.md) were out of sync with %s (target=%s); run 'task version:sync TARGET=%s VERSION=%s' and commit before releasing:\n%s", e.ver, e.opts.Target, e.opts.Target, e.ver, status)
 	}
 
 	fmt.Println("=== Running standalone verification ===")
@@ -1148,14 +1148,17 @@ func wavePinPaths(wave, target string) []string {
 }
 
 func releasePathsForTarget(target string) []string {
-	paths := []string{"CHANGELOG.md", "README.md"}
+	paths := []string{"CHANGELOG.md", "README.md", "SECURITY.md"}
 	switch target {
 	case "all":
-		paths = append(paths, "ap2/README.md", "ucp/README.md", "otel/ap2/README.md", "otel/ucp/README.md", "connect/README.md")
+		paths = append(paths,
+			"ap2/README.md", "ucp/README.md", "otel/ap2/README.md", "otel/ucp/README.md", "connect/README.md",
+			"sites/ap2/index.html", "sites/ucp/index.html", "sites/ucp/script.js",
+		)
 	case "ap2":
-		paths = append(paths, "ap2/README.md", "otel/ap2/README.md")
+		paths = append(paths, "ap2/README.md", "otel/ap2/README.md", "sites/ap2/index.html")
 	case "ucp":
-		paths = append(paths, "ucp/README.md", "otel/ucp/README.md", "connect/README.md")
+		paths = append(paths, "ucp/README.md", "otel/ucp/README.md", "connect/README.md", "sites/ucp/index.html", "sites/ucp/script.js")
 	}
 	paths = append(paths, localModulePaths()...)
 	return paths

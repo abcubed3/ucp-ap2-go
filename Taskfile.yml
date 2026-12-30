@@ -296,3 +296,8 @@ tasks:
     desc: Build lean Go WASM interactive demos into sites/ap2/demo and sites/ucp/demo
     cmds:
       - ./scripts/build-sites-wasm.sh
+
+  check:demo-a11y:
+    desc: Verify demo-a11y.css sync across samples and sites
+    cmds:
+      - ./scripts/check-demo-a11y-sync.sh
