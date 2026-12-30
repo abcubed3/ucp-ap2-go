@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AP2 Mission Control — Interactive 4-Role Studio</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="topbar" id="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span>ap2<span class="brand-slash">/</span>mission-control</span>
+          <span class="chip chip-dark">AP2 v0.2 · UCP 2026-08-25</span>
+        </div>
+        <div class="topbar-actions">
+          <span class="status-pill"><i id="conn-dot"></i><span id="conn-label">Connecting SSE…</span></span>
+          <span class="chip" id="llm-chip">LLM: mock</span>
+          <button type="button" class="btn-ghost" id="btn-reset">Reset Session</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="studio">
+      <!-- Left Column: ADK Agent Chat, Wallet Drawer, Chaos Bar -->
+      <section class="pane pane-left">
+        <div class="card wallet-card">
+          <div class="card-head">
+            <div>
+              <span class="eyebrow">USER WALLET · OpenID4VP (com.emvco.dpc)</span>
+              <h2>Delegation &amp; Guardrails</h2>
+            </div>
+            <span class="badge" id="delegation-badge">Not Delegated</span>
+          </div>
+          <div class="wallet-controls">
+            <div class="mode-toggle" role="group" aria-label="Authorization mode">
+              <button type="button" class="mode-btn is-active" data-mode="autonomous">Autonomous</button>
+              <button type="button" class="mode-btn" data-mode="direct">Human-Present</button>
+            </div>
+            <label class="budget-control">
+              <span>Autonomous Cap: <strong id="budget-value">$200.00</strong></span>
+              <input type="range" id="budget-slider" min="5000" max="50000" step="1000" value="20000" />
+            </label>
+          </div>
+          <div class="wallet-meta">
+            <span>Active: <code>card_visa_4242</code></span>
+            <span>Hidden in SD-JWT: <code>card_hidden_9999</code></span>
+          </div>
+        </div>
+
+        <div class="card chaos-card">
+          <div class="card-head">
+            <div>
+              <span class="eyebrow">RED-TEAM CHAOS SWITCHES</span>
+              <h3>Inject Protocol Faults Live</h3>
+            </div>
+            <button type="button" class="btn-danger-outline" id="btn-replay">Replay Last Mandate <span id="replay-count"></span></button>
+          </div>
+          <div class="chaos-grid">
+            <label class="chaos-toggle">
+              <input type="checkbox" id="chaos-overbudget" />
+              <span><strong>Over-Budget (+$75)</strong><small>Rejection Receipt &amp; unlock</small></span>
+            </label>
+            <label class="chaos-toggle">
+              <input type="checkbox" id="chaos-tamper" />
+              <span><strong>Tamper Price (+$99)</strong><small>Fail-closed hash check</small></span>
+            </label>
+            <label class="chaos-toggle">
+              <input type="checkbox" id="chaos-otp" />
+              <span><strong>Require OTP Step-Up</strong><small>Processor pause (482910)</small></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card otp-card hidden" id="otp-card">
+          <div class="card-head">
+            <div>
+              <span class="eyebrow">CLEARSETTLE MPP · STEP-UP CHALLENGE</span>
+              <h3>Enter 6-Digit OTP to Release <span id="otp-amount"></span></h3>
+            </div>
+            <span class="badge badge-warn">Demo: 482910</span>
+          </div>
+          <form id="otp-form" class="otp-form">
+            <input type="text" id="otp-input" maxlength="6" placeholder="482910" autocomplete="one-time-code" />
+            <button type="submit" class="btn-lime">Verify &amp; Settle</button>
+          </form>
+        </div>
+
+        <div class="card chat-card">
+          <div class="card-head">
+            <div>
+              <span class="eyebrow">GOOGLE ADK FOR GO · SHOPPING AGENT</span>
+              <h2>Interactive Commerce Chat</h2>
+            </div>
+          </div>
+          <div class="prompt-chips">
+            <button type="button" class="prompt-chip" data-prompt="Browse catalog">Browse catalog</button>
+            <button type="button" class="prompt-chip" data-prompt="Buy the Pour-Over Set">Buy Pour-Over Set ($145)</button>
+            <button type="button" class="prompt-chip" data-prompt="Buy the Compact Rangefinder Camera">Try Camera ($260 Over Cap)</button>
+            <button type="button" class="prompt-chip" data-prompt="Escalate to Human-Present Direct">Escalate Direct</button>
+            <button type="button" class="prompt-chip" data-prompt="Run 5-step dispute audit">Dispute Audit</button>
+          </div>
+          <div class="chat-log" id="chat-log" aria-live="polite">
+            <div class="msg msg-agent">
+              <small>AP2 SHOPPING AGENT</small>
+              <p>Welcome to <strong>AP2 Mission Control</strong>. All 4 roles (User Wallet, Merchant, Credential Provider, and Payment Processor) are running live with real ES256/EdDSA cryptography. Click a quick scenario above or type a request.</p>
+            </div>
+          </div>
+          <form id="chat-form" class="chat-form">
+            <input type="text" id="chat-input" placeholder="Ask the ADK agent (e.g. 'Buy the headphones')…" required />
+            <button type="submit" class="btn-lime" id="chat-submit">Send →</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Right Column: Topology Swimlane + Crypto X-Ray Inspector -->
+      <section class="pane pane-right">
+        <div class="card topology-card">
+          <div class="card-head">
+            <div>
+              <span class="eyebrow">LIVE 4-ROLE PROTOCOL TOPOLOGY</span>
+              <h2>Cryptographic Hop Monitor</h2>
+            </div>
+            <button type="button" class="btn-outline" id="btn-dispute">Run 5-Step Dispute Audit</button>
+          </div>
+          <div class="nodes-grid">
+            <div class="role-node" data-role="wallet">
+              <span class="role-tag">ROLE 01</span>
+              <strong>User Wallet</strong>
+              <small>OpenID4VP · P-256</small>
+            </div>
+            <div class="role-node" data-role="agent">
+              <span class="role-tag">ROLE 02</span>
+              <strong>ADK Agent</strong>
+              <small>MandateSigner · Ed25519</small>
+            </div>
+            <div class="role-node" data-role="merchant">
+              <span class="role-tag">ROLE 03</span>
+              <strong>Atelier Lumen</strong>
+              <small>UCP · CheckoutReceipt</small>
+            </div>
+            <div class="role-node" data-role="cp">
+              <span class="role-tag">ROLE 04A</span>
+              <strong>VaultPay CP</strong>
+              <small>Scoped Token · ES256</small>
+            </div>
+            <div class="role-node" data-role="processor">
+              <span class="role-tag">ROLE 04B</span>
+              <strong>ClearSettle MPP</strong>
+              <small>PaymentReceipt · EdDSA</small>
+            </div>
+          </div>
+        </div>
+
+        <div class="card inspector-card">
+          <div class="tabs" role="tablist">
+            <button type="button" class="tab is-active" data-tab="timeline" role="tab">Protocol Timeline</button>
+            <button type="button" class="tab" data-tab="privacy" role="tab">Privacy Diff</button>
+            <button type="button" class="tab" data-tab="artifacts" role="tab">Mandates &amp; Receipts</button>
+            <button type="button" class="tab" data-tab="dispute" role="tab">Dispute Audit</button>
+          </div>
+
+          <div class="tab-panel is-active" id="tab-timeline">
+            <div class="timeline" id="timeline"></div>
+            <pre class="detail-box hidden" id="event-detail"></pre>
+          </div>
+
+          <div class="tab-panel" id="tab-privacy">
+            <div id="privacy-root" class="empty-state">Complete a purchase to inspect real selective-disclosure redactions across Wallet, Merchant, and Processor.</div>
+          </div>
+
+          <div class="tab-panel" id="tab-artifacts">
+            <div id="artifacts-root" class="empty-state">No mandates or receipts emitted yet. Run a checkout flow to inspect decoded dSD-JWT hops and signatures.</div>
+          </div>
+
+          <div class="tab-panel" id="tab-dispute">
+            <div id="dispute-root" class="empty-state">After settling a transaction, click <strong>Run 5-Step Dispute Audit</strong> to execute <code>verify.VerifyDispute</code>.</div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script src="app.js"></script>
+  </body>
+</html>

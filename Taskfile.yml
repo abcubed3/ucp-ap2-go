@@ -256,3 +256,20 @@ tasks:
           DRY_RUN: '{{.DRY_RUN}}'
           BENCHTIME: '{{.BENCHTIME}}'
           WORKSPACE: '{{.WORKSPACE}}'
+
+  # --- Interactive Go ADK Samples ---
+
+  sample:ap2:
+    desc: Run Option 1 — AP2 Mission Control (http://127.0.0.1:8091)
+    cmds:
+      - (cd samples && GOWORK=off go run ./ap2-mission-control)
+
+  sample:ucp:
+    desc: Run Option 2 — UCP Multi-Merchant Deal Hunter (http://127.0.0.1:8092)
+    cmds:
+      - (cd samples && GOWORK=off go run ./ucp-deal-hunter)
+
+  check:samples:
+    desc: Run race tests and golangci-lint across standalone samples/
+    cmds:
+      - (cd samples && GOWORK=off go test -race ./... && GOWORK=off golangci-lint run -c ../.golangci.yml ./...)

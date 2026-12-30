@@ -1,0 +1,392 @@
+(() => {
+  const params = new URLSearchParams(window.location.search);
+  const apiBase = (params.get("api") || "").replace(/\/$/, "");
+  const isEmbed = params.get("embed") === "1";
+  const sessionID = "mc-" + Math.random().toString(36).slice(2, 10);
+
+  if (isEmbed) {
+    document.body.classList.add("is-embed");
+    const postHeight = () => {
+      window.parent.postMessage(
+        { type: "ucp-ap2-demo-resize", sample: "ap2-mission-control", height: document.documentElement.scrollHeight },
+        "*"
+      );
+    };
+    window.addEventListener("load", postHeight);
+    new ResizeObserver(postHeight).observe(document.body);
+  }
+
+  const $ = (id) => document.getElementById(id);
+  const api = (path, opts) =>
+    fetch(apiBase + path, {
+      headers: { "Content-Type": "application/json" },
+      ...opts,
+    }).then(async (res) => {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    });
+
+  const usd = (cents) => "$" + (Number(cents || 0) / 100).toFixed(2);
+  let state = null;
+  let activeEventSource = null;
+
+  function highlightRole(role) {
+    const map = {
+      wallet: "wallet",
+      agent: "agent",
+      merchant: "merchant",
+      cp: "cp",
+      processor: "processor",
+      verifier: "processor",
+      auditor: "processor",
+    };
+    const key = map[role];
+    if (!key) return;
+    const node = document.querySelector(`.role-node[data-role="${key}"]`);
+    if (!node) return;
+    node.classList.add("is-active");
+    setTimeout(() => node.classList.remove("is-active"), 1100);
+  }
+
+  function appendEvent(ev) {
+    if (ev.kind === "reset") {
+      $("timeline").innerHTML = "";
+      $("event-detail").classList.add("hidden");
+      return;
+    }
+    const row = document.createElement("div");
+    row.className = `ev-row is-${ev.status || "ok"}`;
+    const proto = document.createElement("span");
+    proto.className = "ev-proto";
+    proto.textContent = ev.protocol || "EVENT";
+    const summary = document.createElement("span");
+    summary.textContent = ev.summary || ev.kind;
+    const route = document.createElement("span");
+    route.className = "ev-route";
+    route.textContent = `${ev.from} → ${ev.to}`;
+    row.append(proto, summary, route);
+    row.addEventListener("click", () => {
+      const box = $("event-detail");
+      box.classList.remove("hidden");
+      box.textContent = JSON.stringify(ev, null, 2);
+    });
+    const timeline = $("timeline");
+    timeline.prepend(row);
+    while (timeline.children.length > 80) timeline.lastChild.remove();
+    highlightRole(ev.from);
+    highlightRole(ev.to);
+  }
+
+  function connectSSE() {
+    if (activeEventSource) activeEventSource.close();
+    const es = new EventSource(apiBase + "/api/events");
+    activeEventSource = es;
+    es.onopen = () => {
+      $("conn-dot").classList.add("is-live");
+      $("conn-label").textContent = "Live SSE Connected";
+    };
+    es.onmessage = (msg) => {
+      try {
+        appendEvent(JSON.parse(msg.data));
+      } catch {
+        // ignore malformed event frames
+      }
+    };
+    es.onerror = () => {
+      $("conn-dot").classList.remove("is-live");
+      $("conn-label").textContent = "Reconnecting SSE…";
+    };
+  }
+
+  function escapeHTML(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  function formatInlineMarkdown(s) {
+    return escapeHTML(s)
+      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>");
+  }
+
+  function appendChat(role, text, toolTrace) {
+    const log = $("chat-log");
+    const div = document.createElement("div");
+    div.className = `msg msg-${role}`;
+    const label = document.createElement("small");
+    label.textContent = role === "user" ? "YOU" : "AP2 SHOPPING AGENT";
+    const p = document.createElement("p");
+    p.innerHTML = formatInlineMarkdown(text);
+    div.append(label, p);
+    if (Array.isArray(toolTrace) && toolTrace.length > 0) {
+      const strip = document.createElement("div");
+      strip.className = "tool-strip";
+      const seen = new Set();
+      for (const t of toolTrace) {
+        if (t.status === "done" && !seen.has(t.name)) {
+          seen.add(t.name);
+          const pill = document.createElement("span");
+          pill.className = "tool-pill";
+          pill.textContent = `✓ ${t.name}`;
+          strip.appendChild(pill);
+        }
+      }
+      if (strip.children.length) div.appendChild(strip);
+    }
+    log.appendChild(div);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function renderState(next) {
+    state = next;
+    if (!next) return;
+    $("llm-chip").textContent = `LLM: ${next.llm_mode || "mock"}`;
+
+    const w = next.wallet || {};
+    $("budget-slider").value = w.budget_cents || 20000;
+    $("budget-value").textContent = usd(w.budget_cents || 20000);
+    document.querySelectorAll(".mode-btn").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.mode === w.mode);
+    });
+    const db = $("delegation-badge");
+    if (w.delegated && w.delegation_verified) {
+      db.className = "badge badge-ok";
+      db.textContent = w.mode === "direct" ? "Direct Ready" : "DPC Delegated";
+    } else {
+      db.className = "badge";
+      db.textContent = "Not Delegated";
+    }
+
+    const c = next.chaos || {};
+    $("chaos-overbudget").checked = !!c.over_budget;
+    $("chaos-tamper").checked = !!c.tamper_price;
+    $("chaos-otp").checked = !!c.require_otp;
+    $("replay-count").textContent = next.replay_blocked > 0 ? `(${next.replay_blocked} blocked)` : "";
+
+    const otpCard = $("otp-card");
+    if (next.pending_otp) {
+      otpCard.classList.remove("hidden");
+      $("otp-amount").textContent = next.pending_otp.amount_text;
+    } else {
+      otpCard.classList.add("hidden");
+    }
+
+    renderPrivacy(next.privacy);
+    renderArtifacts(next.artifacts);
+    renderDispute(next.dispute);
+  }
+
+  function renderPrivacy(pm) {
+    const root = $("privacy-root");
+    if (!pm || !Array.isArray(pm.rows)) {
+      root.className = "empty-state";
+      root.innerHTML = "Complete a purchase to inspect real selective-disclosure redactions across Wallet, Merchant, and Processor.";
+      return;
+    }
+    root.className = "";
+    const rowsHTML = pm.rows
+      .map((r) => {
+        const fmt = (val) =>
+          val && val.includes('{"..."') ? `<span class="redacted-pill">${escapeHTML(val)}</span>` : escapeHTML(val);
+        return `<tr>
+          <td><strong>${escapeHTML(r.field)}</strong></td>
+          <td>${fmt(r.wallet)}</td>
+          <td>${fmt(r.merchant)}</td>
+          <td>${fmt(r.processor)}</td>
+        </tr>`;
+      })
+      .join("");
+    root.innerHTML = `
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+        <span class="badge ${pm.redacted_merchant_hidden ? "badge-ok" : "badge-warn"}">Hidden Merchant Redacted: ${pm.redacted_merchant_hidden}</span>
+        <span class="badge ${pm.unused_instrument_hidden ? "badge-ok" : "badge-warn"}">Unused Card Redacted: ${pm.unused_instrument_hidden}</span>
+        <span class="badge">Checkout Digests: ${pm.checkout_digest_count}</span>
+        <span class="badge">Payment Digests: ${pm.payment_digest_count}</span>
+      </div>
+      <table class="matrix-table">
+        <thead><tr><th>Claim</th><th>User Wallet</th><th>Merchant Sees</th><th>Processor Sees</th></tr></thead>
+        <tbody>${rowsHTML}</tbody>
+      </table>`;
+  }
+
+  function renderArtifacts(a) {
+    const root = $("artifacts-root");
+    if (!a) {
+      root.className = "empty-state";
+      root.textContent = "No mandates or receipts emitted yet. Run a checkout flow to inspect decoded dSD-JWT hops and signatures.";
+      return;
+    }
+    root.className = "";
+    const blocks = [];
+    const addBlock = (title, badge, obj) => {
+      if (!obj) return;
+      blocks.push(`<div class="artifact-block"><h4><span>${escapeHTML(title)}</span><span class="badge badge-ok">${escapeHTML(badge)}</span></h4><pre>${escapeHTML(JSON.stringify(obj, null, 2))}</pre></div>`);
+    };
+    if (a.error_message) {
+      blocks.push(`<div class="artifact-block"><h4><span>Status: ${escapeHTML(a.status)}</span><span class="badge badge-err">${escapeHTML(a.rejection_code || "blocked")}</span></h4><p style="margin:0">${escapeHTML(a.error_message)}</p></div>`);
+    }
+    if (a.decoded_checkout && a.decoded_checkout.hop_count > 0) {
+      addBlock("Checkout Mandate Chain (dSD-JWT)", `${a.decoded_checkout.hop_count} hops · ${a.decoded_checkout.total_redactions} redactions`, a.decoded_checkout);
+    }
+    if (a.decoded_payment && a.decoded_payment.hop_count > 0) {
+      addBlock("Payment Mandate Chain (dSD-JWT)", `${a.decoded_payment.hop_count} hops · ${a.decoded_payment.total_redactions} redactions`, a.decoded_payment);
+    }
+    if (a.decoded_checkout_receipt && a.decoded_checkout_receipt.hop_count > 0) {
+      addBlock("Merchant CheckoutReceipt (JWT)", a.order_id || "signed", a.decoded_checkout_receipt);
+    }
+    if (a.decoded_payment_receipt && a.decoded_payment_receipt.hop_count > 0) {
+      addBlock("Processor PaymentReceipt (JWT)", a.payment_id || "signed", a.decoded_payment_receipt);
+    }
+    if (a.rejection_receipt_jwt) {
+      addBlock("Rejection Receipt", a.rejection_code || "unresolved_constraint", { jwt_preview: a.rejection_receipt_jwt.slice(0, 120) + "…", reason: a.rejection_reason });
+    }
+    root.innerHTML = blocks.join("") || '<div class="empty-state">No decoded artifacts available.</div>';
+  }
+
+  function renderDispute(d) {
+    const root = $("dispute-root");
+    if (!d) {
+      root.className = "empty-state";
+      root.innerHTML = "After settling a transaction, click <strong>Run 5-Step Dispute Audit</strong> to execute <code>verify.VerifyDispute</code>.";
+      return;
+    }
+    root.className = "";
+    const badge = d.passed ? `<span class="badge badge-ok">PASSED · ${escapeHTML(d.mode)}</span>` : `<span class="badge badge-err">FAILED</span>`;
+    const steps = (d.steps || [])
+      .map(
+        (s) => `<div class="audit-step ${s.status === "ok" ? "" : "is-err"}">
+          <div class="audit-num">${s.status === "ok" ? "✓" : "!"}</div>
+          <div><strong>Step ${s.step}: ${escapeHTML(s.title)}</strong><div style="color:#5b6157;font-size:11px">${escapeHTML(s.detail)}</div></div>
+        </div>`
+      )
+      .join("");
+    root.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><strong>Normative 5-Step Audit</strong>${badge}</div>${steps}`;
+  }
+
+  function activateTab(tabName) {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("is-active", b.dataset.tab === tabName));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("is-active", p.id === `tab-${tabName}`));
+  }
+
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => activateTab(btn.dataset.tab));
+  });
+
+  async function sendChat(text) {
+    appendChat("user", text);
+    $("chat-submit").disabled = true;
+    try {
+      const resp = await api("/api/chat", {
+        method: "POST",
+        body: JSON.stringify({ session_id: sessionID, message: text }),
+      });
+      appendChat("agent", resp.reply || "(done)", resp.tool_trace);
+      renderState(resp.state);
+    } catch (err) {
+      appendChat("agent", `Error: ${err.message}`);
+    } finally {
+      $("chat-submit").disabled = false;
+    }
+  }
+
+  $("chat-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const input = $("chat-input");
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    sendChat(text);
+  });
+
+  document.querySelectorAll(".prompt-chip").forEach((chip) => {
+    chip.addEventListener("click", () => sendChat(chip.dataset.prompt));
+  });
+
+  document.querySelectorAll(".mode-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const next = await api("/api/wallet", {
+        method: "POST",
+        body: JSON.stringify({ mode: btn.dataset.mode, budget_cents: Number($("budget-slider").value) }),
+      });
+      renderState(next);
+    });
+  });
+
+  $("budget-slider").addEventListener("input", (e) => {
+    $("budget-value").textContent = usd(e.target.value);
+  });
+  $("budget-slider").addEventListener("change", async (e) => {
+    const next = await api("/api/wallet", {
+      method: "POST",
+      body: JSON.stringify({ mode: state?.wallet?.mode || "autonomous", budget_cents: Number(e.target.value) }),
+    });
+    renderState(next);
+  });
+
+  const pushChaos = async () => {
+    const next = await api("/api/chaos", {
+      method: "POST",
+      body: JSON.stringify({
+        over_budget: $("chaos-overbudget").checked,
+        tamper_price: $("chaos-tamper").checked,
+        require_otp: $("chaos-otp").checked,
+      }),
+    });
+    renderState(next);
+  };
+  $("chaos-overbudget").addEventListener("change", pushChaos);
+  $("chaos-tamper").addEventListener("change", pushChaos);
+  $("chaos-otp").addEventListener("change", pushChaos);
+
+  $("otp-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const code = $("otp-input").value.trim();
+    $("otp-input").value = "";
+    try {
+      const resp = await api("/api/otp", { method: "POST", body: JSON.stringify({ code }) });
+      appendChat("agent", resp.result.message);
+      renderState(resp.state);
+    } catch (err) {
+      appendChat("agent", `OTP error: ${err.message}`);
+    }
+  });
+
+  $("btn-replay").addEventListener("click", async () => {
+    try {
+      const resp = await api("/api/replay", { method: "POST" });
+      appendChat("agent", `**Replay Attack Test:** blocked=\`${resp.result.blocked}\` (HTTP \`${resp.result.http_status}\`) — ${resp.result.reason}`);
+      renderState(resp.state);
+    } catch (err) {
+      appendChat("agent", `Replay test: ${err.message}`);
+    }
+  });
+
+  $("btn-dispute").addEventListener("click", async () => {
+    try {
+      const resp = await api("/api/dispute", { method: "POST" });
+      renderState(resp.state);
+      activateTab("dispute");
+    } catch (err) {
+      appendChat("agent", `Dispute audit: ${err.message}`);
+    }
+  });
+
+  $("btn-reset").addEventListener("click", async () => {
+    const next = await api("/api/reset", { method: "POST" });
+    $("timeline").innerHTML = "";
+    $("event-detail").classList.add("hidden");
+    renderState(next);
+  });
+
+  api("/api/state")
+    .then((s) => {
+      renderState(s);
+      connectSSE();
+    })
+    .catch((err) => {
+      $("conn-label").textContent = "Backend unreachable: " + err.message;
+    });
+})();

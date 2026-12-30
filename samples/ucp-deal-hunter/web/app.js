@@ -1,0 +1,298 @@
+(() => {
+  const params = new URLSearchParams(window.location.search);
+  const apiBase = (params.get("api") || "").replace(/\/$/, "");
+  const isEmbed = params.get("embed") === "1";
+  const sessionID = "dh-" + Math.random().toString(36).slice(2, 10);
+
+  if (isEmbed) {
+    document.body.classList.add("is-embed");
+    const postHeight = () => {
+      window.parent.postMessage(
+        { type: "ucp-ap2-demo-resize", sample: "ucp-deal-hunter", height: document.documentElement.scrollHeight },
+        "*"
+      );
+    };
+    window.addEventListener("load", postHeight);
+    new ResizeObserver(postHeight).observe(document.body);
+  }
+
+  const $ = (id) => document.getElementById(id);
+  const api = (path, opts) =>
+    fetch(apiBase + path, {
+      headers: { "Content-Type": "application/json" },
+      ...opts,
+    }).then(async (res) => {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    });
+
+  const usd = (cents) => "$" + (Number(cents || 0) / 100).toFixed(2);
+  const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const md = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/`([^`]+)`/g, "<code>$1</code>");
+
+  let activeES = null;
+
+  function highlightMerchant(id) {
+    const el = document.querySelector(`.merchant-tile[data-id="${id}"]`);
+    if (!el) return;
+    el.classList.add("is-active");
+    setTimeout(() => el.classList.remove("is-active"), 1000);
+  }
+
+  function appendEvent(ev) {
+    if (ev.kind === "reset") {
+      $("timeline").innerHTML = "";
+      return;
+    }
+    const row = document.createElement("div");
+    row.className = `ev-row is-${ev.status || "ok"}`;
+    const protoKey = String(ev.protocol || "").toLowerCase();
+    const proto = document.createElement("span");
+    proto.className = `ev-proto p-${protoKey}`;
+    proto.textContent = ev.protocol || "EVENT";
+    const summary = document.createElement("span");
+    summary.textContent = ev.summary || ev.kind;
+    const route = document.createElement("span");
+    route.className = "ev-route";
+    route.textContent = `${ev.from} → ${ev.to}`;
+    row.append(proto, summary, route);
+    const timeline = $("timeline");
+    timeline.prepend(row);
+    while (timeline.children.length > 80) timeline.lastChild.remove();
+    highlightMerchant(ev.to);
+    highlightMerchant(ev.from);
+  }
+
+  function connectSSE() {
+    if (activeES) activeES.close();
+    const es = new EventSource(apiBase + "/api/events");
+    activeES = es;
+    es.onopen = () => {
+      $("conn-dot").classList.add("is-live");
+      $("conn-label").textContent = "Live SSE Connected";
+    };
+    es.onmessage = (msg) => {
+      try {
+        appendEvent(JSON.parse(msg.data));
+      } catch {
+        // ignore malformed event frames
+      }
+    };
+    es.onerror = () => {
+      $("conn-dot").classList.remove("is-live");
+      $("conn-label").textContent = "Reconnecting SSE…";
+    };
+  }
+
+  function appendChat(role, text, toolTrace) {
+    const log = $("chat-log");
+    const div = document.createElement("div");
+    div.className = `msg msg-${role}`;
+    const label = document.createElement("small");
+    label.textContent = role === "user" ? "YOU" : "UCP DEAL HUNTER";
+    const p = document.createElement("p");
+    p.innerHTML = md(text);
+    div.append(label, p);
+    if (Array.isArray(toolTrace) && toolTrace.length > 0) {
+      const strip = document.createElement("div");
+      strip.className = "tool-strip";
+      const seen = new Set();
+      for (const t of toolTrace) {
+        if (t.status === "done" && !seen.has(t.name)) {
+          seen.add(t.name);
+          const pill = document.createElement("span");
+          pill.className = "tool-pill";
+          pill.textContent = `✓ ${t.name}`;
+          strip.appendChild(pill);
+        }
+      }
+      if (strip.children.length) div.appendChild(strip);
+    }
+    log.appendChild(div);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function renderMerchants(merchants) {
+    const grid = $("merchant-grid");
+    grid.innerHTML = (merchants || [])
+      .map((m) => {
+        const caps = (m.negotiated_capabilities || [])
+          .map((c) => `<span class="cap-chip">${esc(c.replace("dev.ucp.shopping.", ""))}</span>`)
+          .join("");
+        return `<div class="merchant-tile ${m.discovered ? "is-discovered" : ""}" data-id="${esc(m.id)}">
+          <span class="tx-badge">${esc(m.transport.toUpperCase())}${m.discovered ? " · VERIFIED" : ""}</span>
+          <strong>${esc(m.name)}</strong>
+          <p>${esc(m.description)}</p>
+          <div class="cap-chips">${caps || '<span class="cap-chip">not yet discovered</span>'}</div>
+        </div>`;
+      })
+      .join("");
+  }
+
+  function renderComparison(comp) {
+    const root = $("matrix-root");
+    if (!comp || !Array.isArray(comp.items) || comp.items.length === 0) {
+      root.className = "empty-state";
+      root.innerHTML = "Click <strong>Compare Deals</strong> to query MCP, A2A, and Reverse-Proxy REST concurrently and calculate optimal split-cart savings.";
+      return;
+    }
+    root.className = "";
+    const rows = comp.items
+      .map((it) => {
+        const offersText = (it.offers || [])
+          .map((o) => {
+            const label = `${esc(o.merchant_name)}: ${esc(o.final_text)}${o.notes ? ` (${esc(o.notes)})` : ""}`;
+            return o.is_winner ? `<span class="win-pill">★ ${label}</span>` : `<span>${label}</span>`;
+          })
+          .join("<br/>");
+        return `<tr>
+          <td><strong>${esc(it.title)}</strong><br/><code style="font-size:9px;color:#565c52">${esc(it.sku)}</code></td>
+          <td>${offersText}</td>
+          <td><span class="win-pill">${esc(it.winner_name)} (${esc(it.winner_transport.toUpperCase())})</span></td>
+          <td><strong>${esc(it.best_text)}</strong></td>
+        </tr>`;
+      })
+      .join("");
+    root.innerHTML = `
+      <div class="savings-banner">
+        <span>Optimal Split (${comp.merchant_leg_count} merchants): <strong>${esc(comp.split_total_text)}</strong></span>
+        <span>Save <strong>${esc(comp.savings_text)}</strong> vs. ${esc(comp.single_best_name)} (${esc(comp.single_best_text)})</span>
+      </div>
+      <table class="matrix-table">
+        <thead><tr><th>Item</th><th>All Live Quotes</th><th>Winner</th><th>Best</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+  }
+
+  function renderOrders(orders, webhooks) {
+    const root = $("orders-root");
+    if ((!orders || orders.length === 0) && (!webhooks || webhooks.length === 0)) {
+      root.className = "empty-state";
+      root.textContent = "Execute a split checkout to inspect multi-merchant receipts and verified RFC 9421 order webhooks.";
+      return;
+    }
+    root.className = "";
+    const orderHTML = (orders || [])
+      .map((o) => {
+        const badge = o.status === "settled"
+          ? `<span class="badge badge-ok">SETTLED · ${esc(o.transport.toUpperCase())}</span>`
+          : `<span class="badge badge-err">BUDGET BLOCKED</span>`;
+        const extra = o.status === "settled"
+          ? `Order <code>${esc(o.order_id)}</code> · Checkout &amp; Payment Receipts signed`
+          : esc(o.reason || "Shared CP budget exceeded");
+        return `<div class="sub-card">
+          <div class="sub-card-head"><strong>${esc(o.merchant_name)} — ${esc(o.total_text)}</strong>${badge}</div>
+          <div style="font-size:11px;color:#565c52">${esc(o.items_summary)}</div>
+          <div style="font-size:10px;color:#5b6157;margin-top:4px">${extra}</div>
+        </div>`;
+      })
+      .join("");
+    const whHTML = (webhooks || [])
+      .map(
+        (w) => `<div class="sub-card">
+          <div class="sub-card-head"><strong>${esc(w.event_type)} · ${esc(w.order_id)}</strong><span class="badge badge-ok">RFC 9421 VERIFIED</span></div>
+          <div style="font:10px var(--mono);color:#565c52">merchant=${esc(w.merchant_id)} · event_id=${esc(w.event_id)}</div>
+        </div>`
+      )
+      .join("");
+    root.innerHTML = `
+      <h4 style="margin:0 0 8px;font:600 12px var(--display)">Multi-Merchant Orders (${(orders || []).length})</h4>
+      ${orderHTML || '<div class="empty-state">No orders yet.</div>'}
+      <h4 style="margin:14px 0 8px;font:600 12px var(--display)">Inbound RFC 9421 Webhooks (${(webhooks || []).length})</h4>
+      ${whHTML || '<div class="empty-state">No webhooks received yet.</div>'}`;
+  }
+
+  function renderState(next) {
+    if (!next) return;
+    $("llm-chip").textContent = `LLM: ${next.llm_mode || "mock"}`;
+    const b = next.budget || {};
+    $("budget-slider").value = b.limit_cents || 16000;
+    $("budget-limit").textContent = b.limit_text || usd(b.limit_cents);
+    $("budget-spent").textContent = b.spent_text || "$0.00";
+    $("budget-badge").textContent = `${b.remaining_text || usd(b.limit_cents)} left`;
+    const pct = b.limit_cents > 0 ? Math.min(100, Math.round((b.spent_cents / b.limit_cents) * 100)) : 0;
+    $("budget-fill").style.width = `${pct}%`;
+    $("toggle-promo").checked = !!b.apply_promo;
+    $("toggle-loyalty").checked = !!b.apply_loyalty;
+
+    renderMerchants(next.merchants);
+    renderComparison(next.comparison);
+    renderOrders(next.orders, next.webhooks);
+  }
+
+  function activateTab(name) {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("is-active", b.dataset.tab === name));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("is-active", p.id === `tab-${name}`));
+  }
+  document.querySelectorAll(".tab").forEach((btn) => btn.addEventListener("click", () => activateTab(btn.dataset.tab)));
+
+  async function sendChat(text) {
+    appendChat("user", text);
+    $("chat-submit").disabled = true;
+    try {
+      const resp = await api("/api/chat", {
+        method: "POST",
+        body: JSON.stringify({ session_id: sessionID, message: text }),
+      });
+      appendChat("agent", resp.reply || "(done)", resp.tool_trace);
+      renderState(resp.state);
+      if (text.toLowerCase().includes("checkout") || text.toLowerCase().includes("split")) {
+        activateTab("orders");
+      } else if (text.toLowerCase().includes("compare")) {
+        activateTab("matrix");
+      }
+    } catch (err) {
+      appendChat("agent", `Error: ${err.message}`);
+    } finally {
+      $("chat-submit").disabled = false;
+    }
+  }
+
+  $("chat-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const input = $("chat-input");
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    sendChat(text);
+  });
+  document.querySelectorAll(".prompt-chip").forEach((c) => c.addEventListener("click", () => sendChat(c.dataset.prompt)));
+
+  const pushBudget = async () => {
+    const next = await api("/api/budget", {
+      method: "POST",
+      body: JSON.stringify({
+        limit_cents: Number($("budget-slider").value),
+        apply_promo: $("toggle-promo").checked,
+        apply_loyalty: $("toggle-loyalty").checked,
+      }),
+    });
+    renderState(next);
+  };
+  $("budget-slider").addEventListener("input", (e) => {
+    $("budget-limit").textContent = usd(e.target.value);
+  });
+  $("budget-slider").addEventListener("change", pushBudget);
+  $("toggle-promo").addEventListener("change", pushBudget);
+  $("toggle-loyalty").addEventListener("change", pushBudget);
+
+  $("btn-discover").addEventListener("click", async () => {
+    const next = await api("/api/discover", { method: "POST" });
+    renderState(next);
+  });
+  $("btn-reset").addEventListener("click", async () => {
+    const next = await api("/api/reset", { method: "POST" });
+    $("timeline").innerHTML = "";
+    renderState(next);
+  });
+
+  api("/api/state")
+    .then((s) => {
+      renderState(s);
+      connectSSE();
+    })
+    .catch((err) => {
+      $("conn-label").textContent = "Backend unreachable: " + err.message;
+    });
+})();
