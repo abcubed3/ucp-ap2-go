@@ -17,7 +17,9 @@ import (
 )
 
 type suiteConfig struct {
-	skipCapacityCheck bool
+	skipCapacityCheck  bool
+	realClock          bool
+	clockSkewTolerance time.Duration
 }
 
 // SuiteOption customizes execution of the reusable contract test suites in this package.
@@ -28,6 +30,28 @@ type SuiteOption func(*suiteConfig)
 func WithSkipCapacityCheck() SuiteOption {
 	return func(c *suiteConfig) {
 		c.skipCapacityCheck = true
+	}
+}
+
+// WithRealClock anchors test timestamps and ExpiresAt values to time.Now().UTC()
+// and uses short real-time TTLs and bounded waits instead of synthetic clock
+// jumps. Enable this when verifying stores backed by external databases that
+// rely on server wall-clock time (for example, Redis PX/PEXPIRE, PostgreSQL
+// NOW(), or Cloud Spanner CURRENT_TIMESTAMP()).
+func WithRealClock() SuiteOption {
+	return func(c *suiteConfig) {
+		c.realClock = true
+	}
+}
+
+// WithClockSkewTolerance configures additional clock-skew and roundtrip
+// tolerance for real-clock expiry waits and timestamp window assertions.
+// Negative durations are ignored.
+func WithClockSkewTolerance(d time.Duration) SuiteOption {
+	return func(c *suiteConfig) {
+		if d > 0 {
+			c.clockSkewTolerance = d
+		}
 	}
 }
 
@@ -71,6 +95,56 @@ func (c *controllableClock) Advance(d time.Duration) {
 	c.nanos.Add(int64(d))
 }
 
+const realClockWaitMargin = 80 * time.Millisecond
+
+type suiteClock struct {
+	real      bool
+	tolerance time.Duration
+	synthetic *controllableClock
+}
+
+func newSuiteClock(cfg suiteConfig, syntheticStart time.Time) *suiteClock {
+	if cfg.realClock {
+		return &suiteClock{
+			real:      true,
+			tolerance: cfg.clockSkewTolerance,
+		}
+	}
+	return &suiteClock{
+		synthetic: newControllableClock(syntheticStart),
+	}
+}
+
+func (c *suiteClock) Now() time.Time {
+	if c.real {
+		return time.Now().UTC()
+	}
+	return c.synthetic.Now()
+}
+
+func (c *suiteClock) Advance(d time.Duration) {
+	if c.real {
+		time.Sleep(d)
+		return
+	}
+	c.synthetic.Advance(d)
+}
+
+func (c *suiteClock) TTL(synthetic, wall time.Duration) time.Duration {
+	if c.real {
+		return wall
+	}
+	return synthetic
+}
+
+func (c *suiteClock) WaitPast(syntheticAdvance, realTTL time.Duration) {
+	if c.real {
+		time.Sleep(realTTL + realClockWaitMargin + c.tolerance)
+		return
+	}
+	c.synthetic.Advance(syntheticAdvance)
+}
+
 // RunMandateStoreSuite verifies that an [agent.MandateStore] implementation
 // satisfies handle validation, ID generation, lease lifecycle and receipt state
 // transitions, deterministic expiry, caller mutation isolation, optional
@@ -92,7 +166,7 @@ func RunMandateStoreSuite(t *testing.T, factory MandateStoreFactory, opts ...Sui
 
 	t.Run("ValidationAndCRUD", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
 		now := clk.Now()
 
@@ -169,7 +243,7 @@ func RunMandateStoreSuite(t *testing.T, factory MandateStoreFactory, opts ...Sui
 
 	t.Run("LeaseLifecycleAndReceiptTransitions", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
 		now := clk.Now()
 
@@ -318,19 +392,20 @@ func RunMandateStoreSuite(t *testing.T, factory MandateStoreFactory, opts ...Sui
 
 	t.Run("DeterministicExpiry", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
 		now := clk.Now()
+		ttl := clk.TTL(10*time.Second, 150*time.Millisecond+cfg.clockSkewTolerance)
 
 		id, err := store.Register(ctx, agent.StoredMandate{
 			Kind:      agent.KindOpenPayment,
 			RawToken:  testRawToken,
-			ExpiresAt: now.Add(10 * time.Second),
+			ExpiresAt: now.Add(ttl),
 		})
 		if err != nil {
 			t.Fatalf("Register: %v", err)
 		}
-		clk.Advance(11 * time.Second)
+		clk.WaitPast(11*time.Second, ttl)
 		active, err := store.ListActive(ctx, clk.Now())
 		if err != nil {
 			t.Fatalf("ListActive: %v", err)
@@ -347,10 +422,10 @@ func RunMandateStoreSuite(t *testing.T, factory MandateStoreFactory, opts ...Sui
 
 	t.Run("CallerMutationIsolation", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
 		now := clk.Now()
-		origLastUsed := now.Add(-time.Minute)
+		origLastUsed := now.Truncate(time.Millisecond).Add(-time.Minute)
 		lastUsed := origLastUsed
 
 		entry := agent.StoredMandate{
@@ -406,7 +481,7 @@ func RunMandateStoreSuite(t *testing.T, factory MandateStoreFactory, opts ...Sui
 
 	t.Run("OptionalSignLeaseUsageStore", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
 		usageStore, ok := store.(agent.SignLeaseUsageStore)
 		if !ok {
@@ -439,7 +514,7 @@ func RunMandateStoreSuite(t *testing.T, factory MandateStoreFactory, opts ...Sui
 			t.Skip("capacity check skipped via WithSkipCapacityCheck")
 		}
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 2, clk.Now)
 		now := clk.Now()
 
@@ -462,7 +537,7 @@ func RunMandateStoreSuite(t *testing.T, factory MandateStoreFactory, opts ...Sui
 	})
 
 	t.Run("ContextCancellation", func(t *testing.T) {
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 4, clk.Now)
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -499,7 +574,7 @@ func RunMandateStoreSuite(t *testing.T, factory MandateStoreFactory, opts ...Sui
 
 	t.Run("ConcurrentLeaseContention", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
 		now := clk.Now()
 
@@ -574,7 +649,7 @@ func RunPaymentTokenStoreSuite(t *testing.T, factory PaymentTokenStoreFactory, o
 
 	t.Run("ValidationAndLookup", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
 		now := clk.Now()
 
@@ -599,7 +674,7 @@ func RunPaymentTokenStoreSuite(t *testing.T, factory PaymentTokenStoreFactory, o
 
 	t.Run("BudgetReservationCommitAndRelease", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
 		now := clk.Now()
 
@@ -648,12 +723,19 @@ func RunPaymentTokenStoreSuite(t *testing.T, factory PaymentTokenStoreFactory, o
 		}
 
 		// Re-reserving restored budget succeeds, and Commit stamps lastUsed.
-		clk.Advance(2 * time.Minute)
-		commitAt := clk.Now()
+		var commitAt, beforeCommit, afterCommit time.Time
+		if cfg.realClock {
+			commitAt = clk.Now()
+		} else {
+			clk.Advance(2 * time.Minute)
+			commitAt = clk.Now()
+		}
 		if _, err := store.Reserve(ctx, makeReq("ref_2", "bk_budget", 900, 1000, commitAt), commitAt); err != nil {
 			t.Fatalf("Reserve(ref_2 after release): %v", err)
 		}
+		beforeCommit = clk.Now()
 		committed, err := store.Commit(ctx, "ref_2")
+		afterCommit = clk.Now()
 		if err != nil || committed.Status != provider.TokenStatusCommitted {
 			t.Fatalf("Commit(ref_2) = (%+v, %v), want committed", committed, err)
 		}
@@ -661,14 +743,27 @@ func RunPaymentTokenStoreSuite(t *testing.T, factory PaymentTokenStoreFactory, o
 			t.Fatalf("Release(committed) err = %v, want provider.ErrTokenAlreadySettled", err)
 		}
 		spend, uses, last, err := store.CommittedAndReservedSpend(ctx, "bk_budget")
-		if err != nil || spend != 900 || uses != 1 || last == nil || !last.Equal(commitAt) {
+		if err != nil || spend != 900 || uses != 1 || last == nil {
+			t.Fatalf("CommittedAndReservedSpend = (%d, %d, %v, %v), want (900, 1, non-nil, nil)", spend, uses, last, err)
+		}
+		if cfg.realClock {
+			tol := cfg.clockSkewTolerance
+			if tol == 0 {
+				tol = time.Second
+			}
+			minAllowed := beforeCommit.Add(-tol)
+			maxAllowed := afterCommit.Add(tol)
+			if last.Before(minAllowed) || last.After(maxAllowed) {
+				t.Fatalf("CommittedAndReservedSpend lastUsed = %v, want within [%v, %v]", last, minAllowed, maxAllowed)
+			}
+		} else if !last.Equal(commitAt) {
 			t.Fatalf("CommittedAndReservedSpend = (%d, %d, %v, %v), want (900, 1, %v, nil)", spend, uses, last, err, commitAt)
 		}
 	})
 
 	t.Run("RecurrenceFrequencyAndInFlightGuard", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
+		clk := newSuiteClock(cfg, time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
 		store := factory(t, 8, clk.Now)
 		now := clk.Now()
 
@@ -691,15 +786,25 @@ func RunPaymentTokenStoreSuite(t *testing.T, factory PaymentTokenStoreFactory, o
 			t.Fatalf("Reserve(before next window) err = %v, want verify.ErrRecurrenceExceeded", err)
 		}
 		// After waiting window passes, reservation succeeds.
-		clk.Advance(25 * time.Hour)
-		if _, err := store.Reserve(ctx, req2, clk.Now()); err != nil {
+		// Pass an explicit future timestamp in real-clock mode so daily-window
+		// checks do not require a 25-hour sleep.
+		var afterWindow time.Time
+		if cfg.realClock {
+			afterWindow = now.Add(25 * time.Hour)
+		} else {
+			clk.Advance(25 * time.Hour)
+			afterWindow = clk.Now()
+		}
+		req2After := makeReq("rec_2", "bk_freq", 100, 5000, afterWindow)
+		req2After.RecurrenceFrequency = mandate.FrequencyDaily
+		if _, err := store.Reserve(ctx, req2After, afterWindow); err != nil {
 			t.Fatalf("Reserve(after next window): %v", err)
 		}
 	})
 
 	t.Run("OptionalExtensions", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 8, clk.Now)
 		now := clk.Now()
 
@@ -720,7 +825,7 @@ func RunPaymentTokenStoreSuite(t *testing.T, factory PaymentTokenStoreFactory, o
 			if _, err := store.Reserve(ctx, makeReq("ext_ca", "bk_ca", 200, 1000, now), now); err != nil {
 				t.Fatalf("Reserve(ext_ca): %v", err)
 			}
-			explicitAt := now.Add(5 * time.Minute)
+			explicitAt := now.Truncate(time.Millisecond).Add(5 * time.Minute)
 			if _, err := ca.CommitAt(ctx, "ext_ca", explicitAt); err != nil {
 				t.Fatalf("CommitAt: %v", err)
 			}
@@ -750,7 +855,7 @@ func RunPaymentTokenStoreSuite(t *testing.T, factory PaymentTokenStoreFactory, o
 			t.Skip("capacity check skipped via WithSkipCapacityCheck")
 		}
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 2, clk.Now)
 		now := clk.Now()
 
@@ -766,7 +871,7 @@ func RunPaymentTokenStoreSuite(t *testing.T, factory PaymentTokenStoreFactory, o
 	})
 
 	t.Run("ContextCancellation", func(t *testing.T) {
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 4, clk.Now)
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -796,7 +901,7 @@ func RunPaymentTokenStoreSuite(t *testing.T, factory PaymentTokenStoreFactory, o
 
 	t.Run("ConcurrentBudgetAndRecurrenceContention", func(t *testing.T) {
 		ctx := t.Context()
-		clk := newControllableClock(time.Unix(1_700_000_000, 0))
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
 		store := factory(t, 64, clk.Now)
 		now := clk.Now()
 

@@ -2,6 +2,8 @@
 
 Use `ucp/transport/proxy` when your merchant backend is written in **Python, Node.js, Java, Ruby, or another non-Go language** and you want a Go edge gateway or sidecar to handle UCP and AP2 without rewriting your backend.
 
+> **Internal ConnectRPC / gRPC microservice fan-out (`ucp.abcubed3.dev/connect`):** When your edge gateway routes to split internal Go or gRPC/ConnectRPC microservices (such as separate Catalog and Checkout services) rather than legacy HTTP/MCP upstreams, pair `ucp/transport/proxy` with or use `connect/backend` from [`ucp.abcubed3.dev/connect`](../connect/README.md) (`backend.NewServer` + `backend.NewHandlers` / `backend.NewEnvelopeHandler`). Try it locally with `(cd examples && GOWORK=off go run ./ucp-connect-quickstart)`.
+
 ---
 
 ## What the gateway handles for you
@@ -60,10 +62,14 @@ restProxy, err := proxy.NewRESTProxyHandler(
 	proxy.WithBasePath("/ucp"),
 	proxy.WithAllowPrivateNetworks(true), // required when backend.internal.example resolves to a private RFC 1918/VPC IP
 	proxy.WithRequireSignatures(true),
+	proxy.WithLogger(slog.Default()),
+	// proxy.WithDebugLogging(true), // optional verbose slog lifecycle metadata
 	proxy.WithWrapperOptions(wrapperOpts...),
 	proxy.WithAP2Config(ap2Cfg), // omit if not using AP2 mandates
 )
 ```
+
+Pass `proxy.WithLogger` and `proxy.WithDebugLogging` on `proxy.NewRESTProxyHandler` or `proxy.NewMCPProxyHandler` to emit structured `log/slog` diagnostics (automatically composed with any `transport.WithTelemetryHook` via `telemetry.NewMultiHook`).
 
 ---
 
@@ -105,6 +111,7 @@ Because the gateway terminates UCP signatures at the edge and adds `"ucp"` / `"a
 
 | Direction | Header | Behavior | Why |
 | --- | --- | --- | --- |
+| **Both** | `Request-Id` | **Resolved / generated, echoed & forwarded** | Resolves an inbound `Request-Id` or generates one at the edge, echoes it to callers, and forwards it upstream for end-to-end request correlation. |
 | **To backend** | `UCP-Negotiated-Version` | **Added** | Tells your backend which UCP date version applies to this request. |
 | **To backend** | `UCP-Session-Id` | **Added** | Identifies the negotiated UCP session/checkout. |
 | **To backend** | `traceparent`, `tracestate` | **Added** | Propagates OpenTelemetry trace context when configured. |
@@ -119,3 +126,37 @@ Because the gateway terminates UCP signatures at the edge and adds `"ucp"` / `"a
 * **Private RFC 1918 upstreams & local pod sidecars:** By default, the gateway requires `https://` and blocks private/loopback IPs (`SSRFDialControl`). For a trusted static HTTPS backend on a private RFC 1918 / VPC network (such as `https://backend.internal.example`), pass `proxy.WithAllowPrivateNetworks(true)`—this applies only to the proxy's upstream client, while caller `UCP-Agent` profile discovery remains protected by `SSRFDialControl`. For a plain HTTP sidecar on the same host (such as `http://127.0.0.1:9000`), pass `proxy.WithAllowInsecureLoopback(true)` only when `UCP-Agent` URLs are trusted or controlled (see [SECURITY.md](../SECURITY.md)).
 * **Multi-tenant gateways:** Pass `transport.WithMerchantProfileResolver(...)` inside `proxy.WithWrapperOptions(...)` to select profiles and merchant IDs dynamically per request.
 * **Running multiple replicas:** Share `CheckoutSessionStore` between `WithWrapperOptions` and `WithAP2Config`, and plug in shared atomic backends for all five stores—see [Scaling & State Stores](state-stores.md).
+
+---
+
+## Wire validation & staged rollout
+
+By default, the gateway's `EnvelopeEngine` runs in `transport.WireValidationStrict` mode against `spec.DefaultRegistry()`, validating both inbound requests and outbound upstream responses:
+
+* Invalid inbound requests are rejected with `transport.ErrInvalidRequest` (**HTTP 400** on REST / proxy, `CodeInvalidParams` on MCP).
+* Invalid outbound responses are rejected with `transport.ErrInvalidResponse` (**HTTP 500** on REST / proxy, `CodeInternalError` on MCP).
+
+When onboarding an existing non-Go backend, roll out strict validation in stages via `transport.WithWireValidationMode` inside `proxy.WithWrapperOptions(...)`:
+
+1. **`transport.WireValidationWarnOnly`** — validates requests and responses without rejecting traffic, emitting `telemetry.WireValidationWarningEvent` (logged at `WARN` by `transport.WithLogger`, recorded as the `ucp.wire_validation.warnings` counter and span event by `ucpotel.NewHook`) and invoking any `transport.WithWireValidationWarningHandler` callback.
+2. **`transport.WireValidationRequestOnly`** — rejects invalid inbound requests (`400`) while skipping outbound response validation as you fix backend payloads.
+3. **`transport.WireValidationStrict`** *(default)* — enforces schema validation in both directions.
+
+To explicitly opt out of wire schema validation, pass `transport.WithWireValidationMode(transport.WireValidationDisabled)` or `transport.WithSpecRegistry(nil)`.
+
+```go
+wrapperOpts := []transport.WrapperOption{
+	transport.WithServerProfiles(prof),
+	transport.WithMerchantURL("https://merchant.example"),
+	transport.WithWireValidationMode(transport.WireValidationWarnOnly),
+	transport.WithWireValidationWarningHandler(func(ctx context.Context, ev telemetry.WireValidationWarningEvent) {
+		slog.WarnContext(ctx, "ucp wire validation drift",
+			"transport", ev.Transport,
+			"operation", ev.Operation,
+			"direction", ev.Direction,
+			"spec_version", ev.SpecVersion,
+			"err", ev.Err,
+		)
+	}),
+}
+```

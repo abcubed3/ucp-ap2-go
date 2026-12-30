@@ -275,7 +275,7 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 			Err:      fmt.Errorf("%w: checkout mode (%s) mismatches payment mode (%s)", ErrPaymentBindingMismatch, chkRes.Mode, payRes.Mode),
 		}
 	}
-	if err := verifyCrossMandateTerms(chkRes, payRes); err != nil {
+	if err := verifyCrossMandateTerms(chkRes, payRes, opts.ChainOptions.RequireCheckoutMerchant); err != nil {
 		return nil, &DisputeError{Step: DisputeStepPaymentMandate, StepName: "payment_mandate", Err: err}
 	}
 

@@ -72,7 +72,9 @@ const (
 	// response validation.
 	WireValidationRequestOnly
 	// WireValidationWarnOnly validates both inbound requests and outbound
-	// responses without rejecting non-conforming payloads.
+	// responses, emitting [telemetry.WireValidationWarningEvent] notifications
+	// and invoking any configured [WireValidationWarningHandler] without
+	// rejecting non-conforming payloads.
 	WireValidationWarnOnly
 	// WireValidationDisabled disables both request and response schema validation.
 	WireValidationDisabled
@@ -102,6 +104,7 @@ type wrapperConfig struct {
 	specRegistry                 *spec.Registry
 	specRegistrySet              bool
 	wireValidationMode           WireValidationMode
+	wireValidationWarnFn         WireValidationWarningHandler
 	codecRegistry                *schema.CodecRegistry
 	allowCodecFallback           bool
 	allowInsecureLoopback        bool
@@ -320,6 +323,16 @@ func WithSpecRegistry(reg *spec.Registry) WrapperOption {
 // [WireValidationStrict].
 func WithWireValidationMode(mode WireValidationMode) WrapperOption {
 	return func(c *wrapperConfig) { c.wireValidationMode = mode }
+}
+
+// WireValidationWarningHandler receives non-fatal wire validation errors when
+// [EnvelopeEngine] runs in [WireValidationWarnOnly] mode.
+type WireValidationWarningHandler func(ctx context.Context, ev telemetry.WireValidationWarningEvent)
+
+// WithWireValidationWarningHandler configures an optional callback invoked on
+// non-fatal wire validation errors in [WireValidationWarnOnly] mode.
+func WithWireValidationWarningHandler(fn WireValidationWarningHandler) WrapperOption {
+	return func(c *wrapperConfig) { c.wireValidationWarnFn = fn }
 }
 
 // WithCodecRegistry configures a [*schema.CodecRegistry] for translating wire

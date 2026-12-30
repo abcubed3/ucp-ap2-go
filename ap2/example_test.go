@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"ap2.abcubed3.dev"
+	"ap2.abcubed3.dev/a2a"
 	"ap2.abcubed3.dev/mandate"
 	"ap2.abcubed3.dev/receipt"
 	"ap2.abcubed3.dev/vdc"
@@ -307,4 +308,164 @@ func Example_verifyAutonomousV2ChainAndDispute() {
 	fmt.Println(ev.Mode, ev.CheckoutReceipt.OrderID, ev.PaymentReceipt.PaymentID)
 	// Output:
 	// autonomous ord_v2_ex pay_v2_ex
+}
+
+func Example_verifyDirectContext() {
+	userPriv := deterministicEd25519Key(0x70)
+	merchPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+
+	now := time.Unix(1750000000, 0)
+	exp := now.Add(30 * time.Minute).Unix()
+	checkoutPayload := []byte(`{"id":"chk_dir_ex","currency":"USD","totals":[{"type":"total","amount":19900}]}`)
+	checkoutJWT, checkoutHash, _ := vdc.SignCheckoutJWT(merchPriv, checkoutPayload, vdc.CheckoutJWTConfig{KeyID: "merch-k1"})
+
+	cc, _ := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(checkoutJWT).
+		CheckoutHash(checkoutHash).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	directChkVDC, _ := vdc.IssueDirectCheckoutMandate(userPriv, cc, vdc.MandateIssueOptions{
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "merchant.example.com",
+			Nonce:        "nonce-dir-ex",
+			IssuedAt:     now.Unix(),
+		},
+	})
+
+	cp, _ := mandate.NewPaymentMandateBuilder().
+		TransactionID(checkoutHash).
+		Payee(mandate.Merchant{ID: "merchant.example.com", Name: "Example Store"}).
+		PaymentAmount(mandate.Amount{Amount: 19900, Currency: "USD"}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	directPayVDC, _ := vdc.IssueDirectPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "merchant.example.com",
+			Nonce:        "nonce-dir-ex",
+			IssuedAt:     now.Unix(),
+		},
+	})
+
+	summary, err := verify.VerifyDirectContext(context.Background(), verify.DirectV2Input{
+		CheckoutMandateToken: directChkVDC,
+		PaymentMandateToken:  directPayVDC,
+	}, verify.ChainVerifyOptions{
+		RootKey:                userPriv.Public(),
+		MerchantPublicKey:      &merchPriv.PublicKey,
+		ExpectedCheckoutDigest: checkoutHash,
+		ExpectedTotal:          &mandate.Amount{Amount: 19900, Currency: "USD"},
+		ExpectedAudience:       "merchant.example.com",
+		ExpectedNonce:          "nonce-dir-ex",
+		Clock:                  func() time.Time { return now.Add(time.Minute) },
+	})
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+
+	fmt.Println(summary.Mode, summary.CheckoutHash == checkoutHash, summary.Payment.ClosedMandate.PaymentAmount.Amount)
+	// Output:
+	// direct true 19900
+}
+
+func Example_issueRejectionReceipts() {
+	userPriv := deterministicEd25519Key(0x71)
+	merchPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	procPriv := deterministicEd25519Key(0x72)
+
+	now := time.Unix(1750000000, 0)
+	exp := now.Add(30 * time.Minute).Unix()
+	checkoutPayload := []byte(`{"id":"chk_rej_ex","currency":"USD","totals":[{"type":"total","amount":4900}]}`)
+	checkoutJWT, checkoutHash, _ := vdc.SignCheckoutJWT(merchPriv, checkoutPayload, vdc.CheckoutJWTConfig{KeyID: "merch-k1"})
+
+	cc, _ := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(checkoutJWT).
+		CheckoutHash(checkoutHash).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	chkTok, _ := vdc.IssueDirectCheckoutMandate(userPriv, cc, vdc.MandateIssueOptions{})
+
+	cp, _ := mandate.NewPaymentMandateBuilder().
+		TransactionID(checkoutHash).
+		Payee(mandate.Merchant{ID: "merchant.example.com", Name: "Example Store"}).
+		PaymentAmount(mandate.Amount{Amount: 4900, Currency: "USD"}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_visa_4242", Type: "tokenized_card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(exp).
+		Build()
+	payTok, _ := vdc.IssueDirectPaymentMandate(userPriv, cp, vdc.MandateIssueOptions{})
+
+	chkRej, _ := receipt.IssueCheckoutRejectionReceipt(
+		merchPriv,
+		"merchant.example.com",
+		"out_of_stock",
+		"item unavailable",
+		chkTok,
+		receipt.WithKeyID("merch-k1"),
+		receipt.WithIssuedAt(now.Unix()),
+	)
+	payRej, _ := receipt.IssuePaymentRejectionReceipt(
+		procPriv,
+		"psp.example.com",
+		"pay_rej_1",
+		"insufficient_funds",
+		"declined by issuer",
+		payTok,
+		receipt.WithKeyID("psp-k1"),
+		receipt.WithIssuedAt(now.Unix()),
+	)
+
+	chkRef, _ := receipt.MandateReference(chkTok)
+	payRef, _ := receipt.MandateReference(payTok)
+	vChk, _ := receipt.VerifyCheckoutReceipt(&merchPriv.PublicKey, chkRej, chkRef)
+	vPay, _ := receipt.VerifyPaymentReceipt(procPriv.Public(), payRej, payRef)
+
+	fmt.Println(vChk.Status, vChk.Error, vPay.Status, vPay.Error)
+	// Output:
+	// Error out_of_stock Error insufficient_funds
+}
+
+func Example_a2aV1DataParts() {
+	mandateParts, err := a2a.EncodeV1MandateDataParts(a2a.V1Mandates{
+		CheckoutMandateSDJWT: "eyJ.chk.sig~",
+		PaymentMandateSDJWT:  "eyJ.pay.sig~",
+	})
+	if err != nil {
+		fmt.Println("encode mandates:", err)
+		return
+	}
+	extractedMandates, err := a2a.ExtractMandatesFromDataParts(mandateParts)
+	if err != nil {
+		fmt.Println("extract mandates:", err)
+		return
+	}
+
+	receiptParts, err := a2a.EncodeV1ReceiptDataParts(a2a.V1Receipts{
+		CheckoutReceipt: "eyJ.chkrcpt.sig",
+		PaymentReceipt:  "eyJ.payrcpt.sig",
+	})
+	if err != nil {
+		fmt.Println("encode receipts:", err)
+		return
+	}
+	extractedReceipts, err := a2a.ExtractReceiptsFromDataParts(receiptParts)
+	if err != nil {
+		fmt.Println("extract receipts:", err)
+		return
+	}
+
+	fmt.Println(
+		len(mandateParts),
+		extractedMandates.CheckoutMandateSDJWT,
+		len(receiptParts),
+		extractedReceipts.PaymentReceipt,
+	)
+	// Output:
+	// 2 eyJ.chk.sig~ 2 eyJ.payrcpt.sig
 }

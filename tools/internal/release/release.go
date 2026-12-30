@@ -44,20 +44,20 @@ type Options struct {
 }
 
 type engine struct {
-	root        string
-	vcs         *repoctx.VCS
-	opts        Options
-	ver         string
-	ap2DepVer   string
-	targetTags  []string
-	proxyURL    string
-	goVersion   string
-	goBin       string
-	pollMax     int
-	pollWait    time.Duration
-	prPollMax   int
-	prPollWait  time.Duration
-	httpClient  *http.Client
+	root       string
+	vcs        *repoctx.VCS
+	opts       Options
+	ver        string
+	ap2DepVer  string
+	targetTags []string
+	proxyURL   string
+	goVersion  string
+	goBin      string
+	pollMax    int
+	pollWait   time.Duration
+	prPollMax  int
+	prPollWait time.Duration
+	httpClient *http.Client
 }
 
 func newEngine(ctx context.Context, root string, opts Options, mode version.ResolveMode) (*engine, error) {
@@ -155,7 +155,7 @@ func Prepare(ctx context.Context, root string, opts Options) error {
 		if err := version.Sync(root, target, nextVer); err != nil {
 			return err
 		}
-		if err := tidyExamples(ctx, root); err != nil {
+		if err := tidyConsumerModules(ctx, root); err != nil {
 			return err
 		}
 		if _, err := changelog.Add(ctx, root, vcs, nextVer, "", false); err != nil {
@@ -189,7 +189,7 @@ func Prepare(ctx context.Context, root string, opts Options) error {
 	if err := version.Sync(root, "all", nextVer); err != nil {
 		return err
 	}
-	if err := tidyExamples(ctx, root); err != nil {
+	if err := tidyConsumerModules(ctx, root); err != nil {
 		return err
 	}
 	if _, err := changelog.Add(ctx, root, vcs, nextVer, "", false); err != nil {
@@ -214,7 +214,7 @@ func Prepare(ctx context.Context, root string, opts Options) error {
 			fmt.Println("No release preparation changes to commit.")
 		}
 	} else {
-		fmt.Printf("Prepared %s. Review CHANGELOG.md, READMEs, and examples/go.mod, commit changes (or re-run with COMMIT=true), then run 'task release:publish' or 'task release:workflow'.\n", nextVer)
+		fmt.Printf("Prepared %s. Review CHANGELOG.md, READMEs, consumer go.mod/go.sum files, sites/, and SECURITY.md, commit changes (or re-run with COMMIT=true), then run 'task release:publish' or 'task release:workflow'.\n", nextVer)
 	}
 	return nil
 }
@@ -252,7 +252,7 @@ func PreparePR(ctx context.Context, root string, opts Options) error {
 	if err := version.Sync(e.root, e.opts.Target, e.ver); err != nil {
 		return err
 	}
-	if err := tidyExamples(ctx, e.root); err != nil {
+	if err := tidyConsumerModules(ctx, e.root); err != nil {
 		return err
 	}
 	if _, err := changelog.Add(ctx, e.root, e.vcs, e.ver, "", false); err != nil {
@@ -468,11 +468,11 @@ func (e *engine) preflight(ctx context.Context) error {
 
 	syncPaths := releasePathsForTarget(e.opts.Target)
 	syncPaths = syncPaths[1:] // exclude CHANGELOG.md from sync drift check
-	fmt.Printf("=== Verifying README and examples/go.mod version references (target=%s, version=%s) ===\n", e.opts.Target, e.ver)
+	fmt.Printf("=== Verifying README, consumer module, site, and SECURITY.md version references (target=%s, version=%s) ===\n", e.opts.Target, e.ver)
 	if err := version.Sync(e.root, e.opts.Target, e.ver); err != nil {
 		return err
 	}
-	if err := tidyExamples(ctx, e.root); err != nil {
+	if err := tidyConsumerModules(ctx, e.root); err != nil {
 		return err
 	}
 	dirty, err := e.vcs.PathsDirty(ctx, syncPaths...)
@@ -481,7 +481,7 @@ func (e *engine) preflight(ctx context.Context) error {
 	}
 	if dirty {
 		status := e.vcs.PathsStatus(ctx, syncPaths...)
-		return fmt.Errorf("READMEs or examples/go.mod were out of sync with %s (target=%s); run 'task version:sync TARGET=%s VERSION=%s' and commit before releasing:\n%s", e.ver, e.opts.Target, e.opts.Target, e.ver, status)
+		return fmt.Errorf("release metadata files (READMEs, consumer go.mod/go.sum, sites/, or SECURITY.md) were out of sync with %s (target=%s); run 'task version:sync TARGET=%s VERSION=%s' and commit before releasing:\n%s", e.ver, e.opts.Target, e.opts.Target, e.ver, status)
 	}
 
 	fmt.Println("=== Running standalone verification ===")
@@ -1110,22 +1110,39 @@ func (e *engine) githubRelease(ctx context.Context) error {
 }
 
 func releasePathsForTarget(target string) []string {
-	paths := []string{"CHANGELOG.md", "README.md"}
+	paths := []string{"CHANGELOG.md", "README.md", "SECURITY.md"}
 	switch target {
 	case "all":
-		paths = append(paths, "ap2/README.md", "ucp/README.md", "otel/ap2/README.md", "otel/ucp/README.md", "connect/README.md")
+		paths = append(paths,
+			"ap2/README.md", "ucp/README.md", "otel/ap2/README.md", "otel/ucp/README.md", "connect/README.md",
+			"sites/ap2/index.html", "sites/ucp/index.html", "sites/ucp/script.js",
+		)
 	case "ap2":
-		paths = append(paths, "ap2/README.md", "otel/ap2/README.md")
+		paths = append(paths, "ap2/README.md", "otel/ap2/README.md", "sites/ap2/index.html")
 	case "ucp":
-		paths = append(paths, "ucp/README.md", "otel/ucp/README.md", "connect/README.md")
+		paths = append(paths, "ucp/README.md", "otel/ucp/README.md", "connect/README.md", "sites/ucp/index.html", "sites/ucp/script.js")
 	}
-	paths = append(paths, "examples/go.mod", "examples/go.sum")
+	paths = append(paths,
+		"examples/go.mod", "examples/go.sum",
+		"conformance/go.mod", "conformance/go.sum",
+		"samples/go.mod", "samples/go.sum",
+	)
 	return paths
 }
 
-func tidyExamples(ctx context.Context, root string) error {
+func tidyConsumerModules(ctx context.Context, root string) error {
 	env := repoctx.MergeEnv(map[string]string{"GOWORK": "off"})
-	return repoctx.Run(ctx, filepath.Join(root, "examples"), env, "go", "mod", "tidy")
+	goBin := repoctx.GoBin(ctx)
+	for _, mod := range []string{"examples", "conformance", "samples"} {
+		modDir := filepath.Join(root, mod)
+		if _, err := os.Stat(filepath.Join(modDir, "go.mod")); os.IsNotExist(err) {
+			continue
+		}
+		if err := repoctx.Run(ctx, modDir, env, goBin, "mod", "tidy"); err != nil {
+			return fmt.Errorf("go mod tidy in %s: %w", mod, err)
+		}
+	}
+	return nil
 }
 
 func verifySchemaCodegen(ctx context.Context, root string, vcs *repoctx.VCS) error {

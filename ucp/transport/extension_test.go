@@ -2362,27 +2362,105 @@ func TestWireValidationDefaultStrictAndModes(t *testing.T) {
 		t.Fatalf("RequestOnly invalid response err = %v, want nil", err)
 	}
 
-	// 3. WireValidationWarnOnly, WireValidationDisabled, and WithSpecRegistry(nil) permit both.
+	// 3. WireValidationWarnOnly emits request + response warnings to telemetry hook and callback,
+	// while WireValidationDisabled and WithSpecRegistry(nil) emit zero warnings.
 	for _, tc := range []struct {
-		name string
-		opt  WrapperOption
+		name         string
+		opt          WrapperOption
+		wantWarnings int
 	}{
-		{"WarnOnly", WithWireValidationMode(WireValidationWarnOnly)},
-		{"Disabled", WithWireValidationMode(WireValidationDisabled)},
-		{"NilRegistryOptOut", WithSpecRegistry(nil)},
+		{"WarnOnly", WithWireValidationMode(WireValidationWarnOnly), 2},
+		{"Disabled", WithWireValidationMode(WireValidationDisabled), 0},
+		{"NilRegistryOptOut", WithSpecRegistry(nil), 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			warnHook := &wireValidationWarnSpyHook{}
+			var cbEvents []telemetry.WireValidationWarningEvent
 			w := NewEnvelopeWrapper(rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
 				return &RawCallResult{RawBody: slices.Clone(invalidResp)}, nil
-			}), WithRequireUCPAgent(false), tc.opt)
+			}),
+				WithRequireUCPAgent(false),
+				WithTelemetryHook(warnHook),
+				WithWireValidationWarningHandler(func(_ context.Context, ev telemetry.WireValidationWarningEvent) {
+					cbEvents = append(cbEvents, ev)
+				}),
+				tc.opt,
+			)
 			if _, err := w.HandleEnvelope(ctx, &OperationEnvelope{
 				Operation:  OpCreateCheckout,
+				Meta:       RequestMeta{Transport: TransportMCP},
 				RawRequest: invalidReq,
 			}); err != nil {
 				t.Fatalf("%s invalid req+resp err = %v, want nil", tc.name, err)
 			}
+			if len(warnHook.events) != tc.wantWarnings {
+				t.Fatalf("%s telemetry warnings = %d (%+v), want %d", tc.name, len(warnHook.events), warnHook.events, tc.wantWarnings)
+			}
+			if len(cbEvents) != tc.wantWarnings {
+				t.Fatalf("%s callback warnings = %d (%+v), want %d", tc.name, len(cbEvents), cbEvents, tc.wantWarnings)
+			}
+			if tc.wantWarnings == 2 {
+				for _, got := range [][]telemetry.WireValidationWarningEvent{warnHook.events, cbEvents} {
+					if got[0].Direction != "request" || got[1].Direction != "response" {
+						t.Fatalf("directions = (%q, %q), want (request, response)", got[0].Direction, got[1].Direction)
+					}
+					for i, ev := range got {
+						if ev.Transport != string(TransportMCP) || ev.Operation != OpCreateCheckout || ev.SpecVersion != schema.SpecVersion || ev.Err == nil {
+							t.Fatalf("warning[%d] = %+v, want transport=mcp op=create_checkout spec=%s non-nil err", i, ev, schema.SpecVersion)
+						}
+					}
+				}
+			}
 		})
 	}
+
+	// 4. WarnOnly with nil callback and a basic telemetry.Hook (without OnWireValidationWarning)
+	// remains a safe no-op, and recoverable error responses also emit Direction="response" warnings.
+	t.Run("WarnOnlyNoOpAndRecoverableResponse", func(t *testing.T) {
+		noOpWrap := NewEnvelopeWrapper(rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
+			return &RawCallResult{RawBody: slices.Clone(invalidResp)}, nil
+		}), WithRequireUCPAgent(false), WithTelemetryHook(telemetry.Nop()), WithWireValidationMode(WireValidationWarnOnly))
+		if _, err := noOpWrap.HandleEnvelope(ctx, &OperationEnvelope{
+			Operation:  OpCreateCheckout,
+			RawRequest: invalidReq,
+		}); err != nil {
+			t.Fatalf("WarnOnly with NopHook and nil callback err = %v, want nil", err)
+		}
+
+		// Recoverable response returned via res.Recoverable != nil with invalid RawBody.
+		var recWarnings []telemetry.WireValidationWarningEvent
+		recWrap := NewEnvelopeWrapper(rawEnvelopeFunc(func(context.Context, *OperationEnvelope) (*RawCallResult, error) {
+			return &RawCallResult{
+				Recoverable: &schema.RecoverableError{Code: "requires_escalation", Severity: "recoverable", Message: "fix"},
+				RawBody:     json.RawMessage(`{"unexpected":123}`),
+			}, nil
+		}),
+			WithRequireUCPAgent(false),
+			WithWireValidationMode(WireValidationWarnOnly),
+			WithWireValidationWarningHandler(func(_ context.Context, ev telemetry.WireValidationWarningEvent) {
+				recWarnings = append(recWarnings, ev)
+			}),
+		)
+		res, err := recWrap.HandleEnvelope(ctx, &OperationEnvelope{
+			Operation:  OpCreateCheckout,
+			RawRequest: validReq,
+		})
+		if err != nil || res == nil || res.Recoverable == nil {
+			t.Fatalf("WarnOnly recoverable response = (%+v, %v), want recoverable result with nil err", res, err)
+		}
+		if len(recWarnings) != 1 || recWarnings[0].Direction != "response" || recWarnings[0].Operation != OpCreateCheckout || recWarnings[0].Err == nil {
+			t.Fatalf("recoverable response warnings = %+v, want 1 response warning", recWarnings)
+		}
+	})
+}
+
+type wireValidationWarnSpyHook struct {
+	telemetry.NopHook
+	events []telemetry.WireValidationWarningEvent
+}
+
+func (h *wireValidationWarnSpyHook) OnWireValidationWarning(_ context.Context, ev telemetry.WireValidationWarningEvent) {
+	h.events = append(h.events, ev)
 }
 
 func TestWireValidationScrubbedRecoverableBeforeIdempotency(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/discovery"
 	"ucp.abcubed3.dev/payment"
 	"ucp.abcubed3.dev/schema"
 	"ucp.abcubed3.dev/transport"
@@ -581,10 +582,21 @@ type WindowOpenRequestParams struct {
 	Target     string `json:"target,omitzero"`
 }
 
-// Validate verifies a non-empty URL on p.
+// Validate verifies that p carries a valid HTTPS URL without userinfo or
+// whitespace.
 func (p *WindowOpenRequestParams) Validate() error {
+	return p.ValidateWithOptions(discovery.URLValidationOptions{})
+}
+
+// ValidateWithOptions verifies that p carries a valid URL under opts,
+// rejecting non-HTTPS schemes (unless loopback HTTP is explicitly allowed),
+// userinfo credentials, whitespace, and invalid hostnames.
+func (p *WindowOpenRequestParams) ValidateWithOptions(opts discovery.URLValidationOptions) error {
 	if p == nil || strings.TrimSpace(p.URL) == "" {
 		return fmt.Errorf("ec.window.open_request requires url")
+	}
+	if _, err := discovery.ValidateURLWithOptions(p.URL, opts); err != nil {
+		return fmt.Errorf("ec.window.open_request invalid url: %w", err)
 	}
 	return nil
 }

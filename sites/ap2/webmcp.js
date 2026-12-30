@@ -92,6 +92,11 @@
     }));
   }
 
+  function activeModuleName() {
+    const activeTab = document.querySelector(".install-tab.is-active");
+    return activeTab ? activeTab.dataset.module || "ap2" : "ap2";
+  }
+
   function collectPackages() {
     const featured = [...document.querySelectorAll(".capability-card")].map((card) => {
       const topSpans = card.querySelectorAll(".capability-top span");
@@ -143,7 +148,6 @@
 
   function buildInstallInfo(moduleName) {
     const version = extractVersion();
-    const rawCommand = text(document.querySelector("#install-command"));
 
     if (moduleName === "otel") {
       return {
@@ -164,7 +168,7 @@
       module: "ap2",
       modulePath: "ap2.abcubed3.dev",
       version,
-      command: rawCommand || (version ? `go get ap2.abcubed3.dev@${version}` : "go get ap2.abcubed3.dev"),
+      command: version ? `go get ap2.abcubed3.dev@${version}` : "go get ap2.abcubed3.dev",
       goVersion: "1.27+",
       dependencies: "standard library only",
       pkgGoDevUrl: "https://pkg.go.dev/ap2.abcubed3.dev",
@@ -201,6 +205,7 @@
           description: metaContent("description"),
           specVersion: text(document.querySelector(".eyebrow-version")),
           moduleVersion: extractVersion(),
+          activeModule: activeModuleName(),
           goImport: metaContent("go-import"),
           goSource: metaContent("go-source"),
           installCommand: text(document.querySelector("#install-command")),
@@ -326,21 +331,35 @@
     {
       name: "ap2_copy_install_command",
       description:
-        "Scroll to the install section and copy the AP2 go get install command to the clipboard when available.",
+        "Optionally switch to the ap2 or otel install tab, scroll to the install section, and copy the go get install command to the clipboard when available.",
       inputSchema: {
         type: "object",
-        properties: {},
+        properties: {
+          module: {
+            type: "string",
+            enum: ["ap2", "otel"],
+            description: "Optional module tab to activate before copying.",
+          },
+        },
         additionalProperties: false,
       },
       annotations: {
         readOnlyHint: false,
       },
-      execute: async () => {
+      execute: async (input = {}) => {
+        if (input.module === "ap2" || input.module === "otel") {
+          const tab = document.querySelector(`.install-tab[data-module="${input.module}"]`);
+          if (tab && typeof tab.click === "function") {
+            tab.click();
+          }
+        }
+
         const sectionEl = document.querySelector("#get-started");
         if (sectionEl && typeof sectionEl.scrollIntoView === "function") {
           sectionEl.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
         }
 
+        const mod = activeModuleName();
         const command = text(document.querySelector("#install-command"));
         const copyButton = document.querySelector("[data-copy]");
 
@@ -364,6 +383,7 @@
             }
             announceCopy("Install command copied to clipboard.");
             return toToolResult({
+              module: mod,
               command,
               copied: true,
               message: "Install command copied to clipboard.",
@@ -374,6 +394,7 @@
         }
 
         return toToolResult({
+          module: mod,
           command,
           copied: false,
           message: "Clipboard unavailable; use the returned command directly.",

@@ -863,3 +863,103 @@ func TestHookAP2CodesAndEmbeddedActionBoundedTelemetry(t *testing.T) {
 		t.Fatalf("metric point[1] diagnostic_code = %q, want other", v.AsString())
 	}
 }
+
+func TestHookWireValidationWarnings(t *testing.T) {
+	t.Parallel()
+
+	tp := &spyTracerProvider{}
+	mp := newSpyMeterProvider()
+	h := ucpotel.NewHook(
+		ucpotel.WithTracerProvider(tp),
+		ucpotel.WithMeterProvider(mp),
+	)
+
+	// 1. Active transport span receives span event and bounded counter increment.
+	spanCtx, endCall := ucptelemetry.StartTransportCall(t.Context(), h, "server", "rest", "create_checkout")
+	ucptelemetry.RecordWireValidationWarning(spanCtx, h, ucptelemetry.WireValidationWarningEvent{
+		Transport:   "rest",
+		Operation:   "create_checkout",
+		Direction:   "request",
+		SpecVersion: "2026-08-25",
+		Err:         errors.New(`raw payload {"card":"4111111111111111"}`),
+	})
+	ucptelemetry.RecordWireValidationWarning(spanCtx, h, ucptelemetry.WireValidationWarningEvent{
+		Transport:   "custom_untrusted_transport_payload",
+		Operation:   "custom_untrusted_op_secret",
+		Direction:   "sideways_raw_json",
+		SpecVersion: "not-a-version-secret",
+		Err:         errors.New("unbounded error"),
+	})
+	endCall(ucptelemetry.TransportEvent{SpecVersion: "2026-08-25", StatusCode: http.StatusCreated})
+
+	// 2. Context without an active span (and nil context) still increments counter safely.
+	ucptelemetry.RecordWireValidationWarning(t.Context(), h, ucptelemetry.WireValidationWarningEvent{
+		Transport:   "mcp",
+		Operation:   "complete_checkout",
+		Direction:   "response",
+		SpecVersion: "2026-04-08",
+		Err:         errors.New("missing field"),
+	})
+	//nolint:staticcheck // intentionally verifying nil context safety
+	ucptelemetry.RecordWireValidationWarning(nil, h, ucptelemetry.WireValidationWarningEvent{
+		Transport:   "a2a",
+		Operation:   "get_order",
+		Direction:   "response",
+		SpecVersion: "2026-08-25",
+	})
+
+	warnCounter := mp.counters[ucpotel.MetricWireValidationWarnings]
+	if warnCounter == nil || len(warnCounter.points) != 4 {
+		t.Fatalf("wire validation warnings counter = %+v, want 4 points", warnCounter)
+	}
+	if warnCounter.unit != "{warning}" {
+		t.Fatalf("wire validation warnings unit = %q, want {warning}", warnCounter.unit)
+	}
+
+	// Point 0: valid bounded labels.
+	pt0 := warnCounter.points[0]
+	if v, _ := pt0.Attrs.Value("ucp.transport"); v.AsString() != "rest" {
+		t.Fatalf("pt0 ucp.transport = %q, want rest", v.AsString())
+	}
+	if v, _ := pt0.Attrs.Value("ucp.operation"); v.AsString() != "create_checkout" {
+		t.Fatalf("pt0 ucp.operation = %q, want create_checkout", v.AsString())
+	}
+	if v, _ := pt0.Attrs.Value("ucp.direction"); v.AsString() != "request" {
+		t.Fatalf("pt0 ucp.direction = %q, want request", v.AsString())
+	}
+	if v, _ := pt0.Attrs.Value("ucp.version"); v.AsString() != "2026-08-25" {
+		t.Fatalf("pt0 ucp.version = %q, want 2026-08-25", v.AsString())
+	}
+
+	// Point 1: untrusted/unbounded values mapped to "other" with no raw payload leakage.
+	pt1 := warnCounter.points[1]
+	for _, key := range []attribute.Key{"ucp.transport", "ucp.operation", "ucp.direction", "ucp.version"} {
+		if v, _ := pt1.Attrs.Value(key); v.AsString() != "other" {
+			t.Fatalf("pt1 %s = %q, want other", key, v.AsString())
+		}
+	}
+	for i, pt := range warnCounter.points {
+		for _, kv := range pt.Attrs.ToSlice() {
+			if strings.Contains(kv.Value.String(), "4111111111111111") ||
+				strings.Contains(kv.Value.String(), "secret") ||
+				strings.Contains(kv.Value.String(), "raw_json") {
+				t.Fatalf("metric point[%d] leaked raw payload in %s=%s", i, kv.Key, kv.Value.String())
+			}
+		}
+	}
+
+	// Active transport span recorded the warning span events.
+	spans := tp.recorded()
+	if len(spans) != 1 {
+		t.Fatalf("recorded spans = %d, want 1", len(spans))
+	}
+	warnEvents := 0
+	for _, evName := range spans[0].Events {
+		if evName == "ucp.wire_validation.warning" {
+			warnEvents++
+		}
+	}
+	if warnEvents != 2 {
+		t.Fatalf("span warning events = %d (%v), want 2", warnEvents, spans[0].Events)
+	}
+}

@@ -9,7 +9,10 @@
 // [ucp.abcubed3.dev/connect/ucprpc], and
 // [ucp.abcubed3.dev/connect/backend], error mapping between
 // UCP/AP2/A2A sentinels and Connect error codes with PII sanitization,
-// SSRF-hardened HTTP/2 and h2c client/server helpers, and inbound HTTP
-// middleware enforcing request IDs, W3C trace propagation, and optional RFC
-// 9421 ECDSA P-256 request and response signatures.
+// SSRF-hardened HTTP/2 and h2c client/server helpers, structured log/slog
+// client diagnostics via WithLogger and WithDebugLogging across
+// [ucp.abcubed3.dev/connect/a2agrpc], [ucp.abcubed3.dev/connect/ucprpc], and
+// [ucp.abcubed3.dev/connect/backend], and inbound HTTP middleware enforcing
+// request IDs, W3C trace propagation, and optional RFC 9421 ECDSA P-256
+// request and response signatures.
 package connect

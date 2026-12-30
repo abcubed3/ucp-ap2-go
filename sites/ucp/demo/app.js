@@ -1,6 +1,20 @@
 (() => {
+  function resolveApiBase(raw, origin = window.location.origin) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) return "";
+    try {
+      const parsed = new URL(trimmed, origin);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+      if (parsed.origin !== origin) return "";
+      const path = parsed.pathname.replace(/\/+$/, "");
+      return path ? parsed.origin + path : "";
+    } catch {
+      return "";
+    }
+  }
+
   const params = new URLSearchParams(window.location.search);
-  const apiBase = (params.get("api") || "").replace(/\/$/, "");
+  const apiBase = resolveApiBase(params.get("api"));
   const isEmbed = params.get("embed") === "1";
   const isWasmMode = window.UCP_WASM_MODE === true || params.get("wasm") === "1";
   const wasmURL = window.UCP_WASM_URL || "./ucp-deal-hunter.wasm";
@@ -47,13 +61,70 @@
   };
 
   const usd = (cents) => "$" + (Number(cents || 0) / 100).toFixed(2);
-  const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const esc = (s) =>
+    String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   const md = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/`([^`]+)`/g, "<code>$1</code>");
 
   let activeES = null;
+  let activeConnError = null;
+
+  function setTextIfChanged(el, text) {
+    if (!el) return false;
+    const next = String(text ?? "");
+    if (el.textContent === next) return false;
+    el.textContent = next;
+    return true;
+  }
+
+  function announceStatus(msg, priority = "polite") {
+    const text = String(msg ?? "").trim();
+    const isAssertive = priority === "assertive" || priority === "alert";
+    const el = $(isAssertive ? "alert-region" : "status-region");
+    if (!el) return;
+    if (!text) {
+      el.textContent = "";
+      return;
+    }
+    if (el.textContent === text) {
+      el.textContent = "";
+      requestAnimationFrame(() => {
+        el.textContent = text;
+      });
+    } else {
+      el.textContent = text;
+    }
+  }
+
+  function setConnectionStatus(text, { isError = false } = {}) {
+    const changed = setTextIfChanged($("conn-label"), text);
+    if (isError) {
+      if (changed || activeConnError !== text) {
+        activeConnError = text;
+        announceStatus(text, "assertive");
+      }
+    } else if (activeConnError) {
+      const alertEl = $("alert-region");
+      if (alertEl && alertEl.textContent === activeConnError) {
+        alertEl.textContent = "";
+      }
+      activeConnError = null;
+    }
+  }
 
   function highlightMerchant(id) {
-    const el = document.querySelector(`.merchant-tile[data-id="${id}"]`);
+    const target = String(id ?? "");
+    let el = null;
+    for (const node of document.querySelectorAll(".merchant-tile")) {
+      if (node.dataset.id === target) {
+        el = node;
+        break;
+      }
+    }
     if (!el) return;
     el.classList.add("is-active");
     setTimeout(() => el.classList.remove("is-active"), 1000);
@@ -89,7 +160,7 @@
     activeES = es;
     es.onopen = () => {
       $("conn-dot").classList.add("is-live");
-      $("conn-label").textContent = "Live SSE Connected";
+      setConnectionStatus("Live SSE Connected");
     };
     es.onmessage = (msg) => {
       try {
@@ -100,7 +171,7 @@
     };
     es.onerror = () => {
       $("conn-dot").classList.remove("is-live");
-      $("conn-label").textContent = "Reconnecting SSE…";
+      setConnectionStatus("Reconnecting SSE…", { isError: true });
     };
   }
 
@@ -140,7 +211,7 @@
           .map((c) => `<span class="cap-chip">${esc(c.replace("dev.ucp.shopping.", ""))}</span>`)
           .join("");
         return `<div class="merchant-tile ${m.discovered ? "is-discovered" : ""}" data-id="${esc(m.id)}">
-          <span class="tx-badge">${esc(m.transport.toUpperCase())}${m.discovered ? " · VERIFIED" : ""}</span>
+          <span class="tx-badge">${esc(String(m.transport ?? "").toUpperCase())}${m.discovered ? " · VERIFIED" : ""}</span>
           <strong>${esc(m.name)}</strong>
           <p>${esc(m.description)}</p>
           <div class="cap-chips">${caps || '<span class="cap-chip">not yet discovered</span>'}</div>
@@ -175,7 +246,7 @@
       .join("");
     root.innerHTML = `
       <div class="savings-banner">
-        <span>Optimal Split (${comp.merchant_leg_count} merchants): <strong>${esc(comp.split_total_text)}</strong></span>
+        <span>Optimal Split (${esc(comp.merchant_leg_count)} merchants): <strong>${esc(comp.split_total_text)}</strong></span>
         <span>Save <strong>${esc(comp.savings_text)}</strong> vs. ${esc(comp.single_best_name)} (${esc(comp.single_best_text)})</span>
       </div>
       <table class="matrix-table">
@@ -224,14 +295,21 @@
 
   function renderState(next) {
     if (!next) return;
-    $("llm-chip").textContent = `LLM: ${next.llm_mode || "mock"}`;
+    setTextIfChanged($("llm-chip"), `LLM: ${next.llm_mode || "mock"}`);
     const b = next.budget || {};
+    const limitText = b.limit_text || usd(b.limit_cents);
+    const spentText = b.spent_text || "$0.00";
     $("budget-slider").value = b.limit_cents || 16000;
-    $("budget-limit").textContent = b.limit_text || usd(b.limit_cents);
-    $("budget-spent").textContent = b.spent_text || "$0.00";
-    $("budget-badge").textContent = `${b.remaining_text || usd(b.limit_cents)} left`;
-    const pct = b.limit_cents > 0 ? Math.min(100, Math.round((b.spent_cents / b.limit_cents) * 100)) : 0;
+    setTextIfChanged($("budget-limit"), limitText);
+    setTextIfChanged($("budget-spent"), spentText);
+    setTextIfChanged($("budget-badge"), `${b.remaining_text || usd(b.limit_cents)} left`);
+    const pct = b.limit_cents > 0 ? Math.min(100, Math.round(((b.spent_cents || 0) / b.limit_cents) * 100)) : 0;
     $("budget-fill").style.width = `${pct}%`;
+    const meter = $("budget-meter") || document.querySelector(".meter-track");
+    if (meter) {
+      meter.setAttribute("aria-valuenow", String(pct));
+      meter.setAttribute("aria-valuetext", `${spentText} of ${limitText} spent (${pct}%)`);
+    }
     $("toggle-promo").checked = !!b.apply_promo;
     $("toggle-loyalty").checked = !!b.apply_loyalty;
 
@@ -240,11 +318,42 @@
     renderOrders(next.orders, next.webhooks);
   }
 
+  const tabs = [...document.querySelectorAll(".tab")];
+  const tabPanels = [...document.querySelectorAll(".tab-panel")];
+
   function activateTab(name) {
-    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("is-active", b.dataset.tab === name));
-    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("is-active", p.id === `tab-${name}`));
+    tabs.forEach((b) => {
+      const active = b.dataset.tab === name;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-selected", String(active));
+      b.tabIndex = active ? 0 : -1;
+    });
+    tabPanels.forEach((p) => {
+      const active = p.id === `tab-${name}`;
+      p.classList.toggle("is-active", active);
+      p.hidden = !active;
+    });
   }
-  document.querySelectorAll(".tab").forEach((btn) => btn.addEventListener("click", () => activateTab(btn.dataset.tab)));
+
+  tabs.forEach((btn, currentIndex) => {
+    btn.addEventListener("click", () => activateTab(btn.dataset.tab));
+    btn.addEventListener("keydown", (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const nextIndex = event.key === "ArrowRight"
+        ? (currentIndex + 1) % tabs.length
+        : event.key === "ArrowLeft"
+          ? (currentIndex - 1 + tabs.length) % tabs.length
+          : event.key === "Home"
+            ? 0
+            : event.key === "End"
+              ? tabs.length - 1
+              : -1;
+      if (nextIndex < 0) return;
+      event.preventDefault();
+      tabs[nextIndex].focus();
+      activateTab(tabs[nextIndex].dataset.tab);
+    });
+  });
 
   async function sendChat(text) {
     appendChat("user", text);
@@ -299,15 +408,18 @@
   $("btn-discover").addEventListener("click", async () => {
     const next = await api("/api/discover", { method: "POST" });
     renderState(next);
+    const count = (next.merchants || []).filter((m) => m.discovered).length;
+    announceStatus(`Discovered ${count} UCP ${count === 1 ? "merchant" : "merchants"}.`);
   });
   $("btn-reset").addEventListener("click", async () => {
     const next = await api("/api/reset", { method: "POST" });
     $("timeline").innerHTML = "";
     renderState(next);
+    announceStatus("Session reset.");
   });
 
   async function bootWasm() {
-    $("conn-label").textContent = "Loading Go WASM…";
+    setConnectionStatus("Loading Go WASM…");
     if (typeof Go === "undefined") {
       throw new Error("wasm_exec.js not loaded");
     }
@@ -330,7 +442,7 @@
     go.run(result.instance);
     await ready;
     $("conn-dot").classList.add("is-live");
-    $("conn-label").textContent = "In-Browser Go WASM";
+    setConnectionStatus("In-Browser Go WASM");
     window.ucpWasmBridge.onEvent((raw) => {
       try {
         appendEvent(JSON.parse(raw));
@@ -344,7 +456,7 @@
 
   if (isWasmMode) {
     bootWasm().catch((err) => {
-      $("conn-label").textContent = "WASM failed: " + err.message;
+      setConnectionStatus("WASM failed: " + err.message, { isError: true });
     });
   } else {
     api("/api/state")
@@ -353,7 +465,7 @@
         connectSSE();
       })
       .catch((err) => {
-        $("conn-label").textContent = "Backend unreachable: " + err.message;
+        setConnectionStatus("Backend unreachable: " + err.message, { isError: true });
       });
   }
 })();

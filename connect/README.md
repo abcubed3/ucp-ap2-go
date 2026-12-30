@@ -132,9 +132,26 @@ func wireSplitGateway(catalogSvc transport.CatalogService, checkoutSvc transport
 
 ---
 
+## Structured Logging (`log/slog`)
+
+All three client packages (`ucp.abcubed3.dev/connect/a2agrpc`, `ucp.abcubed3.dev/connect/ucprpc`, and `ucp.abcubed3.dev/connect/backend`) export `WithLogger(*slog.Logger)` and `WithDebugLogging(bool)` client options. Each option attaches a `telemetry.SlogHook` and composes automatically with `WithTelemetryHook` via `telemetry.NewMultiHook`:
+
+```go
+client, err := ucprpc.NewClient(
+	"https://merchant.example",
+	ucprpc.WithLogger(slog.Default()),
+	// ucprpc.WithDebugLogging(true),
+)
+```
+
+Pass `a2agrpc.WithLogger` / `a2agrpc.WithDebugLogging` on `a2agrpc.NewClient*` and `backend.WithLogger` / `backend.WithDebugLogging` inside `backend.HandlersConfig.ClientOptions` (or `backend.NewEnvelopeHandler`) for the same structured diagnostics.
+
+---
+
 ## Links
 
 - [Repository](https://github.com/abcubed3/ucp-ap2-go)
+- [Runnable Connect CLI Quickstart (`examples/ucp-connect-quickstart`)](https://github.com/abcubed3/ucp-ap2-go/blob/main/examples/ucp-connect-quickstart/main.go) — run locally with `(cd examples && GOWORK=off go run ./ucp-connect-quickstart)`
 - [End-to-End Integration Tests](https://github.com/abcubed3/ucp-ap2-go/blob/main/examples/e2e_connect_test.go)
 - [Changelog](https://github.com/abcubed3/ucp-ap2-go/blob/main/CHANGELOG.md)
 - [Security Policy](https://github.com/abcubed3/ucp-ap2-go/blob/main/SECURITY.md)
