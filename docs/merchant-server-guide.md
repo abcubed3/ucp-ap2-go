@@ -38,7 +38,12 @@ Both the REST and MCP servers read `handlers` and expose **only** the routes and
 Use `transport.BuildMerchantProfile` to generate and validate a discovery profile that matches `handlers`:
 
 ```go
-jwk, err := vdc.JWKFromPublicKey(kmsSigner.Public())
+cachedMerchantSigner, err := vdc.NewCachedPublicKeySigner(kmsSigner)
+if err != nil {
+	return err
+}
+
+jwk, err := vdc.JWKFromPublicKey(cachedMerchantSigner.Public())
 if err != nil {
 	return err
 }
@@ -79,7 +84,7 @@ If your checkout supports AP2 mandates, wrap your `CheckoutService` with `ap2bri
 
 ```go
 wrappedCheckout, err := ap2bridge.WrapCheckoutService(myCheckoutSvc, ap2bridge.CheckoutMiddlewareConfig{
-	MerchantSigner:       kmsSigner, // P-256 or Ed25519 crypto.Signer
+	MerchantSigner:       cachedMerchantSigner, // cached P-256 or Ed25519 crypto.Signer
 	MerchantKeyID:        "merch-k1",
 	ExpectedMerchantID:   "https://merchant.example",
 	ExpectedAudience:     "https://merchant.example",
@@ -93,7 +98,7 @@ wrappedCheckout, err := ap2bridge.WrapCheckoutService(myCheckoutSvc, ap2bridge.C
 		if err := json.Unmarshal(rawCompleted, &chk); err != nil {
 			return "", "", err
 		}
-		chkRcpt, err := receipt.SignCheckoutReceipt(kmsSigner, receipt.CheckoutReceipt{
+		chkRcpt, err := receipt.SignCheckoutReceipt(cachedMerchantSigner, receipt.CheckoutReceipt{
 			Status:    receipt.StatusSuccess,
 			ISS:       "https://merchant.example",
 			IAT:       time.Now().Unix(),
@@ -131,8 +136,11 @@ handlers := transport.Handlers{
 wrapper := transport.NewServiceWrapperFromHandlers(
 	handlers,
 	transport.WithMerchantProfile(prof),
+	transport.WithMerchantURL("https://merchant.example"), // must match ExpectedMerchantID above
 	transport.WithCheckoutSessionStore(sessionStore),
 	transport.WithTelemetryHook(ucpHook),
+	transport.WithLogger(slog.Default()), // composes with WithTelemetryHook via telemetry.NewMultiHook
+	// transport.WithDebugLogging(true),  // optional verbose slog lifecycle metadata
 	// Local http://127.0.0.1 / http://localhost development only:
 	// transport.WithAllowInsecureLoopback(true),
 )
@@ -161,6 +169,9 @@ mux.Handle("/ucp/", restHandler)
 mux.Handle("/mcp", mcpHandler)
 ```
 
+> [!NOTE]
+> For single-merchant servers, pass `transport.WithMerchantURL("https://merchant.example")` with the same value as `ap2bridge.CheckoutMiddlewareConfig.ExpectedMerchantID` so `EnvelopeEngine` and `ap2bridge` share `CheckoutSessionStore` keys (omitting `WithMerchantURL` keys `EnvelopeEngine` with an empty `MerchantID`). Multi-tenant servers using `transport.WithMerchantProfileResolver` instead of a static `WithMerchantURL` return each tenant's `merchantID` dynamically from the resolver.
+
 ---
 
 ## Step 5: Sign HTTP responses with RFC 9421 (optional)
@@ -185,9 +196,44 @@ mux.Handle("/ucp/", signRespMW(restHandler))
 
 ---
 
+## Wire validation & staged rollout
+
+By default, `transport.NewServiceWrapperFromHandlers` and `transport.NewEnvelopeEngine` enforce `transport.WireValidationStrict` against `spec.DefaultRegistry()`:
+
+* Invalid inbound requests fail with `transport.ErrInvalidRequest` (**HTTP 400** on REST, `CodeInvalidParams` on MCP).
+* Invalid outbound responses fail with `transport.ErrInvalidResponse` (**HTTP 500** on REST, `CodeInternalError` on MCP).
+
+When migrating an existing store onto UCP schemas, roll out enforcement incrementally with `transport.WithWireValidationMode`:
+
+1. **`transport.WireValidationWarnOnly`** — validates both directions without rejecting traffic, emitting `telemetry.WireValidationWarningEvent` (logged at `WARN` via `transport.WithLogger`, counted under `ucp.wire_validation.warnings` with a span event via `ucpotel.NewHook`) and calling any callback registered with `transport.WithWireValidationWarningHandler`.
+2. **`transport.WireValidationRequestOnly`** — enforces inbound request validation (`400`) while allowing outbound responses through.
+3. **`transport.WireValidationStrict`** *(default)* — enforces both inbound request and outbound response validation.
+
+Pass `transport.WithWireValidationMode(transport.WireValidationDisabled)` or `transport.WithSpecRegistry(nil)` to disable wire schema validation entirely.
+
+```go
+wrapper := transport.NewServiceWrapperFromHandlers(
+	handlers,
+	transport.WithMerchantProfile(prof),
+	transport.WithTelemetryHook(ucpHook),
+	transport.WithWireValidationMode(transport.WireValidationWarnOnly),
+	transport.WithWireValidationWarningHandler(func(ctx context.Context, ev telemetry.WireValidationWarningEvent) {
+		slog.WarnContext(ctx, "ucp wire validation warning",
+			"transport", ev.Transport,
+			"operation", ev.Operation,
+			"direction", ev.Direction,
+			"spec_version", ev.SpecVersion,
+			"err", ev.Err,
+		)
+	}),
+)
+```
+
+---
+
 ## Helpful tips
 
-* **Buyer-recoverable errors & 3DS Embedded Actions:** Return `transport.NewRecoverableError(&schema.RecoverableError{...})` for issues a buyer can fix (such as an invalid discount code, `continue_url` step, or `dev.ucp.common.payment.authentication` 3DS Embedded Action challenge). Error messages are scrubbed automatically to avoid leaking PII, and checkouts in `complete_in_progress` freeze mutating `UpdateCheckout`/`CompleteCheckout` turns (`409`) until reconciled via `ucp/transport/embedded`.
+* **Buyer-recoverable errors & 3DS Embedded Actions:** Return `transport.NewRecoverableError(&schema.RecoverableError{...})` for issues a buyer can fix (such as an invalid discount code, `continue_url` step, or `dev.ucp.common.payment.authentication` 3DS Embedded Action challenge). Error messages are scrubbed automatically to avoid leaking PII, and checkouts in `complete_in_progress` freeze mutating `UpdateCheckout`/`CompleteCheckout` turns (`409`) until reconciled via `ucp/transport/embedded`. On the host platform side, use `embedded.HostRouter` (`embedded.NewHostRouter`, see `ExampleNewHostRouter`) to validate origins and route inbound `postMessage` frames from embedded checkout iframes.
 * **AP2 error codes & receipts:** `ap2bridge` emits the 7 normative UCP AP2 error codes (`mandate_required`, `agent_missing_key`, `mandate_invalid_signature`, `mandate_expired`, `mandate_scope_mismatch`, `merchant_authorization_invalid`, `merchant_authorization_missing`) and accepts both nested `ap2.checkout_mandate` + `payment_data.credential.token` and top-level AP2 mandate fields.
 * **Order webhooks:** Send `order.created` / `order.updated` webhooks via `ucp/webhooks` asynchronously *after* `CompleteCheckout` succeeds so a slow webhook receiver never fails a completed checkout. Webhook signing requires an ECDSA P-256 key.
 * **Leaner MCP responses:** `mcp.WithOmitDuplicateTextContent(true)` returns structured JSON without repeating the full JSON string in text content, cutting LLM token overhead.

@@ -10,14 +10,14 @@ When running **multiple replicas** behind a load balancer—or when state must s
 
 | Store | Package | Key Scope | What it shares across replicas | Typical Serialized Size |
 | --- | --- | --- | --- | --- |
-| `CheckoutSessionStore` | `ucp/transport` | `(MerchantID, CheckoutID)` | `*negotiate.NegotiatedSession` (`Capabilities`, `CapabilityMap`, `ActiveCapabilities`, `ActiveExtensions`), `AP2Locked`, `CompleteInProgress`, `CheckoutHash`, `TotalAmount`, `Currency`, `LineItemSKUs`, and `ExpiresAt`. | **~1–2 KB** per active checkout |
+| `CheckoutSessionStore` | `ucp/transport` | `(MerchantID, CheckoutID)` | `*negotiate.NegotiatedSession` (`Capabilities`, `CapabilityMap`, `ActiveCapabilities`, `ActiveExtensions`), `AP2Locked`, `Status`, `CompleteInProgress`, `CheckoutHash`, `TotalAmount`, `AuthorizedAmount`, `PaymentMode`, `PaymentTerms`, `Currency`, `LineItemSKUs`, and `ExpiresAt`. | **~1–2 KB** per active checkout |
 | `IdempotencyStore` | `ucp/transport` | `(MerchantID, AgentScope, Operation, ResourceID, Key)` | In-flight request leases (with fencing `Token`), JCS request hash, and cached responses. | ~0.5–4 KB (depends on cached response body) |
-| `RedemptionStore` | `ucp/ap2bridge` | `(tenantID, JTI \| digest \| openMandateKey)` | Two-phase closed-mandate replay protection and cumulative Autonomous Open Mandate spend ledgers. | ~128–256 bytes per entry |
+| `RedemptionStore` | `ucp/ap2bridge` | `(tenantID, JTI \| reference \| openMandateKey)` | Two-phase closed-mandate replay protection and cumulative Autonomous Open Mandate spend ledgers. | ~128–256 bytes per entry |
 | `DeduplicationStore` | `ucp/webhooks` | `(event.MerchantID, eventID)` | Webhook event processing leases (with internal token fencing) and processed-event markers. | ~64–128 bytes per event |
 | `SessionStore` | `ucp/transport/mcp` | `sessionID` (bound to `Owner`) | `Mcp-Session-Id` ownership, protocol version, and sliding idle timeouts across pods. | ~128–256 bytes per session |
-| `TaskStore` | `ucp/transport/a2a` | `taskID` (bound to `Owner`) | A2A v1.0 task records, status, operation metadata, owner isolation, and task TTLs across pods. | ~0.5–4 KB per task |
+| `TaskStore` | `ucp/transport/a2a` | `taskID` (bound to `Owner`) | `a2a.TaskRecord` (`Task`, `Owner`, `Operation`, `ResourceID`, `UpdatedAt`, `ExpiresAt`) for A2A `tasks/get` lookups across pods. | ~0.5–4 KB (depends on task artifacts/status) |
 
-> **Capacity planning note for `CheckoutSessionStore`:** Each `CheckoutSessionRecord` embeds `*negotiate.NegotiatedSession` (containing `Capabilities`, `CapabilityMap`, `ActiveCapabilities`, and `ActiveExtensions` alongside checkout digest, total, currency, `CompleteInProgress`, and line-item SKUs). Budget **~1–2 KB** per active checkout record (plus backend key/index overhead) rather than a minimal hash-only entry.
+> **Capacity planning note for `CheckoutSessionStore`:** Each `CheckoutSessionRecord` embeds `*negotiate.NegotiatedSession` (containing `Capabilities`, `CapabilityMap`, `ActiveCapabilities`, and `ActiveExtensions` alongside `Status`, `CompleteInProgress`, `CheckoutHash`, `TotalAmount`, `AuthorizedAmount`, `PaymentMode`, `PaymentTerms`, `Currency`, and `LineItemSKUs`). Budget **~1–2 KB** per active checkout record (plus backend key/index overhead) rather than a minimal hash-only entry.
 >
 > **AP2 role storage SPIs (`ap2/agent`, `ap2/provider`, `ap2/processor`):** See the dedicated [AP2 role stores](#ap2-role-stores-ap2agent-ap2provider-ap2processor) section below for full sentinel-error tables, behavioral guarantees, multi-tenant scoping guidance, and the reusable `ap2/ap2check` contract suites.
 
@@ -36,7 +36,7 @@ Every custom backend must return (or wrap with `%w`) the exact sentinel errors b
 | `transport.IdempotencyStore` | `transport.ErrIdempotencyMismatch` (wraps `transport.ErrConflict`) | `409` | `Acquire` sees the same 5-tuple key with a different canonical JCS request hash (in-flight or completed). |
 | `transport.IdempotencyStore` | `transport.ErrConflict` | `409` | Concurrent in-flight `Acquire` with matching hash, or `Complete` called with a stale/unknown/already-completed `lease.Token`. |
 | `transport.IdempotencyStore` | `transport.ErrCapacityExceeded` | `503` | Bounded store is full of active in-flight leases and cannot evict a completed or expired entry. |
-| `ap2bridge.RedemptionStore` | `ap2bridge.ErrReplayDetected` | `409` | `Reserve` encounters a duplicate `ClosedCheckoutJTI`, `ClosedPaymentJTI`, `CheckoutMandateHash`, or `PaymentMandateHash` (in-flight or committed) within the same `tenantID`, or a `nil` summary. |
+| `ap2bridge.RedemptionStore` | `ap2bridge.ErrReplayDetected` | `409` | `Reserve` encounters a duplicate `ClosedCheckoutJTI`, `ClosedPaymentJTI`, `ClosedCheckoutReference`, or `ClosedPaymentReference` (in-flight or committed) within the same `tenantID`, or a `nil` summary. |
 | `ap2bridge.RedemptionStore` | `ap2bridge.ErrCumulativeBudgetExceeded` | `422` | `Reserve` would cause committed + pending Autonomous spend for `(tenantID, openMandateKey)` to exceed `OpenPaymentMaxAmount`, or currencies mismatch. |
 | `ap2bridge.RedemptionStore` | `ap2bridge.ErrLeaseExpired` | `409` | `Commit` called after the reservation's `leaseTTL` expired or after `Release`. |
 | `ap2bridge.RedemptionStore` | `ap2bridge.ErrCapacityExceeded` | `503` | Bounded table is full of unexpired replay-protection or budget entries (fail closed; never evict unexpired records). |
@@ -66,7 +66,7 @@ Every custom backend must return (or wrap with `%w`) the exact sentinel errors b
 * **Capacity:** Bounded stores may evict completed or expired entries, but if full of active in-flight leases must fail with `transport.ErrCapacityExceeded`.
 
 ### 3. `ap2bridge.RedemptionStore`
-* **Key scoping:** Namespace all JTI (`ClosedCheckoutJTI`, `ClosedPaymentJTI`), digest (`CheckoutMandateHash`, `PaymentMandateHash`), and Open Mandate budget ledger entries by `tenantID`.
+* **Key scoping:** Namespace all JTI (`ClosedCheckoutJTI`, `ClosedPaymentJTI`), reference (`ClosedCheckoutReference`, `ClosedPaymentReference`), and Open Mandate budget ledger entries by `tenantID`.
 * **Two-phase `Reserve` → `Commit` / `Release`:** `Reserve` atomically checks replay tables, cumulative budget (committed + active pending reservations), and table capacity before mutating state. `Commit` promotes entries to mandate retention expiry (mandate `exp` + clock skew, or default TTL) and rejects expired or released leases with `ap2bridge.ErrLeaseExpired`. `Release` rolls back uncommitted JTI/digest entries and pending spend, is idempotent, and is a no-op after `Commit`.
 * **Fail-closed capacity:** Never evict unexpired replay-protection or budget entries; return `ap2bridge.ErrCapacityExceeded` when full.
 
@@ -81,8 +81,9 @@ Every custom backend must return (or wrap with `%w`) the exact sentinel errors b
 * **Sliding idle timeout:** `ValidateAndTouch` checks expiry first (returning `transport.ErrNotFound` for missing or expired sessions) and extends `ExpiresAt` to `now + ttl` on success. Configuring `mcp.SessionStore` (or using the MCP proxy) runs the underlying MCP SDK in stateless mode so requests can hit any pod.
 
 ### 6. `a2a.TaskStore`
-* **Key scoping & owner isolation:** Key by `rec.Task.ID` bound to `rec.Owner`. Reject empty `rec.Task.ID` with `transport.ErrInvalidRequest`. Reject `Get` and overwriting `Put` calls from a different `owner` with `transport.ErrUnauthorized`, and return `a2a.ErrTaskNotFound` for missing or expired tasks.
-* **Priority eviction & TTL:** Bounded stores evict non-checkout tasks before active checkout tasks (`transport.OpCreateCheckout`, `OpUpdateCheckout`, `OpCompleteCheckout`). Durable external backends can enforce TTLs via database expiry policies and skip bounded eviction checks with `ucpcheck.WithSkipCapacityCheck()`.
+* **Key scoping & owner rules:** Key by `rec.Task.ID` bound to `rec.Owner`. Reject empty `rec.Task.ID` with `transport.ErrInvalidRequest`. When an existing task has a non-empty `rec.Owner`, both `Get` and overwriting `Put` must reject callers with a different `owner` using `transport.ErrUnauthorized`.
+* **TTL expiry & priority eviction:** Honor the `ttl` passed to `Put` (configured via `a2a.WithTaskTTL`, default `1h`) and return `a2a.ErrTaskNotFound` for missing or expired tasks. Bounded stores should evict non-checkout tasks before active checkout tasks; durable external backends can enforce TTLs via database expiry policies and skip bounded eviction checks with `ucpcheck.WithSkipCapacityCheck()`.
+* **Wiring & stateless fallback:** Wire shared backends with `a2a.WithTaskStore` (and optional `a2a.WithTaskTTL`). When `TaskStore` is `nil`, the A2A server operates statelessly and resolves checkout tasks deterministically via `get_checkout`.
 
 ---
 

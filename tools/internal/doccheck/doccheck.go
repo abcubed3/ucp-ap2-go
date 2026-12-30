@@ -83,6 +83,7 @@ func Run(root string) error {
 	}
 
 	failures = append(failures, checkPublicPackageDocs(root, sortedPaths, pkgs)...)
+	failures = append(failures, checkStateStoreDocs(root, pkgs)...)
 
 	if len(failures) > 0 {
 		var b strings.Builder
@@ -442,6 +443,61 @@ func checkPublicPackageDocs(root string, sortedPaths []string, pkgs map[string]*
 func containsExactImportPath(text, importPath string) bool {
 	re := regexp.MustCompile(`(?:^|[^A-Za-z0-9_/-])` + regexp.QuoteMeta(importPath) + `(?:$|[^A-Za-z0-9_/-])`)
 	return re.MatchString(text)
+}
+
+func containsExactIdentifier(text, ident string) bool {
+	re := regexp.MustCompile(`(?:^|[^A-Za-z0-9_])` + regexp.QuoteMeta(ident) + `(?:$|[^A-Za-z0-9_])`)
+	return re.MatchString(text)
+}
+
+func checkStateStoreDocs(root string, pkgs map[string]*pkgInfo) []string {
+	stateStoresPath := filepath.Join(root, "docs", "state-stores.md")
+	data, err := os.ReadFile(stateStoresPath) //nolint:gosec // repo-relative path
+	if err != nil {
+		return []string{fmt.Sprintf("read docs/state-stores.md: %v", err)}
+	}
+	docText := string(data)
+
+	var failures []string
+
+	suitePkgs := []string{
+		repoctx.UCPModule + "/ucpcheck",
+		repoctx.AP2Module + "/ap2check",
+	}
+	for _, pkgPath := range suitePkgs {
+		info, ok := pkgs[pkgPath]
+		if !ok {
+			failures = append(failures, fmt.Sprintf("state-stores doc check: package %s not indexed", pkgPath))
+			continue
+		}
+		var suites []string
+		for sym := range info.symbols {
+			if strings.Contains(sym, ".") {
+				continue
+			}
+			if strings.HasPrefix(sym, "Run") && strings.HasSuffix(sym, "StoreSuite") {
+				suites = append(suites, sym)
+			}
+		}
+		sort.Strings(suites)
+		if len(suites) == 0 {
+			failures = append(failures, fmt.Sprintf("state-stores doc check: no exported Run*StoreSuite symbols found in %s", pkgPath))
+			continue
+		}
+		for _, suite := range suites {
+			if !containsExactIdentifier(docText, suite) {
+				failures = append(failures, fmt.Sprintf("docs/state-stores.md does not document exported contract suite %s (%s)", suite, pkgPath))
+			}
+		}
+	}
+
+	for _, removed := range []string{"CheckoutMandateHash", "PaymentMandateHash"} {
+		if containsExactIdentifier(docText, removed) {
+			failures = append(failures, fmt.Sprintf("docs/state-stores.md references removed identifier %q (use ClosedCheckoutReference / ClosedPaymentReference)", removed))
+		}
+	}
+
+	return failures
 }
 
 func findAgentsModuleLine(agentsText, mod string) string {

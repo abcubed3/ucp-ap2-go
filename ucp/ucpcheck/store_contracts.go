@@ -167,6 +167,34 @@ func (c *suiteClock) WaitPast(syntheticAdvance, realTTL time.Duration) {
 	c.synthetic.Advance(syntheticAdvance)
 }
 
+func checkoutSessionCRUDFixture(now time.Time) transport.CheckoutSessionRecord {
+	return transport.CheckoutSessionRecord{
+		Session: &negotiate.NegotiatedSession{
+			Version:            schema.SpecVersion,
+			Capabilities:       map[string][]discovery.CapabilityEntry{schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}}},
+			CapabilityMap:      map[string]discovery.CapabilityEntry{schema.CapabilityCheckoutID: {Version: schema.SpecVersion}},
+			ActiveCapabilities: []string{schema.CapabilityCheckoutID},
+			ActiveExtensions:   []string{schema.AP2MandateExtensionID},
+			AP2Locked:          true,
+			SessionID:          "chk_1",
+		},
+		AP2Locked:          true,
+		Status:             "ready_for_complete",
+		CompleteInProgress: true,
+		CheckoutHash:       "digest_abc",
+		TotalAmount:        4200,
+		AuthorizedAmount:   1500,
+		PaymentMode:        "deposit",
+		PaymentTerms: &schema.PaymentTerms{
+			Mode:    "deposit",
+			Deposit: &schema.Money{Amount: 1500, Currency: "USD"},
+		},
+		Currency:     "USD",
+		LineItemSKUs: []string{"sku_1", "sku_2"},
+		ExpiresAt:    now.Add(2 * time.Minute),
+	}
+}
+
 // RunCheckoutSessionStoreSuite verifies that a [transport.CheckoutSessionStore]
 // implementation satisfies UCP session lock monotonicity, tenant scoping,
 // deterministic TTL expiration, priority eviction and capacity enforcement
@@ -196,23 +224,7 @@ func RunCheckoutSessionStoreSuite(t *testing.T, factory CheckoutSessionStoreFact
 			t.Fatalf("Delete(missing) err = %v, want nil", err)
 		}
 
-		rec := transport.CheckoutSessionRecord{
-			Session: &negotiate.NegotiatedSession{
-				Version:            schema.SpecVersion,
-				Capabilities:       map[string][]discovery.CapabilityEntry{schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}}},
-				CapabilityMap:      map[string]discovery.CapabilityEntry{schema.CapabilityCheckoutID: {Version: schema.SpecVersion}},
-				ActiveCapabilities: []string{schema.CapabilityCheckoutID},
-				ActiveExtensions:   []string{schema.AP2MandateExtensionID},
-				AP2Locked:          true,
-				SessionID:          "chk_1",
-			},
-			AP2Locked:    true,
-			CheckoutHash: "digest_abc",
-			TotalAmount:  4200,
-			Currency:     "USD",
-			LineItemSKUs: []string{"sku_1", "sku_2"},
-			ExpiresAt:    clk.Now().Add(2 * time.Minute),
-		}
+		rec := checkoutSessionCRUDFixture(clk.Now().Truncate(time.Millisecond))
 		if err := store.UpsertAndLock(ctx, key, rec); err != nil {
 			t.Fatalf("UpsertAndLock(rec): %v", err)
 		}
@@ -220,8 +232,24 @@ func RunCheckoutSessionStoreSuite(t *testing.T, factory CheckoutSessionStoreFact
 		if err != nil || !found {
 			t.Fatalf("Get(chk_1) = (found=%v, err=%v), want (true, nil)", found, err)
 		}
-		if !got.AP2Locked || got.CheckoutHash != "digest_abc" || got.TotalAmount != 4200 || got.Currency != "USD" || !slices.Equal(got.LineItemSKUs, []string{"sku_1", "sku_2"}) {
-			t.Fatalf("Get(chk_1) record mismatch: %+v", got)
+		if !got.AP2Locked ||
+			got.Status != rec.Status ||
+			got.CompleteInProgress != rec.CompleteInProgress ||
+			got.CheckoutHash != rec.CheckoutHash ||
+			got.TotalAmount != rec.TotalAmount ||
+			got.AuthorizedAmount != rec.AuthorizedAmount ||
+			got.PaymentMode != rec.PaymentMode ||
+			got.Currency != rec.Currency ||
+			!slices.Equal(got.LineItemSKUs, rec.LineItemSKUs) ||
+			!got.ExpiresAt.Equal(rec.ExpiresAt) {
+			t.Fatalf("Get(chk_1) record mismatch: got %+v, want %+v", got, rec)
+		}
+		if got.PaymentTerms == nil ||
+			got.PaymentTerms.Mode != rec.PaymentTerms.Mode ||
+			got.PaymentTerms.Deposit == nil ||
+			got.PaymentTerms.Deposit.Amount != rec.PaymentTerms.Deposit.Amount ||
+			got.PaymentTerms.Deposit.Currency != rec.PaymentTerms.Deposit.Currency {
+			t.Fatalf("Get(chk_1) payment terms mismatch: got %+v, want %+v", got.PaymentTerms, rec.PaymentTerms)
 		}
 		if got.Session == nil || got.Session.Version != schema.SpecVersion || !got.Session.AP2Locked {
 			t.Fatalf("Get(chk_1) session mismatch: %+v", got.Session)

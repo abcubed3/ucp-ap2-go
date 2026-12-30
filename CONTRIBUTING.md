@@ -88,13 +88,17 @@ This command reads the Go version from `go.work` and active release version from
 
 ## Fuzz Testing
 
-Go fuzzing requires targeting a **single package** per invocation (`go test -run=^$ -fuzz=...` fails if given `./...` across multiple packages). Run the four fuzz targets individually:
+Go fuzzing requires targeting a **single package** per invocation (`go test -run=^$ -fuzz=...` fails if given `./...` across multiple packages). Use `./scripts/run-fuzz.sh` to automatically discover and run every `Fuzz*` target across all workspace modules:
 
 ```sh
-(cd ap2 && GOWORK=off go test -run=^$ -fuzz=^FuzzCanonicalize$ -fuzztime=15s ./jcs)
-(cd ap2 && GOWORK=off go test -run=^$ -fuzz=^FuzzParseVDC$ -fuzztime=15s ./vdc)
-(cd ap2 && GOWORK=off go test -run=^$ -fuzz=^FuzzVerifyChain$ -fuzztime=15s ./verify)
-(cd ucp && GOWORK=off go test -run=^$ -fuzz=^FuzzVerifyHTTPSignature$ -fuzztime=15s ./signing)
+# Run all discovered fuzz targets with the default 15s per-target budget
+./scripts/run-fuzz.sh
+
+# Override the per-target duration for quicker local runs
+FUZZTIME=5s ./scripts/run-fuzz.sh
+
+# Run a single package fuzz target directly during local debugging
+(cd ucp && go test -run=^$ -fuzz=^FuzzVerifyHTTPResponseSignature$ -fuzztime=15s ./signing)
 ```
 
 ---

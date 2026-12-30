@@ -6,27 +6,27 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	ucpotel "ucp.abcubed3.dev/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	ucpotel "ucp.abcubed3.dev/otel"
 	"ucp.abcubed3.dev/schema"
 	"ucp.abcubed3.dev/transport"
 	"ucp.abcubed3.dev/transport/proxy"
 	"ucp.abcubed3.dev/transport/rest"
 )
 
-type plan15RoundTripFunc func(*http.Request) (*http.Response, error)
+type requestIDRoundTripFunc func(*http.Request) (*http.Response, error)
 
-func (f plan15RoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func (f requestIDRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-type plan15CatalogSearchSvc struct {
+type requestIDCatalogSearchSvc struct {
 	gotReqID string
 }
 
-func (s *plan15CatalogSearchSvc) SearchCatalog(ctx context.Context, _ *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error) {
+func (s *requestIDCatalogSearchSvc) SearchCatalog(ctx context.Context, _ *schema.CatalogSearchRequest) (*schema.CatalogSearchResponse, error) {
 	s.gotReqID = transport.RequestIDFromContext(ctx)
 	return &schema.CatalogSearchResponse{
 		Items: []schema.CatalogItem{{ID: "sku_1", Title: "Sneaker", Price: schema.Money{Amount: 5000, Currency: "USD"}}},
@@ -49,7 +49,7 @@ func TestRequestIDEndToEndClientProxyServerTelemetry(t *testing.T) {
 		ucpotel.WithMeterProvider(mp),
 	)
 
-	svc := &plan15CatalogSearchSvc{}
+	svc := &requestIDCatalogSearchSvc{}
 	serverHandler := rest.NewHandlerFromHandlers(
 		transport.Handlers{CatalogSearch: svc},
 		rest.WithWrapperOptions(
@@ -60,7 +60,7 @@ func TestRequestIDEndToEndClientProxyServerTelemetry(t *testing.T) {
 
 	proxyHandler, err := proxy.NewRESTProxyHandler(
 		"https://backend.example",
-		proxy.WithRoundTripper(plan15RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		proxy.WithRoundTripper(requestIDRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 			rec := httptest.NewRecorder()
 			serverHandler.ServeHTTP(rec, r)
 			return rec.Result(), nil
@@ -81,7 +81,7 @@ func TestRequestIDEndToEndClientProxyServerTelemetry(t *testing.T) {
 		rest.WithAllowPrivateNetworks(true),
 		rest.WithTelemetryHook(otelHook),
 		rest.WithHTTPClient(&http.Client{
-			Transport: plan15RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			Transport: requestIDRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				rec := httptest.NewRecorder()
 				proxyHandler.ServeHTTP(rec, r)
 				resp := rec.Result()

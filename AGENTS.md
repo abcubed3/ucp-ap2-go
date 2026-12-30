@@ -71,7 +71,7 @@ The repository uses a single **Go `1.27+`** `go.work` workspace at the repo root
   - **AP2 Mandates, `merchant_authorization`, & Receipts (JWS / SD-JWT)**: **ECDSA P-256 (`ES256`)** or **Ed25519 (`EdDSA`)**. Wrap signers with `vdc.NewCachedPublicKeySigner` to avoid per-signature KMS `GetPublicKey` RPCs.
 - **Fail-closed JOSE & Verification**: Reject `alg: "none"`, unsupported `crit`, duplicate JSON keys, missing `kb+jwt`, non-`sig` JWK `use`, ambiguous empty `kid`, and missing checkout binding (`verify.ErrMissingCheckoutBinding` unless `AllowMissingCheckoutPayload` is explicitly set).
 - **SSRF & URL Hygiene**: Outbound URLs require `https://`, reject `userinfo` and redirects (`http.ErrUseLastResponse`), and enforce `SSRFDialControl` (blocking loopback, RFC 1918, link-local, ULA, CGNAT, NAT64, Teredo, 6to4) even when callers pass a custom `*http.Client`.
-  - `WithAllowPrivateNetworks(true)` is **test-harness only** (`ucpcheck`).
+  - `WithAllowPrivateNetworks(true)` is **test-harness only** (`ucpcheck`) for caller-influenced URLs (`UCP-Agent` discovery, webhooks, and general `ucp/discovery` fetchers); `proxy.WithAllowPrivateNetworks(true)` is allowed in production for operator-configured static private upstreams while `UCP-Agent` discovery stays fail-closed under `SSRFDialControl` (see `SECURITY.md`).
   - `WithAllowInsecureLoopback(true)` is **local dev / trusted loopback sidecar only**.
 - **PII & Money**:
   - `schema.RecoverableError.Error()` must never include buyer PII; sanitize messages via `transport.SanitizeMessage` / `SanitizeRecoverableError` (strips emails, phones, URL `userinfo`, Luhn-validated PANs).
@@ -114,10 +114,14 @@ done
 
 ### Fuzz Testing (must target ONE package per invocation)
 ```sh
-(cd ap2 && GOWORK=off go test -run=^$ -fuzz=^FuzzCanonicalize$ -fuzztime=15s ./jcs)
-(cd ap2 && GOWORK=off go test -run=^$ -fuzz=^FuzzParseVDC$ -fuzztime=15s ./vdc)
-(cd ap2 && GOWORK=off go test -run=^$ -fuzz=^FuzzVerifyChain$ -fuzztime=15s ./verify)
-(cd ucp && GOWORK=off go test -run=^$ -fuzz=^FuzzVerifyHTTPSignature$ -fuzztime=15s ./signing)
+# Discover and run every Fuzz* target across all workspace modules (default FUZZTIME=15s)
+./scripts/run-fuzz.sh
+
+# Override per-target duration for quick local checks
+FUZZTIME=5s ./scripts/run-fuzz.sh
+
+# Run a single package fuzz target directly during local debugging
+(cd ucp && go test -run=^$ -fuzz=^FuzzVerifyHTTPResponseSignature$ -fuzztime=15s ./signing)
 ```
 
 ### Benchmarks (`ap2`)

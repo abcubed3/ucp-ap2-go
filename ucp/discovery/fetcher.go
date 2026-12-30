@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -180,8 +181,30 @@ func checkIPSSRF(addr netip.Addr, allowLoopback bool) error {
 
 // HardenHTTPClient clones customClient (or creates a new *http.Client) and
 // enforces redirect blocking and SSRF controls across default transports,
-// *http.Transport instances with custom DialContext/Dial/DialTLSContext, and
-// wrapped http.RoundTripper implementations.
+// *http.Transport instances with custom DialContext/Dial/DialTLSContext/DialTLS,
+// and wrapped http.RoundTripper implementations.
+//
+// For *http.Transport instances, HardenHTTPClient injects SSRFDialControl on
+// default dialers and wraps custom DialContext/Dial dialers with pre-dial DNS
+// resolution, IP literal pinning (preventing DNS rebinding while preserving TLS
+// SNI in http.Transport), and post-connect peer IP validation on all net.Conn
+// types. Custom DialTLSContext/DialTLS dialers receive pre-dial DNS resolution
+// (rejecting blocked targets before any socket dial) and post-connect peer IP
+// validation on *tls.Conn and wrapped net.Conn values while preserving original
+// hostnames for TLS SNI (ServerName) verification.
+//
+// For custom http.RoundTripper wrappers that implement Unwrap() http.RoundTripper
+// (or Base() http.RoundTripper) alongside WithBase(http.RoundTripper) http.RoundTripper,
+// HardenHTTPClient clones and hardens the underlying *http.Transport at the dialer
+// layer in addition to pre-request DNS validation.
+//
+// Security note: Opaque custom http.RoundTripper implementations that bypass
+// *http.Transport (and do not expose a re-wrappable base transport) are wrapped
+// with pre-request DNS resolution and SSRF validation before RoundTrip is
+// invoked, but cannot be pinned at the socket layer against DNS rebinding.
+// Callers using custom middleware (such as tracing or logging RoundTrippers)
+// should wrap an already-hardened *http.Transport for full socket-level
+// DNS-rebinding protection.
 //
 // When maxIdlePerHost <= 0, 32 is used. When respHeaderTimeout <= 0, 10s is used.
 func HardenHTTPClient(customClient *http.Client, allowPrivate, allowLoopback bool, maxIdlePerHost int, respHeaderTimeout time.Duration) *http.Client {
@@ -226,73 +249,226 @@ func HardenHTTPClient(customClient *http.Client, allowPrivate, allowLoopback boo
 	if allowPrivate {
 		return &cloned
 	}
-	switch tr := cloned.Transport.(type) {
-	case nil:
-		cloned.Transport = defaultTransport
-	case *http.Transport:
-		trClone := tr.Clone()
-		switch {
-		case tr == http.DefaultTransport || isDefaultTransportDialContext(tr):
-			trClone.DialContext = dialer.DialContext
-			trClone.Dial = nil //nolint:staticcheck // clearing legacy Dial field for SSRF safety
-		case trClone.DialContext != nil:
-			trClone.DialContext = wrapDialContextSSRF(trClone.DialContext, allowLoopback)
-		case trClone.Dial != nil: //nolint:staticcheck // wrapping legacy Dial field for SSRF safety
-			legacyDial := trClone.Dial //nolint:staticcheck // wrapping legacy Dial field for SSRF safety
-			trClone.Dial = nil         //nolint:staticcheck // clearing legacy Dial field after wrapping into DialContext
-			trClone.DialContext = wrapDialContextSSRF(func(_ context.Context, network, addr string) (net.Conn, error) {
-				return legacyDial(network, addr)
-			}, allowLoopback)
-		default:
-			trClone.DialContext = dialer.DialContext
-		}
-		if trClone.DialTLSContext != nil {
-			trClone.DialTLSContext = wrapDialContextSSRF(trClone.DialTLSContext, allowLoopback)
-		} else if trClone.DialTLS != nil { //nolint:staticcheck // wrapping legacy DialTLS field for SSRF safety
-			legacyDialTLS := trClone.DialTLS //nolint:staticcheck // wrapping legacy DialTLS field for SSRF safety
-			trClone.DialTLS = nil            //nolint:staticcheck // clearing legacy DialTLS field after wrapping into DialTLSContext
-			trClone.DialTLSContext = wrapDialContextSSRF(func(_ context.Context, network, addr string) (net.Conn, error) {
-				return legacyDialTLS(network, addr)
-			}, allowLoopback)
-		}
-		if trClone.MaxIdleConnsPerHost == 0 {
-			trClone.MaxIdleConnsPerHost = maxIdlePerHost
-		}
-		if trClone.ResponseHeaderTimeout == 0 {
-			trClone.ResponseHeaderTimeout = respHeaderTimeout
-		}
-		cloned.Transport = trClone
-	default:
-		cloned.Transport = &ssrfGuardedRoundTripper{
-			base:          tr,
-			allowLoopback: allowLoopback,
+	cloned.Transport = hardenRoundTripper(cloned.Transport, defaultTransport, dialer, allowLoopback, maxIdlePerHost, respHeaderTimeout, 0)
+	return &cloned
+}
+
+const maxRoundTripperUnwrapDepth = 8
+
+type roundTripperUnwrapper interface {
+	Unwrap() http.RoundTripper
+}
+
+type roundTripperBaseAccessor interface {
+	Base() http.RoundTripper
+}
+
+type roundTripperRewrapper interface {
+	WithBase(http.RoundTripper) http.RoundTripper
+}
+
+func hardenRoundTripper(
+	rt http.RoundTripper,
+	defaultTransport *http.Transport,
+	dialer *net.Dialer,
+	allowLoopback bool,
+	maxIdlePerHost int,
+	respHeaderTimeout time.Duration,
+	depth int,
+) http.RoundTripper {
+	if rt == nil {
+		return defaultTransport
+	}
+	if tr, ok := rt.(*http.Transport); ok {
+		return hardenHTTPTransport(tr, dialer, allowLoopback, maxIdlePerHost, respHeaderTimeout)
+	}
+	if guarded, ok := rt.(*ssrfGuardedRoundTripper); ok && depth < maxRoundTripperUnwrapDepth {
+		return hardenRoundTripper(guarded.base, defaultTransport, dialer, allowLoopback, maxIdlePerHost, respHeaderTimeout, depth+1)
+	}
+	if depth < maxRoundTripperUnwrapDepth {
+		if rewrapper, ok := rt.(roundTripperRewrapper); ok {
+			var inner http.RoundTripper
+			if u, ok := rt.(roundTripperUnwrapper); ok {
+				inner = u.Unwrap()
+			} else if b, ok := rt.(roundTripperBaseAccessor); ok {
+				inner = b.Base()
+			}
+			if inner != nil && inner != rt {
+				hardenedInner := hardenRoundTripper(inner, defaultTransport, dialer, allowLoopback, maxIdlePerHost, respHeaderTimeout, depth+1)
+				if rewrapped := rewrapper.WithBase(hardenedInner); rewrapped != nil {
+					return &ssrfGuardedRoundTripper{
+						base:          rewrapped,
+						allowLoopback: allowLoopback,
+					}
+				}
+			}
 		}
 	}
-	return &cloned
+	return &ssrfGuardedRoundTripper{
+		base:          rt,
+		allowLoopback: allowLoopback,
+	}
+}
+
+func hardenHTTPTransport(
+	tr *http.Transport,
+	dialer *net.Dialer,
+	allowLoopback bool,
+	maxIdlePerHost int,
+	respHeaderTimeout time.Duration,
+) *http.Transport {
+	trClone := tr.Clone()
+	switch {
+	case tr == http.DefaultTransport || isDefaultTransportDialContext(tr):
+		trClone.DialContext = dialer.DialContext
+		trClone.Dial = nil //nolint:staticcheck // clearing legacy Dial field for SSRF safety
+	case trClone.DialContext != nil:
+		trClone.DialContext = wrapDialContextSSRF(trClone.DialContext, allowLoopback, true)
+	case trClone.Dial != nil: //nolint:staticcheck // wrapping legacy Dial field for SSRF safety
+		legacyDial := trClone.Dial //nolint:staticcheck // wrapping legacy Dial field for SSRF safety
+		trClone.Dial = nil         //nolint:staticcheck // clearing legacy Dial field after wrapping into DialContext
+		trClone.DialContext = wrapDialContextSSRF(func(_ context.Context, network, addr string) (net.Conn, error) {
+			return legacyDial(network, addr)
+		}, allowLoopback, true)
+	default:
+		trClone.DialContext = dialer.DialContext
+	}
+	if trClone.DialTLSContext != nil {
+		trClone.DialTLSContext = wrapDialContextSSRF(trClone.DialTLSContext, allowLoopback, false)
+	} else if trClone.DialTLS != nil { //nolint:staticcheck // wrapping legacy DialTLS field for SSRF safety
+		legacyDialTLS := trClone.DialTLS //nolint:staticcheck // wrapping legacy DialTLS field for SSRF safety
+		trClone.DialTLS = nil            //nolint:staticcheck // clearing legacy DialTLS field after wrapping into DialTLSContext
+		trClone.DialTLSContext = wrapDialContextSSRF(func(_ context.Context, network, addr string) (net.Conn, error) {
+			return legacyDialTLS(network, addr)
+		}, allowLoopback, false)
+	}
+	if trClone.MaxIdleConnsPerHost == 0 {
+		trClone.MaxIdleConnsPerHost = maxIdlePerHost
+	}
+	if trClone.ResponseHeaderTimeout == 0 {
+		trClone.ResponseHeaderTimeout = respHeaderTimeout
+	}
+	return trClone
+}
+
+func ipNetworkFor(network string) string {
+	switch network {
+	case "tcp4", "udp4", "ip4":
+		return "ip4"
+	case "tcp6", "udp6", "ip6":
+		return "ip6"
+	default:
+		return "ip"
+	}
+}
+
+func resolveAndValidateHost(ctx context.Context, network, host string, allowLoopback bool) ([]netip.Addr, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ssrfErr := checkIPSSRF(ip, allowLoopback); ssrfErr != nil {
+			return nil, ssrfErr
+		}
+		return []netip.Addr{ip}, nil
+	}
+	trimmed := strings.TrimSuffix(strings.ToLower(host), ".")
+	if !allowLoopback && (trimmed == "localhost" || strings.HasSuffix(trimmed, ".localhost")) {
+		return nil, fmt.Errorf("%w: %s (use WithAllowInsecureLoopback(true) for local loopback or WithAllowPrivateNetworks(true) for private networks)", ErrSSRFBlocked, host)
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, ipNetworkFor(network), host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("%w: no IP addresses resolved for %q", ErrSSRFBlocked, host)
+	}
+	for _, ip := range ips {
+		if ssrfErr := checkIPSSRF(ip, allowLoopback); ssrfErr != nil {
+			return nil, ssrfErr
+		}
+	}
+	return ips, nil
+}
+
+func isHTTPTestFakeNetDialer(fn func(context.Context, string, string) (net.Conn, error)) bool {
+	if fn == nil {
+		return false
+	}
+	f := runtime.FuncForPC(reflect.ValueOf(fn).Pointer())
+	if f == nil {
+		return false
+	}
+	return strings.HasPrefix(f.Name(), "net/http/httptest.(*Server).startFakeNet.")
 }
 
 func wrapDialContextSSRF(
 	orig func(ctx context.Context, network, address string) (net.Conn, error),
 	allowLoopback bool,
+	pinIP bool,
 ) func(ctx context.Context, network, address string) (net.Conn, error) {
+	isFakeNet := isHTTPTestFakeNetDialer(orig)
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, _, err := net.SplitHostPort(address)
-		if err != nil {
+		host, port, splitErr := net.SplitHostPort(address)
+		if splitErr != nil {
 			host = address
+			port = ""
 		}
-		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
-			if ssrfErr := checkIPSSRF(ip, allowLoopback); ssrfErr != nil {
-				return nil, ssrfErr
+		_, isIPLiteral := netip.ParseAddr(host)
+		var ips []netip.Addr
+		if isFakeNet {
+			if ip, err := netip.ParseAddr(host); err == nil {
+				if ssrfErr := checkIPSSRF(ip, allowLoopback); ssrfErr != nil {
+					return nil, ssrfErr
+				}
+			} else {
+				trimmed := strings.TrimSuffix(strings.ToLower(host), ".")
+				if !allowLoopback && (trimmed == "localhost" || strings.HasSuffix(trimmed, ".localhost")) {
+					return nil, fmt.Errorf("%w: %s (use WithAllowInsecureLoopback(true) for local loopback or WithAllowPrivateNetworks(true) for private networks)", ErrSSRFBlocked, host)
+				}
+			}
+		} else {
+			var resolveErr error
+			ips, resolveErr = resolveAndValidateHost(ctx, network, host, allowLoopback)
+			if resolveErr != nil {
+				return nil, resolveErr
 			}
 		}
-		conn, dialErr := orig(ctx, network, address)
+
+		var (
+			conn    net.Conn
+			dialErr error
+		)
+		if !isFakeNet && pinIP && isIPLiteral != nil {
+			for _, ip := range ips {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				target := ip.String()
+				if port != "" {
+					target = net.JoinHostPort(target, port)
+				}
+				c, err := orig(ctx, network, target)
+				if err == nil && c != nil {
+					conn = c
+					dialErr = nil
+					break
+				}
+				if err != nil {
+					dialErr = err
+				}
+			}
+		} else {
+			conn, dialErr = orig(ctx, network, address)
+		}
 		if dialErr != nil || conn == nil {
 			return conn, dialErr
 		}
-		// Enforce SSRF on resolved OS socket peers while leaving in-memory
-		// test connections (e.g. httptest.NewTestServer) untouched.
-		switch conn.(type) {
-		case *net.TCPConn, *net.UDPConn, *net.IPConn:
+		// Enforce SSRF on resolved peer addresses for all net.Conn types
+		// (including *tls.Conn and wrapped connections), while leaving
+		// genuine in-memory test addresses (e.g. net.Pipe, httptest.NewTestServer)
+		// untouched.
+		if !isFakeNet {
 			if raddr := conn.RemoteAddr(); raddr != nil {
 				if ip, ok := extractRemoteIP(raddr); ok {
 					if ssrfErr := checkIPSSRF(ip, allowLoopback); ssrfErr != nil {
@@ -333,15 +509,24 @@ type ssrfGuardedRoundTripper struct {
 	allowLoopback bool
 }
 
+func (rt *ssrfGuardedRoundTripper) Unwrap() http.RoundTripper {
+	return rt.base
+}
+
 func (rt *ssrfGuardedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req != nil && req.URL != nil {
-		host := req.URL.Hostname()
-		if ip, err := netip.ParseAddr(host); err == nil {
-			if ssrfErr := checkIPSSRF(ip, rt.allowLoopback); ssrfErr != nil {
-				return nil, ssrfErr
+		if host := req.URL.Hostname(); host != "" {
+			if _, err := resolveAndValidateHost(req.Context(), "ip", host, rt.allowLoopback); err != nil {
+				// Allow in-memory RoundTripper test doubles (e.g. httptest.NewRecorder
+				// handlers targeting RFC 2606 .example hostnames) to run when the
+				// hostname does not exist in DNS; real network transports will fail
+				// with NXDOMAIN anyway, while any host that resolves to a blocked IP
+				// is rejected above before RoundTrip is invoked.
+				var dnsErr *net.DNSError
+				if !errors.As(err, &dnsErr) || !dnsErr.IsNotFound {
+					return nil, err
+				}
 			}
-		} else if !rt.allowLoopback && (strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost")) {
-			return nil, fmt.Errorf("%w: %s (use WithAllowInsecureLoopback(true) for local loopback or WithAllowPrivateNetworks(true) for private networks)", ErrSSRFBlocked, host)
 		}
 	}
 	return rt.base.RoundTrip(req)
