@@ -221,6 +221,7 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 		LastUsedAt: lastUsed,
 		Now:        now,
 		Location:   opts.Location,
+		ClockSkew:  max(opts.ClockSkew, 0),
 	}
 	for _, opm := range verified.OpenMandates {
 		if evalErr := reg.EvaluatePayment(opm, verified.ClosedMandate, opts.ExpectedOpenCheckoutHash, usage); evalErr != nil {
@@ -257,6 +258,20 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 	if !exp.After(now) {
 		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, receipt.ErrCodeInvalidMandate, verify.ErrExpired.Error(), now)
 		return nil, rej, verify.ErrExpired
+	}
+	if verified.ClosedMandate.ExecutionDate != "" {
+		execTime, parseErr := parseExecutionDate(verified.ClosedMandate.ExecutionDate)
+		if parseErr != nil {
+			execErr := fmt.Errorf("%w: invalid execution_date: %w", verify.ErrInvalidMandate, parseErr)
+			rej := p.trySignRejectionReceipt(req.PaymentMandateChain, receipt.ErrCodeInvalidMandate, execErr.Error(), now)
+			return nil, rej, execErr
+		}
+		skew := max(opts.ClockSkew, 0)
+		if execTime.After(exp.Add(skew)) {
+			execErr := fmt.Errorf("%w: execution_date %s exceeds credential expires_at %s", verify.ErrNotYetValid, execTime.Format(time.RFC3339), exp.Format(time.RFC3339))
+			rej := p.trySignRejectionReceipt(req.PaymentMandateChain, mapVerificationErrorToReceiptCode(execErr), execErr.Error(), now)
+			return nil, rej, execErr
+		}
 	}
 
 	rec, rErr := p.store.Reserve(ctx, BudgetReserveRequest{
@@ -470,4 +485,13 @@ func mapVerificationErrorToReceiptCode(err error) string {
 	default:
 		return receipt.ErrCodeInvalidMandate
 	}
+}
+
+func parseExecutionDate(s string) (time.Time, error) {
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("invalid ISO-8601 timestamp %q", s)
 }

@@ -42,6 +42,7 @@ type AuthorizeInput struct {
 	Amount          mandate.Amount
 	Payee           mandate.Merchant
 	Instrument      mandate.PaymentInstrument
+	ExecutionDate   string
 	PaymentChain    string
 	ClosedReference string
 	TokenID         string
@@ -130,17 +131,18 @@ func (s *MemorySettlementStore) FinishSettlement(_ context.Context, closedRefere
 
 // Config configures [New].
 type Config struct {
-	Issuer             string
-	Signer             crypto.Signer
-	KeyID              string
-	CPPublicKey        crypto.PublicKey
-	TokenResolver      TokenResolver
-	SettlementStore    SettlementStore
-	ChainVerifyBase    verify.ChainVerifyOptions
-	InstrumentRegistry *mandate.InstrumentBinderRegistry
-	Clock              func() time.Time
-	OnReceiptIssued    func(ctx context.Context, res *SettleResult)
-	Observer           telemetry.Observer
+	Issuer                   string
+	Signer                   crypto.Signer
+	KeyID                    string
+	CPPublicKey              crypto.PublicKey
+	TokenResolver            TokenResolver
+	SettlementStore          SettlementStore
+	ChainVerifyBase          verify.ChainVerifyOptions
+	InstrumentRegistry       *mandate.InstrumentBinderRegistry
+	AllowScheduledSettlement bool
+	Clock                    func() time.Time
+	OnReceiptIssued          func(ctx context.Context, res *SettleResult)
+	Observer                 telemetry.Observer
 }
 
 // Processor implements the AP2 v0.2 Merchant Payment Processor role.
@@ -153,6 +155,7 @@ type Processor struct {
 	settlementStore SettlementStore
 	baseOpts        verify.ChainVerifyOptions
 	instRegistry    *mandate.InstrumentBinderRegistry
+	allowScheduled  bool
 	clock           func() time.Time
 	onReceiptIssue  func(ctx context.Context, res *SettleResult)
 	observer        telemetry.Observer
@@ -187,6 +190,7 @@ func New(cfg Config) (*Processor, error) {
 		settlementStore: store,
 		baseOpts:        cfg.ChainVerifyBase,
 		instRegistry:    cfg.InstrumentRegistry,
+		allowScheduled:  cfg.AllowScheduledSettlement,
 		clock:           clk,
 		onReceiptIssue:  cfg.OnReceiptIssued,
 		observer:        telemetry.Safe(cfg.Observer),
@@ -335,6 +339,19 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 		}
 	}
 
+	if verifiedPay.ClosedMandate.ExecutionDate != "" {
+		execTime, parseErr := parseExecutionDate(verifiedPay.ClosedMandate.ExecutionDate)
+		if parseErr != nil {
+			execErr := fmt.Errorf("%w: invalid execution_date: %w", verify.ErrInvalidMandate, parseErr)
+			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, execErr.Error(), now, execErr)
+		}
+		skew := max(p.baseOpts.ClockSkew, 0)
+		if !p.allowScheduled && execTime.After(now.Add(skew)) {
+			execErr := fmt.Errorf("%w: execution_date %s is in the future beyond clock skew", verify.ErrNotYetValid, execTime.Format(time.RFC3339))
+			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), mapVerifyErrCode(execErr), execErr.Error(), now, execErr)
+		}
+	}
+
 	// Atomically guard against replay and concurrent double-settlement for the same ClosedReference.
 	if err := p.settlementStore.BeginSettlement(ctx, verifiedPay.ClosedPaymentReference); err != nil {
 		return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, err.Error(), now, err)
@@ -346,6 +363,7 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 		Amount:          verifiedPay.ClosedMandate.PaymentAmount,
 		Payee:           verifiedPay.ClosedMandate.Payee,
 		Instrument:      verifiedPay.ClosedMandate.PaymentInstrument,
+		ExecutionDate:   verifiedPay.ClosedMandate.ExecutionDate,
 		PaymentChain:    chainToken,
 		ClosedReference: verifiedPay.ClosedPaymentReference,
 		TokenID:         tokenID,
@@ -642,4 +660,13 @@ func mapVerifyErrCode(err error) string {
 	default:
 		return receipt.ErrCodeInvalidMandate
 	}
+}
+
+func parseExecutionDate(s string) (time.Time, error) {
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("invalid ISO-8601 timestamp %q", s)
 }

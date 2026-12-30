@@ -439,3 +439,133 @@ func TestCredentialProviderBudgetAndRecurrenceEnforcedAcrossDisclosurePermutatio
 		}
 	})
 }
+
+func TestCredentialProviderExecutionDateEnforcement(t *testing.T) {
+	t.Parallel()
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	cpPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(cp): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+
+	windowStart := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	windowEnd := time.Date(2026, 7, 10, 14, 0, 0, 0, time.UTC)
+
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "oc_cp_exec"}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 5000}).
+		AddConstraint(mandate.PaymentExecutionDateConstraint{
+			NotBefore: windowStart.Format(time.RFC3339),
+			NotAfter:  windowEnd.Format(time.RFC3339),
+		}).
+		IssuedAt(windowStart.Add(-24 * time.Hour).Unix()).
+		ExpiresAt(windowEnd.Add(24 * time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPayment Build: %v", err)
+	}
+	opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+
+	newCPAt := func(t *testing.T, at time.Time) *provider.CredentialProvider {
+		t.Helper()
+		cp, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
+			Issuer:   "https://cp.example",
+			Signer:   cpPriv,
+			KeyID:    "cp-exec",
+			TokenTTL: 10 * time.Minute,
+			Clock:    func() time.Time { return at },
+			ChainVerifyBase: verify.ChainVerifyOptions{
+				RootKey:                      &userPriv.PublicKey,
+				AllowMissingExpectedAudNonce: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewCredentialProvider: %v", err)
+		}
+		return cp
+	}
+
+	delegateAt := func(t *testing.T, at time.Time, execDate, txnID, nonce string) string {
+		t.Helper()
+		pm, err := mandate.NewPaymentMandateBuilder().
+			TransactionID(txnID).
+			Payee(mandate.Merchant{ID: "merch_1", Name: "Acme"}).
+			PaymentAmount(mandate.Amount{Currency: "USD", Amount: 1500}).
+			PaymentInstrument(mandate.PaymentInstrument{ID: "pm_1", Type: "card"}).
+			ExecutionDate(execDate).
+			IssuedAt(at.Unix()).
+			ExpiresAt(at.Add(2 * time.Hour).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("PaymentMandate Build: %v", err)
+		}
+		chain, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+			Audience: "https://cp.example",
+			Nonce:    nonce,
+			IssuedAt: at.Unix(),
+		}, pm)
+		if err != nil {
+			t.Fatalf("DelegateMandate: %v", err)
+		}
+		return chain
+	}
+
+	inWindowExec := windowStart.Add(30 * time.Minute).Format(time.RFC3339)
+
+	// 1. now before not_before with in-window closed.ExecutionDate must fail.
+	earlyNow := windowStart.Add(-5 * time.Minute)
+	cpEarly := newCPAt(t, earlyNow)
+	if _, rej, err := cpEarly.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+		PaymentMandateChain:      delegateAt(t, earlyNow, inWindowExec, "txn_early", "n_early"),
+		ExpectedOpenCheckoutHash: "oc_cp_exec",
+	}); !errors.Is(err, verify.ErrUnresolvedConstraint) || rej == "" {
+		t.Fatalf("early credential issuance: got err=%v rej=%q, want ErrUnresolvedConstraint + rejection receipt", err, rej)
+	}
+
+	// 2. now after not_after with in-window closed.ExecutionDate must fail.
+	lateNow := windowEnd.Add(5 * time.Minute)
+	cpLate := newCPAt(t, lateNow)
+	if _, rej, err := cpLate.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+		PaymentMandateChain:      delegateAt(t, lateNow, inWindowExec, "txn_late", "n_late"),
+		ExpectedOpenCheckoutHash: "oc_cp_exec",
+	}); !errors.Is(err, verify.ErrUnresolvedConstraint) || rej == "" {
+		t.Fatalf("late credential issuance: got err=%v rej=%q, want ErrUnresolvedConstraint + rejection receipt", err, rej)
+	}
+
+	// 3. Future closed.ExecutionDate exceeding token ExpiresAt (10m TTL) must fail and not reserve budget.
+	inWindowNow := windowStart.Add(15 * time.Minute)
+	cpNow := newCPAt(t, inWindowNow)
+	unreadyExec := inWindowNow.Add(30 * time.Minute).Format(time.RFC3339) // inside [windowStart, windowEnd], beyond 10m TTL
+	if _, rej, err := cpNow.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+		PaymentMandateChain:      delegateAt(t, inWindowNow, unreadyExec, "txn_unready", "n_unready"),
+		ExpectedOpenCheckoutHash: "oc_cp_exec",
+	}); !errors.Is(err, verify.ErrNotYetValid) || rej == "" {
+		t.Fatalf("unready future credential issuance: got err=%v rej=%q, want ErrNotYetValid + rejection receipt", err, rej)
+	}
+
+	// 4. closed.ExecutionDate within token ExpiresAt window succeeds.
+	readyExec := inWindowNow.Add(5 * time.Minute).Format(time.RFC3339)
+	cred, rej, err := cpNow.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+		PaymentMandateChain:      delegateAt(t, inWindowNow, readyExec, "txn_ready", "n_ready"),
+		ExpectedOpenCheckoutHash: "oc_cp_exec",
+	})
+	if err != nil || rej != "" || cred == nil {
+		t.Fatalf("ready credential issuance failed: err=%v rej=%q cred=%+v", err, rej, cred)
+	}
+}
