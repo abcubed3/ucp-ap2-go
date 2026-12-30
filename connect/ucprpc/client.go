@@ -250,6 +250,13 @@ func NewClient(endpoint string, opts ...ClientOption) (*Client, error) {
 		(c.protocol == connectucp.ProtocolGRPC || c.protocol == connectucp.ProtocolGRPCWeb) {
 		return nil, fmt.Errorf("%w: RFC 9421 request signing requires ProtocolConnect (not %s)", transport.ErrInvalidRequest, c.protocol)
 	}
+	if c.verifyResponses != nil &&
+		(c.protocol == connectucp.ProtocolGRPC || c.protocol == connectucp.ProtocolGRPCWeb) {
+		return nil, fmt.Errorf("%w: RFC 9421 response verification requires ProtocolConnect (not %s)", transport.ErrInvalidRequest, c.protocol)
+	}
+	if c.verifyResponses != nil && c.useStreaming {
+		return nil, fmt.Errorf("%w: RFC 9421 response verification is not supported with WithUseStreaming", transport.ErrInvalidRequest)
+	}
 
 	c.cfg.Normalize()
 

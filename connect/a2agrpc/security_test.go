@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -283,4 +284,96 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestVerifyResponsesFailClosed(t *testing.T) {
+	t.Parallel()
+
+	respKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	verifyOpts := signing.VerifyOptions{
+		PublicKey:            &respKey.PublicKey,
+		RequireContentDigest: true,
+	}
+
+	// Default protocol (ProtocolGRPC) must be rejected with ErrInvalidRequest.
+	if _, err := a2agrpc.NewClient(
+		"https://merchant.example",
+		a2agrpc.WithVerifyResponses(verifyOpts),
+	); !errors.Is(err, transport.ErrInvalidRequest) {
+		t.Fatalf("default ProtocolGRPC with WithVerifyResponses err = %v, want ErrInvalidRequest", err)
+	}
+
+	// Explicit ProtocolGRPCWeb must be rejected with ErrInvalidRequest.
+	if _, err := a2agrpc.NewClient(
+		"https://merchant.example",
+		a2agrpc.WithProtocol(ucpconnect.ProtocolGRPCWeb),
+		a2agrpc.WithVerifyResponses(verifyOpts),
+	); !errors.Is(err, transport.ErrInvalidRequest) {
+		t.Fatalf("ProtocolGRPCWeb with WithVerifyResponses err = %v, want ErrInvalidRequest", err)
+	}
+
+	// ProtocolConnect succeeds on signed unary responses and fails closed on
+	// SendStreamingMessage (application/connect+proto).
+	svc := newFakeMerchantService()
+	path, h := a2agrpc.NewHandler(
+		svc,
+		a2agrpc.WithSignResponses(signing.SignOptions{
+			KeyID:  "merchant-1",
+			Signer: respKey,
+		}),
+		a2agrpc.WithWrapperOptions(
+			transport.WithWireValidationMode(transport.WireValidationDisabled),
+			transport.WithRequireUCPAgent(false),
+		),
+	)
+	mux := http.NewServeMux()
+	mux.Handle(path, h)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	client, err := a2agrpc.NewClient(
+		srv.URL,
+		a2agrpc.WithProtocol(ucpconnect.ProtocolConnect),
+		a2agrpc.WithAllowPrivateNetworks(true),
+		a2agrpc.WithAllowInsecureLoopback(true),
+		a2agrpc.WithVerifyResponses(verifyOpts),
+	)
+	if err != nil {
+		t.Fatalf("NewClient ProtocolConnect with WithVerifyResponses: %v", err)
+	}
+
+	// Signed unary response succeeds.
+	if _, err := client.CreateCheckout(t.Context(), &schema.CreateCheckoutRequest{Currency: "USD"}); err != nil {
+		t.Fatalf("CreateCheckout with verified Connect unary response failed: %v", err)
+	}
+
+	// Streaming response (application/connect+proto) must fail closed.
+	actionPart, err := a2a.EncodeUCPActionPart(transport.OpCreateCheckout, "", json.RawMessage(`{"currency":"USD"}`), nil, a2a.DefaultExtensionURI)
+	if err != nil {
+		t.Fatalf("EncodeUCPActionPart: %v", err)
+	}
+	var streamErr error
+	var eventCount int
+	for _, err := range client.SendStreamingMessage(t.Context(), a2a.SendMessageParams{
+		Message: a2a.Message{
+			Role:      a2a.RoleUser,
+			MessageID: "msg-stream-fail-closed",
+			Parts:     []a2a.Part{actionPart},
+		},
+	}) {
+		if err != nil {
+			streamErr = err
+			break
+		}
+		eventCount++
+	}
+	if streamErr == nil {
+		t.Fatalf("expected SendStreamingMessage to fail closed when WithVerifyResponses is enabled, got %d events with nil error", eventCount)
+	}
+	if eventCount != 0 {
+		t.Fatalf("expected 0 stream events before fail-closed error, got %d", eventCount)
+	}
 }
