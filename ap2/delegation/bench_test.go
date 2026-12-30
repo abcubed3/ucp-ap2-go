@@ -437,3 +437,82 @@ func BenchmarkVerifyAgentProviderDelegation(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkVerifyAgentProviderDelegationX5C(b *testing.B) {
+	now := time.Date(2026, 7, 2, 10, 0, 0, 0, time.UTC)
+	providerPriv, providerX5C, providerRootPool := benchDPCPKI(b, now)
+	agentPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	merchPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentJWK, _ := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+
+	oc, _ := mandate.NewOpenCheckoutMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.CheckoutAllowedMerchantsConstraint{
+			Allowed: []mandate.Merchant{{ID: "merch_tp", Name: "Trusted Merchant"}},
+		}).
+		AddConstraint(mandate.CheckoutLineItemsConstraint{
+			Items: []mandate.LineItemRequirements{{
+				ID:              "req_tp",
+				AcceptableItems: []mandate.Item{{ID: "sku_tp", Title: "Plan Item", Price: 3000}},
+				Quantity:        1,
+			}},
+		}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(time.Hour).Unix()).
+		Build()
+	del, err := delegation.IssueAgentProviderDelegation(providerPriv, delegation.AgentProviderIssueRequest{
+		Issuer:       "https://dpc-issuer.example",
+		Subject:      "user_123",
+		X5C:          providerX5C,
+		OpenCheckout: oc,
+	})
+	if err != nil {
+		b.Fatalf("IssueAgentProviderDelegation: %v", err)
+	}
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, map[string]any{
+		"id":       "chk_tp_x5c_1",
+		"currency": "USD",
+		"merchant": map[string]any{"id": "merch_tp", "name": "Trusted Merchant"},
+		"totals":   []map[string]any{{"type": "total", "amount": 3000}},
+		"line_items": []map[string]any{
+			{"item": map[string]any{"id": "sku_tp", "title": "Plan Item", "price": 3000}, "quantity": 1},
+		},
+	}, vdc.CheckoutJWTConfig{KeyID: "m1"})
+	if err != nil {
+		b.Fatalf("SignCheckoutJWT: %v", err)
+	}
+	closedChk, _ := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(chkJWT).
+		CheckoutHash(chkHash).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	chkChain, err := vdc.DelegateMandate(del.CheckoutMandateToken, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://merchant.example",
+		Nonce:    "n_tp_x5c",
+		IssuedAt: now.Unix(),
+	}, closedChk)
+	if err != nil {
+		b.Fatalf("DelegateMandate: %v", err)
+	}
+
+	reg := delegation.NewStaticProviderKeyRegistry()
+	if err := reg.RegisterX5CRoots("https://dpc-issuer.example", providerRootPool); err != nil {
+		b.Fatalf("RegisterX5CRoots: %v", err)
+	}
+	ctx := b.Context()
+	opts := delegation.AgentProviderVerifyOptions{
+		TrustedProviders: reg,
+		ExpectedAudience: "https://merchant.example",
+		ExpectedNonce:    "n_tp_x5c",
+		Now:              now,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := delegation.VerifyAgentProviderDelegation(ctx, chkChain, opts); err != nil {
+			b.Fatalf("VerifyAgentProviderDelegation(x5c): %v", err)
+		}
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"ap2.abcubed3.dev/jcs"
 )
@@ -312,8 +313,68 @@ func signRawJWS(signer crypto.Signer, header JWSHeader, payload []byte, detached
 	return signingInput, sig, nil
 }
 
+type preDecodedJWSHeader struct {
+	encHdr    string
+	header    JWSHeader
+	rawHeader map[string]json.RawMessage
+}
+
+type verifiedX5CState struct {
+	x5c     []string
+	x5t     string
+	x5tS256 string
+	pub     crypto.PublicKey
+	pubJWK  *JWK
+}
+
+func (s *verifiedX5CState) matches(header JWSHeader, verifyPub crypto.PublicKey) bool {
+	if s == nil || len(header.X5C) == 0 {
+		return false
+	}
+	return s.x5t == header.X5T &&
+		s.x5tS256 == header.X5TS256 &&
+		slices.Equal(s.x5c, header.X5C) &&
+		publicKeysEqual(s.pub, verifyPub)
+}
+
+func publicKeysEqual(a, b crypto.PublicKey) bool {
+	switch ka := a.(type) {
+	case *ecdsa.PublicKey:
+		kb, ok := b.(*ecdsa.PublicKey)
+		if !ok || ka == nil || kb == nil {
+			return false
+		}
+		return ka == kb || ka.Equal(kb)
+	case ed25519.PublicKey:
+		kb, ok := b.(ed25519.PublicKey)
+		if !ok {
+			return false
+		}
+		return ka.Equal(kb)
+	default:
+		return false
+	}
+}
+
+type verifyDebugCountersKey struct{}
+
+type verifyDebugCounters struct {
+	headerDecodes         atomic.Uint64
+	verifySegmentsX5CJobs atomic.Uint64
+}
+
+type jwsVerifyState struct {
+	preDecoded  *preDecodedJWSHeader
+	verifiedX5C *verifiedX5CState
+	counters    *verifyDebugCounters
+}
+
 // VerifyJWS verifies a compact JWS (`header.payload.signature`) against pub.
 func VerifyJWS(pub crypto.PublicKey, token string, opts JWSVerifyOptions) (*ParsedJWS, error) {
+	return verifyJWSWithState(pub, token, opts, nil)
+}
+
+func verifyJWSWithState(pub crypto.PublicKey, token string, opts JWSVerifyOptions, state *jwsVerifyState) (*ParsedJWS, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return nil, fmt.Errorf("%w: compact JWS must have 3 dot-separated segments", ErrSignatureInvalid)
@@ -325,7 +386,7 @@ func VerifyJWS(pub crypto.PublicKey, token string, opts JWSVerifyOptions) (*Pars
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid payload base64url: %w", ErrSignatureInvalid, err)
 	}
-	return verifySegments(pub, parts[0], parts[1], parts[2], payload, opts)
+	return verifySegmentsWithState(pub, parts[0], parts[1], parts[2], payload, opts, state)
 }
 
 // VerifyDetachedJWS verifies an RFC 7515 detached JWS (`header..signature`) over payload.
@@ -338,13 +399,29 @@ func VerifyDetachedJWS(pub crypto.PublicKey, token string, payload []byte, opts 
 		return nil, fmt.Errorf("%w: empty protected header or signature segment", ErrSignatureInvalid)
 	}
 	encodedPayload := base64.RawURLEncoding.EncodeToString(payload)
-	return verifySegments(pub, parts[0], encodedPayload, parts[2], payload, opts)
+	return verifySegmentsWithState(pub, parts[0], encodedPayload, parts[2], payload, opts, nil)
 }
 
-func verifySegments(pub crypto.PublicKey, encHdr, encPayload, encSig string, payload []byte, opts JWSVerifyOptions) (*ParsedJWS, error) {
-	header, rawHeader, err := decodeAndValidateJWSHeader(encHdr, opts)
-	if err != nil {
-		return nil, err
+func verifySegmentsWithState(pub crypto.PublicKey, encHdr, encPayload, encSig string, payload []byte, opts JWSVerifyOptions, state *jwsVerifyState) (*ParsedJWS, error) {
+	var (
+		header    JWSHeader
+		rawHeader map[string]json.RawMessage
+		err       error
+	)
+	if state != nil && state.preDecoded != nil && state.preDecoded.encHdr == encHdr {
+		header = state.preDecoded.header
+		rawHeader = state.preDecoded.rawHeader
+		if err = validateHeader(header, rawHeader, opts); err != nil {
+			return nil, err
+		}
+	} else {
+		if state != nil && state.counters != nil {
+			state.counters.headerDecodes.Add(1)
+		}
+		header, rawHeader, err = decodeAndValidateJWSHeader(encHdr, opts)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	verifyPub := pub
@@ -358,9 +435,16 @@ func verifySegments(pub crypto.PublicKey, encHdr, encPayload, encSig string, pay
 		}
 	}
 
-	pubJWK, err := JWKFromPublicKey(verifyPub)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrAlgDisallowed, err)
+	x5cPreVerified := state != nil && state.verifiedX5C.matches(header, verifyPub)
+
+	var pubJWK *JWK
+	if x5cPreVerified && state.verifiedX5C.pubJWK != nil {
+		pubJWK = state.verifiedX5C.pubJWK.clone()
+	} else {
+		pubJWK, err = JWKFromPublicKey(verifyPub)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrAlgDisallowed, err)
+		}
 	}
 	expectedAlg, err := pubJWK.Algorithm()
 	if err != nil {
@@ -370,7 +454,10 @@ func verifySegments(pub crypto.PublicKey, encHdr, encPayload, encSig string, pay
 		return nil, fmt.Errorf("%w: header alg %q does not match key alg %q", ErrAlgDisallowed, header.Alg, expectedAlg)
 	}
 
-	if len(header.X5C) > 0 {
+	if len(header.X5C) > 0 && !x5cPreVerified {
+		if state != nil && state.counters != nil {
+			state.counters.verifySegmentsX5CJobs.Add(1)
+		}
 		certs, err := parseX5CEntries(header.X5C)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
@@ -433,6 +520,17 @@ func verifySegments(pub crypto.PublicKey, encHdr, encPayload, encSig string, pay
 }
 
 func decodeAndValidateJWSHeader(encHdr string, opts JWSVerifyOptions) (JWSHeader, map[string]json.RawMessage, error) {
+	header, rawHeader, err := decodeUnverifiedJWSHeader(encHdr)
+	if err != nil {
+		return JWSHeader{}, nil, err
+	}
+	if err := validateHeader(header, rawHeader, opts); err != nil {
+		return JWSHeader{}, nil, err
+	}
+	return header, rawHeader, nil
+}
+
+func decodeUnverifiedJWSHeader(encHdr string) (JWSHeader, map[string]json.RawMessage, error) {
 	hdrBytes, err := decodeStrictBase64URL(encHdr)
 	if err != nil {
 		return JWSHeader{}, nil, fmt.Errorf("%w: invalid header base64url: %w", ErrSignatureInvalid, err)
@@ -451,11 +549,27 @@ func decodeAndValidateJWSHeader(encHdr string, opts JWSVerifyOptions) (JWSHeader
 	if err != nil {
 		return JWSHeader{}, nil, fmt.Errorf("%w: decoding JWS header: %w", ErrSignatureInvalid, err)
 	}
-
-	if err := validateHeader(header, rawHeader, opts); err != nil {
-		return JWSHeader{}, nil, err
-	}
 	return header, rawHeader, nil
+}
+
+func parseUnverifiedJWSHeaderWithRaw(token string) (*preDecodedJWSHeader, error) {
+	encHdr, rest, ok := strings.Cut(token, ".")
+	if !ok || encHdr == "" {
+		return nil, fmt.Errorf("%w: compact JWS must have 3 dot-separated segments", ErrSignatureInvalid)
+	}
+	_, encSig, ok := strings.Cut(rest, ".")
+	if !ok || encSig == "" || strings.ContainsRune(encSig, '.') {
+		return nil, fmt.Errorf("%w: compact JWS must have 3 dot-separated segments", ErrSignatureInvalid)
+	}
+	header, rawHeader, err := decodeUnverifiedJWSHeader(encHdr)
+	if err != nil {
+		return nil, err
+	}
+	return &preDecodedJWSHeader{
+		encHdr:    encHdr,
+		header:    header,
+		rawHeader: rawHeader,
+	}, nil
 }
 
 func decodeJWSHeaderFields(raw map[string]json.RawMessage) (JWSHeader, error) {

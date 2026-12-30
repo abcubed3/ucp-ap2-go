@@ -317,15 +317,37 @@ func VerifyChain(ctx context.Context, chainToken string, opts VerifyChainOptions
 		return nil, err
 	}
 	rootPub := opts.RootKey
+	var rootState *jwsVerifyState
+	counters, _ := ctx.Value(verifyDebugCountersKey{}).(*verifyDebugCounters)
 	if rootPub == nil && opts.RootKeyProvider != nil {
-		rootHeader, err := ParseUnverifiedJWSHeader(rootParts.issuerJWT)
+		preDecoded, err := parseUnverifiedJWSHeaderWithRaw(rootParts.issuerJWT)
 		if err != nil {
 			return nil, err
 		}
-		rootPub, err = opts.RootKeyProvider.ResolveKey(ctx, rootHeader, now)
+		if counters != nil {
+			counters.headerDecodes.Add(1)
+		}
+		var carrier *verifiedX5CCarrier
+		resolveCtx := ctx
+		if len(preDecoded.header.X5C) > 0 {
+			carrier = &verifiedX5CCarrier{}
+			resolveCtx = context.WithValue(ctx, verifiedX5CContextKey{}, carrier)
+		}
+		rootPub, err = opts.RootKeyProvider.ResolveKey(resolveCtx, preDecoded.header, now)
 		if err != nil {
 			return nil, err
 		}
+		var verifiedX5C *verifiedX5CState
+		if carrier != nil {
+			verifiedX5C = carrier.state
+		}
+		rootState = &jwsVerifyState{
+			preDecoded:  preDecoded,
+			verifiedX5C: verifiedX5C,
+			counters:    counters,
+		}
+	} else if counters != nil {
+		rootState = &jwsVerifyState{counters: counters}
 	}
 
 	hops := make([]ChainHop, 0, len(segments))
@@ -358,7 +380,7 @@ func VerifyChain(ctx context.Context, chainToken string, opts VerifyChainOptions
 		}
 	}
 
-	rootParsed, err := ParseAndVerifySDJWT(segments[0], rootVerifyOpts)
+	rootParsed, err := parseAndVerifySDJWT(segments[0], rootVerifyOpts, rootState)
 	if err != nil {
 		return nil, fmt.Errorf("hop 0: %w", err)
 	}
