@@ -74,6 +74,26 @@ type PaymentTokenStore interface {
 	CommittedAndReservedSpend(ctx context.Context, budgetKey string) (pastSpend int64, totalUses int64, lastUsed *time.Time, err error)
 }
 
+// RecurrencePaymentTokenStore is an optional extension interface that a
+// [PaymentTokenStore] may implement to atomically enforce `max_occurrences`
+// alongside budget reservation in a single store roundtrip.
+//
+// Implementations must check committed + reserved uses against *maxOccurrences
+// inside the same atomic lock or transaction as budget reservation and fail
+// with [verify.ErrRecurrenceExceeded] without creating a token record or
+// incrementing reserved uses when the limit has been reached.
+// When a store does not implement this interface, [CredentialProvider] falls
+// back to calling Reserve followed by a post-reserve CommittedAndReservedSpend
+// check and compensating Release on concurrent breach.
+type RecurrencePaymentTokenStore interface {
+	ReserveWithRecurrence(ctx context.Context, req BudgetReserveRequest, maxOccurrences *int64, now time.Time) (TokenRecord, error)
+}
+
+var (
+	_ PaymentTokenStore           = (*MemoryPaymentTokenStore)(nil)
+	_ RecurrencePaymentTokenStore = (*MemoryPaymentTokenStore)(nil)
+)
+
 type budgetLedger struct {
 	currency         string
 	reserved         int64
@@ -122,6 +142,13 @@ func (s *MemoryPaymentTokenStore) now() time.Time {
 // Reserve atomically verifies budget headroom (when BudgetMax > 0) and records a
 // reserved token entry keyed by both TokenID and ClosedPaymentReference.
 func (s *MemoryPaymentTokenStore) Reserve(ctx context.Context, req BudgetReserveRequest, now time.Time) (TokenRecord, error) {
+	return s.ReserveWithRecurrence(ctx, req, nil, now)
+}
+
+// ReserveWithRecurrence implements [RecurrencePaymentTokenStore], atomically
+// verifying budget headroom (when BudgetMax > 0) and recurrence limits (when
+// maxOccurrences != nil) under the same lock before mutating token or ledger state.
+func (s *MemoryPaymentTokenStore) ReserveWithRecurrence(ctx context.Context, req BudgetReserveRequest, maxOccurrences *int64, now time.Time) (TokenRecord, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return TokenRecord{}, err
@@ -182,6 +209,22 @@ func (s *MemoryPaymentTokenStore) Reserve(ctx context.Context, req BudgetReserve
 		}
 	}
 
+	if maxOccurrences != nil {
+		var activeUses int64
+		if rec.BudgetKey != "" {
+			if ledger := s.budgets[rec.BudgetKey]; ledger != nil {
+				var ok bool
+				activeUses, ok = addInt64Checked(ledger.uses, ledger.reservedUses)
+				if !ok {
+					return TokenRecord{}, fmt.Errorf("%w: ledger uses overflow", verify.ErrRecurrenceExceeded)
+				}
+			}
+		}
+		if activeUses >= *maxOccurrences {
+			return TokenRecord{}, fmt.Errorf("%w: active/committed uses %d reached max_occurrences %d", verify.ErrRecurrenceExceeded, activeUses, *maxOccurrences)
+		}
+	}
+
 	if rec.BudgetKey != "" && req.RecurrenceFrequency != "" && req.RecurrenceFrequency != mandate.FrequencyOnDemand {
 		if _, err := nextAllowedRecurrenceTime(now, req.RecurrenceFrequency, req.RecurrenceLocation); err != nil {
 			return TokenRecord{}, err
@@ -205,7 +248,6 @@ func (s *MemoryPaymentTokenStore) Reserve(ctx context.Context, req BudgetReserve
 			}
 		}
 	}
-
 	if rec.BudgetKey != "" {
 		ledger := s.budgets[rec.BudgetKey]
 		if ledger != nil {

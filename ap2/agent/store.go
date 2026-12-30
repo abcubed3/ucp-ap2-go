@@ -114,3 +114,15 @@ type MandateStore interface {
 	RecordReceipt(ctx context.Context, id MandateHandleID, isSuccess bool, closedReference string, now time.Time) error
 	ConfirmNotExecuted(ctx context.Context, id MandateHandleID, reason string) error
 }
+
+// SignLeaseUsageStore is an optional extension interface that a [MandateStore]
+// may implement to atomically return the authoritative post-lock [UsageStats]
+// alongside the acquired lease ID in a single store roundtrip.
+//
+// Implementations must read the returned [UsageStats] inside the same atomic
+// lock or transaction that transitions the handle to [StatusInFlight].
+// When a store does not implement this interface, [MandateSigner] falls back
+// to calling AcquireSignLease followed by Get.
+type SignLeaseUsageStore interface {
+	AcquireSignLeaseWithUsage(ctx context.Context, id MandateHandleID, now time.Time, amount mandate.Amount, periodKey string) (leaseID string, usage UsageStats, err error)
+}

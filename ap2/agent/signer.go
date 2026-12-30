@@ -513,26 +513,43 @@ func (s *MandateSigner) signClosedPayment(ctx context.Context, id MandateHandleI
 		}
 	}
 
-	leaseID, err := s.store.AcquireSignLease(ctx, id, now, in.PaymentAmount, in.PeriodKey)
-	if err != nil {
-		return nil, err
+	var leaseID string
+	var postUsage UsageStats
+	openPayForReeval := stored.OpenPayment
+	if leaseStore, ok := s.store.(SignLeaseUsageStore); ok {
+		leaseID, postUsage, err = leaseStore.AcquireSignLeaseWithUsage(ctx, id, now, in.PaymentAmount, in.PeriodKey)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		leaseID, err = s.store.AcquireSignLease(ctx, id, now, in.PaymentAmount, in.PeriodKey)
+		if err != nil {
+			return nil, err
+		}
+
+		// Re-verify usage under the acquired exclusive lease to close any TOCTOU window
+		// where a concurrent RecordReceipt settled between the initial Get and AcquireSignLease.
+		fresh, gErr := s.store.Get(ctx, id)
+		if gErr != nil {
+			_ = s.store.ReleaseLeaseOnSignError(ctx, id, leaseID)
+			return nil, gErr
+		}
+		postUsage = fresh.Usage
+		if fresh.OpenPayment != nil {
+			openPayForReeval = fresh.OpenPayment
+		}
 	}
 
-	// Re-verify usage under the acquired exclusive lease to close any TOCTOU window
-	// where a concurrent RecordReceipt settled between the initial Get and AcquireSignLease.
-	if fresh, gErr := s.store.Get(ctx, id); gErr != nil {
-		_ = s.store.ReleaseLeaseOnSignError(ctx, id, leaseID)
-		return nil, gErr
-	} else if fresh.Usage.TotalUses != stored.Usage.TotalUses || fresh.Usage.PastSpend != stored.Usage.PastSpend {
+	if postUsage.TotalUses != stored.Usage.TotalUses || postUsage.PastSpend != stored.Usage.PastSpend || !equalTimePtr(postUsage.LastUsedAt, stored.Usage.LastUsedAt) {
 		freshUsage := &verify.MandateUsageContext{
-			PastSpend:  fresh.Usage.PastSpend,
-			TotalUses:  fresh.Usage.TotalUses,
-			LastUsedAt: fresh.Usage.LastUsedAt,
+			PastSpend:  postUsage.PastSpend,
+			TotalUses:  postUsage.TotalUses,
+			LastUsedAt: postUsage.LastUsedAt,
 			Now:        now,
 			Location:   s.location,
 			ClockSkew:  max(s.clockSkew, 0),
 		}
-		if evalErr := s.registry.EvaluatePayment(fresh.OpenPayment, closedPay, in.OpenCheckoutSDHash, freshUsage); evalErr != nil {
+		if evalErr := s.registry.EvaluatePayment(openPayForReeval, closedPay, in.OpenCheckoutSDHash, freshUsage); evalErr != nil {
 			_ = s.store.ReleaseLeaseOnSignError(ctx, id, leaseID)
 			return nil, &EscalationRequiredError{
 				Reason: "OpenPayment constraints violated",
@@ -882,4 +899,11 @@ func asInt64(v any) (int64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+func equalTimePtr(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
 }
