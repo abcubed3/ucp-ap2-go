@@ -1,6 +1,7 @@
 // Package version derives the active release version from CHANGELOG.md and VCS
 // tags, infers Conventional Commit semver bumps, prompts interactively on TTYs,
-// and synchronizes target-scoped README / examples/go.mod version references.
+// and synchronizes target-scoped README, consumer go.mod, public site, and
+// SECURITY.md version references.
 package version
 
 import (
@@ -35,6 +36,8 @@ var (
 	reProtobufSpace   = regexp.MustCompile(`google\.golang\.org/protobuf ` + semverPattern)
 	reAP2OtelInstr    = regexp.MustCompile(`ap2otel\.WithInstrumentationVersion\("[^"]*"\)`)
 	reUCPOtelInstr    = regexp.MustCompile(`ucpotel\.WithInstrumentationVersion\("[^"]*"\)`)
+	reMinorSeries     = regexp.MustCompile("`v[0-9]+\\.[0-9]+\\.x`")
+	reActiveLine      = regexp.MustCompile("the active `v[0-9]+\\.[0-9]+\\.x` line")
 	reSkipCommit      = regexp.MustCompile(`^chore\((ucp|ap2-otel|ucp-otel|otel|connect|release)\): (pin |prepare )`)
 	reBreakingSubj    = regexp.MustCompile(`^[a-zA-Z]+(\([^)]*\))?!:`)
 	reBreakingBody    = regexp.MustCompile(`(?m)^BREAKING[ -]CHANGE:`)
@@ -258,7 +261,8 @@ func Show(ctx context.Context, root string, v *repoctx.VCS, w io.Writer) error {
 	return nil
 }
 
-// Sync updates module version references across READMEs and examples/go.mod
+// Sync updates module version references across READMEs, consumer go.mod files
+// (examples, conformance, samples), public marketing sites, and SECURITY.md,
 // scoped to target ("all", "ap2", or "ucp").
 func Sync(root, target, ver string) error {
 	if err := repoctx.ValidateTarget(target); err != nil {
@@ -296,6 +300,12 @@ func Sync(root, target, ver string) error {
 		if err := rewriteFile(root, "otel/ap2/README.md", ver, func(s string) string {
 			s = reAP2OtelAt.ReplaceAllString(s, repoctx.AP2OtelModule+"@"+ver)
 			return reAP2OtelInstr.ReplaceAllString(s, fmt.Sprintf(`ap2otel.WithInstrumentationVersion(%q)`, verNoV))
+		}); err != nil {
+			return err
+		}
+		if err := rewriteFile(root, "sites/ap2/index.html", ver, func(s string) string {
+			s = reAP2At.ReplaceAllString(s, repoctx.AP2Module+"@"+ver)
+			return reAP2OtelAt.ReplaceAllString(s, repoctx.AP2OtelModule+"@"+ver)
 		}); err != nil {
 			return err
 		}
@@ -343,9 +353,36 @@ func Sync(root, target, ver string) error {
 		}); err != nil {
 			return err
 		}
+		if err := rewriteFile(root, "sites/ucp/index.html", ver, func(s string) string {
+			s = reUCPAt.ReplaceAllString(s, repoctx.UCPModule+"@"+ver)
+			s = reUCPOtelAt.ReplaceAllString(s, repoctx.UCPOtelModule+"@"+ver)
+			return reConnectAt.ReplaceAllString(s, repoctx.ConnectModule+"@"+ver)
+		}); err != nil {
+			return err
+		}
+		if err := rewriteFile(root, "sites/ucp/script.js", ver, func(s string) string {
+			s = reUCPAt.ReplaceAllString(s, repoctx.UCPModule+"@"+ver)
+			s = reUCPOtelAt.ReplaceAllString(s, repoctx.UCPOtelModule+"@"+ver)
+			return reConnectAt.ReplaceAllString(s, repoctx.ConnectModule+"@"+ver)
+		}); err != nil {
+			return err
+		}
 	}
 
-	return rewriteFile(root, "examples/go.mod", ver, func(s string) string {
+	if err := syncSecurityPolicy(root, target, ver, syncAP2, syncUCP); err != nil {
+		return err
+	}
+
+	for _, goModPath := range []string{"examples/go.mod", "conformance/go.mod", "samples/go.mod"} {
+		if err := syncConsumerGoMod(root, goModPath, ver, syncAP2, syncUCP); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func syncConsumerGoMod(root, relPath, ver string, syncAP2, syncUCP bool) error {
+	return rewriteFile(root, relPath, ver, func(s string) string {
 		lines := strings.Split(s, "\n")
 		for i, line := range lines {
 			if strings.Contains(line, "=>") {
@@ -376,6 +413,57 @@ func readRequiredDep(root, goModRel, dep string) (string, error) {
 		return "", fmt.Errorf("%s is missing required dependency %s", goModRel, dep)
 	}
 	return ver, nil
+}
+
+func syncSecurityPolicy(root, target, ver string, syncAP2, syncUCP bool) error {
+	minorSeries := "v" + repoctx.SemverMajorMinor(ver) + ".x"
+	quotedSeries := "`" + minorSeries + "`"
+	return rewriteFile(root, "SECURITY.md", minorSeries, func(s string) string {
+		lines := strings.Split(s, "\n")
+		var rowSeries []string
+		for i, line := range lines {
+			switch {
+			case strings.HasPrefix(line, "| `ap2` | `ap2.abcubed3.dev` |"),
+				strings.HasPrefix(line, "| `otel/ap2` | `ap2.abcubed3.dev/otel` |"):
+				if syncAP2 {
+					line = reMinorSeries.ReplaceAllString(line, quotedSeries)
+				}
+				if m := reMinorSeries.FindString(line); m != "" {
+					rowSeries = append(rowSeries, m)
+				}
+			case strings.HasPrefix(line, "| `ucp` | `ucp.abcubed3.dev` |"),
+				strings.HasPrefix(line, "| `otel/ucp` | `ucp.abcubed3.dev/otel` |"),
+				strings.HasPrefix(line, "| `connect` | `ucp.abcubed3.dev/connect` |"):
+				if syncUCP {
+					line = reMinorSeries.ReplaceAllString(line, quotedSeries)
+				}
+				if m := reMinorSeries.FindString(line); m != "" {
+					rowSeries = append(rowSeries, m)
+				}
+			}
+			lines[i] = line
+		}
+
+		updated := strings.Join(lines, "\n")
+		if target == "all" {
+			updated = reActiveLine.ReplaceAllString(updated, "the active "+quotedSeries+" line")
+		} else if len(rowSeries) == 5 && allEqual(rowSeries) {
+			updated = reActiveLine.ReplaceAllString(updated, "the active "+rowSeries[0]+" line")
+		}
+		return updated
+	})
+}
+
+func allEqual(items []string) bool {
+	if len(items) == 0 {
+		return false
+	}
+	for _, item := range items[1:] {
+		if item != items[0] {
+			return false
+		}
+	}
+	return true
 }
 
 func rewriteFile(root, relPath, ver string, fn func(string) string) error {

@@ -132,6 +132,22 @@ func wireSplitGateway(catalogSvc transport.CatalogService, checkoutSvc transport
 
 ---
 
+## Structured Logging (`log/slog`)
+
+All three client packages (`ucp.abcubed3.dev/connect/a2agrpc`, `ucp.abcubed3.dev/connect/ucprpc`, and `ucp.abcubed3.dev/connect/backend`) export `WithLogger(*slog.Logger)` and `WithDebugLogging(bool)` client options. Each option attaches a `telemetry.SlogHook` and composes automatically with `WithTelemetryHook` via `telemetry.NewMultiHook`:
+
+```go
+client, err := ucprpc.NewClient(
+	"https://merchant.example",
+	ucprpc.WithLogger(slog.Default()),
+	// ucprpc.WithDebugLogging(true),
+)
+```
+
+Pass `a2agrpc.WithLogger` / `a2agrpc.WithDebugLogging` on `a2agrpc.NewClient*` and `backend.WithLogger` / `backend.WithDebugLogging` inside `backend.HandlersConfig.ClientOptions` (or `backend.NewEnvelopeHandler`) for the same structured diagnostics.
+
+---
+
 ## Links
 
 - [Repository](https://github.com/abcubed3/ucp-ap2-go)

@@ -114,10 +114,14 @@ done
 
 ### Fuzz Testing (must target ONE package per invocation)
 ```sh
-(cd ap2 && GOWORK=off go test -run=^$ -fuzz=^FuzzCanonicalize$ -fuzztime=15s ./jcs)
-(cd ap2 && GOWORK=off go test -run=^$ -fuzz=^FuzzParseVDC$ -fuzztime=15s ./vdc)
-(cd ap2 && GOWORK=off go test -run=^$ -fuzz=^FuzzVerifyChain$ -fuzztime=15s ./verify)
-(cd ucp && GOWORK=off go test -run=^$ -fuzz=^FuzzVerifyHTTPSignature$ -fuzztime=15s ./signing)
+# Discover and run every Fuzz* target across all workspace modules (default FUZZTIME=15s)
+./scripts/run-fuzz.sh
+
+# Override per-target duration for quick local checks
+FUZZTIME=5s ./scripts/run-fuzz.sh
+
+# Run a single package fuzz target directly during local debugging
+(cd ucp && go test -run=^$ -fuzz=^FuzzVerifyHTTPResponseSignature$ -fuzztime=15s ./signing)
 ```
 
 ### Benchmarks (`ap2`)

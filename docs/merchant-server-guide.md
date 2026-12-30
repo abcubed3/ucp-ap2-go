@@ -133,6 +133,8 @@ wrapper := transport.NewServiceWrapperFromHandlers(
 	transport.WithMerchantProfile(prof),
 	transport.WithCheckoutSessionStore(sessionStore),
 	transport.WithTelemetryHook(ucpHook),
+	transport.WithLogger(slog.Default()), // composes with WithTelemetryHook via telemetry.NewMultiHook
+	// transport.WithDebugLogging(true),  // optional verbose slog lifecycle metadata
 	// Local http://127.0.0.1 / http://localhost development only:
 	// transport.WithAllowInsecureLoopback(true),
 )
@@ -187,7 +189,7 @@ mux.Handle("/ucp/", signRespMW(restHandler))
 
 ## Helpful tips
 
-* **Buyer-recoverable errors & 3DS Embedded Actions:** Return `transport.NewRecoverableError(&schema.RecoverableError{...})` for issues a buyer can fix (such as an invalid discount code, `continue_url` step, or `dev.ucp.common.payment.authentication` 3DS Embedded Action challenge). Error messages are scrubbed automatically to avoid leaking PII, and checkouts in `complete_in_progress` freeze mutating `UpdateCheckout`/`CompleteCheckout` turns (`409`) until reconciled via `ucp/transport/embedded`.
+* **Buyer-recoverable errors & 3DS Embedded Actions:** Return `transport.NewRecoverableError(&schema.RecoverableError{...})` for issues a buyer can fix (such as an invalid discount code, `continue_url` step, or `dev.ucp.common.payment.authentication` 3DS Embedded Action challenge). Error messages are scrubbed automatically to avoid leaking PII, and checkouts in `complete_in_progress` freeze mutating `UpdateCheckout`/`CompleteCheckout` turns (`409`) until reconciled via `ucp/transport/embedded`. On the host platform side, use `embedded.HostRouter` (`embedded.NewHostRouter`, see `ExampleNewHostRouter`) to validate origins and route inbound `postMessage` frames from embedded checkout iframes.
 * **AP2 error codes & receipts:** `ap2bridge` emits the 7 normative UCP AP2 error codes (`mandate_required`, `agent_missing_key`, `mandate_invalid_signature`, `mandate_expired`, `mandate_scope_mismatch`, `merchant_authorization_invalid`, `merchant_authorization_missing`) and accepts both nested `ap2.checkout_mandate` + `payment_data.credential.token` and top-level AP2 mandate fields.
 * **Order webhooks:** Send `order.created` / `order.updated` webhooks via `ucp/webhooks` asynchronously *after* `CompleteCheckout` succeeds so a slow webhook receiver never fails a completed checkout. Webhook signing requires an ECDSA P-256 key.
 * **Leaner MCP responses:** `mcp.WithOmitDuplicateTextContent(true)` returns structured JSON without repeating the full JSON string in text content, cutting LLM token overhead.
