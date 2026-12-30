@@ -10,7 +10,7 @@
 
 Go SDK for the **Universal Commerce Protocol (UCP)** and **Agent Payments Protocol (AP2)**.
 
-`ucp-ap2-go` lets AI shopping agents discover merchant capabilities, negotiate extensions across UCP spec versions, and authorize purchases with cryptographically bound mandates and signed settlement receipts—whether you are building a **Go merchant server**, a **multi-replica reverse-proxy gateway** in front of non-Go backends, or a **standalone AP2 verifier**.
+`ucp-ap2-go` lets AI shopping agents discover merchant capabilities, negotiate extensions across UCP spec versions, and authorize purchases with cryptographically bound mandates and signed settlement receipts—whether you are building an **autonomous shopping agent**, a **Go merchant server**, a **multi-replica reverse-proxy gateway** in front of non-Go backends, or a **standalone AP2 verifier**.
 
 Continuously verified in CI against the 4-target containerized upstream conformance suite: [`Universal-Commerce-Protocol/conformance`](https://github.com/Universal-Commerce-Protocol/conformance), [`Universal-Commerce-Protocol/ucp`](https://github.com/Universal-Commerce-Protocol/ucp), [`ucp-schema`](https://github.com/Universal-Commerce-Protocol/ucp-schema), and [`google-agentic-commerce/AP2`](https://github.com/google-agentic-commerce/AP2) (`v0.2`).
 
@@ -266,6 +266,7 @@ To try interactive web studios powered by Google ADK for Go (zero API keys requi
 - **Module Guides (`pkg.go.dev`):** [ap2/README.md](ap2/README.md) · [ucp/README.md](ucp/README.md) · [otel/README.md](otel/README.md) · [connect/README.md](connect/README.md)
 - **Interactive Demos:** [samples/README.md](samples/README.md) — Zero-API-key Go ADK web studios (`ap2-mission-control` and `ucp-deal-hunter`) and in-browser WASM builds
 - **Guides:**
+  - [docs/agent-client-guide.md](docs/agent-client-guide.md) — Building an autonomous UCP + AP2 shopping agent with `ucp/agent` or low-level REST/MCP clients
   - [docs/merchant-server-guide.md](docs/merchant-server-guide.md) — Building a Go merchant server step by step
   - [docs/google-ucp-integration.md](docs/google-ucp-integration.md) — Integrating a merchant with Google UCP using the `ucp` CLI (`ucp/cmd/ucp`) and `ucp/google` SDK
   - [docs/gateway-proxy-guide.md](docs/gateway-proxy-guide.md) — Deploying a UCP + AP2 reverse-proxy gateway in front of non-Go backends

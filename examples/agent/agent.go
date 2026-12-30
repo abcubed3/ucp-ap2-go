@@ -1,8 +1,7 @@
 // Package agent implements an autonomous UCP 2026-08-25 + AP2 v0.2 shopping
-// agent performing cached /.well-known/ucp discovery (with ETag revalidation),
-// capability + Discounts/Loyalty negotiation, cart-to-checkout conversion,
-// MerchantAuthorization verification, AP2 Autonomous mandate signing, receipt
-// verification, and signed order lifecycle webhook acknowledgment.
+// agent demo backed by [ucp.abcubed3.dev/agent], adding demo Open Mandate
+// delegation, local /.well-known/ucp profile hosting, signed order lifecycle
+// webhook reception, and interactive 3DS challenge simulation.
 package agent
 
 import (
@@ -13,12 +12,10 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -27,8 +24,8 @@ import (
 	"time"
 
 	"ap2.abcubed3.dev/mandate"
-	"ap2.abcubed3.dev/receipt"
 	"ap2.abcubed3.dev/vdc"
+	ucpagent "ucp.abcubed3.dev/agent"
 	"ucp.abcubed3.dev/ap2bridge"
 	"ucp.abcubed3.dev/discovery"
 	"ucp.abcubed3.dev/negotiate"
@@ -37,8 +34,6 @@ import (
 	ucptelemetry "ucp.abcubed3.dev/telemetry"
 	"ucp.abcubed3.dev/transport"
 	"ucp.abcubed3.dev/transport/embedded"
-	"ucp.abcubed3.dev/transport/mcp"
-	"ucp.abcubed3.dev/transport/rest"
 	"ucp.abcubed3.dev/ucpcheck"
 	"ucp.abcubed3.dev/webhooks"
 )
@@ -83,7 +78,7 @@ func DelegateOpenMandates(userPriv crypto.Signer, agentJWK *vdc.JWK, req Delegat
 		acceptItems = append(acceptItems, mandate.Item{ID: sku, Title: sku})
 	}
 
-	ocBuilder := mandate.NewOpenCheckoutMandateV2Builder().
+	oc, err := mandate.NewOpenCheckoutMandateV2Builder().
 		CNF(map[string]any{"jwk": agentJWK}).
 		AddConstraint(mandate.CheckoutLineItemsConstraint{
 			Items: []mandate.LineItemRequirements{{
@@ -93,8 +88,8 @@ func DelegateOpenMandates(userPriv crypto.Signer, agentJWK *vdc.JWK, req Delegat
 			}},
 		}).
 		IssuedAt(req.IssuedAt).
-		ExpiresAt(req.ExpiresAt)
-	oc, err := ocBuilder.Build()
+		ExpiresAt(req.ExpiresAt).
+		Build()
 	if err != nil {
 		return nil, fmt.Errorf("agent: building OpenCheckoutMandate: %w", err)
 	}
@@ -239,25 +234,15 @@ func WithDiscoveryClock(clock func() time.Time) Option {
 	}
 }
 
-// Runner executes autonomous UCP + AP2 shopping flows and hosts the agent's
-// /.well-known/ucp profile and signed order lifecycle webhook receiver.
+// Runner executes autonomous UCP + AP2 shopping flows via [ucpagent.Client]
+// and hosts the agent's /.well-known/ucp profile and signed order lifecycle
+// webhook receiver.
 type Runner struct {
-	baseURL       string
-	profileURL    string
+	client        *ucpagent.Client
 	webhookURL    string
-	httpKeyID     string
-	httpKey       *ecdsa.PrivateKey
-	ap2KeyID      string
-	ap2Key        crypto.Signer
-	ap2JWK        *vdc.JWK
-	profile       *discovery.Profile
-	fetcher       *discovery.Fetcher
 	httpClient    *http.Client
-	allowPriv     bool
 	allowLoopback bool
 	ucpHook       ucptelemetry.Hook
-	logger        *slog.Logger
-	clock         func() time.Time
 	mux           *http.ServeMux
 	whHandler     http.Handler
 	mu            sync.Mutex
@@ -289,9 +274,6 @@ func NewRunner(opts ...Option) (*Runner, error) {
 		return nil, fmt.Errorf("agent: invalid baseURL %q: %w", cfg.baseURL, err)
 	}
 	cfg.baseURL = u.String()
-	if cfg.discoveryClock == nil {
-		cfg.discoveryClock = cfg.clock
-	}
 
 	if cfg.httpKey == nil {
 		priv, genErr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -312,18 +294,36 @@ func NewRunner(opts ...Option) (*Runner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("agent: encoding HTTP signing JWK: %w", err)
 	}
-	ap2JWK, err := vdc.JWKFromPublicKey(cfg.ap2Key.Public())
-	if err != nil {
-		return nil, fmt.Errorf("agent: encoding AP2 public JWK: %w", err)
-	}
-	ap2JWK.Kid = cfg.ap2KeyID
 
 	profileURL := cfg.baseURL + cfg.profilePath
 	webhookURL := cfg.baseURL + cfg.webhookPath
 
-	profile := buildAgentProfile(httpJWK, webhookURL)
+	profile := ucpagent.DefaultProfile(&httpJWK)
+	if err := schema.EncodeExtension(&profile.Extensions, orderWebhookExtensionKey, webhookURL); err != nil {
+		return nil, fmt.Errorf("agent: encoding webhook extension: %w", err)
+	}
 	if err := discovery.VerifyProfileAuthoritiesWithOptions(profile, urlOpts); err != nil {
 		return nil, fmt.Errorf("agent: profile authority check failed: %w", err)
+	}
+
+	clientOpts := []ucpagent.Option{
+		ucpagent.WithProfileURL(profileURL),
+		ucpagent.WithProfile(profile),
+		ucpagent.WithHTTPKey(cfg.httpKeyID, cfg.httpKey),
+		ucpagent.WithAP2Signer(cfg.ap2KeyID, cfg.ap2Key),
+		ucpagent.WithTelemetryHook(cfg.ucpHook),
+		ucpagent.WithLogger(cfg.logger),
+		ucpagent.WithClock(cfg.clock),
+		ucpagent.WithDiscoveryClock(cfg.discoveryClock),
+		ucpagent.WithAllowPrivateNetworks(cfg.allowPrivate),
+		ucpagent.WithAllowInsecureLoopback(cfg.allowLoopback),
+	}
+	if cfg.httpClient != nil {
+		clientOpts = append(clientOpts, ucpagent.WithHTTPClient(cfg.httpClient))
+	}
+	client, err := ucpagent.NewClient(clientOpts...)
+	if err != nil {
+		return nil, err
 	}
 
 	effectiveHook := cfg.ucpHook
@@ -331,34 +331,12 @@ func NewRunner(opts ...Option) (*Runner, error) {
 		effectiveHook = ucptelemetry.NewMultiHook(cfg.ucpHook, ucptelemetry.NewSlogHook(cfg.logger))
 	}
 
-	fetcherOpts := []discovery.Option{
-		discovery.WithClock(cfg.discoveryClock),
-		discovery.WithTelemetryHook(effectiveHook),
-		discovery.WithAllowPrivateNetworks(cfg.allowPrivate),
-		discovery.WithAllowInsecureLoopback(cfg.allowLoopback),
-	}
-	if cfg.httpClient != nil {
-		fetcherOpts = append(fetcherOpts, discovery.WithHTTPClient(cfg.httpClient))
-	}
-	fetcher := discovery.NewFetcher(fetcherOpts...)
-
 	r := &Runner{
-		baseURL:       cfg.baseURL,
-		profileURL:    profileURL,
+		client:        client,
 		webhookURL:    webhookURL,
-		httpKeyID:     cfg.httpKeyID,
-		httpKey:       cfg.httpKey,
-		ap2KeyID:      cfg.ap2KeyID,
-		ap2Key:        cfg.ap2Key,
-		ap2JWK:        ap2JWK,
-		profile:       profile,
-		fetcher:       fetcher,
 		httpClient:    cfg.httpClient,
-		allowPriv:     cfg.allowPrivate,
 		allowLoopback: cfg.allowLoopback,
 		ucpHook:       cfg.ucpHook,
-		logger:        cfg.logger,
-		clock:         cfg.clock,
 		mux:           http.NewServeMux(),
 		merchantKey:   make(map[string]*ecdsa.PublicKey),
 		whNotify:      make(chan struct{}),
@@ -397,19 +375,16 @@ func (r *Runner) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 func (r *Runner) WebhookHandler() http.Handler { return r.whHandler }
 
 // ProfileURL returns the agent's advertised UCP profile URL.
-func (r *Runner) ProfileURL() string { return r.profileURL }
+func (r *Runner) ProfileURL() string { return r.client.ProfileURL() }
 
 // WebhookURL returns the agent's order lifecycle webhook endpoint URL.
 func (r *Runner) WebhookURL() string { return r.webhookURL }
 
 // Profile returns a deep copy of the agent's UCP discovery profile.
-func (r *Runner) Profile() *discovery.Profile { return discovery.CloneProfile(r.profile) }
+func (r *Runner) Profile() *discovery.Profile { return r.client.Profile() }
 
 // AP2PublicJWK returns the agent's delegated AP2 public JWK for cnf binding.
-func (r *Runner) AP2PublicJWK() *vdc.JWK {
-	cp := *r.ap2JWK
-	return &cp
-}
+func (r *Runner) AP2PublicJWK() *vdc.JWK { return r.client.AP2PublicJWK() }
 
 // ReceivedWebhooks returns a snapshot of verified inbound webhook events.
 func (r *Runner) ReceivedWebhooks() []webhooks.Event {
@@ -440,6 +415,12 @@ func (r *Runner) WaitForWebhooks(ctx context.Context, minCount int) ([]webhooks.
 			return r.ReceivedWebhooks(), ctx.Err()
 		}
 	}
+}
+
+// NewCommerceClient binds a signed REST or MCP [transport.CommerceClient] to
+// the discovered merchant profile.
+func (r *Runner) NewCommerceClient(ctx context.Context, prof *discovery.Profile, kind transport.TransportKind) (transport.CommerceClient, error) {
+	return r.client.NewCommerceClient(ctx, prof, kind)
 }
 
 // CheckoutConfig configures a complete autonomous checkout run via [Runner.RunAutonomousCheckout].
@@ -496,48 +477,41 @@ func (r *Runner) RunAutonomousCheckout(ctx context.Context, cfg CheckoutConfig) 
 	}
 	r.registerMerchantSigningKeys(merchantProf)
 
-	session, err := negotiate.IntersectContext(
+	sess, err := r.client.Connect(
 		ctx,
-		merchantProf,
-		r.profile,
-		negotiate.WithTelemetryHook(r.ucpHook),
-		negotiate.WithMerchantURL(cfg.MerchantURL),
-		negotiate.WithAgentProfileURL(r.profileURL),
-		negotiate.WithClock(r.clock),
+		cfg.MerchantURL,
+		ucpagent.WithMerchantProfile(merchantProf),
+		ucpagent.WithMerchantID(cfg.MerchantID),
+		ucpagent.WithConnectTransport(cfg.Transport),
+		ucpagent.WithRequireAP2(true),
+		ucpagent.WithVerifyMCPTools(cfg.Transport == transport.TransportMCP),
 	)
-	if err != nil {
-		return nil, fmt.Errorf("agent: capability negotiation failed: %w", err)
-	}
-	if !session.AP2Locked {
-		return nil, errors.New("agent: AP2 mandate extension was not locked during negotiation")
-	}
-	if !session.HasCapability(schema.DiscountExtensionID) || !session.HasCapability(schema.LoyaltyExtensionID) {
-		return nil, fmt.Errorf("agent: expected Discounts and Loyalty negotiated, got %v", session.ActiveNames())
-	}
-
-	client, err := r.NewCommerceClient(ctx, merchantProf, cfg.Transport)
 	if err != nil {
 		return nil, err
 	}
-	if closer, ok := client.(io.Closer); ok {
-		defer func() { _ = closer.Close() }()
+	defer func() { _ = sess.Close() }()
+
+	negotiated := sess.NegotiatedSession()
+	if !negotiated.HasCapability(schema.DiscountExtensionID) || !negotiated.HasCapability(schema.LoyaltyExtensionID) {
+		return nil, fmt.Errorf("agent: expected Discounts and Loyalty negotiated, got %v", negotiated.ActiveNames())
 	}
 
-	item, err := client.GetProduct(ctx, &schema.GetProductRequest{ID: cfg.ItemID})
+	commerce := sess.Commerce()
+	item, err := commerce.GetProduct(ctx, &schema.GetProductRequest{ID: cfg.ItemID})
 	if err != nil {
 		return nil, fmt.Errorf("agent: GetProduct(%q): %w", cfg.ItemID, err)
 	}
-	loc, err := client.LookupLocation(ctx, "loc_nyc")
+	loc, err := commerce.LookupLocation(ctx, "loc_nyc")
 	if err != nil {
 		return nil, fmt.Errorf("agent: LookupLocation(loc_nyc): %w", err)
 	}
 
-	cart, err := r.prepareCart(ctx, client, cfg)
+	cart, err := r.prepareCart(ctx, commerce, cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	chk, err := client.CreateCheckout(ctx, &schema.CreateCheckoutRequest{
+	chk, err := commerce.CreateCheckout(ctx, &schema.CreateCheckoutRequest{
 		CartID:   cart.ID,
 		Currency: "USD",
 		Buyer:    cfg.Buyer,
@@ -546,163 +520,72 @@ func (r *Runner) RunAutonomousCheckout(ctx context.Context, cfg CheckoutConfig) 
 		return nil, fmt.Errorf("agent: CreateCheckout: %w", err)
 	}
 
-	merchantAuth, err := ap2bridge.VerifyMerchantAuthorization(nil, chk, ap2bridge.WithProfile(merchantProf))
-	if err != nil {
-		return nil, fmt.Errorf("agent: VerifyMerchantAuthorization: %w", err)
+	instToken := ""
+	if cfg.RequireThreeDS {
+		instToken = ucpcheck.Token3DSChallenge
 	}
-
-	merchantPubKey, err := merchantAuth.Key.PublicKey()
-	if err != nil {
-		return nil, fmt.Errorf("agent: extracting verified merchant public key: %w", err)
-	}
-
-	completeReq, closedChkHash, closedPayHash, err := r.buildCompletionRequest(cfg, chk, merchantProf)
+	threeDSReconciled := false
+	completedRes, err := sess.CompleteAutonomousCheckout(ctx, chk, ucpagent.AutonomousCompletionInput{
+		MandateBindingInput: ucpagent.MandateBindingInput{
+			OpenCheckoutVDC: cfg.OpenCheckoutVDC,
+			OpenPaymentVDC:  cfg.OpenPaymentVDC,
+			Instrument:      cfg.Instrument,
+			InstrumentToken: instToken,
+			MerchantID:      cfg.MerchantID,
+		},
+		ProcessorPublicKey: cfg.ProcessorPublicKey,
+		OnCompleteInProgress: func(ctx context.Context, client transport.CommerceClient, inProgress *schema.Checkout, merchantPubKey crypto.PublicKey) (*schema.Checkout, error) {
+			if _, err := ap2bridge.VerifyMerchantAuthorization(merchantPubKey, inProgress); err != nil {
+				return nil, fmt.Errorf("agent: VerifyMerchantAuthorization(complete_in_progress): %w", err)
+			}
+			finalized, err := r.reconcileThreeDSChallenge(ctx, client, cfg, inProgress)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := ap2bridge.VerifyMerchantAuthorization(merchantPubKey, finalized); err != nil {
+				return nil, fmt.Errorf("agent: VerifyMerchantAuthorization(reconciled): %w", err)
+			}
+			threeDSReconciled = true
+			return finalized, nil
+		},
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	completed, err := client.CompleteCheckout(ctx, chk.ID, completeReq)
-	if err != nil {
-		return nil, fmt.Errorf("agent: CompleteCheckout: %w", err)
-	}
-	initialCompleted := completed
-	threeDSReconciled := false
-	if completed.Status == "complete_in_progress" {
-		if _, err := ap2bridge.VerifyMerchantAuthorization(merchantPubKey, completed); err != nil {
-			return nil, fmt.Errorf("agent: VerifyMerchantAuthorization(complete_in_progress): %w", err)
-		}
-		completed, err = r.reconcileThreeDSChallenge(ctx, client, cfg, completed)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := ap2bridge.VerifyMerchantAuthorization(merchantPubKey, completed); err != nil {
-			return nil, fmt.Errorf("agent: VerifyMerchantAuthorization(reconciled): %w", err)
-		}
-		threeDSReconciled = true
-	}
-
-	procPub := cfg.ProcessorPublicKey
-	if procPub == nil {
-		procPub, err = resolveProcessorPublicKey(merchantProf, completed)
-		if err != nil {
-			return nil, fmt.Errorf("agent: resolving processor public key: %w", err)
-		}
-	}
-
-	verifiedReceipts, err := ap2bridge.VerifyReceipts(ap2bridge.VerifyReceiptsInput{
-		Checkout:                    completed,
-		MerchantPublicKey:           merchantPubKey,
-		ProcessorPublicKey:          procPub,
-		ExpectedCheckoutMandateHash: closedChkHash,
-		ExpectedPaymentMandateHash:  closedPayHash,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("agent: VerifyReceipts: %w", err)
-	}
-
 	return &CheckoutResult{
 		DiscoveredProfile:         merchantProf,
-		NegotiatedSession:         session,
+		NegotiatedSession:         negotiated,
 		CatalogItem:               item,
 		Location:                  loc,
 		Cart:                      cart,
 		SignedCheckout:            chk,
-		MerchantAuth:              merchantAuth,
-		CompleteRequest:           completeReq,
-		InitialCompleteCheckout:   initialCompleted,
-		CompletedCheckout:         completed,
+		MerchantAuth:              completedRes.MerchantAuth,
+		CompleteRequest:           completedRes.CompleteRequest,
+		InitialCompleteCheckout:   completedRes.InitialCheckout,
+		CompletedCheckout:         completedRes.CompletedCheckout,
 		ThreeDSReconciled:         threeDSReconciled,
-		VerifiedReceipts:          verifiedReceipts,
-		ClosedCheckoutMandateHash: closedChkHash,
-		ClosedPaymentMandateHash:  closedPayHash,
+		VerifiedReceipts:          completedRes.VerifiedReceipts,
+		ClosedCheckoutMandateHash: completedRes.CheckoutMandateRef,
+		ClosedPaymentMandateHash:  completedRes.PaymentMandateRef,
 	}, nil
 }
 
 func (r *Runner) discoverAndRevalidate(ctx context.Context, merchantURL string, beforeRevalidate func()) (*discovery.Profile, error) {
-	if _, err := r.fetcher.FetchProfile(ctx, merchantURL); err != nil {
+	if _, err := r.client.Discover(ctx, merchantURL); err != nil {
 		return nil, fmt.Errorf("agent: initial discovery failed: %w", err)
 	}
-	if _, err := r.fetcher.FetchProfile(ctx, merchantURL); err != nil {
+	if _, err := r.client.Discover(ctx, merchantURL); err != nil {
 		return nil, fmt.Errorf("agent: cached discovery failed: %w", err)
 	}
 	if beforeRevalidate != nil {
 		beforeRevalidate()
 	}
-	prof, err := r.fetcher.FetchProfile(ctx, merchantURL)
+	prof, err := r.client.Discover(ctx, merchantURL)
 	if err != nil {
 		return nil, fmt.Errorf("agent: ETag revalidation discovery failed: %w", err)
 	}
 	return prof, nil
-}
-
-// NewCommerceClient binds a signed REST or MCP [transport.CommerceClient] to
-// the discovered merchant profile.
-func (r *Runner) NewCommerceClient(ctx context.Context, prof *discovery.Profile, kind transport.TransportKind) (transport.CommerceClient, error) {
-	urlOpts := discovery.URLValidationOptions{AllowInsecureLoopback: r.allowLoopback}
-	bindings, err := transport.DiscoverServiceBindingsWithOptions(prof, transport.DefaultShoppingService, urlOpts)
-	if err != nil {
-		return nil, fmt.Errorf("agent: discovering service bindings: %w", err)
-	}
-
-	switch kind {
-	case transport.TransportREST:
-		binding, ok := bindings[transport.TransportREST]
-		if !ok {
-			return nil, errors.New("agent: merchant profile missing REST binding")
-		}
-		opts := []rest.ClientOption{
-			rest.WithAgentProfileURL(r.profileURL),
-			rest.WithSigningKey(r.httpKeyID, r.httpKey),
-			rest.WithTelemetryHook(r.ucpHook),
-			rest.WithLogger(r.logger),
-			rest.WithClock(r.clock),
-			rest.WithAllowPrivateNetworks(r.allowPriv),
-			rest.WithAllowInsecureLoopback(r.allowLoopback),
-		}
-		if r.httpClient != nil {
-			opts = append(opts, rest.WithHTTPClient(r.httpClient))
-		}
-		client, err := rest.NewClient(binding.Endpoint, opts...)
-		if err != nil {
-			return nil, fmt.Errorf("agent: creating REST client: %w", err)
-		}
-		return client, nil
-
-	case transport.TransportMCP:
-		binding, ok := bindings[transport.TransportMCP]
-		if !ok {
-			return nil, errors.New("agent: merchant profile missing MCP binding")
-		}
-		opts := []mcp.ClientOption{
-			mcp.WithAgentProfileURL(r.profileURL),
-			mcp.WithSigningKey(r.httpKeyID, r.httpKey),
-			mcp.WithTelemetryHook(r.ucpHook),
-			mcp.WithLogger(r.logger),
-			mcp.WithClock(r.clock),
-			mcp.WithAllowPrivateNetworks(r.allowPriv),
-			mcp.WithAllowInsecureLoopback(r.allowLoopback),
-		}
-		if r.httpClient != nil {
-			opts = append(opts, mcp.WithHTTPClient(r.httpClient))
-		}
-		client, err := mcp.NewClient(binding.Endpoint, opts...)
-		if err != nil {
-			return nil, fmt.Errorf("agent: creating MCP client: %w", err)
-		}
-		tools, err := client.ListTools(ctx)
-		if err != nil {
-			_ = client.Close()
-			return nil, fmt.Errorf("agent: MCP ListTools: %w", err)
-		}
-		if len(tools) == 0 {
-			_ = client.Close()
-			return nil, errors.New("agent: MCP server advertised zero tools")
-		}
-		return client, nil
-
-	default:
-		return nil, fmt.Errorf("agent: unsupported transport %q", kind)
-	}
 }
 
 func (r *Runner) prepareCart(ctx context.Context, client transport.CommerceClient, cfg CheckoutConfig) (*schema.Cart, error) {
@@ -737,102 +620,6 @@ func (r *Runner) prepareCart(ctx context.Context, client transport.CommerceClien
 		return nil, fmt.Errorf("agent: UpdateCart: %w", err)
 	}
 	return updated, nil
-}
-
-func (r *Runner) buildCompletionRequest(
-	cfg CheckoutConfig,
-	chk *schema.Checkout,
-	merchantProf *discovery.Profile,
-) (*schema.CompleteCheckoutRequest, string, string, error) {
-	now := r.clock().UTC()
-	iat := now.Unix()
-	exp := now.Add(30 * time.Minute).Unix()
-
-	chkChain, err := ap2bridge.MintUCPCheckoutMandate(context.Background(), ap2bridge.MintCheckoutMandateInput{
-		RawCheckout:       chk.WireJSON(),
-		MerchantProfile:   merchantProf,
-		OpenCheckoutChain: cfg.OpenCheckoutVDC,
-		HolderSigner:      r.ap2Key,
-		HolderKeyID:       r.ap2KeyID,
-		Audience:          cfg.MerchantID,
-		Nonce:             chk.ID,
-		IssuedAt:          iat,
-		ExpiresAt:         exp,
-	})
-	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: minting CheckoutMandate: %w", err)
-	}
-
-	_, chkHash, err := ap2bridge.ReconstructCheckoutJWTFromMerchantAuth(chk.WireJSON(), vdc.HashAlgSHA256)
-	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: reconstructing checkout_jwt digest: %w", err)
-	}
-
-	totalMoney, err := ap2bridge.ToAP2Money(schema.Money{
-		Amount:   findTotalAmount(chk.Totals, "total"),
-		Currency: chk.Currency,
-	})
-	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: converting checkout total: %w", err)
-	}
-
-	cp, err := mandate.NewPaymentMandateBuilder().
-		TransactionID(chkHash).
-		Payee(mandate.Merchant{ID: cfg.MerchantID, Name: cfg.MerchantID}).
-		PaymentAmount(totalMoney).
-		PaymentInstrument(cfg.Instrument).
-		IssuedAt(iat).
-		ExpiresAt(exp).
-		Build()
-	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: building PaymentMandate: %w", err)
-	}
-	payChain, err := vdc.DelegateMandate(cfg.OpenPaymentVDC, r.ap2Key, vdc.DelegateHopOptions{
-		KeyID:    r.ap2KeyID,
-		Audience: cfg.MerchantID,
-		Nonce:    chk.ID,
-		IssuedAt: iat,
-	}, cp)
-	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: delegating PaymentMandate: %w", err)
-	}
-
-	credJSON, err := json.Marshal(map[string]string{
-		"type":  "ap2_payment_mandate",
-		"token": payChain,
-	})
-	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: marshaling payment credential: %w", err)
-	}
-
-	instToken := ""
-	if cfg.RequireThreeDS {
-		instToken = ucpcheck.Token3DSChallenge
-	}
-	req := &schema.CompleteCheckoutRequest{
-		PaymentData: &schema.PaymentInstrument{
-			ID:         cfg.Instrument.ID,
-			HandlerID:  "ap2_mandate",
-			Type:       cfg.Instrument.Type,
-			Token:      instToken,
-			Credential: credJSON,
-		},
-	}
-	if err := schema.EncodeExtension(&req.Extensions, ap2bridge.AP2BlockKey, ap2bridge.AP2CheckoutBlock{
-		CheckoutMandate: chkChain,
-	}); err != nil {
-		return nil, "", "", fmt.Errorf("agent: encoding AP2 completion block: %w", err)
-	}
-
-	chkRef, err := receipt.MandateReference(chkChain)
-	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: computing checkout mandate reference: %w", err)
-	}
-	payRef, err := receipt.MandateReference(payChain)
-	if err != nil {
-		return nil, "", "", fmt.Errorf("agent: computing payment mandate reference: %w", err)
-	}
-	return req, chkRef, payRef, nil
 }
 
 func (c *CheckoutConfig) normalize() {
@@ -914,113 +701,6 @@ func (r *Runner) recordWebhookEvent(_ context.Context, ev webhooks.Event) error 
 	r.whNotify = make(chan struct{})
 	r.mu.Unlock()
 	return nil
-}
-
-func resolveProcessorPublicKey(prof *discovery.Profile, chk *schema.Checkout) (crypto.PublicKey, error) {
-	if prof == nil {
-		return nil, errors.New("nil merchant profile")
-	}
-	var wantKid string
-	if block, ok, err := ap2bridge.ExtractAP2Block(chk); err == nil && ok && block.PaymentReceipt != "" {
-		if hdrSeg, _, cutOK := strings.Cut(block.PaymentReceipt, "."); cutOK && hdrSeg != "" {
-			if rawHdr, dErr := base64.RawURLEncoding.Strict().DecodeString(hdrSeg); dErr == nil {
-				var hdr vdc.JWSHeader
-				if json.Unmarshal(rawHdr, &hdr) == nil {
-					wantKid = hdr.Kid
-				}
-			}
-		}
-	}
-	for _, k := range prof.Keys {
-		if wantKid != "" && k.Kid != wantKid {
-			continue
-		}
-		if k.Kty != "OKP" {
-			continue
-		}
-		jwk, err := ap2bridge.SigningKeyToJWK(k)
-		if err != nil {
-			continue
-		}
-		return jwk.PublicKey()
-	}
-	return nil, fmt.Errorf("no processor signing key found in merchant profile (kid=%q)", wantKid)
-}
-
-func buildAgentProfile(jwk discovery.SigningKey, webhookURL string) *discovery.Profile {
-	prof := &discovery.Profile{
-		UCP: discovery.ProfileUCPMeta{
-			Version:         schema.SpecVersion,
-			Services:        map[string][]discovery.ServiceBinding{},
-			PaymentHandlers: map[string][]discovery.PaymentHandlerEntry{},
-			Capabilities: map[string][]discovery.CapabilityEntry{
-				schema.CapabilityCheckoutID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/checkout",
-				}},
-				schema.CapabilityCartID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/cart",
-				}},
-				schema.CapabilityCatalogID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
-				}},
-				schema.CapabilityCatalogSearchID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
-				}},
-				schema.CapabilityCatalogLookupID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/catalog",
-				}},
-				schema.CapabilityLocationID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/location",
-				}},
-				schema.CapabilityOrderID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/order",
-				}},
-				schema.DiscountExtensionID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/discount",
-					Extends: []string{schema.CapabilityCheckoutID},
-				}},
-				schema.LoyaltyExtensionID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/loyalty",
-					Extends: []string{schema.CapabilityCheckoutID},
-				}},
-				schema.AP2MandateExtensionID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/ap2-mandate",
-					Extends: []string{schema.CapabilityCheckoutID},
-					Config:  json.RawMessage(`{"vp_formats_supported":{"dc+sd-jwt":{}}}`),
-				}},
-				schema.PaymentAuthenticationExtensionID: {{
-					Version: schema.SpecVersion,
-					Spec:    "https://ucp.dev/2026-08-25/specification/payment/extensions/authentication/",
-					Schema:  "https://ucp.dev/2026-08-25/schemas/payment_authentication.schema.json",
-					Extends: []string{schema.CapabilityCheckoutID},
-				}},
-			},
-		},
-		Keys: []discovery.SigningKey{jwk},
-	}
-	if webhookURL != "" {
-		_ = schema.EncodeExtension(&prof.Extensions, orderWebhookExtensionKey, webhookURL)
-	}
-	return prof
-}
-
-func findTotalAmount(totals []schema.Total, typ string) int64 {
-	for _, t := range totals {
-		if t.Type == typ {
-			return t.Amount
-		}
-	}
-	return 0
 }
 
 func randomHex(nBytes int) string {
