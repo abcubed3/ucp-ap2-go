@@ -1,6 +1,20 @@
 (() => {
+  function resolveApiBase(raw, origin = window.location.origin) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) return "";
+    try {
+      const parsed = new URL(trimmed, origin);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+      if (parsed.origin !== origin) return "";
+      const path = parsed.pathname.replace(/\/+$/, "");
+      return path ? parsed.origin + path : "";
+    } catch {
+      return "";
+    }
+  }
+
   const params = new URLSearchParams(window.location.search);
-  const apiBase = (params.get("api") || "").replace(/\/$/, "");
+  const apiBase = resolveApiBase(params.get("api"));
   const isEmbed = params.get("embed") === "1";
   const isWasmMode = window.AP2_WASM_MODE === true || params.get("wasm") === "1";
   const wasmURL = window.AP2_WASM_URL || "./ap2-mission-control.wasm";
@@ -122,10 +136,12 @@
   }
 
   function escapeHTML(s) {
-    return String(s || "")
+    return String(s ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function formatInlineMarkdown(s) {
@@ -212,7 +228,7 @@
     const rowsHTML = pm.rows
       .map((r) => {
         const fmt = (val) =>
-          val && val.includes('{"..."') ? `<span class="redacted-pill">${escapeHTML(val)}</span>` : escapeHTML(val);
+          typeof val === "string" && val.includes('{"..."') ? `<span class="redacted-pill">${escapeHTML(val)}</span>` : escapeHTML(val);
         return `<tr>
           <td><strong>${escapeHTML(r.field)}</strong></td>
           <td>${fmt(r.wallet)}</td>
@@ -223,10 +239,10 @@
       .join("");
     root.innerHTML = `
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-        <span class="badge ${pm.redacted_merchant_hidden ? "badge-ok" : "badge-warn"}">Hidden Merchant Redacted: ${pm.redacted_merchant_hidden}</span>
-        <span class="badge ${pm.unused_instrument_hidden ? "badge-ok" : "badge-warn"}">Unused Card Redacted: ${pm.unused_instrument_hidden}</span>
-        <span class="badge">Checkout Digests: ${pm.checkout_digest_count}</span>
-        <span class="badge">Payment Digests: ${pm.payment_digest_count}</span>
+        <span class="badge ${pm.redacted_merchant_hidden ? "badge-ok" : "badge-warn"}">Hidden Merchant Redacted: ${escapeHTML(pm.redacted_merchant_hidden)}</span>
+        <span class="badge ${pm.unused_instrument_hidden ? "badge-ok" : "badge-warn"}">Unused Card Redacted: ${escapeHTML(pm.unused_instrument_hidden)}</span>
+        <span class="badge">Checkout Digests: ${escapeHTML(pm.checkout_digest_count)}</span>
+        <span class="badge">Payment Digests: ${escapeHTML(pm.payment_digest_count)}</span>
       </div>
       <table class="matrix-table">
         <thead><tr><th>Claim</th><th>User Wallet</th><th>Merchant Sees</th><th>Processor Sees</th></tr></thead>
@@ -281,7 +297,7 @@
       .map(
         (s) => `<div class="audit-step ${s.status === "ok" ? "" : "is-err"}">
           <div class="audit-num">${s.status === "ok" ? "✓" : "!"}</div>
-          <div><strong>Step ${s.step}: ${escapeHTML(s.title)}</strong><div style="color:#5b6157;font-size:11px">${escapeHTML(s.detail)}</div></div>
+          <div><strong>Step ${escapeHTML(s.step)}: ${escapeHTML(s.title)}</strong><div style="color:#5b6157;font-size:11px">${escapeHTML(s.detail)}</div></div>
         </div>`
       )
       .join("");
