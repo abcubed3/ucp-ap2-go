@@ -1032,3 +1032,185 @@ func TestMemorySettlementStoreWithMaxSettledRefs(t *testing.T) {
 		t.Fatalf("expected r1 evicted after r3 settled, got %v", err)
 	}
 }
+
+func TestProcessorFailClosedOmittedCheckoutFields(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+	mppPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(mpp): %v", err)
+	}
+	userJWK, err := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+
+	newProc := func(t *testing.T, requireMerchant bool) *processor.Processor {
+		t.Helper()
+		p, err := processor.New(processor.Config{
+			Issuer: "https://mpp.example",
+			Signer: mppPriv,
+			KeyID:  "mpp-fail-closed",
+			Clock:  fixedClock,
+			ChainVerifyBase: verify.ChainVerifyOptions{
+				RootKey:                      &userPriv.PublicKey,
+				AllowMissingExpectedAudNonce: true,
+				RequireCheckoutMerchant:      requireMerchant,
+			},
+		})
+		if err != nil {
+			t.Fatalf("processor.New: %v", err)
+		}
+		return p
+	}
+
+	issuePaymentChain := func(t *testing.T, chkHash string, amt mandate.Amount, nonce string) string {
+		t.Helper()
+		pm, err := mandate.NewPaymentMandateBuilder().
+			TransactionID(chkHash).
+			Payee(mandate.Merchant{ID: "merch_1", Name: "Shop"}).
+			PaymentAmount(amt).
+			PaymentInstrument(mandate.PaymentInstrument{ID: "pi_1", Type: "card"}).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(15 * time.Minute).Unix()).
+			Build()
+		if err != nil {
+			t.Fatalf("PaymentMandate Build: %v", err)
+		}
+		tok, err := vdc.IssueDirectPaymentMandate(userPriv, pm, vdc.MandateIssueOptions{
+			CNF: userJWK,
+			KeyBinding: &vdc.KeyBindingOptions{
+				HolderSigner: userPriv,
+				Audience:     "https://mpp.example",
+				Nonce:        nonce,
+				IssuedAt:     now.Unix(),
+			},
+		})
+		if err != nil {
+			t.Fatalf("IssueDirectPaymentMandate: %v", err)
+		}
+		return tok
+	}
+
+	rejectCases := []struct {
+		name            string
+		payload         map[string]any
+		payAmt          mandate.Amount
+		requireMerchant bool
+	}{
+		{
+			name:    "minimal_omitted_fields",
+			payload: map[string]any{"id": "chk_omitted_fields_1", "line_items": []any{}},
+			payAmt:  mandate.Amount{Amount: 99999, Currency: "EUR"},
+		},
+		{
+			name: "non_total_type_subtotal_only",
+			payload: map[string]any{
+				"id":       "chk_subtotal_only",
+				"currency": "USD",
+				"totals":   []map[string]any{{"type": "subtotal", "amount": 5000}},
+			},
+			payAmt: mandate.Amount{Amount: 5000, Currency: "USD"},
+		},
+		{
+			name: "omitted_currency",
+			payload: map[string]any{
+				"id":     "chk_no_currency",
+				"totals": []map[string]any{{"type": "total", "amount": 5000}},
+			},
+			payAmt: mandate.Amount{Amount: 5000, Currency: "USD"},
+		},
+		{
+			name: "zero_total_with_nonzero_payment",
+			payload: map[string]any{
+				"id":       "chk_zero_mismatch",
+				"currency": "USD",
+				"totals":   []map[string]any{{"type": "total", "amount": 0}},
+			},
+			payAmt: mandate.Amount{Amount: 99999, Currency: "USD"},
+		},
+		{
+			name: "missing_merchant_when_required",
+			payload: map[string]any{
+				"id":       "chk_no_merchant",
+				"currency": "USD",
+				"totals":   []map[string]any{{"type": "total", "amount": 2500}},
+			},
+			payAmt:          mandate.Amount{Amount: 2500, Currency: "USD"},
+			requireMerchant: true,
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mpp := newProc(t, tc.requireMerchant)
+			chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, tc.payload, vdc.CheckoutJWTConfig{KeyID: "merch-k1"})
+			if err != nil {
+				t.Fatalf("SignCheckoutJWT: %v", err)
+			}
+			payChain := issuePaymentChain(t, chkHash, tc.payAmt, "n_"+tc.name)
+
+			res, err := mpp.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+				PaymentMandateChain: payChain,
+				CheckoutJWT:         chkJWT,
+				MerchantPublicKey:   &merchPriv.PublicKey,
+				Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+					t.Fatalf("%s: Authorizer must NOT be invoked on checkout parity failure", tc.name)
+					return processor.AuthorizeDecision{}, nil
+				},
+			})
+			if !errors.Is(err, verify.ErrPaymentBindingMismatch) {
+				t.Fatalf("%s: got err=%v, want ErrPaymentBindingMismatch", tc.name, err)
+			}
+			if res == nil || res.Approved || res.PaymentReceipt == "" {
+				t.Fatalf("%s: expected signed rejection receipt, got %+v", tc.name, res)
+			}
+		})
+	}
+
+	t.Run("valid_zero_dollar_free_checkout_without_merchant_succeeds", func(t *testing.T) {
+		t.Parallel()
+		mpp := newProc(t, false)
+		chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, map[string]any{
+			"id":       "chk_free_0",
+			"currency": "USD",
+			"totals":   []map[string]any{{"type": "total", "amount": 0}},
+		}, vdc.CheckoutJWTConfig{KeyID: "merch-k1"})
+		if err != nil {
+			t.Fatalf("SignCheckoutJWT: %v", err)
+		}
+		payChain := issuePaymentChain(t, chkHash, mandate.Amount{Amount: 0, Currency: "USD"}, "n_free")
+
+		var authCalled bool
+		res, err := mpp.VerifyAndSettlePayment(ctx, processor.SettleRequest{
+			PaymentMandateChain: payChain,
+			CheckoutJWT:         chkJWT,
+			MerchantPublicKey:   &merchPriv.PublicKey,
+			Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+				authCalled = true
+				return processor.AuthorizeDecision{
+					Approved:              true,
+					PaymentID:             "pay_free",
+					PSPConfirmationID:     "psp_free",
+					NetworkConfirmationID: "net_free",
+				}, nil
+			},
+		})
+		if err != nil || res == nil || !res.Approved || !authCalled {
+			t.Fatalf("valid $0 free checkout failed: res=%+v err=%v authCalled=%v", res, err, authCalled)
+		}
+	})
+}

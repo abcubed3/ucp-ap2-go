@@ -280,3 +280,155 @@ func TestExtractPaymentMandateRejectsUnverifiedRawWhenCPKeyConfigured(t *testing
 		t.Fatalf("expected legacy ap2.payment_mandate fallback disabled when CP key set, got (%+v, %v)", ext, err)
 	}
 }
+
+func TestVerifyCompletionEmbeddedCheckoutOmittedFinancialFieldsFailClosed(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	iat := now.Unix()
+	exp := now.Add(30 * time.Minute).Unix()
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	userJWK, err := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+
+	buildEmbeddedMandate := func(t *testing.T, embeddedPayload map[string]any, nonce string) (string, string) {
+		t.Helper()
+		rawEmb, err := json.Marshal(embeddedPayload)
+		if err != nil {
+			t.Fatalf("json.Marshal(embedded): %v", err)
+		}
+		signedEmb, _, err := ap2bridge.SignCheckoutRaw(merchPriv, rawEmb, ap2bridge.WithKeyID("m1"))
+		if err != nil {
+			t.Fatalf("SignCheckoutRaw: %v", err)
+		}
+		var embObj map[string]any
+		if err := json.Unmarshal(signedEmb, &embObj); err != nil {
+			t.Fatalf("json.Unmarshal(signedEmb): %v", err)
+		}
+
+		// Sign a valid checkout_jwt carrying matching total & currency so VerifyCheckoutMandateChain
+		// passes and verification reaches verifyEmbeddedCheckoutTerms on the embedded checkout object.
+		chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, map[string]any{
+			"id":       "chk_emb_outer",
+			"currency": "USD",
+			"totals":   []map[string]any{{"type": "total", "amount": 5000}},
+		}, vdc.CheckoutJWTConfig{KeyID: "m1"})
+		if err != nil {
+			t.Fatalf("SignCheckoutJWT: %v", err)
+		}
+
+		claims := map[string]any{
+			"vct":           mandate.VCTCheckoutMandate,
+			"checkout_jwt":  chkJWT,
+			"checkout_hash": chkHash,
+			"checkout":      embObj,
+			"iat":           iat,
+			"exp":           exp,
+		}
+		sdTok, err := vdc.IssueSDJWT(userPriv, claims, vdc.IssueOptions{
+			CNF: userJWK,
+		})
+		if err != nil {
+			t.Fatalf("IssueSDJWT: %v", err)
+		}
+		ccTok, err := vdc.AttachKeyBinding(sdTok, userPriv, vdc.KeyBindingOptions{
+			Audience: "https://merchant.example",
+			Nonce:    nonce,
+			IssuedAt: iat,
+		})
+		if err != nil {
+			t.Fatalf("AttachKeyBinding: %v", err)
+		}
+		return ccTok, chkHash
+	}
+
+	rejectCases := []struct {
+		name            string
+		embeddedPayload map[string]any
+		expectedTotal   *mandate.Amount
+		expectedCommit  *mandate.Amount
+	}{
+		{
+			name:            "omitted_totals_and_currency_with_expected_total",
+			embeddedPayload: map[string]any{"id": "chk_emb_1", "line_items": []any{}},
+			expectedTotal:   &mandate.Amount{Amount: 5000, Currency: "USD"},
+		},
+		{
+			name: "subtotal_only_with_expected_total",
+			embeddedPayload: map[string]any{
+				"id":       "chk_emb_2",
+				"currency": "USD",
+				"totals":   []map[string]any{{"type": "subtotal", "amount": 5000}},
+			},
+			expectedTotal: &mandate.Amount{Amount: 5000, Currency: "USD"},
+		},
+		{
+			name: "omitted_currency_with_expected_total",
+			embeddedPayload: map[string]any{
+				"id":     "chk_emb_3",
+				"totals": []map[string]any{{"type": "total", "amount": 5000}},
+			},
+			expectedTotal: &mandate.Amount{Amount: 5000, Currency: "USD"},
+		},
+		{
+			name: "zero_total_with_nonzero_expected_total",
+			embeddedPayload: map[string]any{
+				"id":       "chk_emb_4",
+				"currency": "USD",
+				"totals":   []map[string]any{{"type": "total", "amount": 0}},
+			},
+			expectedTotal: &mandate.Amount{Amount: 5000, Currency: "USD"},
+		},
+		{
+			name: "omitted_currency_with_expected_commitment_total",
+			embeddedPayload: map[string]any{
+				"id":     "chk_emb_5",
+				"totals": []map[string]any{{"type": "total", "amount": 5000}},
+			},
+			expectedTotal:  &mandate.Amount{Amount: 5000, Currency: "USD"},
+			expectedCommit: &mandate.Amount{Amount: 5000, Currency: "USD"},
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			nonce := "nonce_" + tc.name
+			ccTok, chkHash := buildEmbeddedMandate(t, tc.embeddedPayload, nonce)
+			req := &schema.CompleteCheckoutRequest{}
+			if err := schema.EncodeExtension(&req.Extensions, ap2bridge.AP2BlockKey, ap2bridge.AP2CheckoutBlock{
+				CheckoutMandate: ccTok,
+			}); err != nil {
+				t.Fatalf("EncodeExtension: %v", err)
+			}
+
+			_, err := ap2bridge.VerifyCompletion(ctx, ap2bridge.CompletionInput{
+				AllowUnnegotiatedSession: true,
+				CompleteRequest:          req,
+				ExpectedCheckoutDigest:   chkHash,
+				ExpectedTotal:            tc.expectedTotal,
+				ExpectedCommitmentTotal:  tc.expectedCommit,
+				UserPublicKey:            userJWK,
+				MerchantPublicKey:        &merchPriv.PublicKey,
+				ExpectedAudience:         "https://merchant.example",
+				ExpectedNonce:            nonce,
+				RequireEmbeddedCheckout:  true,
+				VerifyOptions:            verify.ChainVerifyOptions{Clock: func() time.Time { return now.Add(time.Minute) }},
+			})
+			if !errors.Is(err, ap2bridge.ErrMandateScopeMismatch) {
+				t.Fatalf("%s: got err=%v, want ErrMandateScopeMismatch", tc.name, err)
+			}
+		})
+	}
+}

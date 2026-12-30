@@ -200,7 +200,7 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 	}
 	mode = chkChain.Mode
 
-	embeddedRaw, err := verifyEmbeddedCheckoutBinding(spanCtx, in, chkOpts, chkChain, canonPayload)
+	embeddedRaw, err := verifyEmbeddedCheckoutBinding(spanCtx, in, chkOpts, chkChain, canonPayload, effectiveCommitment)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +239,13 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 		if boundAmount == nil {
 			boundAmount = effectiveCommitment
 		}
-		if boundAmount == nil && chkChain.Checkout != nil && chkChain.Checkout.Currency != "" {
+		if boundAmount == nil && chkChain.Checkout != nil {
+			if !chkChain.Checkout.HasTotal {
+				return nil, fmt.Errorf("%w: checkout payload missing total entry", ErrMandateScopeMismatch)
+			}
+			if chkChain.Checkout.Currency == "" {
+				return nil, fmt.Errorf("%w: checkout payload missing currency", ErrMandateScopeMismatch)
+			}
 			boundAmount = &mandate.Amount{
 				Amount:   chkChain.Checkout.TotalAmount,
 				Currency: chkChain.Checkout.Currency,
@@ -252,10 +258,15 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 				payChain.ClosedMandate.PaymentAmount.Amount, payChain.ClosedMandate.PaymentAmount.Currency,
 				boundAmount.Amount, boundAmount.Currency)
 		}
-		if chkChain.Checkout != nil && chkChain.Checkout.Merchant != nil &&
-			!verify.MerchantMatches(payChain.ClosedMandate.Payee, *chkChain.Checkout.Merchant) {
-			return nil, fmt.Errorf("%w: payment payee %q != checkout merchant %q",
-				ErrMandateScopeMismatch, payChain.ClosedMandate.Payee.Name, chkChain.Checkout.Merchant.Name)
+		if chkChain.Checkout != nil {
+			if chkChain.Checkout.Merchant != nil {
+				if !verify.MerchantMatches(payChain.ClosedMandate.Payee, *chkChain.Checkout.Merchant) {
+					return nil, fmt.Errorf("%w: payment payee %q != checkout merchant %q",
+						ErrMandateScopeMismatch, payChain.ClosedMandate.Payee.Name, chkChain.Checkout.Merchant.Name)
+				}
+			} else if chkOpts.RequireCheckoutMerchant {
+				return nil, fmt.Errorf("%w: checkout payload missing merchant", ErrMandateScopeMismatch)
+			}
 		}
 	}
 

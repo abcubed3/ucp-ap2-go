@@ -43,6 +43,7 @@ type ChainVerifyOptions struct {
 	AllowMissingCheckoutPayload  bool
 	ExpectedCheckoutDigest       string
 	ExpectedTotal                *mandate.Amount
+	RequireCheckoutMerchant      bool
 	ExpectedTransactionID        string
 	ExpectedOpenCheckoutHash     string
 	Usage                        *MandateUsageContext
@@ -454,7 +455,7 @@ func VerifyDirectV2Context(ctx context.Context, input DirectV2Input, opts ChainV
 		return nil, fmt.Errorf("%w: Direct flow payment mandate must not contain open delegation hops", ErrInvalidMandate)
 	}
 
-	if err := verifyCrossMandateTerms(chkRes, payRes); err != nil {
+	if err := verifyCrossMandateTerms(chkRes, payRes, opts.RequireCheckoutMerchant); err != nil {
 		return nil, err
 	}
 
@@ -528,7 +529,7 @@ func VerifyAutonomousV2Context(ctx context.Context, input AutonomousV2Input, opt
 		return nil, fmt.Errorf("%w: Autonomous payment chain requires at least one OpenPaymentMandate hop", ErrInvalidMandate)
 	}
 
-	if err := verifyCrossMandateTerms(chkRes, payRes); err != nil {
+	if err := verifyCrossMandateTerms(chkRes, payRes, opts.RequireCheckoutMerchant); err != nil {
 		return nil, err
 	}
 
@@ -634,26 +635,36 @@ func verifyCheckoutJWTAndBinding(ctx context.Context, closed *mandate.CheckoutMa
 		return nil, nil, err
 	}
 	if opts.ExpectedTotal != nil {
-		if !checkoutCtx.hasTotal || checkoutCtx.TotalAmount != opts.ExpectedTotal.Amount || (opts.ExpectedTotal.Currency != "" && checkoutCtx.Currency != opts.ExpectedTotal.Currency) {
+		if !checkoutCtx.HasTotal || checkoutCtx.TotalAmount != opts.ExpectedTotal.Amount || checkoutCtx.Currency == "" || checkoutCtx.Currency != opts.ExpectedTotal.Currency {
 			return nil, nil, fmt.Errorf("%w: checkout total mismatch", ErrCheckoutDigestMismatch)
 		}
 	}
 	return jwtPayloadBytes, checkoutCtx, nil
 }
 
-func verifyCrossMandateTerms(chk *VerifiedCheckoutChain, pay *VerifiedPaymentChain) error {
+func verifyCrossMandateTerms(chk *VerifiedCheckoutChain, pay *VerifiedPaymentChain, requireMerchant bool) error {
 	if subtle.ConstantTimeCompare([]byte(pay.ClosedMandate.TransactionID), []byte(chk.ClosedMandate.CheckoutHash)) != 1 {
 		return fmt.Errorf("%w: payment.transaction_id != checkout.checkout_hash", ErrPaymentBindingMismatch)
 	}
 	if chk.Checkout != nil {
-		if chk.Checkout.hasTotal && pay.ClosedMandate.PaymentAmount.Amount != chk.Checkout.TotalAmount {
+		if !chk.Checkout.HasTotal {
+			return fmt.Errorf("%w: checkout payload missing total entry", ErrPaymentBindingMismatch)
+		}
+		if pay.ClosedMandate.PaymentAmount.Amount != chk.Checkout.TotalAmount {
 			return fmt.Errorf("%w: payment_amount %d != checkout total %d", ErrPaymentBindingMismatch, pay.ClosedMandate.PaymentAmount.Amount, chk.Checkout.TotalAmount)
 		}
-		if chk.Checkout.Currency != "" && pay.ClosedMandate.PaymentAmount.Currency != chk.Checkout.Currency {
+		if chk.Checkout.Currency == "" {
+			return fmt.Errorf("%w: checkout payload missing currency", ErrPaymentBindingMismatch)
+		}
+		if pay.ClosedMandate.PaymentAmount.Currency != chk.Checkout.Currency {
 			return fmt.Errorf("%w: payment currency %q != checkout currency %q", ErrPaymentBindingMismatch, pay.ClosedMandate.PaymentAmount.Currency, chk.Checkout.Currency)
 		}
-		if chk.Checkout.Merchant != nil && !MerchantMatches(pay.ClosedMandate.Payee, *chk.Checkout.Merchant) {
-			return fmt.Errorf("%w: payment payee %q != checkout merchant %q", ErrPaymentBindingMismatch, pay.ClosedMandate.Payee.Name, chk.Checkout.Merchant.Name)
+		if chk.Checkout.Merchant != nil {
+			if !MerchantMatches(pay.ClosedMandate.Payee, *chk.Checkout.Merchant) {
+				return fmt.Errorf("%w: payment payee %q != checkout merchant %q", ErrPaymentBindingMismatch, pay.ClosedMandate.Payee.Name, chk.Checkout.Merchant.Name)
+			}
+		} else if requireMerchant {
+			return fmt.Errorf("%w: checkout payload missing merchant", ErrPaymentBindingMismatch)
 		}
 	}
 	return nil
