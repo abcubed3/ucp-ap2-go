@@ -156,6 +156,12 @@ session, err := negotiate.IntersectMultiContext(
 
 Raw-JSON requests and responses can be validated against any registered version via `spec.DefaultRegistry().ValidateOperationRequest(version, op, raw)` / `ValidateOperationResponse`, and typed Go handlers can register `schema.VersionCodec` translators in `schema.CodecRegistry`.
 
+By default, `transport.EnvelopeEngine` and `transport.ServiceWrapper` enable `transport.WireValidationStrict` with `spec.DefaultRegistry()`, rejecting invalid inbound requests with `transport.ErrInvalidRequest` (HTTP `400` / MCP `CodeInvalidParams`) and invalid outbound responses with `transport.ErrInvalidResponse` (HTTP `500` / MCP `CodeInternalError`). Use `transport.WithWireValidationMode` for a staged rollout:
+* `transport.WireValidationWarnOnly` — allows non-conforming payloads through while emitting `telemetry.WireValidationWarningEvent` (surfaced via `telemetry.RecordWireValidationWarning`, `transport.WithLogger`, `ucpotel`'s `ucp.wire_validation.warnings` metric and span event) and invoking any callback configured with `transport.WithWireValidationWarningHandler`.
+* `transport.WireValidationRequestOnly` — rejects invalid inbound requests while skipping outbound response validation.
+* `transport.WireValidationStrict` *(default)* — enforces schema validation in both directions.
+* `transport.WireValidationDisabled` (or `transport.WithSpecRegistry(nil)`) — disables wire schema validation.
+
 See [ucp/example_test.go](example_test.go) for runnable GoDoc examples across all of these APIs.
 
 ---

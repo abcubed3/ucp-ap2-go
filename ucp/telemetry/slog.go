@@ -360,3 +360,26 @@ func (h *SlogHook) OnPaymentAction(ctx context.Context, ev PaymentActionEvent) {
 	}
 	l.LogAttrs(ctx, level, "ucp.payment_action", attrs...)
 }
+
+// OnWireValidationWarning logs non-fatal wire validation warnings at Warn level
+// via [RecordWireValidationWarning].
+func (h *SlogHook) OnWireValidationWarning(ctx context.Context, ev WireValidationWarningEvent) {
+	l := h.effectiveLogger()
+	if l == nil || !l.Enabled(ctx, slog.LevelWarn) {
+		return
+	}
+	var buf [5]slog.Attr
+	attrs := buf[:0]
+	attrs = append(attrs,
+		slog.String("transport", pii.SanitizeMessage(ev.Transport)),
+		slog.String("operation", pii.SanitizeMessage(ev.Operation)),
+		slog.String("direction", pii.SanitizeMessage(ev.Direction)),
+	)
+	if ev.SpecVersion != "" {
+		attrs = append(attrs, slog.String("spec_version", pii.SanitizeMessage(ev.SpecVersion)))
+	}
+	if ev.Err != nil {
+		attrs = append(attrs, slog.String("error", pii.SanitizeMessage(ev.Err.Error())))
+	}
+	l.LogAttrs(ctx, slog.LevelWarn, "ucp.wire_validation_warning", attrs...)
+}

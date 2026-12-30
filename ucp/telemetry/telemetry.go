@@ -94,6 +94,16 @@ type SignatureRejectEvent struct {
 	Err        error
 }
 
+// WireValidationWarningEvent records a non-fatal wire schema or normalization
+// validation error emitted in WireValidationWarnOnly mode.
+type WireValidationWarningEvent struct {
+	Transport   string
+	Operation   string
+	Direction   string
+	SpecVersion string
+	Err         error
+}
+
 // MCPSessionEvent records an MCP session lifecycle or validation event.
 type MCPSessionEvent struct {
 	Event      string
@@ -403,6 +413,16 @@ func RecordSignatureReject(ctx context.Context, h Hook, ev SignatureRejectEvent)
 		OnSignatureReject(context.Context, SignatureRejectEvent)
 	}); ok {
 		eh.OnSignatureReject(ctx, ev)
+	}
+}
+
+// RecordWireValidationWarning delivers ev when h implements
+// OnWireValidationWarning, or acts as a no-op otherwise.
+func RecordWireValidationWarning(ctx context.Context, h Hook, ev WireValidationWarningEvent) {
+	if wh, ok := Safe(h).(interface {
+		OnWireValidationWarning(context.Context, WireValidationWarningEvent)
+	}); ok {
+		wh.OnWireValidationWarning(ctx, ev)
 	}
 }
 

@@ -33,15 +33,16 @@ const (
 	SpanAP2Bridge          = "ucp.ap2bridge.complete"
 	SpanPaymentAction      = "ucp.payment.action"
 
-	MetricDiscoveryCacheHits   = "ucp.discovery.cache_hits"
-	MetricDiscoveryRequests    = "ucp.discovery.requests"
-	MetricClientDuration       = "ucp.client.duration"
-	MetricServerDuration       = "ucp.server.duration"
-	MetricWebhookDeliveries    = "ucp.webhook.deliveries"
-	MetricSignatureRejections  = "ucp.signature.rejections"
-	MetricMCPSessions          = "ucp.mcp.sessions"
-	MetricAP2BridgeCompletions = "ucp.ap2bridge.completions"
-	MetricPaymentActions       = "ucp.payment.actions"
+	MetricDiscoveryCacheHits     = "ucp.discovery.cache_hits"
+	MetricDiscoveryRequests      = "ucp.discovery.requests"
+	MetricClientDuration         = "ucp.client.duration"
+	MetricServerDuration         = "ucp.server.duration"
+	MetricWebhookDeliveries      = "ucp.webhook.deliveries"
+	MetricSignatureRejections    = "ucp.signature.rejections"
+	MetricMCPSessions            = "ucp.mcp.sessions"
+	MetricAP2BridgeCompletions   = "ucp.ap2bridge.completions"
+	MetricPaymentActions         = "ucp.payment.actions"
+	MetricWireValidationWarnings = "ucp.wire_validation.warnings"
 )
 
 // Option configures a UCP OpenTelemetry hook created by [NewHook].
@@ -110,18 +111,19 @@ func WithClock(clock func() time.Time) Option {
 }
 
 type hook struct {
-	tracer               trace.Tracer
-	propagator           propagation.TextMapPropagator
-	discoveryCacheHits   metric.Int64Counter
-	discoveryRequests    metric.Int64Counter
-	clientDuration       metric.Float64Histogram
-	serverDuration       metric.Float64Histogram
-	webhookDeliveries    metric.Int64Counter
-	signatureRejections  metric.Int64Counter
-	mcpSessions          metric.Int64Counter
-	ap2BridgeCompletions metric.Int64Counter
-	paymentActions       metric.Int64Counter
-	clock                func() time.Time
+	tracer                 trace.Tracer
+	propagator             propagation.TextMapPropagator
+	discoveryCacheHits     metric.Int64Counter
+	discoveryRequests      metric.Int64Counter
+	clientDuration         metric.Float64Histogram
+	serverDuration         metric.Float64Histogram
+	webhookDeliveries      metric.Int64Counter
+	signatureRejections    metric.Int64Counter
+	mcpSessions            metric.Int64Counter
+	ap2BridgeCompletions   metric.Int64Counter
+	paymentActions         metric.Int64Counter
+	wireValidationWarnings metric.Int64Counter
+	clock                  func() time.Time
 }
 
 var (
@@ -204,20 +206,26 @@ func NewHook(opts ...Option) ucptelemetry.Hook {
 		metric.WithDescription("Total UCP payment.authentication / Embedded Action events"),
 		metric.WithUnit("{event}"),
 	))
+	wireValidationWarnings := mustCounter(meter.Int64Counter(
+		MetricWireValidationWarnings,
+		metric.WithDescription("Total non-fatal UCP wire validation warnings emitted in warn-only mode"),
+		metric.WithUnit("{warning}"),
+	))
 
 	return &hook{
-		tracer:               tracer,
-		propagator:           cfg.propagator,
-		discoveryCacheHits:   discoveryCacheHits,
-		discoveryRequests:    discoveryRequests,
-		clientDuration:       clientDuration,
-		serverDuration:       serverDuration,
-		webhookDeliveries:    webhookDeliveries,
-		signatureRejections:  signatureRejections,
-		mcpSessions:          mcpSessions,
-		ap2BridgeCompletions: ap2BridgeCompletions,
-		paymentActions:       paymentActions,
-		clock:                cfg.clock,
+		tracer:                 tracer,
+		propagator:             cfg.propagator,
+		discoveryCacheHits:     discoveryCacheHits,
+		discoveryRequests:      discoveryRequests,
+		clientDuration:         clientDuration,
+		serverDuration:         serverDuration,
+		webhookDeliveries:      webhookDeliveries,
+		signatureRejections:    signatureRejections,
+		mcpSessions:            mcpSessions,
+		ap2BridgeCompletions:   ap2BridgeCompletions,
+		paymentActions:         paymentActions,
+		wireValidationWarnings: wireValidationWarnings,
+		clock:                  cfg.clock,
 	}
 }
 
@@ -801,6 +809,26 @@ func (h *hook) OnMCPSession(ctx context.Context, ev ucptelemetry.MCPSessionEvent
 	}
 }
 
+// OnWireValidationWarning increments "ucp.wire_validation.warnings" with
+// bounded attributes and attaches a span event to the active span in ctx.
+func (h *hook) OnWireValidationWarning(ctx context.Context, ev ucptelemetry.WireValidationWarningEvent) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	attrs := []attribute.KeyValue{
+		attribute.String("ucp.transport", boundedTransport(ev.Transport)),
+		attribute.String("ucp.operation", boundedOperation(ev.Operation)),
+		attribute.String("ucp.direction", boundedWireValidationDirection(ev.Direction)),
+		attribute.String("ucp.version", boundedSpecVersion(ev.SpecVersion)),
+	}
+	if h.wireValidationWarnings != nil {
+		h.wireValidationWarnings.Add(ctx, 1, metric.WithAttributes(attrs...))
+	}
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		span.AddEvent("ucp.wire_validation.warning", trace.WithAttributes(attrs...))
+	}
+}
+
 type metaCarrier map[string]any
 
 func (m metaCarrier) Get(key string) string {
@@ -1071,6 +1099,72 @@ func boundedActionOutcome(ev ucptelemetry.PaymentActionEvent) string {
 	default:
 		return "other"
 	}
+}
+
+func boundedTransport(transportName string) string {
+	switch strings.TrimSpace(transportName) {
+	case "", "rest", "mcp", "a2a", "embedded", "connect":
+		return strings.TrimSpace(transportName)
+	default:
+		return "other"
+	}
+}
+
+func boundedOperation(op string) string {
+	switch strings.TrimSpace(op) {
+	case "",
+		"search_catalog",
+		"lookup_catalog",
+		"get_product",
+		"lookup_catalog_item",
+		"search_locations",
+		"lookup_location",
+		"lookup_locations",
+		"ask",
+		"create_cart",
+		"get_cart",
+		"update_cart",
+		"cancel_cart",
+		"create_checkout",
+		"get_checkout",
+		"update_checkout",
+		"complete_checkout",
+		"cancel_checkout",
+		"get_order",
+		"update_order",
+		"cancel_order":
+		return strings.TrimSpace(op)
+	default:
+		return "other"
+	}
+}
+
+func boundedWireValidationDirection(direction string) string {
+	switch strings.TrimSpace(direction) {
+	case "", "request", "response":
+		return strings.TrimSpace(direction)
+	default:
+		return "other"
+	}
+}
+
+func boundedSpecVersion(version string) string {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		return ""
+	}
+	if len(v) == 10 && v[4] == '-' && v[7] == '-' {
+		for i := range len(v) {
+			if i == 4 || i == 7 {
+				continue
+			}
+			if v[i] < '0' || v[i] > '9' {
+				return "other"
+			}
+		}
+		return v
+	}
+	return "other"
 }
 
 func cmpOrString(a, b string) string {

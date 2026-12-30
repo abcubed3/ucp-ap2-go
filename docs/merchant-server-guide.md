@@ -185,6 +185,41 @@ mux.Handle("/ucp/", signRespMW(restHandler))
 
 ---
 
+## Wire validation & staged rollout
+
+By default, `transport.NewServiceWrapperFromHandlers` and `transport.NewEnvelopeEngine` enforce `transport.WireValidationStrict` against `spec.DefaultRegistry()`:
+
+* Invalid inbound requests fail with `transport.ErrInvalidRequest` (**HTTP 400** on REST, `CodeInvalidParams` on MCP).
+* Invalid outbound responses fail with `transport.ErrInvalidResponse` (**HTTP 500** on REST, `CodeInternalError` on MCP).
+
+When migrating an existing store onto UCP schemas, roll out enforcement incrementally with `transport.WithWireValidationMode`:
+
+1. **`transport.WireValidationWarnOnly`** — validates both directions without rejecting traffic, emitting `telemetry.WireValidationWarningEvent` (logged at `WARN` via `transport.WithLogger`, counted under `ucp.wire_validation.warnings` with a span event via `ucpotel.NewHook`) and calling any callback registered with `transport.WithWireValidationWarningHandler`.
+2. **`transport.WireValidationRequestOnly`** — enforces inbound request validation (`400`) while allowing outbound responses through.
+3. **`transport.WireValidationStrict`** *(default)* — enforces both inbound request and outbound response validation.
+
+Pass `transport.WithWireValidationMode(transport.WireValidationDisabled)` or `transport.WithSpecRegistry(nil)` to disable wire schema validation entirely.
+
+```go
+wrapper := transport.NewServiceWrapperFromHandlers(
+	handlers,
+	transport.WithMerchantProfile(prof),
+	transport.WithTelemetryHook(ucpHook),
+	transport.WithWireValidationMode(transport.WireValidationWarnOnly),
+	transport.WithWireValidationWarningHandler(func(ctx context.Context, ev telemetry.WireValidationWarningEvent) {
+		slog.WarnContext(ctx, "ucp wire validation warning",
+			"transport", ev.Transport,
+			"operation", ev.Operation,
+			"direction", ev.Direction,
+			"spec_version", ev.SpecVersion,
+			"err", ev.Err,
+		)
+	}),
+)
+```
+
+---
+
 ## Helpful tips
 
 * **Buyer-recoverable errors & 3DS Embedded Actions:** Return `transport.NewRecoverableError(&schema.RecoverableError{...})` for issues a buyer can fix (such as an invalid discount code, `continue_url` step, or `dev.ucp.common.payment.authentication` 3DS Embedded Action challenge). Error messages are scrubbed automatically to avoid leaking PII, and checkouts in `complete_in_progress` freeze mutating `UpdateCheckout`/`CompleteCheckout` turns (`409`) until reconciled via `ucp/transport/embedded`.

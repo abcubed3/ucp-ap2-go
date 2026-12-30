@@ -316,7 +316,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 			return nil, err
 		}
 	}
-	reqCanonical, err := e.validateRequest(env.SpecVersion, op, env.Session, env.RawRequest)
+	reqCanonical, err := e.validateRequest(spanCtx, transportName, env.SpecVersion, op, env.Session, env.RawRequest)
 	if err != nil {
 		ev.StatusCode = HTTPStatusForError(err)
 		ev.Err = err
@@ -428,7 +428,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 				ev.Err = recErr
 				return nil, recErr
 			}
-			if vErr := e.validateResponse(env.SpecVersion, op, env.Session, recRes.RawBody, nil); vErr != nil {
+			if vErr := e.validateResponse(spanCtx, transportName, env.SpecVersion, op, env.Session, recRes.RawBody, nil); vErr != nil {
 				ev.StatusCode = HTTPStatusForError(vErr)
 				ev.Err = vErr
 				return nil, vErr
@@ -479,7 +479,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 			}
 			res.RawBody = raw
 		}
-		if vErr := e.validateResponse(env.SpecVersion, op, env.Session, res.RawBody, nil); vErr != nil {
+		if vErr := e.validateResponse(spanCtx, transportName, env.SpecVersion, op, env.Session, res.RawBody, nil); vErr != nil {
 			ev.StatusCode = HTTPStatusForError(vErr)
 			ev.Err = vErr
 			return nil, vErr
@@ -520,7 +520,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 	if canonCarrier != nil && !canonCarrier.respWireMutated && len(canonCarrier.respCanonical) > 0 {
 		canonicalResp = canonCarrier.respCanonical
 	}
-	if vErr := e.validateResponse(env.SpecVersion, op, env.Session, res.RawBody, canonicalResp); vErr != nil {
+	if vErr := e.validateResponse(spanCtx, transportName, env.SpecVersion, op, env.Session, res.RawBody, canonicalResp); vErr != nil {
 		ev.StatusCode = HTTPStatusForError(vErr)
 		ev.Err = vErr
 		return nil, vErr
@@ -643,7 +643,21 @@ func (e *EnvelopeEngine) verifyLinkedIdentity(ctx context.Context, op string, me
 	return linked.Clone(), telemetry.AuthOutcomeAuthenticated, nil
 }
 
-func (e *EnvelopeEngine) validateRequest(specVersion, op string, session *negotiate.NegotiatedSession, raw []byte) ([]byte, error) {
+func (e *EnvelopeEngine) recordWireValidationWarning(ctx context.Context, transportName, op, direction, specVersion string, err error) {
+	ev := telemetry.WireValidationWarningEvent{
+		Transport:   transportName,
+		Operation:   op,
+		Direction:   direction,
+		SpecVersion: specVersion,
+		Err:         err,
+	}
+	telemetry.RecordWireValidationWarning(ctx, e.cfg.hook, ev)
+	if e.cfg.wireValidationWarnFn != nil {
+		e.cfg.wireValidationWarnFn(ctx, ev)
+	}
+}
+
+func (e *EnvelopeEngine) validateRequest(ctx context.Context, transportName, specVersion, op string, session *negotiate.NegotiatedSession, raw []byte) ([]byte, error) {
 	if e.cfg.specRegistry == nil || e.cfg.wireValidationMode == WireValidationDisabled {
 		return nil, nil
 	}
@@ -655,6 +669,7 @@ func (e *EnvelopeEngine) validateRequest(specVersion, op string, session *negoti
 			normalized, normErr := rc.NormalizeRequestJSON(op, raw)
 			if normErr != nil {
 				if e.cfg.wireValidationMode == WireValidationWarnOnly {
+					e.recordWireValidationWarning(ctx, transportName, op, "request", specVersion, normErr)
 					return nil, nil
 				}
 				return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, normErr)
@@ -672,6 +687,7 @@ func (e *EnvelopeEngine) validateRequest(specVersion, op string, session *negoti
 	}
 	if err != nil {
 		if e.cfg.wireValidationMode == WireValidationWarnOnly {
+			e.recordWireValidationWarning(ctx, transportName, op, "request", specVersion, err)
 			return canonicalReq, nil
 		}
 		if op == OpCompleteCheckout && session != nil && session.HasCapability(schema.AP2MandateExtensionID) &&
@@ -686,7 +702,7 @@ func (e *EnvelopeEngine) validateRequest(specVersion, op string, session *negoti
 	return canonicalReq, nil
 }
 
-func (e *EnvelopeEngine) validateResponse(specVersion, op string, session *negotiate.NegotiatedSession, raw, canonicalRaw []byte) error {
+func (e *EnvelopeEngine) validateResponse(ctx context.Context, transportName, specVersion, op string, session *negotiate.NegotiatedSession, raw, canonicalRaw []byte) error {
 	if e.cfg.specRegistry == nil ||
 		e.cfg.wireValidationMode == WireValidationDisabled ||
 		e.cfg.wireValidationMode == WireValidationRequestOnly {
@@ -702,6 +718,7 @@ func (e *EnvelopeEngine) validateResponse(specVersion, op string, session *negot
 			normalized, normErr := rc.NormalizeRequestJSON(op, raw)
 			if normErr != nil {
 				if e.cfg.wireValidationMode == WireValidationWarnOnly {
+					e.recordWireValidationWarning(ctx, transportName, op, "response", specVersion, normErr)
 					return nil
 				}
 				return fmt.Errorf("%w: %w", ErrInvalidResponse, normErr)
@@ -718,6 +735,7 @@ func (e *EnvelopeEngine) validateResponse(specVersion, op string, session *negot
 	}
 	if err != nil {
 		if e.cfg.wireValidationMode == WireValidationWarnOnly {
+			e.recordWireValidationWarning(ctx, transportName, op, "response", specVersion, err)
 			return nil
 		}
 		return fmt.Errorf("%w: %w", ErrInvalidResponse, err)
