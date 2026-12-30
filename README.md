@@ -1,8 +1,18 @@
 # ucp-ap2-go
 
+[![UCP Conformance](https://img.shields.io/github/actions/workflow/status/abcubed3/ucp-ap2-go/conformance.yml?label=UCP%20Conformance%20%282026-08-25%29)](https://github.com/abcubed3/ucp-ap2-go/actions/workflows/conformance.yml)
+[![AP2 Spec](https://img.shields.io/badge/AP2-v0.2-0A7B83)](https://ap2.abcubed3.dev)
+[![CI](https://img.shields.io/github/actions/workflow/status/abcubed3/ucp-ap2-go/ci.yml?branch=main&label=CI)](https://github.com/abcubed3/ucp-ap2-go/actions/workflows/ci.yml)
+[![Go Reference (ucp)](https://pkg.go.dev/badge/ucp.abcubed3.dev.svg)](https://pkg.go.dev/ucp.abcubed3.dev)
+[![Go Reference (ap2)](https://pkg.go.dev/badge/ap2.abcubed3.dev.svg)](https://pkg.go.dev/ap2.abcubed3.dev)
+[![Go Version](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)](go.work)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 Go SDK for the **Universal Commerce Protocol (UCP)** and **Agent Payments Protocol (AP2)**.
 
 `ucp-ap2-go` lets AI shopping agents discover merchant capabilities, negotiate extensions across UCP spec versions, and authorize purchases with cryptographically bound mandates and signed settlement receipts—whether you are building a **Go merchant server**, a **multi-replica reverse-proxy gateway** in front of non-Go backends, or a **standalone AP2 verifier**.
+
+Continuously verified in CI against the 4-target containerized upstream conformance suite: [`Universal-Commerce-Protocol/conformance`](https://github.com/Universal-Commerce-Protocol/conformance), [`Universal-Commerce-Protocol/ucp`](https://github.com/Universal-Commerce-Protocol/ucp), [`ucp-schema`](https://github.com/Universal-Commerce-Protocol/ucp-schema), and [`google-agentic-commerce/AP2`](https://github.com/google-agentic-commerce/AP2) (`v0.2`).
 
 ---
 
@@ -29,6 +39,101 @@ go get ucp.abcubed3.dev/connect@v0.5.0
 # Optional Google UCP merchant integration CLI (keygen, init, serve, validate, webhook, feed, mtls)
 go install ucp.abcubed3.dev/cmd/ucp@latest
 ```
+
+---
+
+## Architecture: How UCP Checkout Wraps AP2 Mandates
+
+### Layered SDK & Transport Architecture
+
+```mermaid
+flowchart TB
+    Caller["AI Shopping Agents, Platforms, and Browsers"]
+
+    subgraph UCP["UCP Transport & Envelope Layer (ucp.abcubed3.dev)"]
+        Discovery["Discovery (/.well-known/ucp) & Negotiation"]
+        Signing["RFC 9421 ECDSA P-256 Request & Webhook Signing (ucp/signing)"]
+        Engine["Raw-JSON EnvelopeEngine (rest, mcp, a2a, connect, proxy)"]
+        State["Atomic Stores (CheckoutSessionStore AP2Locked, IdempotencyStore)"]
+    end
+
+    subgraph Bridge["AP2 Bridge (ucp/ap2bridge)"]
+        SignCheckout["SignCheckout (ap2.merchant_authorization)"]
+        VerifyComplete["VerifyCompletion & RedemptionStore (anti-replay & cumulative budget)"]
+        AttachReceipts["AttachReceipts (CheckoutReceipt & PaymentReceipt)"]
+    end
+
+    subgraph AP2["Standalone AP2 Core (ap2.abcubed3.dev, stdlib-only)"]
+        JCS["jcs (RFC 8785 canonicalization excluding 'ap2')"]
+        VDC["vdc (ES256/EdDSA detached JWS & RFC 9901 dSD-JWT + kb+jwt)"]
+        Verify["verify (VerifyDirectContext, VerifyAutonomousContext, 5-step VerifyDispute)"]
+        Receipt["receipt (CheckoutReceipt & PaymentReceipt)"]
+    end
+
+    subgraph Obs["Observability API Adapters (zero otel/sdk dependency)"]
+        UCPOTel["ucp.abcubed3.dev/otel (W3C traceparent/tracestate)"]
+        AP2OTel["ap2.abcubed3.dev/otel (SpanObserver & RoleObserver)"]
+    end
+
+    Caller --> Discovery
+    Caller --> Signing
+    Signing --> Engine
+    Engine --> State
+    Engine --> SignCheckout
+    Engine --> VerifyComplete
+    Engine --> AttachReceipts
+
+    SignCheckout --> JCS
+    SignCheckout --> VDC
+    VerifyComplete --> Verify
+    VerifyComplete --> VDC
+    AttachReceipts --> Receipt
+
+    UCP -.-> UCPOTel
+    AP2 -.-> AP2OTel
+```
+
+### Wire Envelope & Cryptographic Mandate Binding
+
+```mermaid
+flowchart LR
+    subgraph Resp["1. CreateCheckout / UpdateCheckout Response"]
+        Outer1["UCP Checkout JSON (id, line_items, totals, currency, ucp)"]
+        MerchAuth["ap2.merchant_authorization (detached JWS over JCS(Checkout without 'ap2'))"]
+        Outer1 --- MerchAuth
+    end
+
+    subgraph Req["2. CompleteCheckout Request"]
+        Outer2["UCP CompleteCheckoutRequest"]
+        CM["ap2.checkout_mandate (OpenCheckoutMandateV2 -> CheckoutMandate dSD-JWT + kb+jwt; checkout_hash & checkout_jwt)"]
+        PM["payment_data -> ap2.payment_mandate (OpenPaymentMandateV2 -> PaymentMandate dSD-JWT + kb+jwt; amount, currency, checkout_hash)"]
+        Outer2 --- CM
+        Outer2 --- PM
+    end
+
+    subgraph Check["Binding Verification (ap2bridge.VerifyCompletion)"]
+        Hash["checkout_hash == SHA-256(JCS(Checkout without 'ap2'))"]
+        StoreCheck["Matches ap2.merchant_authorization & CheckoutSessionStore (ExpectedCheckoutDigest, ExpectedTotal)"]
+        Hash --> StoreCheck
+    end
+
+    subgraph Done["3. Completed Checkout Response"]
+        Outer3["UCP Checkout (status: completed, order)"]
+        CR["CheckoutReceipt (Merchant JWS)"]
+        PR["PaymentReceipt (Processor JWS)"]
+        Outer3 --- CR
+        Outer3 --- PR
+    end
+
+    MerchAuth --> CM
+    CM --> Hash
+    PM --> Hash
+    StoreCheck --> Outer3
+```
+
+- **Byte-preserving envelope splicing**: `schema.ParseTopLevelEnvelope` and `schema.SpliceTopLevelFields` inject `"ucp"` and `"ap2"` fields without rewriting custom merchant JSON, preserving RFC 8785 JCS integrity end-to-end.
+- **Strict curve separation**: UCP HTTP Message Signatures and webhooks (`ucp/signing`, `ucp/webhooks`) enforce **ECDSA P-256** (`ecdsa-p256-sha256`), while AP2 mandates, `merchant_authorization`, and receipts (`ap2/vdc`, `ap2/receipt`) support **ES256** and **EdDSA**.
+- **Multi-replica safety**: `CheckoutSessionStore` (`AP2Locked` anti-downgrade guard), `IdempotencyStore`, and `RedemptionStore` (anti-replay and cumulative budget) decouple stateless cryptographic verification in `ap2/verify` from atomic persistence.
 
 ---
 

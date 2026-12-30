@@ -1,9 +1,8 @@
 # Local design and architecture documentation
 docs/internal/
 
-# Local feature implementation plans
-implementation/
-implementations/
+# notes
+notes.md
 
 # macOS metadata
 .DS_Store
