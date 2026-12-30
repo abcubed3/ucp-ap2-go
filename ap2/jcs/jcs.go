@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -184,6 +185,99 @@ func canonicalizeInto(raw []byte, buf *bytes.Buffer, excludeKey string, requireO
 	}
 	writeNode(buf, node)
 	return nil
+}
+
+// Validate checks that raw is valid RFC 8785 JSON without sorting object keys,
+// formatting numbers, or allocating an output buffer. It enforces the same
+// rules as [Canonicalize]: valid UTF-8, no duplicate object keys at any depth,
+// no lone UTF-16 surrogates, finite RFC 8785 numbers, nesting depth <= 512,
+// and no trailing bytes.
+func Validate(raw []byte) (err error) {
+	if !utf8.Valid(raw) {
+		return fmt.Errorf("%w: invalid UTF-8", ErrInvalidJSON)
+	}
+	state := parserPool.Get().(*parserState)
+	defer func() {
+		putParserState(state, err != nil)
+	}()
+
+	p := parser{src: raw, state: state}
+	p.skipWS()
+	if p.pos >= len(p.src) {
+		return fmt.Errorf("%w: empty input", ErrInvalidJSON)
+	}
+	if err := p.validateValue(); err != nil {
+		return err
+	}
+	p.skipWS()
+	if p.pos != len(p.src) {
+		return fmt.Errorf("%w: trailing byte at offset %d", ErrInvalidJSON, p.pos)
+	}
+	return nil
+}
+
+// DecodeObject validates raw against the same RFC 8785 rules as [Canonicalize]
+// and decodes the top-level JSON object directly into a map[string]any with
+// [json.Number] values in a single pass. All returned strings and numbers are
+// freshly copied and safe from input or sync.Pool aliasing.
+func DecodeObject(raw []byte) (obj map[string]any, err error) {
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("%w: invalid UTF-8", ErrInvalidJSON)
+	}
+	state := parserPool.Get().(*parserState)
+	defer func() {
+		putParserState(state, err != nil)
+	}()
+
+	p := parser{src: raw, state: state}
+	p.skipWS()
+	if p.pos >= len(p.src) {
+		return nil, fmt.Errorf("%w: empty input", ErrInvalidJSON)
+	}
+	if p.src[p.pos] != '{' {
+		return nil, fmt.Errorf("%w: expected top-level JSON object", ErrInvalidJSON)
+	}
+	obj, err = p.decodeObject()
+	if err != nil {
+		return nil, err
+	}
+	p.skipWS()
+	if p.pos != len(p.src) {
+		return nil, fmt.Errorf("%w: trailing byte at offset %d", ErrInvalidJSON, p.pos)
+	}
+	return obj, nil
+}
+
+// DecodeArray validates raw against the same RFC 8785 rules as [Canonicalize]
+// and decodes the top-level JSON array directly into a []any with [json.Number]
+// values in a single pass. All returned strings and numbers are freshly copied
+// and safe from input or sync.Pool aliasing.
+func DecodeArray(raw []byte) (arr []any, err error) {
+	if !utf8.Valid(raw) {
+		return nil, fmt.Errorf("%w: invalid UTF-8", ErrInvalidJSON)
+	}
+	state := parserPool.Get().(*parserState)
+	defer func() {
+		putParserState(state, err != nil)
+	}()
+
+	p := parser{src: raw, state: state}
+	p.skipWS()
+	if p.pos >= len(p.src) {
+		return nil, fmt.Errorf("%w: empty input", ErrInvalidJSON)
+	}
+	if p.src[p.pos] != '[' {
+		return nil, fmt.Errorf("%w: expected top-level JSON array", ErrInvalidJSON)
+	}
+	arr, err = p.decodeArray()
+	if err != nil {
+		return nil, err
+	}
+	p.skipWS()
+	if p.pos != len(p.src) {
+		return nil, fmt.Errorf("%w: trailing byte at offset %d", ErrInvalidJSON, p.pos)
+	}
+	return arr, nil
 }
 
 type nodeKind uint8
@@ -565,19 +659,19 @@ func parseHex4(b []byte) (rune, bool) {
 	return val, true
 }
 
-func (p *parser) parseNumber() (float64, error) {
+func (p *parser) scanNumber() ([]byte, float64, error) {
 	start := p.pos
 	if p.src[p.pos] == '-' {
 		p.pos++
 		if p.pos >= len(p.src) {
-			return 0, fmt.Errorf("%w: lone '-'", ErrInvalidNumber)
+			return nil, 0, fmt.Errorf("%w: lone '-'", ErrInvalidNumber)
 		}
 	}
 	switch {
 	case p.src[p.pos] == '0':
 		p.pos++
 		if p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
-			return 0, fmt.Errorf("%w: leading zero", ErrInvalidNumber)
+			return nil, 0, fmt.Errorf("%w: leading zero", ErrInvalidNumber)
 		}
 	case p.src[p.pos] >= '1' && p.src[p.pos] <= '9':
 		p.pos++
@@ -585,13 +679,13 @@ func (p *parser) parseNumber() (float64, error) {
 			p.pos++
 		}
 	default:
-		return 0, fmt.Errorf("%w: expected digit at offset %d", ErrInvalidNumber, p.pos)
+		return nil, 0, fmt.Errorf("%w: expected digit at offset %d", ErrInvalidNumber, p.pos)
 	}
 
 	if p.pos < len(p.src) && p.src[p.pos] == '.' {
 		p.pos++
 		if p.pos >= len(p.src) || p.src[p.pos] < '0' || p.src[p.pos] > '9' {
-			return 0, fmt.Errorf("%w: missing fractional digits", ErrInvalidNumber)
+			return nil, 0, fmt.Errorf("%w: missing fractional digits", ErrInvalidNumber)
 		}
 		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
 			p.pos++
@@ -604,23 +698,338 @@ func (p *parser) parseNumber() (float64, error) {
 			p.pos++
 		}
 		if p.pos >= len(p.src) || p.src[p.pos] < '0' || p.src[p.pos] > '9' {
-			return 0, fmt.Errorf("%w: missing exponent digits", ErrInvalidNumber)
+			return nil, 0, fmt.Errorf("%w: missing exponent digits", ErrInvalidNumber)
 		}
 		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
 			p.pos++
 		}
 	}
 
-	f, err := strconv.ParseFloat(string(p.src[start:p.pos]), 64)
+	raw := p.src[start:p.pos]
+	f, err := strconv.ParseFloat(string(raw), 64)
 	if err != nil {
 		if !errors.Is(err, strconv.ErrRange) || math.IsInf(f, 0) {
-			return 0, fmt.Errorf("%w: %w", ErrInvalidNumber, err)
+			return nil, 0, fmt.Errorf("%w: %w", ErrInvalidNumber, err)
 		}
 	}
 	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, fmt.Errorf("%w: non-finite value", ErrInvalidNumber)
+		return nil, 0, fmt.Errorf("%w: non-finite value", ErrInvalidNumber)
 	}
-	return f, nil
+	return raw, f, nil
+}
+
+func (p *parser) parseNumber() (float64, error) {
+	_, f, err := p.scanNumber()
+	return f, err
+}
+
+func (p *parser) skipLiteral(lit string) error {
+	if p.pos+len(lit) > len(p.src) || string(p.src[p.pos:p.pos+len(lit)]) != lit {
+		return fmt.Errorf("%w: invalid literal at offset %d", ErrInvalidJSON, p.pos)
+	}
+	p.pos += len(lit)
+	return nil
+}
+
+func (p *parser) validateValue() error {
+	p.skipWS()
+	if p.pos >= len(p.src) {
+		return fmt.Errorf("%w: unexpected EOF", ErrInvalidJSON)
+	}
+	switch p.src[p.pos] {
+	case '{':
+		return p.validateObject()
+	case '[':
+		return p.validateArray()
+	case '"':
+		_, err := p.parseString()
+		return err
+	case 't':
+		return p.skipLiteral("true")
+	case 'f':
+		return p.skipLiteral("false")
+	case 'n':
+		return p.skipLiteral("null")
+	default:
+		if p.src[p.pos] == '-' || (p.src[p.pos] >= '0' && p.src[p.pos] <= '9') {
+			_, _, err := p.scanNumber()
+			return err
+		}
+		return fmt.Errorf("%w: unexpected token %q at offset %d", ErrInvalidJSON, p.src[p.pos], p.pos)
+	}
+}
+
+func (p *parser) validateObject() error {
+	if p.depth >= maxNestingDepth {
+		return ErrMaxDepthExceeded
+	}
+	depth := p.depth
+	p.depth++
+
+	p.pos++ // skip '{'
+	p.skipWS()
+	if p.pos >= len(p.src) {
+		return fmt.Errorf("%w: unterminated object", ErrInvalidJSON)
+	}
+	if p.src[p.pos] == '}' {
+		p.pos++
+		p.depth--
+		return nil
+	}
+
+	for len(p.state.objFrames) <= depth {
+		p.state.objFrames = append(p.state.objFrames, nil)
+	}
+	frame := p.state.objFrames[depth][:0]
+	var seen map[string]struct{}
+
+	for {
+		p.skipWS()
+		if p.pos >= len(p.src) || p.src[p.pos] != '"' {
+			return fmt.Errorf("%w: expected object key string at offset %d", ErrInvalidJSON, p.pos)
+		}
+		key, err := p.parseString()
+		if err != nil {
+			return err
+		}
+
+		if seen != nil {
+			if _, dup := seen[string(key)]; dup {
+				return fmt.Errorf("%w: %q", ErrDuplicateKey, key)
+			}
+			seen[string(key)] = struct{}{}
+		} else {
+			for i := range frame {
+				if bytes.Equal(frame[i].key, key) {
+					return fmt.Errorf("%w: %q", ErrDuplicateKey, key)
+				}
+			}
+			if len(frame) >= 8 {
+				seen = make(map[string]struct{}, len(frame)+4)
+				for i := range frame {
+					seen[string(frame[i].key)] = struct{}{}
+				}
+				seen[string(key)] = struct{}{}
+			}
+			frame = append(frame, member{key: key})
+		}
+
+		p.skipWS()
+		if p.pos >= len(p.src) || p.src[p.pos] != ':' {
+			return fmt.Errorf("%w: expected ':' at offset %d", ErrInvalidJSON, p.pos)
+		}
+		p.pos++
+
+		if err := p.validateValue(); err != nil {
+			return err
+		}
+
+		p.skipWS()
+		if p.pos >= len(p.src) {
+			return fmt.Errorf("%w: unterminated object", ErrInvalidJSON)
+		}
+		switch p.src[p.pos] {
+		case ',':
+			p.pos++
+		case '}':
+			p.pos++
+			clear(frame)
+			p.state.objFrames[depth] = frame[:0]
+			p.depth--
+			return nil
+		default:
+			return fmt.Errorf("%w: expected ',' or '}' at offset %d", ErrInvalidJSON, p.pos)
+		}
+	}
+}
+
+func (p *parser) validateArray() error {
+	if p.depth >= maxNestingDepth {
+		return ErrMaxDepthExceeded
+	}
+	p.depth++
+
+	p.pos++ // skip '['
+	p.skipWS()
+	if p.pos >= len(p.src) {
+		return fmt.Errorf("%w: unterminated array", ErrInvalidJSON)
+	}
+	if p.src[p.pos] == ']' {
+		p.pos++
+		p.depth--
+		return nil
+	}
+
+	for {
+		if err := p.validateValue(); err != nil {
+			return err
+		}
+
+		p.skipWS()
+		if p.pos >= len(p.src) {
+			return fmt.Errorf("%w: unterminated array", ErrInvalidJSON)
+		}
+		switch p.src[p.pos] {
+		case ',':
+			p.pos++
+		case ']':
+			p.pos++
+			p.depth--
+			return nil
+		default:
+			return fmt.Errorf("%w: expected ',' or ']' at offset %d", ErrInvalidJSON, p.pos)
+		}
+	}
+}
+
+func (p *parser) decodeValue() (any, error) {
+	p.skipWS()
+	if p.pos >= len(p.src) {
+		return nil, fmt.Errorf("%w: unexpected EOF", ErrInvalidJSON)
+	}
+	switch p.src[p.pos] {
+	case '{':
+		return p.decodeObject()
+	case '[':
+		return p.decodeArray()
+	case '"':
+		s, err := p.parseString()
+		if err != nil {
+			return nil, err
+		}
+		out := string(s)
+		p.state.scratch = p.state.scratch[:0]
+		return out, nil
+	case 't':
+		if err := p.skipLiteral("true"); err != nil {
+			return nil, err
+		}
+		return true, nil
+	case 'f':
+		if err := p.skipLiteral("false"); err != nil {
+			return nil, err
+		}
+		return false, nil
+	case 'n':
+		if err := p.skipLiteral("null"); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	default:
+		if p.src[p.pos] == '-' || (p.src[p.pos] >= '0' && p.src[p.pos] <= '9') {
+			rawNum, _, err := p.scanNumber()
+			if err != nil {
+				return nil, err
+			}
+			return json.Number(string(rawNum)), nil
+		}
+		return nil, fmt.Errorf("%w: unexpected token %q at offset %d", ErrInvalidJSON, p.src[p.pos], p.pos)
+	}
+}
+
+func (p *parser) decodeObject() (map[string]any, error) {
+	if p.depth >= maxNestingDepth {
+		return nil, ErrMaxDepthExceeded
+	}
+	p.depth++
+
+	p.pos++ // skip '{'
+	p.skipWS()
+	if p.pos >= len(p.src) {
+		return nil, fmt.Errorf("%w: unterminated object", ErrInvalidJSON)
+	}
+	if p.src[p.pos] == '}' {
+		p.pos++
+		p.depth--
+		return map[string]any{}, nil
+	}
+
+	obj := make(map[string]any, 8)
+	for {
+		p.skipWS()
+		if p.pos >= len(p.src) || p.src[p.pos] != '"' {
+			return nil, fmt.Errorf("%w: expected object key string at offset %d", ErrInvalidJSON, p.pos)
+		}
+		keyBytes, err := p.parseString()
+		if err != nil {
+			return nil, err
+		}
+		key := string(keyBytes)
+		p.state.scratch = p.state.scratch[:0]
+
+		if _, dup := obj[key]; dup {
+			return nil, fmt.Errorf("%w: %q", ErrDuplicateKey, key)
+		}
+
+		p.skipWS()
+		if p.pos >= len(p.src) || p.src[p.pos] != ':' {
+			return nil, fmt.Errorf("%w: expected ':' at offset %d", ErrInvalidJSON, p.pos)
+		}
+		p.pos++
+
+		val, err := p.decodeValue()
+		if err != nil {
+			return nil, err
+		}
+		obj[key] = val
+
+		p.skipWS()
+		if p.pos >= len(p.src) {
+			return nil, fmt.Errorf("%w: unterminated object", ErrInvalidJSON)
+		}
+		switch p.src[p.pos] {
+		case ',':
+			p.pos++
+		case '}':
+			p.pos++
+			p.depth--
+			return obj, nil
+		default:
+			return nil, fmt.Errorf("%w: expected ',' or '}' at offset %d", ErrInvalidJSON, p.pos)
+		}
+	}
+}
+
+func (p *parser) decodeArray() ([]any, error) {
+	if p.depth >= maxNestingDepth {
+		return nil, ErrMaxDepthExceeded
+	}
+	p.depth++
+
+	p.pos++ // skip '['
+	p.skipWS()
+	if p.pos >= len(p.src) {
+		return nil, fmt.Errorf("%w: unterminated array", ErrInvalidJSON)
+	}
+	if p.src[p.pos] == ']' {
+		p.pos++
+		p.depth--
+		return []any{}, nil
+	}
+
+	arr := make([]any, 0, 4)
+	for {
+		val, err := p.decodeValue()
+		if err != nil {
+			return nil, err
+		}
+		arr = append(arr, val)
+
+		p.skipWS()
+		if p.pos >= len(p.src) {
+			return nil, fmt.Errorf("%w: unterminated array", ErrInvalidJSON)
+		}
+		switch p.src[p.pos] {
+		case ',':
+			p.pos++
+		case ']':
+			p.pos++
+			p.depth--
+			return arr, nil
+		default:
+			return nil, fmt.Errorf("%w: expected ',' or ']' at offset %d", ErrInvalidJSON, p.pos)
+		}
+	}
 }
 
 func compareMemberKey(a, b member) int {

@@ -204,13 +204,12 @@ func IssueSDJWT(signer crypto.Signer, claims map[string]any, opts IssueOptions) 
 	maps.Copy(payload, claims)
 
 	if opts.DisclosureSpec != nil {
-		// Normalize typed Go structs/slices into generic JSON map/slice trees
-		// so recursive DisclosureSpec traversal handles arbitrary nesting.
-		norm, err := ClaimsMap(payload)
-		if err != nil {
+		// Lazily normalize only subtrees traversed by DisclosureSpec so
+		// already-normalized JSON primitives skip redundant marshaling while
+		// typed Go structs/slices still convert cleanly.
+		if err := normalizeObjectForSpec(payload, opts.DisclosureSpec); err != nil {
 			return "", err
 		}
-		payload = norm
 	}
 
 	if opts.CNF != nil {
@@ -386,12 +385,9 @@ func extractSDAlgFromCompactJWT(compactJWT string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: decoding issuer JWT payload: %w", ErrSignatureInvalid, err)
 	}
-	if _, err := jcs.Canonicalize(payloadBytes); err != nil {
-		return "", fmt.Errorf("%w: malformed issuer JWT payload JSON: %w", ErrSignatureInvalid, err)
-	}
-	claims, err := decodeJSONMap(payloadBytes)
+	claims, err := jcs.DecodeObject(payloadBytes)
 	if err != nil {
-		return "", fmt.Errorf("%w: decoding issuer JWT claims: %w", ErrSignatureInvalid, err)
+		return "", fmt.Errorf("%w: malformed issuer JWT payload JSON: %w", ErrSignatureInvalid, err)
 	}
 	if rawAlg, hasAlg := claims["_sd_alg"]; hasAlg {
 		algStr, ok := rawAlg.(string)
@@ -431,12 +427,9 @@ func ParseUnverifiedSDJWT(token string) (*ParsedSDJWT, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: decoding SD-JWT payload: %w", ErrSignatureInvalid, err)
 	}
-	if _, err := jcs.Canonicalize(rawPayload); err != nil {
-		return nil, fmt.Errorf("%w: malformed SD-JWT payload JSON: %w", ErrSignatureInvalid, err)
-	}
-	claims, err := decodeJSONMap(rawPayload)
+	claims, err := jcs.DecodeObject(rawPayload)
 	if err != nil {
-		return nil, fmt.Errorf("%w: decoding SD-JWT claims: %w", ErrSignatureInvalid, err)
+		return nil, fmt.Errorf("%w: malformed SD-JWT payload JSON: %w", ErrSignatureInvalid, err)
 	}
 	sdAlg := HashAlgSHA256
 	if rawAlg, hasAlg := claims["_sd_alg"]; hasAlg {
@@ -489,13 +482,9 @@ func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, e
 		return nil, err
 	}
 
-	if _, err := jcs.Canonicalize(issuerJWS.Payload); err != nil {
-		return nil, fmt.Errorf("%w: malformed JWT payload JSON: %w", ErrSignatureInvalid, err)
-	}
-
-	claims, err := decodeJSONMap(issuerJWS.Payload)
+	claims, err := jcs.DecodeObject(issuerJWS.Payload)
 	if err != nil {
-		return nil, fmt.Errorf("%w: decoding JWT claims: %w", ErrSignatureInvalid, err)
+		return nil, fmt.Errorf("%w: malformed JWT payload JSON: %w", ErrSignatureInvalid, err)
 	}
 
 	sdAlg := HashAlgSHA256
@@ -596,12 +585,9 @@ func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, e
 		return nil, fmt.Errorf("%w: kb+jwt verification: %w", ErrCNFKeyMismatch, err)
 	}
 
-	if _, err := jcs.Canonicalize(kbJWS.Payload); err != nil {
-		return nil, fmt.Errorf("%w: malformed kb+jwt payload: %w", ErrSignatureInvalid, err)
-	}
-	kbClaims, err := decodeJSONMap(kbJWS.Payload)
+	kbClaims, err := jcs.DecodeObject(kbJWS.Payload)
 	if err != nil {
-		return nil, fmt.Errorf("%w: decoding kb+jwt claims: %w", ErrSignatureInvalid, err)
+		return nil, fmt.Errorf("%w: malformed kb+jwt payload: %w", ErrSignatureInvalid, err)
 	}
 
 	sdHash, ok := kbClaims["sd_hash"].(string)
@@ -679,6 +665,142 @@ func decodeJSONMap(raw []byte) (map[string]any, error) {
 	return m, nil
 }
 
+func decodeJSONValue(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+func normalizeObjectForSpec(obj map[string]any, spec *DisclosureSpec) error {
+	if spec == nil || len(spec.Children) == 0 {
+		return nil
+	}
+	for k, childSpec := range spec.Children {
+		if childSpec == nil {
+			continue
+		}
+		v, ok := obj[k]
+		if !ok || v == nil {
+			continue
+		}
+		norm, changed, err := normalizeValueForSpec(v, childSpec)
+		if err != nil {
+			return err
+		}
+		if changed {
+			obj[k] = norm
+		}
+	}
+	return nil
+}
+
+func normalizeValueForSpec(val any, spec *DisclosureSpec) (any, bool, error) {
+	if spec == nil || val == nil {
+		return val, false, nil
+	}
+	switch v := val.(type) {
+	case string, bool, json.Number,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64:
+		return val, false, nil
+	case map[string]any:
+		if len(spec.Children) == 0 {
+			return val, false, nil
+		}
+		var out map[string]any
+		for k, childSpec := range spec.Children {
+			if childSpec == nil {
+				continue
+			}
+			elem, ok := v[k]
+			if !ok || elem == nil {
+				continue
+			}
+			norm, changed, err := normalizeValueForSpec(elem, childSpec)
+			if err != nil {
+				return nil, false, err
+			}
+			if changed {
+				if out == nil {
+					out = maps.Clone(v)
+				}
+				out[k] = norm
+			}
+		}
+		if out != nil {
+			return out, true, nil
+		}
+		return val, false, nil
+	case []any:
+		if len(spec.ArrayChildren) == 0 && spec.AllArrayChildren == nil {
+			return val, false, nil
+		}
+		var out []any
+		for i, elem := range v {
+			var childSpec *DisclosureSpec
+			if spec.ArrayChildren != nil {
+				childSpec = spec.ArrayChildren[i]
+			}
+			if childSpec == nil {
+				childSpec = spec.AllArrayChildren
+			}
+			if childSpec == nil {
+				continue
+			}
+			norm, changed, err := normalizeValueForSpec(elem, childSpec)
+			if err != nil {
+				return nil, false, err
+			}
+			if changed {
+				if out == nil {
+					out = slices.Clone(v)
+				}
+				out[i] = norm
+			}
+		}
+		if out != nil {
+			return out, true, nil
+		}
+		return val, false, nil
+	case []map[string]any:
+		out := make([]any, len(v))
+		for i, elem := range v {
+			var childSpec *DisclosureSpec
+			if spec.ArrayChildren != nil {
+				childSpec = spec.ArrayChildren[i]
+			}
+			if childSpec == nil {
+				childSpec = spec.AllArrayChildren
+			}
+			if childSpec != nil {
+				norm, _, err := normalizeValueForSpec(elem, childSpec)
+				if err != nil {
+					return nil, false, err
+				}
+				out[i] = norm
+			} else {
+				out[i] = elem
+			}
+		}
+		return out, true, nil
+	default:
+		raw, err := json.Marshal(val)
+		if err != nil {
+			return nil, false, fmt.Errorf("marshaling claims: %w", err)
+		}
+		norm, err := decodeJSONValue(raw)
+		if err != nil {
+			return nil, false, err
+		}
+		return norm, true, nil
+	}
+}
+
 // isDisallowedDisclosureClaim reports whether claimName is forbidden from
 // selective disclosure per RFC 9901 Section 9.8 (validity, issuer, and key
 // binding claims) or SD-JWT structural claim rules.
@@ -703,6 +825,22 @@ func extractCNF(claims map[string]any) (*JWK, error) {
 	rawJWK, ok := cnfMap["jwk"]
 	if !ok || rawJWK == nil {
 		return nil, fmt.Errorf("%w: cnf.jwk is required", ErrCNFKeyMismatch)
+	}
+	if jwkMap, ok := rawJWK.(map[string]any); ok {
+		jwk, err := JWKFromMap(jwkMap)
+		if err != nil {
+			return nil, fmt.Errorf("%w: decoding cnf.jwk: %w", ErrCNFKeyMismatch, err)
+		}
+		if _, err := jwk.PublicKey(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrCNFKeyMismatch, err)
+		}
+		return jwk, nil
+	}
+	if existing, ok := rawJWK.(*JWK); ok && existing != nil {
+		if _, err := existing.PublicKey(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrCNFKeyMismatch, err)
+		}
+		return existing.clone(), nil
 	}
 	jwkBytes, err := json.Marshal(rawJWK)
 	if err != nil {

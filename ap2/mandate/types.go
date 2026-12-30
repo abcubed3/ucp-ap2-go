@@ -53,7 +53,7 @@ func (a Amount) Validate() error {
 // UnmarshalJSON decodes Amount strictly, rejecting duplicate JSON keys and
 // floating-point numbers on `amount`.
 func (a *Amount) UnmarshalJSON(data []byte) error {
-	if _, err := jcs.Canonicalize(data); err != nil {
+	if err := jcs.Validate(data); err != nil {
 		return fmt.Errorf("%w: amount JSON: %w", ErrInvalidMandate, err)
 	}
 	return a.unmarshalTrusted(data)
@@ -260,7 +260,7 @@ func (pi PaymentInstrument) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON decodes PaymentInstrument while preserving unknown fields in Extensions
 // and rejecting duplicate JSON keys.
 func (pi *PaymentInstrument) UnmarshalJSON(data []byte) error {
-	if _, err := jcs.Canonicalize(data); err != nil {
+	if err := jcs.Validate(data); err != nil {
 		return fmt.Errorf("%w: payment instrument JSON: %w", ErrInvalidMandate, err)
 	}
 	return pi.unmarshalTrusted(data)
