@@ -19,7 +19,7 @@ type CheckoutContext struct {
 	LineItems   []CartLineItem
 	Currency    string
 	TotalAmount int64
-	hasTotal    bool
+	HasTotal    bool
 }
 
 // CheckoutConstraintEvaluator evaluates a single checkout constraint against checkout.
@@ -254,14 +254,14 @@ func extractCheckoutContextTrusted(checkoutPayload []byte) (*CheckoutContext, er
 	}
 	for _, t := range raw.Totals {
 		if t.Type == "total" {
-			if ctx.hasTotal {
+			if ctx.HasTotal {
 				return nil, fmt.Errorf("%w: duplicate total entry in checkout payload", ErrCheckoutDigestMismatch)
 			}
 			if t.Amount < 0 {
 				return nil, fmt.Errorf("%w: negative total amount in checkout payload", ErrCheckoutDigestMismatch)
 			}
 			ctx.TotalAmount = t.Amount
-			ctx.hasTotal = true
+			ctx.HasTotal = true
 		}
 	}
 	if len(raw.LineItems) > 0 {
