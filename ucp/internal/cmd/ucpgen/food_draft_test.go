@@ -87,6 +87,12 @@ func TestGenerateDraftSchemasCollisionAndTamperRejection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadFile(food_gen.go): %v", err)
 		}
+		if !strings.Contains(string(foodBytes), "//go:build ucpdraft\n") {
+			t.Fatalf("food_gen.go missing //go:build ucpdraft header:\n%s", foodBytes)
+		}
+		if !strings.Contains(string(foodBytes), "EXPERIMENTAL") || !strings.Contains(string(foodBytes), "draft-verticals-2026-11") {
+			t.Fatalf("food_gen.go missing EXPERIMENTAL draft-verticals-2026-11 GoDoc notice:\n%s", foodBytes)
+		}
 		if !strings.Contains(string(foodBytes), "type FoodTipExtension struct") {
 			t.Fatalf("food_gen.go missing FoodTipExtension:\n%s", foodBytes)
 		}

@@ -1,3 +1,5 @@
+//go:build ucpdraft
+
 package negotiate_test
 
 import (

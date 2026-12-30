@@ -223,7 +223,7 @@ func signCheckoutRawWithDigest(signer crypto.Signer, rawCheckout []byte, existin
 	if err != nil {
 		return nil, "", "", fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
 	}
-	if err := schema.ValidateFoodCheckoutEnvelope(env); err != nil {
+	if err := validateFoodCheckoutEnvelope(env); err != nil {
 		return nil, "", "", fmt.Errorf("ap2bridge: food checkout integrity check failed: %w", err)
 	}
 

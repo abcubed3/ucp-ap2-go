@@ -68,6 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...
+          go test -race -tags ucpdraft ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...
 
       - name: Lint and vulnerability-check all modules
         run: |
@@ -78,6 +79,9 @@ jobs:
             (
               cd "$ROOT_DIR/$mod"
               golangci-lint run -c "$ROOT_DIR/.golangci.yml" ./...
+              if [ "$mod" = "./ucp" ]; then
+                golangci-lint run -c "$ROOT_DIR/.golangci.yml" --build-tags=ucpdraft ./...
+              fi
               govulncheck ./...
             )
           done

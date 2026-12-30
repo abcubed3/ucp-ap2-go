@@ -16,6 +16,20 @@ Direct dependencies of `ucp.abcubed3.dev`:
 * `ap2.abcubed3.dev v0.6.0` (stdlib-only)
 * `github.com/modelcontextprotocol/go-sdk v1.9.1`
 
+## Draft Verticals (`-tags ucpdraft`) & Stability Policy
+
+Default builds of `ucp.abcubed3.dev` expose only published **UCP `2026-08-25`** APIs, matching `spec.DefaultRegistry()` (`WithIncludeDraft(false)`).
+
+Unfinalized **Food** and **Lodging** draft vertical types, helpers, profile options, discovery helpers, and validation hooks (pinned to `draft-verticals-2026-11`) in `ucp/schema`, `ucp/transport`, `ucp/negotiate`, and `ucp/ap2bridge` are gated behind the opt-in `ucpdraft` Go build tag:
+
+```sh
+go build -tags ucpdraft ./...
+go test -tags ucpdraft ./...
+```
+
+* **Breaking-change policy:** Every exported draft vertical symbol carries an `EXPERIMENTAL` GoDoc warning referencing `draft-verticals-2026-11`. Signatures and behavior may change or be removed without a major version bump while the upstream vertical specifications remain in draft.
+* **Tooling & `pkg.go.dev`:** Because `pkg.go.dev` does not render symbols behind non-default build tags, use `go doc -tags ucpdraft ucp.abcubed3.dev/<pkg>` to browse draft APIs locally and pass `-tags ucpdraft` consistently across your builds, tests, and CI.
+
 ## Package Map
 
 | Package | Purpose |

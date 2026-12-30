@@ -1,3 +1,5 @@
+//go:build ucpdraft
+
 package schema
 
 import (
@@ -13,6 +15,7 @@ import (
 	"time"
 )
 
+// EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // Standard UCP Draft Lodging vertical service and capability identifiers.
 const (
 	ServiceLodgingID               = "dev.ucp.lodging"
@@ -21,6 +24,7 @@ const (
 	LodgingCancellationExtensionID = "dev.ucp.lodging.policy.cancellation"
 )
 
+// EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // Sentinel errors returned by lodging booking and cancellation policy validation.
 var (
 	ErrInvalidStayDates           = errors.New("schema: invalid lodging stay dates")
@@ -31,6 +35,7 @@ var (
 	ErrInvalidLodgingAmount       = errors.New("schema: invalid lodging minor-unit amount")
 )
 
+// DisclosureExtensionInfo is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // DisclosureExtensionInfo describes a UCP extension whose schema declares
 // pre-checkout disclosure presentation semantics (x-ucp-presentation: "disclosure").
 type DisclosureExtensionInfo struct {
@@ -47,12 +52,14 @@ var disclosureIndexEntries = []DisclosureExtensionInfo{
 	},
 }
 
+// DisclosureIndex is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // DisclosureIndex returns a copy of the registered UCP extensions whose schemas
 // require pre-checkout buyer/agent disclosure (presentation: "disclosure").
 func DisclosureIndex() []DisclosureExtensionInfo {
 	return slices.Clone(disclosureIndexEntries)
 }
 
+// RequiresDisclosure is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // RequiresDisclosure reports whether extensionID is registered in
 // [DisclosureIndex] with presentation "disclosure".
 func RequiresDisclosure(extensionID string) bool {
@@ -64,6 +71,7 @@ func RequiresDisclosure(extensionID string) bool {
 	return false
 }
 
+// CheckoutDisclosure is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // CheckoutDisclosure represents a pre-checkout disclosure extracted from a
 // [Checkout], sourced either from Checkout.Messages (presentation="disclosure")
 // or from disclosure-annotated extensions (such as dev.ucp.lodging.policy.cancellation).
@@ -79,6 +87,7 @@ type CheckoutDisclosure struct {
 	Raw          json.RawMessage            `json:"raw,omitzero"`
 }
 
+// LodgingBooking is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // LodgingBooking returns the typed dev.ucp.lodging.booking extension block
 // attached to c without modifying c.WireJSON().
 func (c *Checkout) LodgingBooking() (*LodgingBooking, bool, error) {
@@ -88,6 +97,7 @@ func (c *Checkout) LodgingBooking() (*LodgingBooking, bool, error) {
 	return decodeLodgingBooking(c.Extensions)
 }
 
+// SetLodgingBooking is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetLodgingBooking attaches or removes the typed dev.ucp.lodging.booking
 // extension on c. When c already has recorded wireJSON, the top-level
 // extension key is spliced via [SpliceTopLevelFields] so untouched wire bytes
@@ -102,6 +112,7 @@ func (c *Checkout) SetLodgingBooking(booking *LodgingBooking) error {
 	return spliceCheckoutWireExtension(c, LodgingBookingExtensionID, c.Extensions[LodgingBookingExtensionID], booking == nil)
 }
 
+// LodgingCancellationPolicy is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // LodgingCancellationPolicy returns the single typed dev.ucp.lodging.policy.cancellation
 // extension attached to c. If multiple policies are attached (e.g., per-room
 // array or multiple line-item policies), it returns an error directing callers
@@ -121,6 +132,7 @@ func (c *Checkout) LodgingCancellationPolicy() (*LodgingCancellationPolicy, bool
 	return &cp, true, nil
 }
 
+// LodgingCancellationPolicies is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // LodgingCancellationPolicies returns all typed dev.ucp.lodging.policy.cancellation
 // policies attached to c, reading both Checkout.Extensions (single object or
 // JSON array) and per-LineItem extensions (defaulting AppliesTo to
@@ -158,6 +170,7 @@ func (c *Checkout) LodgingCancellationPolicies() ([]LodgingCancellationPolicy, b
 	return out, true, nil
 }
 
+// SetLodgingCancellationPolicy is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetLodgingCancellationPolicy attaches or removes a single
 // dev.ucp.lodging.policy.cancellation policy on c while preserving untouched
 // bytes in c.WireJSON() when present.
@@ -171,6 +184,7 @@ func (c *Checkout) SetLodgingCancellationPolicy(policy *LodgingCancellationPolic
 	return spliceCheckoutWireExtension(c, LodgingCancellationExtensionID, c.Extensions[LodgingCancellationExtensionID], policy == nil)
 }
 
+// SetLodgingCancellationPolicies is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetLodgingCancellationPolicies attaches or removes a list of per-room /
 // per-line-item dev.ucp.lodging.policy.cancellation policies on c while
 // preserving untouched bytes in c.WireJSON() when present.
@@ -191,6 +205,7 @@ func (c *Checkout) SetLodgingCancellationPolicies(policies []LodgingCancellation
 	return spliceCheckoutWireExtension(c, LodgingCancellationExtensionID, c.Extensions[LodgingCancellationExtensionID], false)
 }
 
+// LodgingBooking is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // LodgingBooking returns the typed dev.ucp.lodging.booking extension on r.
 func (r *CreateCheckoutRequest) LodgingBooking() (*LodgingBooking, bool, error) {
 	if r == nil {
@@ -199,6 +214,7 @@ func (r *CreateCheckoutRequest) LodgingBooking() (*LodgingBooking, bool, error) 
 	return decodeLodgingBooking(r.Extensions)
 }
 
+// SetLodgingBooking is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetLodgingBooking attaches or removes dev.ucp.lodging.booking on r.
 func (r *CreateCheckoutRequest) SetLodgingBooking(booking *LodgingBooking) error {
 	if r == nil {
@@ -207,6 +223,7 @@ func (r *CreateCheckoutRequest) SetLodgingBooking(booking *LodgingBooking) error
 	return EncodeExtension(&r.Extensions, LodgingBookingExtensionID, booking)
 }
 
+// LodgingBooking is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // LodgingBooking returns the typed dev.ucp.lodging.booking extension on r.
 func (r *UpdateCheckoutRequest) LodgingBooking() (*LodgingBooking, bool, error) {
 	if r == nil {
@@ -215,6 +232,7 @@ func (r *UpdateCheckoutRequest) LodgingBooking() (*LodgingBooking, bool, error) 
 	return decodeLodgingBooking(r.Extensions)
 }
 
+// SetLodgingBooking is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetLodgingBooking attaches or removes dev.ucp.lodging.booking on r.
 func (r *UpdateCheckoutRequest) SetLodgingBooking(booking *LodgingBooking) error {
 	if r == nil {
@@ -223,6 +241,7 @@ func (r *UpdateCheckoutRequest) SetLodgingBooking(booking *LodgingBooking) error
 	return EncodeExtension(&r.Extensions, LodgingBookingExtensionID, booking)
 }
 
+// LodgingBooking is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // LodgingBooking returns the typed dev.ucp.lodging.booking extension on o.
 func (o *Order) LodgingBooking() (*LodgingBooking, bool, error) {
 	if o == nil {
@@ -231,6 +250,7 @@ func (o *Order) LodgingBooking() (*LodgingBooking, bool, error) {
 	return decodeLodgingBooking(o.Extensions)
 }
 
+// SetLodgingBooking is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetLodgingBooking attaches or removes dev.ucp.lodging.booking on o.
 func (o *Order) SetLodgingBooking(booking *LodgingBooking) error {
 	if o == nil {
@@ -239,6 +259,7 @@ func (o *Order) SetLodgingBooking(booking *LodgingBooking) error {
 	return EncodeExtension(&o.Extensions, LodgingBookingExtensionID, booking)
 }
 
+// LodgingCancellationPolicies is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // LodgingCancellationPolicies returns all dev.ucp.lodging.policy.cancellation
 // policies attached to o.
 func (o *Order) LodgingCancellationPolicies() ([]LodgingCancellationPolicy, bool, error) {
@@ -248,6 +269,7 @@ func (o *Order) LodgingCancellationPolicies() ([]LodgingCancellationPolicy, bool
 	return decodeLodgingCancellationPolicies(o.Extensions)
 }
 
+// SetLodgingCancellationPolicy is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetLodgingCancellationPolicy attaches or removes a single
 // dev.ucp.lodging.policy.cancellation policy on o.
 func (o *Order) SetLodgingCancellationPolicy(policy *LodgingCancellationPolicy) error {
@@ -257,6 +279,7 @@ func (o *Order) SetLodgingCancellationPolicy(policy *LodgingCancellationPolicy) 
 	return EncodeExtension(&o.Extensions, LodgingCancellationExtensionID, policy)
 }
 
+// SetLodgingCancellationPolicies is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetLodgingCancellationPolicies attaches or removes a list of
 // dev.ucp.lodging.policy.cancellation policies on o.
 func (o *Order) SetLodgingCancellationPolicies(policies []LodgingCancellationPolicy) error {
@@ -330,6 +353,7 @@ func decodeLodgingCancellationPolicies(ext map[string]json.RawMessage) ([]Lodgin
 	}
 }
 
+// ValidateStayPeriod is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ValidateStayPeriod enforces calendar stay date ordering (check_out > check_in),
 // optional night count consistency (DST-safe), local time formatting, and IANA
 // timezone validity.
@@ -366,6 +390,7 @@ func ValidateStayPeriod(stay *StayPeriod) error {
 	return nil
 }
 
+// ValidateGuestOccupancy is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ValidateGuestOccupancy enforces positive adult count, non-negative child and
 // room counts, bounded child ages (0..17), and consistency between children
 // count and children_ages length when both are supplied.
@@ -394,6 +419,7 @@ func ValidateGuestOccupancy(occ *GuestOccupancy) error {
 	return nil
 }
 
+// ValidateLodgingBooking is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ValidateLodgingBooking validates stay dates, occupancy, property URLs (HTTPS
 // without userinfo), and minor-unit integer rate/fee breakdowns.
 func ValidateLodgingBooking(booking *LodgingBooking) error {
@@ -473,6 +499,7 @@ func validateRateBreakdown(rb *RateBreakdown, stay *StayPeriod) error {
 	return nil
 }
 
+// ValidateCancellationPolicy is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ValidateCancellationPolicy strictly validates tri-state [Refundability]
 // (rejecting missing/unknown values rather than collapsing to false),
 // presentation disclosure rules, HTTPS policy URLs, non-negative minor-unit
@@ -567,6 +594,7 @@ func ValidateCancellationPolicy(policy *LodgingCancellationPolicy, stay *StayPer
 	return nil
 }
 
+// ValidateCheckoutLodging is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ValidateCheckoutLodging validates any lodging booking and cancellation policy
 // extensions attached to checkout, including stay/deadline cross-checks and
 // line-item JSONPath target bounds.
@@ -606,6 +634,7 @@ func ValidateCheckoutLodging(checkout *Checkout) error {
 	return nil
 }
 
+// ExtractDisclosures is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ExtractDisclosures extracts all active pre-checkout disclosures from checkout
 // so agent UX and AP2 mandate confirmation flows can surface human-readable,
 // itemized refund deadlines and penalty amounts before user consent/signing.
@@ -770,6 +799,7 @@ func parseGenericDisclosureObject(checkout *Checkout, extKey string, raw []byte,
 	}, true
 }
 
+// FormatCancellationDisclosureSummary is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FormatCancellationDisclosureSummary builds a concise, deterministic,
 // human-readable disclosure string from policy using integer minor-unit
 // formatting (never floats).
@@ -829,6 +859,7 @@ func FormatCancellationDisclosureSummary(policy *LodgingCancellationPolicy, defa
 	return strings.Join(parts, "; ")
 }
 
+// ResolveLineItemIndex is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ResolveLineItemIndex parses an RFC 9535 JSONPath expression targeting a
 // direct checkout line item (such as "$.line_items[0]" or
 // "$['line_items'][2]") and returns its non-negative array index.
@@ -1022,3 +1053,45 @@ func validateSafeLodgingHTTPSURL(field, raw string) error {
 	}
 	return nil
 }
+
+func validateKnownLodgingExtensions(ext map[string]json.RawMessage) error {
+	var errs []error
+	if rawBooking, ok := ext[LodgingBookingExtensionID]; ok {
+		trimmed := bytes.TrimSpace(rawBooking)
+		if len(trimmed) > 0 {
+			if trimmed[0] != '{' {
+				errs = append(errs, fmt.Errorf("%s: expected JSON object", LodgingBookingExtensionID))
+			} else {
+				var lb LodgingBooking
+				if err := json.Unmarshal(trimmed, &lb); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", LodgingBookingExtensionID, err))
+				} else if err := ValidateLodgingBooking(&lb); err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", LodgingBookingExtensionID, err))
+				}
+			}
+		}
+	}
+	if rawCancel, ok := ext[LodgingCancellationExtensionID]; ok {
+		trimmed := bytes.TrimSpace(rawCancel)
+		if len(trimmed) > 0 {
+			policies, _, err := decodeLodgingCancellationPolicies(map[string]json.RawMessage{
+				LodgingCancellationExtensionID: trimmed,
+			})
+			if err != nil {
+				errs = append(errs, err)
+			} else {
+				var stay *StayPeriod
+				if b, hasB, bErr := decodeLodgingBooking(ext); bErr == nil && hasB {
+					stay = &b.Stay
+				}
+				for i := range policies {
+					if err := ValidateCancellationPolicy(&policies[i], stay); err != nil {
+						errs = append(errs, fmt.Errorf("%s[%d]: %w", LodgingCancellationExtensionID, i, err))
+					}
+				}
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+

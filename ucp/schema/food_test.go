@@ -1,3 +1,5 @@
+//go:build ucpdraft
+
 package schema_test
 
 import (

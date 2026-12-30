@@ -1,3 +1,5 @@
+//go:build ucpdraft
+
 package ap2bridge_test
 
 import (

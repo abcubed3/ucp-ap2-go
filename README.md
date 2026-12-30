@@ -40,6 +40,20 @@ go get ucp.abcubed3.dev/connect@v0.6.0
 go install ucp.abcubed3.dev/cmd/ucp@latest
 ```
 
+### Draft Verticals (`-tags ucpdraft`) & Stability Policy
+
+By default, `ucp.abcubed3.dev` compiles and exposes only the published **UCP `2026-08-25`** specification APIs, and `ucp/spec.DefaultRegistry()` excludes draft JSON Schemas (`WithIncludeDraft(false)`).
+
+Unfinalized **Food** and **Lodging** draft vertical APIs (pinned to upstream `draft-verticals-2026-11`) in `ucp/schema`, `ucp/transport`, `ucp/negotiate`, and `ucp/ap2bridge` are gated behind the opt-in `ucpdraft` Go build tag:
+
+```sh
+go build -tags ucpdraft ./...
+go test -tags ucpdraft ./...
+```
+
+- **Stability policy:** All symbols behind `-tags ucpdraft` are marked `EXPERIMENTAL` in GoDoc and track the unfinalized `draft-verticals-2026-11` specification. Their signatures, types, and validation semantics may change or be removed without a major version bump.
+- **Tooling & `pkg.go.dev` tradeoff:** `pkg.go.dev` omits symbols gated behind non-default build tags; downstream teams opting into Food or Lodging verticals should pass `-tags ucpdraft` consistently across `go build`, `go test`, linters, and CI, and inspect docs locally with `go doc -tags ucpdraft`.
+
 ---
 
 ## Architecture: How UCP Checkout Wraps AP2 Mandates

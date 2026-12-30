@@ -43,7 +43,7 @@ func buildBenchRawCheckout(nItems int) []byte {
 			{"type": "tip", "amount": tip},
 			{"type": "total", "amount": subtotal + tip},
 		},
-		schema.FoodTipExtensionID: map[string]any{
+		"dev.ucp.food.tip": map[string]any{
 			"mode":          "custom",
 			"custom_amount": tip,
 			"currency":      "USD",

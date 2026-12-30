@@ -1,3 +1,5 @@
+//go:build ucpdraft
+
 package negotiate
 
 import (
@@ -9,6 +11,7 @@ import (
 	"ucp.abcubed3.dev/schema"
 )
 
+// LodgingCapabilities is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // LodgingCapabilities returns standard UCP Draft lodging capability and
 // extension entries suitable for merchant or agent profiles:
 //   - dev.ucp.lodging
@@ -40,22 +43,26 @@ func LodgingCapabilities(version string, includeCancellationPolicy bool) map[str
 	return caps
 }
 
+// HasLodging is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // HasLodging reports whether dev.ucp.lodging is active in s.
 func (s *NegotiatedSession) HasLodging() bool {
 	return s.HasCapability(schema.CapabilityLodgingID)
 }
 
+// HasLodgingBooking is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // HasLodgingBooking reports whether dev.ucp.lodging.booking is active in s.
 func (s *NegotiatedSession) HasLodgingBooking() bool {
 	return s.HasCapability(schema.LodgingBookingExtensionID)
 }
 
+// HasLodgingCancellationPolicy is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // HasLodgingCancellationPolicy reports whether dev.ucp.lodging.policy.cancellation
 // is active in s.
 func (s *NegotiatedSession) HasLodgingCancellationPolicy() bool {
 	return s.HasCapability(schema.LodgingCancellationExtensionID)
 }
 
+// RequiredDisclosureExtensions is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // RequiredDisclosureExtensions returns the sorted active extension identifiers
 // in s that require pre-checkout disclosure presentation according to
 // [schema.DisclosureIndex] (for example dev.ucp.lodging.policy.cancellation).

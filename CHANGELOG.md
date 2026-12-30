@@ -65,6 +65,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Draft verticals stability policy (`-tags ucpdraft`)**: Gated unfinalized Food and Lodging draft vertical APIs (`draft-verticals-2026-11`) in `ucp/schema`, `ucp/transport`, `ucp/negotiate`, and `ucp/ap2bridge` behind the opt-in `//go:build ucpdraft` build tag so default UCP `2026-08-25` builds exclude draft symbols. All exported draft symbols carry `EXPERIMENTAL` GoDoc warnings and may change or be removed without a major version bump; adopters opting in should build and test with `-tags ucpdraft`.
+
 ## [0.4.0] - 2026-12-29
 
 Vanity module path migration for `connect`, split of `otel` into protocol-scoped standalone vanity modules (`ap2.abcubed3.dev/otel` and `ucp.abcubed3.dev/otel`), Firebase Hosting vanity endpoints, and multi-module release/verification updates.
