@@ -56,10 +56,11 @@ type DirectionalTypeOverlay struct {
 
 // TypeOverlay declares Go generation hints for a single schema type.
 type TypeOverlay struct {
-	Extensible *bool                      `json:"extensible,omitempty"`
-	RawJSON    *bool                      `json:"raw_json,omitempty"`
-	CustomJSON *bool                      `json:"custom_json,omitempty"`
-	EnumType   *bool                      `json:"enum_type,omitempty"`
+	Extensible     *bool                      `json:"extensible,omitempty"`
+	RawJSON        *bool                      `json:"raw_json,omitempty"`
+	CustomJSON     *bool                      `json:"custom_json,omitempty"`
+	CustomValidate *bool                      `json:"custom_validate,omitempty"`
+	EnumType       *bool                      `json:"enum_type,omitempty"`
 	Owner      string                     `json:"owner,omitempty"`
 	Properties map[string]PropertyOverlay `json:"properties,omitempty"`
 }
@@ -209,6 +210,7 @@ type schemaNode struct {
 	Extensible           bool                   `json:"x-ucp-extensible,omitempty"`
 	RawJSON              bool                   `json:"x-ucp-raw-json,omitempty"`
 	CustomJSON           bool                   `json:"-"`
+	CustomValidate       bool                   `json:"-"`
 	EnumType             bool                   `json:"-"`
 }
 
@@ -659,6 +661,9 @@ func applyTypeOverlay(typeName string, node *schemaNode, overlay OverlayConfig) 
 	}
 	if tOv.CustomJSON != nil {
 		node.CustomJSON = *tOv.CustomJSON
+	}
+	if tOv.CustomValidate != nil {
+		node.CustomValidate = *tOv.CustomValidate
 	}
 	if tOv.EnumType != nil {
 		node.EnumType = *tOv.EnumType
@@ -1310,7 +1315,9 @@ func renderStruct(body, patterns *strings.Builder, imps *importTracker, name str
 	if s.RawJSON {
 		renderRawJSONAccessors(body, imps, name)
 	}
-	renderValidateMethod(body, patterns, imps, name, s, reqSet, enumTypes)
+	if !s.CustomValidate {
+		renderValidateMethod(body, patterns, imps, name, s, reqSet, enumTypes)
+	}
 }
 
 func renderExtensibleMethods(body *strings.Builder, imps *importTracker, name string, s *schemaNode) {

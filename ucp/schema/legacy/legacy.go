@@ -372,6 +372,26 @@ func downconvertPayload(version string, canonicalRaw []byte) ([]byte, error) {
 		}
 	}
 
+	if rawBuyer, ok := top.Get("buyer"); ok && isNonNull(rawBuyer) {
+		downBuyer, changed, err := downconvertBuyer(rawBuyer)
+		if err != nil {
+			return nil, fmt.Errorf("legacy(%s): down-converting buyer: %w", version, err)
+		}
+		if changed {
+			top.SetRaw("buyer", downBuyer)
+		}
+	}
+
+	if rawFulfillment, ok := top.Get("fulfillment"); ok && isNonNull(rawFulfillment) {
+		downFul, changed, err := downconvertFulfillment(rawFulfillment)
+		if err != nil {
+			return nil, fmt.Errorf("legacy(%s): down-converting fulfillment: %w", version, err)
+		}
+		if changed {
+			top.SetRaw("fulfillment", downFul)
+		}
+	}
+
 	if rawMsgs, hasMsgs := top.Get("messages"); hasMsgs && isNonNull(rawMsgs) {
 		downMsgs, changed, err := downconvertMessages(rawMsgs)
 		if err != nil {
@@ -913,11 +933,197 @@ func normalizeBuyer(raw json.RawMessage) (json.RawMessage, bool, error) {
 		obj.Delete("full_name")
 	}
 
+	if rawConsent, ok := obj.Get("consent"); ok && isNonNull(rawConsent) {
+		if normConsent, cChanged, err := normalizeBuyerConsent(rawConsent); err == nil && cChanged {
+			obj.SetRaw("consent", normConsent)
+		}
+	}
+
 	if !obj.Dirty() {
 		return raw, false, nil
 	}
 	out, err := obj.Bytes()
 	return out, true, err
+}
+
+var legacyConsentKeyToCanonical = []struct {
+	legacy    string
+	canonical string
+}{
+	{"analytics", schema.ConsentPurposeAnalytics},
+	{"preferences", schema.ConsentPurposePreferences},
+	{"marketing", schema.ConsentPurposeMarketing},
+	{"sale_of_data", schema.ConsentPurposeSaleOrSharing},
+}
+
+func normalizeBuyerConsent(raw json.RawMessage) (json.RawMessage, bool, error) {
+	obj, err := schema.ParseOrderedTopLevelEnvelope(raw)
+	if err != nil {
+		return raw, false, nil
+	}
+	hasReverseDNS := false
+	hasLegacyBool := false
+	for _, f := range obj.Fields() {
+		if schema.IsValidReverseDomainName(f.Key) {
+			hasReverseDNS = true
+			continue
+		}
+		switch f.Key {
+		case "analytics", "preferences", "marketing", "sale_of_data":
+			hasLegacyBool = true
+		}
+	}
+	if !hasLegacyBool || hasReverseDNS {
+		return raw, false, nil
+	}
+	out := make(map[string]json.RawMessage, len(legacyConsentKeyToCanonical))
+	for _, mapping := range legacyConsentKeyToCanonical {
+		val, ok := obj.Get(mapping.legacy)
+		if !ok || !isNonNull(val) {
+			continue
+		}
+		var granted bool
+		if err := json.Unmarshal(val, &granted); err != nil {
+			continue
+		}
+		b, err := json.Marshal(schema.ConsentEntry{
+			Granted: granted,
+			Source:  "platform",
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		out[mapping.canonical] = b
+	}
+	if len(out) == 0 {
+		return raw, false, nil
+	}
+	b, err := marshalSortedRawMap(out)
+	return b, true, err
+}
+
+func downconvertBuyer(raw json.RawMessage) (json.RawMessage, bool, error) {
+	obj, err := schema.ParseOrderedTopLevelEnvelope(raw)
+	if err != nil {
+		return raw, false, nil
+	}
+	rawConsent, ok := obj.Get("consent")
+	if !ok || !isNonNull(rawConsent) {
+		return raw, false, nil
+	}
+	downConsent, changed, err := downconvertBuyerConsent(rawConsent)
+	if err != nil || !changed {
+		return raw, false, err
+	}
+	obj.SetRaw("consent", downConsent)
+	out, err := obj.Bytes()
+	return out, true, err
+}
+
+func downconvertBuyerConsent(raw json.RawMessage) (json.RawMessage, bool, error) {
+	obj, err := schema.ParseOrderedTopLevelEnvelope(raw)
+	if err != nil {
+		return raw, false, nil
+	}
+	out := make(map[string]json.RawMessage, len(legacyConsentKeyToCanonical))
+	for _, mapping := range legacyConsentKeyToCanonical {
+		rawEntry, ok := obj.Get(mapping.canonical)
+		if !ok || !isNonNull(rawEntry) {
+			continue
+		}
+		var entry schema.ConsentEntry
+		if err := json.Unmarshal(rawEntry, &entry); err != nil {
+			continue
+		}
+		if entry.Granted {
+			out[mapping.legacy] = json.RawMessage("true")
+		} else {
+			out[mapping.legacy] = json.RawMessage("false")
+		}
+	}
+	if len(out) == 0 {
+		return raw, false, nil
+	}
+	b, err := marshalSortedRawMap(out)
+	return b, true, err
+}
+
+func downconvertFulfillment(raw json.RawMessage) (json.RawMessage, bool, error) {
+	obj, err := schema.ParseOrderedTopLevelEnvelope(raw)
+	if err != nil {
+		return raw, false, nil
+	}
+	rawMethods, hasMethods := obj.Get("methods")
+	if hasMethods && isNonNull(rawMethods) {
+		if elems, err := schema.SplitJSONArray(rawMethods); err == nil && len(elems) > 0 {
+			if tr := bytes.TrimSpace(elems[0]); len(tr) > 0 && tr[0] == '{' {
+				var methods []schema.FulfillmentMethod
+				if err := json.Unmarshal(rawMethods, &methods); err != nil {
+					return raw, false, nil
+				}
+				changed := false
+				for i := range methods {
+					for j := range methods[i].Destinations {
+						if downconvertDestinationAddressKeys(methods[i].Destinations[j]) {
+							changed = true
+						}
+					}
+				}
+				if !changed {
+					return raw, false, nil
+				}
+				b, err := json.Marshal(methods)
+				if err != nil {
+					return nil, false, err
+				}
+				obj.SetRaw("methods", b)
+				out, err := obj.Bytes()
+				return out, true, err
+			}
+		}
+	}
+
+	var f schema.Fulfillment
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return raw, false, nil
+	}
+	var lineItemIDs []string
+	for _, g := range f.Groups {
+		lineItemIDs = append(lineItemIDs, g.LineItemIDs...)
+	}
+	methods := f.ToStructuredMethods(lineItemIDs)
+	if len(methods) == 0 {
+		return raw, false, nil
+	}
+	methodsBytes, err := json.Marshal(methods)
+	if err != nil {
+		return nil, false, err
+	}
+	out, err := json.Marshal(map[string]json.RawMessage{
+		"methods": methodsBytes,
+	})
+	return out, true, err
+}
+
+func downconvertDestinationAddressKeys(d map[string]any) bool {
+	if d == nil {
+		return false
+	}
+	changed := false
+	for shortKey, longKey := range map[string]string{
+		"country":  "address_country",
+		"locality": "address_locality",
+		"region":   "address_region",
+	} {
+		if v, ok := d[shortKey]; ok {
+			if _, exists := d[longKey]; !exists {
+				d[longKey] = v
+			}
+			delete(d, shortKey)
+			changed = true
+		}
+	}
+	return changed
 }
 
 func normalizeFulfillment(raw json.RawMessage) (json.RawMessage, bool, error) {
@@ -958,26 +1164,14 @@ func normalizeFulfillment(raw json.RawMessage) (json.RawMessage, bool, error) {
 				}
 			}
 			if hasObjMethod {
-				methodNames := make([]string, 0, len(elems))
 				for _, el := range elems {
 					tr := bytes.TrimSpace(el)
-					if len(tr) == 0 {
-						continue
-					}
-					if tr[0] == '"' {
-						if s := decodeJSONString(tr); s != "" {
-							methodNames = append(methodNames, s)
-						}
+					if len(tr) == 0 || tr[0] == '"' {
 						continue
 					}
 					mObj, err := schema.ParseOrderedTopLevelEnvelope(tr)
 					if err != nil {
 						continue
-					}
-					if rawType, ok := mObj.Get("type"); ok {
-						if t := decodeJSONString(rawType); t != "" {
-							methodNames = append(methodNames, t)
-						}
 					}
 					if v, ok := mObj.Get("selected_option_id"); ok && isNonNull(v) && !hasOrigSelectedOpt {
 						obj.SetRaw("selected_option_id", v)
@@ -1030,9 +1224,7 @@ func normalizeFulfillment(raw json.RawMessage) (json.RawMessage, bool, error) {
 						}
 					}
 				}
-				if b, err := json.Marshal(methodNames); err == nil {
-					obj.SetRaw("methods", b)
-				}
+				// Preserve structured methods[] losslessly instead of overwriting with strings.
 			}
 		}
 	}

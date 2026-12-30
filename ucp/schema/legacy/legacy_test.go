@@ -1012,3 +1012,91 @@ func TestEnvelopeEngineLegacyPostDownconvertMutationsRevalidate(t *testing.T) {
 		}
 	})
 }
+
+func TestLegacyBidirectionalBuyerConsentAndFulfillment(t *testing.T) {
+	c := legacy.Codec20260408{}
+
+	// 1. Legacy 2026-04-08 flat boolean consent -> canonical 2026-08-25 reverse-DNS map.
+	legacyReq := []byte(`{
+		"currency": "USD",
+		"line_items": [{"item": {"id": "sku_1"}, "quantity": 1}],
+		"buyer": {
+			"email": "ada@example.com",
+			"consent": {"analytics": true, "marketing": false, "sale_of_data": false, "preferences": true}
+		},
+		"fulfillment": {
+			"methods": [{
+				"id": "m1",
+				"type": "shipping",
+				"line_item_ids": ["li_1"],
+				"destinations": [{"id": "d1", "type": "shipping_address", "address_country": "US", "address_locality": "NYC"}],
+				"selected_destination_id": "d1",
+				"groups": [{"id": "g1", "line_item_ids": ["li_1"], "selected_option_id": "ship_std"}]
+			}]
+		}
+	}`)
+	var req schema.CreateCheckoutRequest
+	if err := c.DecodeRequest(transport.OpCreateCheckout, legacyReq, &req); err != nil {
+		t.Fatalf("DecodeRequest: %v", err)
+	}
+	bc, ok, err := req.BuyerConsent()
+	if err != nil || !ok {
+		t.Fatalf("BuyerConsent() = (%+v, %v, %v)", bc, ok, err)
+	}
+	if g, found := bc.IsGranted(schema.ConsentPurposeAnalytics); !found || !g {
+		t.Fatalf("analytics consent = (%v, %v), want (true, true)", g, found)
+	}
+	if g, found := bc.IsGranted(schema.ConsentPurposeSaleOrSharing); !found || g {
+		t.Fatalf("sale_or_sharing consent = (%v, %v), want (false, true)", g, found)
+	}
+	// Structured methods[] preserved losslessly during normalization.
+	methods, hasStruct, err := req.Fulfillment.StructuredMethods()
+	if err != nil || !hasStruct || len(methods) != 1 || methods[0].ID != "m1" {
+		t.Fatalf("StructuredMethods() lost during normalization: (%+v, %v, %v)", methods, hasStruct, err)
+	}
+
+	// 2. Canonical 2026-08-25 response -> legacy 2026-04-08 wire JSON.
+	canonicalResp := []byte(`{
+		"id": "chk_1",
+		"status": "incomplete",
+		"buyer": {
+			"consent": {
+				"dev.ucp.consent.analytics": {"granted": true, "source": "platform"},
+				"dev.ucp.consent.sale_or_sharing": {"granted": false, "source": "business"}
+			}
+		},
+		"fulfillment": {
+			"methods": ["shipping"],
+			"selected_option_id": "ship_std",
+			"destination": {"country": "US", "locality": "Mountain View", "region": "CA"},
+			"options": [{"id": "ship_std", "title": "Standard", "cost": {"amount": 500, "currency": "USD"}}]
+		}
+	}`)
+	down, err := c.DownconvertResponseJSON(transport.OpCreateCheckout, canonicalResp)
+	if err != nil {
+		t.Fatalf("DownconvertResponseJSON: %v", err)
+	}
+	var wire struct {
+		Buyer struct {
+			Consent map[string]bool `json:"consent"`
+		} `json:"buyer"`
+		Fulfillment struct {
+			Methods []struct {
+				Type         string           `json:"type"`
+				Destinations []map[string]any `json:"destinations"`
+			} `json:"methods"`
+		} `json:"fulfillment"`
+	}
+	if err := json.Unmarshal(down, &wire); err != nil {
+		t.Fatalf("Unmarshal downconverted: %v\nraw=%s", err, down)
+	}
+	if !wire.Buyer.Consent["analytics"] || wire.Buyer.Consent["sale_of_data"] {
+		t.Fatalf("unexpected downconverted buyer.consent: %+v", wire.Buyer.Consent)
+	}
+	if len(wire.Fulfillment.Methods) != 1 || wire.Fulfillment.Methods[0].Type != "shipping" {
+		t.Fatalf("expected structured fulfillment.methods on downconvert, got %+v", wire.Fulfillment.Methods)
+	}
+	if wire.Fulfillment.Methods[0].Destinations[0]["address_country"] != "US" {
+		t.Fatalf("expected Schema.org address_country in downconverted destination, got %+v", wire.Fulfillment.Methods[0].Destinations[0])
+	}
+}

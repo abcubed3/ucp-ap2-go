@@ -12,15 +12,16 @@ import (
 
 // Fulfillment represents the UCP Fulfillment schema type.
 type Fulfillment struct {
-	Methods          []string                   `json:"methods,omitzero"`
-	SelectedOptionID string                     `json:"selected_option_id,omitzero"`
-	Options          []FulfillmentOption        `json:"options,omitzero"`
-	Destination      *PostalAddress             `json:"destination,omitzero"`
-	LocationID       string                     `json:"location_id,omitzero"`
-	Instructions     string                     `json:"instructions,omitzero"`
-	TimeWindow       *FulfillmentTimeWindow     `json:"time_window,omitzero"`
-	Groups           []FulfillmentGroup         `json:"groups,omitzero"`
-	Extensions       map[string]json.RawMessage `json:"-"`
+	Methods          []string                     `json:"methods,omitzero"`
+	SelectedOptionID string                       `json:"selected_option_id,omitzero"`
+	Options          []FulfillmentOption          `json:"options,omitzero"`
+	Destination      *PostalAddress               `json:"destination,omitzero"`
+	LocationID       string                       `json:"location_id,omitzero"`
+	Instructions     string                       `json:"instructions,omitzero"`
+	TimeWindow       *FulfillmentTimeWindow       `json:"time_window,omitzero"`
+	Groups           []FulfillmentGroup           `json:"groups,omitzero"`
+	AvailableMethods []FulfillmentAvailableMethod `json:"available_methods,omitzero"`
+	Extensions       map[string]json.RawMessage   `json:"-"`
 }
 
 var fulfillmentKnownKeys = map[string]struct{}{
@@ -32,6 +33,7 @@ var fulfillmentKnownKeys = map[string]struct{}{
 	"instructions":       {},
 	"time_window":        {},
 	"groups":             {},
+	"available_methods":  {},
 }
 
 type fulfillmentAlias Fulfillment
@@ -41,37 +43,74 @@ type fulfillmentUnmarshal struct {
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
-// Validate checks schema constraints on Fulfillment.
-func (v *Fulfillment) Validate() error {
+// FulfillmentAvailableMethod represents the UCP FulfillmentAvailableMethod schema type.
+type FulfillmentAvailableMethod struct {
+	Type          string                     `json:"type"`
+	LineItemIDs   []string                   `json:"line_item_ids"`
+	FulfillableOn *string                    `json:"fulfillable_on,omitzero"`
+	Description   string                     `json:"description,omitzero"`
+	Extensions    map[string]json.RawMessage `json:"-"`
+}
+
+var fulfillmentAvailableMethodKnownKeys = map[string]struct{}{
+	"type":           {},
+	"line_item_ids":  {},
+	"fulfillable_on": {},
+	"description":    {},
+}
+
+type fulfillmentAvailableMethodAlias FulfillmentAvailableMethod
+
+type fulfillmentAvailableMethodUnmarshal struct {
+	fulfillmentAvailableMethodAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v FulfillmentAvailableMethod) MarshalJSON() ([]byte, error) {
+	type alias FulfillmentAvailableMethod
+	return marshalWithExtensions(alias(v), v.Extensions, fulfillmentAvailableMethodKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *FulfillmentAvailableMethod) UnmarshalJSON(data []byte) error {
+	var a fulfillmentAvailableMethodUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = FulfillmentAvailableMethod(a.fulfillmentAvailableMethodAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *FulfillmentAvailableMethod) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a fulfillmentAvailableMethodUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = FulfillmentAvailableMethod(a.fulfillmentAvailableMethodAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on FulfillmentAvailableMethod.
+func (v *FulfillmentAvailableMethod) Validate() error {
 	if v == nil {
-		return errors.New("Fulfillment: nil value")
+		return errors.New("FulfillmentAvailableMethod: nil value")
 	}
 	var errs []error
-	for i, elem := range v.Methods {
-		switch elem {
-		case "shipping", "pickup", "digital":
-		default:
-			errs = append(errs, fmt.Errorf("methods[%d]: invalid enum value %q", i, elem))
-		}
+	if v.Type == "" {
+		errs = append(errs, errors.New("type: required"))
 	}
-	for i := range v.Options {
-		if err := v.Options[i].Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("options[%d]: %w", i, err))
-		}
+	if v.LineItemIDs == nil {
+		errs = append(errs, errors.New("line_item_ids: required"))
 	}
-	if v.Destination != nil {
-		if err := v.Destination.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("destination: %w", err))
-		}
-	}
-	if v.TimeWindow != nil {
-		if err := v.TimeWindow.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("time_window: %w", err))
-		}
-	}
-	for i := range v.Groups {
-		if err := v.Groups[i].Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("groups[%d]: %w", i, err))
+	for i, elem := range v.LineItemIDs {
+		if utf8.RuneCountInString(elem) < 1 {
+			errs = append(errs, fmt.Errorf("line_item_ids[%d]: minLength is %d", i, 1))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {

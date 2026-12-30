@@ -11,8 +11,7 @@ import (
 	"unicode/utf8"
 )
 
-var patternBuyerContextAddressCountry = regexp.MustCompile("^[A-Z]{2}$")
-var patternBuyerContextCurrency = regexp.MustCompile("^[A-Z]{3}$")
+var patternFulfillmentDestinationFilterAddressCountry = regexp.MustCompile("^[A-Z]{2}$")
 
 // Availability represents the UCP Availability schema type.
 type Availability struct {
@@ -46,90 +45,218 @@ func (v *Availability) Validate() error {
 	return nil
 }
 
-// BuyerContext represents the UCP BuyerContext schema type.
-type BuyerContext struct {
-	AddressCountry string                     `json:"address_country,omitzero"`
-	Region         string                     `json:"region,omitzero"`
-	PostalCode     string                     `json:"postal_code,omitzero"`
-	Currency       string                     `json:"currency,omitzero"`
-	Locale         string                     `json:"locale,omitzero"`
-	LocationID     string                     `json:"location_id,omitzero"`
-	Extensions     map[string]json.RawMessage `json:"-"`
+// CatalogFulfillment represents the UCP CatalogFulfillment schema type.
+type CatalogFulfillment struct {
+	Methods    []CatalogFulfillmentMethod `json:"methods,omitzero"`
+	Extensions map[string]json.RawMessage `json:"-"`
 }
 
-var buyerContextKnownKeys = map[string]struct{}{
-	"address_country": {},
-	"region":          {},
-	"postal_code":     {},
-	"currency":        {},
-	"locale":          {},
-	"location_id":     {},
+var catalogFulfillmentKnownKeys = map[string]struct{}{
+	"methods": {},
 }
 
-type buyerContextAlias BuyerContext
+type catalogFulfillmentAlias CatalogFulfillment
 
-type buyerContextUnmarshal struct {
-	buyerContextAlias
+type catalogFulfillmentUnmarshal struct {
+	catalogFulfillmentAlias
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
 // MarshalJSON implements json.Marshaler while preserving Extensions.
-func (v BuyerContext) MarshalJSON() ([]byte, error) {
-	type alias BuyerContext
-	return marshalWithExtensions(alias(v), v.Extensions, buyerContextKnownKeys)
+func (v CatalogFulfillment) MarshalJSON() ([]byte, error) {
+	type alias CatalogFulfillment
+	return marshalWithExtensions(alias(v), v.Extensions, catalogFulfillmentKnownKeys)
 }
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
-func (v *BuyerContext) UnmarshalJSON(data []byte) error {
-	var a buyerContextUnmarshal
+func (v *CatalogFulfillment) UnmarshalJSON(data []byte) error {
+	var a catalogFulfillmentUnmarshal
 	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = BuyerContext(a.buyerContextAlias)
+	*v = CatalogFulfillment(a.catalogFulfillmentAlias)
 	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
-func (v *BuyerContext) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a buyerContextUnmarshal
+func (v *CatalogFulfillment) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a catalogFulfillmentUnmarshal
 	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = BuyerContext(a.buyerContextAlias)
+	*v = CatalogFulfillment(a.catalogFulfillmentAlias)
 	v.Extensions = a.Extensions
 	return nil
 }
 
-// Validate checks schema constraints on BuyerContext.
-func (v *BuyerContext) Validate() error {
+// Validate checks schema constraints on CatalogFulfillment.
+func (v *CatalogFulfillment) Validate() error {
 	if v == nil {
-		return errors.New("BuyerContext: nil value")
+		return errors.New("CatalogFulfillment: nil value")
 	}
 	var errs []error
-	if v.AddressCountry != "" {
-		if utf8.RuneCountInString(v.AddressCountry) < 2 {
-			errs = append(errs, fmt.Errorf("address_country: minLength is %d", 2))
-		}
-		if utf8.RuneCountInString(v.AddressCountry) > 2 {
-			errs = append(errs, fmt.Errorf("address_country: maxLength is %d", 2))
-		}
-		if !patternBuyerContextAddressCountry.MatchString(v.AddressCountry) {
-			errs = append(errs, fmt.Errorf("address_country: value %q does not match pattern", v.AddressCountry))
+	for i := range v.Methods {
+		if err := v.Methods[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("methods[%d]: %w", i, err))
 		}
 	}
-	if v.Currency != "" {
-		if utf8.RuneCountInString(v.Currency) < 3 {
-			errs = append(errs, fmt.Errorf("currency: minLength is %d", 3))
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// CatalogFulfillmentMethod represents the UCP CatalogFulfillmentMethod schema type.
+type CatalogFulfillmentMethod struct {
+	Type         string                     `json:"type"`
+	Description  *RichDescription           `json:"description,omitzero"`
+	Availability *Availability              `json:"availability,omitzero"`
+	Location     string                     `json:"location,omitzero"`
+	Options      []CatalogFulfillmentOption `json:"options,omitzero"`
+	Extensions   map[string]json.RawMessage `json:"-"`
+}
+
+var catalogFulfillmentMethodKnownKeys = map[string]struct{}{
+	"type":         {},
+	"description":  {},
+	"availability": {},
+	"location":     {},
+	"options":      {},
+}
+
+type catalogFulfillmentMethodAlias CatalogFulfillmentMethod
+
+type catalogFulfillmentMethodUnmarshal struct {
+	catalogFulfillmentMethodAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v CatalogFulfillmentMethod) MarshalJSON() ([]byte, error) {
+	type alias CatalogFulfillmentMethod
+	return marshalWithExtensions(alias(v), v.Extensions, catalogFulfillmentMethodKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *CatalogFulfillmentMethod) UnmarshalJSON(data []byte) error {
+	var a catalogFulfillmentMethodUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CatalogFulfillmentMethod(a.catalogFulfillmentMethodAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *CatalogFulfillmentMethod) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a catalogFulfillmentMethodUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CatalogFulfillmentMethod(a.catalogFulfillmentMethodAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on CatalogFulfillmentMethod.
+func (v *CatalogFulfillmentMethod) Validate() error {
+	if v == nil {
+		return errors.New("CatalogFulfillmentMethod: nil value")
+	}
+	var errs []error
+	if v.Type == "" {
+		errs = append(errs, errors.New("type: required"))
+	}
+	if v.Availability != nil {
+		if err := v.Availability.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("availability: %w", err))
 		}
-		if utf8.RuneCountInString(v.Currency) > 3 {
-			errs = append(errs, fmt.Errorf("currency: maxLength is %d", 3))
+	}
+	for i := range v.Options {
+		if err := v.Options[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("options[%d]: %w", i, err))
 		}
-		if !patternBuyerContextCurrency.MatchString(v.Currency) {
-			errs = append(errs, fmt.Errorf("currency: value %q does not match pattern", v.Currency))
-		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// CatalogFulfillmentOption represents the UCP CatalogFulfillmentOption schema type.
+type CatalogFulfillmentOption struct {
+	ID          string                     `json:"id"`
+	Title       string                     `json:"title"`
+	Description *RichDescription           `json:"description,omitzero"`
+	Extensions  map[string]json.RawMessage `json:"-"`
+}
+
+var catalogFulfillmentOptionKnownKeys = map[string]struct{}{
+	"id":          {},
+	"title":       {},
+	"description": {},
+}
+
+type catalogFulfillmentOptionAlias CatalogFulfillmentOption
+
+type catalogFulfillmentOptionUnmarshal struct {
+	catalogFulfillmentOptionAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v CatalogFulfillmentOption) MarshalJSON() ([]byte, error) {
+	type alias CatalogFulfillmentOption
+	return marshalWithExtensions(alias(v), v.Extensions, catalogFulfillmentOptionKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *CatalogFulfillmentOption) UnmarshalJSON(data []byte) error {
+	var a catalogFulfillmentOptionUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CatalogFulfillmentOption(a.catalogFulfillmentOptionAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *CatalogFulfillmentOption) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a catalogFulfillmentOptionUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = CatalogFulfillmentOption(a.catalogFulfillmentOptionAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on CatalogFulfillmentOption.
+func (v *CatalogFulfillmentOption) Validate() error {
+	if v == nil {
+		return errors.New("CatalogFulfillmentOption: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.Title == "" {
+		errs = append(errs, errors.New("title: required"))
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
@@ -158,6 +285,7 @@ type CatalogItem struct {
 	LocationIDs       []string                   `json:"location_ids,omitzero"`
 	Actions           []Action                   `json:"actions,omitzero"`
 	Loyalty           *LoyaltyExtension          `json:"loyalty,omitzero"`
+	Fulfillment       *CatalogFulfillment        `json:"fulfillment,omitzero"`
 	Extensions        map[string]json.RawMessage `json:"-"`
 }
 
@@ -178,6 +306,7 @@ var catalogItemKnownKeys = map[string]struct{}{
 	"location_ids":       {},
 	"actions":            {},
 	"loyalty":            {},
+	"fulfillment":        {},
 }
 
 type catalogItemAlias CatalogItem
@@ -268,6 +397,11 @@ func (v *CatalogItem) Validate() error {
 	if v.Loyalty != nil {
 		if err := v.Loyalty.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("loyalty: %w", err))
+		}
+	}
+	if v.Fulfillment != nil {
+		if err := v.Fulfillment.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("fulfillment: %w", err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
@@ -439,12 +573,14 @@ func (v *CatalogLookupInputRef) Validate() error {
 type CatalogLookupRequest struct {
 	IDs        []string                   `json:"ids"`
 	Context    *BuyerContext              `json:"context,omitzero"`
+	Filters    map[string]any             `json:"filters,omitzero"`
 	Extensions map[string]json.RawMessage `json:"-"`
 }
 
 var catalogLookupRequestKnownKeys = map[string]struct{}{
 	"ids":     {},
 	"context": {},
+	"filters": {},
 }
 
 type catalogLookupRequestAlias CatalogLookupRequest
@@ -955,12 +1091,92 @@ func (v *CatalogSearchResponse) Validate() error {
 	return nil
 }
 
+// FulfillmentDestinationFilter represents the UCP FulfillmentDestinationFilter schema type.
+type FulfillmentDestinationFilter struct {
+	AddressCountry string                     `json:"address_country,omitzero"`
+	AddressRegion  string                     `json:"address_region,omitzero"`
+	PostalCode     string                     `json:"postal_code,omitzero"`
+	Location       string                     `json:"location,omitzero"`
+	Extensions     map[string]json.RawMessage `json:"-"`
+}
+
+var fulfillmentDestinationFilterKnownKeys = map[string]struct{}{
+	"address_country": {},
+	"address_region":  {},
+	"postal_code":     {},
+	"location":        {},
+}
+
+type fulfillmentDestinationFilterAlias FulfillmentDestinationFilter
+
+type fulfillmentDestinationFilterUnmarshal struct {
+	fulfillmentDestinationFilterAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v FulfillmentDestinationFilter) MarshalJSON() ([]byte, error) {
+	type alias FulfillmentDestinationFilter
+	return marshalWithExtensions(alias(v), v.Extensions, fulfillmentDestinationFilterKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *FulfillmentDestinationFilter) UnmarshalJSON(data []byte) error {
+	var a fulfillmentDestinationFilterUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = FulfillmentDestinationFilter(a.fulfillmentDestinationFilterAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *FulfillmentDestinationFilter) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a fulfillmentDestinationFilterUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = FulfillmentDestinationFilter(a.fulfillmentDestinationFilterAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on FulfillmentDestinationFilter.
+func (v *FulfillmentDestinationFilter) Validate() error {
+	if v == nil {
+		return errors.New("FulfillmentDestinationFilter: nil value")
+	}
+	var errs []error
+	if v.AddressCountry != "" {
+		if utf8.RuneCountInString(v.AddressCountry) < 2 {
+			errs = append(errs, fmt.Errorf("address_country: minLength is %d", 2))
+		}
+		if utf8.RuneCountInString(v.AddressCountry) > 2 {
+			errs = append(errs, fmt.Errorf("address_country: maxLength is %d", 2))
+		}
+		if !patternFulfillmentDestinationFilterAddressCountry.MatchString(v.AddressCountry) {
+			errs = append(errs, fmt.Errorf("address_country: value %q does not match pattern", v.AddressCountry))
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
 // GetProductRequest represents the UCP GetProductRequest schema type.
 type GetProductRequest struct {
 	ID         string                     `json:"id"`
 	Options    map[string]string          `json:"options,omitzero"`
 	Selected   map[string]string          `json:"selected,omitzero"`
 	Context    *BuyerContext              `json:"context,omitzero"`
+	Filters    map[string]any             `json:"filters,omitzero"`
 	Extensions map[string]json.RawMessage `json:"-"`
 }
 
@@ -969,6 +1185,7 @@ var getProductRequestKnownKeys = map[string]struct{}{
 	"options":  {},
 	"selected": {},
 	"context":  {},
+	"filters":  {},
 }
 
 type getProductRequestAlias GetProductRequest
@@ -1088,6 +1305,7 @@ type ProductVariant struct {
 	Media        []MediaAsset               `json:"media,omitzero"`
 	LocationIDs  []string                   `json:"location_ids,omitzero"`
 	Inputs       []CatalogLookupInputRef    `json:"inputs,omitzero"`
+	Fulfillment  *CatalogFulfillment        `json:"fulfillment,omitzero"`
 	Extensions   map[string]json.RawMessage `json:"-"`
 }
 
@@ -1101,6 +1319,7 @@ var productVariantKnownKeys = map[string]struct{}{
 	"media":        {},
 	"location_ids": {},
 	"inputs":       {},
+	"fulfillment":  {},
 }
 
 type productVariantAlias ProductVariant
@@ -1168,6 +1387,11 @@ func (v *ProductVariant) Validate() error {
 	for i := range v.Inputs {
 		if err := v.Inputs[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("inputs[%d]: %w", i, err))
+		}
+	}
+	if v.Fulfillment != nil {
+		if err := v.Fulfillment.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("fulfillment: %w", err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {

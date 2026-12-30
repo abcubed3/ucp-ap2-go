@@ -61,6 +61,9 @@
           "maxLength": 2,
           "pattern": "^[A-Z]{2}$"
         },
+        "address_region": {
+          "type": "string"
+        },
         "region": {
           "type": "string"
         },
@@ -76,8 +79,31 @@
         "locale": {
           "type": "string"
         },
+        "language": {
+          "type": "string"
+        },
         "location_id": {
           "type": "string"
+        },
+        "location": {
+          "type": "string"
+        },
+        "intent": {
+          "type": "string"
+        },
+        "eligibility": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+$"
+          }
+        },
+        "payment": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PaymentPreference"
+          }
         }
       }
     },
@@ -194,6 +220,9 @@
           "items": {
             "$ref": "#/$defs/CatalogLookupInputRef"
           }
+        },
+        "fulfillment": {
+          "$ref": "#/$defs/CatalogFulfillment"
         }
       }
     },
@@ -354,6 +383,10 @@
         },
         "context": {
           "$ref": "#/$defs/BuyerContext"
+        },
+        "filters": {
+          "type": "object",
+          "additionalProperties": true
         }
       }
     },
@@ -448,6 +481,10 @@
         },
         "context": {
           "$ref": "#/$defs/BuyerContext"
+        },
+        "filters": {
+          "type": "object",
+          "additionalProperties": true
         }
       }
     },
@@ -527,6 +564,9 @@
         },
         "loyalty": {
           "$ref": "#/$defs/LoyaltyExtension"
+        },
+        "fulfillment": {
+          "$ref": "#/$defs/CatalogFulfillment"
         }
       }
     },
@@ -805,6 +845,138 @@
           "format": "uri"
         },
         "config": {}
+      }
+    },
+    "RichDescription": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "plain": {
+          "type": "string"
+        },
+        "markdown": {
+          "type": "string"
+        },
+        "html": {
+          "type": "string"
+        }
+      }
+    },
+    "PaymentPreference": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "handler"
+      ],
+      "properties": {
+        "handler": {
+          "type": "string",
+          "pattern": "^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+$"
+        },
+        "types": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "CatalogFulfillmentOption": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "title"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/RichDescription"
+            }
+          ]
+        }
+      }
+    },
+    "CatalogFulfillmentMethod": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/RichDescription"
+            }
+          ]
+        },
+        "availability": {
+          "$ref": "#/$defs/Availability"
+        },
+        "location": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CatalogFulfillmentOption"
+          }
+        }
+      }
+    },
+    "CatalogFulfillment": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "methods": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CatalogFulfillmentMethod"
+          }
+        }
+      }
+    },
+    "FulfillmentDestinationFilter": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "address_country": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 2,
+          "pattern": "^[A-Z]{2}$"
+        },
+        "address_region": {
+          "type": "string"
+        },
+        "postal_code": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        }
       }
     }
   }

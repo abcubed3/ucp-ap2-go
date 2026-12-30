@@ -7,8 +7,6 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 )
 
 // LoyaltyAccount represents the UCP LoyaltyAccount schema type.
@@ -116,70 +114,6 @@ type loyaltyExtensionAlias LoyaltyExtension
 type loyaltyExtensionUnmarshal struct {
 	loyaltyExtensionAlias
 	Extensions map[string]json.RawMessage `json:",embed"`
-}
-
-// MarshalJSON implements json.Marshaler while preserving Extensions.
-func (v LoyaltyExtension) MarshalJSON() ([]byte, error) {
-	type alias LoyaltyExtension
-	return marshalWithExtensions(alias(v), v.Extensions, loyaltyExtensionKnownKeys)
-}
-
-// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
-func (v *LoyaltyExtension) UnmarshalJSON(data []byte) error {
-	var a loyaltyExtensionUnmarshal
-	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
-	}
-	*v = LoyaltyExtension(a.loyaltyExtensionAlias)
-	v.Extensions = a.Extensions
-	return nil
-}
-
-// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
-func (v *LoyaltyExtension) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a loyaltyExtensionUnmarshal
-	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
-	if err != nil || !ok {
-		return err
-	}
-	*v = LoyaltyExtension(a.loyaltyExtensionAlias)
-	v.Extensions = a.Extensions
-	return nil
-}
-
-// Validate checks schema constraints on LoyaltyExtension.
-func (v *LoyaltyExtension) Validate() error {
-	if v == nil {
-		return errors.New("LoyaltyExtension: nil value")
-	}
-	var errs []error
-	if v.Account != nil {
-		if err := v.Account.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("account: %w", err))
-		}
-	}
-	for _, k := range slices.Sorted(maps.Keys(v.Programs)) {
-		elem := v.Programs[k]
-		if err := elem.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("programs[%q]: %w", k, err))
-		}
-	}
-	for i := range v.Redemptions {
-		if err := v.Redemptions[i].Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("redemptions[%d]: %w", i, err))
-		}
-	}
-	if v.PointsEarned < 0 {
-		errs = append(errs, fmt.Errorf("points_earned: minimum is %d", 0))
-	}
-	if err := validateKnownExtensions(v.Extensions); err != nil {
-		errs = append(errs, err)
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
 }
 
 // LoyaltyProgramEntry represents the UCP LoyaltyProgramEntry schema type.

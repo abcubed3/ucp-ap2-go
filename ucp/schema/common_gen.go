@@ -13,7 +13,12 @@ import (
 	"unicode/utf8"
 )
 
+var patternAppliedDiscountEligibility = regexp.MustCompile("^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+$")
+var patternBuyerContextAddressCountry = regexp.MustCompile("^[A-Z]{2}$")
+var patternBuyerContextCurrency = regexp.MustCompile("^[A-Z]{3}$")
 var patternMoneyCurrency = regexp.MustCompile("^[A-Z]{3}$")
+var patternPaymentPreferenceHandler = regexp.MustCompile("^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+$")
+var patternPolicyType = regexp.MustCompile("^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+$")
 var patternPostalAddressCountry = regexp.MustCompile("^[A-Z]{2}$")
 
 // Action represents the UCP Action schema type.
@@ -99,12 +104,65 @@ func (v *Action) Validate() error {
 
 // AppliedDiscount represents the UCP AppliedDiscount schema type.
 type AppliedDiscount struct {
-	Code        string               `json:"code,omitzero"`
-	Title       string               `json:"title"`
-	Amount      int64                `json:"amount"`
-	Automatic   bool                 `json:"automatic,omitzero"`
-	Method      string               `json:"method,omitzero"`
-	Allocations []DiscountAllocation `json:"allocations,omitzero"`
+	Code        string                     `json:"code,omitzero"`
+	Title       string                     `json:"title"`
+	Amount      int64                      `json:"amount"`
+	Automatic   bool                       `json:"automatic,omitzero"`
+	Method      string                     `json:"method,omitzero"`
+	Allocations []DiscountAllocation       `json:"allocations,omitzero"`
+	Priority    int64                      `json:"priority,omitzero"`
+	Provisional bool                       `json:"provisional,omitzero"`
+	Eligibility string                     `json:"eligibility,omitzero"`
+	Extensions  map[string]json.RawMessage `json:"-"`
+}
+
+var appliedDiscountKnownKeys = map[string]struct{}{
+	"code":        {},
+	"title":       {},
+	"amount":      {},
+	"automatic":   {},
+	"method":      {},
+	"allocations": {},
+	"priority":    {},
+	"provisional": {},
+	"eligibility": {},
+}
+
+type appliedDiscountAlias AppliedDiscount
+
+type appliedDiscountUnmarshal struct {
+	appliedDiscountAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v AppliedDiscount) MarshalJSON() ([]byte, error) {
+	type alias AppliedDiscount
+	return marshalWithExtensions(alias(v), v.Extensions, appliedDiscountKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *AppliedDiscount) UnmarshalJSON(data []byte) error {
+	var a appliedDiscountUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = AppliedDiscount(a.appliedDiscountAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *AppliedDiscount) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a appliedDiscountUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = AppliedDiscount(a.appliedDiscountAlias)
+	v.Extensions = a.Extensions
+	return nil
 }
 
 // Validate checks schema constraints on AppliedDiscount.
@@ -130,6 +188,17 @@ func (v *AppliedDiscount) Validate() error {
 		if err := v.Allocations[i].Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("allocations[%d]: %w", i, err))
 		}
+	}
+	if v.Priority != 0 && v.Priority < 1 {
+		errs = append(errs, fmt.Errorf("priority: minimum is %d", 1))
+	}
+	if v.Eligibility != "" {
+		if !patternAppliedDiscountEligibility.MatchString(v.Eligibility) {
+			errs = append(errs, fmt.Errorf("eligibility: value %q does not match pattern", v.Eligibility))
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -161,6 +230,117 @@ func (v *Buyer) Validate() error {
 		if err := v.Consent.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("consent: %w", err))
 		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// BuyerContext represents the UCP BuyerContext schema type.
+type BuyerContext struct {
+	AddressCountry string                     `json:"address_country,omitzero"`
+	AddressRegion  string                     `json:"address_region,omitzero"`
+	Region         string                     `json:"region,omitzero"`
+	PostalCode     string                     `json:"postal_code,omitzero"`
+	Currency       string                     `json:"currency,omitzero"`
+	Locale         string                     `json:"locale,omitzero"`
+	Language       string                     `json:"language,omitzero"`
+	LocationID     string                     `json:"location_id,omitzero"`
+	Location       string                     `json:"location,omitzero"`
+	Intent         string                     `json:"intent,omitzero"`
+	Eligibility    []string                   `json:"eligibility,omitzero"`
+	Payment        []PaymentPreference        `json:"payment,omitzero"`
+	Extensions     map[string]json.RawMessage `json:"-"`
+}
+
+var buyerContextKnownKeys = map[string]struct{}{
+	"address_country": {},
+	"address_region":  {},
+	"region":          {},
+	"postal_code":     {},
+	"currency":        {},
+	"locale":          {},
+	"language":        {},
+	"location_id":     {},
+	"location":        {},
+	"intent":          {},
+	"eligibility":     {},
+	"payment":         {},
+}
+
+type buyerContextAlias BuyerContext
+
+type buyerContextUnmarshal struct {
+	buyerContextAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v BuyerContext) MarshalJSON() ([]byte, error) {
+	type alias BuyerContext
+	return marshalWithExtensions(alias(v), v.Extensions, buyerContextKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *BuyerContext) UnmarshalJSON(data []byte) error {
+	var a buyerContextUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = BuyerContext(a.buyerContextAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *BuyerContext) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a buyerContextUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = BuyerContext(a.buyerContextAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on BuyerContext.
+func (v *BuyerContext) Validate() error {
+	if v == nil {
+		return errors.New("BuyerContext: nil value")
+	}
+	var errs []error
+	if v.AddressCountry != "" {
+		if utf8.RuneCountInString(v.AddressCountry) < 2 {
+			errs = append(errs, fmt.Errorf("address_country: minLength is %d", 2))
+		}
+		if utf8.RuneCountInString(v.AddressCountry) > 2 {
+			errs = append(errs, fmt.Errorf("address_country: maxLength is %d", 2))
+		}
+		if !patternBuyerContextAddressCountry.MatchString(v.AddressCountry) {
+			errs = append(errs, fmt.Errorf("address_country: value %q does not match pattern", v.AddressCountry))
+		}
+	}
+	if v.Currency != "" {
+		if utf8.RuneCountInString(v.Currency) < 3 {
+			errs = append(errs, fmt.Errorf("currency: minLength is %d", 3))
+		}
+		if utf8.RuneCountInString(v.Currency) > 3 {
+			errs = append(errs, fmt.Errorf("currency: maxLength is %d", 3))
+		}
+		if !patternBuyerContextCurrency.MatchString(v.Currency) {
+			errs = append(errs, fmt.Errorf("currency: value %q does not match pattern", v.Currency))
+		}
+	}
+	for i := range v.Payment {
+		if err := v.Payment[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("payment[%d]: %w", i, err))
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -260,7 +440,7 @@ func (v *CapabilityEntry) Validate() error {
 type ConsentEntry struct {
 	Granted     bool                           `json:"granted"`
 	Source      string                         `json:"source"`
-	Description string                         `json:"description"`
+	Description string                         `json:"description,omitzero"`
 	Links       []LinkRef                      `json:"links,omitzero"`
 	Segments    map[string]ConsentSegmentState `json:"segments,omitzero"`
 	UpdatedAt   string                         `json:"updated_at,omitzero"`
@@ -329,8 +509,10 @@ func (v *ConsentEntry) Validate() error {
 			errs = append(errs, fmt.Errorf("source: invalid enum value %q", v.Source))
 		}
 	}
-	if v.Description == "" {
-		errs = append(errs, errors.New("description: required"))
+	if v.Description != "" {
+		if utf8.RuneCountInString(v.Description) < 1 {
+			errs = append(errs, fmt.Errorf("description: minLength is %d", 1))
+		}
 	}
 	for i := range v.Links {
 		if err := v.Links[i].Validate(); err != nil {
@@ -1067,43 +1249,31 @@ func (v *Money) Validate() error {
 
 // PaymentBlock represents the UCP PaymentBlock schema type.
 type PaymentBlock struct {
-	Handlers             []PaymentHandlerRef    `json:"handlers,omitzero"`
-	SelectedInstrumentID string                 `json:"selected_instrument_id,omitzero"`
-	Instruments          []PaymentInstrument    `json:"instruments,omitzero"`
-	Terms                *PaymentTerms          `json:"terms,omitzero"`
-	Schedules            []InstallmentMilestone `json:"schedules,omitzero"`
+	Handlers             []PaymentHandlerRef        `json:"handlers,omitzero"`
+	SelectedInstrumentID string                     `json:"selected_instrument_id,omitzero"`
+	Instruments          []PaymentInstrument        `json:"instruments,omitzero"`
+	Terms                *PaymentTerms              `json:"terms,omitzero"`
+	Schedules            []InstallmentMilestone     `json:"schedules,omitzero"`
+	SelectedTermID       string                     `json:"selected_term_id,omitzero"`
+	AcceptedTerm         *SelectablePaymentTerm     `json:"accepted_term,omitzero"`
+	Extensions           map[string]json.RawMessage `json:"-"`
 }
 
-// Validate checks schema constraints on PaymentBlock.
-func (v *PaymentBlock) Validate() error {
-	if v == nil {
-		return errors.New("PaymentBlock: nil value")
-	}
-	var errs []error
-	for i := range v.Handlers {
-		if err := v.Handlers[i].Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("handlers[%d]: %w", i, err))
-		}
-	}
-	for i := range v.Instruments {
-		if err := v.Instruments[i].Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("instruments[%d]: %w", i, err))
-		}
-	}
-	if v.Terms != nil {
-		if err := v.Terms.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("terms: %w", err))
-		}
-	}
-	for i := range v.Schedules {
-		if err := v.Schedules[i].Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("schedules[%d]: %w", i, err))
-		}
-	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	return nil
+var paymentBlockKnownKeys = map[string]struct{}{
+	"handlers":               {},
+	"selected_instrument_id": {},
+	"instruments":            {},
+	"terms":                  {},
+	"schedules":              {},
+	"selected_term_id":       {},
+	"accepted_term":          {},
+}
+
+type paymentBlockAlias PaymentBlock
+
+type paymentBlockUnmarshal struct {
+	paymentBlockAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
 // PaymentHandlerEntry represents the UCP PaymentHandlerEntry schema type.
@@ -1217,52 +1387,157 @@ type paymentInstrumentUnmarshal struct {
 	Extensions map[string]json.RawMessage `json:",embed"`
 }
 
+// PaymentPreference represents the UCP PaymentPreference schema type.
+type PaymentPreference struct {
+	Handler    string                     `json:"handler"`
+	Types      []string                   `json:"types,omitzero"`
+	Extensions map[string]json.RawMessage `json:"-"`
+}
+
+var paymentPreferenceKnownKeys = map[string]struct{}{
+	"handler": {},
+	"types":   {},
+}
+
+type paymentPreferenceAlias PaymentPreference
+
+type paymentPreferenceUnmarshal struct {
+	paymentPreferenceAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
 // MarshalJSON implements json.Marshaler while preserving Extensions.
-func (v PaymentInstrument) MarshalJSON() ([]byte, error) {
-	type alias PaymentInstrument
-	return marshalWithExtensions(alias(v), v.Extensions, paymentInstrumentKnownKeys)
+func (v PaymentPreference) MarshalJSON() ([]byte, error) {
+	type alias PaymentPreference
+	return marshalWithExtensions(alias(v), v.Extensions, paymentPreferenceKnownKeys)
 }
 
 // UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
-func (v *PaymentInstrument) UnmarshalJSON(data []byte) error {
-	var a paymentInstrumentUnmarshal
+func (v *PaymentPreference) UnmarshalJSON(data []byte) error {
+	var a paymentPreferenceUnmarshal
 	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = PaymentInstrument(a.paymentInstrumentAlias)
+	*v = PaymentPreference(a.paymentPreferenceAlias)
 	v.Extensions = a.Extensions
 	return nil
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
-func (v *PaymentInstrument) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
-	var a paymentInstrumentUnmarshal
+func (v *PaymentPreference) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a paymentPreferenceUnmarshal
 	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
 	if err != nil || !ok {
 		return err
 	}
-	*v = PaymentInstrument(a.paymentInstrumentAlias)
+	*v = PaymentPreference(a.paymentPreferenceAlias)
 	v.Extensions = a.Extensions
 	return nil
 }
 
-// Validate checks schema constraints on PaymentInstrument.
-func (v *PaymentInstrument) Validate() error {
+// Validate checks schema constraints on PaymentPreference.
+func (v *PaymentPreference) Validate() error {
 	if v == nil {
-		return errors.New("PaymentInstrument: nil value")
+		return errors.New("PaymentPreference: nil value")
 	}
 	var errs []error
-	if v.HandlerID == "" {
-		errs = append(errs, errors.New("handler_id: required"))
+	if v.Handler == "" {
+		errs = append(errs, errors.New("handler: required"))
+	}
+	if v.Handler != "" {
+		if !patternPaymentPreferenceHandler.MatchString(v.Handler) {
+			errs = append(errs, fmt.Errorf("handler: value %q does not match pattern", v.Handler))
+		}
+	}
+	for i, elem := range v.Types {
+		if utf8.RuneCountInString(elem) < 1 {
+			errs = append(errs, fmt.Errorf("types[%d]: minLength is %d", i, 1))
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// PaymentSchedule represents the UCP PaymentSchedule schema type.
+type PaymentSchedule struct {
+	ID          string                     `json:"id"`
+	Type        string                     `json:"type"`
+	Description RichDescription            `json:"description"`
+	DueAt       string                     `json:"due_at,omitzero"`
+	Amount      int64                      `json:"amount"`
+	Extensions  map[string]json.RawMessage `json:"-"`
+}
+
+var paymentScheduleKnownKeys = map[string]struct{}{
+	"id":          {},
+	"type":        {},
+	"description": {},
+	"due_at":      {},
+	"amount":      {},
+}
+
+type paymentScheduleAlias PaymentSchedule
+
+type paymentScheduleUnmarshal struct {
+	paymentScheduleAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v PaymentSchedule) MarshalJSON() ([]byte, error) {
+	type alias PaymentSchedule
+	return marshalWithExtensions(alias(v), v.Extensions, paymentScheduleKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *PaymentSchedule) UnmarshalJSON(data []byte) error {
+	var a paymentScheduleUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = PaymentSchedule(a.paymentScheduleAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *PaymentSchedule) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a paymentScheduleUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = PaymentSchedule(a.paymentScheduleAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on PaymentSchedule.
+func (v *PaymentSchedule) Validate() error {
+	if v == nil {
+		return errors.New("PaymentSchedule: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
 	}
 	if v.Type == "" {
 		errs = append(errs, errors.New("type: required"))
 	}
-	if v.Amount != nil {
-		if err := v.Amount.Validate(); err != nil {
-			errs = append(errs, fmt.Errorf("amount: %w", err))
+	if v.DueAt != "" {
+		if err := validateStringFormat("due_at", "date-time", v.DueAt); err != nil {
+			errs = append(errs, err)
 		}
+	}
+	if v.Amount < 0 {
+		errs = append(errs, fmt.Errorf("amount: minimum is %d", 0))
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
@@ -1375,6 +1650,87 @@ func (v *PaymentTerms) Validate() error {
 	return nil
 }
 
+// Policy represents the UCP Policy schema type.
+type Policy struct {
+	Type        string                     `json:"type"`
+	Description RichDescription            `json:"description"`
+	AppliesTo   []string                   `json:"applies_to,omitzero"`
+	URL         string                     `json:"url,omitzero"`
+	Extensions  map[string]json.RawMessage `json:"-"`
+}
+
+var policyKnownKeys = map[string]struct{}{
+	"type":        {},
+	"description": {},
+	"applies_to":  {},
+	"url":         {},
+}
+
+type policyAlias Policy
+
+type policyUnmarshal struct {
+	policyAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v Policy) MarshalJSON() ([]byte, error) {
+	type alias Policy
+	return marshalWithExtensions(alias(v), v.Extensions, policyKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *Policy) UnmarshalJSON(data []byte) error {
+	var a policyUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = Policy(a.policyAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *Policy) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a policyUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = Policy(a.policyAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on Policy.
+func (v *Policy) Validate() error {
+	if v == nil {
+		return errors.New("Policy: nil value")
+	}
+	var errs []error
+	if v.Type == "" {
+		errs = append(errs, errors.New("type: required"))
+	}
+	if v.Type != "" {
+		if !patternPolicyType.MatchString(v.Type) {
+			errs = append(errs, fmt.Errorf("type: value %q does not match pattern", v.Type))
+		}
+	}
+	if v.URL != "" {
+		if err := validateStringFormat("url", "uri", v.URL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
 // PostalAddress represents the UCP PostalAddress schema type.
 type PostalAddress struct {
 	StreetAddress string `json:"street_address,omitzero"`
@@ -1403,6 +1759,95 @@ func (v *PostalAddress) Validate() error {
 		if !patternPostalAddressCountry.MatchString(v.Country) {
 			errs = append(errs, fmt.Errorf("country: value %q does not match pattern", v.Country))
 		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// RichDescription represents the UCP RichDescription schema type.
+type RichDescription struct {
+	Plain    string `json:"plain,omitzero"`
+	Markdown string `json:"markdown,omitzero"`
+	Html     string `json:"html,omitzero"`
+}
+
+// SelectablePaymentTerm represents the UCP SelectablePaymentTerm schema type.
+type SelectablePaymentTerm struct {
+	ID          string                     `json:"id"`
+	Title       string                     `json:"title"`
+	Description *RichDescription           `json:"description,omitzero"`
+	Schedules   []PaymentSchedule          `json:"schedules"`
+	Extensions  map[string]json.RawMessage `json:"-"`
+}
+
+var selectablePaymentTermKnownKeys = map[string]struct{}{
+	"id":          {},
+	"title":       {},
+	"description": {},
+	"schedules":   {},
+}
+
+type selectablePaymentTermAlias SelectablePaymentTerm
+
+type selectablePaymentTermUnmarshal struct {
+	selectablePaymentTermAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v SelectablePaymentTerm) MarshalJSON() ([]byte, error) {
+	type alias SelectablePaymentTerm
+	return marshalWithExtensions(alias(v), v.Extensions, selectablePaymentTermKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *SelectablePaymentTerm) UnmarshalJSON(data []byte) error {
+	var a selectablePaymentTermUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = SelectablePaymentTerm(a.selectablePaymentTermAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom while preserving Extensions.
+func (v *SelectablePaymentTerm) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	var a selectablePaymentTermUnmarshal
+	ok, err := unmarshalWithExtensionsFrom(dec, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = SelectablePaymentTerm(a.selectablePaymentTermAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// Validate checks schema constraints on SelectablePaymentTerm.
+func (v *SelectablePaymentTerm) Validate() error {
+	if v == nil {
+		return errors.New("SelectablePaymentTerm: nil value")
+	}
+	var errs []error
+	if v.ID == "" {
+		errs = append(errs, errors.New("id: required"))
+	}
+	if v.Title == "" {
+		errs = append(errs, errors.New("title: required"))
+	}
+	if len(v.Schedules) < 1 {
+		errs = append(errs, fmt.Errorf("schedules: requires at least %d item(s)", 1))
+	}
+	for i := range v.Schedules {
+		if err := v.Schedules[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("schedules[%d]: %w", i, err))
+		}
+	}
+	if err := validateKnownExtensions(v.Extensions); err != nil {
+		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)

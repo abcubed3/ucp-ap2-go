@@ -1500,3 +1500,99 @@ func TestAP2V02NegotiationErrorMappingAndProxy3DSConformance(t *testing.T) {
 		t.Fatalf("expected CheckoutReceipt from proxy GetCheckout reconciliation, got %+v", blk)
 	}
 }
+
+func TestUCPCheck20260825CatalogFulfillmentConsentMapAndPropagation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	srv, err := ucpcheck.NewServer(ucpcheck.WithBaseURL("https://merchant.example"))
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	m := srv.Merchant()
+
+	// 1. Profile advertises fulfillment config and buyer_consent extending cart + checkout.
+	prof := srv.Profile()
+	fulCfg, err := schema.ParseBusinessFulfillmentConfig(prof.UCP.Capabilities[schema.FulfillmentExtensionID][0])
+	if err != nil || len(fulCfg.MultiDestination) == 0 || len(fulCfg.MethodCombinations) == 0 {
+		t.Fatalf("ParseBusinessFulfillmentConfig = (%+v, %v)", fulCfg, err)
+	}
+	if !slices.Contains(prof.UCP.Capabilities[schema.BuyerConsentExtensionID][0].Extends, schema.CapabilityCartID) {
+		t.Fatalf("expected buyer_consent to extend cart, got %v", prof.UCP.Capabilities[schema.BuyerConsentExtensionID][0].Extends)
+	}
+
+	// 2. Catalog search returns enriched variant fulfillment and honors filters.methods.
+	var sr schema.CatalogSearchRequest
+	if err := sr.SetFulfillmentFilters(&schema.FulfillmentDestinationFilter{AddressCountry: "US"}, []string{"shipping"}); err != nil {
+		t.Fatalf("SetFulfillmentFilters: %v", err)
+	}
+	sResp, err := m.SearchCatalog(ctx, &sr)
+	if err != nil || len(sResp.Items) == 0 {
+		t.Fatalf("SearchCatalog = (%+v, %v)", sResp, err)
+	}
+	if sResp.Items[0].Fulfillment == nil || len(sResp.Items[0].Fulfillment.Methods) == 0 {
+		t.Fatalf("expected enriched CatalogFulfillment on SearchCatalog item: %+v", sResp.Items[0])
+	}
+
+	// 3. Canonical 2026-08-25 buyer.consent purpose map + context + attribution + policies propagate Cart -> Checkout -> Order.
+	bc, err := schema.NewBuyerConsent(map[string]schema.ConsentEntry{
+		schema.ConsentPurposeMarketing: {
+			Granted: false,
+			Source:  "business",
+			Segments: map[string]schema.ConsentSegmentState{
+				schema.ConsentMarketingEmail: {Granted: true, Source: "platform"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBuyerConsent: %v", err)
+	}
+	cart, err := m.CreateCart(ctx, &schema.CreateCartRequest{
+		Currency:    "USD",
+		LineItems:   []schema.LineItemInput{{Item: schema.ItemRefInput{ID: sResp.Items[0].ID}, Quantity: 1}},
+		Buyer:       &schema.Buyer{Email: "buyer@example.com", Consent: bc},
+		Context:     &schema.BuyerContext{AddressCountry: "US", Language: "en"},
+		Attribution: map[string]string{"utm_source": "agent"},
+	})
+	if err != nil {
+		t.Fatalf("CreateCart: %v", err)
+	}
+	if gotBC, ok, _ := cart.BuyerConsent(); !ok || gotBC.ValidateResponse() != nil {
+		t.Fatalf("expected merchant to enrich descriptions for ValidateResponse: ok=%v err=%v", ok, gotBC.ValidateResponse())
+	}
+	if len(cart.Policies) == 0 || cart.Attribution["utm_source"] != "agent" || cart.Context == nil {
+		t.Fatalf("missing cart policies/attribution/context: %+v", cart)
+	}
+
+	chk, err := m.CreateCheckout(ctx, &schema.CreateCheckoutRequest{
+		CartID:      cart.ID,
+		Fulfillment: &schema.Fulfillment{Methods: []string{"shipping"}},
+	})
+	if err != nil {
+		t.Fatalf("CreateCheckout: %v", err)
+	}
+	if chk.Fulfillment == nil || len(chk.Fulfillment.AvailableMethods) == 0 {
+		t.Fatalf("expected Fulfillment.AvailableMethods on checkout: %+v", chk.Fulfillment)
+	}
+	if len(chk.Policies) == 0 || chk.Attribution["utm_source"] != "agent" || chk.Context == nil {
+		t.Fatalf("checkout did not inherit policies/attribution/context: %+v", chk)
+	}
+
+	// Update consent on CompleteCheckoutRequest.
+	compBC, _ := schema.NewBuyerConsent(map[string]schema.ConsentEntry{
+		schema.ConsentPurposeAnalytics: {Granted: true, Source: "platform"},
+	})
+	compReq := &schema.CompleteCheckoutRequest{
+		PaymentData: &schema.PaymentInstrument{ID: "pi_1", HandlerID: "card", Type: "card", Token: "tok_ok"},
+	}
+	compReq.SetBuyerConsent(compBC)
+	done, err := m.CompleteCheckout(ctx, chk.ID, compReq)
+	if err != nil || done.Order == nil {
+		t.Fatalf("CompleteCheckout = (%+v, %v)", done, err)
+	}
+	if g, found := done.Buyer.Consent.IsGranted(schema.ConsentPurposeAnalytics); !found || !g {
+		t.Fatalf("expected analytics consent applied at CompleteCheckout, got (%v, %v)", g, found)
+	}
+	if len(done.Order.Policies) == 0 || done.Order.Attribution["utm_source"] != "agent" {
+		t.Fatalf("order did not inherit policies/attribution: %+v", done.Order)
+	}
+}

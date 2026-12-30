@@ -36,13 +36,26 @@ const (
 	BuyerConsentExtensionID          = "dev.ucp.shopping.buyer_consent"
 	LoyaltyExtensionID               = "dev.ucp.common.loyalty"
 	PaymentAuthenticationExtensionID = "dev.ucp.common.payment.authentication"
+	SplitPaymentsExtensionID         = "dev.ucp.common.payment.split_payments"
+	PaymentTermsExtensionID          = "dev.ucp.common.payment.terms"
 	AP2MandateExtensionID            = "dev.ucp.common.payment.ap2_mandate"
 )
 
-// Standard UCP 2026-08-25 reverse-DNS buyer consent segment identifiers.
+// Standard UCP 2026-08-25 reverse-DNS buyer consent purpose and segment identifiers.
 const (
+	ConsentPurposeMarketing     = "dev.ucp.consent.marketing"
+	ConsentPurposeAnalytics     = "dev.ucp.consent.analytics"
+	ConsentPurposePreferences   = "dev.ucp.consent.preferences"
+	ConsentPurposeSaleOrSharing = "dev.ucp.consent.sale_or_sharing"
+
 	ConsentMarketingEmail = "dev.ucp.consent.marketing.email"
 	ConsentMarketingSMS   = "dev.ucp.consent.marketing.sms"
+)
+
+// Standard UCP 2026-08-25 policy type identifiers.
+const (
+	PolicyTypeReturn   = "dev.ucp.shopping.policy.return"
+	PolicyTypeWarranty = "dev.ucp.shopping.policy.warranty"
 )
 
 // TrustedIdentityProvider describes a trusted identity provider declared under
@@ -56,24 +69,263 @@ type TrustedIdentityProvider struct {
 	ScopesSupported []string `json:"scopes_supported,omitzero"`
 }
 
+// ScopePolicy models a per-scope policy entry in dev.ucp.common.identity_linking
+// config.scopes (UCP 2026-08-25).
+type ScopePolicy struct {
+	Description *RichDescription           `json:"description,omitzero"`
+	Extensions  map[string]json.RawMessage `json:"-"`
+}
+
+var scopePolicyKnownKeys = map[string]struct{}{
+	"description": {},
+}
+
+type scopePolicyAlias ScopePolicy
+
+type scopePolicyUnmarshal struct {
+	scopePolicyAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v ScopePolicy) MarshalJSON() ([]byte, error) {
+	type alias ScopePolicy
+	return marshalWithExtensions(alias(v), v.Extensions, scopePolicyKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *ScopePolicy) UnmarshalJSON(data []byte) error {
+	var a scopePolicyUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = ScopePolicy(a.scopePolicyAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// IdentityProviderMechanism models an entry in dev.ucp.common.identity_linking
+// config.providers["<idp>"] arrays (UCP 2026-08-25).
+type IdentityProviderMechanism struct {
+	Type           string                     `json:"type"`
+	AuthURL        string                     `json:"auth_url,omitzero"`
+	RequiredClaims []string                   `json:"required_claims,omitzero"`
+	Extensions     map[string]json.RawMessage `json:"-"`
+}
+
+var identityProviderMechanismKnownKeys = map[string]struct{}{
+	"type":            {},
+	"auth_url":        {},
+	"required_claims": {},
+}
+
+type identityProviderMechanismAlias IdentityProviderMechanism
+
+type identityProviderMechanismUnmarshal struct {
+	identityProviderMechanismAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v IdentityProviderMechanism) MarshalJSON() ([]byte, error) {
+	type alias IdentityProviderMechanism
+	return marshalWithExtensions(alias(v), v.Extensions, identityProviderMechanismKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *IdentityProviderMechanism) UnmarshalJSON(data []byte) error {
+	var a identityProviderMechanismUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = IdentityProviderMechanism(a.identityProviderMechanismAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
 // IdentityLinkingConfig models the capability config object for
-// dev.ucp.common.identity_linking in a /.well-known/ucp profile.
+// dev.ucp.common.identity_linking in a /.well-known/ucp profile, supporting
+// both legacy list fields (providers/scopes_supported) and canonical UCP
+// 2026-08-25 map fields (providers map / scopes map).
 type IdentityLinkingConfig struct {
-	AuthorizationServer string                    `json:"authorization_server,omitzero"`
-	Providers           []TrustedIdentityProvider `json:"providers,omitzero"`
-	ScopesSupported     []string                  `json:"scopes_supported,omitzero"`
+	AuthorizationServer string                                 `json:"authorization_server,omitzero"`
+	Providers           []TrustedIdentityProvider              `json:"providers,omitzero"`
+	ProviderMechanisms  map[string][]IdentityProviderMechanism `json:"-"`
+	ScopesSupported     []string                               `json:"scopes_supported,omitzero"`
+	Scopes              map[string]ScopePolicy                 `json:"scopes,omitzero"`
 }
 
 // ParseIdentityLinkingConfig decodes the config payload of a
-// dev.ucp.common.identity_linking [CapabilityEntry].
+// dev.ucp.common.identity_linking [CapabilityEntry], accepting both legacy
+// array-shaped providers and canonical UCP 2026-08-25 map-shaped providers/scopes.
 func ParseIdentityLinkingConfig(entry CapabilityEntry) (*IdentityLinkingConfig, error) {
 	trimmed := bytes.TrimSpace(entry.Config)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return &IdentityLinkingConfig{}, nil
 	}
-	var cfg IdentityLinkingConfig
-	if err := json.Unmarshal(trimmed, &cfg); err != nil {
+	var raw struct {
+		AuthorizationServer string                 `json:"authorization_server"`
+		Providers           json.RawMessage        `json:"providers"`
+		ScopesSupported     []string               `json:"scopes_supported"`
+		Scopes              map[string]ScopePolicy `json:"scopes"`
+	}
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
 		return nil, fmt.Errorf("schema: decoding %s config: %w", CapabilityIdentityLinkingID, err)
+	}
+	cfg := &IdentityLinkingConfig{
+		AuthorizationServer: raw.AuthorizationServer,
+		ScopesSupported:     raw.ScopesSupported,
+		Scopes:              raw.Scopes,
+	}
+	pRaw := bytes.TrimSpace(raw.Providers)
+	if len(pRaw) > 0 && !bytes.Equal(pRaw, []byte("null")) {
+		switch pRaw[0] {
+		case '[':
+			if err := json.Unmarshal(pRaw, &cfg.Providers); err != nil {
+				return nil, fmt.Errorf("schema: decoding %s config.providers array: %w", CapabilityIdentityLinkingID, err)
+			}
+		case '{':
+			if err := json.Unmarshal(pRaw, &cfg.ProviderMechanisms); err != nil {
+				return nil, fmt.Errorf("schema: decoding %s config.providers map: %w", CapabilityIdentityLinkingID, err)
+			}
+		default:
+			return nil, fmt.Errorf("schema: %s config.providers must be an array or object", CapabilityIdentityLinkingID)
+		}
+	}
+	return cfg, nil
+}
+
+// FulfillmentMultiDestinationRule declares a fulfillment method type that allows
+// multiple destinations in a single cart or checkout session.
+type FulfillmentMultiDestinationRule struct {
+	Method     string                     `json:"method"`
+	Extensions map[string]json.RawMessage `json:"-"`
+}
+
+var fulfillmentMultiDestinationRuleKnownKeys = map[string]struct{}{
+	"method": {},
+}
+
+type fulfillmentMultiDestinationRuleAlias FulfillmentMultiDestinationRule
+
+type fulfillmentMultiDestinationRuleUnmarshal struct {
+	fulfillmentMultiDestinationRuleAlias
+	Extensions map[string]json.RawMessage `json:",embed"`
+}
+
+// MarshalJSON implements json.Marshaler while preserving Extensions.
+func (v FulfillmentMultiDestinationRule) MarshalJSON() ([]byte, error) {
+	type alias FulfillmentMultiDestinationRule
+	return marshalWithExtensions(alias(v), v.Extensions, fulfillmentMultiDestinationRuleKnownKeys)
+}
+
+// UnmarshalJSON implements json.Unmarshaler while preserving Extensions.
+func (v *FulfillmentMultiDestinationRule) UnmarshalJSON(data []byte) error {
+	var a fulfillmentMultiDestinationRuleUnmarshal
+	ok, err := unmarshalWithExtensions(data, &a, &a.Extensions)
+	if err != nil || !ok {
+		return err
+	}
+	*v = FulfillmentMultiDestinationRule(a.fulfillmentMultiDestinationRuleAlias)
+	v.Extensions = a.Extensions
+	return nil
+}
+
+// BusinessFulfillmentConfig models business-level dev.ucp.shopping.fulfillment
+// capability configuration in /.well-known/ucp (UCP 2026-08-25).
+type BusinessFulfillmentConfig struct {
+	MultiDestination   []FulfillmentMultiDestinationRule `json:"multi_destination,omitzero"`
+	MethodCombinations [][]string                        `json:"method_combinations,omitzero"`
+}
+
+// Validate checks constraints on [BusinessFulfillmentConfig].
+func (c *BusinessFulfillmentConfig) Validate() error {
+	if c == nil {
+		return errors.New("BusinessFulfillmentConfig: nil value")
+	}
+	var errs []error
+	for i, rule := range c.MultiDestination {
+		if rule.Method == "" {
+			errs = append(errs, fmt.Errorf("multi_destination[%d].method: required", i))
+		}
+	}
+	for i, combo := range c.MethodCombinations {
+		if len(combo) == 0 {
+			errs = append(errs, fmt.Errorf("method_combinations[%d]: must not be empty", i))
+			continue
+		}
+		for j, m := range combo {
+			if m == "" {
+				errs = append(errs, fmt.Errorf("method_combinations[%d][%d]: empty method", i, j))
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// ParseBusinessFulfillmentConfig decodes the config object of a business-side
+// dev.ucp.shopping.fulfillment [CapabilityEntry].
+func ParseBusinessFulfillmentConfig(entry CapabilityEntry) (*BusinessFulfillmentConfig, error) {
+	trimmed := bytes.TrimSpace(entry.Config)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return &BusinessFulfillmentConfig{}, nil
+	}
+	var cfg BusinessFulfillmentConfig
+	if err := json.Unmarshal(trimmed, &cfg); err != nil {
+		return nil, fmt.Errorf("schema: decoding %s business config: %w", FulfillmentExtensionID, err)
+	}
+	return &cfg, nil
+}
+
+// PlatformFulfillmentConfig models platform-level dev.ucp.shopping.fulfillment
+// capability configuration in a platform profile (UCP 2026-08-25).
+type PlatformFulfillmentConfig struct {
+	SupportsMultiGroup bool `json:"supports_multi_group,omitzero"`
+}
+
+// ParsePlatformFulfillmentConfig decodes the config object of a platform-side
+// dev.ucp.shopping.fulfillment [CapabilityEntry].
+func ParsePlatformFulfillmentConfig(entry CapabilityEntry) (*PlatformFulfillmentConfig, error) {
+	trimmed := bytes.TrimSpace(entry.Config)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return &PlatformFulfillmentConfig{}, nil
+	}
+	var cfg PlatformFulfillmentConfig
+	if err := json.Unmarshal(trimmed, &cfg); err != nil {
+		return nil, fmt.Errorf("schema: decoding %s platform config: %w", FulfillmentExtensionID, err)
+	}
+	return &cfg, nil
+}
+
+// InstrumentGroup constrains how many instruments of matching types may fill a
+// slot in a [BusinessSplitPaymentsConfig] combination (UCP 2026-08-25).
+type InstrumentGroup struct {
+	Types []string `json:"types"`
+	Min   *int     `json:"min,omitzero"`
+	Max   *int     `json:"max,omitzero"`
+}
+
+// BusinessSplitPaymentsConfig models business-level
+// dev.ucp.common.payment.split_payments capability configuration (UCP 2026-08-25).
+type BusinessSplitPaymentsConfig struct {
+	AllowedCombinations [][]InstrumentGroup `json:"allowed_combinations"`
+}
+
+// ParseBusinessSplitPaymentsConfig decodes the config object of a
+// dev.ucp.common.payment.split_payments [CapabilityEntry].
+func ParseBusinessSplitPaymentsConfig(entry CapabilityEntry) (*BusinessSplitPaymentsConfig, error) {
+	trimmed := bytes.TrimSpace(entry.Config)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return &BusinessSplitPaymentsConfig{}, nil
+	}
+	var cfg BusinessSplitPaymentsConfig
+	if err := json.Unmarshal(trimmed, &cfg); err != nil {
+		return nil, fmt.Errorf("schema: decoding %s config: %w", SplitPaymentsExtensionID, err)
 	}
 	return &cfg, nil
 }
@@ -1788,6 +2040,23 @@ func (r *UpdateCheckoutRequest) BuyerConsent() (*BuyerConsentExtension, bool, er
 
 // SetBuyerConsent attaches a typed Buyer Consent extension block.
 func (r *UpdateCheckoutRequest) SetBuyerConsent(bc *BuyerConsentExtension) {
+	if r == nil {
+		return
+	}
+	setBuyerConsent(&r.Buyer, r.Extensions, bc)
+}
+
+// BuyerConsent returns the typed Buyer Consent extension block if present on
+// CompleteCheckoutRequest.Buyer.Consent or Extensions[BuyerConsentExtensionID].
+func (r *CompleteCheckoutRequest) BuyerConsent() (*BuyerConsentExtension, bool, error) {
+	if r == nil {
+		return nil, false, nil
+	}
+	return resolveBuyerConsent(r.Buyer, r.Extensions)
+}
+
+// SetBuyerConsent attaches a typed Buyer Consent extension block to CompleteCheckoutRequest.Buyer.Consent.
+func (r *CompleteCheckoutRequest) SetBuyerConsent(bc *BuyerConsentExtension) {
 	if r == nil {
 		return
 	}

@@ -36,7 +36,7 @@
     },
     "AppliedDiscount": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": [
         "title",
         "amount"
@@ -68,6 +68,17 @@
           "items": {
             "$ref": "#/$defs/DiscountAllocation"
           }
+        },
+        "priority": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "provisional": {
+          "type": "boolean"
+        },
+        "eligibility": {
+          "type": "string",
+          "pattern": "^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+$"
         }
       }
     },

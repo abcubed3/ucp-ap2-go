@@ -123,4 +123,104 @@ func TestFulfillmentStructuredAndStringMethods(t *testing.T) {
 			t.Fatal("expected duplicate key error on top-level methods")
 		}
 	})
+
+	t.Run("available_methods typed destinations custom type and catalog filters", func(t *testing.T) {
+		t.Parallel()
+		var f schema.Fulfillment
+		m := schema.FulfillmentMethod{
+			ID:          "m_custom",
+			Type:        "white_glove_delivery",
+			LineItemIDs: []string{"li_1"},
+			Groups: []schema.FulfillmentMethodGroup{{
+				ID:               "g1",
+				LineItemIDs:      []string{"li_1"},
+				SelectedOptionID: "opt_wg",
+				Options: []schema.FulfillmentMethodOption{{
+					ID:                      "opt_wg",
+					Title:                   "White Glove",
+					Carrier:                 "AcmeFreight",
+					EarliestFulfillmentTime: "2026-09-03T09:00:00Z",
+					LatestFulfillmentTime:   "2026-09-05T17:00:00Z",
+					Totals:                  []schema.Total{{Type: "total", Amount: 4500}},
+				}},
+			}},
+		}
+		if err := m.SetTypedDestinations([]schema.FulfillmentDestination{{
+			ID:              "dest_ship_1",
+			Type:            schema.DestinationTypeShippingAddress,
+			StreetAddress:   "123 Market St",
+			AddressLocality: "San Francisco",
+			AddressRegion:   "CA",
+			PostalCode:      "94105",
+			AddressCountry:  "US",
+		}}); err != nil {
+			t.Fatalf("SetTypedDestinations: %v", err)
+		}
+		if err := f.SetStructuredMethods([]schema.FulfillmentMethod{m}); err != nil {
+			t.Fatalf("SetStructuredMethods: %v", err)
+		}
+		f.AvailableMethods = []schema.FulfillmentAvailableMethod{{
+			Type:        "shipping",
+			LineItemIDs: []string{"li_1"},
+			Description: "In stock for shipping",
+		}}
+		if err := f.Validate(); err != nil {
+			t.Fatalf("Validate() open custom method + typed dest + available_methods: %v", err)
+		}
+		gotMethods, ok, err := f.StructuredMethods()
+		if err != nil || !ok || len(gotMethods) != 1 {
+			t.Fatalf("StructuredMethods = (%+v, %v, %v)", gotMethods, ok, err)
+		}
+		dests, err := gotMethods[0].TypedDestinations()
+		if err != nil || len(dests) != 1 || dests[0].ToPostalAddress().Country != "US" {
+			t.Fatalf("TypedDestinations = (%+v, %v)", dests, err)
+		}
+
+		// dependentRequired: destinations without type must fail.
+		badMethod := schema.FulfillmentMethod{ID: "m_bad", Destinations: []map[string]any{{"id": "d1"}}}
+		if err := badMethod.Validate(); err == nil {
+			t.Fatal("expected Validation error when destinations present without type")
+		}
+
+		// BusinessFulfillmentConfig and PlatformFulfillmentConfig parsers.
+		bizCfg, err := schema.ParseBusinessFulfillmentConfig(schema.CapabilityEntry{
+			Version: schema.SpecVersion,
+			Config:  json.RawMessage(`{"multi_destination":[{"method":"shipping"}],"method_combinations":[["shipping","pickup"]]}`),
+		})
+		if err != nil || len(bizCfg.MultiDestination) != 1 || len(bizCfg.MethodCombinations) != 1 {
+			t.Fatalf("ParseBusinessFulfillmentConfig = (%+v, %v)", bizCfg, err)
+		}
+		if err := bizCfg.Validate(); err != nil {
+			t.Fatalf("bizCfg.Validate(): %v", err)
+		}
+		platCfg, err := schema.ParsePlatformFulfillmentConfig(schema.CapabilityEntry{
+			Version: schema.SpecVersion,
+			Config:  json.RawMessage(`{"supports_multi_group":true}`),
+		})
+		if err != nil || !platCfg.SupportsMultiGroup {
+			t.Fatalf("ParsePlatformFulfillmentConfig = (%+v, %v)", platCfg, err)
+		}
+
+		// Flat Fulfillment -> ToStructuredMethods.
+		flat := &schema.Fulfillment{
+			Methods:          []string{"shipping"},
+			SelectedOptionID: "ship_std",
+			Destination:      &schema.PostalAddress{Country: "US", PostalCode: "94043"},
+			Options:          []schema.FulfillmentOption{{ID: "ship_std", Title: "Standard", Cost: schema.Money{Amount: 500, Currency: "USD"}}},
+		}
+		converted := flat.ToStructuredMethods([]string{"li_1"})
+		if len(converted) != 1 || converted[0].Type != "shipping" || converted[0].Groups[0].SelectedOptionID != "ship_std" {
+			t.Fatalf("ToStructuredMethods = %+v", converted)
+		}
+
+		// Catalog search filters round-trip.
+		var sr schema.CatalogSearchRequest
+		if err := sr.SetFulfillmentFilters(&schema.FulfillmentDestinationFilter{AddressCountry: "US", PostalCode: "94043"}, []string{"pickup"}); err != nil {
+			t.Fatalf("SetFulfillmentFilters: %v", err)
+		}
+		gotDest, gotM, err := sr.FulfillmentFilters()
+		if err != nil || gotDest == nil || gotDest.AddressCountry != "US" || !slices.Equal(gotM, []string{"pickup"}) {
+			t.Fatalf("FulfillmentFilters = (%+v, %v, %v)", gotDest, gotM, err)
+		}
+	})
 }

@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -798,7 +799,12 @@ func buildMerchantProfileForVersion(
 				Version: ver,
 				Spec:    "https://ucp.dev/" + ver + "/specification/fulfillment",
 				Schema:  "https://ucp.dev/" + ver + "/schemas/fulfillment.schema.json",
-				Extends: []string{schema.CapabilityCheckoutID},
+				Extends: []string{
+					schema.CapabilityCheckoutID,
+					schema.CapabilityCatalogSearchID,
+					schema.CapabilityCatalogLookupID,
+				},
+				Config: json.RawMessage(`{"multi_destination":[{"method":"shipping"}],"method_combinations":[["shipping"],["pickup"],["shipping","pickup"],["digital"]]}`),
 			},
 		},
 		{
@@ -807,7 +813,7 @@ func buildMerchantProfileForVersion(
 				Version: ver,
 				Spec:    "https://ucp.dev/" + ver + "/specification/buyer-consent",
 				Schema:  "https://ucp.dev/" + ver + "/schemas/buyer_consent.schema.json",
-				Extends: []string{schema.CapabilityCheckoutID},
+				Extends: []string{schema.CapabilityCartID, schema.CapabilityCheckoutID},
 			},
 		},
 		{
@@ -1572,7 +1578,11 @@ func (m *Merchant) SearchCatalog(ctx context.Context, req *schema.CatalogSearchR
 	cat := strings.ToLower(strings.TrimSpace(req.Category))
 	locID := req.LocationID
 	if locID == "" && req.Context != nil {
-		locID = req.Context.LocationID
+		locID = cmp.Or(req.Context.LocationID, req.Context.Location)
+	}
+	fulDestFilter, fulMethodFilter, _ := req.FulfillmentFilters()
+	if locID == "" && fulDestFilter != nil && fulDestFilter.Location != "" {
+		locID = fulDestFilter.Location
 	}
 	for _, it := range m.catalog {
 		if q != "" && !strings.Contains(strings.ToLower(it.Title+" "+it.Description+" "+it.SKU), q) {
@@ -1584,7 +1594,11 @@ func (m *Merchant) SearchCatalog(ctx context.Context, req *schema.CatalogSearchR
 		if locID != "" && !slices.Contains(it.LocationIDs, locID) {
 			continue
 		}
-		matched = append(matched, applyBuyerContextToItem(cloneCatalogItem(it), req.Context))
+		enriched := enrichCatalogItemFulfillment(cloneCatalogItem(it), locID)
+		if !catalogItemMatchesFulfillmentMethods(enriched, fulMethodFilter) {
+			continue
+		}
+		matched = append(matched, applyBuyerContextToItem(enriched, req.Context))
 	}
 
 	cursor := req.Cursor
@@ -1758,6 +1772,7 @@ func (m *Merchant) GetProduct(ctx context.Context, req *schema.GetProductRequest
 		}
 		item.Selected = sel
 	}
+	item = enrichCatalogItemFulfillment(item, "")
 	item = applyBuyerContextToItem(item, req.Context)
 	return &item, nil
 }
@@ -1903,6 +1918,67 @@ func convertProvisionalMoney(m schema.Money, targetCurrency string) schema.Money
 		Amount:   (m.Amount*num + den/2) / den,
 		Currency: targetCurrency,
 	}
+}
+
+func enrichCatalogItemFulfillment(it schema.CatalogItem, locationID string) schema.CatalogItem {
+	defaultMethods := func(avail *schema.Availability, locIDs []string) *schema.CatalogFulfillment {
+		loc := locationID
+		if loc == "" && len(locIDs) > 0 {
+			loc = locIDs[0]
+		}
+		methods := []schema.CatalogFulfillmentMethod{
+			{
+				Type:         "shipping",
+				Description:  ptrRichDesc("Ships in 3-5 business days"),
+				Availability: avail,
+				Options: []schema.CatalogFulfillmentOption{
+					{ID: "ship_std", Title: "Standard Ground", Description: ptrRichDesc("3-5 business days")},
+				},
+			},
+		}
+		if loc != "" {
+			methods = append(methods, schema.CatalogFulfillmentMethod{
+				Type:         "pickup",
+				Description:  ptrRichDesc("Available for store pickup"),
+				Availability: avail,
+				Location:     loc,
+				Options: []schema.CatalogFulfillmentOption{
+					{ID: "pickup_store", Title: "Store Pickup", Description: ptrRichDesc("Ready in 2 hours")},
+				},
+			})
+		}
+		return &schema.CatalogFulfillment{Methods: methods}
+	}
+	if it.Fulfillment == nil {
+		it.Fulfillment = defaultMethods(it.Availability, it.LocationIDs)
+	}
+	for i := range it.Variants {
+		if it.Variants[i].Fulfillment == nil {
+			avail := it.Variants[i].Availability
+			it.Variants[i].Fulfillment = defaultMethods(&avail, it.Variants[i].LocationIDs)
+		}
+	}
+	return it
+}
+
+func ptrRichDesc(s string) *schema.RichDescription {
+	d := schema.NewPlainDescription(s)
+	return &d
+}
+
+func catalogItemMatchesFulfillmentMethods(it schema.CatalogItem, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	if it.Fulfillment == nil {
+		return false
+	}
+	for _, m := range it.Fulfillment.Methods {
+		if slices.Contains(allowed, m.Type) {
+			return true
+		}
+	}
+	return false
 }
 
 func applyBuyerContextToItem(it schema.CatalogItem, buyerCtx *schema.BuyerContext) schema.CatalogItem {
@@ -2334,16 +2410,19 @@ func (m *Merchant) CreateCart(_ context.Context, req *schema.CreateCartRequest) 
 	totals := computeTotals(subtotal, discountAmt+loyaltyDiscount, 0)
 
 	cart := schema.Cart{
-		ID:         m.nextID("cart"),
-		Status:     "active",
-		Currency:   currency,
-		LineItems:  lineItems,
-		Totals:     totals,
-		Buyer:      buyer,
-		LocationID: req.LocationID,
-		Discounts:  discounts,
-		Loyalty:    loyalty,
-		ExpiresAt:  m.clock().UTC().Add(24 * time.Hour).Format(time.RFC3339),
+		ID:          m.nextID("cart"),
+		Status:      "active",
+		Currency:    currency,
+		LineItems:   lineItems,
+		Totals:      totals,
+		Buyer:       buyer,
+		LocationID:  req.LocationID,
+		Discounts:   discounts,
+		Loyalty:     loyalty,
+		Context:     req.Context,
+		Attribution: maps.Clone(req.Attribution),
+		Policies:    m.defaultPolicies(),
+		ExpiresAt:   m.clock().UTC().Add(24 * time.Hour).Format(time.RFC3339),
 	}
 	m.carts[cart.ID] = cloneCartValue(cart)
 	out := cloneCartValue(cart)
@@ -2383,6 +2462,12 @@ func (m *Merchant) UpdateCart(_ context.Context, id string, req *schema.UpdateCa
 	}
 	if req.LocationID != "" {
 		c.LocationID = req.LocationID
+	}
+	if req.Context != nil {
+		c.Context = req.Context
+	}
+	if len(req.Attribution) > 0 {
+		c.Attribution = maps.Clone(req.Attribution)
 	}
 	if req.Buyer != nil || req.Extensions[schema.BuyerConsentExtensionID] != nil {
 		buyer, err := normalizeBuyerConsent(req.Buyer, req.Extensions)
@@ -2444,6 +2529,8 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 	var discIn *schema.DiscountsExtension
 	var loyIn *schema.LoyaltyExtension
 	var cartBuyer *schema.Buyer
+	var cartContext *schema.BuyerContext
+	var cartAttribution map[string]string
 
 	if req.CartID != "" {
 		cart, ok := m.carts[req.CartID]
@@ -2467,6 +2554,8 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 		discIn = cloneDiscountsExtension(cart.Discounts)
 		loyIn = cloneLoyaltyExtension(cart.Loyalty)
 		cartBuyer = cloneBuyer(cart.Buyer)
+		cartContext = cart.Context
+		cartAttribution = maps.Clone(cart.Attribution)
 		cart.Status = "converted"
 		m.carts[req.CartID] = cloneCartValue(cart)
 	} else if len(req.LineItems) > 0 {
@@ -2522,6 +2611,15 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 		ucpMeta = call.Session.ToUCPMeta(chkID)
 	}
 
+	chkContext := req.Context
+	if chkContext == nil {
+		chkContext = cartContext
+	}
+	chkAttribution := maps.Clone(req.Attribution)
+	if len(chkAttribution) == 0 {
+		chkAttribution = cartAttribution
+	}
+
 	chk := schema.Checkout{
 		UCP:         ucpMeta,
 		ID:          chkID,
@@ -2534,6 +2632,9 @@ func (m *Merchant) CreateCheckout(ctx context.Context, req *schema.CreateCheckou
 		Payment:     payBlock,
 		Discounts:   discounts,
 		Loyalty:     loyalty,
+		Context:     chkContext,
+		Attribution: chkAttribution,
+		Policies:    m.defaultPolicies(),
 		Links: []schema.Link{
 			{Type: "privacy_policy", URL: m.baseURL + "/privacy", Title: "Privacy Policy"},
 			{Type: "terms_of_service", URL: m.baseURL + "/terms", Title: "Terms of Service"},
@@ -2597,6 +2698,12 @@ func (m *Merchant) UpdateCheckout(ctx context.Context, id string, req *schema.Up
 			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
 		}
 		chk.Buyer = buyer
+	}
+	if req.Context != nil {
+		chk.Context = req.Context
+	}
+	if len(req.Attribution) > 0 {
+		chk.Attribution = maps.Clone(req.Attribution)
 	}
 	if reqFul, ok, err := req.FulfillmentExtension(); err != nil {
 		return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
@@ -2663,6 +2770,17 @@ func (m *Merchant) CompleteCheckout(ctx context.Context, id string, req *schema.
 	}
 	if chk.Status == "canceled" || chk.Status == "complete_in_progress" {
 		return nil, fmt.Errorf("%w: checkout %q is %s", transport.ErrConflict, id, chk.Status)
+	}
+	if req != nil && (req.Buyer != nil || req.Extensions[schema.BuyerConsentExtensionID] != nil) {
+		buyerIn := req.Buyer
+		if buyerIn == nil {
+			buyerIn = chk.Buyer
+		}
+		buyer, err := normalizeBuyerConsent(buyerIn, req.Extensions)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", transport.ErrInvalidRequest, err)
+		}
+		chk.Buyer = buyer
 	}
 
 	instruments := payment.ExtractCompletionInstruments(req)
@@ -2892,6 +3010,8 @@ func (m *Merchant) finalizeCheckoutLocked(ctx context.Context, chk *schema.Check
 		Payment:      chk.Payment,
 		Discounts:    chk.Discounts,
 		Loyalty:      chk.Loyalty,
+		Policies:     slices.Clone(chk.Policies),
+		Attribution:  maps.Clone(chk.Attribution),
 		CreatedAt:    nowStr,
 		UpdatedAt:    nowStr,
 	}
@@ -3482,8 +3602,53 @@ func cloneFulfillment(f *schema.Fulfillment) *schema.Fulfillment {
 	cp.Destination = clonePostalAddressPtr(f.Destination)
 	cp.TimeWindow = cloneTimeWindowPtr(f.TimeWindow)
 	cp.Groups = cloneFulfillmentGroups(f.Groups)
+	if f.AvailableMethods != nil {
+		av := make([]schema.FulfillmentAvailableMethod, len(f.AvailableMethods))
+		for i, a := range f.AvailableMethods {
+			a.LineItemIDs = slices.Clone(a.LineItemIDs)
+			if a.FulfillableOn != nil {
+				s := *a.FulfillableOn
+				a.FulfillableOn = &s
+			}
+			a.Extensions = schema.CloneExtensions(a.Extensions)
+			av[i] = a
+		}
+		cp.AvailableMethods = av
+	}
 	cp.Extensions = schema.CloneExtensions(f.Extensions)
 	return &cp
+}
+
+func cloneBuyerContext(in *schema.BuyerContext) *schema.BuyerContext {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	cp.Eligibility = slices.Clone(in.Eligibility)
+	if in.Payment != nil {
+		pay := make([]schema.PaymentPreference, len(in.Payment))
+		for i, p := range in.Payment {
+			p.Types = slices.Clone(p.Types)
+			p.Extensions = schema.CloneExtensions(p.Extensions)
+			pay[i] = p
+		}
+		cp.Payment = pay
+	}
+	cp.Extensions = schema.CloneExtensions(in.Extensions)
+	return &cp
+}
+
+func clonePolicies(in []schema.Policy) []schema.Policy {
+	if in == nil {
+		return nil
+	}
+	out := make([]schema.Policy, len(in))
+	for i, p := range in {
+		p.AppliesTo = slices.Clone(p.AppliesTo)
+		p.Extensions = schema.CloneExtensions(p.Extensions)
+		out[i] = p
+	}
+	return out
 }
 
 func cloneOrderFulfillment(f *schema.OrderFulfillment) *schema.OrderFulfillment {
@@ -3574,6 +3739,9 @@ func cloneCartValue(c schema.Cart) schema.Cart {
 	c.Buyer = cloneBuyer(c.Buyer)
 	c.Discounts = cloneDiscountsExtension(c.Discounts)
 	c.Loyalty = cloneLoyaltyExtension(c.Loyalty)
+	c.Context = cloneBuyerContext(c.Context)
+	c.Attribution = maps.Clone(c.Attribution)
+	c.Policies = clonePolicies(c.Policies)
 	if c.Actions != nil {
 		actions := make([]schema.Action, len(c.Actions))
 		for i, a := range c.Actions {
@@ -3596,6 +3764,9 @@ func cloneCheckoutValue(chk schema.Checkout) schema.Checkout {
 	chk.Payment = clonePaymentBlock(chk.Payment)
 	chk.Discounts = cloneDiscountsExtension(chk.Discounts)
 	chk.Loyalty = cloneLoyaltyExtension(chk.Loyalty)
+	chk.Context = cloneBuyerContext(chk.Context)
+	chk.Attribution = maps.Clone(chk.Attribution)
+	chk.Policies = clonePolicies(chk.Policies)
 	if chk.Order != nil {
 		ord := cloneOrderValue(*chk.Order)
 		chk.Order = &ord
@@ -3626,6 +3797,8 @@ func cloneOrderValue(ord schema.Order) schema.Order {
 	ord.Payment = clonePaymentBlock(ord.Payment)
 	ord.Discounts = cloneDiscountsExtension(ord.Discounts)
 	ord.Loyalty = cloneLoyaltyExtension(ord.Loyalty)
+	ord.Attribution = maps.Clone(ord.Attribution)
+	ord.Policies = clonePolicies(ord.Policies)
 	ord.Extensions = schema.CloneExtensions(ord.Extensions)
 	return ord
 }
@@ -3709,6 +3882,16 @@ func (m *Merchant) markRequires3DSChallenge(chk *schema.Checkout, instID string)
 	return nil
 }
 
+func (m *Merchant) defaultPolicies() []schema.Policy {
+	return []schema.Policy{
+		{
+			Type:        schema.PolicyTypeReturn,
+			Description: schema.NewPlainDescription("30-day return policy for unused items."),
+			URL:         m.baseURL + "/returns",
+		},
+	}
+}
+
 func normalizeBuyerConsent(buyer *schema.Buyer, ext map[string]json.RawMessage) (*schema.Buyer, error) {
 	var extConsent *schema.BuyerConsentExtension
 	if raw, ok := ext[schema.BuyerConsentExtensionID]; ok && len(raw) > 0 {
@@ -3732,8 +3915,55 @@ func normalizeBuyerConsent(buyer *schema.Buyer, ext map[string]json.RawMessage) 
 		if err := cp.Consent.Validate(); err != nil {
 			return nil, fmt.Errorf("buyer.consent: %w", err)
 		}
+		if purposes, ok, err := cp.Consent.Purposes(); err == nil && ok {
+			updated := false
+			for k, entry := range purposes {
+				if entry.Description == "" {
+					entry.Description = defaultConsentDescription(k)
+					updated = true
+				}
+				for sk, seg := range entry.Segments {
+					if seg.Description == "" {
+						seg.Description = defaultConsentDescription(sk)
+						entry.Segments[sk] = seg
+						updated = true
+					}
+					if seg.Source == "" {
+						seg.Source = entry.Source
+						entry.Segments[sk] = seg
+						updated = true
+					}
+				}
+				purposes[k] = entry
+			}
+			if updated {
+				enriched := &schema.BuyerConsentExtension{}
+				if err := enriched.SetPurposes(purposes); err == nil {
+					cp.Consent = enriched
+				}
+			}
+		}
 	}
 	return &cp, nil
+}
+
+func defaultConsentDescription(key string) string {
+	switch key {
+	case schema.ConsentPurposeMarketing:
+		return "Promotional communications across channels."
+	case schema.ConsentMarketingEmail:
+		return "Promotional emails and offers."
+	case schema.ConsentMarketingSMS:
+		return "Promotional SMS messages."
+	case schema.ConsentPurposeAnalytics:
+		return "Analytics and performance measurement."
+	case schema.ConsentPurposePreferences:
+		return "Personalized preferences and settings."
+	case schema.ConsentPurposeSaleOrSharing:
+		return "Data sharing or sale preferences."
+	default:
+		return "Buyer consent preference for " + key + "."
+	}
 }
 
 func (m *Merchant) buildLineItems(_ string, inputs []schema.LineItemInput) ([]schema.LineItem, int64, error) {
@@ -4091,6 +4321,7 @@ func (m *Merchant) normalizeFulfillment(in *schema.Fulfillment, currency string,
 			}
 		}
 		_ = cp.SetStructuredMethods(methods)
+		ensureDefaultAvailableMethods(&cp, defaultLineItemIDs)
 		return &cp
 	}
 	if len(cp.Groups) > 0 {
@@ -4129,6 +4360,7 @@ func (m *Merchant) normalizeFulfillment(in *schema.Fulfillment, currency string,
 				g.SelectedOptionID = g.Options[0].ID
 			}
 		}
+		ensureDefaultAvailableMethods(&cp, defaultLineItemIDs)
 		return &cp
 	}
 	if len(cp.Options) == 0 {
@@ -4152,7 +4384,25 @@ func (m *Merchant) normalizeFulfillment(in *schema.Fulfillment, currency string,
 	if cp.SelectedOptionID == "" && len(cp.Options) > 0 {
 		cp.SelectedOptionID = cp.Options[0].ID
 	}
+	ensureDefaultAvailableMethods(&cp, defaultLineItemIDs)
 	return &cp
+}
+
+func ensureDefaultAvailableMethods(cp *schema.Fulfillment, defaultLineItemIDs []string) {
+	if len(cp.AvailableMethods) == 0 && len(defaultLineItemIDs) > 0 {
+		cp.AvailableMethods = []schema.FulfillmentAvailableMethod{
+			{
+				Type:        "shipping",
+				LineItemIDs: slices.Clone(defaultLineItemIDs),
+				Description: "Available for shipping",
+			},
+			{
+				Type:        "pickup",
+				LineItemIDs: slices.Clone(defaultLineItemIDs),
+				Description: "Available for store pickup",
+			},
+		}
+	}
 }
 
 func (m *Merchant) normalizePayment(in *schema.PaymentBlock) *schema.PaymentBlock {

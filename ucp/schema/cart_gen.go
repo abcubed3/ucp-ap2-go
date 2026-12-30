@@ -16,19 +16,22 @@ var patternCreateCartRequestCurrency = regexp.MustCompile("^[A-Z]{3}$")
 
 // Cart represents the UCP Cart schema type.
 type Cart struct {
-	UCP        *UCPMeta                   `json:"ucp,omitzero"`
-	ID         string                     `json:"id"`
-	Status     string                     `json:"status"`
-	Currency   string                     `json:"currency"`
-	LineItems  []LineItem                 `json:"line_items"`
-	Totals     []Total                    `json:"totals"`
-	Buyer      *Buyer                     `json:"buyer,omitzero"`
-	LocationID string                     `json:"location_id,omitzero"`
-	Discounts  *DiscountsExtension        `json:"discounts,omitzero"`
-	Loyalty    *LoyaltyExtension          `json:"loyalty,omitzero"`
-	Actions    []Action                   `json:"actions,omitzero"`
-	ExpiresAt  string                     `json:"expires_at,omitzero"`
-	Extensions map[string]json.RawMessage `json:"-"`
+	UCP         *UCPMeta                   `json:"ucp,omitzero"`
+	ID          string                     `json:"id"`
+	Status      string                     `json:"status"`
+	Currency    string                     `json:"currency"`
+	LineItems   []LineItem                 `json:"line_items"`
+	Totals      []Total                    `json:"totals"`
+	Buyer       *Buyer                     `json:"buyer,omitzero"`
+	LocationID  string                     `json:"location_id,omitzero"`
+	Discounts   *DiscountsExtension        `json:"discounts,omitzero"`
+	Loyalty     *LoyaltyExtension          `json:"loyalty,omitzero"`
+	Actions     []Action                   `json:"actions,omitzero"`
+	ExpiresAt   string                     `json:"expires_at,omitzero"`
+	Context     *BuyerContext              `json:"context,omitzero"`
+	Attribution map[string]string          `json:"attribution,omitzero"`
+	Policies    []Policy                   `json:"policies,omitzero"`
+	Extensions  map[string]json.RawMessage `json:"-"`
 }
 
 var cartKnownKeys = map[string]struct{}{
@@ -44,6 +47,9 @@ var cartKnownKeys = map[string]struct{}{
 	"loyalty":     {},
 	"actions":     {},
 	"expires_at":  {},
+	"context":     {},
+	"attribution": {},
+	"policies":    {},
 }
 
 type cartAlias Cart
@@ -162,6 +168,16 @@ func (v *Cart) Validate() error {
 			errs = append(errs, err)
 		}
 	}
+	if v.Context != nil {
+		if err := v.Context.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("context: %w", err))
+		}
+	}
+	for i := range v.Policies {
+		if err := v.Policies[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("policies[%d]: %w", i, err))
+		}
+	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
 	}
@@ -180,6 +196,8 @@ type CreateCartRequest struct {
 	DiscountCodes []string                   `json:"discount_codes,omitzero"`
 	Discounts     *DiscountsExtension        `json:"discounts,omitzero"`
 	Loyalty       *LoyaltyExtension          `json:"loyalty,omitzero"`
+	Context       *BuyerContext              `json:"context,omitzero"`
+	Attribution   map[string]string          `json:"attribution,omitzero"`
 	Extensions    map[string]json.RawMessage `json:"-"`
 }
 
@@ -191,6 +209,8 @@ var createCartRequestKnownKeys = map[string]struct{}{
 	"discount_codes": {},
 	"discounts":      {},
 	"loyalty":        {},
+	"context":        {},
+	"attribution":    {},
 }
 
 type createCartRequestAlias CreateCartRequest
@@ -275,6 +295,11 @@ func (v *CreateCartRequest) Validate() error {
 			errs = append(errs, fmt.Errorf("loyalty: %w", err))
 		}
 	}
+	if v.Context != nil {
+		if err := v.Context.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("context: %w", err))
+		}
+	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
 	}
@@ -292,6 +317,8 @@ type UpdateCartRequest struct {
 	DiscountCodes []string                   `json:"discount_codes,omitzero"`
 	Discounts     *DiscountsExtension        `json:"discounts,omitzero"`
 	Loyalty       *LoyaltyExtension          `json:"loyalty,omitzero"`
+	Context       *BuyerContext              `json:"context,omitzero"`
+	Attribution   map[string]string          `json:"attribution,omitzero"`
 	Extensions    map[string]json.RawMessage `json:"-"`
 }
 
@@ -302,6 +329,8 @@ var updateCartRequestKnownKeys = map[string]struct{}{
 	"discount_codes": {},
 	"discounts":      {},
 	"loyalty":        {},
+	"context":        {},
+	"attribution":    {},
 }
 
 type updateCartRequestAlias UpdateCartRequest
@@ -370,6 +399,11 @@ func (v *UpdateCartRequest) Validate() error {
 	if v.Loyalty != nil {
 		if err := v.Loyalty.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("loyalty: %w", err))
+		}
+	}
+	if v.Context != nil {
+		if err := v.Context.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("context: %w", err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {

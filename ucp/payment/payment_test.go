@@ -379,3 +379,54 @@ func TestPaymentTermsAndSplitInstruments(t *testing.T) {
 		t.Fatalf("ResolvePaymentTerms(deposit > total) err = %v, want ErrInvalidSplitAllocation", err)
 	}
 }
+
+func TestValidateSplitPaymentCombinationAndSelectableTerms(t *testing.T) {
+	t.Parallel()
+	one := 1
+	two := 2
+	cfg := &schema.BusinessSplitPaymentsConfig{
+		AllowedCombinations: [][]schema.InstrumentGroup{
+			{
+				{Types: []string{"gift_card"}, Min: &one, Max: &two},
+				{Types: []string{"card"}, Min: &one, Max: &one},
+			},
+		},
+	}
+	validInst := []schema.PaymentInstrument{
+		{ID: "g1", HandlerID: "h_gc", Type: "gift_card", Amount: &schema.Money{Amount: 2000}},
+		{ID: "c1", HandlerID: "h_card", Type: "card", Amount: &schema.Money{Amount: 3000}},
+	}
+	if err := payment.ValidateSplitPaymentCombination(validInst, cfg); err != nil {
+		t.Fatalf("ValidateSplitPaymentCombination(valid): %v", err)
+	}
+	if err := payment.ValidateSplitInstruments(validInst, 5000, "USD", nil); err != nil {
+		t.Fatalf("ValidateSplitInstruments(integer minor units): %v", err)
+	}
+	invalidInst := []schema.PaymentInstrument{
+		{ID: "c1", HandlerID: "h_card", Type: "card"},
+		{ID: "c2", HandlerID: "h_card", Type: "card"},
+	}
+	if err := payment.ValidateSplitPaymentCombination(invalidInst, cfg); !errors.Is(err, payment.ErrInvalidSplitAllocation) {
+		t.Fatalf("ValidateSplitPaymentCombination(invalid) = %v, want ErrInvalidSplitAllocation", err)
+	}
+
+	var pb schema.PaymentBlock
+	pb.SelectedTermID = "deposit_50"
+	if err := pb.SetSelectableTerms([]schema.SelectablePaymentTerm{
+		{
+			ID:    "deposit_50",
+			Title: "50% Deposit",
+			Schedules: []schema.PaymentSchedule{
+				{ID: "s1", Type: "immediate", Description: schema.NewPlainDescription("Due now"), Amount: 2500},
+				{ID: "s2", Type: "on_shipment", Description: schema.NewPlainDescription("Due on shipment"), Amount: 2500},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SetSelectableTerms: %v", err)
+	}
+	totals := []schema.Total{{Type: "total", Amount: 5000}}
+	res, err := payment.ResolveSelectablePaymentTerm(totals, &pb, "USD")
+	if err != nil || res.FullTotal != 5000 || res.AuthorizedAmount != 2500 {
+		t.Fatalf("ResolveSelectablePaymentTerm = (%+v, %v)", res, err)
+	}
+}

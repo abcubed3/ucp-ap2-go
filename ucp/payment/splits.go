@@ -287,7 +287,7 @@ func ValidateSplitInstruments(
 		if expectedCurrency == "" && inst.Amount.Currency != "" {
 			expectedCurrency = inst.Amount.Currency
 		}
-		if expectedCurrency != "" && inst.Amount.Currency != expectedCurrency {
+		if expectedCurrency != "" && inst.Amount.Currency != "" && inst.Amount.Currency != expectedCurrency {
 			return fmt.Errorf("%w: instruments[%d] currency %q != expected %q", ErrInvalidSplitAllocation, i, inst.Amount.Currency, expectedCurrency)
 		}
 		if sum > math.MaxInt64-inst.Amount.Amount {
@@ -329,4 +329,153 @@ func validateInstrumentScheduleID(scheduleID string, terms *schema.PaymentTerms)
 		return fmt.Errorf("%w: schedule_id %q does not match checkout payment terms", ErrInvalidSplitAllocation, trimmed)
 	}
 	return nil
+}
+
+// ValidateSplitPaymentCombination verifies that instruments match at least one
+// allowed combination declared in a business's [schema.BusinessSplitPaymentsConfig].
+// Within each combination, every [schema.InstrumentGroup] must be satisfied (AND)
+// and an instrument matches a group if its Type is listed in group.Types (OR).
+// All submitted instruments must be accounted for by the matched combination.
+func ValidateSplitPaymentCombination(instruments []schema.PaymentInstrument, cfg *schema.BusinessSplitPaymentsConfig) error {
+	if len(instruments) == 0 || cfg == nil || len(cfg.AllowedCombinations) == 0 {
+		return nil
+	}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("%w: invalid split payment config: %w", ErrInvalidSplitAllocation, err)
+	}
+	for _, combo := range cfg.AllowedCombinations {
+		if matchInstrumentCombination(instruments, combo) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: payment instrument types do not match any allowed split combination", ErrInvalidSplitAllocation)
+}
+
+func matchInstrumentCombination(instruments []schema.PaymentInstrument, combo []schema.InstrumentGroup) bool {
+	counts := make([]int, len(combo))
+	mins := make([]int, len(combo))
+	maxs := make([]int, len(combo))
+	for i, g := range combo {
+		if g.Min != nil {
+			mins[i] = *g.Min
+		}
+		maxs[i] = 1
+		if g.Max != nil {
+			maxs[i] = *g.Max
+		}
+	}
+
+	var backtrack func(idx int) bool
+	backtrack = func(idx int) bool {
+		if idx == len(instruments) {
+			for i := range combo {
+				if counts[i] < mins[i] {
+					return false
+				}
+			}
+			return true
+		}
+		t := instruments[idx].Type
+		for i, g := range combo {
+			if counts[i] >= maxs[i] {
+				continue
+			}
+			matched := false
+			for _, gt := range g.Types {
+				if gt == t {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			counts[i]++
+			if backtrack(idx + 1) {
+				return true
+			}
+			counts[i]--
+		}
+		return false
+	}
+	return backtrack(0)
+}
+
+// ResolveSelectablePaymentTerm resolves canonical UCP 2026-08-25 selectable
+// payment terms (payment.terms[] + payment.selected_term_id) against checkout
+// totals and currency. Schedule amounts must sum exactly to the checkout total,
+// and AuthorizedAmount equals the sum of schedules whose type is "immediate"
+// (all other types are treated as not due at completion per spec).
+func ResolveSelectablePaymentTerm(totals []schema.Total, payment *schema.PaymentBlock, currency string) (TermsResolution, error) {
+	if payment == nil {
+		return ResolvePaymentTerms(totals, nil, currency)
+	}
+	terms, hasSelectable, err := payment.SelectableTerms()
+	if err != nil {
+		return TermsResolution{}, fmt.Errorf("%w: %w", ErrInvalidSplitAllocation, err)
+	}
+	if !hasSelectable {
+		return ResolvePaymentTerms(totals, payment.Terms, currency)
+	}
+
+	var res TermsResolution
+	res.Currency = currency
+	totalCount := 0
+	for _, t := range totals {
+		if t.Type == "total" {
+			if t.Amount < 0 {
+				return TermsResolution{}, fmt.Errorf("%w: negative checkout total %d", ErrInvalidSplitAllocation, t.Amount)
+			}
+			totalCount++
+			res.FullTotal = t.Amount
+			res.HasTotal = true
+		}
+	}
+	if totalCount > 1 {
+		return TermsResolution{}, fmt.Errorf("%w: multiple total lines (%d) are not permitted", ErrInvalidSplitAllocation, totalCount)
+	}
+	if len(terms) == 0 {
+		return TermsResolution{}, fmt.Errorf("%w: selectable payment terms array is empty", ErrInvalidSplitAllocation)
+	}
+	if payment.SelectedTermID == "" {
+		return TermsResolution{}, fmt.Errorf("%w: selected_term_id is required when selectable payment terms are present", ErrInvalidSplitAllocation)
+	}
+	var selected *schema.SelectablePaymentTerm
+	for i := range terms {
+		if terms[i].ID == payment.SelectedTermID {
+			selected = &terms[i]
+			break
+		}
+	}
+	if selected == nil {
+		return TermsResolution{}, fmt.Errorf("%w: selected_term_id %q does not match any payment term", ErrInvalidSplitAllocation, payment.SelectedTermID)
+	}
+	if err := selected.Validate(); err != nil {
+		return TermsResolution{}, fmt.Errorf("%w: selected payment term %q: %w", ErrInvalidSplitAllocation, selected.ID, err)
+	}
+
+	var sum int64
+	var dueNow int64
+	for i, sched := range selected.Schedules {
+		if sched.Amount < 0 {
+			return TermsResolution{}, fmt.Errorf("%w: schedules[%d] negative amount %d", ErrInvalidSplitAllocation, i, sched.Amount)
+		}
+		if sum > math.MaxInt64-sched.Amount {
+			return TermsResolution{}, fmt.Errorf("%w: payment schedule sum overflow", ErrInvalidSplitAllocation)
+		}
+		sum += sched.Amount
+		if sched.Type == "immediate" {
+			dueNow += sched.Amount
+		}
+	}
+	if res.HasTotal && sum != res.FullTotal {
+		return TermsResolution{}, fmt.Errorf("%w: payment term %q schedule sum %d != checkout total %d", ErrInvalidSplitAllocation, selected.ID, sum, res.FullTotal)
+	}
+	if !res.HasTotal {
+		res.FullTotal = sum
+		res.HasTotal = true
+	}
+	res.Mode = selected.ID
+	res.AuthorizedAmount = dueNow
+	return res, nil
 }

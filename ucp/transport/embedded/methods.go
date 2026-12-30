@@ -18,15 +18,31 @@ import (
 const (
 	// Lifecycle methods.
 	MethodReady    = "ec.ready"
+	MethodAuth     = "ec.auth"
 	MethodStart    = "ec.start"
 	MethodComplete = "ec.complete"
 	MethodError    = "ec.error"
 	MethodResize   = "ec.resize"
 
-	// Checkout and cart mutation methods.
-	MethodCheckoutUpdate = "ec.checkout.update"
-	MethodCartGet        = "ep.cart.get"
-	MethodCartUpdate     = "ep.cart.update"
+	// Checkout and cart mutation / change notification methods.
+	MethodCheckoutUpdate      = "ec.checkout.update"
+	MethodFulfillmentChange   = "ec.fulfillment.change"
+	MethodMessagesChange      = "ec.messages.change"
+	MethodLineItemsChange     = "ec.line_items.change"
+	MethodBuyerChange         = "ec.buyer.change"
+	MethodTotalsChange        = "ec.totals.change"
+	MethodPaymentChange       = "ec.payment.change"
+	MethodWindowOpenRequest   = "ec.window.open_request"
+	MethodCartReady           = "ep.cart.ready"
+	MethodCartAuth            = "ep.cart.auth"
+	MethodCartError           = "ep.cart.error"
+	MethodCartStart           = "ep.cart.start"
+	MethodCartComplete        = "ep.cart.complete"
+	MethodCartLineItemsChange = "ep.cart.line_items.change"
+	MethodCartBuyerChange     = "ep.cart.buyer.change"
+	MethodCartMessagesChange  = "ep.cart.messages.change"
+	MethodCartGet             = "ep.cart.get"
+	MethodCartUpdate          = "ep.cart.update"
 
 	// UI delegation request methods.
 	MethodPaymentCredentialRequest        = "ec.payment.credential_request" // #nosec G101 -- ECP JSON-RPC method name
@@ -42,9 +58,10 @@ const (
 const (
 	DelegatePaymentCredential  = "payment.credential"
 	DelegatePaymentInstruments = "payment.instruments"
-	DelegateBuyerAddress       = "buyer.address"
-	DelegateFulfillmentAddress = "fulfillment.address"
-	DelegateBuyerContact       = "buyer.contact"
+	DelegateBuyerAddress             = "buyer.address"
+	DelegateFulfillmentAddress       = "fulfillment.address"
+	DelegateFulfillmentAddressChange = "fulfillment.address_change"
+	DelegateBuyerContact             = "buyer.contact"
 	DelegateBuyerIdentity      = "buyer.identity"
 )
 
@@ -61,11 +78,27 @@ func IsKnownMethod(method string) bool {
 func TelemetryOperation(method string) string {
 	switch method {
 	case MethodReady,
+		MethodAuth,
 		MethodStart,
 		MethodComplete,
 		MethodError,
 		MethodResize,
 		MethodCheckoutUpdate,
+		MethodFulfillmentChange,
+		MethodMessagesChange,
+		MethodLineItemsChange,
+		MethodBuyerChange,
+		MethodTotalsChange,
+		MethodPaymentChange,
+		MethodWindowOpenRequest,
+		MethodCartReady,
+		MethodCartAuth,
+		MethodCartError,
+		MethodCartStart,
+		MethodCartComplete,
+		MethodCartLineItemsChange,
+		MethodCartBuyerChange,
+		MethodCartMessagesChange,
 		MethodCartGet,
 		MethodCartUpdate,
 		MethodPaymentCredentialRequest,
@@ -90,7 +123,7 @@ func RequiredDelegatesForMethod(method string) []string {
 	case MethodPaymentInstrumentsChangeRequest:
 		return []string{DelegatePaymentInstruments, MethodPaymentInstrumentsChangeRequest}
 	case MethodFulfillmentAddressChangeRequest:
-		return []string{DelegateBuyerAddress, DelegateFulfillmentAddress, MethodFulfillmentAddressChangeRequest}
+		return []string{DelegateBuyerAddress, DelegateFulfillmentAddress, DelegateFulfillmentAddressChange, MethodFulfillmentAddressChangeRequest}
 	default:
 		return nil
 	}
@@ -508,6 +541,65 @@ type FulfillmentAddressChangeResult struct {
 	Address  *schema.PostalAddress `json:"address,omitzero"`
 	Checkout *schema.Checkout      `json:"checkout,omitzero"`
 	Updated  bool                  `json:"updated"`
+}
+
+// AuthParams is the parameter payload for ec.auth / ep.cart.auth.
+type AuthParams struct {
+	Type       string `json:"type,omitzero"`
+	SessionID  string `json:"session_id,omitzero"`
+	CheckoutID string `json:"checkout_id,omitzero"`
+	CartID     string `json:"cart_id,omitzero"`
+}
+
+// AuthResult is the response payload for ec.auth / ep.cart.auth.
+type AuthResult struct {
+	Credential string `json:"credential,omitzero"`
+	Accepted   bool   `json:"accepted"`
+}
+
+// CheckoutChangeParams is the parameter payload for ec.fulfillment.change and
+// sibling ec.*.change notifications carrying the current checkout snapshot.
+type CheckoutChangeParams struct {
+	CheckoutID string           `json:"checkout_id,omitzero"`
+	SessionID  string           `json:"session_id,omitzero"`
+	Checkout   *schema.Checkout `json:"checkout"`
+}
+
+// Validate checks required checkout payload on p.
+func (p *CheckoutChangeParams) Validate() error {
+	if p == nil || p.Checkout == nil {
+		return fmt.Errorf("checkout change notification requires checkout")
+	}
+	return nil
+}
+
+// WindowOpenRequestParams is the parameter payload for ec.window.open_request.
+type WindowOpenRequestParams struct {
+	URL        string `json:"url"`
+	SessionID  string `json:"session_id,omitzero"`
+	CheckoutID string `json:"checkout_id,omitzero"`
+	Target     string `json:"target,omitzero"`
+}
+
+// Validate verifies a non-empty URL on p.
+func (p *WindowOpenRequestParams) Validate() error {
+	if p == nil || strings.TrimSpace(p.URL) == "" {
+		return fmt.Errorf("ec.window.open_request requires url")
+	}
+	return nil
+}
+
+// WindowOpenResult is the response payload for ec.window.open_request.
+type WindowOpenResult struct {
+	Opened bool `json:"opened"`
+}
+
+// CartChangeParams is the parameter payload for ep.cart.* lifecycle and change
+// notifications.
+type CartChangeParams struct {
+	CartID    string       `json:"cart_id,omitzero"`
+	SessionID string       `json:"session_id,omitzero"`
+	Cart      *schema.Cart `json:"cart,omitzero"`
 }
 
 func validatePaymentInstrumentNoPAN(inst *schema.PaymentInstrument) error {

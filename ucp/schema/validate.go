@@ -4,9 +4,18 @@ import (
 	"fmt"
 	"net/mail"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var reverseDomainNamePattern = regexp.MustCompile(`^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+$`)
+
+// IsValidReverseDomainName reports whether s conforms to UCP's reverse-DNS
+// identifier grammar (e.g. "dev.ucp.consent.marketing").
+func IsValidReverseDomainName(s string) bool {
+	return reverseDomainNamePattern.MatchString(s)
+}
 
 func validateStringFormat(field, formatName, val string) error {
 	switch formatName {

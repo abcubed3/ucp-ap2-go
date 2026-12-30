@@ -38,6 +38,9 @@ type Checkout struct {
 	Links       []Link                     `json:"links,omitzero"`
 	Actions     map[string][]PaymentAction `json:"actions,omitzero"`
 	ExpiresAt   string                     `json:"expires_at,omitzero"`
+	Context     *BuyerContext              `json:"context,omitzero"`
+	Attribution map[string]string          `json:"attribution,omitzero"`
+	Policies    []Policy                   `json:"policies,omitzero"`
 	Extensions  map[string]json.RawMessage `json:"-"`
 	wireJSON    []byte
 }
@@ -61,6 +64,9 @@ var checkoutKnownKeys = map[string]struct{}{
 	"links":        {},
 	"actions":      {},
 	"expires_at":   {},
+	"context":      {},
+	"attribution":  {},
+	"policies":     {},
 }
 
 type checkoutAlias Checkout
@@ -240,6 +246,16 @@ func (v *Checkout) Validate() error {
 			errs = append(errs, err)
 		}
 	}
+	if v.Context != nil {
+		if err := v.Context.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("context: %w", err))
+		}
+	}
+	for i := range v.Policies {
+		if err := v.Policies[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("policies[%d]: %w", i, err))
+		}
+	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
 	}
@@ -314,7 +330,9 @@ func (v *CheckoutMessage) Validate() error {
 
 // CheckoutRequest represents the UCP CheckoutRequest schema type.
 type CheckoutRequest struct {
+	Attribution map[string]string   `json:"attribution,omitzero"`
 	Buyer       *Buyer              `json:"buyer,omitzero"`
+	Context     *BuyerContext       `json:"context,omitzero"`
 	ContinueURL string              `json:"continue_url,omitzero"`
 	Currency    string              `json:"currency"`
 	Discounts   *DiscountsExtension `json:"discounts,omitzero"`
@@ -328,6 +346,7 @@ type CheckoutRequest struct {
 	Order       *OrderRequest       `json:"order,omitzero"`
 	OrderID     string              `json:"order_id,omitzero"`
 	Payment     *PaymentBlock       `json:"payment,omitzero"`
+	Policies    []Policy            `json:"policies,omitzero"`
 	Status      string              `json:"status"`
 	Totals      []TotalRequest      `json:"totals"`
 	UCP         *UCPMetaRequest     `json:"ucp,omitzero"`
@@ -342,6 +361,11 @@ func (v *CheckoutRequest) Validate() error {
 	if v.Buyer != nil {
 		if err := v.Buyer.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("buyer: %w", err))
+		}
+	}
+	if v.Context != nil {
+		if err := v.Context.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("context: %w", err))
 		}
 	}
 	if v.ContinueURL != "" {
@@ -414,6 +438,11 @@ func (v *CheckoutRequest) Validate() error {
 			errs = append(errs, fmt.Errorf("payment: %w", err))
 		}
 	}
+	for i := range v.Policies {
+		if err := v.Policies[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("policies[%d]: %w", i, err))
+		}
+	}
 	if v.Status == "" {
 		errs = append(errs, errors.New("status: required"))
 	}
@@ -449,6 +478,7 @@ type CompleteCheckoutRequest struct {
 	Instruments []PaymentInstrument        `json:"instruments,omitzero"`
 	Payment     *PaymentBlock              `json:"payment,omitzero"`
 	Signals     map[string]json.RawMessage `json:"signals,omitzero"`
+	Buyer       *Buyer                     `json:"buyer,omitzero"`
 	Extensions  map[string]json.RawMessage `json:"-"`
 }
 
@@ -457,6 +487,7 @@ var completeCheckoutRequestKnownKeys = map[string]struct{}{
 	"instruments":  {},
 	"payment":      {},
 	"signals":      {},
+	"buyer":        {},
 }
 
 type completeCheckoutRequestAlias CompleteCheckoutRequest
@@ -517,6 +548,11 @@ func (v *CompleteCheckoutRequest) Validate() error {
 			errs = append(errs, fmt.Errorf("payment: %w", err))
 		}
 	}
+	if v.Buyer != nil {
+		if err := v.Buyer.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("buyer: %w", err))
+		}
+	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
 		errs = append(errs, err)
 	}
@@ -537,6 +573,8 @@ type CreateCheckoutRequest struct {
 	Discounts   *DiscountsExtension        `json:"discounts,omitzero"`
 	Loyalty     *LoyaltyExtension          `json:"loyalty,omitzero"`
 	Signals     map[string]json.RawMessage `json:"signals,omitzero"`
+	Context     *BuyerContext              `json:"context,omitzero"`
+	Attribution map[string]string          `json:"attribution,omitzero"`
 	Extensions  map[string]json.RawMessage `json:"-"`
 }
 
@@ -550,6 +588,8 @@ var createCheckoutRequestKnownKeys = map[string]struct{}{
 	"discounts":   {},
 	"loyalty":     {},
 	"signals":     {},
+	"context":     {},
+	"attribution": {},
 }
 
 type createCheckoutRequestAlias CreateCheckoutRequest
@@ -634,6 +674,11 @@ func (v *CreateCheckoutRequest) Validate() error {
 	if v.Loyalty != nil {
 		if err := v.Loyalty.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("loyalty: %w", err))
+		}
+	}
+	if v.Context != nil {
+		if err := v.Context.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("context: %w", err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {
@@ -761,6 +806,7 @@ func (v *OrderLineItemRequest) Validate() error {
 // OrderRequest represents the UCP OrderRequest schema type.
 type OrderRequest struct {
 	Adjustments  []OrderAdjustment      `json:"adjustments,omitzero"`
+	Attribution  map[string]string      `json:"attribution,omitzero"`
 	CheckoutID   string                 `json:"checkout_id,omitzero"`
 	CreatedAt    string                 `json:"created_at,omitzero"`
 	Currency     string                 `json:"currency"`
@@ -771,6 +817,7 @@ type OrderRequest struct {
 	Loyalty      *LoyaltyExtension      `json:"loyalty,omitzero"`
 	Payment      *PaymentBlock          `json:"payment,omitzero"`
 	PermalinkURL string                 `json:"permalink_url,omitzero"`
+	Policies     []Policy               `json:"policies,omitzero"`
 	Status       string                 `json:"status"`
 	Totals       []TotalRequest         `json:"totals"`
 	UCP          *UCPMetaRequest        `json:"ucp,omitzero"`
@@ -841,6 +888,11 @@ func (v *OrderRequest) Validate() error {
 	if v.PermalinkURL != "" {
 		if err := validateStringFormat("permalink_url", "uri", v.PermalinkURL); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	for i := range v.Policies {
+		if err := v.Policies[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("policies[%d]: %w", i, err))
 		}
 	}
 	if v.Status == "" {
@@ -983,6 +1035,8 @@ type UpdateCheckoutRequest struct {
 	Discounts   *DiscountsExtension        `json:"discounts,omitzero"`
 	Loyalty     *LoyaltyExtension          `json:"loyalty,omitzero"`
 	Signals     map[string]json.RawMessage `json:"signals,omitzero"`
+	Context     *BuyerContext              `json:"context,omitzero"`
+	Attribution map[string]string          `json:"attribution,omitzero"`
 	Extensions  map[string]json.RawMessage `json:"-"`
 }
 
@@ -994,6 +1048,8 @@ var updateCheckoutRequestKnownKeys = map[string]struct{}{
 	"discounts":   {},
 	"loyalty":     {},
 	"signals":     {},
+	"context":     {},
+	"attribution": {},
 }
 
 type updateCheckoutRequestAlias UpdateCheckoutRequest
@@ -1067,6 +1123,11 @@ func (v *UpdateCheckoutRequest) Validate() error {
 	if v.Loyalty != nil {
 		if err := v.Loyalty.Validate(); err != nil {
 			errs = append(errs, fmt.Errorf("loyalty: %w", err))
+		}
+	}
+	if v.Context != nil {
+		if err := v.Context.Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("context: %w", err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {

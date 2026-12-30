@@ -368,6 +368,134 @@ func WithProfileMapOrder(order map[string][]string) ProfileOption {
 	}
 }
 
+// WithProfileFulfillment advertises dev.ucp.shopping.fulfillment with optional
+// business fulfillment configuration (multi_destination, method_combinations).
+// When extends is empty, it defaults to [schema.CapabilityCheckoutID].
+func WithProfileFulfillment(cfg *schema.BusinessFulfillmentConfig, extends ...string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		extParents := slices.Clone(extends)
+		if len(extParents) == 0 {
+			extParents = []string{schema.CapabilityCheckoutID}
+		}
+		var rawCfg json.RawMessage
+		if cfg != nil {
+			if b, err := json.Marshal(cfg); err == nil {
+				rawCfg = b
+			}
+		}
+		if c.extensions == nil {
+			c.extensions = make(map[string][]discovery.CapabilityEntry, 1)
+		}
+		c.extensions[schema.FulfillmentExtensionID] = []discovery.CapabilityEntry{{
+			Spec:    "https://ucp.dev/" + schema.SpecVersion + "/specification/shopping/extensions/fulfillment",
+			Schema:  "https://ucp.dev/" + schema.SpecVersion + "/schemas/fulfillment.schema.json",
+			Extends: extParents,
+			Config:  rawCfg,
+		}}
+	}
+}
+
+// WithProfileBuyerConsent advertises dev.ucp.shopping.buyer_consent.
+// When extends is empty, it defaults to cart and checkout.
+func WithProfileBuyerConsent(extends ...string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		extParents := slices.Clone(extends)
+		if len(extParents) == 0 {
+			extParents = []string{schema.CapabilityCartID, schema.CapabilityCheckoutID}
+		}
+		if c.extensions == nil {
+			c.extensions = make(map[string][]discovery.CapabilityEntry, 1)
+		}
+		c.extensions[schema.BuyerConsentExtensionID] = []discovery.CapabilityEntry{{
+			Spec:    "https://ucp.dev/" + schema.SpecVersion + "/specification/shopping/extensions/buyer-consent",
+			Schema:  "https://ucp.dev/" + schema.SpecVersion + "/schemas/buyer_consent.schema.json",
+			Extends: extParents,
+		}}
+	}
+}
+
+// WithProfileSplitPayments advertises dev.ucp.common.payment.split_payments
+// extending checkout with optional [schema.BusinessSplitPaymentsConfig].
+func WithProfileSplitPayments(cfg *schema.BusinessSplitPaymentsConfig) ProfileOption {
+	return func(c *profileBuildConfig) {
+		var rawCfg json.RawMessage
+		if cfg != nil {
+			if b, err := json.Marshal(cfg); err == nil {
+				rawCfg = b
+			}
+		}
+		if c.extensions == nil {
+			c.extensions = make(map[string][]discovery.CapabilityEntry, 1)
+		}
+		c.extensions[schema.SplitPaymentsExtensionID] = []discovery.CapabilityEntry{{
+			Spec:    "https://ucp.dev/" + schema.SpecVersion + "/specification/payment/extensions/split-payments",
+			Extends: []string{schema.CapabilityCheckoutID},
+			Config:  rawCfg,
+		}}
+	}
+}
+
+// WithProfilePaymentTerms advertises dev.ucp.common.payment.terms.
+// When extends is empty, it defaults to checkout and order.
+func WithProfilePaymentTerms(extends ...string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		extParents := slices.Clone(extends)
+		if len(extParents) == 0 {
+			extParents = []string{schema.CapabilityCheckoutID, schema.CapabilityOrderID}
+		}
+		if c.extensions == nil {
+			c.extensions = make(map[string][]discovery.CapabilityEntry, 1)
+		}
+		c.extensions[schema.PaymentTermsExtensionID] = []discovery.CapabilityEntry{{
+			Spec:    "https://ucp.dev/" + schema.SpecVersion + "/specification/payment/extensions/terms",
+			Extends: extParents,
+		}}
+	}
+}
+
+// WithProfileDiscount advertises dev.ucp.shopping.discount.
+// When extends is empty, it defaults to cart and checkout.
+func WithProfileDiscount(extends ...string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		extParents := slices.Clone(extends)
+		if len(extParents) == 0 {
+			extParents = []string{schema.CapabilityCartID, schema.CapabilityCheckoutID}
+		}
+		if c.extensions == nil {
+			c.extensions = make(map[string][]discovery.CapabilityEntry, 1)
+		}
+		c.extensions[schema.DiscountExtensionID] = []discovery.CapabilityEntry{{
+			Spec:    "https://ucp.dev/" + schema.SpecVersion + "/specification/shopping/extensions/discount",
+			Schema:  "https://ucp.dev/" + schema.SpecVersion + "/schemas/discount.schema.json",
+			Extends: extParents,
+		}}
+	}
+}
+
+// WithProfileLoyalty advertises dev.ucp.common.loyalty.
+// When extends is empty, it defaults to catalog search, catalog lookup, cart, and checkout.
+func WithProfileLoyalty(extends ...string) ProfileOption {
+	return func(c *profileBuildConfig) {
+		extParents := slices.Clone(extends)
+		if len(extParents) == 0 {
+			extParents = []string{
+				schema.CapabilityCatalogSearchID,
+				schema.CapabilityCatalogLookupID,
+				schema.CapabilityCartID,
+				schema.CapabilityCheckoutID,
+			}
+		}
+		if c.extensions == nil {
+			c.extensions = make(map[string][]discovery.CapabilityEntry, 1)
+		}
+		c.extensions[schema.LoyaltyExtensionID] = []discovery.CapabilityEntry{{
+			Spec:    "https://ucp.dev/" + schema.SpecVersion + "/specification/common/extensions/loyalty",
+			Schema:  "https://ucp.dev/" + schema.SpecVersion + "/schemas/loyalty.schema.json",
+			Extends: extParents,
+		}}
+	}
+}
+
 // WithProfileAP2Mandate advertises dev.ucp.common.payment.ap2_mandate extending
 // dev.ucp.shopping.checkout with vp_formats_supported (defaulting to
 // {"dc+sd-jwt": {}} plus any additional formats).

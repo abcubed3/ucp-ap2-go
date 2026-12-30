@@ -30,6 +30,8 @@ type Order struct {
 	Loyalty      *LoyaltyExtension          `json:"loyalty,omitzero"`
 	CreatedAt    string                     `json:"created_at,omitzero"`
 	UpdatedAt    string                     `json:"updated_at,omitzero"`
+	Policies     []Policy                   `json:"policies,omitzero"`
+	Attribution  map[string]string          `json:"attribution,omitzero"`
 	Extensions   map[string]json.RawMessage `json:"-"`
 }
 
@@ -49,6 +51,8 @@ var orderKnownKeys = map[string]struct{}{
 	"loyalty":       {},
 	"created_at":    {},
 	"updated_at":    {},
+	"policies":      {},
+	"attribution":   {},
 }
 
 type orderAlias Order
@@ -180,6 +184,11 @@ func (v *Order) Validate() error {
 	if v.UpdatedAt != "" {
 		if err := validateStringFormat("updated_at", "date-time", v.UpdatedAt); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	for i := range v.Policies {
+		if err := v.Policies[i].Validate(); err != nil {
+			errs = append(errs, fmt.Errorf("policies[%d]: %w", i, err))
 		}
 	}
 	if err := validateKnownExtensions(v.Extensions); err != nil {

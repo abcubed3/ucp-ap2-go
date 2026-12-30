@@ -216,7 +216,11 @@
         "cancel_checkout",
         "get_order",
         "cancel_order",
-        "update_order"
+        "update_order",
+        "search_catalog",
+        "lookup_catalog",
+        "get_product",
+        "lookup_catalog_item"
       ]
     },
     "dev.ucp.shopping.buyer_consent": {

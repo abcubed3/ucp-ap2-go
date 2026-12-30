@@ -56,13 +56,20 @@ func TestBuyerConsentValidationAndHelpers(t *testing.T) {
 	}{
 		{"missing source", schema.BuyerConsentExtension{Granted: true, Description: "ok"}},
 		{"invalid source", schema.BuyerConsentExtension{Granted: true, Source: "unknown", Description: "ok"}},
-		{"missing description", schema.BuyerConsentExtension{Granted: false, Source: "business"}},
 		{"invalid link url", schema.BuyerConsentExtension{Granted: true, Source: "platform", Description: "ok", Links: []schema.LinkRef{{URL: "not-a-uri"}}}},
 	}
 	for _, tc := range invalidConsents {
 		if err := tc.val.Validate(); err == nil {
 			t.Fatalf("%s: expected Validate() error", tc.name)
 		}
+	}
+	// Missing description is permitted on requests (ucp_request: "omit") but rejected by ValidateResponse().
+	reqNoDesc := schema.BuyerConsentExtension{Granted: false, Source: "business"}
+	if err := reqNoDesc.Validate(); err != nil {
+		t.Fatalf("missing description should be allowed on requests: %v", err)
+	}
+	if err := reqNoDesc.ValidateResponse(); err == nil {
+		t.Fatal("missing description: expected ValidateResponse() error")
 	}
 	// Wire JSON missing required "granted" boolean must fail JSON Schema validation.
 	if err := reg.ValidateWirePayload(schema.SpecVersion, "buyer_consent", []byte(`{"source":"platform","description":"missing granted"}`)); err == nil {
@@ -129,11 +136,11 @@ func TestBuyerConsentValidationAndHelpers(t *testing.T) {
 	}
 	badUpdate := &schema.UpdateCheckoutRequest{
 		Extensions: map[string]json.RawMessage{
-			schema.BuyerConsentExtensionID: json.RawMessage(`{"granted":true,"source":"platform"}`),
+			schema.BuyerConsentExtensionID: json.RawMessage(`{"granted":true,"source":"bogus"}`),
 		},
 	}
 	if err := badUpdate.Validate(); err == nil {
-		t.Fatal("expected UpdateCheckoutRequest.Validate() to reject missing description in buyer_consent")
+		t.Fatal("expected UpdateCheckoutRequest.Validate() to reject invalid source in buyer_consent")
 	}
 }
 
@@ -267,5 +274,146 @@ func TestMultiGroupFulfillmentAndReverseDomainLoyalty(t *testing.T) {
 	rawLookup, _ := json.Marshal(lookupResp)
 	if err := reg.ValidateSessionOperationResponse(schema.SpecVersion, "lookup_catalog", []string{schema.LoyaltyExtensionID}, rawLookup); err != nil {
 		t.Fatalf("ValidateSessionOperationResponse(lookup_catalog with loyalty): %v", err)
+	}
+}
+
+func TestCanonical20260825BuyerConsentPurposeMapAndSegments(t *testing.T) {
+	t.Parallel()
+	reg := spec.DefaultRegistry()
+
+	// Canonical upstream 2026-08-25 reverse-DNS purpose map (no description on request).
+	reqJSON := []byte(`{
+		"dev.ucp.consent.analytics": {"granted": true, "source": "platform"},
+		"dev.ucp.consent.marketing": {
+			"granted": false,
+			"source": "business",
+			"segments": {
+				"dev.ucp.consent.marketing.email": {"granted": true, "source": "platform"}
+			}
+		}
+	}`)
+	var bc schema.BuyerConsentExtension
+	if err := json.Unmarshal(reqJSON, &bc); err != nil {
+		t.Fatalf("Unmarshal canonical purpose map: %v", err)
+	}
+	if err := bc.Validate(); err != nil {
+		t.Fatalf("Validate() on request purpose map: %v", err)
+	}
+	if err := bc.ValidateResponse(); err == nil {
+		t.Fatal("expected ValidateResponse() to reject missing description on purpose map")
+	}
+	if err := reg.ValidateWirePayload(schema.SpecVersion, "buyer_consent", reqJSON); err != nil {
+		t.Fatalf("ValidateWirePayload(buyer_consent) canonical map: %v", err)
+	}
+
+	// Segment overrides parent purpose.
+	if granted, found := bc.IsGranted(schema.ConsentPurposeAnalytics); !found || !granted {
+		t.Fatalf("IsGranted(analytics) = (%v, %v), want (true, true)", granted, found)
+	}
+	if granted, found := bc.IsGranted(schema.ConsentPurposeMarketing); !found || granted {
+		t.Fatalf("IsGranted(marketing) = (%v, %v), want (false, true)", granted, found)
+	}
+	if granted, found := bc.IsGranted(schema.ConsentPurposeMarketing, schema.ConsentMarketingEmail); !found || !granted {
+		t.Fatalf("IsGranted(marketing, email) = (%v, %v), want (true, true)", granted, found)
+	}
+	if granted, found := bc.IsGranted(schema.ConsentPurposeMarketing, schema.ConsentMarketingSMS); !found || granted {
+		t.Fatalf("IsGranted(marketing, sms fallback) = (%v, %v), want (false, true)", granted, found)
+	}
+
+	// Re-marshaling purpose map must NOT emit spurious top-level "granted".
+	enc, err := json.Marshal(bc)
+	if err != nil {
+		t.Fatalf("Marshal purpose map: %v", err)
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(enc, &rawMap); err != nil {
+		t.Fatalf("Unmarshal re-encoded map: %v", err)
+	}
+	if _, hasGranted := rawMap["granted"]; hasGranted {
+		t.Fatalf("purpose map must not emit top-level granted key: %s", enc)
+	}
+	if _, hasMkt := rawMap[schema.ConsentPurposeMarketing]; !hasMkt {
+		t.Fatalf("purpose map lost %s: %s", schema.ConsentPurposeMarketing, enc)
+	}
+
+	// NewBuyerConsent + ValidateResponse() with descriptions.
+	respBC, err := schema.NewBuyerConsent(map[string]schema.ConsentEntry{
+		schema.ConsentPurposeMarketing: {
+			Granted:     false,
+			Source:      "business",
+			Description: "Promotional messages",
+			Segments: map[string]schema.ConsentSegmentState{
+				schema.ConsentMarketingEmail: {
+					Granted:     true,
+					Source:      "platform",
+					Description: "Promotional emails",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBuyerConsent: %v", err)
+	}
+	if err := respBC.ValidateResponse(); err != nil {
+		t.Fatalf("ValidateResponse() failed on complete response consent: %v", err)
+	}
+
+	// CompleteCheckoutRequest.BuyerConsent helper.
+	comp := &schema.CompleteCheckoutRequest{}
+	comp.SetBuyerConsent(respBC)
+	gotComp, ok, err := comp.BuyerConsent()
+	if err != nil || !ok {
+		t.Fatalf("CompleteCheckoutRequest.BuyerConsent() = (%+v, %v, %v)", gotComp, ok, err)
+	}
+	if g, found := gotComp.IsGranted(schema.ConsentPurposeMarketing, schema.ConsentMarketingEmail); !found || !g {
+		t.Fatalf("CompleteCheckoutRequest consent mismatch: (%v, %v)", g, found)
+	}
+}
+
+func TestCanonical20260825LoyaltyMembershipMap(t *testing.T) {
+	t.Parallel()
+	var loy schema.LoyaltyExtension
+	err := loy.SetMemberships(map[string]schema.LoyaltyMembership{
+		"com.merchant.rewards": {
+			ID:          "mem_1",
+			Name:        "Merchant Rewards",
+			DisplayID:   "****1234",
+			Provisional: false,
+			Tiers: []schema.MembershipTier{{
+				ID:   "gold",
+				Name: "Gold",
+				Benefits: []schema.MembershipTierBenefit{{
+					ID:          "free_ship",
+					Description: "Free standard shipping",
+				}},
+			}},
+			Rewards: []schema.MembershipReward{{
+				Currency: schema.RewardCurrency{Name: "Stars", Code: "STR", DecimalPlaces: 0},
+				EarningForecast: &schema.EarningForecast{
+					Amount: 50,
+					Breakdown: []schema.EarningBreakdown{{
+						ID: "base", Amount: 50, Description: "Base earn rate",
+					}},
+				},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SetMemberships: %v", err)
+	}
+	if err := loy.Validate(); err != nil {
+		t.Fatalf("LoyaltyExtension.Validate(): %v", err)
+	}
+	raw, err := json.Marshal(loy)
+	if err != nil {
+		t.Fatalf("Marshal loyalty membership map: %v", err)
+	}
+	var rt schema.LoyaltyExtension
+	if err := json.Unmarshal(raw, &rt); err != nil {
+		t.Fatalf("Unmarshal loyalty membership map: %v", err)
+	}
+	memberships, ok, err := rt.Memberships()
+	if err != nil || !ok || memberships["com.merchant.rewards"].Name != "Merchant Rewards" {
+		t.Fatalf("Memberships() = (%+v, %v, %v)", memberships, ok, err)
 	}
 }

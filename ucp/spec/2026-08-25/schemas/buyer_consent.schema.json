@@ -61,8 +61,7 @@
       "additionalProperties": true,
       "required": [
         "granted",
-        "source",
-        "description"
+        "source"
       ],
       "properties": {
         "granted": {
@@ -100,11 +99,6 @@
     "BuyerConsentExtension": {
       "type": "object",
       "additionalProperties": true,
-      "required": [
-        "granted",
-        "source",
-        "description"
-      ],
       "properties": {
         "granted": {
           "type": "boolean"
@@ -142,7 +136,26 @@
           "type": "string",
           "format": "date-time"
         }
-      }
+      },
+      "anyOf": [
+        {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/ConsentEntry"
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "granted",
+            "source"
+          ]
+        }
+      ]
     }
   }
 }

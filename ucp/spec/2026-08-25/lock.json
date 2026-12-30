@@ -8,25 +8,25 @@
       "sha256": "ceb807b8f9d75ae24fa601644008dea555ad8f316f3c01da8c13690f6e31dc31"
     },
     "schemas/buyer_consent.schema.json": {
-      "sha256": "6e3ab9869baee366000aa859cdd6243ead2e9cc24a718a4ad63142dc171cf03e"
+      "sha256": "59463bf0511fec9ed48bf2e9a49f388114894eefd1268a02f0ed43eb99221a30"
     },
     "schemas/cart.schema.json": {
-      "sha256": "3eaa6cad8922ec830f22c9d1031351dc425c20cc5bf4dc4f6f6064f43d1d26d0"
+      "sha256": "21c5d5b3f1b0f96e4b350be64116fd8e27f38700c408705150a0c0b771e4b450"
     },
     "schemas/catalog.schema.json": {
-      "sha256": "1f5b499bd05325f7587d45a6e56bd73a967731b107e61a91ad9857a043772f3f"
+      "sha256": "d98d9746d920c95ef4d0bab0ebf0820131089caaf5b041e41714ad56510d05b6"
     },
     "schemas/checkout.schema.json": {
-      "sha256": "63894e27c9022cfb44b0ea77bb5792c97bb9751ea402fbcb132635df9d9db7ae"
+      "sha256": "eca7caba32d259dc48b6a464a9208e34e6081a22f8bee882bb30cc9728d6f7d2"
     },
     "schemas/discount.schema.json": {
-      "sha256": "7edb7a7e938b86b4e0b347e4e60a966544b74580c9d75ed5eba35062c9300cab"
+      "sha256": "b6c5fa122ee7a948db925e3d31a00723085bf381b895ff0b24db681060795324"
     },
     "schemas/error.schema.json": {
       "sha256": "67bdba5d420683982a4562ea8b6967ca2b681b16b19585b95d24b9368c96db2c"
     },
     "schemas/fulfillment.schema.json": {
-      "sha256": "89a05493a8dc9fd169ff97f4ff66b56286ffaa218d8f37af5bf091b18650211b"
+      "sha256": "97bcf317ef2076d5ce2fd47b226d15939ac3cf26802a8ba917fa774f84e3212f"
     },
     "schemas/location.schema.json": {
       "sha256": "c382d9af1d4fca1262abc4efadf9580bc740c5f933f7ee2189caac54945cb901"
@@ -35,7 +35,7 @@
       "sha256": "8c0fc85eca8bef10ea8b5ea022cf068f8d1a2a80bd4178465ca9f4c92ea97bbf"
     },
     "schemas/order.schema.json": {
-      "sha256": "c032d51c0382d659e9aec6088e102c4af1c3f12adcf6af157e42c8892ff44eed"
+      "sha256": "38ed75db6f2550853584819cc80dfb80139d65dc8cee55d23763a67a980ed3d0"
     },
     "schemas/payment_ap2_mandate.schema.json": {
       "sha256": "26217fb7e9408ab9e1ba9c035df6b2e964c5aa42daf6e8e8286b926cbd31b4ba"

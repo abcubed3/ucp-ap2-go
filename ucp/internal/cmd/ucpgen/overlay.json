@@ -24,8 +24,13 @@
         }
       }
     },
-    "BuyerConsentExtension": {
+    "AppliedDiscount": {
       "extensible": true
+    },
+    "BuyerConsentExtension": {
+      "extensible": true,
+      "custom_json": true,
+      "custom_validate": true
     },
     "BuyerContext": {
       "extensible": true
@@ -55,6 +60,25 @@
     },
     "Cart": {
       "extensible": true
+    },
+    "CatalogFulfillment": {
+      "extensible": true
+    },
+    "CatalogFulfillmentMethod": {
+      "extensible": true,
+      "properties": {
+        "description": {
+          "go_type": "*RichDescription"
+        }
+      }
+    },
+    "CatalogFulfillmentOption": {
+      "extensible": true,
+      "properties": {
+        "description": {
+          "go_type": "*RichDescription"
+        }
+      }
     },
     "CatalogItem": {
       "extensible": true
@@ -226,11 +250,18 @@
     "Fulfillment": {
       "extensible": true,
       "custom_json": true,
+      "custom_validate": true,
       "properties": {
         "methods": {
           "go_type": "[]string"
         }
       }
+    },
+    "FulfillmentAvailableMethod": {
+      "extensible": true
+    },
+    "FulfillmentDestinationFilter": {
+      "extensible": true
     },
     "FulfillmentEvent": {
       "extensible": true
@@ -318,7 +349,9 @@
       "extensible": true
     },
     "LoyaltyExtension": {
-      "extensible": true
+      "extensible": true,
+      "custom_json": true,
+      "custom_validate": true
     },
     "LoyaltyProgramEntry": {
       "extensible": true
@@ -344,6 +377,16 @@
     "PaymentActionConfig": {
       "extensible": true
     },
+    "PaymentBlock": {
+      "extensible": true,
+      "custom_json": true,
+      "custom_validate": true,
+      "properties": {
+        "terms": {
+          "go_type": "*PaymentTerms"
+        }
+      }
+    },
     "PaymentHandlerEntry": {
       "properties": {
         "config": {
@@ -360,14 +403,50 @@
     },
     "PaymentInstrument": {
       "extensible": true,
+      "custom_json": true,
+      "custom_validate": true,
       "properties": {
         "credential": {
           "go_type": "json.RawMessage"
+        },
+        "amount": {
+          "go_type": "*Money"
+        }
+      }
+    },
+    "PaymentPreference": {
+      "extensible": true
+    },
+    "PaymentSchedule": {
+      "extensible": true,
+      "properties": {
+        "description": {
+          "go_type": "RichDescription"
         }
       }
     },
     "PaymentTerms": {
       "extensible": true
+    },
+    "Policy": {
+      "extensible": true,
+      "properties": {
+        "description": {
+          "go_type": "RichDescription"
+        }
+      }
+    },
+    "RichDescription": {
+      "custom_json": true,
+      "custom_validate": true
+    },
+    "SelectablePaymentTerm": {
+      "extensible": true,
+      "properties": {
+        "description": {
+          "go_type": "*RichDescription"
+        }
+      }
     },
     "ProductVariant": {
       "extensible": true

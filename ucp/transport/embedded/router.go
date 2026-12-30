@@ -60,6 +60,11 @@ type Handlers struct {
 	OnFulfillmentAddressChangeRequest func(ctx context.Context, params FulfillmentAddressChangeParams) (*FulfillmentAddressChangeResult, error)
 	OnCartGet                         func(ctx context.Context, params CartGetParams) (*CartGetResult, error)
 	OnCartUpdate                      func(ctx context.Context, params CartUpdateParams) (*CartUpdateResult, error)
+	OnAuth                            func(ctx context.Context, params AuthParams) (*AuthResult, error)
+	OnFulfillmentChange               func(ctx context.Context, params CheckoutChangeParams) error
+	OnCheckoutChange                  func(ctx context.Context, method string, params CheckoutChangeParams) error
+	OnWindowOpenRequest               func(ctx context.Context, params WindowOpenRequestParams) (*WindowOpenResult, error)
+	OnCartEvent                       func(ctx context.Context, method string, params CartChangeParams) error
 }
 
 // CompletionVerifier verifies an inbound ec.complete notification/request
@@ -820,6 +825,95 @@ func (r *HostRouter) executeMethod(ctx context.Context, req *Request) (any, erro
 		}
 		return r.handlers.OnFulfillmentAddressChangeRequest(ctx, params)
 
+	case MethodAuth:
+		var params AuthParams
+		if len(bytes.TrimSpace(req.Params)) > 0 {
+			if err := decodeRequiredParams(req.Params, &params); err != nil {
+				return nil, err
+			}
+		}
+		key := r.resolveSessionKey(params.SessionID, params.CheckoutID)
+		if err := r.checkLifecycle(key, MethodAuth); err != nil {
+			return nil, err
+		}
+		if r.handlers.OnAuth == nil {
+			return nil, NewRPCError(CodeMethodNotFound, "ec.auth handler not configured", ErrMethodNotFound)
+		}
+		return r.handlers.OnAuth(ctx, params)
+
+	case MethodFulfillmentChange,
+		MethodMessagesChange,
+		MethodLineItemsChange,
+		MethodBuyerChange,
+		MethodTotalsChange,
+		MethodPaymentChange:
+		var params CheckoutChangeParams
+		if err := decodeRequiredParams(req.Params, &params); err != nil {
+			return nil, err
+		}
+		if err := params.Validate(); err != nil {
+			return nil, NewRPCError(CodeInvalidParams, err.Error(), ErrInvalidEnvelope)
+		}
+		cid := params.CheckoutID
+		if cid == "" && params.Checkout != nil {
+			cid = params.Checkout.ID
+		}
+		key := r.resolveSessionKey(params.SessionID, cid)
+		if err := r.checkLifecycle(key, req.Method); err != nil {
+			return nil, err
+		}
+		if req.Method == MethodFulfillmentChange && r.handlers.OnFulfillmentChange != nil {
+			if err := r.handlers.OnFulfillmentChange(ctx, params); err != nil {
+				return nil, err
+			}
+			return map[string]any{"accepted": true}, nil
+		}
+		if r.handlers.OnCheckoutChange != nil {
+			if err := r.handlers.OnCheckoutChange(ctx, req.Method, params); err != nil {
+				return nil, err
+			}
+			return map[string]any{"accepted": true}, nil
+		}
+		return map[string]any{"accepted": true}, nil
+
+	case MethodWindowOpenRequest:
+		var params WindowOpenRequestParams
+		if err := decodeRequiredParams(req.Params, &params); err != nil {
+			return nil, err
+		}
+		if err := params.Validate(); err != nil {
+			return nil, NewRPCError(CodeInvalidParams, err.Error(), ErrInvalidEnvelope)
+		}
+		key := r.resolveSessionKey(params.SessionID, params.CheckoutID)
+		if err := r.checkLifecycle(key, MethodWindowOpenRequest); err != nil {
+			return nil, err
+		}
+		if r.handlers.OnWindowOpenRequest == nil {
+			return nil, NewRPCError(CodeMethodNotFound, "ec.window.open_request handler not configured", ErrMethodNotFound)
+		}
+		return r.handlers.OnWindowOpenRequest(ctx, params)
+
+	case MethodCartReady,
+		MethodCartAuth,
+		MethodCartError,
+		MethodCartStart,
+		MethodCartComplete,
+		MethodCartLineItemsChange,
+		MethodCartBuyerChange,
+		MethodCartMessagesChange:
+		var params CartChangeParams
+		if len(bytes.TrimSpace(req.Params)) > 0 {
+			if err := decodeRequiredParams(req.Params, &params); err != nil {
+				return nil, err
+			}
+		}
+		if r.handlers.OnCartEvent != nil {
+			if err := r.handlers.OnCartEvent(ctx, req.Method, params); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{"accepted": true}, nil
+
 	case MethodCartGet:
 		var params CartGetParams
 		if err := decodeRequiredParams(req.Params, &params); err != nil {
@@ -879,7 +973,15 @@ func (r *HostRouter) checkLifecycle(sessionKey, method string) error {
 		}
 		return nil
 	case MethodComplete,
+		MethodAuth,
 		MethodCheckoutUpdate,
+		MethodFulfillmentChange,
+		MethodMessagesChange,
+		MethodLineItemsChange,
+		MethodBuyerChange,
+		MethodTotalsChange,
+		MethodPaymentChange,
+		MethodWindowOpenRequest,
 		MethodPaymentCredentialRequest,
 		MethodPaymentInstrumentsChangeRequest,
 		MethodFulfillmentAddressChangeRequest:

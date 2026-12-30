@@ -1322,3 +1322,60 @@ func TestHostRouterFailClosedUnverifiedComplete(t *testing.T) {
 		t.Fatalf("ap2 store State = %q, want ready", got)
 	}
 }
+
+func TestEmbedded20260825FulfillmentChangeAuthWindowAndCartEvents(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	if !embedded.IsMethodDelegated(embedded.MethodFulfillmentAddressChangeRequest, []string{embedded.DelegateFulfillmentAddressChange}) {
+		t.Fatal("expected fulfillment.address_change to authorize ec.fulfillment.address_change_request")
+	}
+
+	var gotFulChange, gotAuth, gotWindow, gotCart bool
+	router := embedded.NewHostRouter(
+		embedded.Handlers{
+			OnAuth: func(_ context.Context, p embedded.AuthParams) (*embedded.AuthResult, error) {
+				gotAuth = p.Type == "oauth"
+				return &embedded.AuthResult{Credential: "tok_123", Accepted: true}, nil
+			},
+			OnFulfillmentChange: func(_ context.Context, p embedded.CheckoutChangeParams) error {
+				gotFulChange = p.Checkout != nil && p.Checkout.ID == "chk_ec_1"
+				return nil
+			},
+			OnWindowOpenRequest: func(_ context.Context, p embedded.WindowOpenRequestParams) (*embedded.WindowOpenResult, error) {
+				gotWindow = p.URL == "https://merchant.example/3ds"
+				return &embedded.WindowOpenResult{Opened: true}, nil
+			},
+			OnCartEvent: func(_ context.Context, method string, _ embedded.CartChangeParams) error {
+				gotCart = method == embedded.MethodCartReady
+				return nil
+			},
+		},
+		embedded.WithAllowedOrigins("https://merchant.example"),
+		embedded.WithDelegatedCapabilities(embedded.DelegateFulfillmentAddressChange),
+	)
+
+	ready := []byte(`{"jsonrpc":"2.0","id":1,"method":"ec.ready","params":{"session_id":"s1","checkout_id":"chk_ec_1"}}`)
+	if _, err := router.Dispatch(ctx, "https://merchant.example", ready); err != nil {
+		t.Fatalf("ec.ready: %v", err)
+	}
+	authReq := []byte(`{"jsonrpc":"2.0","id":2,"method":"ec.auth","params":{"session_id":"s1","checkout_id":"chk_ec_1","type":"oauth"}}`)
+	if _, err := router.Dispatch(ctx, "https://merchant.example", authReq); err != nil {
+		t.Fatalf("ec.auth: %v", err)
+	}
+	fulChange := []byte(`{"jsonrpc":"2.0","id":3,"method":"ec.fulfillment.change","params":{"session_id":"s1","checkout":{"id":"chk_ec_1","status":"incomplete","currency":"USD","line_items":[],"totals":[]}}}`)
+	if _, err := router.Dispatch(ctx, "https://merchant.example", fulChange); err != nil {
+		t.Fatalf("ec.fulfillment.change: %v", err)
+	}
+	winReq := []byte(`{"jsonrpc":"2.0","id":4,"method":"ec.window.open_request","params":{"session_id":"s1","checkout_id":"chk_ec_1","url":"https://merchant.example/3ds"}}`)
+	if _, err := router.Dispatch(ctx, "https://merchant.example", winReq); err != nil {
+		t.Fatalf("ec.window.open_request: %v", err)
+	}
+	cartReady := []byte(`{"jsonrpc":"2.0","id":5,"method":"ep.cart.ready","params":{"cart_id":"cart_1"}}`)
+	if _, err := router.Dispatch(ctx, "https://merchant.example", cartReady); err != nil {
+		t.Fatalf("ep.cart.ready: %v", err)
+	}
+	if !gotAuth || !gotFulChange || !gotWindow || !gotCart {
+		t.Fatalf("expected all callbacks invoked: auth=%v ful=%v win=%v cart=%v", gotAuth, gotFulChange, gotWindow, gotCart)
+	}
+}

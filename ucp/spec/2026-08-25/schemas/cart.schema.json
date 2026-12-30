@@ -207,7 +207,7 @@
     },
     "AppliedDiscount": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": [
         "title",
         "amount"
@@ -239,6 +239,17 @@
           "items": {
             "$ref": "#/$defs/DiscountAllocation"
           }
+        },
+        "priority": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "provisional": {
+          "type": "boolean"
+        },
+        "eligibility": {
+          "type": "string",
+          "pattern": "^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+$"
         }
       }
     },
@@ -433,8 +444,7 @@
       "additionalProperties": true,
       "required": [
         "granted",
-        "source",
-        "description"
+        "source"
       ],
       "properties": {
         "granted": {
@@ -472,11 +482,6 @@
     "BuyerConsentExtension": {
       "type": "object",
       "additionalProperties": true,
-      "required": [
-        "granted",
-        "source",
-        "description"
-      ],
       "properties": {
         "granted": {
           "type": "boolean"
@@ -514,7 +519,26 @@
           "type": "string",
           "format": "date-time"
         }
-      }
+      },
+      "anyOf": [
+        {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/ConsentEntry"
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "granted",
+            "source"
+          ]
+        }
+      ]
     },
     "Buyer": {
       "type": "object",
@@ -576,6 +600,15 @@
         },
         "loyalty": {
           "$ref": "#/$defs/LoyaltyExtension"
+        },
+        "context": {
+          "$ref": "#/$defs/BuyerContext"
+        },
+        "attribution": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       }
     },
@@ -607,6 +640,15 @@
         },
         "loyalty": {
           "$ref": "#/$defs/LoyaltyExtension"
+        },
+        "context": {
+          "$ref": "#/$defs/BuyerContext"
+        },
+        "attribution": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       }
     },
@@ -676,6 +718,21 @@
         "expires_at": {
           "type": "string",
           "format": "date-time"
+        },
+        "context": {
+          "$ref": "#/$defs/BuyerContext"
+        },
+        "attribution": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "policies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Policy"
+          }
         }
       }
     },
@@ -838,6 +895,132 @@
           "format": "uri"
         },
         "config": {}
+      }
+    },
+    "RichDescription": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "plain": {
+          "type": "string"
+        },
+        "markdown": {
+          "type": "string"
+        },
+        "html": {
+          "type": "string"
+        }
+      }
+    },
+    "Policy": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "type",
+        "description"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "pattern": "^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+$"
+        },
+        "description": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/RichDescription"
+            }
+          ]
+        },
+        "applies_to": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
+    "PaymentPreference": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "handler"
+      ],
+      "properties": {
+        "handler": {
+          "type": "string",
+          "pattern": "^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+$"
+        },
+        "types": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "BuyerContext": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "address_country": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 2,
+          "pattern": "^[A-Z]{2}$"
+        },
+        "address_region": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        },
+        "postal_code": {
+          "type": "string"
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 3,
+          "pattern": "^[A-Z]{3}$"
+        },
+        "locale": {
+          "type": "string"
+        },
+        "language": {
+          "type": "string"
+        },
+        "location_id": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        },
+        "intent": {
+          "type": "string"
+        },
+        "eligibility": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?)+$"
+          }
+        },
+        "payment": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PaymentPreference"
+          }
+        }
       }
     }
   }
