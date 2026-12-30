@@ -173,6 +173,7 @@ func TestConformanceSDJWTMandateVectors(t *testing.T) {
 			ExpectedAudience:  d.ExpectedAudience,
 			ExpectedNonce:     d.ExpectedNonce,
 			Clock:             func() time.Time { return now },
+			AllowHighSECDSA:   true, // static RFC 7515 fixture contains high-S ES256 signatures
 		}
 
 		summary, err := verify.VerifyDirectContext(t.Context(), verify.DirectV2Input{
@@ -186,7 +187,10 @@ func TestConformanceSDJWTMandateVectors(t *testing.T) {
 			t.Fatalf("unexpected direct summary: %+v", summary)
 		}
 
-		chkRcpt, err := receipt.VerifyCheckoutReceipt(merchantPub, d.CheckoutReceipt, summary.ClosedCheckoutReference)
+		chkRcpt, err := receipt.VerifyCheckoutReceiptWithOptions(merchantPub, d.CheckoutReceipt, receipt.VerifyOptions{
+			ExpectedReference: summary.ClosedCheckoutReference,
+			AllowHighSECDSA:   true,
+		})
 		if err != nil {
 			t.Fatalf("VerifyCheckoutReceipt() failed: %v", err)
 		}
@@ -198,7 +202,14 @@ func TestConformanceSDJWTMandateVectors(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ProcessorJWK.PublicKey(): %v", err)
 		}
-		payRcpt, err := receipt.VerifyPaymentReceipt(processorPub, d.PaymentReceipt, summary.ClosedPaymentReference)
+		rawPayRef, err := vdc.DigestTokenWithAlg(summary.Payment.SDAlg, summary.Payment.ParsedChain.TerminalHop.IssuerJWT)
+		if err != nil {
+			t.Fatalf("DigestTokenWithAlg(raw payment leaf): %v", err)
+		}
+		payRcpt, err := receipt.VerifyPaymentReceiptWithOptions(processorPub, d.PaymentReceipt, receipt.VerifyOptions{
+			ExpectedReference: rawPayRef,
+			AllowHighSECDSA:   true,
+		})
 		if err != nil {
 			t.Fatalf("VerifyPaymentReceipt() failed: %v", err)
 		}
@@ -227,6 +238,7 @@ func TestConformanceSDJWTMandateVectors(t *testing.T) {
 			ExpectedAudience:  a.ExpectedAudience,
 			ExpectedNonce:     a.ExpectedNonce,
 			Clock:             func() time.Time { return now },
+			AllowHighSECDSA:   true, // static RFC 7515 fixture contains high-S ES256 signatures
 		}
 
 		summary, err := verify.VerifyAutonomousContext(t.Context(), verify.AutonomousV2Input{
@@ -240,7 +252,10 @@ func TestConformanceSDJWTMandateVectors(t *testing.T) {
 			t.Fatalf("unexpected autonomous summary: %+v", summary)
 		}
 
-		if _, err := receipt.VerifyCheckoutReceipt(merchantPub, a.CheckoutReceipt, summary.ClosedCheckoutReference); err != nil {
+		if _, err := receipt.VerifyCheckoutReceiptWithOptions(merchantPub, a.CheckoutReceipt, receipt.VerifyOptions{
+			ExpectedReference: summary.ClosedCheckoutReference,
+			AllowHighSECDSA:   true,
+		}); err != nil {
 			t.Fatalf("VerifyCheckoutReceipt() failed: %v", err)
 		}
 
@@ -248,7 +263,10 @@ func TestConformanceSDJWTMandateVectors(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ProcessorJWK.PublicKey(): %v", err)
 		}
-		payRcpt, err := receipt.VerifyPaymentReceipt(processorPub, a.PaymentReceipt, summary.ClosedPaymentReference)
+		payRcpt, err := receipt.VerifyPaymentReceiptWithOptions(processorPub, a.PaymentReceipt, receipt.VerifyOptions{
+			ExpectedReference: summary.ClosedPaymentReference,
+			AllowHighSECDSA:   true,
+		})
 		if err != nil {
 			t.Fatalf("VerifyPaymentReceipt() failed: %v", err)
 		}
@@ -329,6 +347,7 @@ func TestConformanceVectors(t *testing.T) {
 			CheckoutPayload:              []byte(vf.CheckoutPayload),
 			ExpectedCheckoutDigest:       vf.ExpectedCheckoutHash,
 			AllowMissingExpectedAudNonce: true,
+			AllowHighSECDSA:              true, // upstream RFC 7515 fixture contains high-S ES256 signatures
 			Clock:                        fixedClock,
 		})
 		if err != nil {
@@ -347,6 +366,7 @@ func TestConformanceVectors(t *testing.T) {
 			ExpectedAudience:             vf.ExpectedAudience,
 			ExpectedNonce:                vf.ExpectedNonce,
 			AllowMissingExpectedAudNonce: true,
+			AllowHighSECDSA:              true, // upstream RFC 7515 fixture contains high-S ES256 signatures
 			Clock:                        fixedClock,
 			Usage: &verify.MandateUsageContext{
 				PastSpend: 2000,
@@ -393,7 +413,14 @@ func TestConformanceVectors(t *testing.T) {
 		}
 
 		// Rejection CheckoutReceipt (Status: "Error", Error: "unresolved_constraint").
-		rejRcpt, err := receipt.VerifyCheckoutReceipt(merchPub, vf.RejectionCheckoutReceipt, autoSummary.ClosedCheckoutReference)
+		rawChkRef, err := vdc.DigestTokenWithAlg(autoSummary.Checkout.SDAlg, autoSummary.Checkout.ParsedChain.TerminalHop.IssuerJWT)
+		if err != nil {
+			t.Fatalf("DigestTokenWithAlg(raw checkout leaf): %v", err)
+		}
+		rejRcpt, err := receipt.VerifyCheckoutReceiptWithOptions(merchPub, vf.RejectionCheckoutReceipt, receipt.VerifyOptions{
+			ExpectedReference: rawChkRef,
+			AllowHighSECDSA:   true,
+		})
 		if err != nil {
 			t.Fatalf("VerifyCheckoutReceipt(rejection): %v", err)
 		}
@@ -417,12 +444,16 @@ func TestConformanceVectors(t *testing.T) {
 		}
 
 		if _, err := vdc.VerifyCheckoutJWT(merchPub, vf.NegTamperedCheckoutJWT, vf.ExpectedCheckoutHash, vdc.HashAlgSHA256, vdc.CheckoutJWTConfig{
-			AllowedAlgs: []string{"ES256"},
+			AllowedAlgs:     []string{"ES256"},
+			AllowHighSECDSA: true,
 		}); !errors.Is(err, vdc.ErrCheckoutJWTMismatch) {
 			t.Fatalf("neg_tampered_checkout_jwt: got %v, want vdc.ErrCheckoutJWTMismatch", err)
 		}
 
-		if _, err := receipt.VerifyCheckoutReceipt(merchPub, vf.NegWrongRefReceipt, autoSummary.ClosedCheckoutReference); !errors.Is(err, receipt.ErrMandateHashMismatch) {
+		if _, err := receipt.VerifyCheckoutReceiptWithOptions(merchPub, vf.NegWrongRefReceipt, receipt.VerifyOptions{
+			ExpectedReference: autoSummary.ClosedCheckoutReference,
+			AllowHighSECDSA:   true,
+		}); !errors.Is(err, receipt.ErrMandateHashMismatch) {
 			t.Fatalf("neg_wrong_ref_receipt: got %v, want ErrMandateHashMismatch", err)
 		}
 	})

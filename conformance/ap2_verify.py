@@ -165,6 +165,52 @@ def _b64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
+_P256_ORDER = int(
+    "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16
+)
+
+
+def _canonicalize_es256_jws(token: str) -> str:
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise ValueError("expected compact JWS with three segments")
+
+    header = json.loads(
+        base64.urlsafe_b64decode(parts[0] + "=" * (-len(parts[0]) % 4))
+    )
+    if header.get("alg") != "ES256":
+        return token
+
+    signature = base64.urlsafe_b64decode(parts[2] + "=" * (-len(parts[2]) % 4))
+    if len(signature) != 64:
+        raise ValueError(f"ES256 signature has unexpected length: {len(signature)}")
+
+    s = int.from_bytes(signature[32:], "big")
+    if not 1 <= s < _P256_ORDER:
+        raise ValueError("ES256 signature has invalid S value")
+    if s > _P256_ORDER // 2:
+        signature = signature[:32] + (_P256_ORDER - s).to_bytes(32, "big")
+        return f"{parts[0]}.{parts[1]}.{_b64url_encode(signature)}"
+    return token
+
+
+def _install_low_s_es256_serializer() -> None:
+    current_serialize = JWS.serialize
+    if getattr(current_serialize, "_ap2_low_s_es256", False):
+        return
+
+    # Normalize before the SDK hashes these tokens into subsequent mandate hops.
+    def serialize_with_low_s(self: JWS, *args: Any, **kwargs: Any) -> str:
+        token = current_serialize(self, *args, **kwargs)
+        compact = kwargs.get("compact", args[0] if args else False)
+        if not compact:
+            return token
+        return _canonicalize_es256_jws(token)
+
+    serialize_with_low_s._ap2_low_s_es256 = True  # type: ignore[attr-defined]
+    JWS.serialize = serialize_with_low_s
+
+
 def _canonical_json_excluding(obj: dict[str, Any], exclude_key: str) -> bytes:
     filtered = {k: v for k, v in obj.items() if k != exclude_key}
     return json.dumps(
@@ -455,6 +501,7 @@ def _sign_checkout_jwt(checkout_obj: Checkout, merchant_priv: JWK) -> str:
 
 
 def generate_python_bundle(out_path: str) -> None:
+    _install_low_s_es256_serializer()
     client = MandateClient()
     receipt_client = ReceiptClient()
 

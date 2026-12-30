@@ -133,6 +133,9 @@ type VerifySDJWTOptions struct {
 	// StrictSaltEntropy requires every disclosure salt to carry >= 16 bytes
 	// (>= 22 base64url characters) per RFC 9901 Section 4.2.1.
 	StrictSaltEntropy bool
+	// AllowHighSECDSA opts into accepting non-canonical high-S (S > N/2) ECDSA
+	// signatures from external RFC 7515 signers. Defaults to false.
+	AllowHighSECDSA bool
 }
 
 // ParsedSDJWT holds the verified claims, disclosures, holder cnf key, and KB-JWT metadata.
@@ -477,6 +480,7 @@ func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, e
 		AllowedAlgs:      opts.AllowedAlgs,
 		SupportedCrit:    opts.SupportedCrit,
 		AllowEmbeddedJWK: opts.AllowEmbeddedJWK,
+		AllowHighSECDSA:  opts.AllowHighSECDSA,
 	})
 	if err != nil {
 		return nil, err
@@ -574,9 +578,10 @@ func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, e
 	}
 
 	kbJWS, err := VerifyJWS(cnfPub, kbPart, JWSVerifyOptions{
-		AllowedAlgs:   opts.AllowedAlgs,
-		SupportedCrit: opts.SupportedCrit,
-		ExpectedTyp:   KeyBindingJWTTyp,
+		AllowedAlgs:     opts.AllowedAlgs,
+		SupportedCrit:   opts.SupportedCrit,
+		ExpectedTyp:     KeyBindingJWTTyp,
+		AllowHighSECDSA: opts.AllowHighSECDSA,
 	})
 	if err != nil {
 		if errorsAreAlgOrCrit(err) {
