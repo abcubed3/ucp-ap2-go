@@ -44,6 +44,8 @@ Direct dependencies of `ucp.abcubed3.dev`:
 | `ucp.abcubed3.dev/telemetry` | Zero-dependency `Hook`, `SpanHook`, `PropagationHook`, `EventHook`, `PaymentActionHook` (`StartPaymentAction` / `RecordPaymentAction`), plus built-in `NewSlogHook` (`SlogHook`, `WithSlogDebug`) and `NewMultiHook` (`MultiHook`) |
 | `ucp.abcubed3.dev/ucpcheck` | In-memory reference merchant and protocol conformance test suite |
 
+> **Companion ConnectRPC & gRPC module (`ucp.abcubed3.dev/connect`):** For ConnectRPC, gRPC (HTTP/2 TLS and h2c), and gRPC-Web bindings (`connect/ucprpc`, `connect/a2agrpc`), or internal microservice fan-out via `connect/backend` alongside `ucp/transport/proxy`, see [connect/README.md](https://github.com/abcubed3/ucp-ap2-go/blob/main/connect/README.md).
+
 ---
 
 ## Partial-Capability Go Server Setup
@@ -212,6 +214,8 @@ Run all UCP benchmarks:
 ## Links
 
 - [Repository](https://github.com/abcubed3/ucp-ap2-go)
+- [Interactive Go ADK Samples (UCP Deal Hunter)](https://github.com/abcubed3/ucp-ap2-go/blob/main/samples/README.md)
+- [ConnectRPC & gRPC Module (`ucp.abcubed3.dev/connect`)](https://github.com/abcubed3/ucp-ap2-go/blob/main/connect/README.md)
 - [Merchant Server Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/merchant-server-guide.md)
 - [Google UCP Integration Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/google-ucp-integration.md)
 - [Gateway Proxy Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/gateway-proxy-guide.md)

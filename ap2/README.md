@@ -342,6 +342,7 @@ Reference timings (Apple M2 Max, `-benchtime=200ms`):
 ## Links
 
 - [Repository](https://github.com/abcubed3/ucp-ap2-go)
+- [Interactive Go ADK Samples (AP2 Mission Control)](https://github.com/abcubed3/ucp-ap2-go/blob/main/samples/README.md)
 - [AP2 Roles Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/ap2-roles-guide.md)
 - [State Stores Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/state-stores.md)
 - [Changelog](https://github.com/abcubed3/ucp-ap2-go/blob/main/CHANGELOG.md)

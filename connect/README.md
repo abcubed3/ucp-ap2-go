@@ -151,6 +151,7 @@ Pass `a2agrpc.WithLogger` / `a2agrpc.WithDebugLogging` on `a2agrpc.NewClient*` a
 ## Links
 
 - [Repository](https://github.com/abcubed3/ucp-ap2-go)
+- [Runnable Connect CLI Quickstart (`examples/ucp-connect-quickstart`)](https://github.com/abcubed3/ucp-ap2-go/blob/main/examples/ucp-connect-quickstart/main.go) — run locally with `(cd examples && GOWORK=off go run ./ucp-connect-quickstart)`
 - [End-to-End Integration Tests](https://github.com/abcubed3/ucp-ap2-go/blob/main/examples/e2e_connect_test.go)
 - [Changelog](https://github.com/abcubed3/ucp-ap2-go/blob/main/CHANGELOG.md)
 - [Security Policy](https://github.com/abcubed3/ucp-ap2-go/blob/main/SECURITY.md)

@@ -4,12 +4,24 @@ const moduleOptions = {
     description: "UCP discovery, typed schemas, merchant services, and protocol transports.",
     detail: "UCP 2026-08-25 · REST, MCP, A2A",
     packageURL: "https://pkg.go.dev/ucp.abcubed3.dev",
+    sourceURL: "https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp",
+    sourceLabel: "UCP source",
   },
   otel: {
     command: "go get ucp.abcubed3.dev/otel@v0.6.0",
     description: "Optional OpenTelemetry adapters for UCP hooks, trace context, and protocol events.",
     detail: "Lockstep with UCP · API packages only",
     packageURL: "https://pkg.go.dev/ucp.abcubed3.dev/otel",
+    sourceURL: "https://github.com/abcubed3/ucp-ap2-go/tree/main/otel/ucp",
+    sourceLabel: "OpenTelemetry source",
+  },
+  connect: {
+    command: "go get ucp.abcubed3.dev/connect@v0.6.0",
+    description: "ConnectRPC, gRPC, and gRPC-Web bindings for UCP, A2A v1.0, and split microservice backends.",
+    detail: "Lockstep with UCP · HTTP/2 & h2c",
+    packageURL: "https://pkg.go.dev/ucp.abcubed3.dev/connect",
+    sourceURL: "https://github.com/abcubed3/ucp-ap2-go/tree/main/connect",
+    sourceLabel: "Connect source",
   },
 };
 
@@ -17,7 +29,9 @@ const tabs = [...document.querySelectorAll(".install-tab")];
 const command = document.querySelector("#install-command");
 const description = document.querySelector("#module-description");
 const detail = document.querySelector("#module-detail");
-const docsLink = document.querySelector(".install-links a");
+const installLinks = document.querySelectorAll(".install-links a");
+const docsLink = installLinks[0];
+const sourceLink = installLinks[1];
 const copyButton = document.querySelector("[data-copy]");
 const copyStatus = document.querySelector("#copy-status");
 let copyTimeout;
@@ -43,7 +57,11 @@ for (const tab of tabs) {
     command.textContent = option.command;
     description.textContent = option.description;
     detail.textContent = option.detail;
-    docsLink.href = option.packageURL;
+    if (docsLink) docsLink.href = option.packageURL;
+    if (sourceLink) {
+      sourceLink.href = option.sourceURL;
+      sourceLink.innerHTML = `${option.sourceLabel} <span aria-hidden="true">↗</span>`;
+    }
     document.querySelector("#module-panel").setAttribute("aria-labelledby", tab.id);
     copyButton.querySelector(".copy-label").textContent = "Copy";
     copyButton.setAttribute("aria-label", "Copy install command");

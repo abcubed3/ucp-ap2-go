@@ -278,7 +278,7 @@
     {
       name: "ucp_select_install_module",
       description:
-        "Select a UCP Go module (ucp, otel, or connect) to inspect its go get command and metadata. Selecting ucp or otel also switches the active tab in the install panel.",
+        "Select a UCP Go module (ucp, otel, or connect) to inspect its go get command and metadata, switching the active tab in the install panel.",
       inputSchema: {
         type: "object",
         properties: {
@@ -304,28 +304,6 @@
           throw new Error(`Invalid module "${mod}". Expected one of: ucp, otel, connect.`);
         }
 
-        if (mod === "connect") {
-          const version = extractVersion();
-          if (input.scrollIntoView) {
-            const sectionEl = document.querySelector("#get-started");
-            if (sectionEl && typeof sectionEl.scrollIntoView === "function") {
-              sectionEl.scrollIntoView({ behavior: getScrollBehavior(), block: "start" });
-            }
-          }
-          return toToolResult({
-            module: "connect",
-            modulePath: "ucp.abcubed3.dev/connect",
-            command: version
-              ? `go get ucp.abcubed3.dev/connect@${version}`
-              : "go get ucp.abcubed3.dev/connect",
-            description: "ConnectRPC and gRPC bindings for UCP and A2A v1.0 services.",
-            detail: "Lockstep with UCP · HTTP/2 & h2c",
-            packageUrl: "https://pkg.go.dev/ucp.abcubed3.dev/connect",
-            sourceUrl: "https://github.com/abcubed3/ucp-ap2-go/tree/main/connect",
-            uiTabSelected: false,
-          });
-        }
-
         const tab = document.querySelector(`.install-tab[data-module="${mod}"]`);
         if (tab && typeof tab.click === "function") {
           tab.click();
@@ -338,18 +316,25 @@
           }
         }
 
+        const modulePaths = {
+          ucp: "ucp.abcubed3.dev",
+          otel: "ucp.abcubed3.dev/otel",
+          connect: "ucp.abcubed3.dev/connect",
+        };
+        const fallbackSourceUrls = {
+          ucp: "https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp",
+          otel: "https://github.com/abcubed3/ucp-ap2-go/tree/main/otel/ucp",
+          connect: "https://github.com/abcubed3/ucp-ap2-go/tree/main/connect",
+        };
         const installLinks = document.querySelectorAll(".install-links a");
         const packageUrl = installLinks[0] ? installLinks[0].getAttribute("href") || "" : "";
-        const sourceUrl =
-          mod === "otel"
-            ? "https://github.com/abcubed3/ucp-ap2-go/tree/main/otel/ucp"
-            : installLinks[1]
-              ? installLinks[1].getAttribute("href") || ""
-              : "https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp";
+        const sourceUrl = installLinks[1]
+          ? installLinks[1].getAttribute("href") || fallbackSourceUrls[mod]
+          : fallbackSourceUrls[mod];
 
         return toToolResult({
           module: mod,
-          modulePath: mod === "otel" ? "ucp.abcubed3.dev/otel" : "ucp.abcubed3.dev",
+          modulePath: modulePaths[mod],
           command: text(document.querySelector("#install-command")),
           description: text(document.querySelector("#module-description")),
           detail: text(document.querySelector("#module-detail")),
@@ -362,13 +347,13 @@
     {
       name: "ucp_copy_install_command",
       description:
-        "Optionally switch to the ucp or otel install tab, scroll to the install section, and copy the go get install command to the clipboard when available.",
+        "Optionally switch to the ucp, otel, or connect install tab, scroll to the install section, and copy the go get install command to the clipboard when available.",
       inputSchema: {
         type: "object",
         properties: {
           module: {
             type: "string",
-            enum: ["ucp", "otel"],
+            enum: ["ucp", "otel", "connect"],
             description: "Optional module tab to activate before copying.",
           },
         },
@@ -378,7 +363,7 @@
         readOnlyHint: false,
       },
       execute: async (input = {}) => {
-        if (input.module === "ucp" || input.module === "otel") {
+        if (input.module === "ucp" || input.module === "otel" || input.module === "connect") {
           const tab = document.querySelector(`.install-tab[data-module="${input.module}"]`);
           if (tab && typeof tab.click === "function") {
             tab.click();

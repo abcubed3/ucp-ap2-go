@@ -2,6 +2,8 @@
 
 Use `ucp/transport/proxy` when your merchant backend is written in **Python, Node.js, Java, Ruby, or another non-Go language** and you want a Go edge gateway or sidecar to handle UCP and AP2 without rewriting your backend.
 
+> **Internal ConnectRPC / gRPC microservice fan-out (`ucp.abcubed3.dev/connect`):** When your edge gateway routes to split internal Go or gRPC/ConnectRPC microservices (such as separate Catalog and Checkout services) rather than legacy HTTP/MCP upstreams, pair `ucp/transport/proxy` with or use `connect/backend` from [`ucp.abcubed3.dev/connect`](../connect/README.md) (`backend.NewServer` + `backend.NewHandlers` / `backend.NewEnvelopeHandler`). Try it locally with `(cd examples && GOWORK=off go run ./ucp-connect-quickstart)`.
+
 ---
 
 ## What the gateway handles for you
