@@ -1,3 +1,5 @@
+//go:build ucpdraft
+
 package schema
 
 import (
@@ -8,6 +10,7 @@ import (
 	"math"
 )
 
+// EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // Draft UCP Food vertical service, capability, and extension identifiers.
 const (
 	FoodServiceID              = "dev.ucp.food"
@@ -18,6 +21,7 @@ const (
 	FoodMenuExtensionID        = "dev.ucp.food.menu"
 )
 
+// EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // Food-related UCP Total.Type identifiers.
 const (
 	TotalTypeFee = "fee"
@@ -32,6 +36,7 @@ const (
 	foodMenuShortKey        = "food_menu"
 )
 
+// EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 var (
 	// ErrFoodTipMismatch indicates that dev.ucp.food.tip amounts disagree with
 	// Checkout.Totals ("tip" line) or with selected preset/custom values.
@@ -84,6 +89,7 @@ func encodeFoodExtension(ext *map[string]json.RawMessage, primaryKey, shortKey s
 	return nil
 }
 
+// GetFoodTip is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // GetFoodTip decodes the dev.ucp.food.tip extension from c.Extensions.
 func GetFoodTip(c *Checkout) (*FoodTipExtension, bool, error) {
 	if c == nil {
@@ -92,6 +98,7 @@ func GetFoodTip(c *Checkout) (*FoodTipExtension, bool, error) {
 	return decodeFoodExtension[FoodTipExtension](c.Extensions, FoodTipExtensionID, foodTipShortKey)
 }
 
+// SetFoodTip is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodTip encodes tip onto c.Extensions under dev.ucp.food.tip (or removes it when nil).
 func SetFoodTip(c *Checkout, tip *FoodTipExtension) error {
 	if c == nil {
@@ -103,6 +110,7 @@ func SetFoodTip(c *Checkout, tip *FoodTipExtension) error {
 	return encodeFoodExtension(&c.Extensions, FoodTipExtensionID, foodTipShortKey, tip)
 }
 
+// GetFoodFulfillment is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // GetFoodFulfillment decodes the dev.ucp.food.fulfillment extension from c.Extensions.
 func GetFoodFulfillment(c *Checkout) (*FoodFulfillmentExtension, bool, error) {
 	if c == nil {
@@ -111,6 +119,7 @@ func GetFoodFulfillment(c *Checkout) (*FoodFulfillmentExtension, bool, error) {
 	return decodeFoodExtension[FoodFulfillmentExtension](c.Extensions, FoodFulfillmentExtensionID, foodFulfillmentShortKey)
 }
 
+// SetFoodFulfillment is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodFulfillment encodes f onto c.Extensions under dev.ucp.food.fulfillment (or removes it when nil).
 func SetFoodFulfillment(c *Checkout, f *FoodFulfillmentExtension) error {
 	if c == nil {
@@ -122,6 +131,7 @@ func SetFoodFulfillment(c *Checkout, f *FoodFulfillmentExtension) error {
 	return encodeFoodExtension(&c.Extensions, FoodFulfillmentExtensionID, foodFulfillmentShortKey, f)
 }
 
+// GetFoodCheckout is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // GetFoodCheckout decodes the dev.ucp.food.checkout extension from c.Extensions.
 func GetFoodCheckout(c *Checkout) (*FoodCheckoutExtension, bool, error) {
 	if c == nil {
@@ -130,6 +140,7 @@ func GetFoodCheckout(c *Checkout) (*FoodCheckoutExtension, bool, error) {
 	return decodeFoodExtension[FoodCheckoutExtension](c.Extensions, FoodCheckoutExtensionID, foodCheckoutShortKey)
 }
 
+// SetFoodCheckout is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodCheckout encodes fc onto c.Extensions under dev.ucp.food.checkout (or removes it when nil).
 func SetFoodCheckout(c *Checkout, fc *FoodCheckoutExtension) error {
 	if c == nil {
@@ -141,6 +152,7 @@ func SetFoodCheckout(c *Checkout, fc *FoodCheckoutExtension) error {
 	return encodeFoodExtension(&c.Extensions, FoodCheckoutExtensionID, foodCheckoutShortKey, fc)
 }
 
+// GetFoodMenuItem is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // GetFoodMenuItem decodes dietary, allergen, and modifier metadata from item.Extensions.
 func GetFoodMenuItem(item *CatalogItem) (*FoodMenuItemMetadata, bool, error) {
 	if item == nil {
@@ -156,6 +168,7 @@ func GetFoodMenuItem(item *CatalogItem) (*FoodMenuItemMetadata, bool, error) {
 	return foodExt.MenuItem, true, nil
 }
 
+// SetFoodMenuItem is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodMenuItem attaches dietary, allergen, and modifier metadata onto item.Extensions.
 func SetFoodMenuItem(item *CatalogItem, meta *FoodMenuItemMetadata) error {
 	if item == nil {
@@ -167,6 +180,7 @@ func SetFoodMenuItem(item *CatalogItem, meta *FoodMenuItemMetadata) error {
 	return encodeFoodExtension(&item.Extensions, FoodMenuExtensionID, foodMenuShortKey, meta)
 }
 
+// GetFoodLineItemCustomization is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // GetFoodLineItemCustomization decodes food item customizations and modifiers from li.Extensions.
 func GetFoodLineItemCustomization(li *LineItem) (*FoodLineItemCustomization, bool, error) {
 	if li == nil {
@@ -175,6 +189,7 @@ func GetFoodLineItemCustomization(li *LineItem) (*FoodLineItemCustomization, boo
 	return decodeFoodExtension[FoodLineItemCustomization](li.Extensions, FoodCheckoutExtensionID, foodCheckoutShortKey)
 }
 
+// SetFoodLineItemCustomization is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodLineItemCustomization attaches food item customizations and modifiers onto li.Extensions.
 func SetFoodLineItemCustomization(li *LineItem, cust *FoodLineItemCustomization) error {
 	if li == nil {
@@ -186,36 +201,43 @@ func SetFoodLineItemCustomization(li *LineItem, cust *FoodLineItemCustomization)
 	return encodeFoodExtension(&li.Extensions, FoodCheckoutExtensionID, foodCheckoutShortKey, cust)
 }
 
+// FoodTipExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodTipExtension returns the typed dev.ucp.food.tip extension block if present.
 func (c *Checkout) FoodTipExtension() (*FoodTipExtension, bool, error) {
 	return GetFoodTip(c)
 }
 
+// SetFoodTipExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodTipExtension attaches a typed dev.ucp.food.tip extension block.
 func (c *Checkout) SetFoodTipExtension(tip *FoodTipExtension) error {
 	return SetFoodTip(c, tip)
 }
 
+// FoodFulfillmentExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodFulfillmentExtension returns the typed dev.ucp.food.fulfillment extension block if present.
 func (c *Checkout) FoodFulfillmentExtension() (*FoodFulfillmentExtension, bool, error) {
 	return GetFoodFulfillment(c)
 }
 
+// SetFoodFulfillmentExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodFulfillmentExtension attaches a typed dev.ucp.food.fulfillment extension block.
 func (c *Checkout) SetFoodFulfillmentExtension(f *FoodFulfillmentExtension) error {
 	return SetFoodFulfillment(c, f)
 }
 
+// FoodCheckoutExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodCheckoutExtension returns the typed dev.ucp.food.checkout extension block if present.
 func (c *Checkout) FoodCheckoutExtension() (*FoodCheckoutExtension, bool, error) {
 	return GetFoodCheckout(c)
 }
 
+// SetFoodCheckoutExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodCheckoutExtension attaches a typed dev.ucp.food.checkout extension block.
 func (c *Checkout) SetFoodCheckoutExtension(fc *FoodCheckoutExtension) error {
 	return SetFoodCheckout(c, fc)
 }
 
+// FoodTipExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodTipExtension returns the typed dev.ucp.food.tip extension block if present.
 func (r *CreateCheckoutRequest) FoodTipExtension() (*FoodTipExtension, bool, error) {
 	if r == nil {
@@ -224,6 +246,7 @@ func (r *CreateCheckoutRequest) FoodTipExtension() (*FoodTipExtension, bool, err
 	return decodeFoodExtension[FoodTipExtension](r.Extensions, FoodTipExtensionID, foodTipShortKey)
 }
 
+// SetFoodTipExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodTipExtension attaches a typed dev.ucp.food.tip extension block.
 func (r *CreateCheckoutRequest) SetFoodTipExtension(tip *FoodTipExtension) error {
 	if r == nil {
@@ -235,6 +258,7 @@ func (r *CreateCheckoutRequest) SetFoodTipExtension(tip *FoodTipExtension) error
 	return encodeFoodExtension(&r.Extensions, FoodTipExtensionID, foodTipShortKey, tip)
 }
 
+// FoodFulfillmentExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodFulfillmentExtension returns the typed dev.ucp.food.fulfillment extension block if present.
 func (r *CreateCheckoutRequest) FoodFulfillmentExtension() (*FoodFulfillmentExtension, bool, error) {
 	if r == nil {
@@ -243,6 +267,7 @@ func (r *CreateCheckoutRequest) FoodFulfillmentExtension() (*FoodFulfillmentExte
 	return decodeFoodExtension[FoodFulfillmentExtension](r.Extensions, FoodFulfillmentExtensionID, foodFulfillmentShortKey)
 }
 
+// SetFoodFulfillmentExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodFulfillmentExtension attaches a typed dev.ucp.food.fulfillment extension block.
 func (r *CreateCheckoutRequest) SetFoodFulfillmentExtension(f *FoodFulfillmentExtension) error {
 	if r == nil {
@@ -254,6 +279,7 @@ func (r *CreateCheckoutRequest) SetFoodFulfillmentExtension(f *FoodFulfillmentEx
 	return encodeFoodExtension(&r.Extensions, FoodFulfillmentExtensionID, foodFulfillmentShortKey, f)
 }
 
+// FoodCheckoutExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodCheckoutExtension returns the typed dev.ucp.food.checkout extension block if present.
 func (r *CreateCheckoutRequest) FoodCheckoutExtension() (*FoodCheckoutExtension, bool, error) {
 	if r == nil {
@@ -262,6 +288,7 @@ func (r *CreateCheckoutRequest) FoodCheckoutExtension() (*FoodCheckoutExtension,
 	return decodeFoodExtension[FoodCheckoutExtension](r.Extensions, FoodCheckoutExtensionID, foodCheckoutShortKey)
 }
 
+// SetFoodCheckoutExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodCheckoutExtension attaches a typed dev.ucp.food.checkout extension block.
 func (r *CreateCheckoutRequest) SetFoodCheckoutExtension(fc *FoodCheckoutExtension) error {
 	if r == nil {
@@ -273,6 +300,7 @@ func (r *CreateCheckoutRequest) SetFoodCheckoutExtension(fc *FoodCheckoutExtensi
 	return encodeFoodExtension(&r.Extensions, FoodCheckoutExtensionID, foodCheckoutShortKey, fc)
 }
 
+// FoodTipExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodTipExtension returns the typed dev.ucp.food.tip extension block if present.
 func (r *UpdateCheckoutRequest) FoodTipExtension() (*FoodTipExtension, bool, error) {
 	if r == nil {
@@ -281,6 +309,7 @@ func (r *UpdateCheckoutRequest) FoodTipExtension() (*FoodTipExtension, bool, err
 	return decodeFoodExtension[FoodTipExtension](r.Extensions, FoodTipExtensionID, foodTipShortKey)
 }
 
+// SetFoodTipExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodTipExtension attaches a typed dev.ucp.food.tip extension block.
 func (r *UpdateCheckoutRequest) SetFoodTipExtension(tip *FoodTipExtension) error {
 	if r == nil {
@@ -292,6 +321,7 @@ func (r *UpdateCheckoutRequest) SetFoodTipExtension(tip *FoodTipExtension) error
 	return encodeFoodExtension(&r.Extensions, FoodTipExtensionID, foodTipShortKey, tip)
 }
 
+// FoodFulfillmentExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodFulfillmentExtension returns the typed dev.ucp.food.fulfillment extension block if present.
 func (r *UpdateCheckoutRequest) FoodFulfillmentExtension() (*FoodFulfillmentExtension, bool, error) {
 	if r == nil {
@@ -300,6 +330,7 @@ func (r *UpdateCheckoutRequest) FoodFulfillmentExtension() (*FoodFulfillmentExte
 	return decodeFoodExtension[FoodFulfillmentExtension](r.Extensions, FoodFulfillmentExtensionID, foodFulfillmentShortKey)
 }
 
+// SetFoodFulfillmentExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodFulfillmentExtension attaches a typed dev.ucp.food.fulfillment extension block.
 func (r *UpdateCheckoutRequest) SetFoodFulfillmentExtension(f *FoodFulfillmentExtension) error {
 	if r == nil {
@@ -311,6 +342,7 @@ func (r *UpdateCheckoutRequest) SetFoodFulfillmentExtension(f *FoodFulfillmentEx
 	return encodeFoodExtension(&r.Extensions, FoodFulfillmentExtensionID, foodFulfillmentShortKey, f)
 }
 
+// FoodCheckoutExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodCheckoutExtension returns the typed dev.ucp.food.checkout extension block if present.
 func (r *UpdateCheckoutRequest) FoodCheckoutExtension() (*FoodCheckoutExtension, bool, error) {
 	if r == nil {
@@ -319,6 +351,7 @@ func (r *UpdateCheckoutRequest) FoodCheckoutExtension() (*FoodCheckoutExtension,
 	return decodeFoodExtension[FoodCheckoutExtension](r.Extensions, FoodCheckoutExtensionID, foodCheckoutShortKey)
 }
 
+// SetFoodCheckoutExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodCheckoutExtension attaches a typed dev.ucp.food.checkout extension block.
 func (r *UpdateCheckoutRequest) SetFoodCheckoutExtension(fc *FoodCheckoutExtension) error {
 	if r == nil {
@@ -330,6 +363,7 @@ func (r *UpdateCheckoutRequest) SetFoodCheckoutExtension(fc *FoodCheckoutExtensi
 	return encodeFoodExtension(&r.Extensions, FoodCheckoutExtensionID, foodCheckoutShortKey, fc)
 }
 
+// FoodTipExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodTipExtension returns the typed dev.ucp.food.tip extension block if present on Order.
 func (o *Order) FoodTipExtension() (*FoodTipExtension, bool, error) {
 	if o == nil {
@@ -338,6 +372,7 @@ func (o *Order) FoodTipExtension() (*FoodTipExtension, bool, error) {
 	return decodeFoodExtension[FoodTipExtension](o.Extensions, FoodTipExtensionID, foodTipShortKey)
 }
 
+// SetFoodTipExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodTipExtension attaches a typed dev.ucp.food.tip extension block onto Order.
 func (o *Order) SetFoodTipExtension(tip *FoodTipExtension) error {
 	if o == nil {
@@ -349,6 +384,7 @@ func (o *Order) SetFoodTipExtension(tip *FoodTipExtension) error {
 	return encodeFoodExtension(&o.Extensions, FoodTipExtensionID, foodTipShortKey, tip)
 }
 
+// FoodFulfillmentExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodFulfillmentExtension returns the typed dev.ucp.food.fulfillment extension block if present on Order.
 func (o *Order) FoodFulfillmentExtension() (*FoodFulfillmentExtension, bool, error) {
 	if o == nil {
@@ -357,6 +393,7 @@ func (o *Order) FoodFulfillmentExtension() (*FoodFulfillmentExtension, bool, err
 	return decodeFoodExtension[FoodFulfillmentExtension](o.Extensions, FoodFulfillmentExtensionID, foodFulfillmentShortKey)
 }
 
+// SetFoodFulfillmentExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodFulfillmentExtension attaches a typed dev.ucp.food.fulfillment extension block onto Order.
 func (o *Order) SetFoodFulfillmentExtension(f *FoodFulfillmentExtension) error {
 	if o == nil {
@@ -368,6 +405,7 @@ func (o *Order) SetFoodFulfillmentExtension(f *FoodFulfillmentExtension) error {
 	return encodeFoodExtension(&o.Extensions, FoodFulfillmentExtensionID, foodFulfillmentShortKey, f)
 }
 
+// FoodCheckoutExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodCheckoutExtension returns the typed dev.ucp.food.checkout extension block if present on Order.
 func (o *Order) FoodCheckoutExtension() (*FoodCheckoutExtension, bool, error) {
 	if o == nil {
@@ -376,6 +414,7 @@ func (o *Order) FoodCheckoutExtension() (*FoodCheckoutExtension, bool, error) {
 	return decodeFoodExtension[FoodCheckoutExtension](o.Extensions, FoodCheckoutExtensionID, foodCheckoutShortKey)
 }
 
+// SetFoodCheckoutExtension is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodCheckoutExtension attaches a typed dev.ucp.food.checkout extension block onto Order.
 func (o *Order) SetFoodCheckoutExtension(fc *FoodCheckoutExtension) error {
 	if o == nil {
@@ -387,26 +426,31 @@ func (o *Order) SetFoodCheckoutExtension(fc *FoodCheckoutExtension) error {
 	return encodeFoodExtension(&o.Extensions, FoodCheckoutExtensionID, foodCheckoutShortKey, fc)
 }
 
+// FoodMenuItem is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodMenuItem returns dietary, allergen, and modifier metadata from CatalogItem.
 func (c *CatalogItem) FoodMenuItem() (*FoodMenuItemMetadata, bool, error) {
 	return GetFoodMenuItem(c)
 }
 
+// SetFoodMenuItem is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodMenuItem attaches dietary, allergen, and modifier metadata onto CatalogItem.
 func (c *CatalogItem) SetFoodMenuItem(meta *FoodMenuItemMetadata) error {
 	return SetFoodMenuItem(c, meta)
 }
 
+// FoodCustomization is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // FoodCustomization returns food item customizations from LineItem.
 func (li *LineItem) FoodCustomization() (*FoodLineItemCustomization, bool, error) {
 	return GetFoodLineItemCustomization(li)
 }
 
+// SetFoodCustomization is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // SetFoodCustomization attaches food item customizations onto LineItem.
 func (li *LineItem) SetFoodCustomization(cust *FoodLineItemCustomization) error {
 	return SetFoodLineItemCustomization(li, cust)
 }
 
+// CalculateFoodTipBps is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // CalculateFoodTipBps computes a minor-unit tip amount from a minor-unit
 // baseAmount and integer basis points (0..10000, where 1500 = 15.00%) using
 // exact integer half-up rounding without floating-point arithmetic.
@@ -426,6 +470,7 @@ func CalculateFoodTipBps(baseAmount, percentageBps int64) (int64, error) {
 	return (baseAmount*percentageBps + 5000) / 10000, nil
 }
 
+// ResolveFoodTipAmount is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ResolveFoodTipAmount validates tip and returns its canonical minor-unit tip
 // amount, enforcing consistency across mode, selected_preset_id, presets,
 // amount, custom_amount, and min_amount/max_amount bounds.
@@ -545,6 +590,7 @@ func findFoodTipPreset(presets []FoodTipPreset, id string) (FoodTipPreset, bool)
 	return FoodTipPreset{}, false
 }
 
+// ValidateFoodTipTotals is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ValidateFoodTipTotals verifies that checkout totals ("tip" line) stay
 // consistent with the dev.ucp.food.tip minor-unit amount and currency.
 func ValidateFoodTipTotals(totals []Total, currency string, tip *FoodTipExtension) error {
@@ -606,6 +652,7 @@ func ValidateFoodTipTotals(totals []Total, currency string, tip *FoodTipExtensio
 	return nil
 }
 
+// ValidateFoodCheckoutTotals is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ValidateFoodCheckoutTotals verifies that c.Totals ("tip" line) stays
 // consistent with any dev.ucp.food.tip extension attached to c.
 func ValidateFoodCheckoutTotals(c *Checkout) error {
@@ -622,6 +669,7 @@ func ValidateFoodCheckoutTotals(c *Checkout) error {
 	return ValidateFoodTipTotals(c.Totals, c.Currency, tip)
 }
 
+// ValidateFoodCheckoutRaw is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ValidateFoodCheckoutRaw validates tip total consistency directly on raw
 // checkout JSON bytes without modifying untouched fields. It is a fast no-op
 // for non-food checkouts that carry neither a food tip extension nor a tip total.
@@ -644,6 +692,7 @@ func ValidateFoodCheckoutRaw(raw []byte) error {
 	return ValidateFoodCheckoutEnvelope(env)
 }
 
+// ValidateFoodCheckoutEnvelope is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ValidateFoodCheckoutEnvelope validates tip total consistency on an already
 // parsed top-level checkout envelope without re-parsing raw JSON bytes or
 // scanning the entire body.

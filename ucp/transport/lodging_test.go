@@ -1,3 +1,5 @@
+//go:build ucpdraft
+
 package transport_test
 
 import (

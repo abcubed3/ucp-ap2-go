@@ -134,7 +134,7 @@ func buildBenchCheckoutPayload(nItems int) []byte {
 		"messages": []map[string]any{
 			{"type": "info", "code": "note", "message": "Order prepared by chef@merchant.example"},
 		},
-		schema.FoodTipExtensionID: map[string]any{
+		"dev.ucp.food.tip": map[string]any{
 			"mode":          "custom",
 			"custom_amount": tip,
 			"currency":      "USD",

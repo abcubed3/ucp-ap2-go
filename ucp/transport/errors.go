@@ -252,12 +252,7 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, payment.ErrInvalidCredential),
 		errors.Is(err, payment.ErrInvalidAuthAction),
 		errors.Is(err, payment.ErrUnsupportedHandler),
-		errors.Is(err, schema.ErrInvalidStayDates),
-		errors.Is(err, schema.ErrInvalidOccupancy),
-		errors.Is(err, schema.ErrInvalidRefundability),
-		errors.Is(err, schema.ErrInvalidCancellationPenalty),
-		errors.Is(err, schema.ErrInvalidPolicyURL),
-		errors.Is(err, schema.ErrInvalidLodgingAmount):
+		isDraftBadRequestError(err):
 		return http.StatusBadRequest
 	case errors.Is(err, ErrUnprocessable),
 		errors.Is(err, negotiate.ErrVersionMismatch),
@@ -268,8 +263,7 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, verify.ErrInstrumentDisallowed),
 		errors.Is(err, verify.ErrHumanApprovalRequired),
 		errors.Is(err, payment.ErrInvalidSplitAllocation),
-		errors.Is(err, schema.ErrFoodTipMismatch),
-		errors.Is(err, schema.ErrFoodTipInvalid):
+		isDraftUnprocessableError(err):
 		return http.StatusUnprocessableEntity
 	default:
 		return http.StatusInternalServerError

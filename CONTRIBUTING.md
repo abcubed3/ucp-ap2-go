@@ -38,14 +38,16 @@ The repository root contains a `go.work` workspace (and no root `go.mod`) spanni
 Because there is no root `go.mod`, run workspace commands with explicit module package paths from the repository root (or inside each module directory):
 
 ```sh
-# Run race-enabled tests across the whole workspace
+# Run race-enabled tests across the whole workspace (default and opt-in draft verticals)
 go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...
+go test -race -tags ucpdraft ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./examples/... ./tools/...
 
 # Run linters and vulnerability scans per module
 ROOT="$PWD"
 for mod in ./ap2 ./ucp ./otel/ap2 ./otel/ucp ./connect ./examples ./tools; do
   (cd "$ROOT/$mod" && golangci-lint run -c "$ROOT/.golangci.yml" ./... && govulncheck ./...)
 done
+(cd "$ROOT/ucp" && golangci-lint run -c "$ROOT/.golangci.yml" --build-tags=ucpdraft ./...)
 ```
 
 Keep [.golangci.yml](.golangci.yml) clean (`errorlint`, `gocritic`, `revive`, `gosec`).
@@ -64,6 +66,14 @@ Whenever you edit `ucp/internal/cmd/ucpgen` or a schema snapshot, regenerate and
 ```
 
 Do not hand-edit `*_gen.go` files; update `ucpgen` or the schema snapshots and re-run `go generate` instead.
+
+### Draft Verticals (`-tags ucpdraft`) Policy
+
+Unfinalized Food and Lodging draft vertical APIs (`ucp/spec/draft/`, pinned to `draft-verticals-2026-11`) are gated behind `//go:build ucpdraft` across `ucp/schema`, `ucp/transport`, `ucp/negotiate`, and `ucp/ap2bridge` (`ucpgen` automatically emits `//go:build ucpdraft` and `EXPERIMENTAL` GoDoc notices on `food_gen.go` and `lodging_gen.go`).
+
+- Keep default builds (`go build ./...`, `go test ./...`) free of draft vertical symbols and provide `//go:build !ucpdraft` no-op stubs for any internal hooks called from core code paths.
+- Prefix GoDoc comments on all exported draft vertical symbols with an `EXPERIMENTAL` notice referencing `draft-verticals-2026-11` and noting that signatures may change without a major version bump.
+- Run tests and `golangci-lint` both without build tags and with `-tags ucpdraft` (`--build-tags=ucpdraft`) before opening a PR.
 
 ---
 

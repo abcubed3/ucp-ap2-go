@@ -291,16 +291,7 @@ type profileBuildConfig struct {
 	commonA2AEndpoint     string
 	commonConnectEndpoint string
 	commonGRPCEndpoint    string
-	foodRESTEndpoint      string
-	foodMCPEndpoint       string
-	foodA2AEndpoint       string
-	foodCapabilities      []string
-	foodVersion           string
-	lodgingRESTEndpoint   string
-	lodgingMCPEndpoint    string
-	lodgingA2AEndpoint    string
-	lodgingEnabled        bool
-	lodgingCancellation   bool
+	draftProfileBuildConfig
 	orderWebhookURL       string
 	allowInsecureLoopback bool
 }
@@ -621,102 +612,6 @@ func WithProfileCommonGRPCEndpoint(endpoint string) ProfileOption {
 	}
 }
 
-// WithProfileFoodRESTEndpoint declares the REST transport endpoint for the
-// dev.ucp.food draft service on the built profile. When omitted and dev.ucp.food
-// capabilities are declared, it defaults to [WithProfileRESTEndpoint].
-func WithProfileFoodRESTEndpoint(endpoint string) ProfileOption {
-	return func(c *profileBuildConfig) {
-		c.foodRESTEndpoint = strings.TrimSpace(endpoint)
-	}
-}
-
-// WithProfileFoodMCPEndpoint declares the MCP transport endpoint for the
-// dev.ucp.food draft service on the built profile. When omitted and dev.ucp.food
-// capabilities are declared, it defaults to [WithProfileMCPEndpoint].
-func WithProfileFoodMCPEndpoint(endpoint string) ProfileOption {
-	return func(c *profileBuildConfig) {
-		c.foodMCPEndpoint = strings.TrimSpace(endpoint)
-	}
-}
-
-// WithProfileFoodA2AEndpoint declares the A2A transport endpoint for the
-// dev.ucp.food draft service on the built profile. When omitted and dev.ucp.food
-// capabilities are declared, it defaults to [WithProfileA2AEndpoint].
-func WithProfileFoodA2AEndpoint(endpoint string) ProfileOption {
-	return func(c *profileBuildConfig) {
-		c.foodA2AEndpoint = strings.TrimSpace(endpoint)
-	}
-}
-
-// WithProfileFoodCapabilities opts in to advertising draft dev.ucp.food.*
-// capabilities (such as [schema.CapabilityFoodCheckoutID],
-// [schema.FoodFulfillmentExtensionID], and [schema.FoodTipExtensionID]) and
-// registers the dev.ucp.food service bindings on the built profile.
-// When called with no arguments, it registers checkout, fulfillment, and tip.
-func WithProfileFoodCapabilities(caps ...string) ProfileOption {
-	return func(c *profileBuildConfig) {
-		if len(caps) == 0 {
-			c.foodCapabilities = append(c.foodCapabilities,
-				schema.CapabilityFoodCheckoutID,
-				schema.FoodFulfillmentExtensionID,
-				schema.FoodTipExtensionID,
-			)
-			return
-		}
-		for _, capID := range caps {
-			if trimmed := strings.TrimSpace(capID); trimmed != "" {
-				c.foodCapabilities = append(c.foodCapabilities, trimmed)
-			}
-		}
-	}
-}
-
-// WithProfileFoodVersion overrides the version label advertised on draft
-// dev.ucp.food service bindings and capabilities (defaults to "draft").
-func WithProfileFoodVersion(version string) ProfileOption {
-	return func(c *profileBuildConfig) {
-		c.foodVersion = strings.TrimSpace(version)
-	}
-}
-
-// WithProfileLodgingCapabilities advertises UCP Draft lodging vertical
-// capabilities (dev.ucp.lodging, dev.ucp.lodging.booking, and optionally
-// dev.ucp.lodging.policy.cancellation) and registers [DefaultLodgingService]
-// bindings on the built profile.
-func WithProfileLodgingCapabilities(includeCancellationPolicy bool) ProfileOption {
-	return func(c *profileBuildConfig) {
-		c.lodgingEnabled = true
-		c.lodgingCancellation = includeCancellationPolicy
-	}
-}
-
-// WithProfileLodgingRESTEndpoint declares the REST transport endpoint for the
-// dev.ucp.lodging service on the built profile. When omitted, lodging
-// capabilities default to the endpoint configured by [WithProfileRESTEndpoint].
-func WithProfileLodgingRESTEndpoint(endpoint string) ProfileOption {
-	return func(c *profileBuildConfig) {
-		c.lodgingRESTEndpoint = strings.TrimSpace(endpoint)
-	}
-}
-
-// WithProfileLodgingMCPEndpoint declares the MCP transport endpoint for the
-// dev.ucp.lodging service on the built profile. When omitted, lodging
-// capabilities default to the endpoint configured by [WithProfileMCPEndpoint].
-func WithProfileLodgingMCPEndpoint(endpoint string) ProfileOption {
-	return func(c *profileBuildConfig) {
-		c.lodgingMCPEndpoint = strings.TrimSpace(endpoint)
-	}
-}
-
-// WithProfileLodgingA2AEndpoint declares the A2A transport endpoint for the
-// dev.ucp.lodging service on the built profile. When omitted, lodging
-// capabilities default to the endpoint configured by [WithProfileA2AEndpoint].
-func WithProfileLodgingA2AEndpoint(endpoint string) ProfileOption {
-	return func(c *profileBuildConfig) {
-		c.lodgingA2AEndpoint = strings.TrimSpace(endpoint)
-	}
-}
-
 // WithOrderWebhookURL configures config.webhook_url on the advertised
 // dev.ucp.shopping.order capability entry (commonly used for platform/agent
 // profiles that receive signed order lifecycle webhooks).
@@ -920,12 +815,7 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 		}
 		caps[schema.CapabilityOrderID] = []discovery.CapabilityEntry{entry}
 	}
-	if cfg.lodgingEnabled {
-		lodgingCaps := negotiate.LodgingCapabilities(ver, cfg.lodgingCancellation)
-		for _, name := range slices.Sorted(maps.Keys(lodgingCaps)) {
-			caps[name] = append(caps[name], lodgingCaps[name]...)
-		}
-	}
+	applyDraftProfileLodgingCaps(&cfg, ver, caps)
 	for _, name := range slices.Sorted(maps.Keys(cfg.extensions)) {
 		for _, ext := range cfg.extensions[name] {
 			cp := ext
@@ -940,62 +830,8 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 	}
 	ensureAP2VPFormatsConfig(caps[schema.AP2MandateExtensionID])
 
-	foodVer := cmp.Or(cfg.foodVersion, detectFoodCapabilityVersion(caps), "draft")
-	for _, capID := range cfg.foodCapabilities {
-		if len(caps[capID]) > 0 {
-			continue
-		}
-		entry := buildFoodCapabilityEntry(capID, foodVer)
-		caps[capID] = []discovery.CapabilityEntry{entry}
-	}
-
-	if hasFoodServiceCapability(caps) || cfg.foodRESTEndpoint != "" || cfg.foodMCPEndpoint != "" || cfg.foodA2AEndpoint != "" {
-		var foodBindings []discovery.ServiceBinding
-		foodREST := cmp.Or(cfg.foodRESTEndpoint, cfg.restEndpoint)
-		if foodREST != "" {
-			u, err := discovery.ValidateEndpointURLWithOptions(foodREST, urlOpts)
-			if err != nil {
-				return nil, fmt.Errorf("transport: invalid food REST endpoint %q: %w", foodREST, err)
-			}
-			foodBindings = append(foodBindings, discovery.ServiceBinding{
-				Version:   foodVer,
-				Spec:      "https://ucp.dev/" + foodVer + "/specification/food",
-				Transport: string(TransportREST),
-				Schema:    "https://ucp.dev/" + foodVer + "/services/food/rest.openapi.json",
-				Endpoint:  u.String(),
-			})
-		}
-		foodMCP := cmp.Or(cfg.foodMCPEndpoint, cfg.mcpEndpoint)
-		if foodMCP != "" {
-			u, err := discovery.ValidateEndpointURLWithOptions(foodMCP, urlOpts)
-			if err != nil {
-				return nil, fmt.Errorf("transport: invalid food MCP endpoint %q: %w", foodMCP, err)
-			}
-			foodBindings = append(foodBindings, discovery.ServiceBinding{
-				Version:   foodVer,
-				Spec:      "https://ucp.dev/" + foodVer + "/specification/food",
-				Transport: string(TransportMCP),
-				Schema:    "https://ucp.dev/" + foodVer + "/services/food/mcp.openrpc.json",
-				Endpoint:  u.String(),
-			})
-		}
-		foodA2A := cmp.Or(cfg.foodA2AEndpoint, cfg.a2aEndpoint)
-		if foodA2A != "" {
-			u, err := discovery.ValidateEndpointURLWithOptions(foodA2A, urlOpts)
-			if err != nil {
-				return nil, fmt.Errorf("transport: invalid food A2A endpoint %q: %w", foodA2A, err)
-			}
-			foodBindings = append(foodBindings, discovery.ServiceBinding{
-				Version:   foodVer,
-				Spec:      "https://ucp.dev/" + foodVer + "/specification/food",
-				Transport: string(TransportA2A),
-				Schema:    "https://ucp.dev/" + foodVer + "/services/food/a2a.agent.json",
-				Endpoint:  u.String(),
-			})
-		}
-		if len(foodBindings) > 0 {
-			services[DefaultFoodService] = foodBindings
-		}
+	if err := applyDraftProfileFood(&cfg, urlOpts, caps, services); err != nil {
+		return nil, err
 	}
 
 	if hasCommonServiceCapability(caps) || cfg.commonRESTEndpoint != "" || cfg.commonMCPEndpoint != "" || cfg.commonA2AEndpoint != "" || cfg.commonConnectEndpoint != "" || cfg.commonGRPCEndpoint != "" {
@@ -1075,53 +911,8 @@ func BuildMerchantProfile(baseURL, specVersion string, h Handlers, opts ...Profi
 		}
 	}
 
-	if hasLodgingServiceCapability(caps) || cfg.lodgingRESTEndpoint != "" || cfg.lodgingMCPEndpoint != "" || cfg.lodgingA2AEndpoint != "" {
-		var lodgingBindings []discovery.ServiceBinding
-		lodgingREST := cmp.Or(cfg.lodgingRESTEndpoint, cfg.restEndpoint)
-		if lodgingREST != "" {
-			u, err := discovery.ValidateEndpointURLWithOptions(lodgingREST, urlOpts)
-			if err != nil {
-				return nil, fmt.Errorf("transport: invalid lodging REST endpoint %q: %w", lodgingREST, err)
-			}
-			lodgingBindings = append(lodgingBindings, discovery.ServiceBinding{
-				Version:   ver,
-				Spec:      "https://ucp.dev/draft/specification/lodging",
-				Transport: string(TransportREST),
-				Schema:    "https://ucp.dev/draft/schemas/lodging.schema.json",
-				Endpoint:  u.String(),
-			})
-		}
-		lodgingMCP := cmp.Or(cfg.lodgingMCPEndpoint, cfg.mcpEndpoint)
-		if lodgingMCP != "" {
-			u, err := discovery.ValidateEndpointURLWithOptions(lodgingMCP, urlOpts)
-			if err != nil {
-				return nil, fmt.Errorf("transport: invalid lodging MCP endpoint %q: %w", lodgingMCP, err)
-			}
-			lodgingBindings = append(lodgingBindings, discovery.ServiceBinding{
-				Version:   ver,
-				Spec:      "https://ucp.dev/draft/specification/lodging",
-				Transport: string(TransportMCP),
-				Schema:    "https://ucp.dev/draft/schemas/lodging.schema.json",
-				Endpoint:  u.String(),
-			})
-		}
-		lodgingA2A := cmp.Or(cfg.lodgingA2AEndpoint, cfg.a2aEndpoint)
-		if lodgingA2A != "" {
-			u, err := discovery.ValidateEndpointURLWithOptions(lodgingA2A, urlOpts)
-			if err != nil {
-				return nil, fmt.Errorf("transport: invalid lodging A2A endpoint %q: %w", lodgingA2A, err)
-			}
-			lodgingBindings = append(lodgingBindings, discovery.ServiceBinding{
-				Version:   ver,
-				Spec:      "https://ucp.dev/draft/specification/lodging",
-				Transport: string(TransportA2A),
-				Schema:    "https://ucp.dev/draft/schemas/lodging.schema.json",
-				Endpoint:  u.String(),
-			})
-		}
-		if len(lodgingBindings) > 0 {
-			services[DefaultLodgingService] = lodgingBindings
-		}
+	if err := applyDraftProfileLodging(&cfg, ver, urlOpts, caps, services); err != nil {
+		return nil, err
 	}
 
 	paymentHandlers := make(map[string][]discovery.PaymentHandlerEntry, len(cfg.paymentHandlers))
@@ -1182,32 +973,6 @@ func hasCommonServiceCapability(caps map[string][]discovery.CapabilityEntry) boo
 	return false
 }
 
-func hasFoodServiceCapability(caps map[string][]discovery.CapabilityEntry) bool {
-	for name, entries := range caps {
-		if len(entries) == 0 {
-			continue
-		}
-		if name == DefaultFoodService || strings.HasPrefix(name, DefaultFoodService+".") {
-			return true
-		}
-	}
-	return false
-}
-
-func detectFoodCapabilityVersion(caps map[string][]discovery.CapabilityEntry) string {
-	for _, name := range slices.Sorted(maps.Keys(caps)) {
-		if name != DefaultFoodService && !strings.HasPrefix(name, DefaultFoodService+".") {
-			continue
-		}
-		for _, entry := range caps[name] {
-			if strings.TrimSpace(entry.Version) != "" {
-				return strings.TrimSpace(entry.Version)
-			}
-		}
-	}
-	return ""
-}
-
 func ensureAP2VPFormatsConfig(entries []discovery.CapabilityEntry) {
 	if len(entries) == 0 {
 		return
@@ -1235,49 +1000,6 @@ func ensureAP2VPFormatsConfig(entries []discovery.CapabilityEntry) {
 			}
 		}
 	}
-}
-
-func buildFoodCapabilityEntry(capID, version string) discovery.CapabilityEntry {
-	switch capID {
-	case schema.CapabilityFoodCheckoutID:
-		return discovery.CapabilityEntry{
-			Version: version,
-			Spec:    "https://ucp.dev/" + version + "/specification/food/checkout",
-			Schema:  "https://ucp.dev/" + version + "/schemas/food.checkout.schema.json",
-		}
-	case schema.FoodFulfillmentExtensionID:
-		return discovery.CapabilityEntry{
-			Version: version,
-			Spec:    "https://ucp.dev/" + version + "/specification/food/fulfillment",
-			Schema:  "https://ucp.dev/" + version + "/schemas/food.fulfillment.schema.json",
-			Extends: []string{schema.CapabilityFoodCheckoutID},
-		}
-	case schema.FoodTipExtensionID:
-		return discovery.CapabilityEntry{
-			Version: version,
-			Spec:    "https://ucp.dev/" + version + "/specification/food/tip",
-			Schema:  "https://ucp.dev/" + version + "/schemas/food.tip.schema.json",
-			Extends: []string{schema.CapabilityFoodCheckoutID},
-		}
-	default:
-		return discovery.CapabilityEntry{
-			Version: version,
-			Spec:    "https://ucp.dev/" + version + "/specification/food",
-			Schema:  "https://ucp.dev/" + version + "/schemas/food.schema.json",
-		}
-	}
-}
-
-func hasLodgingServiceCapability(caps map[string][]discovery.CapabilityEntry) bool {
-	for name, entries := range caps {
-		if len(entries) == 0 {
-			continue
-		}
-		if name == DefaultLodgingService || strings.HasPrefix(name, DefaultLodgingService+".") {
-			return true
-		}
-	}
-	return false
 }
 
 type idempotencyContextKey struct{}

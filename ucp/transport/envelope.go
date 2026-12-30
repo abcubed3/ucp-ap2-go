@@ -949,7 +949,7 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		}
 	}
 
-	if err := schema.ValidateFoodCheckoutEnvelope(env); err != nil {
+	if err := validateFoodCheckoutEnvelope(env); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidResponse, err)
 	}
 

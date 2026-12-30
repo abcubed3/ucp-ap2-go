@@ -1,3 +1,5 @@
+//go:build ucpdraft
+
 package ap2bridge
 
 import (
@@ -8,6 +10,7 @@ import (
 	"ucp.abcubed3.dev/schema"
 )
 
+// ExtractCheckoutDisclosuresRaw is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ExtractCheckoutDisclosuresRaw parses rawCheckout and extracts all active
 // pre-checkout disclosures (including dev.ucp.lodging.policy.cancellation
 // entries targeted via applies_to) so callers can surface itemized refund
@@ -23,6 +26,7 @@ func ExtractCheckoutDisclosuresRaw(rawCheckout []byte) ([]schema.CheckoutDisclos
 	return schema.ExtractDisclosures(&chk)
 }
 
+// PreserveLodgingExtensionsOnOrder is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // PreserveLodgingExtensionsOnOrder copies validated dev.ucp.lodging.booking and
 // dev.ucp.lodging.policy.cancellation extensions from checkout onto order when
 // not already present on order, preserving disclosure terms on confirmation
@@ -64,6 +68,7 @@ func PreserveLodgingExtensionsOnOrder(checkout *schema.Checkout, order *schema.O
 	return nil
 }
 
+// PreserveLodgingExtensionsOnOrderRaw is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // PreserveLodgingExtensionsOnOrderRaw splices top-level dev.ucp.lodging.booking
 // and dev.ucp.lodging.policy.cancellation extension payloads from rawCheckout
 // onto its nested "order" JSON object when absent, preserving untouched JSON
@@ -109,4 +114,8 @@ func PreserveLodgingExtensionsOnOrderRaw(rawCheckout []byte) ([]byte, error) {
 		return nil, fmt.Errorf("splicing updated order onto checkout: %w", err)
 	}
 	return updatedCheckout, nil
+}
+
+func validateFoodCheckoutEnvelope(env *schema.ParsedEnvelope) error {
+	return schema.ValidateFoodCheckoutEnvelope(env)
 }
