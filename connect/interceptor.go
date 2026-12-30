@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"time"
 
 	"connectrpc.com/connect"
 
-	"ucp.abcubed3.dev/discovery"
 	"ucp.abcubed3.dev/signing"
 	"ucp.abcubed3.dev/telemetry"
 	"ucp.abcubed3.dev/transport"
@@ -150,56 +148,32 @@ func verifyInboundConnectRequest(
 		}
 	}
 
-	var (
-		agentURL  string
-		agentProf *discovery.Profile
-		reqVer    string
-		err       error
-	)
-	if verifyOpts.Resolver == nil && verifyOpts.PublicKey == nil && opts.Engine != nil {
-		meta := transport.RequestMeta{
-			Transport:          tk,
-			AgentProfileHeader: r.Header.Get("UCP-Agent"),
-			Headers:            r.Header,
-		}
-		agentURL, agentProf, reqVer, err = opts.Engine.ResolveAgentProfileWithVersion(ctx, meta)
-		if err != nil {
-			telemetry.RecordSignatureReject(ctx, hook, telemetry.SignatureRejectEvent{
-				Transport:  string(tk),
-				ReasonCode: signing.ErrorCode(err),
-				Err:        err,
-			})
-			return ctx, err
-		}
+	var profileResolver transport.InboundProfileResolver
+	if opts.Engine != nil {
+		profileResolver = opts.Engine
 	}
-
-	res, err := transport.VerifyInboundHTTPRequest(r, &verifyOpts, agentProf)
-	if err != nil && errors.Is(err, signing.ErrKeyNotFound) && verifyOpts.Resolver == nil && verifyOpts.PublicKey == nil && agentURL != "" && opts.Engine != nil {
-		if refreshed, didRefresh, refreshErr := opts.Engine.RefreshAgentProfile(ctx, agentURL); refreshErr == nil && didRefresh && refreshed != nil {
-			agentProf = refreshed
-			res, err = transport.VerifyInboundHTTPRequest(r, &verifyOpts, agentProf)
-		}
-	}
+	verified, err := transport.VerifyInboundHTTPRequestLazy(r, &verifyOpts, profileResolver, tk, "", hook)
 	if err != nil {
-		telemetry.RecordSignatureReject(ctx, hook, telemetry.SignatureRejectEvent{
-			Transport:  string(tk),
-			ReasonCode: signing.ErrorCode(err),
-			Err:        err,
-		})
 		return ctx, err
 	}
 
-	var keyID string
-	if res != nil {
-		keyID = res.KeyID
-		r.Body = io.NopCloser(bytes.NewReader(res.Body))
-		r.ContentLength = int64(len(res.Body))
-		// Always preserve the full VerifyResult regardless of key resolution mode
-		// so downstream A2A task owner isolation works with Resolver/PublicKey.
-		ctx = transport.ContextWithVerifyResult(ctx, res)
-	}
-	if agentURL != "" || agentProf != nil {
-		ctx = transport.ContextWithVerifiedAgent(ctx, agentURL, agentProf, keyID, reqVer)
+	var (
+		res   *signing.VerifyResult
+		keyID string
+	)
+	if verified != nil {
+		res = verified.VerifyResult
+		if res != nil {
+			keyID = res.KeyID
+			r.Body = io.NopCloser(bytes.NewReader(res.Body))
+			r.ContentLength = int64(len(res.Body))
+			// Always preserve the full VerifyResult regardless of key resolution mode
+			// so downstream A2A task owner isolation works with Resolver/PublicKey.
+			ctx = transport.ContextWithVerifyResult(ctx, res)
+		}
+		if verified.AgentURL != "" || verified.AgentProfile != nil {
+			ctx = transport.ContextWithVerifiedAgent(ctx, verified.AgentURL, verified.AgentProfile, keyID, verified.RequestVer)
+		}
 	}
 	return ctx, nil
 }

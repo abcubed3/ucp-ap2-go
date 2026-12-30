@@ -202,6 +202,54 @@ func BenchmarkValidateSessionOperation_Parallel(b *testing.B) {
 	})
 }
 
+func BenchmarkValidateSessionOperation_MultiKey_Parallel(b *testing.B) {
+	reg := DefaultRegistry()
+	checkoutResp := buildCreateCheckoutResponsePayload(b, 5)
+	catalogResp := buildSearchCatalogResponsePayload(b, 5)
+	checkoutReq := []byte(`{"currency":"USD","dev.ucp.shopping.discount":{"codes":["SAVE10"]}}`)
+	catalogReq := []byte(`{"query":"shoes"}`)
+
+	type benchCase struct {
+		op      string
+		isResp  bool
+		exts    []string
+		payload []byte
+	}
+	cases := []benchCase{
+		{op: "create_checkout", isResp: false, exts: []string{"dev.ucp.shopping.discount"}, payload: checkoutReq},
+		{op: "create_checkout", isResp: true, exts: []string{"dev.ucp.shopping.discount"}, payload: checkoutResp},
+		{op: "create_checkout", isResp: true, exts: nil, payload: checkoutResp},
+		{op: "get_checkout", isResp: true, exts: []string{"dev.ucp.common.loyalty"}, payload: checkoutResp},
+		{op: "search_catalog", isResp: false, exts: nil, payload: catalogReq},
+		{op: "search_catalog", isResp: true, exts: nil, payload: catalogResp},
+	}
+
+	validateCase := func(tc benchCase) error {
+		if tc.isResp {
+			return reg.ValidateSessionOperationResponse(BuiltinVersion20260825, tc.op, tc.exts, tc.payload)
+		}
+		return reg.ValidateSessionOperationRequest(BuiltinVersion20260825, tc.op, tc.exts, tc.payload)
+	}
+
+	for _, tc := range cases {
+		if err := validateCase(tc); err != nil {
+			b.Fatalf("warmup (%s, resp=%v): %v", tc.op, tc.isResp, err)
+		}
+	}
+
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		idx := 0
+		for pb.Next() {
+			tc := cases[idx%len(cases)]
+			idx++
+			if err := validateCase(tc); err != nil {
+				b.Fatalf("validate (%s, resp=%v): %v", tc.op, tc.isResp, err)
+			}
+		}
+	})
+}
+
 func BenchmarkValidateSessionOperation_UnknownExtensions(b *testing.B) {
 	reg := DefaultRegistry()
 	payload := buildCreateCheckoutResponsePayload(b, 5)

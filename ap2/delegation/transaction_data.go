@@ -1,6 +1,7 @@
 package delegation
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -332,12 +333,11 @@ func validateAdditionalInfo(card *PaymentCardTransactionData, cardAmt mandate.Am
 		return nil
 	}
 	rawInfo := []byte(card.AdditionalInfo)
-	canon, err := jcs.Canonicalize(rawInfo)
-	if err != nil {
+	if err := jcs.Validate(rawInfo); err != nil {
 		return fmt.Errorf("%w: invalid payment_card.additional_info JSON: %w", ErrTransactionDataMismatch, err)
 	}
 	var info AdditionalInfo
-	if err := json.Unmarshal(canon, &info); err != nil {
+	if err := json.Unmarshal(rawInfo, &info); err != nil {
 		return fmt.Errorf("%w: invalid payment_card.additional_info JSON: %w", ErrTransactionDataMismatch, err)
 	}
 	return checkAdditionalInfoSum(info, cardAmt)
@@ -512,16 +512,14 @@ func ParseTransactionData(encoded []string) (*DecodedTransactionData, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: transaction_data[%d] base64url: %w", ErrTransactionDataMismatch, i, err)
 		}
-		if _, err := jcs.Canonicalize(rawJSON); err != nil {
+		if err := jcs.Validate(rawJSON); err != nil {
 			return nil, fmt.Errorf("%w: transaction_data[%d] JSON: %w", ErrTransactionDataMismatch, i, err)
 		}
-		var header struct {
-			Type string `json:"type"`
-		}
-		if err := json.Unmarshal(rawJSON, &header); err != nil {
+		entryType, err := extractTopLevelType(rawJSON)
+		if err != nil {
 			return nil, fmt.Errorf("%w: transaction_data[%d] type: %w", ErrTransactionDataMismatch, i, err)
 		}
-		switch header.Type {
+		switch entryType {
 		case TransactionDataTypePaymentCard:
 			var pc PaymentCardTransactionData
 			if err := json.Unmarshal(rawJSON, &pc); err != nil {
@@ -568,7 +566,7 @@ func ParseTransactionData(encoded []string) (*DecodedTransactionData, error) {
 			}
 			res.Delegates = append(res.Delegates, &dl)
 		default:
-			return nil, fmt.Errorf("%w: unsupported transaction_data type %q", ErrTransactionDataMismatch, header.Type)
+			return nil, fmt.Errorf("%w: unsupported transaction_data type %q", ErrTransactionDataMismatch, entryType)
 		}
 	}
 	for i, pc := range res.PaymentCards {
@@ -642,4 +640,162 @@ func validateHashAlgList(algs []string) error {
 		}
 	}
 	return nil
+}
+
+// extractTopLevelType scans a JCS-validated JSON object to extract the string
+// value of its top-level "type" field without running a full json.Unmarshal.
+func extractTopLevelType(raw []byte) (string, error) {
+	i := skipJSONWS(raw, 0)
+	if i >= len(raw) {
+		return "", fmt.Errorf("unexpected EOF")
+	}
+	if raw[i] == 'n' && bytes.HasPrefix(raw[i:], []byte("null")) {
+		return "", nil
+	}
+	if raw[i] != '{' {
+		return "", fmt.Errorf("expected JSON object")
+	}
+	i = skipJSONWS(raw, i+1)
+	if i < len(raw) && raw[i] == '}' {
+		return "", nil
+	}
+	for i < len(raw) {
+		if raw[i] != '"' {
+			return "", fmt.Errorf("expected object key")
+		}
+		keyStart := i + 1
+		keyEnd, hasEsc, next := scanJSONString(raw, i)
+		if next < 0 {
+			return "", fmt.Errorf("unterminated key string")
+		}
+		var isType bool
+		if !hasEsc {
+			isType = keyEnd-keyStart == 4 && string(raw[keyStart:keyEnd]) == "type"
+		} else {
+			var k string
+			if err := json.Unmarshal(raw[i:next], &k); err != nil {
+				return "", err
+			}
+			isType = k == "type"
+		}
+		i = skipJSONWS(raw, next)
+		if i >= len(raw) || raw[i] != ':' {
+			return "", fmt.Errorf("expected ':'")
+		}
+		i = skipJSONWS(raw, i+1)
+		if i >= len(raw) {
+			return "", fmt.Errorf("unexpected EOF")
+		}
+		if isType {
+			if raw[i] == 'n' && bytes.HasPrefix(raw[i:], []byte("null")) {
+				return "", nil
+			}
+			if raw[i] != '"' {
+				return "", fmt.Errorf("type must be a string")
+			}
+			valStart := i + 1
+			valEnd, valEsc, valNext := scanJSONString(raw, i)
+			if valNext < 0 {
+				return "", fmt.Errorf("unterminated type string")
+			}
+			if !valEsc {
+				return string(raw[valStart:valEnd]), nil
+			}
+			var s string
+			if err := json.Unmarshal(raw[i:valNext], &s); err != nil {
+				return "", err
+			}
+			return s, nil
+		}
+		nextVal := skipJSONValue(raw, i)
+		if nextVal < 0 {
+			return "", fmt.Errorf("malformed JSON value")
+		}
+		i = skipJSONWS(raw, nextVal)
+		if i >= len(raw) {
+			return "", fmt.Errorf("unterminated object")
+		}
+		if raw[i] == '}' {
+			return "", nil
+		}
+		if raw[i] != ',' {
+			return "", fmt.Errorf("expected ',' or '}'")
+		}
+		i = skipJSONWS(raw, i+1)
+	}
+	return "", fmt.Errorf("unterminated object")
+}
+
+func skipJSONWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONString(b []byte, i int) (end int, hasEscape bool, next int) {
+	i++ // skip opening '"'
+	for i < len(b) {
+		c := b[i]
+		if c == '"' {
+			return i, hasEscape, i + 1
+		}
+		if c == '\\' {
+			hasEscape = true
+			i += 2
+			continue
+		}
+		i++
+	}
+	return 0, false, -1
+}
+
+func skipJSONValue(b []byte, i int) int {
+	if i >= len(b) {
+		return -1
+	}
+	switch b[i] {
+	case '"':
+		_, _, next := scanJSONString(b, i)
+		return next
+	case '{', '[':
+		depth := 0
+		for i < len(b) {
+			switch b[i] {
+			case '"':
+				_, _, next := scanJSONString(b, i)
+				if next < 0 {
+					return -1
+				}
+				i = next
+			case '{', '[':
+				depth++
+				i++
+			case '}', ']':
+				depth--
+				i++
+				if depth == 0 {
+					return i
+				}
+			default:
+				i++
+			}
+		}
+		return -1
+	default:
+		for i < len(b) {
+			switch b[i] {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				return i
+			default:
+				i++
+			}
+		}
+		return i
+	}
 }

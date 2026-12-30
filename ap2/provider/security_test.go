@@ -597,3 +597,381 @@ func malleateChainHopHighS(t *testing.T, chain string, hopIdx int) string {
 	}
 	return strings.Join(hops, "~~")
 }
+
+func TestCredentialProviderRecurrenceFrequencyUncommittedBurstAndRollback(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	for _, tc := range []struct {
+		name       string
+		frequency  string
+		nextPeriod func(time.Time) time.Time
+	}{
+		{
+			name:      "DAILY",
+			frequency: mandate.FrequencyDaily,
+			nextPeriod: func(ts time.Time) time.Time {
+				return ts.AddDate(0, 0, 1)
+			},
+		},
+		{
+			name:      "MONTHLY",
+			frequency: mandate.FrequencyMonthly,
+			nextPeriod: func(ts time.Time) time.Time {
+				return ts.AddDate(0, 1, 0)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+			var mu sync.Mutex
+			clk := func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return now
+			}
+			setNow := func(ts time.Time) {
+				mu.Lock()
+				now = ts
+				mu.Unlock()
+			}
+
+			userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				t.Fatalf("GenerateKey(user): %v", err)
+			}
+			agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				t.Fatalf("GenerateKey(agent): %v", err)
+			}
+			cpPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				t.Fatalf("GenerateKey(cp): %v", err)
+			}
+			mppPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				t.Fatalf("GenerateKey(mpp): %v", err)
+			}
+			agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+			if err != nil {
+				t.Fatalf("JWKFromPublicKey: %v", err)
+			}
+
+			cpStore := provider.NewMemoryPaymentTokenStore()
+			cp, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
+				Issuer: "https://cp.example",
+				Signer: cpPriv,
+				KeyID:  "cp-rec",
+				Store:  cpStore,
+				Clock:  clk,
+				ChainVerifyBase: verify.ChainVerifyOptions{
+					RootKey:                      &userPriv.PublicKey,
+					AllowMissingExpectedAudNonce: true,
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewCredentialProvider: %v", err)
+			}
+
+			op, err := mandate.NewOpenPaymentMandateV2Builder().
+				CNF(map[string]any{"jwk": agentJWK}).
+				AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "oc_rec_" + tc.name}).
+				AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 1000}).
+				AddConstraint(mandate.PaymentBudgetConstraint{Currency: "USD", Max: 10000}).
+				AddConstraint(mandate.PaymentAgentRecurrenceConstraint{Frequency: tc.frequency}).
+				IssuedAt(now.Unix()).
+				ExpiresAt(now.AddDate(1, 0, 0).Unix()).
+				Build()
+			if err != nil {
+				t.Fatalf("OpenPayment Build: %v", err)
+			}
+			opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+			if err != nil {
+				t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+			}
+
+			delegate := func(txnID, nonce string) string {
+				t.Helper()
+				cur := clk()
+				pm, err := mandate.NewPaymentMandateBuilder().
+					TransactionID(txnID).
+					Payee(mandate.Merchant{ID: "merch_1", Name: "Acme"}).
+					PaymentAmount(mandate.Amount{Currency: "USD", Amount: 500}).
+					PaymentInstrument(mandate.PaymentInstrument{ID: "pm_1", Type: "card"}).
+					IssuedAt(cur.Unix()).
+					ExpiresAt(cur.Add(15 * time.Minute).Unix()).
+					Build()
+				if err != nil {
+					t.Fatalf("PaymentMandate Build(%s): %v", txnID, err)
+				}
+				ch, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+					Audience: "https://cp.example",
+					Nonce:    nonce,
+					IssuedAt: cur.Unix(),
+				}, pm)
+				if err != nil {
+					t.Fatalf("DelegateMandate(%s): %v", txnID, err)
+				}
+				return ch
+			}
+
+			// 1. First uncommitted credential succeeds.
+			chain1 := delegate("txn_1", "n_1")
+			cred1, rej1, err := cp.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+				PaymentMandateChain:      chain1,
+				ExpectedOpenCheckoutHash: "oc_rec_" + tc.name,
+			})
+			if err != nil || rej1 != "" || cred1 == nil {
+				t.Fatalf("first issuance failed: cred=%+v rej=%q err=%v", cred1, rej1, err)
+			}
+
+			tok1, found, err := cpStore.LookupByTokenID(ctx, cred1.TokenID)
+			if err != nil || !found {
+				t.Fatalf("LookupByTokenID: found=%v err=%v", found, err)
+			}
+			_, _, lastUsed, err := cpStore.CommittedAndReservedSpend(ctx, tok1.BudgetKey)
+			if err != nil || lastUsed == nil || !lastUsed.Equal(clk()) {
+				t.Fatalf("expected active reservation lastUsed=%v, got %v (err=%v)", clk(), lastUsed, err)
+			}
+
+			// 2. Serial uncommitted burst within same period must fail with ErrRecurrenceExceeded
+			// and emit a signed CP rejection receipt with unresolved_constraint.
+			chain2 := delegate("txn_2", "n_2")
+			_, rej2, err := cp.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+				PaymentMandateChain:      chain2,
+				ExpectedOpenCheckoutHash: "oc_rec_" + tc.name,
+			})
+			if !errors.Is(err, verify.ErrRecurrenceExceeded) {
+				t.Fatalf("expected ErrRecurrenceExceeded on uncommitted burst, got %v", err)
+			}
+			if rej2 == "" {
+				t.Fatalf("expected signed CP rejection receipt on recurrence rejection")
+			}
+			parsedRej, err := receipt.VerifyPaymentReceipt(&cpPriv.PublicKey, rej2, "")
+			if err != nil {
+				t.Fatalf("VerifyPaymentReceipt(rej2): %v", err)
+			}
+			if parsedRej.Error != receipt.ErrCodeUnresolvedConstraint {
+				t.Fatalf("expected rejection error code %q, got %q", receipt.ErrCodeUnresolvedConstraint, parsedRej.Error)
+			}
+
+			// 3. Rollback via Error receipt restores recurrence availability within the same period.
+			errRec1, err := receipt.IssuePaymentRejectionReceipt(
+				mppPriv,
+				"https://mpp.example",
+				"pay_err_1",
+				receipt.ErrCodeInvalidCredential,
+				"issuer declined",
+				chain1,
+				receipt.WithIssuedAt(clk().Unix()),
+			)
+			if err != nil {
+				t.Fatalf("IssuePaymentRejectionReceipt: %v", err)
+			}
+			if _, err := cp.RecordPaymentReceipt(ctx, &mppPriv.PublicKey, errRec1, nil); err != nil {
+				t.Fatalf("RecordPaymentReceipt(Error): %v", err)
+			}
+			_, _, lastUsed, err = cpStore.CommittedAndReservedSpend(ctx, tok1.BudgetKey)
+			if err != nil || lastUsed != nil {
+				t.Fatalf("expected nil lastUsed after releasing sole reservation, got %v (err=%v)", lastUsed, err)
+			}
+
+			// 4. Retry within the same period now succeeds and commits.
+			chain3 := delegate("txn_3", "n_3")
+			cred3, rej3, err := cp.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+				PaymentMandateChain:      chain3,
+				ExpectedOpenCheckoutHash: "oc_rec_" + tc.name,
+			})
+			if err != nil || rej3 != "" || cred3 == nil {
+				t.Fatalf("retry issuance after rollback failed: cred=%+v rej=%q err=%v", cred3, rej3, err)
+			}
+			period1Commit := clk().Add(2 * time.Minute)
+			setNow(period1Commit)
+			okRec3, err := receipt.IssuePaymentSuccessReceipt(
+				mppPriv,
+				"https://mpp.example",
+				"pay_ok_3",
+				"psp_3",
+				"net_3",
+				chain3,
+				receipt.WithIssuedAt(period1Commit.Unix()),
+			)
+			if err != nil {
+				t.Fatalf("IssuePaymentSuccessReceipt: %v", err)
+			}
+			if _, err := cp.RecordPaymentReceipt(ctx, &mppPriv.PublicKey, okRec3, nil); err != nil {
+				t.Fatalf("RecordPaymentReceipt(Success): %v", err)
+			}
+
+			// 5. Next period issuance followed by Error receipt rollback must preserve Period 1's committed lastUsed.
+			period2 := tc.nextPeriod(period1Commit)
+			setNow(period2)
+			chain4 := delegate("txn_4", "n_4")
+			cred4, rej4, err := cp.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+				PaymentMandateChain:      chain4,
+				ExpectedOpenCheckoutHash: "oc_rec_" + tc.name,
+			})
+			if err != nil || rej4 != "" || cred4 == nil {
+				t.Fatalf("period 2 issuance failed: cred=%+v rej=%q err=%v", cred4, rej4, err)
+			}
+			errRec4, err := receipt.IssuePaymentRejectionReceipt(
+				mppPriv,
+				"https://mpp.example",
+				"pay_err_4",
+				receipt.ErrCodeInvalidCredential,
+				"temporary decline",
+				chain4,
+				receipt.WithIssuedAt(period2.Unix()),
+			)
+			if err != nil {
+				t.Fatalf("IssuePaymentRejectionReceipt(4): %v", err)
+			}
+			if _, err := cp.RecordPaymentReceipt(ctx, &mppPriv.PublicKey, errRec4, nil); err != nil {
+				t.Fatalf("RecordPaymentReceipt(Error 4): %v", err)
+			}
+			_, _, lastUsed, err = cpStore.CommittedAndReservedSpend(ctx, tok1.BudgetKey)
+			if err != nil || lastUsed == nil || !lastUsed.Equal(period1Commit) {
+				t.Fatalf("expected prior committed lastUsed=%v preserved after period 2 release, got %v (err=%v)", period1Commit, lastUsed, err)
+			}
+
+			// 6. Period 2 retry succeeds because period2 >= nextPeriod(period1Commit).
+			chain5 := delegate("txn_5", "n_5")
+			cred5, rej5, err := cp.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+				PaymentMandateChain:      chain5,
+				ExpectedOpenCheckoutHash: "oc_rec_" + tc.name,
+			})
+			if err != nil || rej5 != "" || cred5 == nil {
+				t.Fatalf("period 2 retry failed: cred=%+v rej=%q err=%v", cred5, rej5, err)
+			}
+		})
+	}
+}
+
+func TestCredentialProviderConcurrentRecurrenceFrequencyRace(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	clk := func() time.Time { return now }
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	cpPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(cp): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		frequency    string
+		wantApproved int32
+	}{
+		{name: "MONTHLY_single_winner", frequency: mandate.FrequencyMonthly, wantApproved: 1},
+		{name: "DAILY_single_winner", frequency: mandate.FrequencyDaily, wantApproved: 1},
+		{name: "ON_DEMAND_allows_concurrent", frequency: mandate.FrequencyOnDemand, wantApproved: 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cp, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
+				Issuer: "https://cp.example",
+				Signer: cpPriv,
+				KeyID:  "cp-freq-race",
+				Clock:  clk,
+				ChainVerifyBase: verify.ChainVerifyOptions{
+					RootKey:                      &userPriv.PublicKey,
+					AllowMissingExpectedAudNonce: true,
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewCredentialProvider: %v", err)
+			}
+
+			op, err := mandate.NewOpenPaymentMandateV2Builder().
+				CNF(map[string]any{"jwk": agentJWK}).
+				AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "oc_freq_race_" + tc.name}).
+				AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 1000}).
+				AddConstraint(mandate.PaymentBudgetConstraint{Currency: "USD", Max: 10000}).
+				AddConstraint(mandate.PaymentAgentRecurrenceConstraint{Frequency: tc.frequency}).
+				IssuedAt(now.Unix()).
+				ExpiresAt(now.Add(24 * time.Hour).Unix()).
+				Build()
+			if err != nil {
+				t.Fatalf("OpenPayment Build: %v", err)
+			}
+			opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+			if err != nil {
+				t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+			}
+
+			const workers = 8
+			chains := make([]string, workers)
+			for i := range workers {
+				pm, err := mandate.NewPaymentMandateBuilder().
+					TransactionID(fmt.Sprintf("txn_%s_%d", tc.name, i)).
+					Payee(mandate.Merchant{ID: "merch_1", Name: "Acme"}).
+					PaymentAmount(mandate.Amount{Currency: "USD", Amount: 500}).
+					PaymentInstrument(mandate.PaymentInstrument{ID: "pm_1", Type: "card"}).
+					IssuedAt(now.Unix()).
+					ExpiresAt(now.Add(15 * time.Minute).Unix()).
+					Build()
+				if err != nil {
+					t.Fatalf("PaymentMandate Build: %v", err)
+				}
+				ch, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+					Audience: "https://cp.example",
+					Nonce:    fmt.Sprintf("n_%s_%d", tc.name, i),
+					IssuedAt: now.Unix(),
+				}, pm)
+				if err != nil {
+					t.Fatalf("DelegateMandate: %v", err)
+				}
+				chains[i] = ch
+			}
+
+			var approved atomic.Int32
+			var recurrenceRejected atomic.Int32
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for i := range workers {
+				go func(chain string) {
+					defer wg.Done()
+					<-start
+					_, rej, err := cp.IssuePaymentCredential(ctx, provider.IssueCredentialRequest{
+						PaymentMandateChain:      chain,
+						ExpectedOpenCheckoutHash: "oc_freq_race_" + tc.name,
+					})
+					if err == nil {
+						approved.Add(1)
+						return
+					}
+					if errors.Is(err, verify.ErrRecurrenceExceeded) && rej != "" {
+						recurrenceRejected.Add(1)
+					}
+				}(chains[i])
+			}
+			close(start)
+			wg.Wait()
+
+			if approved.Load() != tc.wantApproved {
+				t.Fatalf("frequency=%s: expected %d approved credentials, got %d", tc.frequency, tc.wantApproved, approved.Load())
+			}
+			wantRejected := int32(workers) - tc.wantApproved
+			if recurrenceRejected.Load() != wantRejected {
+				t.Fatalf("frequency=%s: expected %d ErrRecurrenceExceeded rejections with receipts, got %d", tc.frequency, wantRejected, recurrenceRejected.Load())
+			}
+		})
+	}
+}

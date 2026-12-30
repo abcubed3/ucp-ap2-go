@@ -497,6 +497,7 @@ func (s *MandateSigner) signClosedPayment(ctx context.Context, id MandateHandleI
 		LastUsedAt: stored.Usage.LastUsedAt,
 		Now:        now,
 		Location:   s.location,
+		ClockSkew:  max(s.clockSkew, 0),
 	}
 	if err := s.registry.EvaluatePayment(stored.OpenPayment, closedPay, in.OpenCheckoutSDHash, usage); err != nil {
 		return nil, &EscalationRequiredError{
@@ -529,6 +530,7 @@ func (s *MandateSigner) signClosedPayment(ctx context.Context, id MandateHandleI
 			LastUsedAt: fresh.Usage.LastUsedAt,
 			Now:        now,
 			Location:   s.location,
+			ClockSkew:  max(s.clockSkew, 0),
 		}
 		if evalErr := s.registry.EvaluatePayment(fresh.OpenPayment, closedPay, in.OpenCheckoutSDHash, freshUsage); evalErr != nil {
 			_ = s.store.ReleaseLeaseOnSignError(ctx, id, leaseID)

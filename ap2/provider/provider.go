@@ -210,6 +210,7 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 	var budgetMax int64
 	var hasBudget bool
 	var maxOccurrences *int64
+	var recurrenceFrequency string
 	payCur := verified.ClosedMandate.PaymentAmount.Currency
 	reg := opts.Registry
 	if reg == nil {
@@ -221,6 +222,7 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 		LastUsedAt: lastUsed,
 		Now:        now,
 		Location:   opts.Location,
+		ClockSkew:  max(opts.ClockSkew, 0),
 	}
 	for _, opm := range verified.OpenMandates {
 		if evalErr := reg.EvaluatePayment(opm, verified.ClosedMandate, opts.ExpectedOpenCheckoutHash, usage); evalErr != nil {
@@ -243,6 +245,11 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 					v := *tc.MaxOccurrences
 					maxOccurrences = &v
 				}
+				if tc.Frequency != "" && tc.Frequency != mandate.FrequencyOnDemand {
+					if recurrenceFrequency == "" || recurrenceFrequencyRank(tc.Frequency) > recurrenceFrequencyRank(recurrenceFrequency) {
+						recurrenceFrequency = tc.Frequency
+					}
+				}
 			}
 		}
 	}
@@ -258,6 +265,20 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, receipt.ErrCodeInvalidMandate, verify.ErrExpired.Error(), now)
 		return nil, rej, verify.ErrExpired
 	}
+	if verified.ClosedMandate.ExecutionDate != "" {
+		execTime, parseErr := parseExecutionDate(verified.ClosedMandate.ExecutionDate)
+		if parseErr != nil {
+			execErr := fmt.Errorf("%w: invalid execution_date: %w", verify.ErrInvalidMandate, parseErr)
+			rej := p.trySignRejectionReceipt(req.PaymentMandateChain, receipt.ErrCodeInvalidMandate, execErr.Error(), now)
+			return nil, rej, execErr
+		}
+		skew := max(opts.ClockSkew, 0)
+		if execTime.After(exp.Add(skew)) {
+			execErr := fmt.Errorf("%w: execution_date %s exceeds credential expires_at %s", verify.ErrNotYetValid, execTime.Format(time.RFC3339), exp.Format(time.RFC3339))
+			rej := p.trySignRejectionReceipt(req.PaymentMandateChain, mapVerificationErrorToReceiptCode(execErr), execErr.Error(), now)
+			return nil, rej, execErr
+		}
+	}
 
 	rec, rErr := p.store.Reserve(ctx, BudgetReserveRequest{
 		Record: TokenRecord{
@@ -270,8 +291,10 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 			IssuedAt:               now,
 			ExpiresAt:              exp,
 		},
-		BudgetCurrency: budgetCur,
-		BudgetMax:      budgetMax,
+		BudgetCurrency:      budgetCur,
+		BudgetMax:           budgetMax,
+		RecurrenceFrequency: recurrenceFrequency,
+		RecurrenceLocation:  opts.Location,
 	}, now)
 	if rErr != nil {
 		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, mapVerificationErrorToReceiptCode(rErr), rErr.Error(), now)
@@ -461,13 +484,41 @@ func (p *CredentialProvider) trySignRejectionReceipt(chainToken, code, desc stri
 	return rej
 }
 
+func recurrenceFrequencyRank(freq string) int {
+	switch freq {
+	case mandate.FrequencyDaily:
+		return 1
+	case mandate.FrequencyWeekly:
+		return 2
+	case mandate.FrequencyBiweekly:
+		return 3
+	case mandate.FrequencyMonthly:
+		return 4
+	case mandate.FrequencyQuarterly:
+		return 5
+	case mandate.FrequencyAnnually:
+		return 6
+	default:
+		return 0
+	}
+}
+
 func mapVerificationErrorToReceiptCode(err error) string {
 	switch {
-	case errors.Is(err, verify.ErrUnresolvedConstraint), errors.Is(err, verify.ErrBudgetExceeded):
+	case errors.Is(err, verify.ErrUnresolvedConstraint), errors.Is(err, verify.ErrBudgetExceeded), errors.Is(err, verify.ErrRecurrenceExceeded):
 		return receipt.ErrCodeUnresolvedConstraint
 	case errors.Is(err, verify.ErrSignatureInvalid), errors.Is(err, verify.ErrCNFKeyMismatch), errors.Is(err, verify.ErrAlgDisallowed):
 		return receipt.ErrCodeInvalidCredential
 	default:
 		return receipt.ErrCodeInvalidMandate
 	}
+}
+
+func parseExecutionDate(s string) (time.Time, error) {
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("invalid ISO-8601 timestamp %q", s)
 }

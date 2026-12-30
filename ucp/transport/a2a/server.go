@@ -22,7 +22,6 @@ import (
 
 	ap2a2a "ap2.abcubed3.dev/a2a"
 	"ucp.abcubed3.dev/ap2bridge"
-	"ucp.abcubed3.dev/discovery"
 	"ucp.abcubed3.dev/identity"
 	"ucp.abcubed3.dev/negotiate"
 	"ucp.abcubed3.dev/schema"
@@ -990,50 +989,27 @@ func (s *Server) verifyRequest(r *http.Request) (*signing.VerifyResult, context.
 			opts.RequireContentDigest = true
 		}
 	}
-	var (
-		agentURL  string
-		agentProf *discovery.Profile
-		reqVer    string
-		err       error
-	)
-	if opts.Resolver == nil && opts.PublicKey == nil && s.engine != nil {
-		meta := transport.RequestMeta{
-			Transport:          transport.TransportA2A,
-			AgentProfileHeader: r.Header.Get("UCP-Agent"),
-			Headers:            r.Header,
-		}
-		agentURL, agentProf, reqVer, err = s.engine.ResolveAgentProfileWithVersion(ctx, meta)
-		if err != nil {
-			telemetry.RecordSignatureReject(ctx, s.telemetryHook(), telemetry.SignatureRejectEvent{
-				Transport:  string(transport.TransportA2A),
-				ReasonCode: signing.ErrorCode(err),
-				Err:        err,
-			})
-			return nil, ctx, err
-		}
+	var profileResolver transport.InboundProfileResolver
+	if s.engine != nil {
+		profileResolver = s.engine
 	}
-	res, err := transport.VerifyInboundHTTPRequest(r, &opts, agentProf)
-	if err != nil && errors.Is(err, signing.ErrKeyNotFound) && opts.Resolver == nil && opts.PublicKey == nil && agentURL != "" && s.engine != nil {
-		if refreshed, didRefresh, refreshErr := s.engine.RefreshAgentProfile(ctx, agentURL); refreshErr == nil && didRefresh && refreshed != nil {
-			agentProf = refreshed
-			res, err = transport.VerifyInboundHTTPRequest(r, &opts, agentProf)
-		}
-	}
+	verified, err := transport.VerifyInboundHTTPRequestLazy(r, &opts, profileResolver, transport.TransportA2A, "", s.telemetryHook())
 	if err != nil {
-		telemetry.RecordSignatureReject(ctx, s.telemetryHook(), telemetry.SignatureRejectEvent{
-			Transport:  string(transport.TransportA2A),
-			ReasonCode: signing.ErrorCode(err),
-			Err:        err,
-		})
 		return nil, ctx, err
 	}
-	var keyID string
-	if res != nil {
-		keyID = res.KeyID
-		ctx = transport.ContextWithVerifyResult(ctx, res)
-	}
-	if agentURL != "" || agentProf != nil {
-		ctx = transport.ContextWithVerifiedAgent(ctx, agentURL, agentProf, keyID, reqVer)
+	var (
+		res   *signing.VerifyResult
+		keyID string
+	)
+	if verified != nil {
+		res = verified.VerifyResult
+		if res != nil {
+			keyID = res.KeyID
+			ctx = transport.ContextWithVerifyResult(ctx, res)
+		}
+		if verified.AgentURL != "" || verified.AgentProfile != nil {
+			ctx = transport.ContextWithVerifiedAgent(ctx, verified.AgentURL, verified.AgentProfile, keyID, verified.RequestVer)
+		}
 	}
 	return res, ctx, nil
 }
