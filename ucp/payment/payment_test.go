@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"ucp.abcubed3.dev/discovery"
 	"ucp.abcubed3.dev/payment"
@@ -428,5 +430,204 @@ func TestValidateSplitPaymentCombinationAndSelectableTerms(t *testing.T) {
 	res, err := payment.ResolveSelectablePaymentTerm(totals, &pb, "USD")
 	if err != nil || res.FullTotal != 5000 || res.AuthorizedAmount != 2500 {
 		t.Fatalf("ResolveSelectablePaymentTerm = (%+v, %v)", res, err)
+	}
+}
+
+func intPtr(v int) *int {
+	return &v
+}
+
+func repeatInstruments(typ string, n int) []schema.PaymentInstrument {
+	out := make([]schema.PaymentInstrument, n)
+	for i := range out {
+		out[i] = schema.PaymentInstrument{ID: "inst", HandlerID: "h", Type: typ}
+	}
+	return out
+}
+
+func TestValidateSplitPaymentCombinationOverlappingFastReject(t *testing.T) {
+	t.Parallel()
+
+	cfg := &schema.BusinessSplitPaymentsConfig{
+		AllowedCombinations: [][]schema.InstrumentGroup{{
+			{Types: []string{"card", "gift_card"}, Min: intPtr(0), Max: intPtr(15)},
+			{Types: []string{"card", "loyalty"}, Min: intPtr(0), Max: intPtr(15)},
+			{Types: []string{"loyalty"}, Min: intPtr(1), Max: intPtr(1)},
+		}},
+	}
+
+	for _, count := range []int{26, 40} {
+		instruments := repeatInstruments("card", count)
+		start := time.Now()
+		err := payment.ValidateSplitPaymentCombination(instruments, cfg)
+		elapsed := time.Since(start)
+		if !errors.Is(err, payment.ErrInvalidSplitAllocation) {
+			t.Fatalf("count=%d: ValidateSplitPaymentCombination = %v, want ErrInvalidSplitAllocation", count, err)
+		}
+		if elapsed > 50*time.Millisecond {
+			t.Fatalf("count=%d: ValidateSplitPaymentCombination took %v, want < 50ms", count, elapsed)
+		}
+	}
+
+	// Hall's-theorem infeasible overlapping graph that passes per-group supply
+	// and global sumMins/sumMaxs pre-checks, exercising the max-flow solver.
+	hallCfg := &schema.BusinessSplitPaymentsConfig{
+		AllowedCombinations: [][]schema.InstrumentGroup{{
+			{Types: []string{"card", "gift_card"}, Min: intPtr(15), Max: intPtr(15)},
+			{Types: []string{"card", "gift_card"}, Min: intPtr(15), Max: intPtr(15)},
+			{Types: []string{"gift_card", "loyalty"}, Min: intPtr(10), Max: intPtr(20)},
+		}},
+	}
+	var hallInstruments []schema.PaymentInstrument
+	hallInstruments = append(hallInstruments, repeatInstruments("card", 20)...)
+	hallInstruments = append(hallInstruments, repeatInstruments("gift_card", 9)...)
+	hallInstruments = append(hallInstruments, repeatInstruments("loyalty", 11)...)
+	start := time.Now()
+	err := payment.ValidateSplitPaymentCombination(hallInstruments, hallCfg)
+	elapsed := time.Since(start)
+	if !errors.Is(err, payment.ErrInvalidSplitAllocation) {
+		t.Fatalf("hall infeasible: err = %v, want ErrInvalidSplitAllocation", err)
+	}
+	if elapsed > 50*time.Millisecond {
+		t.Fatalf("hall infeasible: took %v, want < 50ms", elapsed)
+	}
+}
+
+func TestValidateSplitPaymentCombinationOverlappingAndEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		cfg         *schema.BusinessSplitPaymentsConfig
+		instruments []schema.PaymentInstrument
+		wantErr     bool
+	}{
+		{
+			name: "overlapping groups requiring augmenting path rerouting",
+			cfg: &schema.BusinessSplitPaymentsConfig{
+				AllowedCombinations: [][]schema.InstrumentGroup{{
+					{Types: []string{"card", "gift_card"}, Min: intPtr(1), Max: intPtr(1)},
+					{Types: []string{"card"}, Min: intPtr(1), Max: intPtr(1)},
+				}},
+			},
+			instruments: []schema.PaymentInstrument{
+				{ID: "c1", HandlerID: "h", Type: "card"},
+				{ID: "g1", HandlerID: "h", Type: "gift_card"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "overlapping groups valid with 26 instruments",
+			cfg: &schema.BusinessSplitPaymentsConfig{
+				AllowedCombinations: [][]schema.InstrumentGroup{{
+					{Types: []string{"card", "gift_card"}, Min: intPtr(0), Max: intPtr(15)},
+					{Types: []string{"card", "loyalty"}, Min: intPtr(0), Max: intPtr(15)},
+					{Types: []string{"loyalty"}, Min: intPtr(1), Max: intPtr(1)},
+				}},
+			},
+			instruments: append(repeatInstruments("card", 25), schema.PaymentInstrument{ID: "l1", HandlerID: "h", Type: "loyalty"}),
+			wantErr:     false,
+		},
+		{
+			name: "min zero optional group unused",
+			cfg: &schema.BusinessSplitPaymentsConfig{
+				AllowedCombinations: [][]schema.InstrumentGroup{{
+					{Types: []string{"gift_card"}, Min: intPtr(0), Max: intPtr(2)},
+					{Types: []string{"card"}, Min: intPtr(1), Max: intPtr(1)},
+				}},
+			},
+			instruments: repeatInstruments("card", 1),
+			wantErr:     false,
+		},
+		{
+			name: "duplicate types inside a single group are deduplicated",
+			cfg: &schema.BusinessSplitPaymentsConfig{
+				AllowedCombinations: [][]schema.InstrumentGroup{{
+					{Types: []string{"card", "card", "card"}, Min: intPtr(1), Max: intPtr(2)},
+					{Types: []string{"gift_card", "gift_card"}, Min: intPtr(1), Max: intPtr(1)},
+				}},
+			},
+			instruments: append(repeatInstruments("card", 2), repeatInstruments("gift_card", 1)...),
+			wantErr:     false,
+		},
+		{
+			name: "sumMins equals len(instruments) exact boundary",
+			cfg: &schema.BusinessSplitPaymentsConfig{
+				AllowedCombinations: [][]schema.InstrumentGroup{{
+					{Types: []string{"card", "gift_card"}, Min: intPtr(2), Max: intPtr(5)},
+					{Types: []string{"gift_card", "loyalty"}, Min: intPtr(2), Max: intPtr(5)},
+				}},
+			},
+			instruments: append(
+				append(repeatInstruments("card", 1), repeatInstruments("gift_card", 2)...),
+				repeatInstruments("loyalty", 1)...,
+			),
+			wantErr: false,
+		},
+		{
+			name: "fewer instruments than sumMins",
+			cfg: &schema.BusinessSplitPaymentsConfig{
+				AllowedCombinations: [][]schema.InstrumentGroup{{
+					{Types: []string{"card"}, Min: intPtr(2), Max: intPtr(3)},
+					{Types: []string{"gift_card"}, Min: intPtr(1), Max: intPtr(2)},
+				}},
+			},
+			instruments: append(repeatInstruments("card", 1), repeatInstruments("gift_card", 1)...),
+			wantErr:     true,
+		},
+		{
+			name: "more instruments than sumMaxs",
+			cfg: &schema.BusinessSplitPaymentsConfig{
+				AllowedCombinations: [][]schema.InstrumentGroup{{
+					{Types: []string{"card"}, Min: intPtr(1), Max: intPtr(1)},
+					{Types: []string{"gift_card"}, Min: intPtr(0), Max: intPtr(1)},
+				}},
+			},
+			instruments: append(repeatInstruments("card", 2), repeatInstruments("gift_card", 1)...),
+			wantErr:     true,
+		},
+		{
+			name: "large max values do not overflow",
+			cfg: &schema.BusinessSplitPaymentsConfig{
+				AllowedCombinations: [][]schema.InstrumentGroup{{
+					{Types: []string{"card"}, Min: intPtr(1), Max: intPtr(math.MaxInt)},
+					{Types: []string{"gift_card"}, Min: intPtr(0), Max: intPtr(math.MaxInt)},
+				}},
+			},
+			instruments: append(repeatInstruments("card", 2), repeatInstruments("gift_card", 1)...),
+			wantErr:     false,
+		},
+		{
+			name: "matches second allowed combination",
+			cfg: &schema.BusinessSplitPaymentsConfig{
+				AllowedCombinations: [][]schema.InstrumentGroup{
+					{
+						{Types: []string{"loyalty"}, Min: intPtr(1), Max: intPtr(1)},
+					},
+					{
+						{Types: []string{"card", "gift_card"}, Min: intPtr(1), Max: intPtr(2)},
+						{Types: []string{"card"}, Min: intPtr(1), Max: intPtr(1)},
+					},
+				},
+			},
+			instruments: append(repeatInstruments("card", 1), repeatInstruments("gift_card", 1)...),
+			wantErr:     false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := payment.ValidateSplitPaymentCombination(tc.instruments, tc.cfg)
+			if tc.wantErr {
+				if !errors.Is(err, payment.ErrInvalidSplitAllocation) {
+					t.Fatalf("ValidateSplitPaymentCombination = %v, want ErrInvalidSplitAllocation", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ValidateSplitPaymentCombination unexpected error: %v", err)
+			}
+		})
 	}
 }
