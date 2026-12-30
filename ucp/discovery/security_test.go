@@ -354,7 +354,7 @@ func TestSecurityPreDialSSRFCustomTransportsAndDialers(t *testing.T) {
 	// Case 2: Custom DialTLSContext returning *tls.Conn.
 	tlsClient := &http.Client{
 		Transport: &http.Transport{
-			DialTLSContext: func(ctx context.Context, netw, addr string) (net.Conn, error) {
+			DialTLSContext: func(_ context.Context, netw, addr string) (net.Conn, error) {
 				return tls.DialWithDialer(localDialer, netw, addr, tlsCfg)
 			},
 		},
@@ -505,7 +505,7 @@ func TestSecurityPinnedIPAndTLSSNIPreservation(t *testing.T) {
 	// 2. Custom DialTLSContext preserves TLS SNI (ServerName) verification against DNS:loopback.test.
 	tlsClient := HardenHTTPClient(&http.Client{
 		Transport: &http.Transport{
-			DialTLSContext: func(ctx context.Context, netw, addr string) (net.Conn, error) {
+			DialTLSContext: func(_ context.Context, netw, addr string) (net.Conn, error) {
 				return tls.DialWithDialer(localDialer, netw, addr, tlsCfg)
 			},
 		},
