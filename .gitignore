@@ -7,3 +7,7 @@ implementations/
 
 # macOS metadata
 .DS_Store
+
+# Built Go WebAssembly demo artifacts (rebuilt via task site:wasm / CI)
+sites/*/demo/*.wasm
+sites/*/demo/wasm_exec.js

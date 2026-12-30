@@ -1,3 +1,5 @@
+//go:build !js
+
 package main
 
 import (
@@ -72,7 +74,7 @@ func TestSplitCheckoutWebhooksAndADKChat(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/chat failed (%d): %s", rec.Code, rec.Body.String())
 	}
-	var resp chatResponse
+	var resp ChatResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal response: %v", err)
 	}

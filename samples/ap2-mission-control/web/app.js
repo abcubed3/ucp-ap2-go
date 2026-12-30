@@ -2,6 +2,8 @@
   const params = new URLSearchParams(window.location.search);
   const apiBase = (params.get("api") || "").replace(/\/$/, "");
   const isEmbed = params.get("embed") === "1";
+  const isWasmMode = window.AP2_WASM_MODE === true || params.get("wasm") === "1";
+  const wasmURL = window.AP2_WASM_URL || "./ap2-mission-control.wasm";
   const sessionID = "mc-" + Math.random().toString(36).slice(2, 10);
 
   if (isEmbed) {
@@ -17,8 +19,27 @@
   }
 
   const $ = (id) => document.getElementById(id);
-  const api = (path, opts) =>
-    fetch(apiBase + path, {
+  const callWasm = async (path, opts) => {
+    const bridge = window.ap2WasmBridge;
+    if (!bridge) throw new Error("WASM runtime not ready");
+    const body = opts && opts.body ? JSON.parse(opts.body) : {};
+    let raw;
+    switch (path) {
+      case "/api/state": raw = await bridge.getState(); break;
+      case "/api/chat": raw = await bridge.chat(body.message || ""); break;
+      case "/api/wallet": raw = await bridge.updateWallet(JSON.stringify(body)); break;
+      case "/api/chaos": raw = await bridge.updateChaos(JSON.stringify(body)); break;
+      case "/api/otp": raw = await bridge.submitOTP(body.code || ""); break;
+      case "/api/replay": raw = await bridge.replay(); break;
+      case "/api/dispute": raw = await bridge.dispute(); break;
+      case "/api/reset": raw = await bridge.reset(); break;
+      default: throw new Error(`Unsupported WASM route: ${path}`);
+    }
+    return JSON.parse(raw);
+  };
+  const api = (path, opts) => {
+    if (isWasmMode) return callWasm(path, opts);
+    return fetch(apiBase + path, {
       headers: { "Content-Type": "application/json" },
       ...opts,
     }).then(async (res) => {
@@ -26,6 +47,7 @@
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
     });
+  };
 
   const usd = (cents) => "$" + (Number(cents || 0) / 100).toFixed(2);
   let state = null;
@@ -381,12 +403,54 @@
     renderState(next);
   });
 
-  api("/api/state")
-    .then((s) => {
-      renderState(s);
-      connectSSE();
-    })
-    .catch((err) => {
-      $("conn-label").textContent = "Backend unreachable: " + err.message;
+  async function bootWasm() {
+    $("conn-label").textContent = "Loading Go WASM…";
+    if (typeof Go === "undefined") {
+      throw new Error("wasm_exec.js not loaded");
+    }
+    const go = new Go();
+    const ready = new Promise((resolve) => {
+      window.addEventListener("ap2-wasm-ready", resolve, { once: true });
     });
+    let result;
+    if (WebAssembly.instantiateStreaming) {
+      try {
+        result = await WebAssembly.instantiateStreaming(fetch(wasmURL), go.importObject);
+      } catch {
+        const buf = await (await fetch(wasmURL)).arrayBuffer();
+        result = await WebAssembly.instantiate(buf, go.importObject);
+      }
+    } else {
+      const buf = await (await fetch(wasmURL)).arrayBuffer();
+      result = await WebAssembly.instantiate(buf, go.importObject);
+    }
+    go.run(result.instance);
+    await ready;
+    $("conn-dot").classList.add("is-live");
+    $("conn-label").textContent = "In-Browser Go WASM";
+    window.ap2WasmBridge.onEvent((raw) => {
+      try {
+        appendEvent(JSON.parse(raw));
+      } catch {
+        // ignore malformed event frames
+      }
+    });
+    const s = await api("/api/state");
+    renderState(s);
+  }
+
+  if (isWasmMode) {
+    bootWasm().catch((err) => {
+      $("conn-label").textContent = "WASM failed: " + err.message;
+    });
+  } else {
+    api("/api/state")
+      .then((s) => {
+        renderState(s);
+        connectSSE();
+      })
+      .catch((err) => {
+        $("conn-label").textContent = "Backend unreachable: " + err.message;
+      });
+  }
 })();

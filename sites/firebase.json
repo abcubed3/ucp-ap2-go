@@ -17,9 +17,30 @@
                             "value": "nosniff"
                         }
                     ]
+                },
+                {
+                    "source": "**/*.wasm",
+                    "headers": [
+                        {
+                            "key": "Content-Type",
+                            "value": "application/wasm"
+                        },
+                        {
+                            "key": "Cache-Control",
+                            "value": "public, max-age=3600"
+                        }
+                    ]
                 }
             ],
             "rewrites": [
+                {
+                    "source": "/demo",
+                    "destination": "/demo/index.html"
+                },
+                {
+                    "source": "/demo/**",
+                    "destination": "/demo/index.html"
+                },
                 {
                     "source": "/connect",
                     "destination": "/_go/connect.html"
@@ -59,9 +80,30 @@
                             "value": "nosniff"
                         }
                     ]
+                },
+                {
+                    "source": "**/*.wasm",
+                    "headers": [
+                        {
+                            "key": "Content-Type",
+                            "value": "application/wasm"
+                        },
+                        {
+                            "key": "Cache-Control",
+                            "value": "public, max-age=3600"
+                        }
+                    ]
                 }
             ],
             "rewrites": [
+                {
+                    "source": "/demo",
+                    "destination": "/demo/index.html"
+                },
+                {
+                    "source": "/demo/**",
+                    "destination": "/demo/index.html"
+                },
                 {
                     "source": "/otel",
                     "destination": "/_go/otel.html"

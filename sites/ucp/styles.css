@@ -133,6 +133,24 @@ h1, h2 { font-family: var(--display); font-weight: 500; letter-spacing: -.065em;
   .closing { min-height: 335px; margin-block: 42px; }.closing-content { padding: 40px 24px; }.closing h2 { font-size: 40px; }.closing-orbit { right: -105px; width: 210px; height: 210px; opacity: .55; }
   .footer-inner { min-height: 0; flex-wrap: wrap; justify-content: space-between; padding-block: 20px; }.footer-note { order: 3; width: 100%; }.footer-links { gap: 13px; font-size: 8px; }
 }
+.demo-section { padding-block: 86px; border-top: 1px solid var(--line); background: #eceee8; }
+.demo-launcher { margin-top: 34px; border: 1px solid #343e37; border-radius: 6px; overflow: hidden; background: var(--dark); color: #f3f4ec; box-shadow: 0 24px 60px rgb(32 41 35 / 14%); }
+.demo-preview { display: grid; grid-template-columns: 1.35fr .65fr; gap: 36px; align-items: center; padding: 34px 36px; }
+.demo-kicker { display: block; margin-bottom: 10px; color: var(--coral); font: 9px var(--mono); letter-spacing: .12em; }
+.demo-preview h3 { margin: 0 0 10px; font: 500 28px var(--display); letter-spacing: -.04em; }
+.demo-preview p { max-width: 520px; margin: 0 0 22px; color: #c0c8bd; font-size: 13px; line-height: 1.65; }
+.demo-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; }
+.demo-actions button { border: 0; cursor: pointer; }
+.demo-fullscreen { color: #d7ded3; font-size: 11px; font-weight: 650; border-bottom: 1px solid #66736a; padding-bottom: 3px; }
+.demo-facts { display: grid; grid-template-columns: 1fr; gap: 10px; padding-left: 26px; border-left: 1px solid #3a4640; color: #c0c8bd; font: 10px var(--mono); }
+.demo-facts strong { color: var(--coral); }
+.demo-frame-wrap iframe { display: block; width: 100%; min-height: 780px; border: 0; background: var(--paper); }
+
+@media (max-width: 920px) {
+  .demo-preview { grid-template-columns: 1fr; gap: 22px; }
+  .demo-facts { padding-left: 0; padding-top: 18px; border-left: 0; border-top: 1px solid #3a4640; grid-template-columns: 1fr 1fr; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
 }

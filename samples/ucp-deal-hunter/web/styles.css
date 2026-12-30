@@ -22,6 +22,7 @@
 }
 
 * { box-sizing: border-box; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(--body); font-size: 13px; -webkit-font-smoothing: antialiased; }
 body.is-embed .topbar { display: none; }
 body.is-embed .studio { padding: 12px; max-width: none; }

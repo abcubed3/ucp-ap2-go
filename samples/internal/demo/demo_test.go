@@ -1,8 +1,10 @@
 package demo
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -69,5 +71,48 @@ func TestFormatUSD(t *testing.T) {
 	}
 	if got := FormatUSD(-250); got != "-$2.50" {
 		t.Fatalf("FormatUSD(-250) = %q", got)
+	}
+}
+
+func TestEventBusListenerAndReset(t *testing.T) {
+	t.Parallel()
+	bus := NewEventBus(8)
+	var got []string
+	unsub := bus.AddListener(func(ev ProtocolEvent) {
+		got = append(got, ev.Kind)
+	})
+	bus.Publish(ProtocolEvent{Kind: "hello"})
+	bus.Reset()
+	unsub()
+	bus.Publish(ProtocolEvent{Kind: "after-unsub"})
+
+	if len(got) != 2 || got[0] != "hello" || got[1] != "reset" {
+		t.Fatalf("unexpected listener events: %+v", got)
+	}
+}
+
+func TestInMemRouterRoundTrip(t *testing.T) {
+	t.Parallel()
+	rt := NewInMemRouter()
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /echo", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		w.Header().Set("X-Echo-URI", r.RequestURI)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write(b)
+	})
+	if err := rt.Register("http://127.0.0.1:18001", mux); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	client := &http.Client{Transport: rt}
+	resp, err := client.Post("http://127.0.0.1:18001/echo?x=1", "text/plain", strings.NewReader("hi"))
+	if err != nil {
+		t.Fatalf("Post: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusCreated || string(body) != "hi" || resp.Header.Get("X-Echo-URI") != "/echo?x=1" {
+		t.Fatalf("unexpected response: status=%d body=%q uri=%q", resp.StatusCode, body, resp.Header.Get("X-Echo-URI"))
 	}
 }

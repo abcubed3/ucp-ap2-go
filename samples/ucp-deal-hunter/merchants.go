@@ -9,7 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
+	"io"
 	"net/http"
 	"slices"
 	"sort"
@@ -387,8 +387,8 @@ func (m *coffeeMerchant) find(sku string) (merchantCatalogItem, bool) {
 type managedMerchant struct {
 	info     MerchantInfo
 	svc      *coffeeMerchant
-	server   *http.Server
-	upstream *http.Server
+	server   io.Closer
+	upstream io.Closer
 	priv     *ecdsa.PrivateKey
 	profile  *discovery.Profile
 	client   transport.CommerceClient
@@ -403,6 +403,9 @@ type DealHunter struct {
 	clock   func() time.Time
 	llmMode string
 
+	inMemRouter *demo.InMemRouter
+	httpClient  *http.Client
+
 	agentUCPPriv   *ecdsa.PrivateKey
 	agentAP2Priv   ed25519.PrivateKey
 	agentAP2JWK    *vdc.JWK
@@ -411,7 +414,7 @@ type DealHunter struct {
 	processorPub   ed25519.PublicKey
 	processorPriv  ed25519.PrivateKey
 
-	agentServer  *http.Server
+	agentServer  io.Closer
 	agentBaseURL string
 	agentProfile *discovery.Profile
 	webhookURL   string
@@ -427,9 +430,7 @@ type DealHunter struct {
 	mpp *processor.Processor
 }
 
-// NewDealHunter starts all 3 live loopback merchants, the legacy upstream
-// server behind ucp/transport/proxy, and the Agent profile/webhook server.
-func NewDealHunter(bus *demo.EventBus) (*DealHunter, error) {
+func newDealHunterWithMode(bus *demo.EventBus, inMemRouter *demo.InMemRouter) (*DealHunter, error) {
 	agentUCPPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -455,9 +456,23 @@ func NewDealHunter(bus *demo.EventBus) (*DealHunter, error) {
 		return nil, err
 	}
 
+	var (
+		httpClient  *http.Client
+		fetcherOpts = []discovery.Option{discovery.WithAllowInsecureLoopback(true)}
+	)
+	if inMemRouter != nil {
+		httpClient = &http.Client{Transport: inMemRouter}
+		fetcherOpts = append(fetcherOpts,
+			discovery.WithHTTPClient(httpClient),
+			discovery.WithAllowPrivateNetworks(true),
+		)
+	}
+
 	h := &DealHunter{
 		bus:           bus,
 		clock:         func() time.Time { return time.Now().UTC() },
+		inMemRouter:   inMemRouter,
+		httpClient:    httpClient,
 		agentUCPPriv:  agentUCPPriv,
 		agentAP2Priv:  agentAP2Priv,
 		agentAP2JWK:   agentAP2JWK,
@@ -465,7 +480,7 @@ func NewDealHunter(bus *demo.EventBus) (*DealHunter, error) {
 		cpPriv:        cpPriv,
 		processorPub:  processorPub,
 		processorPriv: processorPriv,
-		fetcher:       discovery.NewFetcher(discovery.WithAllowInsecureLoopback(true)),
+		fetcher:       discovery.NewFetcher(fetcherOpts...),
 		budget: BudgetState{
 			LimitCents:     dhDefaultBudget,
 			LimitText:      demo.FormatUSD(dhDefaultBudget),
@@ -488,12 +503,16 @@ func NewDealHunter(bus *demo.EventBus) (*DealHunter, error) {
 		return nil, err
 	}
 
+	mode := "live TCP loopback"
+	if inMemRouter != nil {
+		mode = "in-memory http.RoundTripper"
+	}
 	bus.Publish(demo.ProtocolEvent{
 		From:     "system",
 		To:       "agent",
 		Protocol: "UCP",
 		Kind:     "boot",
-		Summary:  "Started 3 live UCP 2026-08-25 merchants (MCP, A2A v1.0, Reverse-Proxy REST) + RFC 9421 Webhook Receiver",
+		Summary:  fmt.Sprintf("Started 3 UCP 2026-08-25 merchants (MCP, A2A v1.0, Reverse-Proxy REST) + RFC 9421 Webhooks (%s)", mode),
 		Status:   "ok",
 	})
 	return h, nil
@@ -528,16 +547,18 @@ func (h *DealHunter) initAP2Engines() error {
 }
 
 func (h *DealHunter) startAgentHost() error {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	mux := http.NewServeMux()
+	baseURL, closer, err := h.bindService(mux, 18090)
 	if err != nil {
 		return err
 	}
-	h.agentBaseURL = "http://" + ln.Addr().String()
+	h.agentServer = closer
+	h.agentBaseURL = baseURL
 	h.webhookURL = h.agentBaseURL + "/webhooks/orders"
 
 	agentSigJWK, err := signing.ECDSAPublicKeyToJWK("agent-ucp-p256-k1", &h.agentUCPPriv.PublicKey)
 	if err != nil {
-		_ = ln.Close()
+		_ = closer.Close()
 		return err
 	}
 	extRaw, _ := json.Marshal(h.webhookURL)
@@ -588,7 +609,7 @@ func (h *DealHunter) startAgentHost() error {
 		AllowInsecureLoopback: true,
 	})
 	if err != nil {
-		_ = ln.Close()
+		_ = closer.Close()
 		return err
 	}
 
@@ -621,13 +642,8 @@ func (h *DealHunter) startAgentHost() error {
 		}),
 	)
 
-	mux := http.NewServeMux()
 	mux.Handle("/.well-known/ucp", discHandler)
 	mux.Handle("/webhooks/orders", whHandler)
-	h.agentServer = demo.NewHTTPServer(ln.Addr().String(), mux)
-	go func() {
-		_ = h.agentServer.Serve(ln)
-	}()
 	return nil
 }
 
@@ -725,23 +741,31 @@ func makeMerchantProfile(baseURL, tx, endpoint string, sigKey schema.SigningKey,
 	}
 }
 
+func (h *DealHunter) webhookSenderOpts(keyID string, priv *ecdsa.PrivateKey, baseURL string) []webhooks.SenderOption {
+	opts := []webhooks.SenderOption{
+		webhooks.WithSigningKey(keyID, priv),
+		webhooks.WithMerchantProfileURL(baseURL + "/.well-known/ucp"),
+		webhooks.WithAllowInsecureLoopback(true),
+	}
+	if h.httpClient != nil {
+		opts = append(opts, webhooks.WithHTTPClient(h.httpClient), webhooks.WithAllowPrivateNetworks(true))
+	}
+	return opts
+}
+
 func (h *DealHunter) startMCPMerchant() (*managedMerchant, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	mux := http.NewServeMux()
+	baseURL, srv, err := h.bindService(mux, 18091)
 	if err != nil {
 		return nil, err
 	}
-	baseURL := "http://" + ln.Addr().String()
 	endpoint := baseURL + "/mcp"
 	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	sigKey, _ := signing.ECDSAPublicKeyToJWK("roast-p256-k1", &priv.PublicKey)
 
-	sender, err := webhooks.NewSender(
-		webhooks.WithSigningKey("roast-p256-k1", priv),
-		webhooks.WithMerchantProfileURL(baseURL+"/.well-known/ucp"),
-		webhooks.WithAllowInsecureLoopback(true),
-	)
+	sender, err := webhooks.NewSender(h.webhookSenderOpts("roast-p256-k1", priv, baseURL)...)
 	if err != nil {
-		_ = ln.Close()
+		_ = srv.Close()
 		return nil, err
 	}
 	svc := newCoffeeMerchant(
@@ -761,7 +785,7 @@ func (h *DealHunter) startMCPMerchant() (*managedMerchant, error) {
 		AllowInsecureLoopback: true,
 	})
 	if err != nil {
-		_ = ln.Close()
+		_ = srv.Close()
 		return nil, err
 	}
 
@@ -778,17 +802,18 @@ func (h *DealHunter) startMCPMerchant() (*managedMerchant, error) {
 		}),
 	)
 
-	mux := http.NewServeMux()
 	mux.Handle("/.well-known/ucp", discHandler)
 	mux.Handle("/mcp", mcpHandler)
-	srv := demo.NewHTTPServer(ln.Addr().String(), mux)
-	go func() { _ = srv.Serve(ln) }()
 
-	client, err := mcp.NewClient(endpoint,
+	clientOpts := []mcp.ClientOption{
 		mcp.WithAllowInsecureLoopback(true),
-		mcp.WithAgentProfileURL(h.agentBaseURL+"/.well-known/ucp"),
+		mcp.WithAgentProfileURL(h.agentBaseURL + "/.well-known/ucp"),
 		mcp.WithSigningKey("agent-ucp-p256-k1", h.agentUCPPriv),
-	)
+	}
+	if h.httpClient != nil {
+		clientOpts = append(clientOpts, mcp.WithHTTPClient(h.httpClient), mcp.WithAllowPrivateNetworks(true))
+	}
+	client, err := mcp.NewClient(endpoint, clientOpts...)
 	if err != nil {
 		_ = srv.Close()
 		return nil, err
@@ -814,22 +839,18 @@ func (h *DealHunter) startMCPMerchant() (*managedMerchant, error) {
 }
 
 func (h *DealHunter) startA2AMerchant() (*managedMerchant, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	mux := http.NewServeMux()
+	baseURL, srv, err := h.bindService(mux, 18092)
 	if err != nil {
 		return nil, err
 	}
-	baseURL := "http://" + ln.Addr().String()
 	endpoint := baseURL + "/a2a"
 	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	sigKey, _ := signing.ECDSAPublicKeyToJWK("apex-p256-k1", &priv.PublicKey)
 
-	sender, err := webhooks.NewSender(
-		webhooks.WithSigningKey("apex-p256-k1", priv),
-		webhooks.WithMerchantProfileURL(baseURL+"/.well-known/ucp"),
-		webhooks.WithAllowInsecureLoopback(true),
-	)
+	sender, err := webhooks.NewSender(h.webhookSenderOpts("apex-p256-k1", priv, baseURL)...)
 	if err != nil {
-		_ = ln.Close()
+		_ = srv.Close()
 		return nil, err
 	}
 	svc := newCoffeeMerchant(
@@ -849,7 +870,7 @@ func (h *DealHunter) startA2AMerchant() (*managedMerchant, error) {
 		AllowInsecureLoopback: true,
 	})
 	if err != nil {
-		_ = ln.Close()
+		_ = srv.Close()
 		return nil, err
 	}
 
@@ -875,18 +896,19 @@ func (h *DealHunter) startA2AMerchant() (*managedMerchant, error) {
 		}),
 	)
 
-	mux := http.NewServeMux()
 	mux.Handle("/.well-known/ucp", discHandler)
 	mux.Handle("/.well-known/", a2aHandler)
 	mux.Handle("/a2a", a2aHandler)
-	srv := demo.NewHTTPServer(ln.Addr().String(), mux)
-	go func() { _ = srv.Serve(ln) }()
 
-	client, err := a2a.NewClient(endpoint,
+	clientOpts := []a2a.ClientOption{
 		a2a.WithAllowInsecureLoopback(true),
-		a2a.WithAgentProfileURL(h.agentBaseURL+"/.well-known/ucp"),
+		a2a.WithAgentProfileURL(h.agentBaseURL + "/.well-known/ucp"),
 		a2a.WithSigningKey("agent-ucp-p256-k1", h.agentUCPPriv),
-	)
+	}
+	if h.httpClient != nil {
+		clientOpts = append(clientOpts, a2a.WithHTTPClient(h.httpClient), a2a.WithAllowPrivateNetworks(true))
+	}
+	client, err := a2a.NewClient(endpoint, clientOpts...)
 	if err != nil {
 		_ = srv.Close()
 		return nil, err
@@ -911,32 +933,28 @@ func (h *DealHunter) startA2AMerchant() (*managedMerchant, error) {
 
 func (h *DealHunter) startProxyRESTMerchant() (*managedMerchant, error) {
 	// 1. Start legacy unsigned REST upstream merchant.
-	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	upMux := http.NewServeMux()
+	upBaseURL, upSrv, err := h.bindService(upMux, 18093)
 	if err != nil {
 		return nil, err
 	}
-	upBaseURL := "http://" + upLn.Addr().String()
 
-	// 2. Reserve proxy listener so webhook metadata references the public proxy URL.
-	pxLn, err := net.Listen("tcp", "127.0.0.1:0")
+	// 2. Bind proxy listener/route so webhook metadata references the public proxy URL.
+	pxMux := http.NewServeMux()
+	baseURL, pxSrv, err := h.bindService(pxMux, 18094)
 	if err != nil {
-		_ = upLn.Close()
+		_ = upSrv.Close()
 		return nil, err
 	}
-	baseURL := "http://" + pxLn.Addr().String()
 	endpoint := baseURL + "/ucp"
 
 	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	sigKey, _ := signing.ECDSAPublicKeyToJWK("heritage-p256-k1", &priv.PublicKey)
 
-	sender, err := webhooks.NewSender(
-		webhooks.WithSigningKey("heritage-p256-k1", priv),
-		webhooks.WithMerchantProfileURL(baseURL+"/.well-known/ucp"),
-		webhooks.WithAllowInsecureLoopback(true),
-	)
+	sender, err := webhooks.NewSender(h.webhookSenderOpts("heritage-p256-k1", priv, baseURL)...)
 	if err != nil {
-		_ = upLn.Close()
-		_ = pxLn.Close()
+		_ = upSrv.Close()
+		_ = pxSrv.Close()
 		return nil, err
 	}
 
@@ -955,10 +973,7 @@ func (h *DealHunter) startProxyRESTMerchant() (*managedMerchant, error) {
 		transport.WithProfileFetcher(h.fetcher),
 	)
 	upREST := rest.NewHandlerFromWrapper(upWrapper, rest.WithRequireSignatures(false))
-	upMux := http.NewServeMux()
 	upMux.Handle("/ucp/", http.StripPrefix("/ucp", upREST))
-	upSrv := demo.NewHTTPServer(upLn.Addr().String(), upMux)
-	go func() { _ = upSrv.Serve(upLn) }()
 
 	// 3. Front legacy upstream with ucp/transport/proxy.NewRESTProxyHandler using
 	// WithBasePath("/ucp") — NEVER http.StripPrefix — so RFC 9421 @path verifies cleanly.
@@ -969,11 +984,11 @@ func (h *DealHunter) startProxyRESTMerchant() (*managedMerchant, error) {
 	})
 	if err != nil {
 		_ = upSrv.Close()
-		_ = pxLn.Close()
+		_ = pxSrv.Close()
 		return nil, err
 	}
 
-	proxyHandler, err := proxy.NewRESTProxyHandler(upBaseURL+"/ucp",
+	proxyOpts := []proxy.Option{
 		proxy.WithBasePath("/ucp"),
 		proxy.WithAllowInsecureLoopback(true),
 		proxy.WithRequireSignatures(true),
@@ -985,24 +1000,32 @@ func (h *DealHunter) startProxyRESTMerchant() (*managedMerchant, error) {
 			transport.WithAllowInsecureLoopback(true),
 			transport.WithMerchantProfile(profile),
 		),
-	)
+	}
+	if h.inMemRouter != nil {
+		proxyOpts = append(proxyOpts,
+			proxy.WithRoundTripper(h.inMemRouter),
+			proxy.WithAllowPrivateNetworks(true),
+		)
+	}
+	proxyHandler, err := proxy.NewRESTProxyHandler(upBaseURL+"/ucp", proxyOpts...)
 	if err != nil {
 		_ = upSrv.Close()
-		_ = pxLn.Close()
+		_ = pxSrv.Close()
 		return nil, err
 	}
 
-	pxMux := http.NewServeMux()
 	pxMux.Handle("/.well-known/ucp", discHandler)
 	pxMux.Handle("/ucp/", proxyHandler)
-	pxSrv := demo.NewHTTPServer(pxLn.Addr().String(), pxMux)
-	go func() { _ = pxSrv.Serve(pxLn) }()
 
-	client, err := rest.NewClient(endpoint,
+	clientOpts := []rest.ClientOption{
 		rest.WithAllowInsecureLoopback(true),
-		rest.WithAgentProfileURL(h.agentBaseURL+"/.well-known/ucp"),
+		rest.WithAgentProfileURL(h.agentBaseURL + "/.well-known/ucp"),
 		rest.WithSigningKey("agent-ucp-p256-k1", h.agentUCPPriv),
-	)
+	}
+	if h.httpClient != nil {
+		clientOpts = append(clientOpts, rest.WithHTTPClient(h.httpClient), rest.WithAllowPrivateNetworks(true))
+	}
+	client, err := rest.NewClient(endpoint, clientOpts...)
 	if err != nil {
 		_ = pxSrv.Close()
 		_ = upSrv.Close()

@@ -273,3 +273,8 @@ tasks:
     desc: Run race tests and golangci-lint across standalone samples/
     cmds:
       - (cd samples && GOWORK=off go test -race ./... && GOWORK=off golangci-lint run -c ../.golangci.yml ./...)
+
+  site:wasm:
+    desc: Build lean Go WASM interactive demos into sites/ap2/demo and sites/ucp/demo
+    cmds:
+      - ./scripts/build-sites-wasm.sh

@@ -113,3 +113,29 @@ document.addEventListener("keydown", (event) => {
     menuToggle.focus();
   }
 });
+
+const launchDemoBtn = document.querySelector("[data-launch-demo]");
+const demoFrameWrap = document.querySelector("#demo-frame-wrap");
+if (launchDemoBtn && demoFrameWrap) {
+  launchDemoBtn.addEventListener("click", () => {
+    if (!demoFrameWrap.querySelector("iframe")) {
+      const iframe = document.createElement("iframe");
+      iframe.src = launchDemoBtn.dataset.launchDemo;
+      iframe.title = "UCP Deal Hunter Interactive Demo";
+      iframe.loading = "eager";
+      demoFrameWrap.appendChild(iframe);
+    }
+    demoFrameWrap.hidden = false;
+    launchDemoBtn.closest(".demo-preview").hidden = true;
+  });
+
+  window.addEventListener("message", (event) => {
+    if (event.origin !== window.location.origin) return;
+    if (event.data && event.data.type === "ucp-ap2-demo-resize" && event.data.sample === "ucp-deal-hunter") {
+      const iframe = demoFrameWrap.querySelector("iframe");
+      if (iframe && typeof event.data.height === "number" && event.data.height > 400) {
+        iframe.style.height = `${Math.ceil(event.data.height)}px`;
+      }
+    }
+  });
+}

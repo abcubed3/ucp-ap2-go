@@ -29,6 +29,7 @@
           <a href="#capabilities">Capabilities</a>
           <a href="#flow">How it works</a>
           <a href="#production">Production</a>
+          <a href="#live-demo">Live demo</a>
           <a class="nav-cta" href="#get-started">Get started <span aria-hidden="true">↗</span></a>
         </nav>
       </div>
@@ -160,10 +161,39 @@
         </div>
       </section>
 
+      <section class="demo-section" id="live-demo">
+        <div class="section-shell">
+          <div class="section-heading">
+            <div><span class="section-index">05 / IN-BROWSER SANDBOX</span><h2>Try AP2 v0.2 live.<br><span>Right in your browser.</span></h2></div>
+            <p>Compiled to lean Go WebAssembly with zero server calls. Test OpenID4VP delegation, selective-disclosure redactions, chaos faults, and 5-step dispute verification locally.</p>
+          </div>
+          <div class="demo-launcher" id="demo-launcher">
+            <div class="demo-preview">
+              <div class="demo-preview-copy">
+                <span class="demo-kicker">AP2 MISSION CONTROL · PURE GO WASM</span>
+                <h3>4-Role Interactive Studio</h3>
+                <p>User Wallet, AP2 Agent, Atelier Lumen merchant, VaultPay Credential Provider, and ClearSettle MPP — all executing real ES256/EdDSA cryptography in your tab.</p>
+                <div class="demo-actions">
+                  <button type="button" class="button button-lime" data-launch-demo="./demo/?embed=1">Launch AP2 Mission Control <span aria-hidden="true">→</span></button>
+                  <a class="demo-fullscreen" href="./demo/">Open fullscreen demo <span aria-hidden="true">↗</span></a>
+                </div>
+              </div>
+              <div class="demo-facts" aria-label="Sandbox capabilities">
+                <span><strong>OpenID4VP</strong> DPC delegation</span>
+                <span><strong>dSD-JWT</strong> privacy diff</span>
+                <span><strong>Chaos</strong> tamper · OTP · replay</span>
+                <span><strong>VerifyDispute</strong> 5-step audit</span>
+              </div>
+            </div>
+            <div class="demo-frame-wrap" id="demo-frame-wrap" hidden></div>
+          </div>
+        </div>
+      </section>
+
       <section class="start-section" id="get-started">
         <div class="section-shell start-layout">
           <div class="start-copy">
-            <span class="section-index">05 / ADD AP2 TO YOUR MODULE</span>
+            <span class="section-index">06 / ADD AP2 TO YOUR MODULE</span>
             <h2>One module.<br><span>No dependencies.</span></h2>
             <p>Pure Go AP2 v0.2. Bring your own transport, payment rail, and durable storage.</p>
             <div class="start-links"><a href="https://pkg.go.dev/ap2.abcubed3.dev" target="_blank" rel="noreferrer">Go package docs <span aria-hidden="true">↗</span></a><a href="https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/ap2-roles-guide.md" target="_blank" rel="noreferrer">Role-by-role guide <span aria-hidden="true">↗</span></a></div>

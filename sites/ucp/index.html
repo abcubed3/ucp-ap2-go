@@ -29,6 +29,7 @@
           <a href="#capabilities">Capabilities</a>
           <a href="#journey">Protocol flow</a>
           <a href="#production">Production</a>
+          <a href="#live-demo">Live demo</a>
           <a class="nav-cta" href="#get-started">Get started <span aria-hidden="true">↗</span></a>
         </nav>
       </div>
@@ -166,10 +167,39 @@
         </div>
       </section>
 
+      <section class="demo-section" id="live-demo">
+        <div class="section-shell">
+          <div class="section-heading">
+            <div><span class="section-index">05 / IN-BROWSER SANDBOX</span><h2>Three transports.<br><span>Zero servers.</span></h2></div>
+            <p>Compiled to Go WebAssembly over an in-memory <code>http.RoundTripper</code>. Discover, negotiate, compare deals, and execute split checkouts with RFC 9421 signing directly in your browser.</p>
+          </div>
+          <div class="demo-launcher" id="demo-launcher">
+            <div class="demo-preview">
+              <div class="demo-preview-copy">
+                <span class="demo-kicker">UCP DEAL HUNTER · PURE GO WASM</span>
+                <h3>Multi-Merchant Transport Studio</h3>
+                <p>Roast &amp; Ritual (<strong>MCP</strong>), Apex Coffee Gear (<strong>A2A v1.0</strong>), and Heritage Roasters (<strong>Reverse-Proxy REST</strong>) — all verified with ECDSA P-256 RFC 9421 signatures and inbound order webhooks.</p>
+                <div class="demo-actions">
+                  <button type="button" class="button button-coral" data-launch-demo="./demo/?embed=1">Launch UCP Deal Hunter <span aria-hidden="true">→</span></button>
+                  <a class="demo-fullscreen" href="./demo/">Open fullscreen demo <span aria-hidden="true">↗</span></a>
+                </div>
+              </div>
+              <div class="demo-facts" aria-label="Sandbox capabilities">
+                <span><strong>MCP</strong> Streamable HTTP</span>
+                <span><strong>A2A v1.0</strong> Agent Card</span>
+                <span><strong>Proxy</strong> legacy REST upgrade</span>
+                <span><strong>Webhooks</strong> RFC 9421 verified</span>
+              </div>
+            </div>
+            <div class="demo-frame-wrap" id="demo-frame-wrap" hidden></div>
+          </div>
+        </div>
+      </section>
+
       <section class="start-section" id="get-started">
         <div class="section-shell start-layout">
           <div class="start-copy">
-            <span class="section-index">05 / ADD UCP TO YOUR MODULE</span>
+            <span class="section-index">06 / ADD UCP TO YOUR MODULE</span>
             <h2>Start with the protocol.<br><span>Add observability when ready.</span></h2>
             <p>Install the UCP module on its own, or add the separate OpenTelemetry adapters alongside it.</p>
             <div class="start-links"><a href="https://pkg.go.dev/ucp.abcubed3.dev" target="_blank" rel="noreferrer">UCP package docs <span aria-hidden="true">↗</span></a><a href="https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/google-ucp-integration.md" target="_blank" rel="noreferrer">Google UCP guide <span aria-hidden="true">↗</span></a></div>

@@ -1,3 +1,5 @@
+//go:build !js
+
 package main
 
 import (
@@ -57,17 +59,6 @@ type chatRequest struct {
 	Message   string `json:"message"`
 }
 
-type toolTraceEntry struct {
-	Name   string `json:"name"`
-	Status string `json:"status"`
-}
-
-type chatResponse struct {
-	Reply     string           `json:"reply"`
-	ToolTrace []toolTraceEntry `json:"tool_trace,omitempty"`
-	State     HunterState      `json:"state"`
-}
-
 func (s *appServer) handleChat(w http.ResponseWriter, r *http.Request) {
 	var req chatRequest
 	if err := demo.ReadJSON(r, &req); err != nil {
@@ -89,21 +80,21 @@ func (s *appServer) handleChat(w http.ResponseWriter, r *http.Request) {
 		demo.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	demo.WriteJSON(w, http.StatusOK, chatResponse{
+	demo.WriteJSON(w, http.StatusOK, ChatResponse{
 		Reply:     reply,
 		ToolTrace: trace,
 		State:     s.hunter.Snapshot(),
 	})
 }
 
-func (s *appServer) runAgentTurn(ctx context.Context, sessionID, message string) (string, []toolTraceEntry, error) {
+func (s *appServer) runAgentTurn(ctx context.Context, sessionID, message string) (string, []ToolTraceEntry, error) {
 	content := &genai.Content{
 		Role:  "user",
 		Parts: []*genai.Part{{Text: message}},
 	}
 	var (
 		replyParts []string
-		trace      []toolTraceEntry
+		trace      []ToolTraceEntry
 	)
 	for ev, err := range s.agent.runner.Run(ctx, "demo-user", sessionID, content, adkagent.RunConfig{}) {
 		if err != nil {
@@ -117,10 +108,10 @@ func (s *appServer) runAgentTurn(ctx context.Context, sessionID, message string)
 				continue
 			}
 			if p.FunctionCall != nil {
-				trace = append(trace, toolTraceEntry{Name: p.FunctionCall.Name, Status: "called"})
+				trace = append(trace, ToolTraceEntry{Name: p.FunctionCall.Name, Status: "called"})
 			}
 			if p.FunctionResponse != nil {
-				trace = append(trace, toolTraceEntry{Name: p.FunctionResponse.Name, Status: "done"})
+				trace = append(trace, ToolTraceEntry{Name: p.FunctionResponse.Name, Status: "done"})
 			}
 			if ev.Content.Role == "model" && strings.TrimSpace(p.Text) != "" {
 				replyParts = append(replyParts, strings.TrimSpace(p.Text))

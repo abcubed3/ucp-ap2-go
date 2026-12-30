@@ -1,3 +1,5 @@
+//go:build !js
+
 // Command ap2-mission-control launches an interactive 4-role AP2 v0.2 + UCP
 // studio powered by Google ADK for Go, featuring live SSE protocol X-Ray,
 // selective-disclosure privacy diffs, chaos fault toggles, and a one-click

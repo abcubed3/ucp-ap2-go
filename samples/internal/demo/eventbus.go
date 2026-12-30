@@ -32,12 +32,14 @@ type ProtocolEvent struct {
 // EventBus maintains a bounded ring buffer of recent protocol events and fans
 // out live updates to SSE subscribers.
 type EventBus struct {
-	mu       sync.RWMutex
-	maxSize  int
-	events   []ProtocolEvent
-	nextSeq  atomic.Int64
-	subs     map[chan ProtocolEvent]struct{}
-	keepIntv time.Duration
+	mu        sync.RWMutex
+	maxSize   int
+	events    []ProtocolEvent
+	nextSeq   atomic.Int64
+	subs      map[chan ProtocolEvent]struct{}
+	listeners map[int64]func(ProtocolEvent)
+	nextLisID int64
+	keepIntv  time.Duration
 }
 
 // NewEventBus creates an EventBus retaining at most maxSize recent events.
@@ -46,10 +48,29 @@ func NewEventBus(maxSize int) *EventBus {
 		maxSize = defaultRingSize
 	}
 	return &EventBus{
-		maxSize:  maxSize,
-		events:   make([]ProtocolEvent, 0, maxSize),
-		subs:     make(map[chan ProtocolEvent]struct{}),
-		keepIntv: 15 * time.Second,
+		maxSize:   maxSize,
+		events:    make([]ProtocolEvent, 0, maxSize),
+		subs:      make(map[chan ProtocolEvent]struct{}),
+		listeners: make(map[int64]func(ProtocolEvent)),
+		keepIntv:  15 * time.Second,
+	}
+}
+
+// AddListener registers a callback invoked synchronously whenever an event is
+// published or the bus is reset (useful for browser WASM bridges).
+func (b *EventBus) AddListener(fn func(ProtocolEvent)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	b.mu.Lock()
+	id := b.nextLisID
+	b.nextLisID++
+	b.listeners[id] = fn
+	b.mu.Unlock()
+	return func() {
+		b.mu.Lock()
+		delete(b.listeners, id)
+		b.mu.Unlock()
 	}
 }
 
@@ -80,7 +101,17 @@ func (b *EventBus) Publish(ev ProtocolEvent) ProtocolEvent {
 			// Drop oldest event for slow subscribers instead of blocking producers.
 		}
 	}
+	var listeners []func(ProtocolEvent)
+	if len(b.listeners) > 0 {
+		listeners = make([]func(ProtocolEvent), 0, len(b.listeners))
+		for _, fn := range b.listeners {
+			listeners = append(listeners, fn)
+		}
+	}
 	b.mu.Unlock()
+	for _, fn := range listeners {
+		fn(ev)
+	}
 	return ev
 }
 
@@ -115,7 +146,17 @@ func (b *EventBus) Reset() {
 		default:
 		}
 	}
+	var listeners []func(ProtocolEvent)
+	if len(b.listeners) > 0 {
+		listeners = make([]func(ProtocolEvent), 0, len(b.listeners))
+		for _, fn := range b.listeners {
+			listeners = append(listeners, fn)
+		}
+	}
 	b.mu.Unlock()
+	for _, fn := range listeners {
+		fn(resetEv)
+	}
 }
 
 // Subscribe registers a buffered event channel and returns an unsubscribe func.

@@ -31,6 +31,18 @@ task sample:ucp
 task check:samples
 ```
 
+## In-Browser WebAssembly Builds (`sites/ap2` & `sites/ucp`)
+
+Both samples compile to lean, server-free `js/wasm` bundles (excluding `google.golang.org/adk/v2` and `net.Listen` via `//go:build !js` / `//go:build js && wasm`) and are embedded directly into the marketing sites under `/demo/`:
+
+```sh
+task site:wasm
+# or: ./scripts/build-sites-wasm.sh
+```
+
+- `sites/ap2/demo/ap2-mission-control.wasm` runs all 4 AP2 v0.2 roles in-browser.
+- `sites/ucp/demo/ucp-deal-hunter.wasm` runs all 3 UCP `2026-08-25` merchants (MCP, A2A v1.0, Reverse-Proxy REST) and RFC 9421 webhooks in-browser over `demo.InMemRouter`.
+
 ## Shared Flags & Environment Variables
 
 | Flag / Env | Default | Purpose |

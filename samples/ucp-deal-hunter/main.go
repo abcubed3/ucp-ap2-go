@@ -1,3 +1,5 @@
+//go:build !js
+
 // Command ucp-deal-hunter launches an interactive multi-merchant UCP 2026-08-25
 // + AP2 v0.2 demo powered by Google ADK for Go, discovering and negotiating
 // across 3 live loopback merchants speaking MCP, A2A v1.0, and Reverse-Proxy REST.
