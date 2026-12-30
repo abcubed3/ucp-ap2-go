@@ -185,10 +185,8 @@ func reconcileActionOutcomeLoop(
 		nextActions := payment.FindAuthenticationActions(chk.Actions)
 		completed := chk.Status == "completed"
 		fallback := ""
-		if !completed && chk.ContinueURL != "" {
-			if _, vErr := transport.ValidateContinueURL(chk.ContinueURL); vErr == nil {
-				fallback = chk.ContinueURL
-			}
+		if !completed {
+			fallback = validatedContinueURLFallback(chk.ContinueURL)
 		}
 		return &ReconcileOutcome{
 			Checkout:            chk,
@@ -221,10 +219,8 @@ func reconcileActionOutcomeLoop(
 			completed := chk.Status == "completed"
 			if chk.Status != "complete_in_progress" || hasNextAuthenticationAction(nextActions, currentActionID) {
 				fallback := ""
-				if !completed && chk.Status != "complete_in_progress" && chk.ContinueURL != "" {
-					if _, vErr := transport.ValidateContinueURL(chk.ContinueURL); vErr == nil {
-						fallback = chk.ContinueURL
-					}
+				if !completed && chk.Status != "complete_in_progress" {
+					fallback = validatedContinueURLFallback(chk.ContinueURL)
 				}
 				return &ReconcileOutcome{
 					Checkout:            chk,
@@ -247,7 +243,7 @@ func reconcileActionOutcomeLoop(
 				return &ReconcileOutcome{
 					Checkout:            chk,
 					NextActions:         nextActions,
-					ContinueURLFallback: chk.ContinueURL,
+					ContinueURLFallback: validatedContinueURLFallback(chk.ContinueURL),
 					Polls:               polls,
 					Completed:           false,
 				}, nil
@@ -258,7 +254,7 @@ func reconcileActionOutcomeLoop(
 				return &ReconcileOutcome{
 					Checkout:            chk,
 					NextActions:         nextActions,
-					ContinueURLFallback: chk.ContinueURL,
+					ContinueURLFallback: validatedContinueURLFallback(chk.ContinueURL),
 					Polls:               polls,
 					Completed:           false,
 				}, nil
@@ -277,6 +273,16 @@ func reconcileActionOutcomeLoop(
 	default:
 		return nil, fmt.Errorf("%w: unsupported trigger %q", ErrInvalidReconcileInput, trigger)
 	}
+}
+
+func validatedContinueURLFallback(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if _, err := transport.ValidateContinueURL(raw); err != nil {
+		return ""
+	}
+	return raw
 }
 
 func hasNextAuthenticationAction(actions map[string][]schema.PaymentAction, currentActionID string) bool {
