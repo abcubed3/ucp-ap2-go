@@ -4,10 +4,12 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>UCP Deal Hunter — Multi-Merchant MCP · A2A · Proxy Studio</title>
-    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="./demo-a11y.css" />
+    <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <header class="topbar" id="topbar">
+    <a class="skip-link" href="#main">Skip to interactive studio</a>
+    <header class="topbar" id="topbar" data-surface="dark">
       <div class="topbar-inner">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -15,14 +17,14 @@
           <span class="chip chip-coral">UCP 2026-08-25 · MCP · A2A · Proxy</span>
         </div>
         <div class="topbar-actions">
-          <span class="status-pill"><i id="conn-dot"></i><span id="conn-label">Connecting SSE…</span></span>
+          <span class="status-pill"><i id="conn-dot"></i><span id="conn-label" role="status" aria-live="polite" aria-atomic="true">Connecting SSE…</span></span>
           <span class="chip" id="llm-chip">LLM: mock</span>
           <button type="button" class="btn-ghost" id="btn-reset">Reset Session</button>
         </div>
       </div>
     </header>
 
-    <main class="studio">
+    <main class="studio" id="main" tabindex="-1">
       <!-- Left Column: Shared Budget + ADK Deal Hunter Chat -->
       <section class="pane pane-left">
         <div class="card budget-card">
@@ -31,9 +33,9 @@
               <span class="eyebrow">SHARED AUTONOMOUS BUDGET · CREDENTIAL PROVIDER</span>
               <h2>Multi-Merchant Spend Guard</h2>
             </div>
-            <span class="badge" id="budget-badge">$160.00 left</span>
+            <span class="badge" id="budget-badge" role="status" aria-live="polite" aria-atomic="true">$160.00 left</span>
           </div>
-          <div class="meter-track">
+          <div class="meter-track" id="budget-meter" role="progressbar" aria-label="Autonomous budget spent" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="$0.00 of $160.00 spent (0%)">
             <div class="meter-fill" id="budget-fill" style="width: 0%"></div>
           </div>
           <div class="meter-labels">
@@ -75,7 +77,7 @@
 
       <!-- Right Column: 3-Merchant Cards + Inspector Tabs -->
       <section class="pane pane-right">
-        <div class="card merchants-card">
+        <div class="card merchants-card" data-surface="dark">
           <div class="card-head">
             <div>
               <span class="eyebrow">LIVE HETEROGENEOUS TRANSPORTS</span>
@@ -87,26 +89,29 @@
         </div>
 
         <div class="card inspector-card">
-          <div class="tabs" role="tablist">
-            <button type="button" class="tab is-active" data-tab="matrix" role="tab">Price &amp; Savings Matrix</button>
-            <button type="button" class="tab" data-tab="wire" role="tab">Live Wire Feed</button>
-            <button type="button" class="tab" data-tab="orders" role="tab">Orders &amp; Webhooks</button>
+          <div class="tabs" role="tablist" aria-label="Deal hunter inspector views">
+            <button type="button" class="tab is-active" id="tab-btn-matrix" data-tab="matrix" role="tab" aria-selected="true" aria-controls="tab-matrix" tabindex="0">Price &amp; Savings Matrix</button>
+            <button type="button" class="tab" id="tab-btn-wire" data-tab="wire" role="tab" aria-selected="false" aria-controls="tab-wire" tabindex="-1">Live Wire Feed</button>
+            <button type="button" class="tab" id="tab-btn-orders" data-tab="orders" role="tab" aria-selected="false" aria-controls="tab-orders" tabindex="-1">Orders &amp; Webhooks</button>
           </div>
 
-          <div class="tab-panel is-active" id="tab-matrix">
+          <div class="tab-panel is-active" id="tab-matrix" role="tabpanel" aria-labelledby="tab-btn-matrix">
             <div id="matrix-root" class="empty-state">Click <strong>Compare Deals</strong> to query MCP, A2A, and Reverse-Proxy REST concurrently and calculate optimal split-cart savings.</div>
           </div>
 
-          <div class="tab-panel" id="tab-wire">
+          <div class="tab-panel" id="tab-wire" role="tabpanel" aria-labelledby="tab-btn-wire" hidden>
             <div class="timeline" id="timeline"></div>
           </div>
 
-          <div class="tab-panel" id="tab-orders">
+          <div class="tab-panel" id="tab-orders" role="tabpanel" aria-labelledby="tab-btn-orders" hidden>
             <div id="orders-root" class="empty-state">Execute a split checkout to inspect multi-merchant receipts and verified RFC 9421 order webhooks.</div>
           </div>
         </div>
       </section>
     </main>
+
+    <div class="sr-only" id="status-region" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div class="sr-only" id="alert-region" role="alert" aria-live="assertive" aria-atomic="true"></div>
 
     <script src="app.js"></script>
   </body>

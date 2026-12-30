@@ -6,10 +6,16 @@
   --ink-muted: #5b6157;
   --ink-subtle: #565c52;
   --line: #dcded7;
+  --control-border: #7a8177;
+  --control-border-dark: #76857b;
   --dark: #202923;
   --dark-soft: #29332d;
   --coral: #ff9678;
   --sage: #aab99e;
+  --focus-ring-light: #8c523f;
+  --focus-ring-dark: var(--coral);
+  --skip-bg: var(--coral);
+  --skip-ink: var(--ink);
   --ok-bg: #e7f2e3;
   --ok-ink: #2c5b34;
   --warn-bg: #fff4df;
@@ -22,7 +28,6 @@
 }
 
 * { box-sizing: border-box; }
-.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(--body); font-size: 13px; -webkit-font-smoothing: antialiased; }
 body.is-embed .topbar { display: none; }
 body.is-embed .studio { padding: 12px; max-width: none; }
@@ -67,7 +72,7 @@ h2 { margin: 0; font: 600 17px var(--display); letter-spacing: -.03em; }
 .perk-pill code { font: 10px var(--mono); color: #2f5745; }
 
 .prompt-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
-.prompt-chip { padding: 5px 9px; border: 1px solid var(--line); border-radius: 999px; background: #f0f2ec; color: var(--ink); font-size: 10px; font-weight: 600; cursor: pointer; }
+.prompt-chip { padding: 5px 9px; border: 1px solid var(--control-border); border-radius: 999px; background: #f0f2ec; color: var(--ink); font-size: 10px; font-weight: 600; cursor: pointer; }
 .prompt-chip:hover { background: var(--coral); border-color: #d6765b; color: #2a1f1a; }
 
 .chat-log { height: 360px; overflow-y: auto; border: 1px solid var(--line); border-radius: 4px; padding: 12px; background: #f8f9f5; display: flex; flex-direction: column; gap: 10px; }
@@ -82,12 +87,12 @@ h2 { margin: 0; font: 600 17px var(--display); letter-spacing: -.03em; }
 .tool-pill { font: 9px var(--mono); padding: 2px 6px; border-radius: 3px; background: #edf0e7; color: #3d563f; }
 
 .chat-form { display: flex; gap: 8px; margin-top: 10px; }
-.chat-form input { flex: 1; padding: 9px 12px; border: 1px solid var(--line); border-radius: 4px; font-size: 12px; background: #fff; }
+.chat-form input { flex: 1; padding: 9px 12px; border: 1px solid var(--control-border); border-radius: 4px; font-size: 12px; background: #fff; }
 
 .btn-coral { border: 0; border-radius: 4px; background: var(--coral); color: #2f231e; font-weight: 700; font-size: 11px; padding: 8px 14px; cursor: pointer; }
 .btn-coral:hover { background: #ffab92; }
 .btn-coral:disabled { opacity: .6; cursor: wait; }
-.btn-ghost { border: 1px solid #48544c; border-radius: 4px; background: transparent; color: #d8ddd3; font-size: 11px; padding: 5px 10px; cursor: pointer; }
+.btn-ghost { border: 1px solid var(--control-border-dark); border-radius: 4px; background: transparent; color: #d8ddd3; font-size: 11px; padding: 5px 10px; cursor: pointer; }
 .btn-outline { border: 1px solid var(--coral); border-radius: 4px; background: transparent; color: var(--coral); font-size: 11px; font-weight: 600; padding: 6px 10px; cursor: pointer; }
 .btn-outline:hover { background: var(--coral); color: #2f231e; }
 
@@ -103,7 +108,7 @@ h2 { margin: 0; font: 600 17px var(--display); letter-spacing: -.03em; }
 .cap-chips { display: flex; flex-wrap: wrap; gap: 3px; }
 .cap-chip { font: 8px var(--mono); padding: 2px 5px; border-radius: 2px; background: #202923; border: 1px solid #49574d; color: #c7d4bc; }
 
-.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 12px; overflow-x: auto; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 0 -4px 12px; padding: 4px 4px 0; overflow-x: auto; }
 .tab { border: 0; border-bottom: 2px solid transparent; background: transparent; padding: 8px 12px; font-size: 11px; font-weight: 650; color: var(--ink-muted); cursor: pointer; white-space: nowrap; }
 .tab.is-active { color: var(--ink); border-bottom-color: #c2654b; }
 .tab-panel { display: none; }
