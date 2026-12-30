@@ -71,7 +71,7 @@ The repository uses a single **Go `1.27+`** `go.work` workspace at the repo root
   - **AP2 Mandates, `merchant_authorization`, & Receipts (JWS / SD-JWT)**: **ECDSA P-256 (`ES256`)** or **Ed25519 (`EdDSA`)**. Wrap signers with `vdc.NewCachedPublicKeySigner` to avoid per-signature KMS `GetPublicKey` RPCs.
 - **Fail-closed JOSE & Verification**: Reject `alg: "none"`, unsupported `crit`, duplicate JSON keys, missing `kb+jwt`, non-`sig` JWK `use`, ambiguous empty `kid`, and missing checkout binding (`verify.ErrMissingCheckoutBinding` unless `AllowMissingCheckoutPayload` is explicitly set).
 - **SSRF & URL Hygiene**: Outbound URLs require `https://`, reject `userinfo` and redirects (`http.ErrUseLastResponse`), and enforce `SSRFDialControl` (blocking loopback, RFC 1918, link-local, ULA, CGNAT, NAT64, Teredo, 6to4) even when callers pass a custom `*http.Client`.
-  - `WithAllowPrivateNetworks(true)` is **test-harness only** (`ucpcheck`).
+  - `WithAllowPrivateNetworks(true)` is **test-harness only** (`ucpcheck`) for caller-influenced URLs (`UCP-Agent` discovery, webhooks, and general `ucp/discovery` fetchers); `proxy.WithAllowPrivateNetworks(true)` is allowed in production for operator-configured static private upstreams while `UCP-Agent` discovery stays fail-closed under `SSRFDialControl` (see `SECURITY.md`).
   - `WithAllowInsecureLoopback(true)` is **local dev / trusted loopback sidecar only**.
 - **PII & Money**:
   - `schema.RecoverableError.Error()` must never include buyer PII; sanitize messages via `transport.SanitizeMessage` / `SanitizeRecoverableError` (strips emails, phones, URL `userinfo`, Luhn-validated PANs).

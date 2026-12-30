@@ -92,31 +92,38 @@ See [Merchant Server Guide](https://github.com/abcubed3/ucp-ap2-go/blob/main/doc
 Place `proxy.NewRESTProxyHandler` and `proxy.NewMCPProxyHandler` in front of existing Python, Node.js, Java, or Ruby merchant backends without rewriting them in Go:
 
 ```go
+wrapperOpts := []transport.WrapperOption{
+	transport.WithServerProfiles(prof20261115, prof20260825),
+	transport.WithCheckoutSessionStore(redisCheckoutStore),
+	transport.WithIdempotencyStore(redisIdempotencyStore),
+}
+
+ap2Cfg := ap2bridge.CheckoutMiddlewareConfig{
+	MerchantSigner:       kmsSigner,
+	MerchantKeyID:        "merch-k1",
+	ExpectedMerchantID:   "https://merchant.example",
+	ExpectedAudience:     "https://merchant.example",
+	CheckoutSessionStore: redisCheckoutStore,
+	RedemptionStore:      pgRedemptionStore,
+	ResolveTrustAnchors:  resolveBuyerJWK,
+	IssueReceipts:        issueReceipts,
+}
+
 restProxy, err := proxy.NewRESTProxyHandler(
 	"https://backend.internal.example",
 	proxy.WithBasePath("/ucp"),
+	proxy.WithAllowPrivateNetworks(true), // required when backend.internal.example resolves to a private RFC 1918/VPC IP
 	proxy.WithRequireSignatures(true),
-	proxy.WithWrapperOptions(
-		transport.WithServerProfiles(prof20261115, prof20260825),
-		transport.WithCheckoutSessionStore(redisCheckoutStore),
-		transport.WithIdempotencyStore(redisIdempotencyStore),
-	),
-	proxy.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{
-		MerchantSigner:       kmsSigner,
-		MerchantKeyID:        "merch-k1",
-		ExpectedMerchantID:   "https://merchant.example",
-		ExpectedAudience:     "https://merchant.example",
-		CheckoutSessionStore: redisCheckoutStore,
-		RedemptionStore:      pgRedemptionStore,
-		ResolveTrustAnchors:  resolveBuyerJWK,
-		IssueReceipts:        issueReceipts,
-	}),
+	proxy.WithWrapperOptions(wrapperOpts...),
+	proxy.WithAP2Config(ap2Cfg),
 )
 
 mcpProxy, err := proxy.NewMCPProxyHandler(
 	"https://backend.internal.example/mcp",
+	proxy.WithAllowPrivateNetworks(true), // required when backend.internal.example resolves to a private RFC 1918/VPC IP
 	proxy.WithMCPSessionStore(redisMCPSessionStore),
 	proxy.WithRequireSignatures(true),
+	proxy.WithWrapperOptions(wrapperOpts...),
 	proxy.WithAP2Config(ap2Cfg),
 )
 ```
