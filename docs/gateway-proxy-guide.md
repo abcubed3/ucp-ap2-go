@@ -60,10 +60,14 @@ restProxy, err := proxy.NewRESTProxyHandler(
 	proxy.WithBasePath("/ucp"),
 	proxy.WithAllowPrivateNetworks(true), // required when backend.internal.example resolves to a private RFC 1918/VPC IP
 	proxy.WithRequireSignatures(true),
+	proxy.WithLogger(slog.Default()),
+	// proxy.WithDebugLogging(true), // optional verbose slog lifecycle metadata
 	proxy.WithWrapperOptions(wrapperOpts...),
 	proxy.WithAP2Config(ap2Cfg), // omit if not using AP2 mandates
 )
 ```
+
+Pass `proxy.WithLogger` and `proxy.WithDebugLogging` on `proxy.NewRESTProxyHandler` or `proxy.NewMCPProxyHandler` to emit structured `log/slog` diagnostics (automatically composed with any `transport.WithTelemetryHook` via `telemetry.NewMultiHook`).
 
 ---
 
@@ -105,6 +109,7 @@ Because the gateway terminates UCP signatures at the edge and adds `"ucp"` / `"a
 
 | Direction | Header | Behavior | Why |
 | --- | --- | --- | --- |
+| **Both** | `Request-Id` | **Resolved / generated, echoed & forwarded** | Resolves an inbound `Request-Id` or generates one at the edge, echoes it to callers, and forwards it upstream for end-to-end request correlation. |
 | **To backend** | `UCP-Negotiated-Version` | **Added** | Tells your backend which UCP date version applies to this request. |
 | **To backend** | `UCP-Session-Id` | **Added** | Identifies the negotiated UCP session/checkout. |
 | **To backend** | `traceparent`, `tracestate` | **Added** | Propagates OpenTelemetry trace context when configured. |

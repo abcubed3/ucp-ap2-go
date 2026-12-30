@@ -89,15 +89,7 @@ jobs:
           )
 
       - name: Run bounded fuzz targets
-        run: |
-          set -euo pipefail
-          (cd ap2 && go test -run=^$ -fuzz=^FuzzCanonicalize$ -fuzztime=15s ./jcs)
-          (cd ap2 && go test -run=^$ -fuzz=^FuzzParseVDC$ -fuzztime=15s ./vdc)
-          (cd ap2 && go test -run=^$ -fuzz=^FuzzVerifyChain$ -fuzztime=15s ./verify)
-          (cd ucp && go test -run=^$ -fuzz=^FuzzVerifyHTTPSignature$ -fuzztime=15s ./signing)
-          (cd connect && go test -run=^$ -fuzz=^FuzzErrorRoundTrip$ -fuzztime=15s .)
-          (cd connect && go test -run=^$ -fuzz=^FuzzProtoToPart$ -fuzztime=15s ./a2agrpc)
-          (cd connect && go test -run=^$ -fuzz=^FuzzRecoverableAndStreamPage$ -fuzztime=15s ./ucprpc)
+        run: ./scripts/run-fuzz.sh
 
       - name: Verify docs, doc-drift, SECURITY.md versions, GoDoc examples, and standalone examples (GOWORK=off)
         run: |
