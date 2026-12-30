@@ -210,6 +210,7 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 	var budgetMax int64
 	var hasBudget bool
 	var maxOccurrences *int64
+	var recurrenceFrequency string
 	payCur := verified.ClosedMandate.PaymentAmount.Currency
 	reg := opts.Registry
 	if reg == nil {
@@ -243,6 +244,11 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 				if tc.MaxOccurrences != nil && (maxOccurrences == nil || *tc.MaxOccurrences < *maxOccurrences) {
 					v := *tc.MaxOccurrences
 					maxOccurrences = &v
+				}
+				if tc.Frequency != "" && tc.Frequency != mandate.FrequencyOnDemand {
+					if recurrenceFrequency == "" || recurrenceFrequencyRank(tc.Frequency) > recurrenceFrequencyRank(recurrenceFrequency) {
+						recurrenceFrequency = tc.Frequency
+					}
 				}
 			}
 		}
@@ -285,8 +291,10 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 			IssuedAt:               now,
 			ExpiresAt:              exp,
 		},
-		BudgetCurrency: budgetCur,
-		BudgetMax:      budgetMax,
+		BudgetCurrency:      budgetCur,
+		BudgetMax:           budgetMax,
+		RecurrenceFrequency: recurrenceFrequency,
+		RecurrenceLocation:  opts.Location,
 	}, now)
 	if rErr != nil {
 		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, mapVerificationErrorToReceiptCode(rErr), rErr.Error(), now)
@@ -476,9 +484,28 @@ func (p *CredentialProvider) trySignRejectionReceipt(chainToken, code, desc stri
 	return rej
 }
 
+func recurrenceFrequencyRank(freq string) int {
+	switch freq {
+	case mandate.FrequencyDaily:
+		return 1
+	case mandate.FrequencyWeekly:
+		return 2
+	case mandate.FrequencyBiweekly:
+		return 3
+	case mandate.FrequencyMonthly:
+		return 4
+	case mandate.FrequencyQuarterly:
+		return 5
+	case mandate.FrequencyAnnually:
+		return 6
+	default:
+		return 0
+	}
+}
+
 func mapVerificationErrorToReceiptCode(err error) string {
 	switch {
-	case errors.Is(err, verify.ErrUnresolvedConstraint), errors.Is(err, verify.ErrBudgetExceeded):
+	case errors.Is(err, verify.ErrUnresolvedConstraint), errors.Is(err, verify.ErrBudgetExceeded), errors.Is(err, verify.ErrRecurrenceExceeded):
 		return receipt.ErrCodeUnresolvedConstraint
 	case errors.Is(err, verify.ErrSignatureInvalid), errors.Is(err, verify.ErrCNFKeyMismatch), errors.Is(err, verify.ErrAlgDisallowed):
 		return receipt.ErrCodeInvalidCredential
