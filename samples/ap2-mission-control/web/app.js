@@ -66,6 +66,52 @@
   const usd = (cents) => "$" + (Number(cents || 0) / 100).toFixed(2);
   let state = null;
   let activeEventSource = null;
+  let lastReplayBlocked = 0;
+  let lastPendingOtpKey = null;
+  let activeConnError = null;
+
+  function setTextIfChanged(el, text) {
+    if (!el) return false;
+    const next = String(text ?? "");
+    if (el.textContent === next) return false;
+    el.textContent = next;
+    return true;
+  }
+
+  function announceStatus(msg, priority = "polite") {
+    const text = String(msg ?? "").trim();
+    const isAssertive = priority === "assertive" || priority === "alert";
+    const el = $(isAssertive ? "alert-region" : "status-region");
+    if (!el) return;
+    if (!text) {
+      el.textContent = "";
+      return;
+    }
+    if (el.textContent === text) {
+      el.textContent = "";
+      requestAnimationFrame(() => {
+        el.textContent = text;
+      });
+    } else {
+      el.textContent = text;
+    }
+  }
+
+  function setConnectionStatus(text, { isError = false } = {}) {
+    const changed = setTextIfChanged($("conn-label"), text);
+    if (isError) {
+      if (changed || activeConnError !== text) {
+        activeConnError = text;
+        announceStatus(text, "assertive");
+      }
+    } else if (activeConnError) {
+      const alertEl = $("alert-region");
+      if (alertEl && alertEl.textContent === activeConnError) {
+        alertEl.textContent = "";
+      }
+      activeConnError = null;
+    }
+  }
 
   function highlightRole(role) {
     const map = {
@@ -128,7 +174,7 @@
     activeEventSource = es;
     es.onopen = () => {
       $("conn-dot").classList.add("is-live");
-      $("conn-label").textContent = "Live SSE Connected";
+      setConnectionStatus("Live SSE Connected");
     };
     es.onmessage = (msg) => {
       try {
@@ -139,7 +185,7 @@
     };
     es.onerror = () => {
       $("conn-dot").classList.remove("is-live");
-      $("conn-label").textContent = "Reconnecting SSE…";
+      setConnectionStatus("Reconnecting SSE…", { isError: true });
     };
   }
 
@@ -189,35 +235,62 @@
   function renderState(next) {
     state = next;
     if (!next) return;
-    $("llm-chip").textContent = `LLM: ${next.llm_mode || "mock"}`;
+    setTextIfChanged($("llm-chip"), `LLM: ${next.llm_mode || "mock"}`);
 
     const w = next.wallet || {};
     $("budget-slider").value = w.budget_cents || 20000;
-    $("budget-value").textContent = usd(w.budget_cents || 20000);
+    setTextIfChanged($("budget-value"), usd(w.budget_cents || 20000));
     document.querySelectorAll(".mode-btn").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.mode === w.mode);
     });
     const db = $("delegation-badge");
-    if (w.delegated && w.delegation_verified) {
-      db.className = "badge badge-ok";
-      db.textContent = w.mode === "direct" ? "Direct Ready" : "DPC Delegated";
-    } else {
-      db.className = "badge";
-      db.textContent = "Not Delegated";
+    const isDelegated = Boolean(w.delegated && w.delegation_verified);
+    const nextBadgeClass = isDelegated ? "badge badge-ok" : "badge";
+    const nextBadgeText = isDelegated
+      ? (w.mode === "direct" ? "Direct Ready" : "DPC Delegated")
+      : "Not Delegated";
+    if (db.className !== nextBadgeClass) {
+      db.className = nextBadgeClass;
     }
+    setTextIfChanged(db, nextBadgeText);
 
     const c = next.chaos || {};
     $("chaos-overbudget").checked = !!c.over_budget;
     $("chaos-tamper").checked = !!c.tamper_price;
     $("chaos-otp").checked = !!c.require_otp;
-    $("replay-count").textContent = next.replay_blocked > 0 ? `(${next.replay_blocked} blocked)` : "";
+    const replayBlocked = Number(next.replay_blocked || 0);
+    setTextIfChanged($("replay-count"), replayBlocked > 0 ? `(${replayBlocked} blocked)` : "");
+    if (replayBlocked !== lastReplayBlocked) {
+      lastReplayBlocked = replayBlocked;
+      setTextIfChanged(
+        $("replay-status"),
+        replayBlocked > 0
+          ? `${replayBlocked} replay ${replayBlocked === 1 ? "attempt" : "attempts"} blocked.`
+          : ""
+      );
+    }
 
     const otpCard = $("otp-card");
     if (next.pending_otp) {
+      const amountText = next.pending_otp.amount_text || "";
+      const otpKey = `${next.pending_otp.id || ""}|${amountText}`;
       otpCard.classList.remove("hidden");
-      $("otp-amount").textContent = next.pending_otp.amount_text;
+      setTextIfChanged($("otp-amount"), amountText);
+      if (otpKey !== lastPendingOtpKey) {
+        lastPendingOtpKey = otpKey;
+        announceStatus(
+          amountText
+            ? `Step-up verification required: Enter 6-digit OTP to release ${amountText}.`
+            : "Step-up verification required: Enter 6-digit OTP.",
+          "assertive"
+        );
+      }
     } else {
       otpCard.classList.add("hidden");
+      if (lastPendingOtpKey !== null) {
+        lastPendingOtpKey = null;
+        setTextIfChanged($("otp-amount"), "");
+      }
     }
 
     renderPrivacy(next.privacy);
@@ -415,6 +488,11 @@
       const resp = await api("/api/dispute", { method: "POST" });
       renderState(resp.state);
       activateTab("dispute");
+      announceStatus(
+        resp.state?.dispute?.passed
+          ? "5-step dispute audit passed."
+          : "5-step dispute audit completed."
+      );
     } catch (err) {
       appendChat("agent", `Dispute audit: ${err.message}`);
     }
@@ -425,10 +503,11 @@
     $("timeline").innerHTML = "";
     $("event-detail").classList.add("hidden");
     renderState(next);
+    announceStatus("Session reset.");
   });
 
   async function bootWasm() {
-    $("conn-label").textContent = "Loading Go WASM…";
+    setConnectionStatus("Loading Go WASM…");
     if (typeof Go === "undefined") {
       throw new Error("wasm_exec.js not loaded");
     }
@@ -451,7 +530,7 @@
     go.run(result.instance);
     await ready;
     $("conn-dot").classList.add("is-live");
-    $("conn-label").textContent = "In-Browser Go WASM";
+    setConnectionStatus("In-Browser Go WASM");
     window.ap2WasmBridge.onEvent((raw) => {
       try {
         appendEvent(JSON.parse(raw));
@@ -465,7 +544,7 @@
 
   if (isWasmMode) {
     bootWasm().catch((err) => {
-      $("conn-label").textContent = "WASM failed: " + err.message;
+      setConnectionStatus("WASM failed: " + err.message, { isError: true });
     });
   } else {
     api("/api/state")
@@ -474,7 +553,7 @@
         connectSSE();
       })
       .catch((err) => {
-        $("conn-label").textContent = "Backend unreachable: " + err.message;
+        setConnectionStatus("Backend unreachable: " + err.message, { isError: true });
       });
   }
 })();

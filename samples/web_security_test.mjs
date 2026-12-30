@@ -91,6 +91,7 @@ async function runDashboardScript(scriptPath, { search = "", origin = "http://12
     },
     setTimeout,
     clearTimeout,
+    requestAnimationFrame: (cb) => setImmediate(cb),
     console,
   };
 
