@@ -17,7 +17,7 @@
           <span class="chip chip-dark">AP2 v0.2 · UCP 2026-08-25</span>
         </div>
         <div class="topbar-actions">
-          <span class="status-pill"><i id="conn-dot"></i><span id="conn-label">Connecting SSE…</span></span>
+          <span class="status-pill"><i id="conn-dot"></i><span id="conn-label" role="status" aria-live="polite" aria-atomic="true">Connecting SSE…</span></span>
           <span class="chip" id="llm-chip">LLM: mock</span>
           <button type="button" class="btn-ghost" id="btn-reset">Reset Session</button>
         </div>
@@ -33,7 +33,7 @@
               <span class="eyebrow">USER WALLET · OpenID4VP (com.emvco.dpc)</span>
               <h2>Delegation &amp; Guardrails</h2>
             </div>
-            <span class="badge" id="delegation-badge">Not Delegated</span>
+            <span class="badge" id="delegation-badge" role="status" aria-live="polite" aria-atomic="true">Not Delegated</span>
           </div>
           <div class="wallet-controls">
             <div class="mode-toggle" role="group" aria-label="Authorization mode">
@@ -58,6 +58,7 @@
               <h3>Inject Protocol Faults Live</h3>
             </div>
             <button type="button" class="btn-danger-outline" id="btn-replay">Replay Last Mandate <span id="replay-count"></span></button>
+            <span class="sr-only" id="replay-status" role="status" aria-live="polite" aria-atomic="true"></span>
           </div>
           <div class="chaos-grid">
             <label class="chaos-toggle">
@@ -182,6 +183,9 @@
         </div>
       </section>
     </main>
+
+    <div class="sr-only" id="status-region" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div class="sr-only" id="alert-region" role="alert" aria-live="assertive" aria-atomic="true"></div>
 
     <script src="app.js"></script>
   </body>
