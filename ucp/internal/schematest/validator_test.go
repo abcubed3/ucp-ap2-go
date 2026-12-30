@@ -839,7 +839,7 @@ func TestDeterministicErrorPathsForMultipleInvalidProperties(t *testing.T) {
 	})
 }
 
-func buildValidFastPathFixture(tb testing.TB) (*Schema, any) {
+func buildValidFastPathFixture(tb testing.TB) (*Schema, []byte) {
 	tb.Helper()
 
 	rawSchema := []byte(`{
@@ -896,44 +896,331 @@ func buildValidFastPathFixture(tb testing.TB) (*Schema, any) {
 	}
 	b.WriteString(`]}`)
 
-	val, err := decodeJSON([]byte(b.String()))
-	if err != nil {
-		tb.Fatalf("decodeJSON: %v", err)
-	}
-	return s, val
+	return s, []byte(b.String())
 }
 
 func TestValidateNodeValidPathAllocs(t *testing.T) {
-	s, val := buildValidFastPathFixture(t)
+	s, raw := buildValidFastPathFixture(t)
 
 	// Sanity check that the fixture validates cleanly before measuring allocations.
-	var ps pathStack
-	if _, err := s.validateNode(&ps, s.root, val, 0, false); err != nil {
-		t.Fatalf("validateNode failed on valid fixture: %v", err)
+	if err := s.ValidateJSON(raw); err != nil {
+		t.Fatalf("ValidateJSON failed on valid fixture: %v", err)
 	}
 
-	// Non-race runs achieve 0 allocs/run; -race instrumentation adds ~6 fixed
-	// runtime allocations. Any per-item or per-node allocation regression across
-	// the 25-item fixture will exceed this threshold immediately.
-	const maxAllowedAllocs = 10.0
+	// Non-race runs achieve 0 allocs/run; -race intentionally discards 25% of
+	// sync.Pool entries and adds fixed runtime allocations. Any per-item or
+	// per-node allocation regression across the 25-item fixture will still
+	// exceed this threshold immediately.
+	const maxAllowedAllocs = 24.0
 	allocs := testing.AllocsPerRun(100, func() {
-		var stack pathStack
-		if _, err := s.validateNode(&stack, s.root, val, 0, false); err != nil {
-			t.Fatalf("validateNode: %v", err)
+		if err := s.ValidateJSON(raw); err != nil {
+			t.Fatalf("ValidateJSON: %v", err)
 		}
 	})
 	if allocs > maxAllowedAllocs {
-		t.Fatalf("validateNode valid-path allocations regressed: got %.1f allocs/run, want <= %.1f", allocs, maxAllowedAllocs)
+		t.Fatalf("ValidateJSON valid-path allocations regressed: got %.1f allocs/run, want <= %.1f", allocs, maxAllowedAllocs)
 	}
 }
 
 func BenchmarkValidateNodeFastPath(b *testing.B) {
-	s, val := buildValidFastPathFixture(b)
+	s, raw := buildValidFastPathFixture(b)
 	b.ReportAllocs()
 	for b.Loop() {
-		var stack pathStack
-		if _, err := s.validateNode(&stack, s.root, val, 0, false); err != nil {
-			b.Fatalf("validateNode: %v", err)
+		if err := s.ValidateJSON(raw); err != nil {
+			b.Fatalf("ValidateJSON: %v", err)
+		}
+	}
+}
+
+func TestStreamingAllOfExtensionComposition(t *testing.T) {
+	s, err := Compile([]byte(`{
+		"$defs": {
+			"Base": {
+				"type": "object",
+				"required": ["id", "totals"],
+				"properties": {
+					"id": { "type": "string", "minLength": 1 },
+					"totals": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": ["amount"],
+							"properties": { "amount": { "type": "integer", "minimum": 0 } }
+						}
+					}
+				}
+			},
+			"DiscountExt": {
+				"type": "object",
+				"properties": {
+					"discounts": {
+						"type": "object",
+						"required": ["codes"],
+						"properties": {
+							"codes": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+						}
+					}
+				}
+			},
+			"FulfillmentExt": {
+				"type": "object",
+				"properties": {
+					"fulfillment": {
+						"type": "object",
+						"required": ["method"],
+						"properties": {
+							"method": { "type": "string", "enum": ["shipping", "pickup"] }
+						}
+					}
+				}
+			}
+		},
+		"allOf": [
+			{ "$ref": "#/$defs/Base" },
+			{ "$ref": "#/$defs/DiscountExt" },
+			{ "$ref": "#/$defs/FulfillmentExt" }
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	valid := []byte(`{
+		"id": "chk_1",
+		"totals": [{"amount": 1000}],
+		"discounts": {"codes": ["SAVE10"]},
+		"fulfillment": {"method": "shipping"},
+		"unvalidated_meta": {"deep": [1, 2, {"nested": true}]}
+	}`)
+	if err := s.ValidateJSON(valid); err != nil {
+		t.Fatalf("valid composed payload failed: %v", err)
+	}
+
+	badExt := []byte(`{
+		"id": "chk_1",
+		"totals": [{"amount": 1000}],
+		"discounts": {},
+		"fulfillment": {"method": "shipping"}
+	}`)
+	if err := s.ValidateJSON(badExt); err == nil || !strings.Contains(err.Error(), `$.discounts: missing required property "codes"`) {
+		t.Fatalf("expected missing codes error, got: %v", err)
+	}
+
+	badEnum := []byte(`{
+		"id": "chk_1",
+		"totals": [{"amount": 1000}],
+		"fulfillment": {"method": "drone"}
+	}`)
+	if err := s.ValidateJSON(badEnum); err == nil || !strings.Contains(err.Error(), "$.fulfillment.method:") {
+		t.Fatalf("expected enum error at $.fulfillment.method, got: %v", err)
+	}
+}
+
+func TestStreamingOneOfBacktracking(t *testing.T) {
+	s, err := Compile([]byte(`{
+		"oneOf": [
+			{
+				"type": "object",
+				"required": ["kind", "payload"],
+				"properties": {
+					"kind": { "const": "card" },
+					"payload": {
+						"type": "object",
+						"required": ["last4"],
+						"properties": { "last4": { "type": "string", "pattern": "^[0-9]{4}$" } }
+					}
+				}
+			},
+			{
+				"type": "object",
+				"required": ["kind", "payload"],
+				"properties": {
+					"kind": { "const": "card" },
+					"payload": {
+						"type": "object",
+						"required": ["token"],
+						"properties": { "token": { "type": "string", "minLength": 4 } }
+					}
+				}
+			}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	// Branch 0 matches "kind":"card" and enters "payload" before failing on missing "last4";
+	// branch 1 must cleanly re-stream and match.
+	if err := s.ValidateJSON([]byte(`{"kind":"card","payload":{"token":"tok_1234"}}`)); err != nil {
+		t.Fatalf("oneOf backtracking to branch 1 failed: %v", err)
+	}
+
+	// Matching both branches must fail.
+	if err := s.ValidateJSON([]byte(`{"kind":"card","payload":{"last4":"4242","token":"tok_1234"}}`)); err == nil {
+		t.Fatal("expected oneOf matching 2 branches to fail")
+	}
+
+	// Matching zero branches must fail.
+	if err := s.ValidateJSON([]byte(`{"kind":"card","payload":{"last4":"bad"}}`)); err == nil {
+		t.Fatal("expected oneOf matching 0 branches to fail")
+	}
+}
+
+func TestStreamingUnevaluatedPropertiesWithDependentSchemas(t *testing.T) {
+	s, err := Compile([]byte(`{
+		"type": "object",
+		"properties": {
+			"credit_card": { "type": "string" }
+		},
+		"dependentSchemas": {
+			"credit_card": {
+				"properties": {
+					"billing_address": { "type": "string" }
+				},
+				"required": ["billing_address"]
+			}
+		},
+		"unevaluatedProperties": false
+	}`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	if err := s.ValidateJSON([]byte(`{"credit_card":"4242","billing_address":"123 Main"}`)); err != nil {
+		t.Fatalf("valid dependentSchemas + unevaluatedProperties failed: %v", err)
+	}
+	if err := s.ValidateJSON([]byte(`{"billing_address":"123 Main"}`)); err == nil || !strings.Contains(err.Error(), `unexpected unevaluated property "billing_address"`) {
+		t.Fatalf("expected unevaluated billing_address error when trigger absent, got: %v", err)
+	}
+	if err := s.ValidateJSON([]byte(`{"credit_card":"4242","billing_address":"123 Main","extra":true}`)); err == nil || !strings.Contains(err.Error(), `unexpected unevaluated property "extra"`) {
+		t.Fatalf("expected unevaluated extra error, got: %v", err)
+	}
+}
+
+func TestStreamingDuplicateKeysRejected(t *testing.T) {
+	s, err := Compile([]byte(`{
+		"type": "object",
+		"properties": {
+			"a": { "type": "integer" },
+			"nested": {
+				"type": "object",
+				"properties": { "x": { "type": "string" } }
+			}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"top_level_duplicate", `{"a":1,"a":2}`},
+		{"nested_duplicate", `{"nested":{"x":"one","x":"two"}}`},
+		{"skipped_subtree_duplicate", `{"a":1,"unvalidated":{"dup":1,"dup":2}}`},
+		{"duplicate_after_schema_error", `{"a":"not_int","b":1,"b":2}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := s.ValidateJSON([]byte(tc.raw))
+			if err == nil {
+				t.Fatalf("expected duplicate key error for %s, got nil", tc.raw)
+			}
+			if !strings.HasPrefix(err.Error(), "schema:") {
+				t.Fatalf("expected schema: prefix error for duplicate key, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestStreamingDeterministicErrorOrdering(t *testing.T) {
+	s, err := Compile([]byte(`{
+		"type": "object",
+		"required": ["a_req"],
+		"properties": {
+			"a_req": { "type": "string" },
+			"m_prop": { "type": "integer" },
+			"z_prop": { "type": "integer" }
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	// Missing required key must be reported deterministically even if an earlier wire key fails type validation.
+	err1 := s.ValidateJSON([]byte(`{"z_prop":"bad","m_prop":"bad"}`))
+	err2 := s.ValidateJSON([]byte(`{"m_prop":"bad","z_prop":"bad"}`))
+	if err1 == nil || err2 == nil || err1.Error() != err2.Error() {
+		t.Fatalf("non-deterministic errors: %v vs %v", err1, err2)
+	}
+	if !strings.Contains(err1.Error(), `missing required property "a_req"`) {
+		t.Fatalf("got %v, want missing required property a_req", err1)
+	}
+
+	// When required key is present, lexicographically smallest failing property wins regardless of wire order.
+	p1 := s.ValidateJSON([]byte(`{"a_req":"ok","z_prop":"bad","m_prop":"bad"}`))
+	p2 := s.ValidateJSON([]byte(`{"m_prop":"bad","z_prop":"bad","a_req":"ok"}`))
+	if p1 == nil || p2 == nil || p1.Error() != p2.Error() {
+		t.Fatalf("non-deterministic property errors: %v vs %v", p1, p2)
+	}
+	if !strings.HasPrefix(p1.Error(), "$.m_prop:") {
+		t.Fatalf("got %v, want prefix $.m_prop:", p1)
+	}
+}
+
+func TestStreamingEscapedStringsAndCompoundEquality(t *testing.T) {
+	s, err := Compile([]byte(`{
+		"type": "object",
+		"required": ["k\"ey"],
+		"properties": {
+			"k\"ey": { "type": "string", "minLength": 2, "maxLength": 5, "const": "a\"b" },
+			"meta": { "const": {"x": 1, "y": [true, 2.0]} },
+			"uniq": { "type": "array", "uniqueItems": true }
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	// Escaped key + escaped value + reordered compound const with numeric 1.0 == 1 and 2 == 2.0.
+	valid := []byte(`{"k\u0022ey":"a\u0022b","meta":{"y":[true,2],"x":1.0},"uniq":[{"a":1,"b":2},{"a":1,"b":3},[1,2]]}`)
+	if err := s.ValidateJSON(valid); err != nil {
+		t.Fatalf("valid escaped/compound payload failed: %v", err)
+	}
+
+	// Duplicate compound objects with different key order and equivalent numeric representations.
+	dupObj := []byte(`{"k\"ey":"a\"b","uniq":[{"a":1,"b":2},{"b":2.0,"a":1e0}]}`)
+	if err := s.ValidateJSON(dupObj); err == nil || !strings.Contains(err.Error(), "duplicate array items") {
+		t.Fatalf("expected uniqueItems duplicate compound object error, got: %v", err)
+	}
+}
+
+func TestStreamingConcurrentValidation(t *testing.T) {
+	s, raw := buildValidFastPathFixture(t)
+	invalid := []byte(`{"id":"resp_1","status":"invalid","items":[]}`)
+
+	const workers = 16
+	const iters = 50
+	errCh := make(chan error, workers)
+	for range workers {
+		go func() {
+			for range iters {
+				if err := s.ValidateJSON(raw); err != nil {
+					errCh <- err
+					return
+				}
+				if err := s.ValidateJSON(invalid); err == nil {
+					errCh <- err
+					return
+				}
+			}
+			errCh <- nil
+		}()
+	}
+	for range workers {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent validation failed: %v", err)
 		}
 	}
 }

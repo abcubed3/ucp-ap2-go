@@ -890,6 +890,20 @@ func (e *engine) smoke(ctx context.Context) error {
 	}
 	defer func() { _ = os.RemoveAll(smokeDir) }()
 
+	modCacheDir, err := os.MkdirTemp("", "ucp-ap2-smoke-modcache-*")
+	if err != nil {
+		return err
+	}
+	env := repoctx.MergeEnv(map[string]string{
+		"GOWORK":     "off",
+		"GOMODCACHE": modCacheDir,
+		"GOPROXY":    e.proxyURL + ",direct",
+	})
+	defer func() {
+		_, _ = repoctx.Output(context.Background(), e.root, env, e.goBin, "clean", "-modcache")
+		_ = os.RemoveAll(modCacheDir)
+	}()
+
 	var imports []string
 	var getArgs []string
 	var expectMods []string
@@ -961,10 +975,6 @@ func (e *engine) smoke(ctx context.Context) error {
 		return err
 	}
 
-	env := repoctx.MergeEnv(map[string]string{
-		"GOWORK":  "off",
-		"GOPROXY": e.proxyURL + ",direct",
-	})
 	if err := repoctx.Run(ctx, smokeDir, env, e.goBin, "mod", "init", "example.com/ucp-ap2-smoke"); err != nil {
 		return err
 	}

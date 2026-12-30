@@ -20,6 +20,9 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.work
+          cache-dependency-path: |
+            go.work.sum
+            **/go.sum
 
       - name: Install pinned golangci-lint v2, govulncheck, gorelease, protoc, and protoc-gen-go
         run: |
@@ -78,6 +81,12 @@ jobs:
               govulncheck ./...
             )
           done
+          echo "=== Linting and scanning ./conformance (GOWORK=off) ==="
+          (
+            cd "$ROOT_DIR/conformance"
+            GOWORK=off golangci-lint run -c "$ROOT_DIR/.golangci.yml" ./...
+            GOWORK=off govulncheck ./...
+          )
 
       - name: Run bounded fuzz targets
         run: |
