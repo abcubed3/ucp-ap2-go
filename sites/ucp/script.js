@@ -1,12 +1,12 @@
 const moduleOptions = {
   ucp: {
-    command: "go get ucp.abcubed3.dev@v0.4.0",
+    command: "go get ucp.abcubed3.dev@v0.5.0",
     description: "UCP discovery, typed schemas, merchant services, and protocol transports.",
     detail: "UCP 2026-08-25 · REST, MCP, A2A",
     packageURL: "https://pkg.go.dev/ucp.abcubed3.dev",
   },
   otel: {
-    command: "go get ucp.abcubed3.dev/otel@v0.4.0",
+    command: "go get ucp.abcubed3.dev/otel@v0.5.0",
     description: "Optional OpenTelemetry adapters for UCP hooks, trace context, and protocol events.",
     detail: "Lockstep with UCP · API packages only",
     packageURL: "https://pkg.go.dev/ucp.abcubed3.dev/otel",
@@ -19,7 +19,16 @@ const description = document.querySelector("#module-description");
 const detail = document.querySelector("#module-detail");
 const docsLink = document.querySelector(".install-links a");
 const copyButton = document.querySelector("[data-copy]");
+const copyStatus = document.querySelector("#copy-status");
 let copyTimeout;
+
+function announceCopy(message) {
+  if (!copyStatus) return;
+  copyStatus.textContent = "";
+  setTimeout(() => {
+    copyStatus.textContent = message;
+  }, 10);
+}
 
 for (const tab of tabs) {
   tab.addEventListener("click", () => {
@@ -63,6 +72,7 @@ copyButton.addEventListener("click", async () => {
     await navigator.clipboard.writeText(command.textContent);
     copyButton.querySelector(".copy-label").textContent = "Copied";
     copyButton.setAttribute("aria-label", "Install command copied");
+    announceCopy("Install command copied to clipboard.");
     clearTimeout(copyTimeout);
     copyTimeout = setTimeout(() => {
       copyButton.querySelector(".copy-label").textContent = "Copy";
@@ -71,6 +81,7 @@ copyButton.addEventListener("click", async () => {
   } catch (error) {
     copyButton.querySelector(".copy-label").textContent = "Select";
     copyButton.setAttribute("aria-label", "Clipboard unavailable; select the command to copy");
+    announceCopy("Clipboard unavailable. Select the install command to copy.");
   }
 });
 
@@ -92,5 +103,13 @@ window.addEventListener("resize", () => {
   if (window.innerWidth > 650) {
     menuToggle.setAttribute("aria-expanded", "false");
     mainNav.classList.remove("is-open");
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && mainNav.classList.contains("is-open")) {
+    menuToggle.setAttribute("aria-expanded", "false");
+    mainNav.classList.remove("is-open");
+    menuToggle.focus();
   }
 });

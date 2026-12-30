@@ -11,16 +11,12 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"ucp.abcubed3.dev/discovery"
@@ -687,90 +683,8 @@ func etagMatches(ifNoneMatch, etag string) bool {
 	return false
 }
 
-var defaultTransportDialContextPtr = func() uintptr {
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt.DialContext != nil {
-		return reflect.ValueOf(dt.DialContext).Pointer()
-	}
-	return 0
-}()
-
-func isDefaultTransportDialContext(tr *http.Transport) bool {
-	if tr == nil {
-		return true
-	}
-	if tr.DialContext == nil && tr.Dial == nil { //nolint:staticcheck // checking legacy Dial field for SSRF safety
-		return true
-	}
-	if tr.DialContext != nil && defaultTransportDialContextPtr != 0 {
-		return reflect.ValueOf(tr.DialContext).Pointer() == defaultTransportDialContextPtr
-	}
-	return false
-}
-
 func buildSafeHTTPClient(customClient *http.Client, allowPrivate, allowLoopback bool) *http.Client {
-	rejectRedirects := func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	dialer := &net.Dialer{
-		Timeout:   5 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	if !allowPrivate {
-		if allowLoopback {
-			dialer.Control = loopbackOnlyDialControl
-		} else {
-			dialer.Control = discovery.SSRFDialControl
-		}
-	}
-	defaultTransport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
-		MaxIdleConnsPerHost:   32,
-		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
-	if customClient != nil {
-		cloned := *customClient
-		cloned.CheckRedirect = rejectRedirects
-		if !allowPrivate {
-			switch tr := cloned.Transport.(type) {
-			case nil:
-				cloned.Transport = defaultTransport
-			case *http.Transport:
-				if isDefaultTransportDialContext(tr) {
-					trClone := tr.Clone()
-					trClone.DialContext = dialer.DialContext
-					trClone.Dial = nil //nolint:staticcheck // clearing legacy Dial field for SSRF safety
-					if trClone.MaxIdleConnsPerHost == 0 {
-						trClone.MaxIdleConnsPerHost = 32
-					}
-					if trClone.ResponseHeaderTimeout == 0 {
-						trClone.ResponseHeaderTimeout = 10 * time.Second
-					}
-					cloned.Transport = trClone
-				}
-			}
-		}
-		return &cloned
-	}
-	return &http.Client{
-		Transport:     defaultTransport,
-		CheckRedirect: rejectRedirects,
-	}
-}
-
-func loopbackOnlyDialControl(network, address string, rc syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		host = address
-	}
-	if addr, pErr := netip.ParseAddr(host); pErr == nil && addr.Unmap().IsLoopback() {
-		return nil
-	}
-	return discovery.SSRFDialControl(network, address, rc)
+	return discovery.HardenHTTPClient(customClient, allowPrivate, allowLoopback, 32, 10*time.Second)
 }
 
 type metaCacheEntry struct {

@@ -161,6 +161,10 @@ func checkDialAddress(address string, allowLoopback bool) error {
 	if err != nil {
 		return fmt.Errorf("%w: invalid address %q", ErrSSRFBlocked, address)
 	}
+	return checkIPSSRF(addr, allowLoopback)
+}
+
+func checkIPSSRF(addr netip.Addr, allowLoopback bool) error {
 	unmapped := addr.Unmap()
 	if allowLoopback && unmapped.IsLoopback() {
 		return nil
@@ -172,6 +176,175 @@ func checkDialAddress(address string, allowLoopback bool) error {
 		return fmt.Errorf("%w: %s (use WithAllowPrivateNetworks(true) to permit private or non-public network targets)", ErrSSRFBlocked, unmapped)
 	}
 	return nil
+}
+
+// HardenHTTPClient clones customClient (or creates a new *http.Client) and
+// enforces redirect blocking and SSRF controls across default transports,
+// *http.Transport instances with custom DialContext/Dial/DialTLSContext, and
+// wrapped http.RoundTripper implementations.
+//
+// When maxIdlePerHost <= 0, 32 is used. When respHeaderTimeout <= 0, 10s is used.
+func HardenHTTPClient(customClient *http.Client, allowPrivate, allowLoopback bool, maxIdlePerHost int, respHeaderTimeout time.Duration) *http.Client {
+	if maxIdlePerHost <= 0 {
+		maxIdlePerHost = 32
+	}
+	if respHeaderTimeout <= 0 {
+		respHeaderTimeout = 10 * time.Second
+	}
+	rejectRedirects := func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	if !allowPrivate {
+		if allowLoopback {
+			dialer.Control = loopbackOnlyDialControl
+		} else {
+			dialer.Control = SSRFDialControl
+		}
+	}
+	defaultTransport := &http.Transport{
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          max(maxIdlePerHost, 32),
+		MaxIdleConnsPerHost:   maxIdlePerHost,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: respHeaderTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	if customClient == nil {
+		return &http.Client{
+			Transport:     defaultTransport,
+			CheckRedirect: rejectRedirects,
+		}
+	}
+	cloned := *customClient
+	cloned.CheckRedirect = rejectRedirects
+	if allowPrivate {
+		return &cloned
+	}
+	switch tr := cloned.Transport.(type) {
+	case nil:
+		cloned.Transport = defaultTransport
+	case *http.Transport:
+		trClone := tr.Clone()
+		switch {
+		case tr == http.DefaultTransport || isDefaultTransportDialContext(tr):
+			trClone.DialContext = dialer.DialContext
+			trClone.Dial = nil //nolint:staticcheck // clearing legacy Dial field for SSRF safety
+		case trClone.DialContext != nil:
+			trClone.DialContext = wrapDialContextSSRF(trClone.DialContext, allowLoopback)
+		case trClone.Dial != nil: //nolint:staticcheck // wrapping legacy Dial field for SSRF safety
+			legacyDial := trClone.Dial //nolint:staticcheck // wrapping legacy Dial field for SSRF safety
+			trClone.Dial = nil         //nolint:staticcheck // clearing legacy Dial field after wrapping into DialContext
+			trClone.DialContext = wrapDialContextSSRF(func(_ context.Context, network, addr string) (net.Conn, error) {
+				return legacyDial(network, addr)
+			}, allowLoopback)
+		default:
+			trClone.DialContext = dialer.DialContext
+		}
+		if trClone.DialTLSContext != nil {
+			trClone.DialTLSContext = wrapDialContextSSRF(trClone.DialTLSContext, allowLoopback)
+		} else if trClone.DialTLS != nil { //nolint:staticcheck // wrapping legacy DialTLS field for SSRF safety
+			legacyDialTLS := trClone.DialTLS //nolint:staticcheck // wrapping legacy DialTLS field for SSRF safety
+			trClone.DialTLS = nil            //nolint:staticcheck // clearing legacy DialTLS field after wrapping into DialTLSContext
+			trClone.DialTLSContext = wrapDialContextSSRF(func(_ context.Context, network, addr string) (net.Conn, error) {
+				return legacyDialTLS(network, addr)
+			}, allowLoopback)
+		}
+		if trClone.MaxIdleConnsPerHost == 0 {
+			trClone.MaxIdleConnsPerHost = maxIdlePerHost
+		}
+		if trClone.ResponseHeaderTimeout == 0 {
+			trClone.ResponseHeaderTimeout = respHeaderTimeout
+		}
+		cloned.Transport = trClone
+	default:
+		cloned.Transport = &ssrfGuardedRoundTripper{
+			base:          tr,
+			allowLoopback: allowLoopback,
+		}
+	}
+	return &cloned
+}
+
+func wrapDialContextSSRF(
+	orig func(ctx context.Context, network, address string) (net.Conn, error),
+	allowLoopback bool,
+) func(ctx context.Context, network, address string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			host = address
+		}
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+			if ssrfErr := checkIPSSRF(ip, allowLoopback); ssrfErr != nil {
+				return nil, ssrfErr
+			}
+		}
+		conn, dialErr := orig(ctx, network, address)
+		if dialErr != nil || conn == nil {
+			return conn, dialErr
+		}
+		// Enforce SSRF on resolved OS socket peers while leaving in-memory
+		// test connections (e.g. httptest.NewTestServer) untouched.
+		switch conn.(type) {
+		case *net.TCPConn, *net.UDPConn, *net.IPConn:
+			if raddr := conn.RemoteAddr(); raddr != nil {
+				if ip, ok := extractRemoteIP(raddr); ok {
+					if ssrfErr := checkIPSSRF(ip, allowLoopback); ssrfErr != nil {
+						_ = conn.Close()
+						return nil, ssrfErr
+					}
+				}
+			}
+		}
+		return conn, nil
+	}
+}
+
+func extractRemoteIP(addr net.Addr) (netip.Addr, bool) {
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		return a.AddrPort().Addr(), true
+	case *net.UDPAddr:
+		return a.AddrPort().Addr(), true
+	case *net.IPAddr:
+		if ip, ok := netip.AddrFromSlice(a.IP); ok {
+			return ip.WithZone(a.Zone), true
+		}
+	default:
+		host, _, err := net.SplitHostPort(addr.String())
+		if err != nil {
+			host = addr.String()
+		}
+		if ip, pErr := netip.ParseAddr(host); pErr == nil {
+			return ip, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+type ssrfGuardedRoundTripper struct {
+	base          http.RoundTripper
+	allowLoopback bool
+}
+
+func (rt *ssrfGuardedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil && req.URL != nil {
+		host := req.URL.Hostname()
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if ssrfErr := checkIPSSRF(ip, rt.allowLoopback); ssrfErr != nil {
+				return nil, ssrfErr
+			}
+		} else if !rt.allowLoopback && (strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost")) {
+			return nil, fmt.Errorf("%w: %s (use WithAllowInsecureLoopback(true) for local loopback or WithAllowPrivateNetworks(true) for private networks)", ErrSSRFBlocked, host)
+		}
+	}
+	return rt.base.RoundTrip(req)
 }
 
 // Option configures a [Fetcher].
@@ -473,60 +646,7 @@ func (f *Fetcher) FetchDocument(ctx context.Context, rawURL string) ([]byte, err
 }
 
 func (f *Fetcher) buildHTTPClient() *http.Client {
-	rejectRedirects := func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	dialer := &net.Dialer{
-		Timeout:   5 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	if !f.allowPrivate {
-		if f.allowInsecureLoopback {
-			dialer.Control = loopbackOnlyDialControl
-		} else {
-			dialer.Control = SSRFDialControl
-		}
-	}
-	defaultTransport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
-		MaxIdleConnsPerHost:   32,
-		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
-
-	if f.customClient != nil {
-		cloned := *f.customClient
-		cloned.CheckRedirect = rejectRedirects
-		if !f.allowPrivate {
-			switch tr := cloned.Transport.(type) {
-			case nil:
-				cloned.Transport = defaultTransport
-			case *http.Transport:
-				if isDefaultTransportDialContext(tr) {
-					trClone := tr.Clone()
-					trClone.DialContext = dialer.DialContext
-					trClone.Dial = nil //nolint:staticcheck // clearing legacy Dial field for SSRF safety
-					if trClone.MaxIdleConnsPerHost == 0 {
-						trClone.MaxIdleConnsPerHost = 32
-					}
-					if trClone.ResponseHeaderTimeout == 0 {
-						trClone.ResponseHeaderTimeout = 10 * time.Second
-					}
-					cloned.Transport = trClone
-				}
-			}
-		}
-		return &cloned
-	}
-
-	return &http.Client{
-		Transport:     defaultTransport,
-		CheckRedirect: rejectRedirects,
-	}
+	return HardenHTTPClient(f.customClient, f.allowPrivate, f.allowInsecureLoopback, 32, 10*time.Second)
 }
 
 // CacheLen returns the current number of cached profiles (0 when disabled).

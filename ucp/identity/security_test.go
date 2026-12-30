@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -29,7 +30,8 @@ func TestSecurityScrubSecretsURLEncodedAndMultiAt(t *testing.T) {
 		t.Fatalf("ScrubSecrets leaked secret/userinfo: %q", got)
 	}
 	cloned := http.DefaultTransport.(*http.Transport).Clone()
-	if !isDefaultTransportDialContext(cloned) {
-		t.Fatal("expected cloned http.DefaultTransport to be recognized")
+	c := buildSafeHTTPClient(&http.Client{Transport: cloned}, false, false)
+	if _, err := c.Get("https://127.0.0.1:1/"); !errors.Is(err, discovery.ErrSSRFBlocked) {
+		t.Fatalf("expected SSRF block on cloned http.DefaultTransport, got %v", err)
 	}
 }

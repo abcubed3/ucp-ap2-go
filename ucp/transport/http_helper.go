@@ -12,14 +12,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/netip"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"ucp.abcubed3.dev/discovery"
@@ -101,88 +98,12 @@ func BuildSafeHTTPClient(customClient *http.Client, allowPrivate bool) *http.Cli
 	return BuildSafeHTTPClientWithOptions(customClient, allowPrivate, false)
 }
 
-var defaultTransportDialContextPtr = func() uintptr {
-	tr, ok := http.DefaultTransport.(*http.Transport)
-	if !ok || tr.DialContext == nil {
-		return 0
-	}
-	return reflect.ValueOf(tr.DialContext).Pointer()
-}()
-
-func isDefaultTransportDialContext(fn func(context.Context, string, string) (net.Conn, error)) bool {
-	if fn == nil {
-		return true
-	}
-	return defaultTransportDialContextPtr != 0 && reflect.ValueOf(fn).Pointer() == defaultTransportDialContextPtr
-}
-
 // BuildSafeHTTPClientWithOptions clones customClient (or creates a default
 // client) and enforces redirect blocking and SSRF dial controls. When
 // allowLoopback is true and allowPrivate is false, loopback IPs (127.0.0.1, ::1)
 // are permitted while RFC 1918, link-local, and CGNAT ranges remain blocked.
 func BuildSafeHTTPClientWithOptions(customClient *http.Client, allowPrivate, allowLoopback bool) *http.Client {
-	rejectRedirects := func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	dialer := &net.Dialer{
-		Timeout:   5 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	if !allowPrivate {
-		if allowLoopback {
-			dialer.Control = loopbackOnlyDialControl
-		} else {
-			dialer.Control = discovery.SSRFDialControl
-		}
-	}
-	defaultTransport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   128,
-		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
-	if customClient != nil {
-		cloned := *customClient
-		cloned.CheckRedirect = rejectRedirects
-		if !allowPrivate {
-			switch tr := cloned.Transport.(type) {
-			case nil:
-				cloned.Transport = defaultTransport
-			case *http.Transport:
-				if tr == http.DefaultTransport || (isDefaultTransportDialContext(tr.DialContext) && tr.Dial == nil) { //nolint:staticcheck // checking legacy Dial field for SSRF safety
-					trClone := tr.Clone()
-					trClone.DialContext = dialer.DialContext
-					if trClone.MaxIdleConnsPerHost == 0 {
-						trClone.MaxIdleConnsPerHost = 128
-					}
-					if trClone.ResponseHeaderTimeout == 0 {
-						trClone.ResponseHeaderTimeout = 10 * time.Second
-					}
-					cloned.Transport = trClone
-				}
-			}
-		}
-		return &cloned
-	}
-	return &http.Client{
-		Transport:     defaultTransport,
-		CheckRedirect: rejectRedirects,
-	}
-}
-
-func loopbackOnlyDialControl(network, address string, rc syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		host = address
-	}
-	if addr, pErr := netip.ParseAddr(host); pErr == nil && addr.Unmap().IsLoopback() {
-		return nil
-	}
-	return discovery.SSRFDialControl(network, address, rc)
+	return discovery.HardenHTTPClient(customClient, allowPrivate, allowLoopback, 128, 10*time.Second)
 }
 
 // IsRetryableStatus reports whether statusCode should trigger backoff retry.

@@ -1,6 +1,9 @@
 package discovery
 
 import (
+	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/netip"
 	"testing"
@@ -49,5 +52,45 @@ func TestSecurityDefaultTransportCloneSSRF(t *testing.T) {
 	f := NewFetcher(WithHTTPClient(&http.Client{Transport: clonedTr}))
 	if _, err := f.client.Get("https://127.0.0.1:1/.well-known/ucp"); err == nil {
 		t.Fatal("expected SSRF block on cloned http.DefaultTransport")
+	}
+}
+
+type wrappingRT struct {
+	base http.RoundTripper
+}
+
+func (w wrappingRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	return w.base.RoundTrip(req)
+}
+
+func TestSecurityCustomDialerAndWrappedRoundTripperSSRF(t *testing.T) {
+	// 1. Custom DialContext dialing literal blocked IPs must fail with ErrSSRFBlocked.
+	customTr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	}
+	fDial := NewFetcher(WithHTTPClient(&http.Client{Transport: customTr}))
+	for _, target := range []string{
+		"https://127.0.0.1:1/.well-known/ucp",
+		"https://10.0.0.1:443/.well-known/ucp",
+		"https://169.254.169.254/latest/meta-data/",
+	} {
+		if _, err := fDial.client.Get(target); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("custom DialContext GET %s err = %v, want ErrSSRFBlocked", target, err)
+		}
+	}
+
+	// 2. Wrapped non-*http.Transport RoundTripper must block literal private/loopback IPs and localhost.
+	fWrap := NewFetcher(WithHTTPClient(&http.Client{Transport: wrappingRT{base: http.DefaultTransport}}))
+	for _, target := range []string{
+		"https://127.0.0.1:1/.well-known/ucp",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://localhost:1/.well-known/ucp",
+	} {
+		if _, err := fWrap.client.Get(target); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("wrapped RoundTripper GET %s err = %v, want ErrSSRFBlocked", target, err)
+		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -486,5 +487,31 @@ func TestVerifyInboundHTTPRequestLazyStaticKeyPrecedenceAndTypedNil(t *testing.T
 	)
 	if !errors.Is(err, signing.ErrKeyNotFound) {
 		t.Fatalf("typed-nil *EnvelopeEngine err = %v, want ErrKeyNotFound", err)
+	}
+}
+
+type wrappingTransport struct {
+	base http.RoundTripper
+}
+
+func (w wrappingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return w.base.RoundTrip(req)
+}
+
+func TestBuildSafeHTTPClientHardensCustomDialerAndWrappedRoundTripper(t *testing.T) {
+	customTr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	}
+	c1 := BuildSafeHTTPClientWithOptions(&http.Client{Transport: customTr}, false, false)
+	if _, err := c1.Get("https://169.254.169.254/latest/meta-data/"); !errors.Is(err, discovery.ErrSSRFBlocked) {
+		t.Fatalf("custom DialContext err = %v, want ErrSSRFBlocked", err)
+	}
+
+	c2 := BuildSafeHTTPClientWithOptions(&http.Client{Transport: wrappingTransport{base: http.DefaultTransport}}, false, false)
+	if _, err := c2.Get("https://127.0.0.1:1/"); !errors.Is(err, discovery.ErrSSRFBlocked) {
+		t.Fatalf("wrapped RoundTripper err = %v, want ErrSSRFBlocked", err)
 	}
 }

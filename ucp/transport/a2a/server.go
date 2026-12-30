@@ -615,6 +615,15 @@ func (s *Server) SendMessage(ctx context.Context, headers http.Header, verifyRes
 		return nil, s.extensionURI, err
 	}
 
+	if s.engine != nil && s.engine.HasIdentityAuth() {
+		if _, ok := identity.FromContext(ctx); !ok {
+			authCtx, _, authErr := s.engine.VerifyLinkedIdentity(ctx, action.Operation, headers)
+			if authErr != nil {
+				return nil, s.extensionURI, authErr
+			}
+			ctx = authCtx
+		}
+	}
 	owner := taskOwnerFromContext(ctx, headers, verifyRes)
 	if s.taskStore != nil {
 		now := s.clock()().UTC()
@@ -665,11 +674,27 @@ func (s *Server) GetTask(ctx context.Context, headers http.Header, verifyRes *si
 			return nil, s.extensionURI, fmt.Errorf("%w: invalid checkout task id: %w", transport.ErrInvalidRequest, err)
 		}
 	}
+	var linked *identity.LinkedIdentity
+	if s.engine != nil && s.engine.HasIdentityAuth() {
+		checkOp := ""
+		if hasChkPref {
+			checkOp = transport.OpGetCheckout
+		}
+		authCtx, verifiedID, authErr := s.engine.VerifyLinkedIdentity(ctx, checkOp, headers)
+		if authErr != nil {
+			return nil, s.extensionURI, authErr
+		}
+		ctx = authCtx
+		linked = verifiedID
+	}
 	owner := taskOwnerFromContext(ctx, headers, verifyRes)
 
 	if s.taskStore != nil {
 		rec, err := s.taskStore.Get(ctx, taskID, owner)
 		if err == nil && rec != nil {
+			if linked == nil && s.engine != nil && s.engine.IsIdentityRequired(rec.Operation) {
+				return nil, s.extensionURI, fmt.Errorf("%w: missing bearer access token", identity.ErrInvalidToken)
+			}
 			task := rec.Task
 			if params.HistoryLength > 0 && len(task.History) > params.HistoryLength {
 				task.History = task.History[len(task.History)-params.HistoryLength:]
@@ -747,6 +772,15 @@ func (s *Server) CancelTask(ctx context.Context, headers http.Header, verifyRes 
 			return nil, s.extensionURI, fmt.Errorf("%w: invalid checkout task id: %w", transport.ErrInvalidRequest, err)
 		}
 	}
+	var linked *identity.LinkedIdentity
+	if s.engine != nil && s.engine.HasIdentityAuth() {
+		authCtx, verifiedID, authErr := s.engine.VerifyLinkedIdentity(ctx, transport.OpCancelCheckout, headers)
+		if authErr != nil {
+			return nil, s.extensionURI, authErr
+		}
+		ctx = authCtx
+		linked = verifiedID
+	}
 	owner := taskOwnerFromContext(ctx, headers, verifyRes)
 
 	var checkoutID string
@@ -762,6 +796,9 @@ func (s *Server) CancelTask(ctx context.Context, headers http.Header, verifyRes 
 				return nil, s.extensionURI, fmt.Errorf("%w: task %q cannot be canceled", ErrTaskNotCancelable, taskID)
 			}
 			return nil, s.extensionURI, err
+		}
+		if rec != nil && linked == nil && s.engine != nil && s.engine.IsIdentityRequired(rec.Operation) {
+			return nil, s.extensionURI, fmt.Errorf("%w: missing bearer access token", identity.ErrInvalidToken)
 		}
 		if rec != nil && isCheckoutOp(rec.Operation) {
 			checkoutID = rec.ResourceID

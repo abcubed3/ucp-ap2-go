@@ -120,6 +120,43 @@ func (e *EnvelopeEngine) AllowInsecureLoopback() bool {
 	return e.cfg.allowInsecureLoopback
 }
 
+// HasIdentityAuth reports whether e has OAuth 2.0 linked-identity verification
+// or forwarded-identity requirements configured.
+func (e *EnvelopeEngine) HasIdentityAuth() bool {
+	if e == nil {
+		return false
+	}
+	return e.cfg.tokenVerifier != nil ||
+		e.cfg.trustForwardedIdentity ||
+		e.cfg.requireIdentityAll ||
+		len(e.cfg.requireIdentityOps) > 0
+}
+
+// IsIdentityRequired reports whether op requires a verified OAuth 2.0 linked identity.
+func (e *EnvelopeEngine) IsIdentityRequired(op string) bool {
+	if e == nil {
+		return false
+	}
+	return e.isIdentityRequired(op)
+}
+
+// VerifyLinkedIdentity validates an inbound OAuth 2.0 Bearer token (or trusted
+// forwarded identity) for op against e's configured verifier and returns an
+// updated context carrying the verified [*identity.LinkedIdentity] when present.
+func (e *EnvelopeEngine) VerifyLinkedIdentity(ctx context.Context, op string, headers http.Header) (context.Context, *identity.LinkedIdentity, error) {
+	if e == nil {
+		return ctx, nil, nil
+	}
+	linked, _, err := e.verifyLinkedIdentity(ctx, op, RequestMeta{Headers: headers})
+	if err != nil {
+		return ctx, nil, err
+	}
+	if linked != nil {
+		ctx = identity.ContextWithIdentity(ctx, linked)
+	}
+	return ctx, linked, nil
+}
+
 // ResolveAgentProfileWithVersion resolves and validates the agent profile and
 // optional UCP-Agent version hint declared in meta.
 func (e *EnvelopeEngine) ResolveAgentProfileWithVersion(ctx context.Context, meta RequestMeta) (string, *discovery.Profile, string, error) {

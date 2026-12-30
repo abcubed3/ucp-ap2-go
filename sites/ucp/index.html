@@ -37,20 +37,20 @@
       <section class="hero">
         <div class="hero-grid section-shell">
           <div class="hero-copy">
-            <div class="eyebrow"><span class="eyebrow-dot"></span> UNIVERSAL COMMERCE PROTOCOL <span class="eyebrow-version">2026-08-25</span></div>
+            <div class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span> UNIVERSAL COMMERCE PROTOCOL <span class="eyebrow-version">2026-08-25</span></div>
             <h1>Commerce,<br>in context.<br><span>Connected.</span></h1>
             <p class="hero-lede">A practical Go toolkit for the UCP conversation between agents and merchants—from discovering capabilities to completing a checkout over the transport you already use.</p>
             <div class="hero-actions">
               <a class="button button-coral" href="#get-started">Start building <span aria-hidden="true">↗</span></a>
               <a class="hero-source" href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp" target="_blank" rel="noreferrer">Explore the UCP module <span aria-hidden="true">↗</span></a>
             </div>
-            <div class="hero-facts" aria-label="UCP SDK highlights">
-              <span><i></i> Go 1.27+</span><span>UCP 2026-08-25</span><span>REST · MCP · A2A</span>
+            <div class="hero-facts" role="region" aria-label="UCP SDK highlights">
+              <span><i aria-hidden="true"></i> Go 1.27+</span><span>UCP 2026-08-25</span><span>REST · MCP · A2A</span>
             </div>
           </div>
 
-          <div class="conversation-card" aria-label="UCP agent and merchant conversation">
-            <div class="conversation-top"><span>UCP / CHECKOUT SESSION</span><span class="session-state"><i></i> IN PROGRESS</span></div>
+          <div class="conversation-card" role="region" aria-label="UCP agent and merchant conversation">
+            <div class="conversation-top"><span>UCP / CHECKOUT SESSION</span><span class="session-state"><i aria-hidden="true"></i> IN PROGRESS</span></div>
             <div class="conversation-meta"><span>AGENT CAPABILITIES</span><span class="meta-line"></span><span>MERCHANT PROFILE</span></div>
             <div class="conversation-head"><div><small>NEGOTIATED VERSION</small><strong>2026-08-25</strong></div><span class="version-chip">UCP</span></div>
             <div class="message-list">
@@ -67,7 +67,7 @@
               </article>
             </div>
             <div class="conversation-bottom"><span>SCHEMA-AWARE</span><span>TRANSPORT-READY</span><span>OBSERVABLE</span></div>
-            <div class="conversation-orbit orbit-a"></div><div class="conversation-orbit orbit-b"></div>
+            <div class="conversation-orbit orbit-a" aria-hidden="true"></div><div class="conversation-orbit orbit-b" aria-hidden="true"></div>
           </div>
         </div>
         <div class="hero-bottomline"><div class="section-shell"><span>ONE PROTOCOL. MERCHANTS AND AGENTS IN SYNC.</span><span class="bottomline-rule"></span><a href="#journey">Follow a UCP request <span aria-hidden="true">↓</span></a></div></div>
@@ -131,7 +131,7 @@
             <span class="capability-link">Explore OTel adapters <span aria-hidden="true">→</span></span>
           </a>
         </div>
-        <div class="capabilities-foot"><span>MORE UCP TOOLS</span><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/identity" target="_blank" rel="noreferrer">Identity linking</a><span>·</span><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/catalogfeed" target="_blank" rel="noreferrer">Catalog feeds</a><span>·</span><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/connect" target="_blank" rel="noreferrer">ConnectRPC</a><span>·</span><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/google" target="_blank" rel="noreferrer">Google merchant integration</a><span>·</span><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/cmd/ucp" target="_blank" rel="noreferrer">UCP CLI</a></div>
+        <div class="capabilities-foot"><span>MORE UCP TOOLS</span><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/identity" target="_blank" rel="noreferrer">Identity linking</a><span aria-hidden="true">·</span><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/catalogfeed" target="_blank" rel="noreferrer">Catalog feeds</a><span aria-hidden="true">·</span><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/connect" target="_blank" rel="noreferrer">ConnectRPC</a><span aria-hidden="true">·</span><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/google" target="_blank" rel="noreferrer">Google merchant integration</a><span aria-hidden="true">·</span><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/cmd/ucp" target="_blank" rel="noreferrer">UCP CLI</a></div>
       </section>
 
       <section class="journey-section" id="journey">
@@ -141,10 +141,10 @@
             <p>The SDK handles the protocol machinery while your application stays in control of merchant and agent behavior.</p>
           </div>
           <div class="journey-track">
-            <article class="journey-step"><span class="journey-number">01</span><span class="journey-node">⌕</span><span class="journey-tag">DISCOVER</span><h3>Load the profile</h3><p>Fetch a merchant’s well-known profile and inspect endpoints, payment handlers, and capabilities.</p><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/discovery" target="_blank" rel="noreferrer">discovery <span aria-hidden="true">↗</span></a></article>
-            <article class="journey-step"><span class="journey-number">02</span><span class="journey-node">◇</span><span class="journey-tag">NEGOTIATE</span><h3>Select capabilities</h3><p>Intersect versions and capability keys, with explicit codecs for older wire formats.</p><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/negotiate" target="_blank" rel="noreferrer">negotiate · schema <span aria-hidden="true">↗</span></a></article>
-            <article class="journey-step"><span class="journey-number">03</span><span class="journey-node">⇄</span><span class="journey-tag">INTERACT</span><h3>Exchange envelopes</h3><p>Send typed catalog, cart, checkout, or order operations through REST, MCP, or A2A.</p><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/transport" target="_blank" rel="noreferrer">transport <span aria-hidden="true">↗</span></a></article>
-            <article class="journey-step"><span class="journey-number">04</span><span class="journey-node">✓</span><span class="journey-tag">COMPLETE</span><h3>Verify &amp; observe</h3><p>Validate signatures, handle recoverable outcomes, and propagate OpenTelemetry context.</p><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/signing" target="_blank" rel="noreferrer">signing · telemetry <span aria-hidden="true">↗</span></a></article>
+            <article class="journey-step"><span class="journey-number">01</span><span class="journey-node" aria-hidden="true">⌕</span><span class="journey-tag">DISCOVER</span><h3>Load the profile</h3><p>Fetch a merchant’s well-known profile and inspect endpoints, payment handlers, and capabilities.</p><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/discovery" target="_blank" rel="noreferrer">discovery <span aria-hidden="true">↗</span></a></article>
+            <article class="journey-step"><span class="journey-number">02</span><span class="journey-node" aria-hidden="true">◇</span><span class="journey-tag">NEGOTIATE</span><h3>Select capabilities</h3><p>Intersect versions and capability keys, with explicit codecs for older wire formats.</p><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/negotiate" target="_blank" rel="noreferrer">negotiate · schema <span aria-hidden="true">↗</span></a></article>
+            <article class="journey-step"><span class="journey-number">03</span><span class="journey-node" aria-hidden="true">⇄</span><span class="journey-tag">INTERACT</span><h3>Exchange envelopes</h3><p>Send typed catalog, cart, checkout, or order operations through REST, MCP, or A2A.</p><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/transport" target="_blank" rel="noreferrer">transport <span aria-hidden="true">↗</span></a></article>
+            <article class="journey-step"><span class="journey-number">04</span><span class="journey-node" aria-hidden="true">✓</span><span class="journey-tag">COMPLETE</span><h3>Verify &amp; observe</h3><p>Validate signatures, handle recoverable outcomes, and propagate OpenTelemetry context.</p><a href="https://github.com/abcubed3/ucp-ap2-go/tree/main/ucp/signing" target="_blank" rel="noreferrer">signing · telemetry <span aria-hidden="true">↗</span></a></article>
           </div>
           <div class="journey-note"><span class="note-mark" aria-hidden="true">i</span><p>Start with only the merchant capabilities you implement. REST routes and MCP tools for unsupported operations are omitted automatically.</p><a href="https://github.com/abcubed3/ucp-ap2-go/blob/main/docs/merchant-server-guide.md" target="_blank" rel="noreferrer">Merchant server guide <span aria-hidden="true">↗</span></a></div>
         </div>
@@ -180,7 +180,7 @@
             </div>
             <div class="install-content" id="module-panel" role="tabpanel" aria-labelledby="tab-ucp" tabindex="0">
               <div class="install-caption"><span class="terminal-dot"></span> INSTALL THE MODULE</div>
-              <div class="command-row"><code id="install-command">go get ucp.abcubed3.dev@v0.4.0</code><button class="copy-button" type="button" aria-label="Copy install command" data-copy><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="7" y="7" width="9" height="10" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M12 7V4.5A1.5 1.5 0 0 0 10.5 3h-6A1.5 1.5 0 0 0 3 4.5v8A1.5 1.5 0 0 0 4.5 14H7" stroke="currentColor" stroke-width="1.4"/></svg><span class="copy-label">Copy</span></button></div>
+              <div class="command-row"><code id="install-command" tabindex="0" role="region" aria-label="Go install command">go get ucp.abcubed3.dev@v0.5.0</code><button class="copy-button" type="button" aria-label="Copy install command" data-copy><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="7" y="7" width="9" height="10" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M12 7V4.5A1.5 1.5 0 0 0 10.5 3h-6A1.5 1.5 0 0 0 3 4.5v8A1.5 1.5 0 0 0 4.5 14H7" stroke="currentColor" stroke-width="1.4"/></svg><span class="copy-label">Copy</span></button><span class="sr-only" id="copy-status" role="status" aria-live="polite"></span></div>
               <p class="module-description" id="module-description">UCP discovery, typed schemas, merchant services, and protocol transports.</p>
               <div class="install-footer"><span><i class="status-dot"></i> Go 1.27+</span><span id="module-detail">UCP 2026-08-25 · REST, MCP, A2A</span></div>
             </div>
@@ -200,7 +200,7 @@
       <div class="section-shell footer-inner">
         <a class="brand footer-brand" href="#" aria-label="UCP Go home"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>ucp<span class="brand-slash">/</span>go</span></a>
         <span class="footer-note">Open protocol. Better commerce.</span>
-        <div class="footer-links"><a href="https://github.com/abcubed3/ucp-ap2-go/blob/main/ucp/README.md" target="_blank" rel="noreferrer">Module docs</a><a href="https://github.com/abcubed3/ucp-ap2-go/blob/main/SECURITY.md" target="_blank" rel="noreferrer">Security</a><a href="https://github.com/abcubed3/ucp-ap2-go" target="_blank" rel="noreferrer">GitHub ↗</a></div>
+        <div class="footer-links"><a href="https://github.com/abcubed3/ucp-ap2-go/blob/main/ucp/README.md" target="_blank" rel="noreferrer">Module docs</a><a href="https://github.com/abcubed3/ucp-ap2-go/blob/main/SECURITY.md" target="_blank" rel="noreferrer">Security</a><a href="https://github.com/abcubed3/ucp-ap2-go" target="_blank" rel="noreferrer">GitHub <span aria-hidden="true">↗</span></a></div>
       </div>
     </footer>
   </body>

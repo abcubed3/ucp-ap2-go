@@ -790,10 +790,15 @@ def audit_css(site: str, rel_path: str, css_text: str) -> dict:
 # JS interaction auditor
 # ---------------------------------------------------------------------------
 
-def audit_js(rel_path: str, js_text: str) -> dict:
+def audit_js(rel_path: str, js_text: str, live_region_ids: list[str] | None = None) -> dict:
     has_copy_handler = "clipboard.writeText" in js_text
     copy_mutates_aria_label = bool(re.search(r"copyButton\.setAttribute\(\s*[\"']aria-label[\"']", js_text))
-    uses_live_region_update = bool(re.search(r"aria-live|role[\"']\s*,\s*[\"']status|liveRegion|statusRegion", js_text))
+    updates_known_live_region = bool(
+        live_region_ids
+        and ("textContent" in js_text or "innerText" in js_text)
+        and any(f"#{rid}" in js_text or f'"{rid}"' in js_text or f"'{rid}'" in js_text for rid in live_region_ids)
+    )
+    uses_live_region_update = bool(re.search(r"aria-live|role[\"']\s*,\s*[\"']status|liveRegion|statusRegion", js_text)) or updates_known_live_region
     has_menu_toggle = "menuToggle" in js_text and "aria-expanded" in js_text
     handles_escape_key = bool(re.search(r"Escape", js_text))
     has_tablist_keys = all(k in js_text for k in ("ArrowRight", "ArrowLeft", "Home", "End"))
@@ -1099,12 +1104,13 @@ def collect_audit(root_dir: Path) -> dict:
             )
 
         # JS audit
+        main_html = next((h for h in html_inventories if not h["is_redirect_stub"]), None)
+        live_region_ids = [r["id"] for r in (main_html["aria_live_regions"] if main_html else []) if r.get("id")]
         js_path = site_dir / "script.js"
-        js_report = audit_js(js_path.relative_to(root_dir).as_posix(), js_path.read_text(encoding="utf-8"))
+        js_report = audit_js(js_path.relative_to(root_dir).as_posix(), js_path.read_text(encoding="utf-8"), live_region_ids=live_region_ids)
         for ver in js_report["install_versions_found"]:
             version_refs.append({"file": js_report["file"], "line": 0, "found": ver, "expected": expected_ver})
 
-        main_html = next((h for h in html_inventories if not h["is_redirect_stub"]), None)
         has_live_region = bool(main_html and main_html["aria_live_regions"])
         if js_report["has_copy_handler"] and not (js_report["uses_live_region_update"] and has_live_region):
             add_finding(

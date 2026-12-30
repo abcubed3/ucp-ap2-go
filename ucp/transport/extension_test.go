@@ -1118,16 +1118,17 @@ func TestCheckoutSessionStoreTTLExpiryAndUpgrade(t *testing.T) {
 
 func TestHTTPHelpersRetryDecodingAndVerifiedContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// 1. BuildSafeHTTPClientWithOptions & loopbackOnlyDialControl
+		// 1. BuildSafeHTTPClientWithOptions
 		cDefault := BuildSafeHTTPClient(nil, false)
 		if !errors.Is(cDefault.CheckRedirect(nil, nil), http.ErrUseLastResponse) {
 			t.Fatal("expected redirect blocking")
 		}
-		if err := loopbackOnlyDialControl("tcp", "127.0.0.1:8080", nil); err != nil {
-			t.Fatalf("loopbackOnlyDialControl(127.0.0.1): %v", err)
+		cLoopback := BuildSafeHTTPClientWithOptions(nil, false, true)
+		if _, err := cLoopback.Transport.(*http.Transport).DialContext(t.Context(), "tcp", "10.0.0.1:8080"); !errors.Is(err, discovery.ErrSSRFBlocked) {
+			t.Fatalf("loopback client DialContext(10.0.0.1) err = %v, want ErrSSRFBlocked", err)
 		}
-		if err := loopbackOnlyDialControl("tcp", "10.0.0.1:8080", nil); !errors.Is(err, discovery.ErrSSRFBlocked) {
-			t.Fatalf("loopbackOnlyDialControl(10.0.0.1) err = %v, want ErrSSRFBlocked", err)
+		if _, err := cDefault.Transport.(*http.Transport).DialContext(t.Context(), "tcp", "127.0.0.1:8080"); !errors.Is(err, discovery.ErrSSRFBlocked) {
+			t.Fatalf("default client DialContext(127.0.0.1) err = %v, want ErrSSRFBlocked", err)
 		}
 		customNilTr := BuildSafeHTTPClientWithOptions(&http.Client{}, false, true)
 		if customNilTr.Transport == nil {

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,10 @@ const (
 // ErrDeduplicationInFlight indicates another worker or replica currently holds
 // the active processing lease for this webhook event.
 var ErrDeduplicationInFlight = errors.New("webhooks: event processing in flight")
+
+// ErrUntrustedSender indicates an inbound webhook's UCP-Agent profile or claimed
+// merchant identity is not authorized for the receiver.
+var ErrUntrustedSender = errors.New("webhooks: untrusted webhook sender")
 
 // EventLease represents an exclusive processing lease for a single webhook event.
 type EventLease interface {
@@ -71,6 +76,30 @@ func WithPublicKey(pub *ecdsa.PublicKey) ReceiverOption {
 // resolve verification keys via [signing.ProfileKeyResolver].
 func WithProfileFetcher(f *discovery.Fetcher) ReceiverOption {
 	return func(r *receiver) { r.fetcher = f }
+}
+
+// WithAllowedSenderProfiles restricts dynamic UCP-Agent webhook key discovery
+// to profiles whose origin (scheme, host, and effective port) matches one of the
+// supplied URLs. Unauthorized senders are rejected with HTTP 403 before any
+// outbound profile fetch occurs.
+func WithAllowedSenderProfiles(profileURLs ...string) ReceiverOption {
+	return func(r *receiver) {
+		if r.allowedSenderOrigins == nil {
+			r.allowedSenderOrigins = make(map[string]struct{}, len(profileURLs))
+		}
+		for _, raw := range profileURLs {
+			if okOrigin, ok := normalizedOrigin(raw); ok {
+				r.allowedSenderOrigins[okOrigin] = struct{}{}
+			}
+		}
+	}
+}
+
+// WithSenderAuthorizer installs a pre-fetch authorization callback invoked with
+// the parsed UCP-Agent profile URL before [WithProfileFetcher] contacts the sender.
+// Returning a non-nil error rejects the request with HTTP 403.
+func WithSenderAuthorizer(fn func(ctx context.Context, profileURL string) error) ReceiverOption {
+	return func(r *receiver) { r.senderAuthorizer = fn }
 }
 
 // WithRequireUCPAgent requires inbound webhook requests to carry a valid,
@@ -151,8 +180,10 @@ type receiver struct {
 	fn              HandlerFunc
 	resolver        signing.KeyResolver
 	publicKey       *ecdsa.PublicKey
-	fetcher         *discovery.Fetcher
-	requireUCPAgent bool
+	fetcher              *discovery.Fetcher
+	allowedSenderOrigins map[string]struct{}
+	senderAuthorizer     func(ctx context.Context, profileURL string) error
+	requireUCPAgent      bool
 	allowLoopback   bool
 	clock           func() time.Time
 	maxAge          time.Duration
@@ -288,6 +319,29 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		// verified BEFORE any outbound network request is triggered.
 		if r.fetcher != nil && resolver == nil && r.publicKey == nil {
 			agentProfileURL := parsed.Profile
+			if r.senderAuthorizer != nil {
+				if err := r.senderAuthorizer(req.Context(), agentProfileURL); err != nil {
+					ev.StatusCode = http.StatusForbidden
+					ev.Err = fmt.Errorf("%w: %w", ErrUntrustedSender, err)
+					writeErrorJSON(w, http.StatusForbidden, "untrusted_sender", ev.Err.Error())
+					return
+				}
+			}
+			if len(r.allowedSenderOrigins) > 0 {
+				origin, ok := normalizedOrigin(agentProfileURL)
+				if !ok {
+					ev.StatusCode = http.StatusForbidden
+					ev.Err = fmt.Errorf("%w: invalid sender profile origin", ErrUntrustedSender)
+					writeErrorJSON(w, http.StatusForbidden, "untrusted_sender", ev.Err.Error())
+					return
+				}
+				if _, allowed := r.allowedSenderOrigins[origin]; !allowed {
+					ev.StatusCode = http.StatusForbidden
+					ev.Err = fmt.Errorf("%w: sender profile origin %q is not allowlisted", ErrUntrustedSender, origin)
+					writeErrorJSON(w, http.StatusForbidden, "untrusted_sender", ev.Err.Error())
+					return
+				}
+			}
 			var cachedProfileResolver signing.KeyResolver
 			resolver = func(ctx context.Context, keyID string) (*ecdsa.PublicKey, error) {
 				if cachedProfileResolver == nil {
@@ -376,6 +430,37 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	ev.EventType = event.EventType
+
+	// Enforce sender-to-merchant authority binding before acquiring a dedup
+	// lease so an unverified remote UCP-Agent profile cannot forge events or
+	// poison deduplication for another merchant.
+	if r.fetcher != nil && r.resolver == nil && r.publicKey == nil && r.senderAuthorizer == nil {
+		if verifiedAgentURL == "" {
+			ev.StatusCode = http.StatusForbidden
+			ev.Err = fmt.Errorf("%w: missing verified UCP-Agent profile", ErrUntrustedSender)
+			writeErrorJSON(w, http.StatusForbidden, "untrusted_sender", ev.Err.Error())
+			return
+		}
+		merchantIsURL := strings.HasPrefix(event.MerchantID, "https://") || strings.HasPrefix(event.MerchantID, "http://")
+		if merchantIsURL && !sameOrigin(verifiedAgentURL, event.MerchantID) {
+			ev.StatusCode = http.StatusForbidden
+			ev.Err = fmt.Errorf("%w: sender profile origin does not match merchant_id", ErrUntrustedSender)
+			writeErrorJSON(w, http.StatusForbidden, "untrusted_sender", ev.Err.Error())
+			return
+		}
+		if event.Order != nil && event.Order.PermalinkURL != "" && !sameOrigin(verifiedAgentURL, event.Order.PermalinkURL) {
+			ev.StatusCode = http.StatusForbidden
+			ev.Err = fmt.Errorf("%w: sender profile origin does not match order permalink_url", ErrUntrustedSender)
+			writeErrorJSON(w, http.StatusForbidden, "untrusted_sender", ev.Err.Error())
+			return
+		}
+		if !merchantIsURL && len(r.allowedSenderOrigins) == 0 {
+			ev.StatusCode = http.StatusForbidden
+			ev.Err = fmt.Errorf("%w: opaque merchant_id requires WithAllowedSenderProfiles or WithSenderAuthorizer", ErrUntrustedSender)
+			writeErrorJSON(w, http.StatusForbidden, "untrusted_sender", ev.Err.Error())
+			return
+		}
+	}
 
 	var lease EventLease
 	if r.dedupStore != nil {
@@ -825,4 +910,36 @@ func writeErrorJSON(w http.ResponseWriter, statusCode int, code, msg string) {
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	}{Code: code, Message: transport.SanitizeMessage(msg)})
+}
+
+func normalizedOrigin(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", false
+	}
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port, true
+	}
+	return scheme + "://" + host, true
+}
+
+func sameOrigin(a, b string) bool {
+	oa, okA := normalizedOrigin(a)
+	ob, okB := normalizedOrigin(b)
+	return okA && okB && oa == ob
 }
