@@ -432,3 +432,79 @@ func TestVerifyCompletionEmbeddedCheckoutOmittedFinancialFieldsFailClosed(t *tes
 		})
 	}
 }
+
+func TestExtractPaymentMandateAllowLegacyOptIn(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	cpPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(cp): %v", err)
+	}
+	blk := &ap2bridge.AP2CheckoutBlock{PaymentMandate: "  hdr.pay.sig~kb  "}
+
+	t.Run("disabled_by_default_without_cp_key", func(t *testing.T) {
+		t.Parallel()
+		ext, err := ap2bridge.ExtractPaymentMandateFromRequest(ap2bridge.CompletionInput{}, blk, now)
+		if err != nil || ext != nil {
+			t.Fatalf("got (%+v, %v), want (nil, nil)", ext, err)
+		}
+	})
+
+	t.Run("enabled_without_cp_key_extracts_legacy_field", func(t *testing.T) {
+		t.Parallel()
+		ext, err := ap2bridge.ExtractPaymentMandateFromRequest(ap2bridge.CompletionInput{
+			AllowLegacyAP2PaymentMandate: true,
+		}, blk, now)
+		if err != nil {
+			t.Fatalf("ExtractPaymentMandateFromRequest: %v", err)
+		}
+		if ext == nil || ext.Source != "ap2.payment_mandate" || ext.Token != "hdr.pay.sig~kb" {
+			t.Fatalf("got %+v, want Source=%q Token=%q", ext, "ap2.payment_mandate", "hdr.pay.sig~kb")
+		}
+	})
+
+	t.Run("cp_key_blocks_legacy_even_when_opted_in", func(t *testing.T) {
+		t.Parallel()
+		ext, err := ap2bridge.ExtractPaymentMandateFromRequest(ap2bridge.CompletionInput{
+			AllowLegacyAP2PaymentMandate: true,
+			CredentialProviderPublicKey:  &cpPriv.PublicKey,
+		}, blk, now)
+		if err != nil || ext != nil {
+			t.Fatalf("got (%+v, %v), want (nil, nil)", ext, err)
+		}
+	})
+
+	t.Run("verify_completion_strict_vs_legacy_opt_in", func(t *testing.T) {
+		t.Parallel()
+		fx := newAutonomousBridgeFixture(t, 25000)
+		chk, req := fx.buildClosedCompletion(t, "chk_legacy_optin", "jti_cc_leg", "jti_cp_leg", 12000)
+
+		baseIn := ap2bridge.CompletionInput{
+			PreviousSession:               fx.session,
+			CurrentSession:                fx.session,
+			Checkout:                      chk,
+			CompleteRequest:               req,
+			UserPublicKey:                 fx.userJWK,
+			AgentPublicKey:                fx.agentJWK,
+			MerchantPublicKey:             &fx.merchantPriv.PublicKey,
+			ExpectedMerchantID:            fx.merchantID,
+			ExpectedAudience:              fx.merchantID,
+			ExpectedNonce:                 chk.ID,
+			VerifyPaymentMandateInProcess: true,
+			VerifyOptions: verify.ChainVerifyOptions{
+				Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+			},
+		}
+
+		if _, err := ap2bridge.VerifyCompletion(t.Context(), baseIn); !errors.Is(err, ap2bridge.ErrMandateRequired) {
+			t.Fatalf("strict mode VerifyCompletion err = %v, want ErrMandateRequired", err)
+		}
+
+		optIn := baseIn
+		optIn.AllowLegacyAP2PaymentMandate = true
+		if _, err := ap2bridge.VerifyCompletion(t.Context(), optIn); err != nil {
+			t.Fatalf("legacy opt-in VerifyCompletion err = %v, want nil", err)
+		}
+	})
+}

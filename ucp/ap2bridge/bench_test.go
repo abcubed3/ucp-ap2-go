@@ -188,6 +188,7 @@ func BenchmarkVerifyCompletionRawPayload(b *testing.B) {
 		ExpectedAudience:              fx.merchantID,
 		ExpectedNonce:                 chk.ID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		VerifyOptions: verify.ChainVerifyOptions{
 			Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
 		},

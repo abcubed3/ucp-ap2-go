@@ -728,6 +728,7 @@ func TestReplayAndCumulativeBudgetRejectedByRedemptionHook(t *testing.T) {
 		ExpectedAudience:              fx.merchantID,
 		ExpectedNonce:                 chk1.ID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		VerifyOptions:                 verifyOpts,
 		RecordRedemption:              guard.RecordRedemption,
 		Telemetry:                     spy,
@@ -752,6 +753,7 @@ func TestReplayAndCumulativeBudgetRejectedByRedemptionHook(t *testing.T) {
 		ExpectedAudience:              fx.merchantID,
 		ExpectedNonce:                 chk1.ID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		VerifyOptions:                 verifyOpts,
 		RecordRedemption:              guard.RecordRedemption,
 		Telemetry:                     spy,
@@ -774,6 +776,7 @@ func TestReplayAndCumulativeBudgetRejectedByRedemptionHook(t *testing.T) {
 		ExpectedAudience:              fx.merchantID,
 		ExpectedNonce:                 chk2.ID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		VerifyOptions:                 verifyOpts,
 		RecordRedemption:              guard.RecordRedemption,
 		Telemetry:                     spy,
@@ -796,6 +799,7 @@ func TestReplayAndCumulativeBudgetRejectedByRedemptionHook(t *testing.T) {
 		ExpectedAudience:              fx.merchantID,
 		ExpectedNonce:                 chk3.ID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		VerifyOptions:                 verifyOpts,
 		RecordRedemption:              guard.RecordRedemption,
 		Telemetry:                     spy,
@@ -855,6 +859,7 @@ func TestVerifyCompletionFastPathExpectedDigestAndCompleteRequestPayload(t *test
 		ExpectedAudience:              fx.merchantID,
 		ExpectedNonce:                 chk.ID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		VerifyOptions: verify.ChainVerifyOptions{
 			Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
 		},
@@ -998,6 +1003,7 @@ func TestVerifyCompletionDirectFlowAndTamperedCheckout(t *testing.T) {
 		ExpectedAudience:              merchantID,
 		ExpectedNonce:                 chk.ID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		VerifyOptions: verify.ChainVerifyOptions{
 			Clock: func() time.Time { return now.Add(time.Minute) },
 		},
@@ -1043,6 +1049,7 @@ func TestCheckoutAndPaymentReceiptsRoundTripAndRawHelpers(t *testing.T) {
 		ExpectedAudience:              fx.merchantID,
 		ExpectedNonce:                 chk.ID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		VerifyOptions: verify.ChainVerifyOptions{
 			Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
 		},
@@ -1709,6 +1716,7 @@ func TestWrapCheckoutServiceWithEnvelopeEngine(t *testing.T) {
 		ExpectedAudience:              fx.merchantID,
 		TenantID:                      fx.merchantID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return fx.userJWK, fx.agentJWK, nil
 		},
@@ -1911,6 +1919,7 @@ func TestWrapEnvelopeHandlerRawAP2AndNonAP2(t *testing.T) {
 		ExpectedAudience:              fx.merchantID,
 		TenantID:                      fx.merchantID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return fx.userJWK, fx.agentJWK, nil
 		},
@@ -2550,6 +2559,7 @@ func TestCumulativeBudgetEnforcedAcrossFreshKeyBindingsAndDisclosures(t *testing
 			ExpectedAudience:              fx.merchantID,
 			ExpectedNonce:                 checkoutID,
 			VerifyPaymentMandateInProcess: true,
+			AllowLegacyAP2PaymentMandate:  true,
 			VerifyOptions:                 verifyOpts,
 			RecordRedemption:              guard.RecordRedemption,
 		})
@@ -2690,6 +2700,7 @@ func TestRedemptionGuardEnforcesBudgetAcrossDisclosureReorderingAndSubsetting(t 
 				ExpectedAudience:              fx.merchantID,
 				ExpectedNonce:                 checkoutID,
 				VerifyPaymentMandateInProcess: true,
+				AllowLegacyAP2PaymentMandate:  true,
 				VerifyOptions:                 verifyOpts,
 			})
 			if err != nil {
@@ -2785,6 +2796,7 @@ func TestRedemptionGuardEnforcesBudgetAcrossDisclosureReorderingAndSubsetting(t 
 			ExpectedAudience:              fxA.merchantID,
 			ExpectedNonce:                 "chk_sub_a",
 			VerifyPaymentMandateInProcess: true,
+			AllowLegacyAP2PaymentMandate:  true,
 			VerifyOptions:                 verifyOpts,
 		})
 		if err != nil {
@@ -2809,6 +2821,7 @@ func TestRedemptionGuardEnforcesBudgetAcrossDisclosureReorderingAndSubsetting(t 
 			ExpectedAudience:              merchBID,
 			ExpectedNonce:                 "chk_sub_b",
 			VerifyPaymentMandateInProcess: true,
+			AllowLegacyAP2PaymentMandate:  true,
 			VerifyOptions:                 verifyOpts,
 		})
 		if err != nil {
@@ -3557,6 +3570,7 @@ func TestVerifyCompletionAndFastPathAllowedSKUsBinding(t *testing.T) {
 		ExpectedAudience:              merchantID,
 		ExpectedNonce:                 "chk_sku_1",
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now.Add(1 * time.Minute) }},
 	}); !errors.Is(err, verify.ErrUnresolvedConstraint) {
 		t.Fatalf("VerifyCompletion(forbidden payload SKU) = %v, want ErrUnresolvedConstraint", err)
@@ -3578,6 +3592,7 @@ func TestVerifyCompletionAndFastPathAllowedSKUsBinding(t *testing.T) {
 		ExpectedAudience:              merchantID,
 		ExpectedNonce:                 "chk_sku_1",
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now.Add(1 * time.Minute) }},
 	}); !errors.Is(err, verify.ErrUnresolvedConstraint) {
 		t.Fatalf("VerifyCompletion(fast-path forbidden SKU) = %v, want ErrUnresolvedConstraint", err)
@@ -4474,6 +4489,7 @@ func BenchmarkWrapEnvelopeHandlerScaling(b *testing.B) {
 			ExpectedAudience:              "https://merchant.example",
 			TenantID:                      "https://merchant.example",
 			VerifyPaymentMandateInProcess: true,
+			AllowLegacyAP2PaymentMandate:  true,
 			ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 				return userJWK, agentJWK, nil
 			},
@@ -4598,6 +4614,7 @@ func TestWrapEnvelopeHandlerSinglePassEquivalence(t *testing.T) {
 		ExpectedAudience:              merchantID,
 		TenantID:                      merchantID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return userJWK, agentJWK, nil
 		},

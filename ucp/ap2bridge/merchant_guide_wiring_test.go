@@ -100,6 +100,7 @@ func TestMerchantGuideWiringCachedSignerAndMerchantURL(t *testing.T) {
 		ExpectedAudience:              merchantURL,
 		CheckoutSessionStore:          sessionStore,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		VerifyOptions:                 verify.ChainVerifyOptions{Clock: fixedClock},
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return userJWK, nil, nil

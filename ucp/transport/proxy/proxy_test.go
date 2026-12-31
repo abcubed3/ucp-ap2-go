@@ -314,6 +314,7 @@ func (f *ap2ProxyFixture) ap2Config(sessions transport.CheckoutSessionStore, red
 		ExpectedAudience:              f.merchantID,
 		TenantID:                      f.merchantID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return f.userJWK, f.agentAP2JWK, nil
 		},

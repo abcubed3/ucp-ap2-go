@@ -143,6 +143,7 @@ func Example_wrapCheckoutService() {
 		ExpectedAudience:              "https://merchant.example",
 		CheckoutSessionStore:          sessionStore,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		VerifyOptions:                 verify.ChainVerifyOptions{Clock: fixedClock},
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return userJWK, nil, nil
