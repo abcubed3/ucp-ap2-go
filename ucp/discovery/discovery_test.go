@@ -1517,3 +1517,126 @@ func TestUnexpectedStatusErrorStructuredStatusCode(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchDocumentConditionalAndUncachedFetchDocument(t *testing.T) {
+	t.Parallel()
+
+	var (
+		hits        atomic.Int32
+		lastIfMatch atomic.Value
+	)
+	const (
+		wantETag = `"doc-v1"`
+		wantCC   = "public, max-age=300"
+		wantBody = `{"ok":true}`
+	)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		inm := r.Header.Get("If-None-Match")
+		lastIfMatch.Store(inm)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", wantETag)
+		w.Header().Set("Cache-Control", wantCC)
+		if inm == wantETag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(wantBody))
+	}))
+	defer srv.Close()
+
+	f := NewFetcher(
+		WithHTTPClient(srv.Client()),
+		WithAllowPrivateNetworks(true),
+	)
+
+	// 1. Initial conditional fetch without If-None-Match returns 200 + metadata.
+	resp, err := f.FetchDocumentConditional(t.Context(), srv.URL+"/doc.json", "")
+	if err != nil {
+		t.Fatalf("FetchDocumentConditional initial: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("StatusCode = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	if string(resp.Body) != wantBody {
+		t.Fatalf("Body = %q, want %q", resp.Body, wantBody)
+	}
+	if resp.ETag != wantETag {
+		t.Fatalf("ETag = %q, want %q", resp.ETag, wantETag)
+	}
+	if resp.CacheControl != wantCC {
+		t.Fatalf("CacheControl = %q, want %q", resp.CacheControl, wantCC)
+	}
+
+	// 2. Conditional fetch with matching ETag returns 304 and nil Body.
+	resp304, err := f.FetchDocumentConditional(t.Context(), srv.URL+"/doc.json", wantETag)
+	if err != nil {
+		t.Fatalf("FetchDocumentConditional 304: %v", err)
+	}
+	if resp304.StatusCode != http.StatusNotModified {
+		t.Fatalf("StatusCode = %d, want %d", resp304.StatusCode, http.StatusNotModified)
+	}
+	if resp304.Body != nil {
+		t.Fatalf("Body = %q, want nil on 304", resp304.Body)
+	}
+	if resp304.ETag != wantETag || resp304.CacheControl != wantCC {
+		t.Fatalf("304 headers = (%q, %q), want (%q, %q)", resp304.ETag, resp304.CacheControl, wantETag, wantCC)
+	}
+	if got, _ := lastIfMatch.Load().(string); got != wantETag {
+		t.Fatalf("If-None-Match = %q, want %q", got, wantETag)
+	}
+
+	// 3. FetchDocument remains strictly uncached on every call.
+	before := hits.Load()
+	for i := range 3 {
+		body, err := f.FetchDocument(t.Context(), srv.URL+"/doc.json")
+		if err != nil {
+			t.Fatalf("FetchDocument[%d]: %v", i, err)
+		}
+		if string(body) != wantBody {
+			t.Fatalf("FetchDocument[%d] body = %q, want %q", i, body, wantBody)
+		}
+	}
+	if got := hits.Load() - before; got != 3 {
+		t.Fatalf("FetchDocument issued %d upstream GETs, want 3 (uncached)", got)
+	}
+}
+
+func TestFetchDocumentConditionalGuardrails(t *testing.T) {
+	t.Parallel()
+
+	// Redirects (other than 304) remain blocked.
+	redirSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/other", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	fRedir := NewFetcher(WithHTTPClient(redirSrv.Client()), WithAllowPrivateNetworks(true))
+	if _, err := fRedir.FetchDocumentConditional(t.Context(), redirSrv.URL+"/doc.json", ""); !errors.Is(err, ErrRedirectBlocked) {
+		t.Fatalf("redirect err = %v, want ErrRedirectBlocked", err)
+	}
+
+	// maxBodyBytes limit remains enforced.
+	bigSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":"0123456789abcdef"}`))
+	}))
+	defer bigSrv.Close()
+
+	fBig := NewFetcher(
+		WithHTTPClient(bigSrv.Client()),
+		WithAllowPrivateNetworks(true),
+		WithMaxBodyBytes(8),
+	)
+	if _, err := fBig.FetchDocumentConditional(t.Context(), bigSrv.URL+"/doc.json", ""); !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("oversize err = %v, want ErrResponseTooLarge", err)
+	}
+
+	// SSRF dial controls remain enforced.
+	fStrict := NewFetcher()
+	if _, err := fStrict.FetchDocumentConditional(t.Context(), "https://169.254.169.254/doc.json", ""); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("SSRF err = %v, want ErrSSRFBlocked", err)
+	}
+}

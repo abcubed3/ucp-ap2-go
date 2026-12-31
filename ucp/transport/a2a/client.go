@@ -147,6 +147,13 @@ func WithProfileFetcher(f *discovery.Fetcher) ClientOption {
 	return func(c *Client) { c.fetcher = f }
 }
 
+// WithAgentCardCache injects a shared [*AgentCardCache] used when resolving
+// remote Agent Cards in [NewClientFromProfile], [NewCommonClientFromProfile],
+// and [NewAdapter].
+func WithAgentCardCache(cache *AgentCardCache) ClientOption {
+	return func(c *Client) { c.cardCache = cache }
+}
+
 // Client implements [transport.CommerceClient], [transport.AskClient],
 // [transport.OrderClient], and [transport.FullCommerceClient] over the UCP
 // 2026-08-25 A2A JSON-RPC transport binding.
@@ -155,6 +162,7 @@ type Client struct {
 	extensionURI string
 	card         *AgentCard
 	fetcher      *discovery.Fetcher
+	cardCache    *AgentCardCache
 	cfg          transport.HTTPClientConfig
 	nextID       atomic.Int64
 }
@@ -288,6 +296,26 @@ func newClientFromProfileService(ctx context.Context, profile *discovery.Profile
 	return bindA2AClient(ctx, binding, probe, opts)
 }
 
+func newAgentCardFetcher(probe *Client) *discovery.Fetcher {
+	var fOpts []discovery.Option
+	if probe.cfg.HTTPClient != nil {
+		fOpts = append(fOpts, discovery.WithHTTPClient(probe.cfg.HTTPClient))
+	}
+	if probe.cfg.AllowPrivateNetworks {
+		fOpts = append(fOpts, discovery.WithAllowPrivateNetworks(true))
+	}
+	if probe.cfg.AllowInsecureLoopback {
+		fOpts = append(fOpts, discovery.WithAllowInsecureLoopback(true))
+	}
+	if probe.cfg.TelemetryHook != nil {
+		fOpts = append(fOpts, discovery.WithTelemetryHook(probe.cfg.TelemetryHook))
+	}
+	if probe.cfg.Clock != nil {
+		fOpts = append(fOpts, discovery.WithClock(probe.cfg.Clock))
+	}
+	return discovery.NewFetcher(fOpts...)
+}
+
 func bindA2AClient(ctx context.Context, binding *schema.ServiceBinding, probe *Client, opts []ClientOption) (*Client, error) {
 	if binding == nil || strings.TrimSpace(binding.Endpoint) == "" {
 		return nil, fmt.Errorf("%w: missing a2a binding endpoint", transport.ErrUnsupportedTransport)
@@ -299,25 +327,17 @@ func bindA2AClient(ctx context.Context, binding *schema.ServiceBinding, probe *C
 	if isAgentCardURL(binding.Endpoint) {
 		fetcher := probe.fetcher
 		if fetcher == nil {
-			var fOpts []discovery.Option
-			if probe.cfg.HTTPClient != nil {
-				fOpts = append(fOpts, discovery.WithHTTPClient(probe.cfg.HTTPClient))
-			}
-			if probe.cfg.AllowPrivateNetworks {
-				fOpts = append(fOpts, discovery.WithAllowPrivateNetworks(true))
-			}
-			if probe.cfg.AllowInsecureLoopback {
-				fOpts = append(fOpts, discovery.WithAllowInsecureLoopback(true))
-			}
-			if probe.cfg.TelemetryHook != nil {
-				fOpts = append(fOpts, discovery.WithTelemetryHook(probe.cfg.TelemetryHook))
-			}
-			if probe.cfg.Clock != nil {
-				fOpts = append(fOpts, discovery.WithClock(probe.cfg.Clock))
-			}
-			fetcher = discovery.NewFetcher(fOpts...)
+			fetcher = newAgentCardFetcher(probe)
 		}
-		card, err := FetchAgentCard(ctx, fetcher, binding.Endpoint)
+		var (
+			card *AgentCard
+			err  error
+		)
+		if probe.cardCache != nil {
+			card, err = probe.cardCache.Fetch(ctx, fetcher, binding.Endpoint)
+		} else {
+			card, err = FetchAgentCard(ctx, fetcher, binding.Endpoint)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("a2a: fetching agent card: %w", err)
 		}
@@ -329,8 +349,28 @@ func bindA2AClient(ctx context.Context, binding *schema.ServiceBinding, probe *C
 // NewAdapter returns a concrete [transport.A2ATransportAdapter] that binds
 // discovered UCP A2A service bindings (both Agent Card URLs and direct JSON-RPC
 // endpoints) to [*Client] instances configured with opts.
+//
+// When [WithProfileFetcher] or [WithAgentCardCache] are not provided in opts,
+// NewAdapter initializes one adapter-scoped [*discovery.Fetcher] and one
+// adapter-scoped [*AgentCardCache] reused across all binds.
 func NewAdapter(opts ...ClientOption) transport.A2ATransportAdapter {
 	clonedOpts := slices.Clone(opts)
+	baseProbe := &Client{}
+	for _, opt := range clonedOpts {
+		if opt != nil {
+			opt(baseProbe)
+		}
+	}
+	if baseProbe.fetcher == nil {
+		clonedOpts = append(clonedOpts, WithProfileFetcher(newAgentCardFetcher(baseProbe)))
+	}
+	if baseProbe.cardCache == nil {
+		var cacheOpts []AgentCardCacheOption
+		if baseProbe.cfg.Clock != nil {
+			cacheOpts = append(cacheOpts, WithAgentCardCacheClock(baseProbe.cfg.Clock))
+		}
+		clonedOpts = append(clonedOpts, WithAgentCardCache(NewAgentCardCache(cacheOpts...)))
+	}
 	return transport.A2ATransportAdapterFunc(func(ctx context.Context, _ string, binding *schema.ServiceBinding, _ *discovery.Profile) (transport.CommerceClient, error) {
 		probe := &Client{}
 		for _, opt := range clonedOpts {
