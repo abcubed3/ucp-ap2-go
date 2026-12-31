@@ -375,7 +375,7 @@ func TestGoldenMCPToolVectors(t *testing.T) {
 	if err := json.Unmarshal(doc.InitializeResponse.Result, &initRes); err != nil {
 		t.Fatalf("Unmarshal(initialize_response): %v", err)
 	}
-	if initRes.ProtocolVersion != mcp.ProtocolVersion || initRes.ServerInfo.Version != mcp.SDKImplementationVersion {
+	if initRes.ProtocolVersion != mcp.ProtocolVersion || strings.TrimSpace(initRes.ServerInfo.Version) == "" {
 		t.Fatalf("unexpected InitializeResult: %+v", initRes)
 	}
 

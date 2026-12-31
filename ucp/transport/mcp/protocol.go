@@ -26,7 +26,7 @@ import (
 const (
 	// SDKImplementationVersion is the server/client implementation version
 	// reported in MCP initialize serverInfo/clientInfo (distinct from UCP SpecVersion).
-	SDKImplementationVersion = "0.1.0"
+	SDKImplementationVersion = "0.7.0"
 
 	// ProtocolVersion is the target MCP Streamable HTTP specification version.
 	ProtocolVersion = "2025-06-18"

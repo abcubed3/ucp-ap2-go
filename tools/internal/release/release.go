@@ -1319,12 +1319,13 @@ func releasePathsForTarget(target string) []string {
 	case "all":
 		paths = append(paths,
 			"ap2/README.md", "ucp/README.md", "otel/ap2/README.md", "otel/ucp/README.md", "connect/README.md",
-			"sites/ap2/index.html", "sites/ucp/index.html", "sites/ucp/script.js",
+			"sites/ap2/index.html", "sites/ap2/script.js", "sites/ucp/index.html", "sites/ucp/script.js",
+			"ucp/transport/mcp/protocol.go",
 		)
 	case "ap2":
-		paths = append(paths, "ap2/README.md", "otel/ap2/README.md", "sites/ap2/index.html")
+		paths = append(paths, "ap2/README.md", "otel/ap2/README.md", "sites/ap2/index.html", "sites/ap2/script.js")
 	case "ucp":
-		paths = append(paths, "ucp/README.md", "otel/ucp/README.md", "connect/README.md", "sites/ucp/index.html", "sites/ucp/script.js")
+		paths = append(paths, "ucp/README.md", "otel/ucp/README.md", "connect/README.md", "sites/ucp/index.html", "sites/ucp/script.js", "ucp/transport/mcp/protocol.go")
 	}
 	paths = append(paths, localModulePaths()...)
 	return paths
