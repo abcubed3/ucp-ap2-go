@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"errors"
 	"io"
 	"math/big"
@@ -755,3 +756,82 @@ func TestAgentProfileHandlerTLSServerRoundTrip(t *testing.T) {
 		t.Fatalf("VerifyRequest(TLS /.well-known/ucp-agent): %v", err)
 	}
 }
+
+func TestJWKToECDSAPublicKeyCacheAndRejectsInvalid(t *testing.T) {
+	priv := generateTestP256Key(t)
+	validKey, err := ECDSAPublicKeyToJWK("cache-k1", priv.Public().(*ecdsa.PublicKey))
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK: %v", err)
+	}
+
+	pub1, err := JWKToECDSAPublicKey(validKey)
+	if err != nil {
+		t.Fatalf("JWKToECDSAPublicKey(1): %v", err)
+	}
+	pub2, err := JWKToECDSAPublicKey(validKey)
+	if err != nil {
+		t.Fatalf("JWKToECDSAPublicKey(2): %v", err)
+	}
+	if pub1 != pub2 {
+		t.Fatal("expected cached *ecdsa.PublicKey pointer on repeat JWKToECDSAPublicKey call")
+	}
+
+	// Unsupported kty/crv must fail with ErrUnsupportedAlgorithm.
+	if _, err := JWKToECDSAPublicKey(discovery.SigningKey{Kty: "OKP", Crv: "Ed25519", X: validKey.X}); !errors.Is(err, ErrUnsupportedAlgorithm) {
+		t.Fatalf("OKP key err = %v, want ErrUnsupportedAlgorithm", err)
+	}
+
+	// Invalid base64url must fail with ErrInvalidSignature and never be cached.
+	badB64 := validKey
+	badB64.X = "!!!not-base64url!!!"
+	for range 2 {
+		if _, err := JWKToECDSAPublicKey(badB64); !errors.Is(err, ErrInvalidSignature) {
+			t.Fatalf("bad base64url err = %v, want ErrInvalidSignature", err)
+		}
+	}
+
+	// Off-curve point (x=0, y=0) must fail with ErrInvalidSignature and never be cached.
+	zeros := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	offCurve := discovery.SigningKey{Kty: "EC", Crv: "P-256", Kid: "bad", X: zeros, Y: zeros}
+	for range 2 {
+		if _, err := JWKToECDSAPublicKey(offCurve); !errors.Is(err, ErrInvalidSignature) {
+			t.Fatalf("off-curve err = %v, want ErrInvalidSignature", err)
+		}
+	}
+
+	// ProfileKeyResolver single-key and multi-key semantics.
+	priv2 := generateTestP256Key(t)
+	validKey2, err := ECDSAPublicKeyToJWK("cache-k2", priv2.Public().(*ecdsa.PublicKey))
+	if err != nil {
+		t.Fatalf("ECDSAPublicKeyToJWK(2): %v", err)
+	}
+	singleRes := ProfileKeyResolver(&discovery.Profile{
+		Keys: []discovery.SigningKey{
+			{Kty: "EC", Crv: "P-256", Kid: "enc-key", Use: "enc", X: validKey2.X, Y: validKey2.Y},
+			validKey,
+		},
+	})
+	if got, err := singleRes(t.Context(), "cache-k1"); err != nil || got != pub1 {
+		t.Fatalf("singleRes(cache-k1) = (%v, %v), want cached pub1", got, err)
+	}
+	if got, err := singleRes(t.Context(), ""); err != nil || got != pub1 {
+		t.Fatalf("singleRes(empty) = (%v, %v), want cached pub1", got, err)
+	}
+	if _, err := singleRes(t.Context(), "unknown"); !errors.Is(err, ErrKeyNotFound) {
+		t.Fatalf("singleRes(unknown) err = %v, want ErrKeyNotFound", err)
+	}
+
+	multiRes := ProfileKeyResolver(&discovery.Profile{
+		Keys: []discovery.SigningKey{validKey, validKey2},
+	})
+	if got, err := multiRes(t.Context(), "cache-k1"); err != nil || got != pub1 {
+		t.Fatalf("multiRes(cache-k1) = (%v, %v), want pub1", got, err)
+	}
+	if _, err := multiRes(t.Context(), "cache-k2"); err != nil {
+		t.Fatalf("multiRes(cache-k2) err = %v", err)
+	}
+	if _, err := multiRes(t.Context(), ""); !errors.Is(err, ErrKeyNotFound) {
+		t.Fatalf("multiRes(empty) err = %v, want ErrKeyNotFound", err)
+	}
+}
+

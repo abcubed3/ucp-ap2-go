@@ -921,7 +921,8 @@ func ContextWithVerifiedAgent(ctx context.Context, agentURL string, profile *dis
 }
 
 // VerifiedAgentFromContext extracts verified UCP-Agent metadata stored by
-// [ContextWithVerifiedAgent].
+// [ContextWithVerifiedAgent]. The returned [*discovery.Profile] may be a
+// shared read-only cached instance and must not be mutated by callers.
 func VerifiedAgentFromContext(ctx context.Context) (agentURL string, profile *discovery.Profile, keyID string, reqVersion string, ok bool) {
 	if ctx == nil {
 		return "", nil, "", "", false

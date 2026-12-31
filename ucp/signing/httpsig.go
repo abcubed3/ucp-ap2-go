@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/internal/jwkcache"
 )
 
 const (
@@ -170,9 +171,12 @@ func ProfileKeyResolver(profile *discovery.Profile) KeyResolver {
 			return nil, ErrKeyNotFound
 		}
 	}
-	byKid := make(map[string]*ecdsa.PublicKey, len(profile.Keys))
-	var singleKey *ecdsa.PublicKey
-	validCount := 0
+	var (
+		byKid      map[string]*ecdsa.PublicKey
+		singleKey  *ecdsa.PublicKey
+		singleKid  string
+		validCount int
+	)
 	for _, k := range profile.Keys {
 		if k.Use != "" && k.Use != "sig" {
 			continue
@@ -184,8 +188,18 @@ func ProfileKeyResolver(profile *discovery.Profile) KeyResolver {
 		if err != nil {
 			continue
 		}
-		singleKey = pub
 		validCount++
+		if validCount == 1 {
+			singleKey = pub
+			singleKid = k.Kid
+			continue
+		}
+		if byKid == nil {
+			byKid = make(map[string]*ecdsa.PublicKey, len(profile.Keys))
+			if singleKid != "" {
+				byKid[singleKid] = singleKey
+			}
+		}
 		if k.Kid != "" {
 			if _, exists := byKid[k.Kid]; !exists {
 				byKid[k.Kid] = pub
@@ -199,6 +213,12 @@ func ProfileKeyResolver(profile *discovery.Profile) KeyResolver {
 			}
 			return nil, fmt.Errorf("%w: empty keyid with %d candidate keys", ErrKeyNotFound, validCount)
 		}
+		if validCount == 1 {
+			if singleKid != "" && keyID == singleKid {
+				return singleKey, nil
+			}
+			return nil, fmt.Errorf("%w: %q", ErrKeyNotFound, keyID)
+		}
 		if pub, ok := byKid[keyID]; ok {
 			return pub, nil
 		}
@@ -210,6 +230,12 @@ func ProfileKeyResolver(profile *discovery.Profile) KeyResolver {
 func JWKToECDSAPublicKey(k discovery.SigningKey) (*ecdsa.PublicKey, error) {
 	if k.Kty != "EC" || k.Crv != "P-256" {
 		return nil, fmt.Errorf("%w: unsupported JWK kty=%q crv=%q", ErrUnsupportedAlgorithm, k.Kty, k.Crv)
+	}
+	cacheKey := jwkcache.Key{Kty: k.Kty, Crv: k.Crv, X: k.X, Y: k.Y}
+	if cached, ok := jwkcache.Default().Get(cacheKey); ok {
+		if pub, ok := cached.(*ecdsa.PublicKey); ok && pub != nil && pub.Curve == elliptic.P256() {
+			return pub, nil
+		}
 	}
 	xb, err := base64.RawURLEncoding.Strict().DecodeString(k.X)
 	if err != nil || len(xb) != 32 {
@@ -227,6 +253,9 @@ func JWKToECDSAPublicKey(k discovery.SigningKey) (*ecdsa.PublicKey, error) {
 	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed[:])
 	if err != nil {
 		return nil, fmt.Errorf("%w: point not on P-256 curve: %w", ErrInvalidSignature, err)
+	}
+	if !strings.ContainsAny(k.X, "\r\n") && !strings.ContainsAny(k.Y, "\r\n") {
+		jwkcache.Default().Put(cacheKey, pub)
 	}
 	return pub, nil
 }

@@ -1,10 +1,13 @@
 package discovery
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"testing"
+	"time"
 
 	"ucp.abcubed3.dev/schema"
 )
@@ -78,4 +81,101 @@ func BenchmarkDiscoveryHandlerStatic(b *testing.B) {
 			b.Fatalf("status = %d", rec.Code)
 		}
 	}
+}
+
+func buildBench8CapProfile() Profile {
+	prof := sampleValidProfile(schema.SpecVersion)
+	prof.Keys = []SigningKey{
+		{Kty: "EC", Crv: "P-256", Kid: "k1", Use: "sig", Alg: "ES256", X: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", Y: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"},
+	}
+	for i := range 7 {
+		name := fmt.Sprintf("dev.ucp.shopping.ext_%d", i)
+		prof.UCP.Capabilities[name] = []CapabilityEntry{
+			{
+				Version: schema.SpecVersion,
+				Spec:    fmt.Sprintf("https://ucp.dev/2026-08-25/specification/ext_%d", i),
+				Schema:  fmt.Sprintf("https://ucp.dev/2026-08-25/schemas/shopping/ext_%d.json", i),
+				Extends: []string{schema.CapabilityCheckoutID},
+			},
+		}
+	}
+	return prof
+}
+
+func BenchmarkFetchProfileURLHotHit(b *testing.B) {
+	payload, err := json.Marshal(buildBench8CapProfile())
+	if err != nil {
+		b.Fatal(err)
+	}
+	srv := httptest.NewTestServer(b, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "max-age=3600")
+		w.Header().Set("ETag", `"bench-v1"`)
+		_, _ = w.Write(payload)
+	}))
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	f := NewFetcher(WithHTTPClient(srv.Client()), WithClock(func() time.Time { return now }))
+	const targetURL = "https://merchant.example/profile.json"
+	if _, err := f.FetchProfileURLReadOnly(b.Context(), targetURL); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("ReadOnly", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := f.FetchProfileURLReadOnly(b.Context(), targetURL); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("Public", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := f.FetchProfileURL(b.Context(), targetURL); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkFetchProfileURL304Revalidation(b *testing.B) {
+	payload, err := json.Marshal(buildBench8CapProfile())
+	if err != nil {
+		b.Fatal(err)
+	}
+	srv := httptest.NewTestServer(b, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"bench-304"` {
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("ETag", `"bench-304"`)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("ETag", `"bench-304"`)
+		_, _ = w.Write(payload)
+	}))
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	f := NewFetcher(WithHTTPClient(srv.Client()), WithClock(func() time.Time { return now }))
+	const targetURL = "https://merchant.example/profile.json"
+	if _, err := f.FetchProfileURLReadOnly(b.Context(), targetURL); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("ReadOnly", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := f.FetchProfileURLReadOnly(b.Context(), targetURL); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("Public", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := f.FetchProfileURL(b.Context(), targetURL); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

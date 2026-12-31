@@ -826,7 +826,7 @@ func (e *EnvelopeEngine) fetchAgentProfile(ctx context.Context, agentURL string)
 	if e.cfg.fetcher == nil {
 		return nil, fmt.Errorf("%w: no profile fetcher configured", ErrInvalidRequest)
 	}
-	prof, err := e.cfg.fetcher.FetchProfileURL(ctx, agentURL)
+	prof, err := e.cfg.fetcher.FetchProfileURLReadOnly(ctx, agentURL)
 	if err != nil {
 		if strings.Contains(err.Error(), "spec: unsupported version") {
 			return nil, NewStatusError(http.StatusUnprocessableEntity, "version_unsupported", err.Error(), negotiate.ErrVersionMismatch)

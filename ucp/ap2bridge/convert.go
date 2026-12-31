@@ -2,11 +2,13 @@ package ap2bridge
 
 import (
 	"cmp"
+	"crypto"
 	"fmt"
 
 	"ap2.abcubed3.dev/mandate"
 	"ap2.abcubed3.dev/vdc"
 	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/internal/jwkcache"
 	"ucp.abcubed3.dev/schema"
 )
 
@@ -48,6 +50,11 @@ func FromAP2Money(a mandate.Amount) schema.Money {
 // [*vdc.JWK] supporting EC P-256 (ES256), P-384 (ES384), P-521 (ES512), and
 // OKP Ed25519 (EdDSA).
 func SigningKeyToJWK(k discovery.SigningKey) (*vdc.JWK, error) {
+	jwk, _, err := signingKeyToJWKAndPublicKey(k)
+	return jwk, err
+}
+
+func signingKeyToJWKAndPublicKey(k discovery.SigningKey) (*vdc.JWK, crypto.PublicKey, error) {
 	jwk := &vdc.JWK{
 		Kty: k.Kty,
 		Crv: k.Crv,
@@ -57,17 +64,26 @@ func SigningKeyToJWK(k discovery.SigningKey) (*vdc.JWK, error) {
 		Use: k.Use,
 		Alg: k.Alg,
 	}
+	if k.Use != "" && k.Use != "sig" {
+		return nil, nil, fmt.Errorf("%w: unsupported key use %q (must be \"sig\")", vdc.ErrInvalidJWK, k.Use)
+	}
 	alg, err := jwk.Algorithm()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if k.Alg != "" && k.Alg != alg {
-		return nil, fmt.Errorf("%w: alg %q incompatible with kty=%q crv=%q", vdc.ErrInvalidJWK, k.Alg, k.Kty, k.Crv)
+		return nil, nil, fmt.Errorf("%w: alg %q incompatible with kty=%q crv=%q", vdc.ErrInvalidJWK, k.Alg, k.Kty, k.Crv)
 	}
-	if _, err := jwk.PublicKey(); err != nil {
-		return nil, err
+	cacheKey := jwkcache.Key{Kty: k.Kty, Crv: k.Crv, X: k.X, Y: k.Y}
+	if cached, ok := jwkcache.Default().Get(cacheKey); ok {
+		return jwk, cached, nil
 	}
-	return jwk, nil
+	pub, err := jwk.PublicKey()
+	if err != nil {
+		return nil, nil, err
+	}
+	jwkcache.Default().Put(cacheKey, pub)
+	return jwk, pub, nil
 }
 
 // JWKToSigningKey converts a validated AP2 [*vdc.JWK] into a UCP
