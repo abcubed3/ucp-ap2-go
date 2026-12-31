@@ -46,6 +46,12 @@ var (
 	ErrRecurrenceExceeded = fmt.Errorf("%w: recurrence limit or period violated", ErrUnresolvedConstraint)
 	// ErrInvalidMandate indicates a structurally invalid mandate payload or vct version.
 	ErrInvalidMandate = errors.New("verify: invalid mandate")
+	// ErrMissingKeyBinding indicates a required kb+jwt key binding presentation was omitted.
+	ErrMissingKeyBinding = errors.New("verify: missing key binding")
+	// ErrAudienceMismatch indicates a missing, malformed, or mismatched aud claim.
+	ErrAudienceMismatch = errors.New("verify: audience mismatch")
+	// ErrNonceMismatch indicates a missing or mismatched nonce claim.
+	ErrNonceMismatch = errors.New("verify: nonce mismatch")
 )
 
 func mapVDCError(err error) error {
@@ -64,10 +70,21 @@ func mapVDCError(err error) error {
 		return fmt.Errorf("%w: %w", ErrDisclosureTampered, err)
 	case errors.Is(err, vdc.ErrCheckoutJWTMismatch):
 		return fmt.Errorf("%w: %w", ErrCheckoutDigestMismatch, err)
-	case errors.Is(err, vdc.ErrMissingKeyBinding), errors.Is(err, vdc.ErrSignatureInvalid):
+	case errors.Is(err, vdc.ErrMissingKeyBinding):
+		return fmt.Errorf("%w: %w", ErrMissingKeyBinding, err)
+	case errors.Is(err, vdc.ErrAudienceMismatch):
+		return fmt.Errorf("%w: %w", ErrAudienceMismatch, err)
+	case errors.Is(err, vdc.ErrNonceMismatch):
+		return fmt.Errorf("%w: %w", ErrNonceMismatch, err)
+	case errors.Is(err, vdc.ErrInvalidChain),
+		errors.Is(err, vdc.ErrMalformedToken),
+		errors.Is(err, vdc.ErrLowEntropyCheckoutJWT),
+		errors.Is(err, vdc.ErrMissingAudienceOrNonce):
+		return fmt.Errorf("%w: %w", ErrInvalidMandate, err)
+	case errors.Is(err, vdc.ErrSignatureInvalid):
 		return fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
 	default:
-		return fmt.Errorf("%w: %w", ErrSignatureInvalid, err)
+		return err
 	}
 }
 
@@ -83,6 +100,12 @@ func ErrorCode(err error) string {
 		return "crit_unsupported"
 	case errors.Is(err, ErrCNFKeyMismatch):
 		return "cnf_key_mismatch"
+	case errors.Is(err, ErrMissingKeyBinding):
+		return "missing_key_binding"
+	case errors.Is(err, ErrAudienceMismatch):
+		return "audience_mismatch"
+	case errors.Is(err, ErrNonceMismatch):
+		return "nonce_mismatch"
 	case errors.Is(err, ErrSignatureInvalid):
 		return "signature_invalid"
 	case errors.Is(err, ErrExpired):

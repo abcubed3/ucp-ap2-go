@@ -1022,8 +1022,8 @@ func TestSDJWTExpectedAudienceAndNonceWithoutKB(t *testing.T) {
 		IssuerKey:        &issuerPriv.PublicKey,
 		Now:              now,
 		ExpectedAudience: merchantB,
-	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
-		t.Fatalf("mismatched string aud without kb+jwt: got %v, want ErrSignatureInvalid", err)
+	}); !errors.Is(err, vdc.ErrAudienceMismatch) || errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("mismatched string aud without kb+jwt: got %v, want ErrAudienceMismatch", err)
 	}
 
 	// 2. Matching string aud without kb+jwt succeeds when ExpectedNonce is empty.
@@ -1051,8 +1051,8 @@ func TestSDJWTExpectedAudienceAndNonceWithoutKB(t *testing.T) {
 		IssuerKey:        &issuerPriv.PublicKey,
 		Now:              now,
 		ExpectedAudience: "https://merchant-c.example",
-	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
-		t.Fatalf("mismatched array aud without kb+jwt: got %v, want ErrSignatureInvalid", err)
+	}); !errors.Is(err, vdc.ErrAudienceMismatch) || errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("mismatched array aud without kb+jwt: got %v, want ErrAudienceMismatch", err)
 	}
 
 	// 4. Malformed aud claim types (non-string array entry, empty array, numeric aud) must fail closed.
@@ -1069,8 +1069,8 @@ func TestSDJWTExpectedAudienceAndNonceWithoutKB(t *testing.T) {
 			IssuerKey:        &issuerPriv.PublicKey,
 			Now:              now,
 			ExpectedAudience: merchantA,
-		}); !errors.Is(err, vdc.ErrSignatureInvalid) {
-			t.Fatalf("malformed aud (%s): got %v, want ErrSignatureInvalid", tc.name, err)
+		}); !errors.Is(err, vdc.ErrAudienceMismatch) || errors.Is(err, vdc.ErrSignatureInvalid) {
+			t.Fatalf("malformed aud (%s): got %v, want ErrAudienceMismatch", tc.name, err)
 		}
 	}
 
@@ -1080,8 +1080,8 @@ func TestSDJWTExpectedAudienceAndNonceWithoutKB(t *testing.T) {
 		IssuerKey:        &issuerPriv.PublicKey,
 		Now:              now,
 		ExpectedAudience: merchantA,
-	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
-		t.Fatalf("missing aud without kb+jwt: got %v, want ErrSignatureInvalid", err)
+	}); !errors.Is(err, vdc.ErrAudienceMismatch) || errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("missing aud without kb+jwt: got %v, want ErrAudienceMismatch", err)
 	}
 
 	// 6. ExpectedNonce without kb+jwt: missing or mismatched issuer nonce fails, matching issuer nonce succeeds.
@@ -1090,8 +1090,8 @@ func TestSDJWTExpectedAudienceAndNonceWithoutKB(t *testing.T) {
 		Now:              now,
 		ExpectedAudience: merchantA,
 		ExpectedNonce:    nonceOK,
-	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
-		t.Fatalf("missing nonce without kb+jwt: got %v, want ErrSignatureInvalid", err)
+	}); !errors.Is(err, vdc.ErrNonceMismatch) || errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("missing nonce without kb+jwt: got %v, want ErrNonceMismatch", err)
 	}
 	badNonceTok := issue(t, map[string]any{
 		"mandate_id": "mnd_bad_nonce",
@@ -1103,8 +1103,8 @@ func TestSDJWTExpectedAudienceAndNonceWithoutKB(t *testing.T) {
 		Now:              now,
 		ExpectedAudience: merchantA,
 		ExpectedNonce:    nonceOK,
-	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
-		t.Fatalf("mismatched issuer nonce without kb+jwt: got %v, want ErrSignatureInvalid", err)
+	}); !errors.Is(err, vdc.ErrNonceMismatch) || errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("mismatched issuer nonce without kb+jwt: got %v, want ErrNonceMismatch", err)
 	}
 	goodNonceTok := issue(t, map[string]any{
 		"mandate_id": "mnd_good_nonce",
@@ -1139,8 +1139,8 @@ func TestSDJWTExpectedAudienceAndNonceWithoutKB(t *testing.T) {
 		RequireKeyBinding: true,
 		ExpectedAudience:  merchantB,
 		ExpectedNonce:     nonceOK,
-	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
-		t.Fatalf("mismatched issuer aud with matching kb+jwt aud: got %v, want ErrSignatureInvalid", err)
+	}); !errors.Is(err, vdc.ErrAudienceMismatch) || errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("mismatched issuer aud with matching kb+jwt aud: got %v, want ErrAudienceMismatch", err)
 	}
 
 	// 8. Missing issuer aud with matching kb+jwt aud+nonce remains valid (Open mandate pattern).
@@ -1163,5 +1163,191 @@ func TestSDJWTExpectedAudienceAndNonceWithoutKB(t *testing.T) {
 		ExpectedNonce:     nonceOK,
 	}); err != nil {
 		t.Fatalf("missing issuer aud with matching kb+jwt failed: %v", err)
+	}
+}
+
+func TestSDJWTAndChainErrorClassification(t *testing.T) {
+	t.Parallel()
+
+	issuerPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(issuer): %v", err)
+	}
+	holderPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(holder): %v", err)
+	}
+	holderJWK, err := vdc.JWKFromPublicKey(&holderPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey(holder): %v", err)
+	}
+	now := time.Unix(1_760_000_000, 0).UTC()
+
+	// 1. Token syntax and payload JSON errors -> ErrMalformedToken (never ErrSignatureInvalid).
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{"empty", ""},
+		{"whitespace", "abc~ def~"},
+		{"no_tilde", "a.b.c"},
+	} {
+		if _, err := vdc.ParseAndVerifySDJWT(tc.token, vdc.VerifySDJWTOptions{
+			IssuerKey: &issuerPriv.PublicKey,
+			Now:       now,
+		}); !errors.Is(err, vdc.ErrMalformedToken) || errors.Is(err, vdc.ErrSignatureInvalid) {
+			t.Fatalf("ParseAndVerifySDJWT(%s) = %v, want ErrMalformedToken", tc.name, err)
+		}
+	}
+
+	// Malformed issuer payload JSON (signed validly, non-object JSON payload).
+	nonObjIssuer, err := vdc.SignJWS(issuerPriv, vdc.JWSHeader{Typ: "dc+sd-jwt"}, []byte(`[1,2,3]`))
+	if err != nil {
+		t.Fatalf("SignJWS(non-object): %v", err)
+	}
+	if _, err := vdc.ParseAndVerifySDJWT(nonObjIssuer+"~", vdc.VerifySDJWTOptions{
+		IssuerKey: &issuerPriv.PublicKey,
+		Now:       now,
+	}); !errors.Is(err, vdc.ErrMalformedToken) || errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("non-object issuer payload = %v, want ErrMalformedToken", err)
+	}
+
+	// Valid root SD-JWT with cnf for KB-JWT and chain tests.
+	baseSD, err := vdc.IssueSDJWT(issuerPriv, map[string]any{
+		"mandate_id": "mnd_err_cls",
+		"exp":        now.Add(time.Hour).Unix(),
+	}, vdc.IssueOptions{CNF: holderJWK})
+	if err != nil {
+		t.Fatalf("IssueSDJWT: %v", err)
+	}
+
+	// 2. Malformed kb+jwt payload JSON, missing iat, invalid iat -> ErrMalformedToken.
+	sdHash, err := vdc.DigestTokenWithAlg(vdc.HashAlgSHA256, baseSD)
+	if err != nil {
+		t.Fatalf("DigestTokenWithAlg: %v", err)
+	}
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+	}{
+		{"kb_non_object_json", []byte(`"not-an-object"`)},
+		{"kb_missing_iat", []byte(`{"sd_hash":"` + sdHash + `","aud":"https://m.example","nonce":"n1"}`)},
+		{"kb_invalid_iat_type", []byte(`{"sd_hash":"` + sdHash + `","iat":"not-a-number","aud":"https://m.example","nonce":"n1"}`)},
+	} {
+		kbTok, err := vdc.SignJWS(holderPriv, vdc.JWSHeader{Typ: vdc.KeyBindingJWTTyp}, tc.payload)
+		if err != nil {
+			t.Fatalf("SignJWS(%s): %v", tc.name, err)
+		}
+		if _, err := vdc.ParseAndVerifySDJWT(baseSD+kbTok, vdc.VerifySDJWTOptions{
+			IssuerKey:         &issuerPriv.PublicKey,
+			Now:               now,
+			RequireKeyBinding: true,
+			ExpectedAudience:  "https://m.example",
+			ExpectedNonce:     "n1",
+		}); !errors.Is(err, vdc.ErrMalformedToken) || errors.Is(err, vdc.ErrSignatureInvalid) {
+			t.Fatalf("ParseAndVerifySDJWT(%s) = %v, want ErrMalformedToken", tc.name, err)
+		}
+	}
+
+	// 3. kb+jwt aud / nonce mismatches -> ErrAudienceMismatch / ErrNonceMismatch.
+	goodKB, err := vdc.AttachKeyBinding(baseSD, holderPriv, vdc.KeyBindingOptions{
+		Audience: "https://m.example",
+		Nonce:    "n1",
+		IssuedAt: now.Unix(),
+	})
+	if err != nil {
+		t.Fatalf("AttachKeyBinding: %v", err)
+	}
+	if _, err := vdc.ParseAndVerifySDJWT(goodKB, vdc.VerifySDJWTOptions{
+		IssuerKey:         &issuerPriv.PublicKey,
+		Now:               now,
+		RequireKeyBinding: true,
+		ExpectedAudience:  "https://other.example",
+		ExpectedNonce:     "n1",
+	}); !errors.Is(err, vdc.ErrAudienceMismatch) || errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("kb+jwt aud mismatch = %v, want ErrAudienceMismatch", err)
+	}
+	if _, err := vdc.ParseAndVerifySDJWT(goodKB, vdc.VerifySDJWTOptions{
+		IssuerKey:         &issuerPriv.PublicKey,
+		Now:               now,
+		RequireKeyBinding: true,
+		ExpectedAudience:  "https://m.example",
+		ExpectedNonce:     "wrong-nonce",
+	}); !errors.Is(err, vdc.ErrNonceMismatch) || errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("kb+jwt nonce mismatch = %v, want ErrNonceMismatch", err)
+	}
+
+	// 4. VerifyChain: malformed trailing kb+jwt -> ErrMalformedToken.
+	if _, err := vdc.VerifyChain(t.Context(), baseSD+"not-a-jwt", vdc.VerifyChainOptions{
+		RootKey:          &issuerPriv.PublicKey,
+		Now:              now,
+		ExpectedAudience: "https://m.example",
+		ExpectedNonce:    "n1",
+	}); !errors.Is(err, vdc.ErrMalformedToken) || errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("VerifyChain(malformed trailing kb+jwt) = %v, want ErrMalformedToken", err)
+	}
+
+	// 5. VerifyChain: KB-SD-JWT hop missing iat -> ErrMalformedToken.
+	hopNoIAT, err := vdc.IssueSDJWT(holderPriv, map[string]any{
+		"sd_hash": sdHash,
+		"aud":     "https://m.example",
+		"nonce":   "n1",
+		"delegate_payload": []any{
+			map[string]any{"vct": "https://ap2.example/closed"},
+		},
+	}, vdc.IssueOptions{Type: vdc.TypKBSDJWT})
+	if err != nil {
+		t.Fatalf("IssueSDJWT(hopNoIAT): %v", err)
+	}
+	chainNoIAT := strings.TrimSuffix(baseSD, "~") + "~~" + hopNoIAT
+	if _, err := vdc.VerifyChain(t.Context(), chainNoIAT, vdc.VerifyChainOptions{
+		RootKey:          &issuerPriv.PublicKey,
+		Now:              now,
+		ExpectedAudience: "https://m.example",
+		ExpectedNonce:    "n1",
+	}); !errors.Is(err, vdc.ErrMalformedToken) || errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("VerifyChain(hop missing iat) = %v, want ErrMalformedToken", err)
+	}
+
+	// 6. VerifyChain: terminal hop aud / nonce mismatches -> ErrAudienceMismatch / ErrNonceMismatch.
+	delegatedChain, err := vdc.DelegateHop(baseSD, holderPriv, []map[string]any{
+		{"vct": "https://ap2.example/closed", "exp": now.Add(time.Hour).Unix()},
+	}, vdc.DelegateHopOptions{
+		Audience: "https://m.example",
+		Nonce:    "n1",
+		IssuedAt: now.Unix(),
+	})
+	if err != nil {
+		t.Fatalf("DelegateHop: %v", err)
+	}
+	if _, err := vdc.VerifyChain(t.Context(), delegatedChain, vdc.VerifyChainOptions{
+		RootKey:          &issuerPriv.PublicKey,
+		Now:              now,
+		ExpectedAudience: "https://other.example",
+		ExpectedNonce:    "n1",
+	}); !errors.Is(err, vdc.ErrAudienceMismatch) || errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("VerifyChain(terminal aud mismatch) = %v, want ErrAudienceMismatch", err)
+	}
+	if _, err := vdc.VerifyChain(t.Context(), delegatedChain, vdc.VerifyChainOptions{
+		RootKey:          &issuerPriv.PublicKey,
+		Now:              now,
+		ExpectedAudience: "https://m.example",
+		ExpectedNonce:    "wrong-nonce",
+	}); !errors.Is(err, vdc.ErrNonceMismatch) || errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("VerifyChain(terminal nonce mismatch) = %v, want ErrNonceMismatch", err)
+	}
+
+	// 7. True cryptographic signature failure remains ErrSignatureInvalid.
+	wrongKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(wrong): %v", err)
+	}
+	if _, err := vdc.VerifyChain(t.Context(), delegatedChain, vdc.VerifyChainOptions{
+		RootKey:          &wrongKey.PublicKey,
+		Now:              now,
+		ExpectedAudience: "https://m.example",
+		ExpectedNonce:    "n1",
+	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
+		t.Fatalf("VerifyChain(wrong key) = %v, want ErrSignatureInvalid", err)
 	}
 }

@@ -319,7 +319,7 @@ func TestVerifyAgentProviderDelegationRejectsDuplicateJSONKeys(t *testing.T) {
 		TrustedProviders:             reg,
 		AllowMissingExpectedAudNonce: true,
 		Now:                          now,
-	}); !errors.Is(err, vdc.ErrSignatureInvalid) {
-		t.Fatalf("duplicate JSON keys in root payload: got %v, want ErrSignatureInvalid", err)
+	}); !errors.Is(err, vdc.ErrMalformedToken) {
+		t.Fatalf("duplicate JSON keys in root payload: got %v, want ErrMalformedToken", err)
 	}
 }

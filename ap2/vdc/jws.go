@@ -47,6 +47,12 @@ var (
 	ErrDisclosureTampered = errors.New("vdc: disclosure tampered")
 	// ErrMissingKeyBinding indicates a required kb+jwt was omitted.
 	ErrMissingKeyBinding = errors.New("vdc: missing key binding jwt")
+	// ErrMalformedToken indicates a syntactically malformed token, payload JSON, or missing/invalid required claim such as iat.
+	ErrMalformedToken = errors.New("vdc: malformed token")
+	// ErrAudienceMismatch indicates a missing, malformed, or mismatched aud claim.
+	ErrAudienceMismatch = errors.New("vdc: audience mismatch")
+	// ErrNonceMismatch indicates a missing or mismatched nonce claim.
+	ErrNonceMismatch = errors.New("vdc: nonce mismatch")
 )
 
 var (
