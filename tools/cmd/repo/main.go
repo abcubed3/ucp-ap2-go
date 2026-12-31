@@ -73,7 +73,7 @@ Groups:
   changelog  add
   tag        list | add
   check      changelog | standalone | gorelease | ucp-schema | drift | fuzz | workflows
-  release    prepare | preflight | prepare-pr | wave1 | wave2 | wave3 | publish | smoke | notes | github-release
+  release    prepare | preflight | prepare-pr | wave1 | wave2 | wave3 | publish | smoke | notes | github-release | parse-pr-metadata
 
 Run "<group> --help" for group commands and flags.`)
 }
@@ -282,7 +282,7 @@ func runCheck(ctx context.Context, root string, args []string) (int, error) {
 
 func runRelease(ctx context.Context, root string, args []string) (int, error) {
 	if len(args) == 0 || isHelp(args[0]) {
-		fmt.Println("Usage: repo release <prepare|preflight|prepare-pr|wave1|wave2|wave3|publish|smoke|notes|github-release> [flags] [v0.x.y]")
+		fmt.Println("Usage: repo release <prepare|preflight|prepare-pr|wave1|wave2|wave3|publish|smoke|notes|github-release|parse-pr-metadata> [flags] [v0.x.y]")
 		return 0, nil
 	}
 	sub := args[0]
@@ -294,9 +294,11 @@ func runRelease(ctx context.Context, root string, args []string) (int, error) {
 	commit := fs.Bool("commit", false, "Commit prepared release metadata")
 	dryRun := fs.Bool("dry-run", false, "Preview prepare without modifying files")
 	prMode := fs.Bool("pr-mode", false, "Open 1 PR per pin wave via gh, wait for merge, then tag")
+	noWaitPR := fs.Bool("no-wait-pr", false, "With --pr-mode: open the next pending wave PR and exit cleanly instead of polling for merge")
 	pinOnly := fs.Bool("pin-only", false, "For wave2/wave3: only pin, test, commit, and optionally push")
 	tagOnly := fs.Bool("tag-only", false, "For wave2/wave3: only verify pins, test, tag, and poll proxy")
 	branch := fs.String("branch", "", "PR branch/bookmark name")
+	body := fs.String("body", "", "PR body text (for parse-pr-metadata)")
 	pushBranch := fs.Bool("push-branch", false, "Push PR branch to remote")
 	resume := fs.Bool("resume", false, "Skip already-tagged remote waves after verifying proxy")
 	ghRelease := fs.Bool("github-release", false, "Create umbrella GitHub Release after publish")
@@ -317,6 +319,7 @@ func runRelease(ctx context.Context, root string, args []string) (int, error) {
 		Commit:        *commit,
 		DryRun:        *dryRun,
 		PRMode:        *prMode,
+		NoWaitPR:      *noWaitPR,
 		PinOnly:       *pinOnly,
 		TagOnly:       *tagOnly,
 		Branch:        *branch,
@@ -363,6 +366,13 @@ func runRelease(ctx context.Context, root string, args []string) (int, error) {
 		return 0, nil
 	case "github-release":
 		return 0, release.GitHubRelease(ctx, root, opts)
+	case "parse-pr-metadata":
+		meta, err := release.ParseWavePRMetadata(*branch, *body)
+		if err != nil {
+			return 2, err
+		}
+		fmt.Printf("target=%s\nversion=%s\nwave=%s\n", meta.Target, meta.Version, meta.Wave)
+		return 0, nil
 	default:
 		return 2, errors.New("unknown release subcommand: " + sub)
 	}
@@ -393,7 +403,7 @@ func reorderFlags(args []string) []string {
 
 func isBoolFlagName(flagArg string) bool {
 	switch strings.TrimLeft(flagArg, "-") {
-	case "dry-run", "commit", "auto", "yes", "pr-mode", "pin-only", "tag-only", "push-branch",
+	case "dry-run", "commit", "auto", "yes", "pr-mode", "no-wait-pr", "pin-only", "tag-only", "push-branch",
 		"resume", "github-release", "with-modules", "draft", "prerelease",
 		"skip-preflight", "skip-smoke", "check-docs", "print-version",
 		"fail-on-drift", "list", "push", "help", "h":
