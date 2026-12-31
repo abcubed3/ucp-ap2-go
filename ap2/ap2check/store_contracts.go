@@ -509,6 +509,126 @@ func RunMandateStoreSuite(t *testing.T, factory MandateStoreFactory, opts ...Sui
 		}
 	})
 
+	t.Run("OptionalReclaimableMandateStore", func(t *testing.T) {
+		ctx := t.Context()
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
+		store := factory(t, 64, clk.Now)
+		reclaimable, ok := store.(agent.ReclaimableMandateStore)
+		if !ok {
+			t.Skip("store does not implement agent.ReclaimableMandateStore")
+		}
+		now := clk.Now()
+
+		activeID, err := store.Register(ctx, agent.StoredMandate{
+			Kind:      agent.KindOpenPayment,
+			RawToken:  testRawToken,
+			ExpiresAt: now.Add(72 * time.Hour),
+		})
+		if err != nil {
+			t.Fatalf("Register(active): %v", err)
+		}
+		expiringID, err := store.Register(ctx, agent.StoredMandate{
+			Kind:      agent.KindOpenPayment,
+			RawToken:  testRawToken,
+			ExpiresAt: now.Add(10 * time.Second),
+		})
+		if err != nil {
+			t.Fatalf("Register(expiring): %v", err)
+		}
+		inFlightID, err := store.Register(ctx, agent.StoredMandate{
+			Kind:      agent.KindOpenPayment,
+			RawToken:  testRawToken,
+			ExpiresAt: now.Add(10 * time.Second),
+		})
+		if err != nil {
+			t.Fatalf("Register(in_flight): %v", err)
+		}
+		if _, err := store.AcquireSignLease(ctx, inFlightID, now, mandate.Amount{Currency: "USD", Amount: 100}, ""); err != nil {
+			t.Fatalf("AcquireSignLease(in_flight): %v", err)
+		}
+		revokedID, err := store.Register(ctx, agent.StoredMandate{
+			Kind:      agent.KindOpenPayment,
+			RawToken:  testRawToken,
+			ExpiresAt: now.Add(72 * time.Hour),
+		})
+		if err != nil {
+			t.Fatalf("Register(revoked): %v", err)
+		}
+		if err := store.Revoke(ctx, revokedID); err != nil {
+			t.Fatalf("Revoke: %v", err)
+		}
+
+		// Step 1: Due active handle transitions to expired, while active and in-flight remain.
+		afterExpiry := now.Add(30 * time.Second)
+		n, err := reclaimable.ReclaimExpired(ctx, afterExpiry)
+		if err != nil {
+			t.Fatalf("ReclaimExpired(afterExpiry): %v", err)
+		}
+		if n < 1 {
+			t.Fatalf("ReclaimExpired(afterExpiry) = %d, want >= 1", n)
+		}
+		active, err := store.ListActive(ctx, afterExpiry)
+		if err != nil {
+			t.Fatalf("ListActive: %v", err)
+		}
+		seen := make(map[agent.MandateHandleID]bool, len(active))
+		for _, h := range active {
+			seen[h.ID] = true
+		}
+		if seen[expiringID] {
+			t.Fatalf("expired handle %s must not remain in ListActive", expiringID)
+		}
+		if !seen[activeID] || !seen[inFlightID] {
+			t.Fatalf("active (%v) and in-flight (%v) handles must remain in ListActive", seen[activeID], seen[inFlightID])
+		}
+
+		// Step 2: Past terminal retention TTL, terminal handles are evicted while active and in-flight remain.
+		afterRetention := now.Add(48 * time.Hour)
+		if _, err := reclaimable.ReclaimExpired(ctx, afterRetention); err != nil {
+			t.Fatalf("ReclaimExpired(afterRetention): %v", err)
+		}
+		if _, err := store.Get(ctx, expiringID); !errors.Is(err, agent.ErrHandleNotFound) {
+			t.Fatalf("Get(evicted expired) err = %v, want agent.ErrHandleNotFound", err)
+		}
+		if _, err := store.Get(ctx, revokedID); !errors.Is(err, agent.ErrHandleNotFound) {
+			t.Fatalf("Get(evicted revoked) err = %v, want agent.ErrHandleNotFound", err)
+		}
+		if _, err := store.Get(ctx, activeID); err != nil {
+			t.Fatalf("Get(active after retention): %v", err)
+		}
+		if _, err := store.Get(ctx, inFlightID); err != nil {
+			t.Fatalf("Get(inFlight after retention): %v", err)
+		}
+
+		// Step 3: Concurrency safety under -race.
+		var wg sync.WaitGroup
+		errs := make(chan error, 32)
+		for i := range 8 {
+			wg.Add(2)
+			go func(idx int) {
+				defer wg.Done()
+				if _, rErr := store.Register(ctx, agent.StoredMandate{
+					Kind:      agent.KindOpenPayment,
+					RawToken:  fmt.Sprintf("hdr.reclaim.%d~", idx),
+					ExpiresAt: now.Add(time.Minute),
+				}); rErr != nil {
+					errs <- rErr
+				}
+			}(i)
+			go func() {
+				defer wg.Done()
+				if _, rErr := reclaimable.ReclaimExpired(ctx, afterRetention); rErr != nil {
+					errs <- rErr
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for rErr := range errs {
+			t.Fatalf("concurrent reclaim error: %v", rErr)
+		}
+	})
+
 	t.Run("CapacityEnforcement", func(t *testing.T) {
 		if cfg.skipCapacityCheck {
 			t.Skip("capacity check skipped via WithSkipCapacityCheck")
@@ -569,6 +689,11 @@ func RunMandateStoreSuite(t *testing.T, factory MandateStoreFactory, opts ...Sui
 		}
 		if err := store.ConfirmNotExecuted(canceled, "id", "reason"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("ConfirmNotExecuted(canceled) err = %v, want context.Canceled", err)
+		}
+		if rs, ok := store.(agent.ReclaimableMandateStore); ok {
+			if _, err := rs.ReclaimExpired(canceled, now); !errors.Is(err, context.Canceled) {
+				t.Fatalf("ReclaimExpired(canceled) err = %v, want context.Canceled", err)
+			}
 		}
 	})
 
@@ -850,6 +975,114 @@ func RunPaymentTokenStoreSuite(t *testing.T, factory PaymentTokenStoreFactory, o
 		}
 	})
 
+	t.Run("OptionalReclaimableTokenStore", func(t *testing.T) {
+		ctx := t.Context()
+		clk := newSuiteClock(cfg, time.Unix(1_700_000_000, 0))
+		store := factory(t, 64, clk.Now)
+		reclaimable, ok := store.(provider.ReclaimableTokenStore)
+		if !ok {
+			t.Skip("store does not implement provider.ReclaimableTokenStore")
+		}
+		now := clk.Now()
+
+		// Stale recurring reservation that will expire.
+		staleReq := makeReq("reclaim_stale", "bk_reclaim", 800, 1000, now)
+		staleReq.Record.ExpiresAt = now.Add(5 * time.Minute)
+		staleReq.RecurrenceFrequency = mandate.FrequencyDaily
+		if _, err := store.Reserve(ctx, staleReq, now); err != nil {
+			t.Fatalf("Reserve(stale): %v", err)
+		}
+
+		// Committed token on separate budget key to verify ledger preservation after eviction.
+		commitReq := makeReq("reclaim_committed", "bk_reclaim_committed", 300, 1000, now)
+		commitReq.Record.ExpiresAt = now.Add(5 * time.Minute)
+		if _, err := store.Reserve(ctx, commitReq, now); err != nil {
+			t.Fatalf("Reserve(committed): %v", err)
+		}
+		if _, err := store.Commit(ctx, "reclaim_committed"); err != nil {
+			t.Fatalf("Commit(committed): %v", err)
+		}
+
+		// Long-lived active reservation that must NOT be evicted.
+		activeReq := makeReq("reclaim_active", "bk_reclaim_active", 200, 1000, now)
+		activeReq.Record.ExpiresAt = now.Add(72 * time.Hour)
+		if _, err := store.Reserve(ctx, activeReq, now); err != nil {
+			t.Fatalf("Reserve(active): %v", err)
+		}
+
+		// Before expiry, bk_reclaim is blocked by the active reservation.
+		blockedReq := makeReq("reclaim_blocked", "bk_reclaim", 500, 1000, now.Add(time.Minute))
+		blockedReq.RecurrenceFrequency = mandate.FrequencyDaily
+		if _, err := store.Reserve(ctx, blockedReq, now.Add(time.Minute)); !errors.Is(err, verify.ErrBudgetExceeded) && !errors.Is(err, verify.ErrRecurrenceExceeded) {
+			t.Fatalf("Reserve(while active) err = %v, want budget or recurrence error", err)
+		}
+
+		// Step 1: Reclaim past ExpiresAt + grace releases reserved budget, uses, and recurrence slot.
+		afterGrace := now.Add(10 * time.Minute)
+		n, err := reclaimable.ReclaimExpired(ctx, afterGrace)
+		if err != nil {
+			t.Fatalf("ReclaimExpired(afterGrace): %v", err)
+		}
+		if n < 1 {
+			t.Fatalf("ReclaimExpired(afterGrace) = %d, want >= 1", n)
+		}
+		spend, uses, lastUsed, err := store.CommittedAndReservedSpend(ctx, "bk_reclaim")
+		if err != nil || spend != 0 || uses != 0 || lastUsed != nil {
+			t.Fatalf("CommittedAndReservedSpend(bk_reclaim) = (%d, %d, %v, %v), want (0, 0, nil, nil)", spend, uses, lastUsed, err)
+		}
+		nextReq := makeReq("reclaim_after", "bk_reclaim", 900, 1000, afterGrace)
+		nextReq.Record.ExpiresAt = now.Add(72 * time.Hour)
+		nextReq.RecurrenceFrequency = mandate.FrequencyDaily
+		if _, err := store.Reserve(ctx, nextReq, afterGrace); err != nil {
+			t.Fatalf("Reserve(after reclaim): %v", err)
+		}
+
+		// Step 2: Reclaim past terminal retention TTL evicts terminal records while preserving committed ledger totals and active reservations.
+		afterRetention := now.Add(48 * time.Hour)
+		if _, err := reclaimable.ReclaimExpired(ctx, afterRetention); err != nil {
+			t.Fatalf("ReclaimExpired(afterRetention): %v", err)
+		}
+		if store.HasReference("reclaim_stale") {
+			t.Fatal("expected expired terminal record reclaim_stale to be evicted")
+		}
+		if store.HasReference("reclaim_committed") {
+			t.Fatal("expected committed terminal record reclaim_committed to be evicted")
+		}
+		if !store.HasReference("reclaim_active") {
+			t.Fatal("expected unexpired active reservation reclaim_active to be preserved")
+		}
+		cSpend, cUses, _, err := store.CommittedAndReservedSpend(ctx, "bk_reclaim_committed")
+		if err != nil || cSpend != 300 || cUses != 1 {
+			t.Fatalf("CommittedAndReservedSpend(bk_reclaim_committed) after eviction = (%d, %d, %v), want (300, 1, nil)", cSpend, cUses, err)
+		}
+
+		// Step 3: Concurrency safety under -race.
+		var wg sync.WaitGroup
+		errs := make(chan error, 32)
+		for i := range 8 {
+			wg.Add(2)
+			go func(idx int) {
+				defer wg.Done()
+				req := makeReq(fmt.Sprintf("reclaim_race_%d", idx), fmt.Sprintf("bk_rr_%d", idx), 50, 500, now)
+				req.Record.ExpiresAt = now.Add(time.Minute)
+				if _, rErr := store.Reserve(ctx, req, now); rErr != nil {
+					errs <- rErr
+				}
+			}(i)
+			go func() {
+				defer wg.Done()
+				if _, rErr := reclaimable.ReclaimExpired(ctx, afterRetention); rErr != nil {
+					errs <- rErr
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for rErr := range errs {
+			t.Fatalf("concurrent reclaim error: %v", rErr)
+		}
+	})
+
 	t.Run("CapacityEnforcement", func(t *testing.T) {
 		if cfg.skipCapacityCheck {
 			t.Skip("capacity check skipped via WithSkipCapacityCheck")
@@ -895,6 +1128,11 @@ func RunPaymentTokenStoreSuite(t *testing.T, factory PaymentTokenStoreFactory, o
 		if cr, ok := store.(provider.ContextReferenceStore); ok {
 			if _, err := cr.HasReferenceContext(canceled, "cx"); !errors.Is(err, context.Canceled) {
 				t.Fatalf("HasReferenceContext(canceled) err = %v, want context.Canceled", err)
+			}
+		}
+		if rs, ok := store.(provider.ReclaimableTokenStore); ok {
+			if _, err := rs.ReclaimExpired(canceled, now); !errors.Is(err, context.Canceled) {
+				t.Fatalf("ReclaimExpired(canceled) err = %v, want context.Canceled", err)
 			}
 		}
 	})

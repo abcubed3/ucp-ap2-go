@@ -210,3 +210,16 @@ type MandateStore interface {
 type SignLeaseUsageStore interface {
 	AcquireSignLeaseWithUsage(ctx context.Context, id MandateHandleID, now time.Time, amount mandate.Amount, periodKey string) (leaseID string, usage UsageStats, err error)
 }
+
+// ReclaimableMandateStore is an optional extension interface that a
+// [MandateStore] may implement so callers, schedulers, and contract tests can
+// deterministically expire due active handles and evict terminal handles past
+// their retention TTL.
+type ReclaimableMandateStore interface {
+	// ReclaimExpired transitions due [StatusActive] handles to [StatusExpired]
+	// and deletes terminal ([StatusExpired], [StatusRevoked], [StatusExhausted])
+	// handles whose retention TTL has elapsed, while preserving active and
+	// [StatusInFlight] handles. It returns the number of handles transitioned
+	// or evicted.
+	ReclaimExpired(ctx context.Context, now time.Time) (int, error)
+}
