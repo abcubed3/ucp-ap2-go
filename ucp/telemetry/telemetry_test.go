@@ -184,17 +184,25 @@ func TestNopAndSafeHelpers(t *testing.T) {
 
 		RecordSignatureReject(ctx, h, SignatureRejectEvent{ReasonCode: "invalid_signature"})
 		RecordWireValidationWarning(ctx, h, WireValidationWarningEvent{Transport: "rest", Operation: "create_checkout", Direction: "request"})
+		RecordTaskStoreWarning(ctx, h, TaskStoreWarningEvent{Transport: "a2a", Operation: "create_checkout", TaskID: "t1"})
 		RecordMCPSession(ctx, h, MCPSessionEvent{Event: "created"})
 		RecordAP2Bridge(ctx, h, AP2BridgeEvent{Operation: "complete"})
 	}
 
-	// Hook without OnWireValidationWarning must be a safe no-op.
+	// Hook without OnWireValidationWarning / OnTaskStoreWarning must be a safe no-op.
 	RecordWireValidationWarning(ctx, spy, WireValidationWarningEvent{
 		Transport:   "rest",
 		Operation:   "create_checkout",
 		Direction:   "request",
 		SpecVersion: "2026-08-25",
 		Err:         errors.New("schema mismatch"),
+	})
+	RecordTaskStoreWarning(ctx, spy, TaskStoreWarningEvent{
+		Transport:  "a2a",
+		Operation:  "create_checkout",
+		TaskID:     "ucp-checkout-1",
+		ResourceID: "chk_1",
+		Err:        errors.New("redis timeout"),
 	})
 
 	// Hook implementing OnWireValidationWarning receives the event.
@@ -215,6 +223,25 @@ func TestNopAndSafeHelpers(t *testing.T) {
 		!errors.Is(warnSpy.warnings[0].Err, warnErr) {
 		t.Fatalf("unexpected wire validation warnings: %+v", warnSpy.warnings)
 	}
+
+	// Hook implementing OnTaskStoreWarning receives the event.
+	tsSpy := &taskStoreWarnSpy{}
+	tsErr := errors.New("redis connection refused")
+	RecordTaskStoreWarning(ctx, tsSpy, TaskStoreWarningEvent{
+		Transport:  "a2a",
+		Operation:  "cancel_checkout",
+		TaskID:     "ucp-checkout-chk_2",
+		ResourceID: "chk_2",
+		Err:        tsErr,
+	})
+	if len(tsSpy.warnings) != 1 ||
+		tsSpy.warnings[0].Transport != "a2a" ||
+		tsSpy.warnings[0].Operation != "cancel_checkout" ||
+		tsSpy.warnings[0].TaskID != "ucp-checkout-chk_2" ||
+		tsSpy.warnings[0].ResourceID != "chk_2" ||
+		!errors.Is(tsSpy.warnings[0].Err, tsErr) {
+		t.Fatalf("unexpected task store warnings: %+v", tsSpy.warnings)
+	}
 }
 
 type wireWarnSpy struct {
@@ -223,6 +250,15 @@ type wireWarnSpy struct {
 }
 
 func (s *wireWarnSpy) OnWireValidationWarning(_ context.Context, ev WireValidationWarningEvent) {
+	s.warnings = append(s.warnings, ev)
+}
+
+type taskStoreWarnSpy struct {
+	NopHook
+	warnings []TaskStoreWarningEvent
+}
+
+func (s *taskStoreWarnSpy) OnTaskStoreWarning(_ context.Context, ev TaskStoreWarningEvent) {
 	s.warnings = append(s.warnings, ev)
 }
 

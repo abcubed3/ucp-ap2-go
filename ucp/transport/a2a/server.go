@@ -54,6 +54,36 @@ type TaskStore interface {
 	Get(ctx context.Context, taskID, owner string) (*TaskRecord, error)
 }
 
+// TaskStoreWritePolicy controls how [Server] handles non-unauthorized
+// [TaskStore.Put] errors after the underlying commerce operation has already
+// committed in [*transport.EnvelopeEngine].
+type TaskStoreWritePolicy int
+
+const (
+	// TaskStoreWriteStrict (default) fails closed on all [TaskStore.Put] errors,
+	// returning a wrapped error to the caller so RPCs never succeed with stale
+	// task-store state.
+	TaskStoreWriteStrict TaskStoreWritePolicy = iota
+
+	// TaskStoreWriteBestEffort is an opt-in policy for high-availability
+	// deployments where returning the committed task is preferred over risking
+	// duplicate client retries during transient task-store outages.
+	//
+	// Security errors ([transport.ErrUnauthorized]) still fail closed and abort
+	// the RPC. Non-unauthorized [TaskStore.Put] errors emit a warning via
+	// telemetry and invoke any configured [TaskStoreErrorObserver] before
+	// returning the task.
+	//
+	// WARNING: Enabling TaskStoreWriteBestEffort risks stale or missing
+	// tasks/get responses during task-store outages because the committed state
+	// was not persisted.
+	TaskStoreWriteBestEffort
+)
+
+// TaskStoreErrorObserver observes non-unauthorized [TaskStore.Put] failures
+// suppressed under [TaskStoreWriteBestEffort].
+type TaskStoreErrorObserver func(ctx context.Context, rec TaskRecord, err error)
+
 // ServerOption configures an inbound UCP A2A HTTP JSON-RPC server.
 type ServerOption func(*serverConfig)
 
@@ -68,6 +98,8 @@ type serverConfig struct {
 	supportedOps           map[string]bool
 	taskStore              TaskStore
 	taskTTL                time.Duration
+	taskStoreWritePolicy   TaskStoreWritePolicy
+	taskStoreErrFn         TaskStoreErrorObserver
 }
 
 // WithBasePath mounts the A2A JSON-RPC endpoint under prefix (for example, "/a2a")
@@ -174,6 +206,24 @@ func WithTaskTTL(ttl time.Duration) ServerOption {
 	}
 }
 
+// WithTaskStoreWritePolicy configures how [Server] handles non-unauthorized
+// [TaskStore.Put] errors in [Server.SendMessage] and [Server.CancelTask] after
+// the underlying commerce operation has committed. The default policy is
+// [TaskStoreWriteStrict].
+//
+// [TaskStoreWriteBestEffort] is opt-in only and risks stale or missing
+// tasks/get responses during task-store outages. Security errors
+// ([transport.ErrUnauthorized]) always fail closed regardless of policy. When
+// onErr is non-nil in [TaskStoreWriteBestEffort] mode, it is invoked for each
+// suppressed non-unauthorized persistence failure in addition to telemetry
+// warning emission.
+func WithTaskStoreWritePolicy(policy TaskStoreWritePolicy, onErr TaskStoreErrorObserver) ServerOption {
+	return func(c *serverConfig) {
+		c.taskStoreWritePolicy = policy
+		c.taskStoreErrFn = onErr
+	}
+}
+
 // WithTokenVerifier configures an [identity.TokenVerifier] for inbound Bearer
 // access token authentication on the underlying [transport.ServiceWrapper].
 func WithTokenVerifier(v identity.TokenVerifier) ServerOption {
@@ -219,15 +269,33 @@ type Server struct {
 	agentCardHandler       http.Handler
 	taskStore              TaskStore
 	taskTTL                time.Duration
+	taskStoreWritePolicy   TaskStoreWritePolicy
+	taskStoreErrFn         TaskStoreErrorObserver
 	serveHandler           http.Handler
 	configErr              error
 }
 
 // NewServer constructs an A2A JSON-RPC [http.Handler] wrapping engine directly.
 // Supplying wrapper options (such as [WithTokenVerifier] or
-// [WithRequireLinkedIdentity]) fails closed because those options must be
-// configured on the underlying [transport.EnvelopeEngine].
+// [WithRequireLinkedIdentity]) or an invalid [WithAgentCardProfile] fails
+// closed on requests with HTTP 500 and [CodeInternalError]. Prefer [NewServerE]
+// to catch configuration errors at startup.
 func NewServer(engine *transport.EnvelopeEngine, opts ...ServerOption) http.Handler {
+	return newServerFromOptions(engine, opts...)
+}
+
+// NewServerE constructs a [*Server] wrapping engine directly and returns any
+// configuration error (such as invalid [WithAgentCardProfile], response signing
+// setup, or disallowed wrapper options) immediately at startup.
+func NewServerE(engine *transport.EnvelopeEngine, opts ...ServerOption) (*Server, error) {
+	srv := newServerFromOptions(engine, opts...)
+	if srv.configErr != nil {
+		return nil, srv.configErr
+	}
+	return srv, nil
+}
+
+func newServerFromOptions(engine *transport.EnvelopeEngine, opts ...ServerOption) *Server {
 	var cfg serverConfig
 	for _, opt := range opts {
 		if opt != nil {
@@ -236,13 +304,33 @@ func NewServer(engine *transport.EnvelopeEngine, opts ...ServerOption) http.Hand
 	}
 	srv := newServer(engine, cfg)
 	if len(cfg.wrapperOpts) > 0 {
-		srv.configErr = errors.New("a2a: wrapper options cannot be applied to an existing EnvelopeEngine; configure them on transport.NewEnvelopeEngine")
+		srv.configErr = errors.Join(
+			srv.configErr,
+			errors.New("a2a: wrapper options cannot be applied to an existing EnvelopeEngine; configure them on transport.NewEnvelopeEngine"),
+		)
 	}
 	return srv
 }
 
 // NewHandler constructs a UCP 2026-08-25 A2A [http.Handler] backed by svc.
+// Configuration errors fail closed on requests with HTTP 500 and
+// [CodeInternalError]. Prefer [NewHandlerE] to catch configuration errors at
+// startup.
 func NewHandler(svc transport.MerchantService, opts ...ServerOption) http.Handler {
+	return newHandlerFromOptions(svc, opts...)
+}
+
+// NewHandlerE constructs a UCP 2026-08-25 A2A [*Server] backed by svc and
+// returns any configuration error immediately at startup.
+func NewHandlerE(svc transport.MerchantService, opts ...ServerOption) (*Server, error) {
+	srv := newHandlerFromOptions(svc, opts...)
+	if srv.configErr != nil {
+		return nil, srv.configErr
+	}
+	return srv, nil
+}
+
+func newHandlerFromOptions(svc transport.MerchantService, opts ...ServerOption) *Server {
 	var cfg serverConfig
 	for _, opt := range opts {
 		if opt != nil {
@@ -255,8 +343,25 @@ func NewHandler(svc transport.MerchantService, opts ...ServerOption) http.Handle
 
 // NewHandlerFromHandlers constructs a UCP 2026-08-25 A2A [http.Handler] backed
 // by capability-scoped handlers h, gating both Agent Card skills and inbound
-// A2A dispatch strictly to implemented operations.
+// A2A dispatch strictly to implemented operations. Configuration errors fail
+// closed on requests with HTTP 500 and [CodeInternalError]. Prefer
+// [NewHandlerFromHandlersE] to catch configuration errors at startup.
 func NewHandlerFromHandlers(h transport.Handlers, opts ...ServerOption) http.Handler {
+	return newHandlerFromHandlersOptions(h, opts...)
+}
+
+// NewHandlerFromHandlersE constructs a UCP 2026-08-25 A2A [*Server] backed by
+// capability-scoped handlers h and returns any configuration error immediately
+// at startup.
+func NewHandlerFromHandlersE(h transport.Handlers, opts ...ServerOption) (*Server, error) {
+	srv := newHandlerFromHandlersOptions(h, opts...)
+	if srv.configErr != nil {
+		return nil, srv.configErr
+	}
+	return srv, nil
+}
+
+func newHandlerFromHandlersOptions(h transport.Handlers, opts ...ServerOption) *Server {
 	var cfg serverConfig
 	for _, opt := range opts {
 		if opt != nil {
@@ -271,9 +376,25 @@ func NewHandlerFromHandlers(h transport.Handlers, opts ...ServerOption) http.Han
 // an existing [*transport.ServiceWrapper] (allowing REST, MCP, and A2A handlers
 // to share AP2 session locks and idempotency state).
 // Supplying wrapper options (such as [WithTokenVerifier] or
-// [WithRequireLinkedIdentity]) fails closed because those options must be
-// configured on the underlying [*transport.ServiceWrapper].
+// [WithRequireLinkedIdentity]) or an invalid [WithAgentCardProfile] fails
+// closed on requests with HTTP 500 and [CodeInternalError]. Prefer
+// [NewHandlerFromWrapperE] to catch configuration errors at startup.
 func NewHandlerFromWrapper(wrapper *transport.ServiceWrapper, opts ...ServerOption) http.Handler {
+	return newHandlerFromWrapperOptions(wrapper, opts...)
+}
+
+// NewHandlerFromWrapperE constructs a UCP 2026-08-25 A2A [*Server] sharing an
+// existing [*transport.ServiceWrapper] and returns any configuration error
+// immediately at startup.
+func NewHandlerFromWrapperE(wrapper *transport.ServiceWrapper, opts ...ServerOption) (*Server, error) {
+	srv := newHandlerFromWrapperOptions(wrapper, opts...)
+	if srv.configErr != nil {
+		return nil, srv.configErr
+	}
+	return srv, nil
+}
+
+func newHandlerFromWrapperOptions(wrapper *transport.ServiceWrapper, opts ...ServerOption) *Server {
 	var cfg serverConfig
 	for _, opt := range opts {
 		if opt != nil {
@@ -282,7 +403,10 @@ func NewHandlerFromWrapper(wrapper *transport.ServiceWrapper, opts ...ServerOpti
 	}
 	srv := newHandlerFromWrapper(wrapper, cfg)
 	if len(cfg.wrapperOpts) > 0 {
-		srv.configErr = errors.New("a2a: wrapper options cannot be applied to an existing ServiceWrapper; configure them on transport.NewServiceWrapper")
+		srv.configErr = errors.Join(
+			srv.configErr,
+			errors.New("a2a: wrapper options cannot be applied to an existing ServiceWrapper; configure them on transport.NewServiceWrapper"),
+		)
 	}
 	return srv
 }
@@ -306,6 +430,7 @@ func newServer(engine *transport.EnvelopeEngine, cfg serverConfig) *Server {
 	}
 	extURI := cmp.Or(strings.TrimSpace(cfg.extensionURI), DefaultExtensionURI)
 
+	var cardErr error
 	card := cfg.agentCard
 	if card == nil && cfg.cardOpts != nil {
 		cardOpts := *cfg.cardOpts
@@ -318,9 +443,17 @@ func newServer(engine *transport.EnvelopeEngine, cfg serverConfig) *Server {
 		if cardOpts.ExtensionURI == "" && cfg.extensionURI != "" {
 			cardOpts.ExtensionURI = cfg.extensionURI
 		}
-		if built, err := BuildAgentCard(cfg.cardProfile, cardOpts); err == nil {
+		built, err := BuildAgentCard(cfg.cardProfile, cardOpts)
+		if err != nil {
+			cardErr = err
+		} else {
 			card = built
 		}
+	}
+
+	var policyErr error
+	if cfg.taskStoreWritePolicy != TaskStoreWriteStrict && cfg.taskStoreWritePolicy != TaskStoreWriteBestEffort {
+		policyErr = fmt.Errorf("a2a: invalid TaskStoreWritePolicy %d", cfg.taskStoreWritePolicy)
 	}
 
 	var cardHandler http.Handler
@@ -345,7 +478,9 @@ func newServer(engine *transport.EnvelopeEngine, cfg serverConfig) *Server {
 		agentCardHandler:       cardHandler,
 		taskStore:              cfg.taskStore,
 		taskTTL:                cfg.taskTTL,
-		configErr:              respSignInitErr,
+		taskStoreWritePolicy:   cfg.taskStoreWritePolicy,
+		taskStoreErrFn:         cfg.taskStoreErrFn,
+		configErr:              errors.Join(cardErr, respSignInitErr, policyErr),
 	}
 	core := http.HandlerFunc(s.serveHTTP)
 	if respSignMW != nil {
@@ -646,15 +781,15 @@ func (s *Server) SendMessage(ctx context.Context, headers http.Header, verifyRes
 	owner := taskOwnerFromContext(ctx, headers, verifyRes)
 	if s.taskStore != nil {
 		now := s.clock()().UTC()
-		if putErr := s.taskStore.Put(ctx, TaskRecord{
+		if err := s.persistTask(ctx, TaskRecord{
 			Task:       *task,
 			Owner:      owner,
 			Operation:  action.Operation,
 			ResourceID: cmp.Or(entityID, action.ResourceID),
 			UpdatedAt:  now,
 			ExpiresAt:  now.Add(s.taskTTL),
-		}, s.taskTTL); errors.Is(putErr, transport.ErrUnauthorized) {
-			return nil, s.extensionURI, putErr
+		}); err != nil {
+			return nil, s.extensionURI, err
 		}
 	}
 
@@ -856,18 +991,46 @@ func (s *Server) CancelTask(ctx context.Context, headers http.Header, verifyRes 
 	}
 	if s.taskStore != nil {
 		now := s.clock()().UTC()
-		if putErr := s.taskStore.Put(ctx, TaskRecord{
+		if err := s.persistTask(ctx, TaskRecord{
 			Task:       *task,
 			Owner:      owner,
 			Operation:  transport.OpCancelCheckout,
 			ResourceID: checkoutID,
 			UpdatedAt:  now,
 			ExpiresAt:  now.Add(s.taskTTL),
-		}, s.taskTTL); errors.Is(putErr, transport.ErrUnauthorized) {
-			return nil, s.extensionURI, putErr
+		}); err != nil {
+			return nil, s.extensionURI, err
 		}
 	}
 	return task, s.extensionURI, nil
+}
+
+func (s *Server) persistTask(ctx context.Context, rec TaskRecord) error {
+	if s.taskStore == nil {
+		return nil
+	}
+	putErr := s.taskStore.Put(ctx, rec, s.taskTTL)
+	if putErr == nil {
+		return nil
+	}
+	// Security errors must always fail closed regardless of write policy.
+	if errors.Is(putErr, transport.ErrUnauthorized) {
+		return fmt.Errorf("a2a: persisting task %q: %w", rec.Task.ID, putErr)
+	}
+	if s.taskStoreWritePolicy == TaskStoreWriteBestEffort {
+		telemetry.RecordTaskStoreWarning(ctx, s.telemetryHook(), telemetry.TaskStoreWarningEvent{
+			Transport:  string(transport.TransportA2A),
+			Operation:  rec.Operation,
+			TaskID:     rec.Task.ID,
+			ResourceID: rec.ResourceID,
+			Err:        putErr,
+		})
+		if s.taskStoreErrFn != nil {
+			s.taskStoreErrFn(ctx, rec, putErr)
+		}
+		return nil
+	}
+	return fmt.Errorf("a2a: persisting task %q: %w", rec.Task.ID, putErr)
 }
 
 func (s *Server) handleMessageSend(w http.ResponseWriter, r *http.Request, req RPCRequest, verifyRes *signing.VerifyResult) {

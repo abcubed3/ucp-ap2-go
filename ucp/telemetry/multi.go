@@ -289,3 +289,14 @@ func (m *MultiHook) OnWireValidationWarning(ctx context.Context, ev WireValidati
 		RecordWireValidationWarning(ctx, h, ev)
 	}
 }
+
+// OnTaskStoreWarning forwards non-fatal A2A task-store persistence warnings to
+// every composed hook that implements OnTaskStoreWarning.
+func (m *MultiHook) OnTaskStoreWarning(ctx context.Context, ev TaskStoreWarningEvent) {
+	if m == nil {
+		return
+	}
+	for _, h := range m.hooks {
+		RecordTaskStoreWarning(ctx, h, ev)
+	}
+}

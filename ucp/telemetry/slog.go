@@ -383,3 +383,28 @@ func (h *SlogHook) OnWireValidationWarning(ctx context.Context, ev WireValidatio
 	}
 	l.LogAttrs(ctx, slog.LevelWarn, "ucp.wire_validation_warning", attrs...)
 }
+
+// OnTaskStoreWarning logs non-fatal A2A task-store persistence warnings at Warn
+// level via [RecordTaskStoreWarning].
+func (h *SlogHook) OnTaskStoreWarning(ctx context.Context, ev TaskStoreWarningEvent) {
+	l := h.effectiveLogger()
+	if l == nil || !l.Enabled(ctx, slog.LevelWarn) {
+		return
+	}
+	var buf [5]slog.Attr
+	attrs := buf[:0]
+	attrs = append(attrs,
+		slog.String("transport", pii.SanitizeMessage(ev.Transport)),
+		slog.String("operation", pii.SanitizeMessage(ev.Operation)),
+	)
+	if ev.TaskID != "" {
+		attrs = append(attrs, slog.String("task_id", pii.SanitizeRequestID(ev.TaskID)))
+	}
+	if ev.ResourceID != "" {
+		attrs = append(attrs, slog.String("resource_id", pii.SanitizeMessage(ev.ResourceID)))
+	}
+	if ev.Err != nil {
+		attrs = append(attrs, slog.String("error", pii.SanitizeMessage(ev.Err.Error())))
+	}
+	l.LogAttrs(ctx, slog.LevelWarn, "ucp.task_store_warning", attrs...)
+}
