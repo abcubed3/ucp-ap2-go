@@ -3,10 +3,10 @@ module github.com/abcubed3/ucp-ap2-go/conformance
 go 1.27
 
 require (
-	ap2.abcubed3.dev v0.6.0
+	ap2.abcubed3.dev v0.7.0
 	github.com/moby/moby/api v1.56.1
 	github.com/testcontainers/testcontainers-go v0.45.0
-	ucp.abcubed3.dev v0.6.0
+	ucp.abcubed3.dev v0.7.0
 )
 
 require (
