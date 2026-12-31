@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -740,6 +741,8 @@ type Fetcher struct {
 	refreshMu       sync.Mutex
 	lastRefresh     map[string]time.Time
 	refreshCooldown time.Duration
+
+	cloneCount atomic.Int64
 }
 
 // NewFetcher constructs an SSRF-hardened /.well-known/ucp discovery fetcher.
@@ -794,10 +797,37 @@ func (f *Fetcher) URLValidationOptions() URLValidationOptions {
 	return f.urlValidationOpts()
 }
 
+// DocumentResponse contains the raw response body and caching metadata returned
+// by [Fetcher.FetchDocumentConditional].
+type DocumentResponse struct {
+	StatusCode   int
+	Body         []byte
+	ETag         string
+	CacheControl string
+}
+
 // FetchDocument performs an SSRF-hardened, redirect-blocked, size-bounded
 // HTTP GET for rawURL using f's configured HTTP client, URL validation policy,
-// concurrency semaphore, and request timeout.
+// concurrency semaphore, and request timeout without consulting or populating
+// any cache.
 func (f *Fetcher) FetchDocument(ctx context.Context, rawURL string) ([]byte, error) {
+	resp, err := f.fetchDocumentRaw(ctx, rawURL, "", false)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// FetchDocumentConditional performs an SSRF-hardened, redirect-blocked,
+// size-bounded HTTP GET for rawURL with an optional If-None-Match ETag and
+// returns the HTTP status code, response body, ETag, and Cache-Control headers.
+// When the server responds with HTTP 304 Not Modified, Body is nil and
+// StatusCode is [http.StatusNotModified].
+func (f *Fetcher) FetchDocumentConditional(ctx context.Context, rawURL, ifNoneMatch string) (*DocumentResponse, error) {
+	return f.fetchDocumentRaw(ctx, rawURL, ifNoneMatch, true)
+}
+
+func (f *Fetcher) fetchDocumentRaw(ctx context.Context, rawURL, ifNoneMatch string, allowNotModified bool) (*DocumentResponse, error) {
 	if f == nil {
 		return nil, fmt.Errorf("%w: nil discovery fetcher", ErrInvalidURL)
 	}
@@ -826,6 +856,9 @@ func (f *Fetcher) FetchDocument(ctx context.Context, rawURL string) ([]byte, err
 		return nil, fmt.Errorf("discovery: building request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	if tag := strings.TrimSpace(ifNoneMatch); tag != "" {
+		req.Header.Set("If-None-Match", tag)
+	}
 	telemetry.InjectHTTP(reqCtx, f.hook, req.Header)
 
 	resp, err := f.client.Do(req) // #nosec G107,G704 -- URL validated by ValidateProfileURLWithOptions and dialer hardened by SSRFDialControl
@@ -837,6 +870,13 @@ func (f *Fetcher) FetchDocument(ctx context.Context, rawURL string) ([]byte, err
 		_ = resp.Body.Close()
 	}()
 
+	if allowNotModified && resp.StatusCode == http.StatusNotModified {
+		return &DocumentResponse{
+			StatusCode:   resp.StatusCode,
+			ETag:         resp.Header.Get("ETag"),
+			CacheControl: strings.Join(resp.Header.Values("Cache-Control"), ", "),
+		}, nil
+	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return nil, fmt.Errorf("%w: HTTP %d", ErrRedirectBlocked, resp.StatusCode)
 	}
@@ -851,7 +891,12 @@ func (f *Fetcher) FetchDocument(ctx context.Context, rawURL string) ([]byte, err
 	if int64(len(body)) > f.maxBodyBytes {
 		return nil, fmt.Errorf("%w: exceeded %d bytes", ErrResponseTooLarge, f.maxBodyBytes)
 	}
-	return body, nil
+	return &DocumentResponse{
+		StatusCode:   resp.StatusCode,
+		Body:         body,
+		ETag:         resp.Header.Get("ETag"),
+		CacheControl: strings.Join(resp.Header.Values("Cache-Control"), ", "),
+	}, nil
 }
 
 func (f *Fetcher) buildHTTPClient() *http.Client {
@@ -868,8 +913,31 @@ func (f *Fetcher) CacheLen() int {
 
 // FetchProfileURL fetches, verifies, and optionally caches a profile hosted at
 // the exact profileURL without rewriting its path to /.well-known/ucp.
+// The returned [*Profile] is a deep copy safe for independent mutation.
 func (f *Fetcher) FetchProfileURL(ctx context.Context, profileURL string) (*Profile, error) {
-	return f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false)
+	return f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false, false)
+}
+
+// FetchProfileURLReadOnly fetches, verifies, and optionally caches a profile
+// hosted at the exact profileURL without rewriting its path to /.well-known/ucp,
+// returning the shared immutable cached [*Profile] without deep cloning.
+//
+// Callers MUST treat the returned [*Profile] and all nested maps, slices, and
+// byte slices as strictly read-only. Callers that need to mutate the returned
+// profile must use [Fetcher.FetchProfileURL] or [CloneProfile].
+func (f *Fetcher) FetchProfileURLReadOnly(ctx context.Context, profileURL string) (*Profile, error) {
+	if f == nil {
+		return nil, fmt.Errorf("%w: nil discovery fetcher", ErrInvalidURL)
+	}
+	return f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false, true)
+}
+
+func (f *Fetcher) cloneForReturn(p *Profile) *Profile {
+	if p == nil {
+		return nil
+	}
+	f.cloneCount.Add(1)
+	return cloneProfile(p)
 }
 
 // RefreshProfileURL forces a cooldown-bounded singleflight refresh of
@@ -921,7 +989,7 @@ func (f *Fetcher) RefreshProfileURL(ctx context.Context, profileURL string) (*Pr
 					// Fail closed if the oldest entry is still inside the cooldown window.
 					if now.Before(oldestTime.Add(cooldown)) {
 						f.refreshMu.Unlock()
-						prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false)
+						prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false, false)
 						return prof, false, fetchErr
 					}
 					delete(f.lastRefresh, oldestKey)
@@ -934,17 +1002,18 @@ func (f *Fetcher) RefreshProfileURL(ctx context.Context, profileURL string) (*Pr
 	f.refreshMu.Unlock()
 
 	if !allowed {
-		prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false)
+		prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false, false)
 		return prof, false, fetchErr
 	}
-	prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, true)
+	prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, true, false)
 	return prof, true, fetchErr
 }
 
 // FetchProfile fetches, verifies, and optionally caches the /.well-known/ucp profile
 // for baseURL, coalescing concurrent misses/revalidations for the same URL.
+// The returned [*Profile] is a deep copy safe for independent mutation.
 func (f *Fetcher) FetchProfile(ctx context.Context, baseURL string) (*Profile, error) {
-	return f.fetchProfileResolved(ctx, baseURL, EndpointURLWithOptions, false)
+	return f.fetchProfileResolved(ctx, baseURL, EndpointURLWithOptions, false, false)
 }
 
 func (f *Fetcher) fetchProfileResolved(
@@ -952,6 +1021,7 @@ func (f *Fetcher) fetchProfileResolved(
 	rawTarget string,
 	resolve func(string, URLValidationOptions) (*url.URL, error),
 	forceRefresh bool,
+	readOnly bool,
 ) (*Profile, error) {
 	start := f.clock()
 	scrubbedBase := ScrubURLForTelemetry(rawTarget)
@@ -992,7 +1062,10 @@ func (f *Fetcher) fetchProfileResolved(
 				if ent.profile != nil {
 					ev.SpecVersion = ent.profile.UCP.Version
 				}
-				return ent.profile, nil
+				if readOnly {
+					return ent.profile, nil
+				}
+				return f.cloneForReturn(ent.profile), nil
 			}
 			staleETag = ent.etag
 			staleProfile = ent.profile
@@ -1026,7 +1099,10 @@ func (f *Fetcher) fetchProfileResolved(
 			if call.err != nil {
 				return nil, call.err
 			}
-			return cloneProfile(call.profile), nil
+			if readOnly {
+				return call.profile, nil
+			}
+			return f.cloneForReturn(call.profile), nil
 		}
 	}
 	call := &inflightFetch{done: make(chan struct{})}
@@ -1090,7 +1166,10 @@ func (f *Fetcher) fetchProfileResolved(
 		if call.err != nil {
 			return nil, call.err
 		}
-		return cloneProfile(call.profile), nil
+		if readOnly {
+			return call.profile, nil
+		}
+		return f.cloneForReturn(call.profile), nil
 	}
 }
 

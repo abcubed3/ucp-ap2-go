@@ -5,9 +5,7 @@ import (
 	"crypto"
 	"crypto/rand"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -321,6 +319,7 @@ func (p *Processor) VerifyAndSettlePayment(ctx context.Context, req SettleReques
 		if res.Approved {
 			ev.ReceiptStatus = receipt.StatusSuccess
 		} else {
+			ev.Outcome = telemetry.OutcomeFailure
 			ev.ReceiptStatus = receipt.StatusError
 			if res.ErrorCode != "" {
 				ev.ErrCode = res.ErrorCode
@@ -384,38 +383,56 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 	if chainAlreadyPresent {
 		chainToken = req.PaymentMandateChain
 		tokenID = req.PaymentToken
-		sdAlg := extractChainSDAlg(chainToken)
-
-		payCryptoOpts := opts
-		payCryptoOpts.Observer = nil
 
 		payCryptoCtx, cancelPayCrypto := context.WithCancel(ctx)
 		defer cancelPayCrypto()
 
 		var (
+			session      *verify.PaymentVerificationSession
 			payCryptoErr error
 			wg           sync.WaitGroup
 		)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			verifiedPay, payCryptoErr = verify.VerifyPaymentChainCrypto(payCryptoCtx, chainToken, payCryptoOpts)
+			session, payCryptoErr = verify.ParseAndVerifyPaymentChain(payCryptoCtx, chainToken, opts)
 		}()
 
-		var chkErr error
-		checkoutHash, checkoutCtx, _, chkErr = p.resolveCheckoutBindingStage(ctx, req, sdAlg, false, now)
+		var (
+			canonPayload []byte
+			chkErr       error
+		)
+		checkoutHash, checkoutCtx, canonPayload, chkErr = p.resolveCheckoutBindingStage(ctx, req, vdc.HashAlgSHA256, true, now)
 		if chkErr != nil {
 			cancelPayCrypto()
 		}
 		wg.Wait()
 
 		if chkErr != nil {
-			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), mapVerifyErrCode(chkErr), chkErr.Error(), now, chkErr)
+			closedRef := ""
+			if session != nil {
+				closedRef = session.ClosedPaymentReference()
+				session.Abort(chkErr)
+			}
+			return p.failWithSignedRejection(ctx, chainToken, closedRef, randomProcID("pay_err_", now), mapVerifyErrCode(chkErr), chkErr.Error(), now, chkErr)
+		}
+		if payCryptoErr != nil {
+			return p.failWithSignedRejection(ctx, chainToken, "", randomProcID("pay_err_", now), mapVerifyErrCode(payCryptoErr), payCryptoErr.Error(), now, payCryptoErr)
 		}
 
-		opts.ExpectedTransactionID = checkoutHash
-		if payErr := p.finalizePaymentVerification(ctx, verifiedPay, payCryptoErr, chainToken, opts, now); payErr != nil {
-			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), mapVerifyErrCode(payErr), payErr.Error(), now, payErr)
+		closedRef := session.ClosedPaymentReference()
+		checkoutHash, chkErr = finalizeCheckoutBindingDigest(req, checkoutHash, canonPayload, vdc.HashAlgSHA256, session.SDAlg())
+		if chkErr != nil {
+			session.Abort(chkErr)
+			return p.failWithSignedRejection(ctx, chainToken, closedRef, randomProcID("pay_err_", now), mapVerifyErrCode(chkErr), chkErr.Error(), now, chkErr)
+		}
+
+		var payErr error
+		verifiedPay, payErr = session.Finalize(verify.PaymentFinalizeOptions{
+			ExpectedTransactionID: checkoutHash,
+		})
+		if payErr != nil {
+			return p.failWithSignedRejection(ctx, chainToken, closedRef, randomProcID("pay_err_", now), mapVerifyErrCode(payErr), payErr.Error(), now, payErr)
 		}
 	} else {
 		chkCtx, cancelChk := context.WithCancel(ctx)
@@ -445,58 +462,67 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 		if tokenErr != nil {
 			return nil, tokenErr
 		}
-
-		// Recompute only the checkout digest if the resolved chain uses a non-SHA-256 _sd_alg,
-		// and perform deferred ExpectedCheckoutHash parity check.
-		if chkErr == nil {
-			actualSDAlg := extractChainSDAlg(chainToken)
-			checkoutHash, chkErr = finalizeCheckoutBindingDigest(req, checkoutHash, canonPayload, vdc.HashAlgSHA256, actualSDAlg)
-		}
 		if chkErr != nil {
-			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), mapVerifyErrCode(chkErr), chkErr.Error(), now, chkErr)
+			return p.failWithSignedRejection(ctx, chainToken, "", randomProcID("pay_err_", now), mapVerifyErrCode(chkErr), chkErr.Error(), now, chkErr)
+		}
+
+		session, payErr := verify.ParseAndVerifyPaymentChain(ctx, chainToken, opts)
+		if payErr != nil {
+			return p.failWithSignedRejection(ctx, chainToken, "", randomProcID("pay_err_", now), mapVerifyErrCode(payErr), payErr.Error(), now, payErr)
+		}
+
+		closedRef := session.ClosedPaymentReference()
+		// Recompute only the checkout digest if the verified chain uses a non-SHA-256 _sd_alg,
+		// and perform deferred ExpectedCheckoutHash parity check.
+		checkoutHash, chkErr = finalizeCheckoutBindingDigest(req, checkoutHash, canonPayload, vdc.HashAlgSHA256, session.SDAlg())
+		if chkErr != nil {
+			session.Abort(chkErr)
+			return p.failWithSignedRejection(ctx, chainToken, closedRef, randomProcID("pay_err_", now), mapVerifyErrCode(chkErr), chkErr.Error(), now, chkErr)
 		}
 		if compTxnID != "" && subtle.ConstantTimeCompare([]byte(compTxnID), []byte(checkoutHash)) != 1 {
 			bindErr := fmt.Errorf("%w: CP composite token transaction_id %q != checkout_hash %q", verify.ErrPaymentBindingMismatch, compTxnID, checkoutHash)
-			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, bindErr.Error(), now, bindErr)
+			session.Abort(bindErr)
+			return p.failWithSignedRejection(ctx, chainToken, closedRef, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, bindErr.Error(), now, bindErr)
+		}
+		if compRef != "" && subtle.ConstantTimeCompare([]byte(compRef), []byte(closedRef)) != 1 {
+			bindErr := fmt.Errorf("%w: CP composite reference mismatch", verify.ErrPaymentBindingMismatch)
+			session.Abort(bindErr)
+			return p.failWithSignedRejection(ctx, chainToken, closedRef, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, bindErr.Error(), now, bindErr)
 		}
 
-		opts.ExpectedTransactionID = checkoutHash
-		var payErr error
-		verifiedPay, payErr = verify.VerifyPaymentMandateChain(ctx, chainToken, opts)
+		verifiedPay, payErr = session.Finalize(verify.PaymentFinalizeOptions{
+			ExpectedTransactionID: checkoutHash,
+		})
 		if payErr != nil {
-			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), mapVerifyErrCode(payErr), payErr.Error(), now, payErr)
+			return p.failWithSignedRejection(ctx, chainToken, closedRef, randomProcID("pay_err_", now), mapVerifyErrCode(payErr), payErr.Error(), now, payErr)
 		}
-	}
-	if compRef != "" && subtle.ConstantTimeCompare([]byte(compRef), []byte(verifiedPay.ClosedPaymentReference)) != 1 {
-		bindErr := fmt.Errorf("%w: CP composite reference mismatch", verify.ErrPaymentBindingMismatch)
-		return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, bindErr.Error(), now, bindErr)
 	}
 
 	if checkoutCtx != nil {
 		if !checkoutCtx.HasTotal {
 			amtErr := fmt.Errorf("%w: checkout payload missing total entry", verify.ErrPaymentBindingMismatch)
-			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, amtErr.Error(), now, amtErr)
+			return p.failWithSignedRejection(ctx, chainToken, verifiedPay.ClosedPaymentReference, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, amtErr.Error(), now, amtErr)
 		}
 		if verifiedPay.ClosedMandate.PaymentAmount.Amount != checkoutCtx.TotalAmount {
 			amtErr := fmt.Errorf("%w: payment_amount %d != checkout total %d", verify.ErrPaymentBindingMismatch, verifiedPay.ClosedMandate.PaymentAmount.Amount, checkoutCtx.TotalAmount)
-			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, amtErr.Error(), now, amtErr)
+			return p.failWithSignedRejection(ctx, chainToken, verifiedPay.ClosedPaymentReference, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, amtErr.Error(), now, amtErr)
 		}
 		if checkoutCtx.Currency == "" {
 			curErr := fmt.Errorf("%w: checkout payload missing currency", verify.ErrPaymentBindingMismatch)
-			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, curErr.Error(), now, curErr)
+			return p.failWithSignedRejection(ctx, chainToken, verifiedPay.ClosedPaymentReference, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, curErr.Error(), now, curErr)
 		}
 		if verifiedPay.ClosedMandate.PaymentAmount.Currency != checkoutCtx.Currency {
 			curErr := fmt.Errorf("%w: payment currency %q != checkout currency %q", verify.ErrPaymentBindingMismatch, verifiedPay.ClosedMandate.PaymentAmount.Currency, checkoutCtx.Currency)
-			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, curErr.Error(), now, curErr)
+			return p.failWithSignedRejection(ctx, chainToken, verifiedPay.ClosedPaymentReference, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, curErr.Error(), now, curErr)
 		}
 		if checkoutCtx.Merchant != nil {
 			if !verify.MerchantMatches(verifiedPay.ClosedMandate.Payee, *checkoutCtx.Merchant) {
 				payeeErr := fmt.Errorf("%w: payee %q != checkout merchant %q", verify.ErrPaymentBindingMismatch, verifiedPay.ClosedMandate.Payee.Name, checkoutCtx.Merchant.Name)
-				return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, payeeErr.Error(), now, payeeErr)
+				return p.failWithSignedRejection(ctx, chainToken, verifiedPay.ClosedPaymentReference, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, payeeErr.Error(), now, payeeErr)
 			}
 		} else if p.baseOpts.RequireCheckoutMerchant || req.RequireCheckoutMerchant {
 			payeeErr := fmt.Errorf("%w: checkout payload missing merchant", verify.ErrPaymentBindingMismatch)
-			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, payeeErr.Error(), now, payeeErr)
+			return p.failWithSignedRejection(ctx, chainToken, verifiedPay.ClosedPaymentReference, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, payeeErr.Error(), now, payeeErr)
 		}
 	}
 
@@ -504,18 +530,18 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 		execTime, parseErr := parseExecutionDate(verifiedPay.ClosedMandate.ExecutionDate)
 		if parseErr != nil {
 			execErr := fmt.Errorf("%w: invalid execution_date: %w", verify.ErrInvalidMandate, parseErr)
-			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, execErr.Error(), now, execErr)
+			return p.failWithSignedRejection(ctx, chainToken, verifiedPay.ClosedPaymentReference, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, execErr.Error(), now, execErr)
 		}
 		skew := max(p.baseOpts.ClockSkew, 0)
 		if !p.allowScheduled && execTime.After(now.Add(skew)) {
 			execErr := fmt.Errorf("%w: execution_date %s is in the future beyond clock skew", verify.ErrNotYetValid, execTime.Format(time.RFC3339))
-			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), mapVerifyErrCode(execErr), execErr.Error(), now, execErr)
+			return p.failWithSignedRejection(ctx, chainToken, verifiedPay.ClosedPaymentReference, randomProcID("pay_err_", now), mapVerifyErrCode(execErr), execErr.Error(), now, execErr)
 		}
 	}
 
 	// Atomically guard against replay and concurrent double-settlement for the same ClosedReference.
 	if err := p.settlementStore.BeginSettlement(ctx, verifiedPay.ClosedPaymentReference); err != nil {
-		return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, err.Error(), now, err)
+		return p.failWithSignedRejection(ctx, chainToken, verifiedPay.ClosedPaymentReference, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, err.Error(), now, err)
 	}
 
 	// Verification succeeded; invoke payment authorization callback.
@@ -535,13 +561,17 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 		if finErr != nil && p.onSettlementStoreErr != nil {
 			p.onSettlementStoreErr(finCtx, verifiedPay.ClosedPaymentReference, false, finErr)
 		}
-		errRec, recErr := receipt.IssuePaymentRejectionReceipt(
+		errRec, recErr := receipt.SignPaymentReceipt(
 			p.signer,
-			p.issuer,
-			randomProcID("pay_decl_", now),
-			receipt.ErrCodeInvalidCredential,
-			authErr.Error(),
-			chainToken,
+			receipt.PaymentReceipt{
+				Status:           receipt.StatusError,
+				ISS:              p.issuer,
+				IAT:              now.Unix(),
+				Reference:        verifiedPay.ClosedPaymentReference,
+				PaymentID:        randomProcID("pay_decl_", now),
+				Error:            receipt.ErrCodeInvalidCredential,
+				ErrorDescription: authErr.Error(),
+			},
 			receipt.WithKeyID(p.keyID),
 			receipt.WithIssuedAt(now.Unix()),
 		)
@@ -579,13 +609,17 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 		if desc == "" {
 			desc = "payment declined"
 		}
-		recJWT, recErr := receipt.IssuePaymentRejectionReceipt(
+		recJWT, recErr := receipt.SignPaymentReceipt(
 			p.signer,
-			p.issuer,
-			payID,
-			code,
-			desc,
-			chainToken,
+			receipt.PaymentReceipt{
+				Status:           receipt.StatusError,
+				ISS:              p.issuer,
+				IAT:              now.Unix(),
+				Reference:        verifiedPay.ClosedPaymentReference,
+				PaymentID:        payID,
+				Error:            code,
+				ErrorDescription: desc,
+			},
 			receipt.WithKeyID(p.keyID),
 			receipt.WithIssuedAt(now.Unix()),
 		)
@@ -609,13 +643,17 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 		return res, nil
 	}
 
-	recJWT, recErr := receipt.IssuePaymentSuccessReceipt(
+	recJWT, recErr := receipt.SignPaymentReceipt(
 		p.signer,
-		p.issuer,
-		payID,
-		decision.PSPConfirmationID,
-		decision.NetworkConfirmationID,
-		chainToken,
+		receipt.PaymentReceipt{
+			Status:                receipt.StatusSuccess,
+			ISS:                   p.issuer,
+			IAT:                   now.Unix(),
+			Reference:             verifiedPay.ClosedPaymentReference,
+			PaymentID:             payID,
+			PSPConfirmationID:     decision.PSPConfirmationID,
+			NetworkConfirmationID: decision.NetworkConfirmationID,
+		},
 		receipt.WithKeyID(p.keyID),
 		receipt.WithIssuedAt(now.Unix()),
 	)
@@ -664,49 +702,6 @@ func (p *Processor) resolveChainToken(ctx context.Context, req SettleRequest, no
 	return "", "", "", "", fmt.Errorf("%w: PaymentMandateChain or resolvable PaymentToken is required", verify.ErrInvalidMandate)
 }
 
-func (p *Processor) finalizePaymentVerification(ctx context.Context, verifiedPay *verify.VerifiedPaymentChain, payCryptoErr error, chainToken string, opts verify.ChainVerifyOptions, now time.Time) (err error) {
-	var endSpan func(telemetry.VerifyEvent)
-	ev := telemetry.VerifyEvent{
-		Mode: telemetry.ModeAutonomous,
-		VCT:  mandate.VCTPaymentMandate,
-	}
-	if opts.Observer != nil {
-		_, endSpan = telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
-		defer func() {
-			ev.Outcome = telemetry.OutcomeSuccess
-			ev.Duration = p.clock().Sub(now)
-			if err != nil {
-				ev.Outcome = telemetry.OutcomeFailure
-				if ev.ErrCode == "" {
-					ev.ErrCode = verify.ErrorCode(err)
-				}
-				ev.Err = err
-			}
-			endSpan(ev)
-		}()
-	}
-	if payCryptoErr != nil {
-		return payCryptoErr
-	}
-	ev.ChainDepth = verifiedPay.ChainDepth
-	if verifiedPay.HashMode != "" {
-		ev.HashMode = verifiedPay.HashMode
-	} else {
-		ev.HashMode = telemetry.HashModeNone
-	}
-	ev.SDAlg = verifiedPay.SDAlg
-	if err := verify.EvaluatePaymentChainBindings(verifiedPay, chainToken, opts); err != nil {
-		return err
-	}
-	if len(verifiedPay.OpenMandates) > 0 {
-		ev.VCT = mandate.VCTOpenPaymentMandate
-	} else {
-		ev.VCT = mandate.VCTPaymentMandate
-	}
-	ev.Mode = verifiedPay.Mode
-	return nil
-}
-
 func (p *Processor) resolveCheckoutBindingStage(ctx context.Context, req SettleRequest, sdAlg string, deferExpectedHashCheck bool, now time.Time) (string, *verify.CheckoutContext, []byte, error) {
 	if req.CheckoutJWT != "" {
 		merchPub := req.MerchantPublicKey
@@ -741,7 +736,7 @@ func (p *Processor) resolveCheckoutBindingStage(ctx context.Context, req SettleR
 		if len(req.AllowedCheckoutJWTAlgs) > 0 {
 			jwtCfg.AllowedAlgs = req.AllowedCheckoutJWTAlgs
 		}
-		parsedJWT, err := vdc.VerifyCheckoutJWT(merchPub, req.CheckoutJWT, chkHash, sdAlg, jwtCfg)
+		parsedJWT, err := vdc.VerifyCheckoutJWT(merchPub, req.CheckoutJWT, "", sdAlg, jwtCfg)
 		if err != nil {
 			return "", nil, nil, fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
 		}
@@ -777,7 +772,7 @@ func (p *Processor) resolveCheckoutBindingStage(ctx context.Context, req SettleR
 					return "", nil, nil, fmt.Errorf("%w: checkout_payload hash != ExpectedCheckoutHash", verify.ErrCheckoutDigestMismatch)
 				}
 			}
-			chkCtx, err = verify.ExtractCheckoutContext(req.CheckoutPayload)
+			chkCtx, err = verify.ExtractCheckoutContextFromCanonical(canon)
 			if err != nil {
 				return "", nil, nil, err
 			}
@@ -817,32 +812,6 @@ func finalizeCheckoutBindingDigest(req SettleRequest, initialHash string, canonP
 	return initialHash, nil
 }
 
-func extractChainSDAlg(chainToken string) string {
-	leafJWT, err := vdc.ClosedMandateJWT(chainToken)
-	if err != nil {
-		parts := strings.Split(chainToken, ".")
-		if len(parts) != 3 {
-			return vdc.HashAlgSHA256
-		}
-		leafJWT = chainToken
-	}
-	parts := strings.Split(leafJWT, ".")
-	if len(parts) != 3 || parts[1] == "" {
-		return vdc.HashAlgSHA256
-	}
-	payload, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
-	if err != nil {
-		return vdc.HashAlgSHA256
-	}
-	var m struct {
-		SDAlg string `json:"_sd_alg"`
-	}
-	if json.Unmarshal(payload, &m) == nil && m.SDAlg != "" {
-		return m.SDAlg
-	}
-	return vdc.HashAlgSHA256
-}
-
 func randomProcID(prefix string, now time.Time) string {
 	var raw [12]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -854,21 +823,32 @@ func randomProcID(prefix string, now time.Time) string {
 	return string(buf)
 }
 
-func (p *Processor) failWithSignedRejection(ctx context.Context, chainToken, payID, code, desc string, now time.Time, cause error) (*SettleResult, error) {
-	rejJWT, recErr := receipt.IssuePaymentRejectionReceipt(
+func (p *Processor) failWithSignedRejection(ctx context.Context, chainToken, closedRef, payID, code, desc string, now time.Time, cause error) (*SettleResult, error) {
+	ref := closedRef
+	if ref == "" {
+		var err error
+		ref, err = receipt.MandateReference(chainToken)
+		if err != nil {
+			return nil, cause
+		}
+	}
+	rejJWT, recErr := receipt.SignPaymentReceipt(
 		p.signer,
-		p.issuer,
-		payID,
-		code,
-		desc,
-		chainToken,
+		receipt.PaymentReceipt{
+			Status:           receipt.StatusError,
+			ISS:              p.issuer,
+			IAT:              now.Unix(),
+			Reference:        ref,
+			PaymentID:        payID,
+			Error:            code,
+			ErrorDescription: desc,
+		},
 		receipt.WithKeyID(p.keyID),
 		receipt.WithIssuedAt(now.Unix()),
 	)
 	if recErr != nil {
 		return nil, cause
 	}
-	ref, _ := receipt.MandateReference(chainToken)
 	res := &SettleResult{
 		Approved:        false,
 		PaymentReceipt:  rejJWT,

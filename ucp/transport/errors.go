@@ -225,6 +225,9 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, verify.ErrCritUnsupported),
 		errors.Is(err, verify.ErrCNFKeyMismatch),
 		errors.Is(err, verify.ErrDisclosureTampered),
+		errors.Is(err, verify.ErrMissingKeyBinding),
+		errors.Is(err, verify.ErrAudienceMismatch),
+		errors.Is(err, verify.ErrNonceMismatch),
 		errors.Is(err, vdc.ErrSignatureInvalid),
 		errors.Is(err, vdc.ErrExpired),
 		errors.Is(err, vdc.ErrNotYetValid),
@@ -232,7 +235,9 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, vdc.ErrCritUnsupported),
 		errors.Is(err, vdc.ErrCNFKeyMismatch),
 		errors.Is(err, vdc.ErrDisclosureTampered),
-		errors.Is(err, vdc.ErrMissingKeyBinding):
+		errors.Is(err, vdc.ErrMissingKeyBinding),
+		errors.Is(err, vdc.ErrAudienceMismatch),
+		errors.Is(err, vdc.ErrNonceMismatch):
 		return http.StatusUnauthorized
 	case errors.Is(err, ErrMissingUCPAgent),
 		errors.Is(err, signing.ErrMalformedUCPAgent),
@@ -246,7 +251,12 @@ func HTTPStatusForError(err error) int {
 		errors.Is(err, discovery.ErrInsecureScheme),
 		errors.Is(err, discovery.ErrUserinfoDisallowed),
 		errors.Is(err, mandate.ErrInvalidMandate),
+		errors.Is(err, verify.ErrInvalidMandate),
 		errors.Is(err, vdc.ErrInvalidJWK),
+		errors.Is(err, vdc.ErrInvalidChain),
+		errors.Is(err, vdc.ErrMalformedToken),
+		errors.Is(err, vdc.ErrMissingAudienceOrNonce),
+		errors.Is(err, vdc.ErrLowEntropyCheckoutJWT),
 		errors.Is(err, verify.ErrMissingCheckoutBinding),
 		errors.Is(err, payment.ErrRawPANDetected),
 		errors.Is(err, payment.ErrInvalidCredential),

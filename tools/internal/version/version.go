@@ -36,6 +36,7 @@ var (
 	reProtobufSpace   = regexp.MustCompile(`google\.golang\.org/protobuf ` + semverPattern)
 	reAP2OtelInstr    = regexp.MustCompile(`ap2otel\.WithInstrumentationVersion\("[^"]*"\)`)
 	reUCPOtelInstr    = regexp.MustCompile(`ucpotel\.WithInstrumentationVersion\("[^"]*"\)`)
+	reMCPSDKImplVer   = regexp.MustCompile(`(SDKImplementationVersion\s*=\s*)"[^"]*"`)
 	reMinorSeries     = regexp.MustCompile("`v[0-9]+\\.[0-9]+\\.x`")
 	reActiveLine      = regexp.MustCompile("the active `v[0-9]+\\.[0-9]+\\.x` line")
 	reSkipCommit      = regexp.MustCompile(`^chore\((ucp|ap2-otel|ucp-otel|otel|connect|release)\): (pin |prepare )`)
@@ -355,6 +356,12 @@ func Sync(root, target, ver string) error {
 		}); err != nil {
 			return err
 		}
+		if err := rewriteFile(root, "sites/ap2/script.js", ver, func(s string) string {
+			s = reAP2At.ReplaceAllString(s, repoctx.AP2Module+"@"+ver)
+			return reAP2OtelAt.ReplaceAllString(s, repoctx.AP2OtelModule+"@"+ver)
+		}); err != nil {
+			return err
+		}
 	}
 
 	if syncUCP {
@@ -410,6 +417,11 @@ func Sync(root, target, ver string) error {
 			s = reUCPAt.ReplaceAllString(s, repoctx.UCPModule+"@"+ver)
 			s = reUCPOtelAt.ReplaceAllString(s, repoctx.UCPOtelModule+"@"+ver)
 			return reConnectAt.ReplaceAllString(s, repoctx.ConnectModule+"@"+ver)
+		}); err != nil {
+			return err
+		}
+		if err := rewriteFile(root, "ucp/transport/mcp/protocol.go", ver, func(s string) string {
+			return reMCPSDKImplVer.ReplaceAllString(s, fmt.Sprintf(`${1}%q`, verNoV))
 		}); err != nil {
 			return err
 		}

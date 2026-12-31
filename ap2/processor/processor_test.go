@@ -1,21 +1,27 @@
 package processor_test
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
+	"log/slog"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"ap2.abcubed3.dev/agent"
+	"ap2.abcubed3.dev/jcs"
 	"ap2.abcubed3.dev/mandate"
 	"ap2.abcubed3.dev/processor"
 	"ap2.abcubed3.dev/provider"
 	"ap2.abcubed3.dev/receipt"
+	"ap2.abcubed3.dev/telemetry"
 	"ap2.abcubed3.dev/vdc"
 	"ap2.abcubed3.dev/verify"
 )
@@ -437,5 +443,239 @@ func TestProcessor_OpaqueTokenNonSHA256SDAlgRecomputesDigestOnly(t *testing.T) {
 	}
 	if merchKeyCalls.Load() != 1 {
 		t.Fatalf("expected MerchantKeyProvider to be called once, got %d", merchKeyCalls.Load())
+	}
+}
+
+func TestProcessor_InlineChainNonSHA256AndCheckoutPayloadSinglePass(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	mppPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	userJWK, _ := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+
+	checkoutPayload := []byte(`{"totals":[{"amount":4200,"type":"total"}],"currency":"USD","merchant":{"id":"merch_384","name":"SHA384 Store","website":"https://sha384.example"},"id":"chk_inline_384"}`)
+	canonPayload, err := jcs.Canonicalize(checkoutPayload)
+	if err != nil {
+		t.Fatalf("jcs.Canonicalize: %v", err)
+	}
+	chkHash384, err := vdc.DigestTokenWithAlg(vdc.HashAlgSHA384, string(canonPayload))
+	if err != nil {
+		t.Fatalf("DigestTokenWithAlg(sha-384): %v", err)
+	}
+
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash384).
+		Payee(mandate.Merchant{ID: "merch_384", Name: "SHA384 Store", Website: "https://sha384.example"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 4200}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_384", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build: %v", err)
+	}
+	payChain384, err := vdc.IssueDirectPaymentMandate(userPriv, pm, vdc.MandateIssueOptions{
+		CNF:                 userJWK,
+		SDAlg:               vdc.HashAlgSHA384,
+		SelectivelyDisclose: []string{"payment_amount"},
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "https://mpp.example",
+			Nonce:        "n_inline_384",
+			IssuedAt:     now.Unix(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("IssueDirectPaymentMandate(sha-384): %v", err)
+	}
+
+	mpp, err := processor.New(processor.Config{
+		Issuer: "https://mpp.example",
+		Signer: mppPriv,
+		KeyID:  "mpp-1",
+		Clock:  fixedClock,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("processor.New: %v", err)
+	}
+
+	res, err := mpp.VerifyAndSettlePayment(t.Context(), processor.SettleRequest{
+		PaymentMandateChain:  payChain384,
+		ExpectedCheckoutHash: chkHash384,
+		CheckoutPayload:      checkoutPayload,
+		Authorizer: func(_ context.Context, in processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			if in.TransactionID != chkHash384 {
+				t.Fatalf("unexpected transaction_id: got %q, want %q", in.TransactionID, chkHash384)
+			}
+			return processor.AuthorizeDecision{
+				Approved:              true,
+				PaymentID:             "pay_inline_384",
+				PSPConfirmationID:     "psp_inline_384",
+				NetworkConfirmationID: "net_inline_384",
+			}, nil
+		},
+	})
+	if err != nil || !res.Approved {
+		t.Fatalf("VerifyAndSettlePayment(inline sha-384): approved=%v err=%v", res != nil && res.Approved, err)
+	}
+	parsedRec, err := receipt.VerifyPaymentReceipt(&mppPriv.PublicKey, res.PaymentReceipt, res.ClosedReference)
+	if err != nil {
+		t.Fatalf("VerifyPaymentReceipt: %v", err)
+	}
+	if parsedRec.PaymentID != "pay_inline_384" || parsedRec.Reference != res.VerifiedPayment.ClosedPaymentReference {
+		t.Fatalf("unexpected receipt: %+v", parsedRec)
+	}
+}
+
+type spyRoleObserver struct {
+	mu     sync.Mutex
+	events []telemetry.RoleEvent
+}
+
+func (s *spyRoleObserver) OnVerify(context.Context, telemetry.VerifyEvent) {}
+
+func (s *spyRoleObserver) StartRoleOp(ctx context.Context, _, _ string) (context.Context, func(telemetry.RoleEvent)) {
+	return ctx, func(ev telemetry.RoleEvent) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.events = append(s.events, ev)
+	}
+}
+
+func TestVerifyAndSettlePaymentDeclineTelemetry(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+	mppPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(mpp): %v", err)
+	}
+
+	checkoutJSON := map[string]any{
+		"id":       "chk_decl_obs",
+		"currency": "USD",
+		"merchant": map[string]any{"id": "merch_obs", "name": "Observer Store"},
+		"totals":   []map[string]any{{"type": "total", "amount": 1500}},
+	}
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, checkoutJSON, vdc.CheckoutJWTConfig{KeyID: "merch-1"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT: %v", err)
+	}
+
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: "merch_obs", Name: "Observer Store"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 1500}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("Build(PaymentMandate): %v", err)
+	}
+	payChain, err := vdc.IssueDirectPaymentMandate(userPriv, pm, vdc.MandateIssueOptions{
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "https://mpp.example",
+			Nonce:        "n_decl_obs",
+			IssuedAt:     now.Unix(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("IssueDirectPaymentMandate: %v", err)
+	}
+
+	spy := &spyRoleObserver{}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	slogObs := telemetry.NewSlogObserver(logger)
+
+	mpp, err := processor.New(processor.Config{
+		Issuer:   "https://mpp.example",
+		Signer:   mppPriv,
+		KeyID:    "mpp-1",
+		Clock:    fixedClock,
+		Observer: telemetry.NewMultiObserver(spy, slogObs),
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("processor.New: %v", err)
+	}
+
+	res, err := mpp.VerifyAndSettlePayment(t.Context(), processor.SettleRequest{
+		PaymentMandateChain: payChain,
+		CheckoutJWT:         chkJWT,
+		MerchantPublicKey:   &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			return processor.AuthorizeDecision{
+				Approved:         false,
+				PaymentID:        "pay_decl_obs",
+				ErrorCode:        receipt.ErrCodeInvalidCredential,
+				ErrorDescription: "insufficient funds",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("VerifyAndSettlePayment decline returned unexpected Go error: %v", err)
+	}
+	if res == nil || res.Approved || res.PaymentReceipt == "" {
+		t.Fatalf("expected declined SettleResult with signed receipt, got %+v", res)
+	}
+
+	spy.mu.Lock()
+	events := append([]telemetry.RoleEvent(nil), spy.events...)
+	spy.mu.Unlock()
+	if len(events) != 1 {
+		t.Fatalf("recorded role events = %d, want 1", len(events))
+	}
+	ev := events[0]
+	if ev.Outcome != telemetry.OutcomeFailure {
+		t.Fatalf("RoleEvent.Outcome = %q, want %q", ev.Outcome, telemetry.OutcomeFailure)
+	}
+	if ev.ReceiptStatus != receipt.StatusError {
+		t.Fatalf("RoleEvent.ReceiptStatus = %q, want %q", ev.ReceiptStatus, receipt.StatusError)
+	}
+	if ev.ErrCode != receipt.ErrCodeInvalidCredential {
+		t.Fatalf("RoleEvent.ErrCode = %q, want %q", ev.ErrCode, receipt.ErrCodeInvalidCredential)
+	}
+	if ev.Err != nil {
+		t.Fatalf("RoleEvent.Err = %v, want nil for business decline", ev.Err)
+	}
+
+	var logEntry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &logEntry); err != nil {
+		t.Fatalf("Unmarshal slog JSON (%q): %v", logBuf.String(), err)
+	}
+	if logEntry["level"] != "ERROR" {
+		t.Fatalf("slog level = %v, want ERROR", logEntry["level"])
+	}
+	if logEntry["outcome"] != telemetry.OutcomeFailure {
+		t.Fatalf("slog outcome = %v, want %q", logEntry["outcome"], telemetry.OutcomeFailure)
+	}
+	if logEntry["receipt_status"] != receipt.StatusError {
+		t.Fatalf("slog receipt_status = %v, want %q", logEntry["receipt_status"], receipt.StatusError)
+	}
+	if logEntry["err_code"] != receipt.ErrCodeInvalidCredential {
+		t.Fatalf("slog err_code = %v, want %q", logEntry["err_code"], receipt.ErrCodeInvalidCredential)
 	}
 }

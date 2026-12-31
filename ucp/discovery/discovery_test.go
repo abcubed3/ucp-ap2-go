@@ -1517,3 +1517,294 @@ func TestUnexpectedStatusErrorStructuredStatusCode(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchDocumentConditionalAndUncachedFetchDocument(t *testing.T) {
+	t.Parallel()
+
+	var (
+		hits        atomic.Int32
+		lastIfMatch atomic.Value
+	)
+	const (
+		wantETag = `"doc-v1"`
+		wantCC   = "public, max-age=300"
+		wantBody = `{"ok":true}`
+	)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		inm := r.Header.Get("If-None-Match")
+		lastIfMatch.Store(inm)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", wantETag)
+		w.Header().Set("Cache-Control", wantCC)
+		if inm == wantETag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(wantBody))
+	}))
+	defer srv.Close()
+
+	f := NewFetcher(
+		WithHTTPClient(srv.Client()),
+		WithAllowPrivateNetworks(true),
+	)
+
+	// 1. Initial conditional fetch without If-None-Match returns 200 + metadata.
+	resp, err := f.FetchDocumentConditional(t.Context(), srv.URL+"/doc.json", "")
+	if err != nil {
+		t.Fatalf("FetchDocumentConditional initial: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("StatusCode = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	if string(resp.Body) != wantBody {
+		t.Fatalf("Body = %q, want %q", resp.Body, wantBody)
+	}
+	if resp.ETag != wantETag {
+		t.Fatalf("ETag = %q, want %q", resp.ETag, wantETag)
+	}
+	if resp.CacheControl != wantCC {
+		t.Fatalf("CacheControl = %q, want %q", resp.CacheControl, wantCC)
+	}
+
+	// 2. Conditional fetch with matching ETag returns 304 and nil Body.
+	resp304, err := f.FetchDocumentConditional(t.Context(), srv.URL+"/doc.json", wantETag)
+	if err != nil {
+		t.Fatalf("FetchDocumentConditional 304: %v", err)
+	}
+	if resp304.StatusCode != http.StatusNotModified {
+		t.Fatalf("StatusCode = %d, want %d", resp304.StatusCode, http.StatusNotModified)
+	}
+	if resp304.Body != nil {
+		t.Fatalf("Body = %q, want nil on 304", resp304.Body)
+	}
+	if resp304.ETag != wantETag || resp304.CacheControl != wantCC {
+		t.Fatalf("304 headers = (%q, %q), want (%q, %q)", resp304.ETag, resp304.CacheControl, wantETag, wantCC)
+	}
+	if got, _ := lastIfMatch.Load().(string); got != wantETag {
+		t.Fatalf("If-None-Match = %q, want %q", got, wantETag)
+	}
+
+	// 3. FetchDocument remains strictly uncached on every call.
+	before := hits.Load()
+	for i := range 3 {
+		body, err := f.FetchDocument(t.Context(), srv.URL+"/doc.json")
+		if err != nil {
+			t.Fatalf("FetchDocument[%d]: %v", i, err)
+		}
+		if string(body) != wantBody {
+			t.Fatalf("FetchDocument[%d] body = %q, want %q", i, body, wantBody)
+		}
+	}
+	if got := hits.Load() - before; got != 3 {
+		t.Fatalf("FetchDocument issued %d upstream GETs, want 3 (uncached)", got)
+	}
+}
+
+func TestFetchDocumentConditionalGuardrails(t *testing.T) {
+	t.Parallel()
+
+	// Redirects (other than 304) remain blocked.
+	redirSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/other", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	fRedir := NewFetcher(WithHTTPClient(redirSrv.Client()), WithAllowPrivateNetworks(true))
+	if _, err := fRedir.FetchDocumentConditional(t.Context(), redirSrv.URL+"/doc.json", ""); !errors.Is(err, ErrRedirectBlocked) {
+		t.Fatalf("redirect err = %v, want ErrRedirectBlocked", err)
+	}
+
+	// maxBodyBytes limit remains enforced.
+	bigSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":"0123456789abcdef"}`))
+	}))
+	defer bigSrv.Close()
+
+	fBig := NewFetcher(
+		WithHTTPClient(bigSrv.Client()),
+		WithAllowPrivateNetworks(true),
+		WithMaxBodyBytes(8),
+	)
+	if _, err := fBig.FetchDocumentConditional(t.Context(), bigSrv.URL+"/doc.json", ""); !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("oversize err = %v, want ErrResponseTooLarge", err)
+	}
+
+	// SSRF dial controls remain enforced.
+	fStrict := NewFetcher()
+	if _, err := fStrict.FetchDocumentConditional(t.Context(), "https://169.254.169.254/doc.json", ""); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("SSRF err = %v, want ErrSSRFBlocked", err)
+	}
+}
+
+func TestFetchProfileMutationIsolationAndReadOnlyPointerReuse(t *testing.T) {
+	prof := sampleValidProfile(schema.SpecVersion)
+	prof.Keys = []SigningKey{{Kty: "EC", Crv: "P-256", Kid: "k1", Use: "sig", Alg: "ES256", X: "aaa", Y: "bbb"}}
+	payload, err := json.Marshal(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hits atomic.Int32
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = w.Write(payload)
+	}))
+
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	f := NewFetcher(WithHTTPClient(srv.Client()), WithClock(func() time.Time { return now }))
+
+	// 1. FetchProfileURL returns a clone; mutating it must not affect the cached entry.
+	p1, err := f.FetchProfileURL(t.Context(), "https://merchant.example/profile.json")
+	if err != nil {
+		t.Fatalf("FetchProfileURL: %v", err)
+	}
+	p1.UCP.Version = "mutated"
+	p1.Keys[0].Kid = "mutated-kid"
+	p1.UCP.Capabilities["injected.cap"] = []CapabilityEntry{{Version: "1"}}
+
+	p2, err := f.FetchProfileURL(t.Context(), "https://merchant.example/profile.json")
+	if err != nil {
+		t.Fatalf("FetchProfileURL(2): %v", err)
+	}
+	if p2 == p1 {
+		t.Fatal("FetchProfileURL returned same pointer across calls, want independent clones")
+	}
+	if p2.UCP.Version != schema.SpecVersion {
+		t.Fatalf("cached Version mutated to %q, want %q", p2.UCP.Version, schema.SpecVersion)
+	}
+	if p2.Keys[0].Kid != "k1" {
+		t.Fatalf("cached Keys[0].Kid mutated to %q, want k1", p2.Keys[0].Kid)
+	}
+	if _, injected := p2.UCP.Capabilities["injected.cap"]; injected {
+		t.Fatal("cached Capabilities map was mutated by caller")
+	}
+
+	// 2. FetchProfile also isolates the cache from caller mutations.
+	pm1, err := f.FetchProfile(t.Context(), "https://merchant.example")
+	if err != nil {
+		t.Fatalf("FetchProfile: %v", err)
+	}
+	pm1.Keys[0].Kid = "mutated-well-known"
+	pm2, err := f.FetchProfile(t.Context(), "https://merchant.example")
+	if err != nil {
+		t.Fatalf("FetchProfile(2): %v", err)
+	}
+	if pm2.Keys[0].Kid != "k1" {
+		t.Fatalf("FetchProfile cached Keys[0].Kid mutated to %q, want k1", pm2.Keys[0].Kid)
+	}
+
+	// 3. FetchProfileURLReadOnly returns the cached pointer directly with zero clones.
+	clonesBefore := f.cloneCount.Load()
+	ro1, err := f.FetchProfileURLReadOnly(t.Context(), "https://merchant.example/profile.json")
+	if err != nil {
+		t.Fatalf("FetchProfileURLReadOnly(1): %v", err)
+	}
+	ro2, err := f.FetchProfileURLReadOnly(t.Context(), "https://merchant.example/profile.json")
+	if err != nil {
+		t.Fatalf("FetchProfileURLReadOnly(2): %v", err)
+	}
+	if ro1 != ro2 {
+		t.Fatal("FetchProfileURLReadOnly returned different pointers on warm cache hits, want identical cached pointer")
+	}
+	if ro1 == p2 {
+		t.Fatal("public FetchProfileURL pointer aliases cached read-only pointer")
+	}
+	if delta := f.cloneCount.Load() - clonesBefore; delta != 0 {
+		t.Fatalf("FetchProfileURLReadOnly clone count = %d, want 0", delta)
+	}
+	if gotHits := hits.Load(); gotHits != 2 {
+		t.Fatalf("upstream HTTP hits = %d, want 2 (1 per distinct URL)", gotHits)
+	}
+
+	// Nil fetcher guard on FetchProfileURLReadOnly.
+	var nilFetcher *Fetcher
+	if _, err := nilFetcher.FetchProfileURLReadOnly(t.Context(), "https://merchant.example/profile.json"); !errors.Is(err, ErrInvalidURL) {
+		t.Fatalf("nil FetchProfileURLReadOnly err = %v, want ErrInvalidURL", err)
+	}
+}
+
+func TestHTTP304RevalidationCloneCounts(t *testing.T) {
+	prof := sampleValidProfile(schema.SpecVersion)
+	payload, err := json.Marshal(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var status304Count atomic.Int32
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"etag-304"` {
+			status304Count.Add(1)
+			w.Header().Set("Cache-Control", "max-age=10")
+			w.Header().Set("ETag", `"etag-304"`)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Cache-Control", "max-age=10")
+		w.Header().Set("ETag", `"etag-304"`)
+		_, _ = w.Write(payload)
+	}))
+
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	f := NewFetcher(WithHTTPClient(srv.Client()), WithClock(clock))
+	const targetURL = "https://merchant.example/profile.json"
+
+	// Populate cache via read-only fetch (0 clones).
+	cachedPtr, err := f.FetchProfileURLReadOnly(t.Context(), targetURL)
+	if err != nil {
+		t.Fatalf("initial FetchProfileURLReadOnly: %v", err)
+	}
+	if got := f.cloneCount.Load(); got != 0 {
+		t.Fatalf("initial read-only fetch cloneCount = %d, want 0", got)
+	}
+
+	// Expire entry and revalidate via FetchProfileURLReadOnly -> 0 clones, same pointer.
+	advance(30 * time.Second)
+	clonesBefore := f.cloneCount.Load()
+	roReval, err := f.FetchProfileURLReadOnly(t.Context(), targetURL)
+	if err != nil {
+		t.Fatalf("304 FetchProfileURLReadOnly: %v", err)
+	}
+	if roReval != cachedPtr {
+		t.Fatal("304 FetchProfileURLReadOnly returned different pointer than cached entry")
+	}
+	if delta := f.cloneCount.Load() - clonesBefore; delta != 0 {
+		t.Fatalf("304 FetchProfileURLReadOnly clone count = %d, want 0", delta)
+	}
+
+	// Expire entry and revalidate via public FetchProfileURL -> exactly 1 clone, distinct pointer.
+	advance(30 * time.Second)
+	clonesBefore = f.cloneCount.Load()
+	pubReval, err := f.FetchProfileURL(t.Context(), targetURL)
+	if err != nil {
+		t.Fatalf("304 FetchProfileURL: %v", err)
+	}
+	if pubReval == cachedPtr {
+		t.Fatal("304 FetchProfileURL returned cached pointer instead of a clone")
+	}
+	if delta := f.cloneCount.Load() - clonesBefore; delta != 1 {
+		t.Fatalf("304 FetchProfileURL clone count = %d, want 1", delta)
+	}
+
+	if got := status304Count.Load(); got != 2 {
+		t.Fatalf("304 responses observed = %d, want 2", got)
+	}
+}

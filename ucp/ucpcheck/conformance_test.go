@@ -712,6 +712,7 @@ func TestServerWithAP2CompletionAndEdgePaths(t *testing.T) {
 				return chkRcpt, payRcpt, err
 			},
 			VerifyPaymentMandateInProcess: true,
+			AllowLegacyAP2PaymentMandate:  true,
 		}),
 	)
 	if err != nil {

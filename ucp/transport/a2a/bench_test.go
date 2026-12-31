@@ -2,12 +2,129 @@ package a2a
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/schema"
 	"ucp.abcubed3.dev/transport"
 )
+
+func BenchmarkAgentCardBind(b *testing.B) {
+	var handler http.Handler
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	card, err := BuildAgentCard(nil, AgentCardOptions{
+		Name:     "Benchmark Merchant",
+		Endpoint: srv.URL + "/a2a",
+		SupportedOperations: map[string]bool{
+			transport.OpCreateCheckout: true,
+			transport.OpGetCheckout:    true,
+		},
+	})
+	if err != nil {
+		b.Fatalf("BuildAgentCard: %v", err)
+	}
+	handler = AgentCardHandler(card)
+	cardURL := srv.URL + WellKnownAgentCardPath
+
+	fetcher := discovery.NewFetcher(
+		discovery.WithHTTPClient(srv.Client()),
+		discovery.WithAllowPrivateNetworks(true),
+	)
+	profile := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Services: map[string][]discovery.ServiceBinding{
+				transport.DefaultShoppingService: {
+					{
+						Transport: string(transport.TransportA2A),
+						Version:   schema.SpecVersion,
+						Spec:      "https://ucp.dev/specification/overview",
+						Endpoint:  cardURL,
+					},
+				},
+			},
+		},
+	}
+
+	b.Run("UncachedFetchAgentCard", func(b *testing.B) {
+		ctx := b.Context()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := FetchAgentCard(ctx, fetcher, cardURL); err != nil {
+				b.Fatalf("FetchAgentCard: %v", err)
+			}
+		}
+	})
+
+	b.Run("CachedAgentCardCacheFetch", func(b *testing.B) {
+		ctx := b.Context()
+		cache := NewAgentCardCache()
+		if _, err := cache.Fetch(ctx, fetcher, cardURL); err != nil {
+			b.Fatalf("warm cache: %v", err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := cache.Fetch(ctx, fetcher, cardURL); err != nil {
+				b.Fatalf("cache.Fetch: %v", err)
+			}
+		}
+	})
+
+	b.Run("UncachedNewClientFromProfile", func(b *testing.B) {
+		ctx := b.Context()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := NewClientFromProfile(
+				ctx,
+				profile,
+				WithHTTPClient(srv.Client()),
+				WithAllowPrivateNetworks(true),
+				WithProfileFetcher(fetcher),
+			); err != nil {
+				b.Fatalf("NewClientFromProfile: %v", err)
+			}
+		}
+	})
+
+	b.Run("CachedNewClientFromProfile", func(b *testing.B) {
+		ctx := b.Context()
+		cache := NewAgentCardCache()
+		if _, err := NewClientFromProfile(
+			ctx,
+			profile,
+			WithHTTPClient(srv.Client()),
+			WithAllowPrivateNetworks(true),
+			WithProfileFetcher(fetcher),
+			WithAgentCardCache(cache),
+		); err != nil {
+			b.Fatalf("warm NewClientFromProfile: %v", err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := NewClientFromProfile(
+				ctx,
+				profile,
+				WithHTTPClient(srv.Client()),
+				WithAllowPrivateNetworks(true),
+				WithProfileFetcher(fetcher),
+				WithAgentCardCache(cache),
+			); err != nil {
+				b.Fatalf("NewClientFromProfile: %v", err)
+			}
+		}
+	})
+}
 
 func BenchmarkClassifyA2ADeclineJSONFastPath(b *testing.B) {
 	body := []byte(`{"jsonrpc":"2.0","id":1,"result":{"kind":"task","id":"t1","status":{"state":"completed"}}}`)

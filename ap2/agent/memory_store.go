@@ -14,22 +14,26 @@ import (
 )
 
 const (
-	defaultMaxMandateEntries = 100_000
-	defaultMaxUsedPeriods    = 10_000
+	defaultMaxMandateEntries    = 100_000
+	defaultMaxUsedPeriods       = 10_000
+	defaultTerminalRetentionTTL = 24 * time.Hour
 )
 
 type storeRecord struct {
 	data        StoredMandate
 	usedPeriods map[string]struct{}
+	terminalAt  time.Time
 	prev        *storeRecord
 	next        *storeRecord
 	inActive    bool
 }
 
 type memoryMandateStoreConfig struct {
-	maxEntries     int
-	maxUsedPeriods int
-	clock          func() time.Time
+	maxEntries           int
+	maxUsedPeriods       int
+	clock                func() time.Time
+	terminalRetentionTTL time.Duration
+	sweepInterval        time.Duration
 }
 
 // MemoryMandateStoreOption configures [NewMemoryMandateStoreWithOptions].
@@ -65,18 +69,49 @@ func WithClock(clock func() time.Time) MemoryMandateStoreOption {
 	}
 }
 
+// WithTerminalRetentionTTL sets how long terminal ([StatusExpired],
+// [StatusRevoked], and [StatusExhausted]) handles are retained before eviction
+// by [MemoryMandateStore.ReclaimExpired] or capacity-pressured fallback sweeps.
+// Negative durations are ignored; the default is 24 hours.
+func WithTerminalRetentionTTL(d time.Duration) MemoryMandateStoreOption {
+	return func(c *memoryMandateStoreConfig) {
+		if d >= 0 {
+			c.terminalRetentionTTL = d
+		}
+	}
+}
+
+// WithSweepInterval starts an opt-in background sweeper goroutine that invokes
+// [MemoryMandateStore.ReclaimExpired] every d. Callers that enable background
+// sweeping must call [MemoryMandateStore.Close] when done to stop the
+// goroutine. Non-positive durations are ignored (disabled by default).
+func WithSweepInterval(d time.Duration) MemoryMandateStoreOption {
+	return func(c *memoryMandateStoreConfig) {
+		if d > 0 {
+			c.sweepInterval = d
+		}
+	}
+}
+
 // MemoryMandateStore is a concurrency-safe, mutex-synchronized in-memory
-// implementation of [MandateStore] enforcing atomic leases, TTL expiry, and
+// implementation of [MandateStore], [SignLeaseUsageStore], and
+// [ReclaimableMandateStore] enforcing atomic leases, TTL expiry, and
 // recurrence-window deduplication.
 type MemoryMandateStore struct {
-	mu             sync.RWMutex
-	maxEntries     int
-	maxUsedPeriods int
-	clock          func() time.Time
-	records        map[MandateHandleID]*storeRecord
-	activeHead     *storeRecord
-	activeTail     *storeRecord
-	activeCount    int
+	mu                   sync.RWMutex
+	maxEntries           int
+	maxUsedPeriods       int
+	clock                func() time.Time
+	terminalRetentionTTL time.Duration
+	records              map[MandateHandleID]*storeRecord
+	activeHead           *storeRecord
+	activeTail           *storeRecord
+	activeCount          int
+
+	sweeperMu     sync.Mutex
+	sweeperCancel context.CancelFunc
+	sweeperDone   chan struct{}
+	closed        bool
 }
 
 // NewMemoryMandateStore creates an empty [MemoryMandateStore] using default
@@ -89,21 +124,27 @@ func NewMemoryMandateStore() *MemoryMandateStore {
 // configured with opts.
 func NewMemoryMandateStoreWithOptions(opts ...MemoryMandateStoreOption) *MemoryMandateStore {
 	cfg := memoryMandateStoreConfig{
-		maxEntries:     defaultMaxMandateEntries,
-		maxUsedPeriods: defaultMaxUsedPeriods,
-		clock:          func() time.Time { return time.Now().UTC() },
+		maxEntries:           defaultMaxMandateEntries,
+		maxUsedPeriods:       defaultMaxUsedPeriods,
+		clock:                func() time.Time { return time.Now().UTC() },
+		terminalRetentionTTL: defaultTerminalRetentionTTL,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
-	return &MemoryMandateStore{
-		maxEntries:     cfg.maxEntries,
-		maxUsedPeriods: cfg.maxUsedPeriods,
-		clock:          cfg.clock,
-		records:        make(map[MandateHandleID]*storeRecord),
+	s := &MemoryMandateStore{
+		maxEntries:           cfg.maxEntries,
+		maxUsedPeriods:       cfg.maxUsedPeriods,
+		clock:                cfg.clock,
+		terminalRetentionTTL: cfg.terminalRetentionTTL,
+		records:              make(map[MandateHandleID]*storeRecord),
 	}
+	if cfg.sweepInterval > 0 {
+		s.StartSweeper(context.Background(), cfg.sweepInterval)
+	}
+	return s
 }
 
 func (s *MemoryMandateStore) now() time.Time {
@@ -159,6 +200,9 @@ func (s *MemoryMandateStore) Register(ctx context.Context, entry StoredMandate) 
 		return "", fmt.Errorf("%w: duplicate handle id %q", ErrInvalidHandle, id)
 	}
 	if len(s.records) >= s.entryLimit() {
+		s.reclaimExpiredLocked(s.now())
+	}
+	if len(s.records) >= s.entryLimit() {
 		return "", fmt.Errorf("%w: store capacity reached", ErrInvalidHandle)
 	}
 
@@ -174,6 +218,13 @@ func (s *MemoryMandateStore) Register(ctx context.Context, entry StoredMandate) 
 	rec := &storeRecord{
 		data:        cp,
 		usedPeriods: make(map[string]struct{}),
+	}
+	if isTerminalStatus(rec.data.Status) {
+		if rec.data.Status == StatusExpired && !rec.data.ExpiresAt.IsZero() {
+			rec.terminalAt = rec.data.ExpiresAt
+		} else {
+			rec.terminalAt = rec.data.CreatedAt
+		}
 	}
 	s.records[id] = rec
 	if isActiveStatus(rec.data.Status) {
@@ -261,13 +312,17 @@ func (s *MemoryMandateStore) Revoke(ctx context.Context, id MandateHandleID) err
 		return ErrHandleNotFound
 	}
 	rec.data.Status = StatusRevoked
+	if rec.terminalAt.IsZero() {
+		rec.terminalAt = s.now()
+	}
 	s.unlinkActive(rec)
 	return nil
 }
 
 var (
-	_ MandateStore        = (*MemoryMandateStore)(nil)
-	_ SignLeaseUsageStore = (*MemoryMandateStore)(nil)
+	_ MandateStore            = (*MemoryMandateStore)(nil)
+	_ SignLeaseUsageStore     = (*MemoryMandateStore)(nil)
+	_ ReclaimableMandateStore = (*MemoryMandateStore)(nil)
 )
 
 // AcquireSignLease atomically reserves an exclusive signing lease on id, failing
@@ -453,6 +508,7 @@ func (s *MemoryMandateStore) RecordReceipt(ctx context.Context, id MandateHandle
 	}
 	if rec.data.OneShot {
 		rec.data.Status = StatusExhausted
+		rec.terminalAt = now
 		s.unlinkActive(rec)
 	} else {
 		rec.data.Status = StatusActive
@@ -492,8 +548,131 @@ func (s *MemoryMandateStore) ConfirmNotExecuted(ctx context.Context, id MandateH
 	return nil
 }
 
+// ReclaimExpired implements [ReclaimableMandateStore], transitioning due
+// [StatusActive] handles to [StatusExpired] and deleting terminal handles
+// ([StatusExpired], [StatusRevoked], [StatusExhausted]) whose retention TTL
+// has elapsed from records, while preserving active and [StatusInFlight]
+// handles.
+func (s *MemoryMandateStore) ReclaimExpired(ctx context.Context, now time.Time) (int, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reclaimExpiredLocked(now), nil
+}
+
+// StartSweeper starts a background goroutine that invokes [ReclaimExpired]
+// every interval until ctx is canceled or [Close] is called. Calling
+// StartSweeper with interval <= 0 or after Close is a no-op. Calling
+// StartSweeper while a sweeper is already running replaces the previous sweeper.
+func (s *MemoryMandateStore) StartSweeper(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		s.sweeperMu.Lock()
+		if s.closed {
+			s.sweeperMu.Unlock()
+			return
+		}
+		if s.sweeperCancel == nil {
+			sweepCtx, cancel := context.WithCancel(ctx)
+			done := make(chan struct{})
+			s.sweeperCancel = cancel
+			s.sweeperDone = done
+			s.sweeperMu.Unlock()
+
+			go func() {
+				defer close(done)
+				defer cancel()
+				ticker := time.NewTicker(interval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-sweepCtx.Done():
+						return
+					case <-ticker.C:
+						_, _ = s.ReclaimExpired(sweepCtx, s.now())
+					}
+				}
+			}()
+			return
+		}
+		prevCancel := s.sweeperCancel
+		prevDone := s.sweeperDone
+		s.sweeperCancel = nil
+		s.sweeperDone = nil
+		s.sweeperMu.Unlock()
+
+		prevCancel()
+		<-prevDone
+	}
+}
+
+// Close stops any active background sweeper goroutine and waits for it to exit.
+// Close is safe to call multiple times and on stores without an active sweeper.
+func (s *MemoryMandateStore) Close() error {
+	s.sweeperMu.Lock()
+	s.closed = true
+	cancel := s.sweeperCancel
+	done := s.sweeperDone
+	s.sweeperCancel = nil
+	s.sweeperDone = nil
+	s.sweeperMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+		<-done
+	}
+	return nil
+}
+
 func isActiveStatus(status HandleStatus) bool {
 	return status == StatusActive || status == StatusInFlight
+}
+
+func isTerminalStatus(status HandleStatus) bool {
+	return status == StatusExpired || status == StatusRevoked || status == StatusExhausted
+}
+
+func (s *MemoryMandateStore) reclaimExpiredLocked(now time.Time) int {
+	reclaimed := 0
+	for id, rec := range s.records {
+		affected := false
+		if rec.data.Status == StatusActive && !rec.data.ExpiresAt.IsZero() && !rec.data.ExpiresAt.After(now) {
+			s.expireRecordIfDue(rec, now)
+			affected = true
+		}
+		if isTerminalStatus(rec.data.Status) {
+			termAt := rec.terminalAt
+			if termAt.IsZero() {
+				if rec.data.Status == StatusExpired && !rec.data.ExpiresAt.IsZero() {
+					termAt = rec.data.ExpiresAt
+				} else {
+					termAt = rec.data.CreatedAt
+				}
+				rec.terminalAt = termAt
+			}
+			if !termAt.IsZero() && !termAt.Add(s.terminalRetentionTTL).After(now) {
+				s.unlinkActive(rec)
+				delete(s.records, id)
+				affected = true
+			}
+		}
+		if affected {
+			reclaimed++
+		}
+	}
+	return reclaimed
 }
 
 func (s *MemoryMandateStore) linkActive(rec *storeRecord) {
@@ -535,6 +714,9 @@ func (s *MemoryMandateStore) unlinkActive(rec *storeRecord) {
 func (s *MemoryMandateStore) expireRecordIfDue(rec *storeRecord, now time.Time) {
 	if rec.data.Status == StatusActive && !rec.data.ExpiresAt.IsZero() && !rec.data.ExpiresAt.After(now) {
 		rec.data.Status = StatusExpired
+		if rec.terminalAt.IsZero() {
+			rec.terminalAt = rec.data.ExpiresAt
+		}
 		s.unlinkActive(rec)
 	}
 }

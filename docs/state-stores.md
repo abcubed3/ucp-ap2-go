@@ -108,6 +108,10 @@ Remote multi-replica implementations of `ap2/agent.MandateStore` and `ap2/provid
 * **Signature:** `HasReferenceContext(ctx context.Context, closedPaymentReference string) (bool, error)`
 * **Purpose:** Replaces the context-free `HasReference(ref string) bool` lookup during `CredentialProvider.RecordPaymentReceipt` so remote backends can honor deadlines, cancellation, trace spans, and distinguish backend outages from missing references. `CredentialProvider` verifies the receipt JWS signature and payload **before** calling `HasReferenceContext` so forged receipts cannot trigger backend queries. Non-nil errors propagate directly; `(false, nil)` maps to `receipt.ErrUnknownReference`.
 
+### `agent.ReclaimableMandateStore` & `provider.ReclaimableTokenStore` (`ReclaimExpired`)
+* **Signature:** `ReclaimExpired(ctx context.Context, now time.Time) (int, error)`
+* **Purpose:** Lets callers, background sweepers, and `ap2/ap2check` contract tests deterministically expire due active handles (`agent`) or stale `TokenStatusReserved` reservations past `ExpiresAt + grace` (`provider`) and evict terminal records whose retention TTL has elapsed while preserving active/in-flight records and committed budget totals. Both built-in in-memory stores support `WithTerminalRetentionTTL`, `WithSweepInterval` / `StartSweeper` paired with `Close()` (and `WithReservationGrace` on `MemoryPaymentTokenStore`).
+
 ---
 
 ## AP2 role stores (`ap2/agent`, `ap2/provider`, `ap2/processor`)
@@ -116,8 +120,8 @@ The stdlib-only `ap2.abcubed3.dev` module defines three role storage SPIs with c
 
 | Store | Package | Key Scope | What it shares across replicas | Optional Extensions |
 | --- | --- | --- | --- | --- |
-| `MandateStore` | `ap2/agent` | `MandateHandleID` (tenant-scoped in multi-tenant deployments) | Open Mandate handles, lifecycle status, exclusive `SignLease`, cumulative `UsageStats`, and committed `PeriodKey` history. | `SignLeaseUsageStore` (`AcquireSignLeaseWithUsage`) |
-| `PaymentTokenStore` | `ap2/provider` | `TokenID`, `ClosedPaymentReference`, `BudgetKey` | Scoped payment token records, `reserved` + `committed` budget/occurrence ledgers, and recurrence timestamps. | `RecurrencePaymentTokenStore`, `CommitAtPaymentTokenStore`, `ContextReferenceStore` |
+| `MandateStore` | `ap2/agent` | `MandateHandleID` (tenant-scoped in multi-tenant deployments) | Open Mandate handles, lifecycle status, exclusive `SignLease`, cumulative `UsageStats`, and committed `PeriodKey` history. | `SignLeaseUsageStore`, `ReclaimableMandateStore` |
+| `PaymentTokenStore` | `ap2/provider` | `TokenID`, `ClosedPaymentReference`, `BudgetKey` | Scoped payment token records, `reserved` + `committed` budget/occurrence ledgers, and recurrence timestamps. | `RecurrencePaymentTokenStore`, `CommitAtPaymentTokenStore`, `ContextReferenceStore`, `ReclaimableTokenStore` |
 | `SettlementStore` | `ap2/processor` | `ClosedPaymentReference` | Atomic in-flight settlement locks and settled-reference replay protection across MPP replicas. | — |
 
 ### AP2 sentinel errors and receipt/telemetry mapping

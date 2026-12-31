@@ -81,15 +81,12 @@ func (c *profileCache) get(key string) (entry cacheEntry, fresh bool, found bool
 		c.mu.Unlock()
 	}
 
-	// Clone outside the mutex so concurrent lookups never block on deep copies.
-	snapshot.profile = cloneProfile(snapshot.profile)
 	return snapshot, isFresh, true
 }
 
+// put stores an immutable *Profile in the cache without cloning.
+// Callers must ensure profile is never mutated after calling put.
 func (c *profileCache) put(key string, profile *Profile, etag string, ttl time.Duration) {
-	// Clone outside the mutex to minimize lock hold time.
-	cloned := cloneProfile(profile)
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -97,7 +94,7 @@ func (c *profileCache) put(key string, profile *Profile, etag string, ttl time.D
 	if elem, ok := c.items[key]; ok {
 		ent, ok := elem.Value.(*cacheEntry)
 		if ok {
-			ent.profile = cloned
+			ent.profile = profile
 			ent.etag = etag
 			ent.expiresAt = expiresAt
 			c.lru.MoveToFront(elem)
@@ -117,7 +114,7 @@ func (c *profileCache) put(key string, profile *Profile, etag string, ttl time.D
 
 	ent := &cacheEntry{
 		key:       key,
-		profile:   cloned,
+		profile:   profile,
 		etag:      etag,
 		expiresAt: expiresAt,
 	}
@@ -145,7 +142,7 @@ func (c *profileCache) refresh(key, newETag string, ttl time.Duration) (*Profile
 	prof := ent.profile
 	c.mu.Unlock()
 
-	return cloneProfile(prof), true
+	return prof, true
 }
 
 func (c *profileCache) delete(key string) {

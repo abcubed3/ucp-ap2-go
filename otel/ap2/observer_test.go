@@ -13,10 +13,11 @@ import (
 	"time"
 
 	"ap2.abcubed3.dev/mandate"
+	ap2otel "ap2.abcubed3.dev/otel"
+	"ap2.abcubed3.dev/receipt"
 	ap2telemetry "ap2.abcubed3.dev/telemetry"
 	"ap2.abcubed3.dev/vdc"
 	"ap2.abcubed3.dev/verify"
-	ap2otel "ap2.abcubed3.dev/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
@@ -609,5 +610,73 @@ func TestAP2ObserverV02RoleSpansAndBoundedAttributes(t *testing.T) {
 	}
 	if v, _ := roleCounter.points[1].Attrs.Value("ap2.role"); v.AsString() != ap2telemetry.RoleDispute {
 		t.Fatalf("role metric point[1] ap2.role = %q, want %q", v.AsString(), ap2telemetry.RoleDispute)
+	}
+}
+
+func TestAP2ObserverProcessorDeclineRoleSpanAndMetrics(t *testing.T) {
+	t.Parallel()
+
+	tp := &spyTracerProvider{}
+	mp := newSpyMeterProvider()
+	fixedNow := time.Unix(1750000300, 0).UTC()
+
+	obs := ap2otel.NewObserver(
+		ap2otel.WithTracerProvider(tp),
+		ap2otel.WithMeterProvider(mp),
+		ap2otel.WithClock(func() time.Time { return fixedNow }),
+	)
+
+	_, endRole := ap2telemetry.StartRoleOp(t.Context(), obs, ap2telemetry.RoleProcessor, "verify_and_settle_payment")
+	endRole(ap2telemetry.RoleEvent{
+		Role:          ap2telemetry.RoleProcessor,
+		Operation:     "verify_and_settle_payment",
+		VCT:           mandate.VCTPaymentMandate,
+		ChainDepth:    1,
+		HashMode:      ap2telemetry.HashModeSDHash,
+		SDAlg:         vdc.HashAlgSHA256,
+		ReceiptStatus: receipt.StatusError,
+		Outcome:       ap2telemetry.OutcomeFailure,
+		ErrCode:       receipt.ErrCodeInvalidCredential,
+		Duration:      9 * time.Millisecond,
+	})
+
+	spans := tp.recorded()
+	if len(spans) != 1 {
+		t.Fatalf("recorded spans = %d, want 1", len(spans))
+	}
+	sp := spans[0]
+	if sp.Name != ap2otel.SpanRoleOperation {
+		t.Fatalf("span name = %q, want %q", sp.Name, ap2otel.SpanRoleOperation)
+	}
+	if sp.StatusCode != codes.Error {
+		t.Fatalf("span status = %v, want %v", sp.StatusCode, codes.Error)
+	}
+	if got := sp.Attributes["ap2.outcome"].AsString(); got != ap2telemetry.OutcomeFailure {
+		t.Fatalf("span ap2.outcome = %q, want %q", got, ap2telemetry.OutcomeFailure)
+	}
+	if got := sp.Attributes["ap2.receipt.status"].AsString(); got != receipt.StatusError {
+		t.Fatalf("span ap2.receipt.status = %q, want %q", got, receipt.StatusError)
+	}
+	if got := sp.Attributes["ap2.error_code"].AsString(); got != receipt.ErrCodeInvalidCredential {
+		t.Fatalf("span ap2.error_code = %q, want %q", got, receipt.ErrCodeInvalidCredential)
+	}
+
+	roleCounter := mp.counters[ap2otel.MetricRoleOperations]
+	if roleCounter == nil || len(roleCounter.points) != 1 {
+		t.Fatalf("role counter = %+v, want 1 point", roleCounter)
+	}
+	if v, ok := roleCounter.points[0].Attrs.Value("ap2.outcome"); !ok || v.AsString() != ap2telemetry.OutcomeFailure {
+		t.Fatalf("counter ap2.outcome = %v (ok=%v), want %q", v, ok, ap2telemetry.OutcomeFailure)
+	}
+	if v, ok := roleCounter.points[0].Attrs.Value("ap2.receipt.status"); !ok || v.AsString() != receipt.StatusError {
+		t.Fatalf("counter ap2.receipt.status = %v (ok=%v), want %q", v, ok, receipt.StatusError)
+	}
+
+	roleHist := mp.histograms[ap2otel.MetricRoleDuration]
+	if roleHist == nil || len(roleHist.points) != 1 {
+		t.Fatalf("role histogram = %+v, want 1 point", roleHist)
+	}
+	if v, ok := roleHist.points[0].Attrs.Value("ap2.outcome"); !ok || v.AsString() != ap2telemetry.OutcomeFailure {
+		t.Fatalf("histogram ap2.outcome = %v (ok=%v), want %q", v, ok, ap2telemetry.OutcomeFailure)
 	}
 }

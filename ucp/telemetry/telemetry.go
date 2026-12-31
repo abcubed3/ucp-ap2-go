@@ -104,6 +104,16 @@ type WireValidationWarningEvent struct {
 	Err         error
 }
 
+// TaskStoreWarningEvent records a non-fatal, non-unauthorized A2A
+// TaskStore.Put error suppressed under best-effort persistence mode.
+type TaskStoreWarningEvent struct {
+	Transport  string
+	Operation  string
+	TaskID     string
+	ResourceID string
+	Err        error
+}
+
 // MCPSessionEvent records an MCP session lifecycle or validation event.
 type MCPSessionEvent struct {
 	Event      string
@@ -423,6 +433,16 @@ func RecordWireValidationWarning(ctx context.Context, h Hook, ev WireValidationW
 		OnWireValidationWarning(context.Context, WireValidationWarningEvent)
 	}); ok {
 		wh.OnWireValidationWarning(ctx, ev)
+	}
+}
+
+// RecordTaskStoreWarning delivers ev when h implements OnTaskStoreWarning, or
+// acts as a no-op otherwise.
+func RecordTaskStoreWarning(ctx context.Context, h Hook, ev TaskStoreWarningEvent) {
+	if wh, ok := Safe(h).(interface {
+		OnTaskStoreWarning(context.Context, TaskStoreWarningEvent)
+	}); ok {
+		wh.OnTaskStoreWarning(ctx, ev)
 	}
 }
 

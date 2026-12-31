@@ -2125,3 +2125,490 @@ func TestMCPServerRejectsConflictingAgentHeadersAndLegacyMetaOption(t *testing.T
 		t.Fatalf("WithAcceptLegacyMeta(true) did not propagate legacy idempotency key: %+v", svc.lastCallMeta)
 	}
 }
+
+func TestClientInitializeLeaderCancelDoesNotPoisonWaiter(t *testing.T) {
+	t.Parallel()
+
+	prof := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
+			},
+		},
+	}
+	svc := &stubMCPMerchant{
+		items: []schema.CatalogItem{{ID: "sku_1", Title: "Beans", Price: schema.Money{Amount: 1500, Currency: "USD"}}},
+		carts: make(map[string]schema.Cart),
+		chks:  make(map[string]schema.Checkout),
+	}
+	inner := mcp.NewHandler(
+		svc,
+		mcp.WithRequireSession(false),
+		mcp.WithWrapperOptions(
+			transport.WithMerchantProfile(prof),
+			transport.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+				return prof, nil
+			}),
+		),
+	)
+
+	var initCount atomic.Int32
+	initStarted := make(chan struct{})
+	releaseInit := make(chan struct{})
+	var startOnce sync.Once
+
+	spyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var rpc mcp.RPCRequest
+		if json.Unmarshal(body, &rpc) == nil && rpc.Method == mcp.MethodInitialize {
+			initCount.Add(1)
+			startOnce.Do(func() { close(initStarted) })
+			select {
+			case <-releaseInit:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		r.Body = io.NopCloser(strings.NewReader(string(body)))
+		inner.ServeHTTP(w, r)
+	})
+	srv := httptest.NewTestServer(t, spyHandler)
+
+	client, err := mcp.NewClient(
+		"https://merchant.example/mcp",
+		mcp.WithHTTPClient(srv.Client()),
+		mcp.WithAgentProfileURL("https://agent.example/.well-known/ucp"),
+		mcp.WithNegotiatedVersion(schema.SpecVersion),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	leaderCtx, cancelLeader := context.WithCancel(t.Context())
+	defer cancelLeader()
+
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, callErr := client.ListTools(leaderCtx)
+		leaderErrCh <- callErr
+	}()
+
+	select {
+	case <-initStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for leader initialize handshake to start")
+	}
+
+	type waiterResult struct {
+		tools []mcp.ToolDefinition
+		err   error
+	}
+	waiterResCh := make(chan waiterResult, 1)
+	go func() {
+		tools, callErr := client.ListTools(t.Context())
+		waiterResCh <- waiterResult{tools: tools, err: callErr}
+	}()
+
+	cancelLeader()
+
+	select {
+	case leaderErr := <-leaderErrCh:
+		if !errors.Is(leaderErr, context.Canceled) {
+			t.Fatalf("leader ListTools err = %v, want context.Canceled", leaderErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled leader to return")
+	}
+
+	close(releaseInit)
+
+	select {
+	case res := <-waiterResCh:
+		if res.err != nil {
+			t.Fatalf("waiter ListTools err = %v, want nil", res.err)
+		}
+		if len(res.tools) == 0 {
+			t.Fatal("waiter ListTools returned no tools")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for coalesced waiter to succeed")
+	}
+
+	if got := initCount.Load(); got != 1 {
+		t.Fatalf("upstream initialize count = %d, want 1", got)
+	}
+}
+
+func TestClientInitializePreCanceledContextSkipsHandshake(t *testing.T) {
+	t.Parallel()
+
+	var reqCount atomic.Int32
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reqCount.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	client, err := mcp.NewClient(
+		"https://merchant.example/mcp",
+		mcp.WithHTTPClient(srv.Client()),
+		mcp.WithAgentProfileURL("https://agent.example/.well-known/ucp"),
+		mcp.WithNegotiatedVersion(schema.SpecVersion),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := client.ListTools(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ListTools(canceledCtx) err = %v, want context.Canceled", err)
+	}
+	if _, err := client.Initialize(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Initialize(canceledCtx) err = %v, want context.Canceled", err)
+	}
+	if got := reqCount.Load(); got != 0 {
+		t.Fatalf("upstream request count = %d, want 0", got)
+	}
+}
+
+func TestMCPStandaloneGETSSEDisarmsHeaderTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const reqTimeout = 50 * time.Millisecond
+
+		getConnected := make(chan struct{})
+		sendEvent := make(chan struct{})
+		eventSent := make(chan error, 1)
+		getDone := make(chan struct{})
+
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodGet:
+				defer close(getDone)
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				flusher, ok := w.(http.Flusher)
+				if !ok {
+					eventSent <- errors.New("response writer does not implement http.Flusher")
+					return
+				}
+				flusher.Flush()
+				close(getConnected)
+
+				select {
+				case <-sendEvent:
+					if err := r.Context().Err(); err != nil {
+						eventSent <- err
+						return
+					}
+					if _, err := io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n"); err != nil {
+						eventSent <- err
+						return
+					}
+					flusher.Flush()
+					eventSent <- nil
+				case <-r.Context().Done():
+					eventSent <- r.Context().Err()
+					return
+				}
+				<-r.Context().Done()
+			case http.MethodDelete:
+				w.WriteHeader(http.StatusNoContent)
+			case http.MethodPost:
+				var req mcp.RPCRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, "bad json", http.StatusBadRequest)
+					return
+				}
+				switch req.Method {
+				case mcp.MethodNotificationsInitialized:
+					w.WriteHeader(http.StatusAccepted)
+				case mcp.MethodInitialize:
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set(mcp.HeaderSessionID, "sess-standalone-sse")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"sse-test","version":"1.0"}}}`)
+				default:
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"tools":[]}}`)
+				}
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		}))
+
+		cli, err := mcp.NewClient(
+			"https://merchant.example/mcp",
+			mcp.WithHTTPClient(srv.Client()),
+			mcp.WithEnableStandaloneSSE(true),
+			mcp.WithRequestTimeout(reqTimeout),
+		)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		if _, err := cli.Initialize(t.Context()); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+
+		<-getConnected
+		// Wait well past RequestTimeout to verify the header timer was disarmed.
+		time.Sleep(3 * reqTimeout)
+		close(sendEvent)
+
+		if err := <-eventSent; err != nil {
+			t.Fatalf("standalone GET SSE failed past header timeout: %v", err)
+		}
+		if tools, err := cli.ListTools(t.Context()); err != nil || len(tools) != 0 {
+			t.Fatalf("ListTools after standalone SSE event = (%v, %v)", tools, err)
+		}
+		if err := cli.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		<-getDone
+	})
+}
+
+func TestMCPPostSSEIncrementalDeliveryAndLargeStream(t *testing.T) {
+	t.Run("IncrementalDeliveryBeforeEOFAndPastHeaderTimeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const reqTimeout = 50 * time.Millisecond
+
+			releaseStream := make(chan struct{})
+			streamClosed := make(chan struct{})
+
+			srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				var req mcp.RPCRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, "bad json", http.StatusBadRequest)
+					return
+				}
+				switch req.Method {
+				case mcp.MethodNotificationsInitialized:
+					w.WriteHeader(http.StatusAccepted)
+				case mcp.MethodInitialize:
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"sse-post","version":"1.0"}}}`)
+				case mcp.MethodToolsCall:
+					defer close(streamClosed)
+					w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+					w.WriteHeader(http.StatusOK)
+					flusher, ok := w.(http.Flusher)
+					if !ok {
+						http.Error(w, "flusher unsupported", http.StatusInternalServerError)
+						return
+					}
+					flusher.Flush()
+
+					// Sleep past RequestTimeout after headers are flushed.
+					time.Sleep(3 * reqTimeout)
+					_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"structuredContent\":{\"id\":\"chk_stream_1\",\"status\":\"completed\",\"currency\":\"USD\",\"line_items\":[],\"totals\":[]}}}\n\n")
+					flusher.Flush()
+
+					// Hold the HTTP response stream open until the client finishes decoding.
+					select {
+					case <-releaseStream:
+					case <-r.Context().Done():
+					}
+				default:
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{}}`)
+				}
+			}))
+
+			cli, err := mcp.NewClient(
+				"https://merchant.example/mcp",
+				mcp.WithHTTPClient(srv.Client()),
+				mcp.WithRequestTimeout(reqTimeout),
+			)
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+
+			chk, err := cli.GetCheckout(t.Context(), "chk_stream_1")
+			if err != nil {
+				close(releaseStream)
+				t.Fatalf("GetCheckout over streaming POST SSE: %v", err)
+			}
+			if chk.ID != "chk_stream_1" || chk.Status != "completed" {
+				close(releaseStream)
+				t.Fatalf("unexpected checkout: %+v", chk)
+			}
+
+			close(releaseStream)
+			_ = cli.Close()
+			<-streamClosed
+		})
+	})
+
+	t.Run("ExceedsDefaultMaxResponseBytes", func(t *testing.T) {
+		t.Parallel()
+
+		// Stream > 4 MiB total across bounded SSE frames, followed by the tool result.
+		paddingChunk := ": " + strings.Repeat("a", 32*1024) + "\n\n"
+		repeatCount := int(transport.DefaultMaxResponseBytes/int64(len(paddingChunk))) + 8
+
+		srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			var req mcp.RPCRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			switch req.Method {
+			case mcp.MethodNotificationsInitialized:
+				w.WriteHeader(http.StatusAccepted)
+			case mcp.MethodInitialize:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"sse-large","version":"1.0"}}}`)
+			case mcp.MethodToolsCall:
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				flusher, _ := w.(http.Flusher)
+				for range repeatCount {
+					if _, err := io.WriteString(w, paddingChunk); err != nil {
+						return
+					}
+					if flusher != nil {
+						flusher.Flush()
+					}
+				}
+				_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":"+string(req.ID)+",\"result\":{\"structuredContent\":{\"id\":\"chk_large_sse\",\"status\":\"completed\",\"currency\":\"USD\",\"line_items\":[],\"totals\":[]}}}\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":{}}`)
+			}
+		}))
+
+		cli, err := mcp.NewClient("https://merchant.example/mcp", mcp.WithHTTPClient(srv.Client()))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		defer func() { _ = cli.Close() }()
+
+		chk, err := cli.GetCheckout(t.Context(), "chk_large_sse")
+		if err != nil {
+			t.Fatalf("GetCheckout over >4 MiB POST SSE failed: %v", err)
+		}
+		if chk.ID != "chk_large_sse" {
+			t.Fatalf("chk.ID = %q, want chk_large_sse", chk.ID)
+		}
+	})
+}
+
+type timeoutEventSpy struct {
+	telemetry.NopHook
+	mu     sync.Mutex
+	events []telemetry.TransportEvent
+}
+
+func (s *timeoutEventSpy) OnTransportCall(_ context.Context, ev telemetry.TransportEvent) {
+	s.mu.Lock()
+	s.events = append(s.events, ev)
+	s.mu.Unlock()
+}
+
+func TestMCPNonSSEStillEnforcesHeaderAndBodyTimeout(t *testing.T) {
+	t.Run("HeaderTimeoutMapsToDeadlineExceeded", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const reqTimeout = 50 * time.Millisecond
+			srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-time.After(5 * reqTimeout):
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+				case <-r.Context().Done():
+				}
+			}))
+
+			spy := &timeoutEventSpy{}
+			cli, err := mcp.NewClient(
+				"https://merchant.example/mcp",
+				mcp.WithHTTPClient(srv.Client()),
+				mcp.WithRequestTimeout(reqTimeout),
+				mcp.WithTelemetryHook(spy),
+			)
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			if _, err = cli.Initialize(t.Context()); err == nil {
+				t.Fatal("expected Initialize header timeout error, got nil")
+			}
+			spy.mu.Lock()
+			defer spy.mu.Unlock()
+			if len(spy.events) == 0 {
+				t.Fatal("expected telemetry event for timed-out request")
+			}
+			rtErr := spy.events[0].Err
+			if !errors.Is(rtErr, context.DeadlineExceeded) {
+				t.Fatalf("round-trip header timeout err = %v, want context.DeadlineExceeded", rtErr)
+			}
+			if errors.Is(rtErr, context.Canceled) {
+				t.Fatalf("round-trip header timeout err should not wrap context.Canceled: %v", rtErr)
+			}
+		})
+	})
+
+	t.Run("BodyTimeoutMapsToDeadlineExceeded", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const reqTimeout = 50 * time.Millisecond
+			srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0",`)
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				select {
+				case <-time.After(5 * reqTimeout):
+				case <-r.Context().Done():
+					panic(http.ErrAbortHandler)
+				}
+			}))
+
+			spy := &timeoutEventSpy{}
+			cli, err := mcp.NewClient(
+				"https://merchant.example/mcp",
+				mcp.WithHTTPClient(srv.Client()),
+				mcp.WithRequestTimeout(reqTimeout),
+				mcp.WithTelemetryHook(spy),
+			)
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			if _, err = cli.Initialize(t.Context()); err == nil {
+				t.Fatal("expected Initialize body timeout error, got nil")
+			}
+			spy.mu.Lock()
+			defer spy.mu.Unlock()
+			if len(spy.events) == 0 {
+				t.Fatal("expected telemetry event for timed-out request")
+			}
+			rtErr := spy.events[0].Err
+			if !errors.Is(rtErr, context.DeadlineExceeded) {
+				t.Fatalf("round-trip body timeout err = %v, want context.DeadlineExceeded", rtErr)
+			}
+			if errors.Is(rtErr, context.Canceled) {
+				t.Fatalf("round-trip body timeout err should not wrap context.Canceled: %v", rtErr)
+			}
+		})
+	})
+}

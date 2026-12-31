@@ -652,6 +652,92 @@ func TestSevenNormativeErrorCodesSanitizedAndRejectionReceiptAgentRecovery(t *te
 	}
 }
 
+func TestErrorClassificationAndRejectionReceiptCodes(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name            string
+		err             error
+		wantStatus      int
+		wantReasonCode  string
+		wantReceiptCode string
+	}{
+		{"verify_invalid_mandate", verify.ErrInvalidMandate, http.StatusBadRequest, "invalid_mandate", receipt.ErrCodeInvalidMandate},
+		{"vdc_invalid_chain", vdc.ErrInvalidChain, http.StatusBadRequest, "invalid_mandate", receipt.ErrCodeInvalidMandate},
+		{"vdc_malformed_token", vdc.ErrMalformedToken, http.StatusBadRequest, "invalid_mandate", receipt.ErrCodeInvalidMandate},
+		{"vdc_missing_aud_nonce", vdc.ErrMissingAudienceOrNonce, http.StatusBadRequest, "invalid_mandate", receipt.ErrCodeInvalidMandate},
+		{"vdc_low_entropy", vdc.ErrLowEntropyCheckoutJWT, http.StatusBadRequest, "invalid_mandate", receipt.ErrCodeInvalidMandate},
+		{"verify_missing_kb", verify.ErrMissingKeyBinding, http.StatusUnauthorized, "missing_key_binding", receipt.ErrCodeInvalidCredential},
+		{"vdc_missing_kb", vdc.ErrMissingKeyBinding, http.StatusUnauthorized, "missing_key_binding", receipt.ErrCodeInvalidCredential},
+		{"verify_aud_mismatch", verify.ErrAudienceMismatch, http.StatusUnauthorized, "audience_mismatch", receipt.ErrCodeInvalidCredential},
+		{"vdc_aud_mismatch", vdc.ErrAudienceMismatch, http.StatusUnauthorized, "audience_mismatch", receipt.ErrCodeInvalidCredential},
+		{"verify_nonce_mismatch", verify.ErrNonceMismatch, http.StatusUnauthorized, "nonce_mismatch", receipt.ErrCodeInvalidCredential},
+		{"vdc_nonce_mismatch", vdc.ErrNonceMismatch, http.StatusUnauthorized, "nonce_mismatch", receipt.ErrCodeInvalidCredential},
+		{"verify_sig_invalid", verify.ErrSignatureInvalid, http.StatusUnauthorized, ap2bridge.CodeMandateInvalidSignature, receipt.ErrCodeInvalidCredential},
+		{"merchant_auth_low_entropy", errors.Join(ap2bridge.ErrMerchantAuthorizationInvalid, vdc.ErrLowEntropyCheckoutJWT), http.StatusUnauthorized, ap2bridge.CodeMerchantAuthorizationInvalid, receipt.ErrCodeInvalidCredential},
+	}
+
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	leafMandate, err := vdc.IssueSDJWT(userPriv, map[string]any{
+		"vct": "https://ap2-protocol.org/v0.2/checkout_mandate",
+		"jti": "jti_err_cls_1",
+	}, vdc.IssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueSDJWT(leaf): %v", err)
+	}
+
+	leafRef, err := receipt.MandateReference(leafMandate)
+	if err != nil {
+		t.Fatalf("MandateReference(leaf): %v", err)
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mapped := ap2bridge.MapVerificationError(tc.err)
+			if !errors.Is(mapped, tc.err) {
+				t.Fatalf("MapVerificationError(%v) broke errors.Is chain", tc.err)
+			}
+			var se *transport.StatusError
+			if !errors.As(mapped, &se) {
+				t.Fatalf("MapVerificationError(%v) did not return *transport.StatusError", tc.err)
+			}
+			if se.StatusCode != tc.wantStatus {
+				t.Fatalf("StatusCode = %d, want %d", se.StatusCode, tc.wantStatus)
+			}
+			if se.Code != tc.wantReasonCode {
+				t.Fatalf("Code = %q, want %q", se.Code, tc.wantReasonCode)
+			}
+
+			rcptJWS, issued, err := ap2bridge.IssueRejectionCheckoutReceipt(
+				merchPriv,
+				"merch-k1",
+				"https://merchant.example",
+				leafMandate,
+				tc.err,
+				now,
+			)
+			if err != nil || !issued {
+				t.Fatalf("IssueRejectionCheckoutReceipt(%v) = (%v, %v)", tc.err, issued, err)
+			}
+			parsed, err := receipt.VerifyCheckoutReceipt(&merchPriv.PublicKey, rcptJWS, leafRef)
+			if err != nil {
+				t.Fatalf("VerifyCheckoutReceipt: %v", err)
+			}
+			if parsed.Error != tc.wantReceiptCode {
+				t.Fatalf("receipt Error = %q, want %q", parsed.Error, tc.wantReceiptCode)
+			}
+		})
+	}
+}
+
 func structToMap(t *testing.T, v any) map[string]any {
 	t.Helper()
 	b, _ := json.Marshal(v)

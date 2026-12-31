@@ -261,12 +261,14 @@ func runCheck(ctx context.Context, root string, args []string) (int, error) {
 	case "fuzz":
 		fs := flag.NewFlagSet("check fuzz", flag.ContinueOnError)
 		fuzzTime := fs.String("fuzztime", "15s", "Duration or iteration budget passed to go test -fuzztime")
+		jobs := fs.Int("jobs", 1, "Number of fuzz targets to run concurrently")
 		listOnly := fs.Bool("list", false, "List discovered fuzz targets and exit")
 		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
 			return 2, err
 		}
 		return 0, check.RunFuzz(ctx, root, check.FuzzOptions{
 			FuzzTime: *fuzzTime,
+			Jobs:     *jobs,
 			ListOnly: *listOnly,
 		})
 	case "workflows":

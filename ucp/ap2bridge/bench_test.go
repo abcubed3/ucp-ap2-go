@@ -15,6 +15,7 @@ import (
 	"ap2.abcubed3.dev/vdc"
 	"ap2.abcubed3.dev/verify"
 	"ucp.abcubed3.dev/ap2bridge"
+	"ucp.abcubed3.dev/discovery"
 	"ucp.abcubed3.dev/schema"
 	"ucp.abcubed3.dev/transport"
 )
@@ -190,6 +191,7 @@ func BenchmarkVerifyCompletionRawPayload(b *testing.B) {
 		ExpectedAudience:              fx.merchantID,
 		ExpectedNonce:                 chk.ID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		VerifyOptions: verify.ChainVerifyOptions{
 			Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
 		},
@@ -309,6 +311,7 @@ func BenchmarkCompletionWithSimulatedRPCDelays(b *testing.B) {
 		ExpectedMerchantID:            fx.merchantID,
 		ExpectedAudience:              fx.merchantID,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		CheckoutSessionStore:          store,
 		RedemptionStore:               benchNopRedemptionStore{},
 		VerifyOptions: verify.ChainVerifyOptions{
@@ -380,4 +383,35 @@ func BenchmarkCompletionWithSimulatedRPCDelays(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkVerifyMerchantAuthorizationWithProfile(b *testing.B) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		b.Fatal(err)
+	}
+	jwk, err := vdc.JWKFromPublicKey(&priv.PublicKey)
+	if err != nil {
+		b.Fatal(err)
+	}
+	prof := &discovery.Profile{
+		Keys: []discovery.SigningKey{
+			{Kty: jwk.Kty, Crv: jwk.Crv, X: jwk.X, Y: jwk.Y, Kid: "merch-1", Use: "sig", Alg: "ES256"},
+		},
+	}
+	raw := buildBenchRawCheckout(10)
+	signed, _, err := ap2bridge.SignCheckoutRaw(priv, raw, ap2bridge.WithKeyID("merch-1"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	// Warm the JWK parse cache.
+	if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(nil, signed, ap2bridge.WithProfile(prof)); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ap2bridge.VerifyMerchantAuthorizationRaw(nil, signed, ap2bridge.WithProfile(prof)); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

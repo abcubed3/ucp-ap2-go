@@ -627,6 +627,7 @@ func TestA2AFullLifecycleWithAP2MandatesReceiptsAndSignatures(t *testing.T) {
 		ExpectedMerchantID:            "https://merchant.example",
 		CheckoutSessionStore:          sharedSessions,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return userVDCJWK, nil, nil
 		},

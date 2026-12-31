@@ -61,6 +61,7 @@ func TestUCPCheckA2AAndAP2Interop(t *testing.T) {
 		ucpcheck.WithRequireSignatures(true),
 		ucpcheck.WithAP2Config(ap2bridge.CheckoutMiddlewareConfig{
 			VerifyPaymentMandateInProcess: true,
+			AllowLegacyAP2PaymentMandate:  true,
 			ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 				return userJWK, nil, nil
 			},

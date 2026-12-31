@@ -57,12 +57,21 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Cache lint, vulncheck, and gorelease tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/bin/golangci-lint
+            ~/go/bin/govulncheck
+            ~/go/bin/gorelease
+          key: ${{ runner.os }}-ci-lint-tools-${{ hashFiles('go.work') }}-golangci-v2.16.0-govulncheck-v1.11.0-gorelease-b60be12c
+
       - name: Install pinned golangci-lint v2, govulncheck, and gorelease
         run: |
           set -euo pipefail
-          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
-          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
-          go install golang.org/x/exp/cmd/gorelease@v0.0.0-20261221221335-b60be12c2001
+          command -v golangci-lint >/dev/null 2>&1 || go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+          command -v govulncheck >/dev/null 2>&1 || go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          command -v gorelease >/dev/null 2>&1 || go install golang.org/x/exp/cmd/gorelease@v0.0.0-20261221221335-b60be12c2001
 
       - name: Install Stitch CLI and enable Loop
         run: |

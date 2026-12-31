@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"ap2.abcubed3.dev/jcs"
 	"ap2.abcubed3.dev/mandate"
@@ -80,9 +82,13 @@ func NewCredentialProvider(cfg CredentialProviderConfig) (*CredentialProvider, e
 	if err != nil {
 		return nil, err
 	}
+	clk := cfg.Clock
+	if clk == nil {
+		clk = func() time.Time { return time.Now().UTC() }
+	}
 	store := cfg.Store
 	if store == nil {
-		store = NewMemoryPaymentTokenStore()
+		store = NewMemoryPaymentTokenStoreWithOptions(WithClock(clk))
 	}
 	tokenFmt := cfg.DefaultTokenFormat
 	if tokenFmt == "" {
@@ -91,10 +97,6 @@ func NewCredentialProvider(cfg CredentialProviderConfig) (*CredentialProvider, e
 	ttl := cfg.TokenTTL
 	if ttl <= 0 {
 		ttl = 10 * time.Minute
-	}
-	clk := cfg.Clock
-	if clk == nil {
-		clk = func() time.Time { return time.Now().UTC() }
 	}
 	return &CredentialProvider{
 		issuer:   cfg.Issuer,
@@ -189,33 +191,21 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 		opts.ExpectedOpenCheckoutHash = req.ExpectedOpenCheckoutHash
 	}
 
-	verified, vErr := verify.VerifyPaymentMandateChain(ctx, req.PaymentMandateChain, opts)
+	session, vErr := verify.ParseAndVerifyPaymentChain(ctx, req.PaymentMandateChain, opts)
 	if vErr != nil {
-		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, mapVerificationErrorToReceiptCode(vErr), vErr.Error(), now)
+		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, "", mapVerificationErrorToReceiptCode(vErr), vErr.Error(), now)
 		return nil, rej, vErr
 	}
 
-	budgetKey := verified.OpenPaymentSDHash
-	if budgetKey == "" {
-		budgetKey = verified.ClosedPaymentReference
-	}
+	budgetKey := session.BudgetKey()
+	closedRef := session.ClosedPaymentReference()
 	pastSpend, uses, lastUsed, err := p.store.CommittedAndReservedSpend(ctx, budgetKey)
 	if err != nil {
-		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, receipt.ErrCodeInvalidCredential, err.Error(), now)
+		session.Abort(err)
+		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, closedRef, receipt.ErrCodeInvalidCredential, err.Error(), now)
 		return nil, rej, err
 	}
 
-	// Re-evaluate cumulative constraints against active reserved+committed ledger spend.
-	var budgetCur string
-	var budgetMax int64
-	var hasBudget bool
-	var maxOccurrences *int64
-	var recurrenceFrequency string
-	payCur := verified.ClosedMandate.PaymentAmount.Currency
-	reg := opts.Registry
-	if reg == nil {
-		reg = verify.DefaultConstraintRegistry()
-	}
 	usage := &verify.MandateUsageContext{
 		PastSpend:  pastSpend,
 		TotalUses:  uses,
@@ -224,11 +214,21 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 		Location:   opts.Location,
 		ClockSkew:  max(opts.ClockSkew, 0),
 	}
+	verified, evalErr := session.Finalize(verify.PaymentFinalizeOptions{
+		Usage: usage,
+	})
+	if evalErr != nil {
+		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, closedRef, mapVerificationErrorToReceiptCode(evalErr), evalErr.Error(), now)
+		return nil, rej, evalErr
+	}
+
+	var budgetCur string
+	var budgetMax int64
+	var hasBudget bool
+	var maxOccurrences *int64
+	var recurrenceFrequency string
+	payCur := verified.ClosedMandate.PaymentAmount.Currency
 	for _, opm := range verified.OpenMandates {
-		if evalErr := reg.EvaluatePayment(opm, verified.ClosedMandate, opts.ExpectedOpenCheckoutHash, usage); evalErr != nil {
-			rej := p.trySignRejectionReceipt(req.PaymentMandateChain, receipt.ErrCodeUnresolvedConstraint, evalErr.Error(), now)
-			return nil, rej, evalErr
-		}
 		for _, c := range opm.TypedConstraints {
 			switch tc := c.(type) {
 			case mandate.PaymentBudgetConstraint:
@@ -262,20 +262,20 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 		}
 	}
 	if !exp.After(now) {
-		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, receipt.ErrCodeInvalidMandate, verify.ErrExpired.Error(), now)
+		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, closedRef, receipt.ErrCodeInvalidMandate, verify.ErrExpired.Error(), now)
 		return nil, rej, verify.ErrExpired
 	}
 	if verified.ClosedMandate.ExecutionDate != "" {
 		execTime, parseErr := parseExecutionDate(verified.ClosedMandate.ExecutionDate)
 		if parseErr != nil {
 			execErr := fmt.Errorf("%w: invalid execution_date: %w", verify.ErrInvalidMandate, parseErr)
-			rej := p.trySignRejectionReceipt(req.PaymentMandateChain, receipt.ErrCodeInvalidMandate, execErr.Error(), now)
+			rej := p.trySignRejectionReceipt(req.PaymentMandateChain, closedRef, receipt.ErrCodeInvalidMandate, execErr.Error(), now)
 			return nil, rej, execErr
 		}
 		skew := max(opts.ClockSkew, 0)
 		if execTime.After(exp.Add(skew)) {
 			execErr := fmt.Errorf("%w: execution_date %s exceeds credential expires_at %s", verify.ErrNotYetValid, execTime.Format(time.RFC3339), exp.Format(time.RFC3339))
-			rej := p.trySignRejectionReceipt(req.PaymentMandateChain, mapVerificationErrorToReceiptCode(execErr), execErr.Error(), now)
+			rej := p.trySignRejectionReceipt(req.PaymentMandateChain, closedRef, mapVerificationErrorToReceiptCode(execErr), execErr.Error(), now)
 			return nil, rej, execErr
 		}
 	}
@@ -307,7 +307,7 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 		rec, rErr = p.store.Reserve(ctx, reserveReq, now)
 	}
 	if rErr != nil {
-		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, mapVerificationErrorToReceiptCode(rErr), rErr.Error(), now)
+		rej := p.trySignRejectionReceipt(req.PaymentMandateChain, closedRef, mapVerificationErrorToReceiptCode(rErr), rErr.Error(), now)
 		return nil, rej, rErr
 	}
 
@@ -321,7 +321,7 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 			if postErr != nil {
 				recErr = postErr
 			}
-			rej := p.trySignRejectionReceipt(req.PaymentMandateChain, receipt.ErrCodeUnresolvedConstraint, recErr.Error(), now)
+			rej := p.trySignRejectionReceipt(req.PaymentMandateChain, closedRef, receipt.ErrCodeUnresolvedConstraint, recErr.Error(), now)
 			return nil, rej, recErr
 		}
 	}
@@ -341,12 +341,7 @@ func (p *CredentialProvider) issuePaymentCredential(ctx context.Context, req Iss
 			IAT:                    now.Unix(),
 			EXP:                    exp.Unix(),
 		}
-		raw, err := json.Marshal(tokPayload)
-		if err != nil {
-			_, _ = p.store.Release(ctx, rec.ClosedPaymentReference, "marshal error")
-			return nil, "", err
-		}
-		canon, err := jcs.Canonicalize(raw)
+		canon, err := marshalCompositePaymentTokenCanonical(tokPayload)
 		if err != nil {
 			_, _ = p.store.Release(ctx, rec.ClosedPaymentReference, "canonicalize error")
 			return nil, "", err
@@ -473,7 +468,7 @@ func ParseCompositePaymentToken(cpPub crypto.PublicKey, token string, now time.T
 	if err != nil {
 		return nil, err
 	}
-	if _, err := jcs.Canonicalize(parsed.Payload); err != nil {
+	if err := jcs.Validate(parsed.Payload); err != nil {
 		return nil, fmt.Errorf("%w: invalid composite payment token JSON: %w", vdc.ErrSignatureInvalid, err)
 	}
 	var out CompositePaymentToken
@@ -492,18 +487,28 @@ func ParseCompositePaymentToken(cpPub crypto.PublicKey, token string, now time.T
 	return &out, nil
 }
 
-func (p *CredentialProvider) trySignRejectionReceipt(chainToken, code, desc string, now time.Time) string {
+func (p *CredentialProvider) trySignRejectionReceipt(chainToken, closedRef, code, desc string, now time.Time) string {
 	payID, err := randomID("rej_")
 	if err != nil {
 		payID = fmt.Sprintf("rej_%d", now.UnixNano())
 	}
-	rej, err := receipt.IssuePaymentRejectionReceipt(
+	if closedRef == "" {
+		closedRef, err = receipt.MandateReference(chainToken)
+		if err != nil {
+			return ""
+		}
+	}
+	rej, err := receipt.SignPaymentReceipt(
 		p.signer,
-		p.issuer,
-		payID,
-		code,
-		desc,
-		chainToken,
+		receipt.PaymentReceipt{
+			Status:           receipt.StatusError,
+			ISS:              p.issuer,
+			IAT:              now.Unix(),
+			Reference:        closedRef,
+			PaymentID:        payID,
+			Error:            code,
+			ErrorDescription: desc,
+		},
 		receipt.WithKeyID(p.keyID),
 		receipt.WithIssuedAt(now.Unix()),
 	)
@@ -511,6 +516,94 @@ func (p *CredentialProvider) trySignRejectionReceipt(chainToken, code, desc stri
 		return ""
 	}
 	return rej
+}
+
+// marshalCompositePaymentTokenCanonical serializes tok directly in RFC 8785
+// canonical key order without an intermediate json.Marshal + jcs.Canonicalize pass.
+func marshalCompositePaymentTokenCanonical(tok CompositePaymentToken) ([]byte, error) {
+	const maxExactInt = 9007199254740991 // 2^53 - 1
+	if tok.IAT < -maxExactInt || tok.IAT > maxExactInt || tok.EXP < -maxExactInt || tok.EXP > maxExactInt {
+		raw, err := json.Marshal(tok)
+		if err != nil {
+			return nil, err
+		}
+		return jcs.Canonicalize(raw)
+	}
+
+	est := 160 + len(tok.ClosedPaymentReference) + len(tok.ISS) + len(tok.PaymentMandateChain) + len(tok.TokenID) + len(tok.TransactionID)
+	buf := make([]byte, 0, est)
+	var err error
+
+	buf = append(buf, `{"closed_payment_reference":`...)
+	if buf, err = appendCanonicalJSONString(buf, tok.ClosedPaymentReference); err != nil {
+		return nil, err
+	}
+	buf = append(buf, `,"exp":`...)
+	buf = strconv.AppendInt(buf, tok.EXP, 10)
+	buf = append(buf, `,"iat":`...)
+	buf = strconv.AppendInt(buf, tok.IAT, 10)
+	if tok.ISS != "" {
+		buf = append(buf, `,"iss":`...)
+		if buf, err = appendCanonicalJSONString(buf, tok.ISS); err != nil {
+			return nil, err
+		}
+	}
+	buf = append(buf, `,"payment_mandate_chain":`...)
+	if buf, err = appendCanonicalJSONString(buf, tok.PaymentMandateChain); err != nil {
+		return nil, err
+	}
+	buf = append(buf, `,"token_id":`...)
+	if buf, err = appendCanonicalJSONString(buf, tok.TokenID); err != nil {
+		return nil, err
+	}
+	buf = append(buf, `,"transaction_id":`...)
+	if buf, err = appendCanonicalJSONString(buf, tok.TransactionID); err != nil {
+		return nil, err
+	}
+	buf = append(buf, '}')
+	return buf, nil
+}
+
+func appendCanonicalJSONString(dst []byte, s string) ([]byte, error) {
+	if !utf8.ValidString(s) {
+		return nil, fmt.Errorf("%w: invalid UTF-8", jcs.ErrInvalidJSON)
+	}
+	const hex = "0123456789abcdef"
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 0x20 && b != '"' && b != '\\' {
+			continue
+		}
+		if start < i {
+			dst = append(dst, s[start:i]...)
+		}
+		switch b {
+		case '"':
+			dst = append(dst, `\"`...)
+		case '\\':
+			dst = append(dst, `\\`...)
+		case '\b':
+			dst = append(dst, `\b`...)
+		case '\f':
+			dst = append(dst, `\f`...)
+		case '\n':
+			dst = append(dst, `\n`...)
+		case '\r':
+			dst = append(dst, `\r`...)
+		case '\t':
+			dst = append(dst, `\t`...)
+		default:
+			dst = append(dst, '\\', 'u', '0', '0', hex[b>>4], hex[b&0x0F])
+		}
+		start = i + 1
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	dst = append(dst, '"')
+	return dst, nil
 }
 
 func recurrenceFrequencyRank(freq string) int {

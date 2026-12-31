@@ -1,16 +1,20 @@
 package provider_test
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"ap2.abcubed3.dev/jcs"
 	"ap2.abcubed3.dev/mandate"
 	"ap2.abcubed3.dev/provider"
 	"ap2.abcubed3.dev/receipt"
@@ -567,5 +571,115 @@ func TestCredentialProviderExecutionDateEnforcement(t *testing.T) {
 	})
 	if err != nil || rej != "" || cred == nil {
 		t.Fatalf("ready credential issuance failed: err=%v rej=%q cred=%+v", err, rej, cred)
+	}
+}
+
+func TestCredentialProviderEvaluatesConstraintsOnceAndCanonicalizesCompositeToken(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	clk := func() time.Time { return now }
+
+	userPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	cpPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentJWK, _ := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+
+	const customType = "payment.eval_counter"
+	var evalCount atomic.Int32
+	reg := verify.DefaultConstraintRegistry()
+	reg.RegisterPaymentEvaluator(customType, func(_ mandate.Constraint, _ *mandate.PaymentMandate, _ string, _ *verify.MandateUsageContext) error {
+		evalCount.Add(1)
+		return nil
+	})
+
+	// Issuer includes HTML-significant characters (<, >, &) and non-ASCII UTF-8 to verify RFC 8785 canonicalization.
+	cpIssuer := `https://cp.example/issuer?a=1&b=<ok>"café"`
+	cp, err := provider.NewCredentialProvider(provider.CredentialProviderConfig{
+		Issuer: cpIssuer,
+		Signer: cpPriv,
+		KeyID:  "cp-once",
+		Clock:  clk,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+			Registry:                     reg,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewCredentialProvider: %v", err)
+	}
+
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "open_chk_once"}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 5000}).
+		AddConstraint(mandate.PaymentBudgetConstraint{Currency: "USD", Max: 5000}).
+		AddConstraint(mandate.RawConstraint{Type: customType, Raw: []byte(`{"type":"payment.eval_counter"}`)}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(24 * time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPayment Build: %v", err)
+	}
+	opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID("txn_once_1").
+		Payee(mandate.Merchant{ID: "merch_1", Name: "Store"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 1200}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_1", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build: %v", err)
+	}
+	chain, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: cpIssuer,
+		Nonce:    "n_once",
+		IssuedAt: now.Unix(),
+	}, pm)
+	if err != nil {
+		t.Fatalf("DelegateMandate: %v", err)
+	}
+
+	cred, rej, err := cp.IssuePaymentCredential(t.Context(), provider.IssueCredentialRequest{
+		PaymentMandateChain:      chain,
+		ExpectedOpenCheckoutHash: "open_chk_once",
+	})
+	if err != nil || rej != "" || cred == nil {
+		t.Fatalf("IssuePaymentCredential: err=%v rej=%q cred=%+v", err, rej, cred)
+	}
+	if got := evalCount.Load(); got != 1 {
+		t.Fatalf("expected payment constraint evaluated once per issuance, got %d", got)
+	}
+
+	// Verify the composite JWS payload bytes are exact RFC 8785 canonical JSON.
+	parsedJWS, err := vdc.VerifyJWS(&cpPriv.PublicKey, cred.Token, vdc.JWSVerifyOptions{
+		ExpectedTyp: provider.TypCompositePaymentToken,
+	})
+	if err != nil {
+		t.Fatalf("VerifyJWS: %v", err)
+	}
+	parsedTok, err := provider.ParseCompositePaymentToken(&cpPriv.PublicKey, cred.Token, now, nil)
+	if err != nil {
+		t.Fatalf("ParseCompositePaymentToken: %v", err)
+	}
+	if parsedTok.ISS != cpIssuer {
+		t.Fatalf("ISS = %q, want %q", parsedTok.ISS, cpIssuer)
+	}
+	rawJSON, err := json.Marshal(parsedTok)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	wantCanon, err := jcs.Canonicalize(rawJSON)
+	if err != nil {
+		t.Fatalf("jcs.Canonicalize: %v", err)
+	}
+	if !bytes.Equal(parsedJWS.Payload, wantCanon) {
+		t.Fatalf("composite token payload not byte-exact RFC 8785:\ngot:  %s\nwant: %s", parsedJWS.Payload, wantCanon)
 	}
 }
