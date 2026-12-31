@@ -12,7 +12,9 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -329,4 +331,183 @@ func TestMCPHotPathNoDoubleParseRegression(t *testing.T) {
 		}
 		return true
 	})
+}
+
+type chunkedReadCloser struct {
+	data      []byte
+	chunkSize int
+	closed    atomic.Bool
+}
+
+func (c *chunkedReadCloser) Read(p []byte) (int, error) {
+	if len(c.data) == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), len(c.data))
+	if c.chunkSize > 0 && n > c.chunkSize {
+		n = c.chunkSize
+	}
+	copy(p[:n], c.data[:n])
+	c.data = c.data[n:]
+	if len(c.data) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (c *chunkedReadCloser) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+type trailingEOFSSEMCPRT struct {
+	resultJSON []byte
+}
+
+func (rt *trailingEOFSSEMCPRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	var rawReq []byte
+	if req.Body != nil {
+		rawReq, _ = io.ReadAll(req.Body)
+		_ = req.Body.Close()
+	}
+	var rpcReq struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	_ = json.Unmarshal(rawReq, &rpcReq)
+
+	switch rpcReq.Method {
+	case MethodInitialize:
+		respBody := fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":%q,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"test","version":"0.1.0"}}}`,
+			string(rpcReq.ID), ProtocolVersion,
+		)
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{"Content-Type": []string{"application/json"}},
+			Body:          io.NopCloser(bytes.NewReader([]byte(respBody))),
+			ContentLength: int64(len(respBody)),
+			Request:       req,
+		}, nil
+	case MethodNotificationsInitialized:
+		return &http.Response{
+			StatusCode: http.StatusAccepted,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(nil)),
+			Request:    req,
+		}, nil
+	default:
+		rpcJSON := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, string(rpcReq.ID), string(rt.resultJSON))
+		// Intentionally omit the trailing blank line so extraction must flush on io.EOF.
+		body := []byte("event: message\r\ndata: " + rpcJSON)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream; charset=utf-8"}},
+			Body:       &chunkedReadCloser{data: body, chunkSize: 7},
+			Request:    req,
+		}, nil
+	}
+}
+
+func TestMCPPostSSETrailingEOFFlushSkipsMarshalFallback(t *testing.T) {
+	prevMarshal := onExtractMarshalFallback
+	t.Cleanup(func() { onExtractMarshalFallback = prevMarshal })
+
+	checkoutPayload := []byte(`{"id":"chk_eof_1","status":"completed","currency":"USD","line_items":[],"totals":[]}`)
+	rt := &trailingEOFSSEMCPRT{
+		resultJSON: makeToolResultJSON(t, checkoutPayload, true, false),
+	}
+	cli, err := NewClient(
+		"https://merchant.example/mcp",
+		WithAllowPrivateNetworks(true),
+		WithHTTPClient(&http.Client{Transport: rt}),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, err := cli.Initialize(t.Context()); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	onExtractMarshalFallback = func() {
+		t.Fatal("json.Marshal fallback must not run for POST SSE flushed at io.EOF")
+	}
+
+	chk, err := cli.GetCheckout(t.Context(), "chk_eof_1")
+	if err != nil {
+		t.Fatalf("GetCheckout: %v", err)
+	}
+	if chk.ID != "chk_eof_1" {
+		t.Fatalf("chk.ID = %q, want chk_eof_1", chk.ID)
+	}
+}
+
+func TestSSEStructuredContentParserBoundsFrameMemory(t *testing.T) {
+	const limit int64 = 128
+	var extracted [][]byte
+	p := newSSEStructuredContentParser(limit, func(raw []byte) {
+		extracted = append(extracted, raw)
+	})
+
+	// Oversized data frame (> limit) should be skipped without exceeding the frame cap.
+	oversized := "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"structuredContent\":{\"pad\":\"" + strings.Repeat("x", 256) + "\"}}}\n\n"
+	// Oversized comment line followed by a valid small data frame in the next event.
+	hugeComment := ": " + strings.Repeat("c", 512) + "\n"
+	valid := "data: {\"jsonrpc\":\"2.0\",\"id\":2,\r\ndata: \"result\":{\"structuredContent\":{\"ok\":true}}}\r\n"
+
+	stream := []byte(oversized + hugeComment + valid)
+	for i := 0; i < len(stream); i += 5 {
+		p.Write(stream[i:min(i+5, len(stream))])
+		if int64(len(p.dataBuf)) > limit {
+			t.Fatalf("dataBuf grew to %d > limit %d", len(p.dataBuf), limit)
+		}
+		if int64(len(p.lineBuf)) > limit+int64(len("data: "))+1 {
+			t.Fatalf("lineBuf grew to %d > maxLineBytes", len(p.lineBuf))
+		}
+	}
+	p.Flush()
+
+	if len(extracted) != 1 || string(extracted[0]) != `{"ok":true}` {
+		t.Fatalf("extracted = %q, want [{\"ok\":true}]", extracted)
+	}
+}
+
+type lateHeaderSSERT struct {
+	delay time.Duration
+	body  *chunkedReadCloser
+}
+
+func (rt *lateHeaderSSERT) RoundTrip(req *http.Request) (*http.Response, error) {
+	time.Sleep(rt.delay)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       rt.body,
+		Request:    req,
+	}, nil
+}
+
+func TestMCPRoundTripperClosesBodyWhenHeaderTimerFiresBeforeStop(t *testing.T) {
+	body := &chunkedReadCloser{data: []byte("data: {}\n\n")}
+	cfg := &transport.HTTPClientConfig{
+		AllowPrivateNetworks: true,
+		RequestTimeout:       20 * time.Millisecond,
+	}
+	cfg.Normalize()
+	rt := &ucpMCPRoundTripper{
+		cfg:  cfg,
+		base: &http.Client{Transport: &lateHeaderSSERT{delay: 60 * time.Millisecond, body: body}},
+	}
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://merchant.example/mcp", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := rt.RoundTrip(req)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RoundTrip err = %v (resp=%v), want context.DeadlineExceeded", err, resp)
+	}
+	if !body.closed.Load() {
+		t.Fatal("expected resp.Body to be closed when header timer fired before Stop")
+	}
 }

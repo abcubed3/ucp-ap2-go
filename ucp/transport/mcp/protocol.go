@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"strings"
 
@@ -595,10 +596,10 @@ func enrichToolInputSchema(raw json.RawMessage, includeAP2 bool) json.RawMessage
 var onExtractMarshalFallback func()
 
 func extractSDKToolPayload(res *sdkmcp.CallToolResult) []byte {
-	return extractSDKToolPayloadWithRaw(res, nil, "")
+	return extractSDKToolPayloadWithRaw(res, nil, "", nil)
 }
 
-func extractSDKToolPayloadWithRaw(res *sdkmcp.CallToolResult, rawHTTPBody []byte, contentType string) []byte {
+func extractSDKToolPayloadWithRaw(res *sdkmcp.CallToolResult, rawHTTPBody []byte, contentType string, rawStructuredContent []byte) []byte {
 	if res == nil {
 		return nil
 	}
@@ -620,6 +621,9 @@ func extractSDKToolPayloadWithRaw(res *sdkmcp.CallToolResult, rawHTTPBody []byte
 		}
 	}
 	if res.StructuredContent != nil {
+		if len(rawStructuredContent) > 0 {
+			return rawStructuredContent
+		}
 		if len(rawHTTPBody) > 0 {
 			if raw := extractStructuredContentFromHTTPBody(contentType, rawHTTPBody); len(raw) > 0 {
 				return raw
@@ -635,12 +639,19 @@ func extractSDKToolPayloadWithRaw(res *sdkmcp.CallToolResult, rawHTTPBody []byte
 	return nil
 }
 
-func extractStructuredContentFromHTTPBody(contentType string, body []byte) []byte {
-	mediaType := strings.ToLower(strings.TrimSpace(contentType))
-	if semi := strings.IndexByte(mediaType, ';'); semi >= 0 {
-		mediaType = strings.TrimSpace(mediaType[:semi])
+func isEventStreamContentType(contentType string) bool {
+	if contentType == "" {
+		return false
 	}
-	if mediaType == "text/event-stream" {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	return mediaType == "text/event-stream"
+}
+
+func extractStructuredContentFromHTTPBody(contentType string, body []byte) []byte {
+	if isEventStreamContentType(contentType) {
 		var dataLines []string
 		extract := func() []byte {
 			if len(dataLines) == 0 {
@@ -672,6 +683,135 @@ func extractStructuredContentFromHTTPBody(contentType string, body []byte) []byt
 	return extractStructuredContentFromJSON(body)
 }
 
+// sseStructuredContentParser incrementally parses text/event-stream bytes and
+// invokes onStructuredContent whenever a completed event frame carries a
+// non-null JSON-RPC result.structuredContent payload. Memory is bounded to
+// maxFrameBytes per event frame while total stream size remains unbounded.
+type sseStructuredContentParser struct {
+	maxFrameBytes       int64
+	onStructuredContent func([]byte)
+
+	lineBuf       []byte
+	lineOverflow  bool
+	dataBuf       []byte
+	hasDataLine   bool
+	frameOverflow bool
+}
+
+func newSSEStructuredContentParser(maxFrameBytes int64, onStructuredContent func([]byte)) *sseStructuredContentParser {
+	if maxFrameBytes <= 0 {
+		maxFrameBytes = transport.DefaultMaxResponseBytes
+	}
+	return &sseStructuredContentParser{
+		maxFrameBytes:       maxFrameBytes,
+		onStructuredContent: onStructuredContent,
+	}
+}
+
+func (p *sseStructuredContentParser) Write(chunk []byte) {
+	maxLineBytes := p.maxFrameBytes + int64(len("data: ")) + 1
+	for len(chunk) > 0 {
+		nl := bytes.IndexByte(chunk, '\n')
+		var seg []byte
+		if nl >= 0 {
+			seg = chunk[:nl]
+			chunk = chunk[nl+1:]
+		} else {
+			seg = chunk
+			chunk = nil
+		}
+
+		if !p.lineOverflow {
+			if int64(len(p.lineBuf))+int64(len(seg)) > maxLineBytes {
+				if lineCouldBeDataField(p.lineBuf, seg) {
+					p.frameOverflow = true
+					p.dataBuf = p.dataBuf[:0]
+				}
+				p.lineOverflow = true
+				p.lineBuf = p.lineBuf[:0]
+			} else {
+				p.lineBuf = append(p.lineBuf, seg...)
+			}
+		}
+
+		if nl >= 0 {
+			if p.lineOverflow {
+				p.lineOverflow = false
+				p.lineBuf = p.lineBuf[:0]
+			} else {
+				p.processLine(p.lineBuf)
+				p.lineBuf = p.lineBuf[:0]
+			}
+		}
+	}
+}
+
+func (p *sseStructuredContentParser) Flush() {
+	if !p.lineOverflow && len(p.lineBuf) > 0 {
+		p.processLine(p.lineBuf)
+	}
+	p.lineBuf = p.lineBuf[:0]
+	p.lineOverflow = false
+	p.dispatchEvent()
+}
+
+func (p *sseStructuredContentParser) processLine(line []byte) {
+	line = bytes.TrimSuffix(line, []byte("\r"))
+	if len(line) == 0 {
+		p.dispatchEvent()
+		return
+	}
+	rest, ok := bytes.CutPrefix(line, []byte("data:"))
+	if !ok {
+		return
+	}
+	if len(rest) > 0 && rest[0] == ' ' {
+		rest = rest[1:]
+	}
+	if p.frameOverflow {
+		return
+	}
+	needed := int64(len(p.dataBuf)) + int64(len(rest))
+	if p.hasDataLine {
+		needed++
+	}
+	if needed > p.maxFrameBytes {
+		p.frameOverflow = true
+		p.dataBuf = p.dataBuf[:0]
+		return
+	}
+	if p.hasDataLine {
+		p.dataBuf = append(p.dataBuf, '\n')
+	}
+	p.dataBuf = append(p.dataBuf, rest...)
+	p.hasDataLine = true
+}
+
+func (p *sseStructuredContentParser) dispatchEvent() {
+	if p.hasDataLine && !p.frameOverflow {
+		payload := bytes.TrimSpace(p.dataBuf)
+		if len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]")) {
+			if raw := extractStructuredContentFromJSON(payload); len(raw) > 0 && p.onStructuredContent != nil {
+				p.onStructuredContent(bytes.Clone(raw))
+			}
+		}
+	}
+	p.dataBuf = p.dataBuf[:0]
+	p.hasDataLine = false
+	p.frameOverflow = false
+}
+
+func lineCouldBeDataField(prefix, next []byte) bool {
+	const dataPrefix = "data:"
+	if len(prefix) >= len(dataPrefix) {
+		return bytes.HasPrefix(prefix, []byte(dataPrefix))
+	}
+	var head [len(dataPrefix)]byte
+	n := copy(head[:], prefix)
+	n += copy(head[n:], next)
+	return n >= len(dataPrefix) && string(head[:len(dataPrefix)]) == dataPrefix
+}
+
 func extractStructuredContentFromJSON(body []byte) []byte {
 	var rpcResp struct {
 		Result struct {
@@ -689,11 +829,7 @@ func extractStructuredContentFromJSON(body []byte) []byte {
 }
 
 func classifyMCPDeclineResponseWithOptions(contentType string, body []byte, opts discovery.URLValidationOptions) (bool, string) {
-	mediaType := strings.ToLower(strings.TrimSpace(contentType))
-	if semi := strings.IndexByte(mediaType, ';'); semi >= 0 {
-		mediaType = strings.TrimSpace(mediaType[:semi])
-	}
-	if mediaType == "text/event-stream" {
+	if isEventStreamContentType(contentType) {
 		var dataLines []string
 		check := func() (bool, string) {
 			if len(dataLines) == 0 {

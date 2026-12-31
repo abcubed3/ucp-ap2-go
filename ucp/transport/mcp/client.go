@@ -13,7 +13,6 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -708,6 +707,7 @@ type transportSpanState struct {
 	err                error
 	rawBody            []byte
 	contentType        string
+	structuredContent  []byte
 }
 
 func (s *transportSpanState) record(status int, decl bool, declCode string, identityLinked bool, authOutcome string, err error) {
@@ -743,6 +743,19 @@ func (s *transportSpanState) rawResponse() (string, []byte) {
 	ct, body := s.contentType, s.rawBody
 	s.mu.Unlock()
 	return ct, body
+}
+
+func (s *transportSpanState) recordStructuredContent(raw []byte) {
+	s.mu.Lock()
+	s.structuredContent = raw
+	s.mu.Unlock()
+}
+
+func (s *transportSpanState) rawStructuredContent() []byte {
+	s.mu.Lock()
+	raw := s.structuredContent
+	s.mu.Unlock()
+	return raw
 }
 
 func callToolDecode[T any](
@@ -841,7 +854,7 @@ func callToolDecode[T any](
 	}
 
 	contentType, rawBody := spanState.rawResponse()
-	payload := extractSDKToolPayloadWithRaw(callRes, rawBody, contentType)
+	payload := extractSDKToolPayloadWithRaw(callRes, rawBody, contentType, spanState.rawStructuredContent())
 	if callRes.IsError {
 		if rec, ok, recErr := transport.TryDecodeRecoverableErrorWithOptions(payload, c.urlOpts()); ok {
 			if recErr != nil {
@@ -1041,9 +1054,34 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 		}
 
 		reqCtx := spanCtx
-		var cancel context.CancelFunc
+		var (
+			cancelCause context.CancelCauseFunc
+			headerTimer *time.Timer
+			timedOut    atomic.Bool
+		)
 		if _, hasDeadline := spanCtx.Deadline(); !hasDeadline && rt.cfg.RequestTimeout > 0 {
-			reqCtx, cancel = context.WithTimeout(spanCtx, rt.cfg.RequestTimeout)
+			reqCtx, cancelCause = context.WithCancelCause(spanCtx)
+			headerTimer = time.AfterFunc(rt.cfg.RequestTimeout, func() {
+				timedOut.Store(true)
+				cancelCause(context.DeadlineExceeded)
+			})
+		}
+		cleanupAttempt := func() {
+			if headerTimer != nil {
+				headerTimer.Stop()
+			}
+			if cancelCause != nil {
+				cancelCause(nil)
+			}
+		}
+		mapTimeoutErr := func(err error) error {
+			if err == nil || !timedOut.Load() || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			if spanCtx.Err() == nil {
+				return context.DeadlineExceeded
+			}
+			return err
 		}
 
 		attemptReq := origReq.Clone(reqCtx)
@@ -1067,9 +1105,7 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 		if rt.cfg.AgentProfileURL != "" && attemptReq.Header.Get("UCP-Agent") == "" {
 			hdr, err := signing.FormatUCPAgentWithOptions(rt.cfg.AgentProfileURL, rt.cfg.NegotiatedVersion, rt.cfg.AllowInsecureLoopback)
 			if err != nil {
-				if cancel != nil {
-					cancel()
-				}
+				cleanupAttempt()
 				ev.Err = err
 				return nil, err
 			}
@@ -1081,9 +1117,8 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 				var tokErr error
 				tok, tokErr = rt.cfg.TokenSource.AccessToken(reqCtx)
 				if tokErr != nil {
-					if cancel != nil {
-						cancel()
-					}
+					cleanupAttempt()
+					tokErr = mapTimeoutErr(tokErr)
 					safeErr := fmt.Errorf("%w: obtaining access token: %s", transport.ErrUnauthorized, transport.SanitizeMessage(tokErr.Error()))
 					ev.AuthOutcome = telemetry.AuthOutcomeInvalidToken
 					ev.Err = safeErr
@@ -1109,9 +1144,7 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 				Signer:     rt.cfg.SigningSigner,
 				Clock:      rt.cfg.Clock,
 			}); err != nil {
-				if cancel != nil {
-					cancel()
-				}
+				cleanupAttempt()
 				ev.Err = err
 				return nil, err
 			}
@@ -1119,21 +1152,36 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 
 		resp, err := rt.base.Do(attemptReq) // #nosec G107,G704 -- URL validated by discovery and dialer guarded by SSRFDialControl
 		if err != nil {
-			if cancel != nil {
-				cancel()
-			}
+			cleanupAttempt()
+			err = mapTimeoutErr(err)
 			ev.Err = err
 			return nil, err
 		}
 
 		transport.RecordResponseMeta(ctx, resp.StatusCode, resp.Header)
 
-		if attemptReq.Method == http.MethodGet && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			ev.StatusCode = resp.StatusCode
-			if cancel != nil {
-				origRespBody := resp.Body
-				resp.Body = &cancelOnCloseReadCloser{ReadCloser: origRespBody, cancel: cancel}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && isEventStreamContentType(resp.Header.Get("Content-Type")) {
+			if headerTimer != nil && !headerTimer.Stop() {
+				_ = resp.Body.Close()
+				if cancelCause != nil {
+					cancelCause(nil)
+				}
+				ev.StatusCode = resp.StatusCode
+				ev.Err = context.DeadlineExceeded
+				return nil, context.DeadlineExceeded
 			}
+			ev.StatusCode = resp.StatusCode
+			var cancel context.CancelFunc
+			if cancelCause != nil {
+				cancel = func() { cancelCause(nil) }
+			}
+			if attemptReq.Method == http.MethodGet || !hasOuterSpan || spanState == nil {
+				if cancel != nil {
+					resp.Body = &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancel}
+				}
+				return resp, nil
+			}
+			resp.Body = newSSEStructuredContentTapReadCloser(resp.Body, rt.cfg.MaxResponseBytes, spanState.recordStructuredContent, cancel)
 			return resp, nil
 		}
 
@@ -1142,10 +1190,9 @@ func (rt *ucpMCPRoundTripper) RoundTrip(origReq *http.Request) (*http.Response, 
 			_, _ = io.CopyN(io.Discard, resp.Body, 4096)
 		}
 		_ = resp.Body.Close()
-		if cancel != nil {
-			cancel()
-		}
+		cleanupAttempt()
 		if readErr != nil {
+			readErr = mapTimeoutErr(readErr)
 			ev.StatusCode = resp.StatusCode
 			ev.Err = readErr
 			return nil, fmt.Errorf("mcp: reading response: %w", readErr)
@@ -1226,14 +1273,58 @@ func peekRPCMethod(body []byte, fallback string) string {
 
 type cancelOnCloseReadCloser struct {
 	io.ReadCloser
-	cancel context.CancelFunc
+	cancelOnce sync.Once
+	cancel     context.CancelFunc
 }
 
 func (c *cancelOnCloseReadCloser) Close() error {
 	err := c.ReadCloser.Close()
-	if c.cancel != nil {
-		c.cancel()
+	c.cancelOnce.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
+	})
+	return err
+}
+
+type sseStructuredContentTapReadCloser struct {
+	io.ReadCloser
+	parser     *sseStructuredContentParser
+	cancelOnce sync.Once
+	cancel     context.CancelFunc
+}
+
+func newSSEStructuredContentTapReadCloser(
+	body io.ReadCloser,
+	maxFrameBytes int64,
+	onStructuredContent func([]byte),
+	cancel context.CancelFunc,
+) *sseStructuredContentTapReadCloser {
+	return &sseStructuredContentTapReadCloser{
+		ReadCloser: body,
+		parser:     newSSEStructuredContentParser(maxFrameBytes, onStructuredContent),
+		cancel:     cancel,
 	}
+}
+
+func (s *sseStructuredContentTapReadCloser) Read(p []byte) (int, error) {
+	n, err := s.ReadCloser.Read(p)
+	if n > 0 {
+		s.parser.Write(p[:n])
+	}
+	if errors.Is(err, io.EOF) {
+		s.parser.Flush()
+	}
+	return n, err
+}
+
+func (s *sseStructuredContentTapReadCloser) Close() error {
+	err := s.ReadCloser.Close()
+	s.cancelOnce.Do(func() {
+		if s.cancel != nil {
+			s.cancel()
+		}
+	})
 	return err
 }
 
