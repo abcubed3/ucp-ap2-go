@@ -4929,3 +4929,683 @@ type benchNopRedemptionLease struct{}
 
 func (benchNopRedemptionLease) Commit(_ context.Context) error  { return nil }
 func (benchNopRedemptionLease) Release(_ context.Context) error { return nil }
+
+type hookedSessionStore struct {
+	inner       transport.CheckoutSessionStore
+	getCalls    atomic.Int32
+	deleteCalls atomic.Int32
+	deleteDone  atomic.Bool
+	onGet       func(ctx context.Context, key transport.SessionKey) error
+	onDelete    func(ctx context.Context, key transport.SessionKey) error
+}
+
+func (s *hookedSessionStore) Get(ctx context.Context, key transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+	s.getCalls.Add(1)
+	if s.onGet != nil {
+		if err := s.onGet(ctx, key); err != nil {
+			return transport.CheckoutSessionRecord{}, false, err
+		}
+	}
+	if s.inner == nil {
+		return transport.CheckoutSessionRecord{}, false, nil
+	}
+	return s.inner.Get(ctx, key)
+}
+
+func (s *hookedSessionStore) UpsertAndLock(ctx context.Context, key transport.SessionKey, rec transport.CheckoutSessionRecord) error {
+	if s.inner == nil {
+		return nil
+	}
+	return s.inner.UpsertAndLock(ctx, key, rec)
+}
+
+func (s *hookedSessionStore) Delete(ctx context.Context, key transport.SessionKey) error {
+	s.deleteCalls.Add(1)
+	var err error
+	if s.onDelete != nil {
+		err = s.onDelete(ctx, key)
+	}
+	if s.inner != nil {
+		if delErr := s.inner.Delete(ctx, key); delErr != nil && err == nil {
+			err = delErr
+		}
+	}
+	s.deleteDone.Store(true)
+	return err
+}
+
+type funcCheckoutService struct {
+	getFn      func(ctx context.Context, id string) (*schema.Checkout, error)
+	completeFn func(ctx context.Context, id string, req *schema.CompleteCheckoutRequest) (*schema.Checkout, error)
+}
+
+func (s *funcCheckoutService) CreateCheckout(_ context.Context, _ *schema.CreateCheckoutRequest) (*schema.Checkout, error) {
+	return nil, errors.New("unexpected CreateCheckout")
+}
+
+func (s *funcCheckoutService) GetCheckout(ctx context.Context, id string) (*schema.Checkout, error) {
+	if s.getFn != nil {
+		return s.getFn(ctx, id)
+	}
+	return nil, errors.New("unexpected GetCheckout")
+}
+
+func (s *funcCheckoutService) UpdateCheckout(_ context.Context, _ string, _ *schema.UpdateCheckoutRequest) (*schema.Checkout, error) {
+	return nil, errors.New("unexpected UpdateCheckout")
+}
+
+func (s *funcCheckoutService) CompleteCheckout(ctx context.Context, id string, req *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+	if s.completeFn != nil {
+		return s.completeFn(ctx, id, req)
+	}
+	return nil, errors.New("unexpected CompleteCheckout")
+}
+
+func (s *funcCheckoutService) CancelCheckout(_ context.Context, _ string) (*schema.Checkout, error) {
+	return nil, errors.New("unexpected CancelCheckout")
+}
+
+type funcEnvelopeHandler struct {
+	fn func(ctx context.Context, env *transport.OperationEnvelope) (*transport.RawCallResult, error)
+}
+
+func (h *funcEnvelopeHandler) HandleEnvelope(ctx context.Context, env *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+	return h.fn(ctx, env)
+}
+
+func seedSessionRecordFromCheckout(t testing.TB, store transport.CheckoutSessionStore, merchantID string, chk *schema.Checkout, session *negotiate.NegotiatedSession, completeInProgress bool) {
+	t.Helper()
+	digest, err := ap2bridge.CheckoutDigest(chk.WireJSON())
+	if err != nil {
+		t.Fatalf("CheckoutDigest: %v", err)
+	}
+	status := chk.Status
+	if completeInProgress {
+		status = "complete_in_progress"
+	}
+	rec := transport.CheckoutSessionRecord{
+		Session:            session,
+		AP2Locked:          true,
+		Status:             status,
+		CompleteInProgress: completeInProgress,
+		CheckoutHash:       digest,
+		TotalAmount:        chk.Totals[0].Amount,
+		AuthorizedAmount:   chk.Totals[0].Amount,
+		Currency:           chk.Currency,
+		LineItemSKUs:       []string{"SKU-1"},
+		ExpiresAt:          time.Now().Add(time.Hour),
+	}
+	if err := store.UpsertAndLock(t.Context(), transport.SessionKey{
+		MerchantID: merchantID,
+		CheckoutID: chk.ID,
+	}, rec); err != nil {
+		t.Fatalf("UpsertAndLock: %v", err)
+	}
+}
+
+func TestCompletionConcurrency_SingleLookupAndParallelRPCs(t *testing.T) {
+	fx := newAutonomousBridgeFixture(t, 50000)
+
+	makeCompletedCheckout := func(id string, amount int64, status string) *schema.Checkout {
+		return &schema.Checkout{
+			UCP:      &schema.UCPMeta{Version: schema.SpecVersion, SessionID: "sess_" + id},
+			ID:       id,
+			Status:   status,
+			Currency: "USD",
+			LineItems: []schema.LineItem{{
+				ID:       "li_1",
+				Item:     schema.ItemRef{ID: "SKU-1", Title: "Espresso", Price: amount},
+				Quantity: 1,
+				Totals:   []schema.Total{{Type: "total", Amount: amount}},
+			}},
+			Totals: []schema.Total{{Type: "total", Amount: amount}},
+		}
+	}
+
+	t.Run("WrapCheckoutService_DirectComplete", func(t *testing.T) {
+		chk, req := fx.buildClosedCompletion(t, "chk_par_svc", "jti_cc_par_svc", "jti_cp_par_svc", 4200)
+		mem := transport.NewMemoryCheckoutSessionStore(0, 0, nil)
+		seedSessionRecordFromCheckout(t, mem, fx.merchantID, chk, fx.session, false)
+
+		getEntered := make(chan struct{})
+		anchorEntered := make(chan struct{})
+		deleteEntered := make(chan struct{})
+		receiptEntered := make(chan struct{})
+
+		store := &hookedSessionStore{
+			inner: mem,
+			onGet: func(_ context.Context, _ transport.SessionKey) error {
+				close(getEntered)
+				select {
+				case <-anchorEntered:
+					return nil
+				case <-time.After(2 * time.Second):
+					return errors.New("timed out waiting for ResolveTrustAnchors to overlap with lookupSession")
+				}
+			},
+			onDelete: func(_ context.Context, _ transport.SessionKey) error {
+				close(deleteEntered)
+				select {
+				case <-receiptEntered:
+					return nil
+				case <-time.After(2 * time.Second):
+					return errors.New("timed out waiting for IssueReceipts to overlap with deleteSession")
+				}
+			},
+		}
+
+		svc := &funcCheckoutService{
+			completeFn: func(_ context.Context, id string, _ *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+				return makeCompletedCheckout(id, 4200, "completed"), nil
+			},
+		}
+
+		wrapped, err := ap2bridge.WrapCheckoutService(svc, ap2bridge.CheckoutMiddlewareConfig{
+			MerchantSigner:                fx.merchantPriv,
+			MerchantKeyID:                 "merch-1",
+			ExpectedMerchantID:            fx.merchantID,
+			ExpectedAudience:              fx.merchantID,
+			VerifyPaymentMandateInProcess: true,
+			CheckoutSessionStore:          store,
+			RedemptionStore:               ap2bridge.NewRedemptionGuard(),
+			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return fx.now.Add(time.Minute) }},
+			ResolveTrustAnchors: func(_ context.Context, _ transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+				close(anchorEntered)
+				select {
+				case <-getEntered:
+					return fx.userJWK, fx.agentJWK, nil
+				case <-time.After(2 * time.Second):
+					return nil, nil, errors.New("timed out waiting for lookupSession to overlap with ResolveTrustAnchors")
+				}
+			},
+			IssueReceipts: func(_ context.Context, _ []byte, _ *ap2bridge.VerifiedSummary) (string, string, error) {
+				close(receiptEntered)
+				select {
+				case <-deleteEntered:
+					return "", "", nil
+				case <-time.After(2 * time.Second):
+					return "", "", errors.New("timed out waiting for deleteSession to overlap with IssueReceipts")
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("WrapCheckoutService: %v", err)
+		}
+
+		ctx := transport.ContextWithCall(t.Context(), &transport.CallContext{
+			Operation:  transport.OpCompleteCheckout,
+			ResourceID: chk.ID,
+			Session:    fx.session,
+		})
+		out, err := wrapped.CompleteCheckout(ctx, chk.ID, req)
+		if err != nil {
+			t.Fatalf("CompleteCheckout: %v", err)
+		}
+		if out == nil || out.Status != "completed" {
+			t.Fatalf("unexpected checkout result: %+v", out)
+		}
+		if got := store.getCalls.Load(); got != 1 {
+			t.Fatalf("CheckoutSessionStore.Get calls = %d, want 1", got)
+		}
+		if got := store.deleteCalls.Load(); got != 1 {
+			t.Fatalf("CheckoutSessionStore.Delete calls = %d, want 1", got)
+		}
+		if !store.deleteDone.Load() {
+			t.Fatal("expected deleteSession to complete before CompleteCheckout returned")
+		}
+	})
+
+	t.Run("WrapEnvelopeHandler_DirectComplete_SingleLookup", func(t *testing.T) {
+		chk, req := fx.buildClosedCompletion(t, "chk_par_env", "jti_cc_par_env", "jti_cp_par_env", 4300)
+		reqBytes, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("Marshal req: %v", err)
+		}
+		completedBytes, err := json.Marshal(makeCompletedCheckout(chk.ID, 4300, "completed"))
+		if err != nil {
+			t.Fatalf("Marshal completed: %v", err)
+		}
+
+		mem := transport.NewMemoryCheckoutSessionStore(0, 0, nil)
+		seedSessionRecordFromCheckout(t, mem, fx.merchantID, chk, fx.session, false)
+
+		getEntered := make(chan struct{})
+		anchorEntered := make(chan struct{})
+		deleteEntered := make(chan struct{})
+		receiptEntered := make(chan struct{})
+
+		store := &hookedSessionStore{
+			inner: mem,
+			onGet: func(_ context.Context, _ transport.SessionKey) error {
+				close(getEntered)
+				select {
+				case <-anchorEntered:
+					return nil
+				case <-time.After(2 * time.Second):
+					return errors.New("timed out waiting for ResolveTrustAnchors to overlap with lookupSession")
+				}
+			},
+			onDelete: func(_ context.Context, _ transport.SessionKey) error {
+				close(deleteEntered)
+				select {
+				case <-receiptEntered:
+					return nil
+				case <-time.After(2 * time.Second):
+					return errors.New("timed out waiting for IssueReceipts to overlap with deleteSession")
+				}
+			},
+		}
+
+		next := &funcEnvelopeHandler{
+			fn: func(_ context.Context, _ *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+				return &transport.RawCallResult{StatusCode: http.StatusOK, RawBody: completedBytes}, nil
+			},
+		}
+		wrapped, err := ap2bridge.WrapEnvelopeHandler(next, ap2bridge.CheckoutMiddlewareConfig{
+			MerchantSigner:                fx.merchantPriv,
+			MerchantKeyID:                 "merch-1",
+			ExpectedMerchantID:            fx.merchantID,
+			ExpectedAudience:              fx.merchantID,
+			VerifyPaymentMandateInProcess: true,
+			CheckoutSessionStore:          store,
+			RedemptionStore:               ap2bridge.NewRedemptionGuard(),
+			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return fx.now.Add(time.Minute) }},
+			ResolveTrustAnchors: func(_ context.Context, _ transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+				close(anchorEntered)
+				select {
+				case <-getEntered:
+					return fx.userJWK, fx.agentJWK, nil
+				case <-time.After(2 * time.Second):
+					return nil, nil, errors.New("timed out waiting for lookupSession to overlap with ResolveTrustAnchors")
+				}
+			},
+			IssueReceipts: func(_ context.Context, _ []byte, _ *ap2bridge.VerifiedSummary) (string, string, error) {
+				close(receiptEntered)
+				select {
+				case <-deleteEntered:
+					return "", "", nil
+				case <-time.After(2 * time.Second):
+					return "", "", errors.New("timed out waiting for deleteSession to overlap with IssueReceipts")
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("WrapEnvelopeHandler: %v", err)
+		}
+
+		res, err := wrapped.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+			Operation:  transport.OpCompleteCheckout,
+			ResourceID: chk.ID,
+			Session:    fx.session,
+			Meta:       transport.RequestMeta{Operation: transport.OpCompleteCheckout, ResourceID: chk.ID},
+			RawRequest: reqBytes,
+		})
+		if err != nil {
+			t.Fatalf("HandleEnvelope: %v", err)
+		}
+		if res == nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("unexpected envelope result: %+v", res)
+		}
+		if got := store.getCalls.Load(); got != 1 {
+			t.Fatalf("CheckoutSessionStore.Get calls = %d, want 1 (duplicate lookup not eliminated)", got)
+		}
+		if got := store.deleteCalls.Load(); got != 1 {
+			t.Fatalf("CheckoutSessionStore.Delete calls = %d, want 1", got)
+		}
+		if !store.deleteDone.Load() {
+			t.Fatal("expected deleteSession to complete before HandleEnvelope returned")
+		}
+	})
+
+	t.Run("WrapCheckoutService_DeferredCompleteInProgress", func(t *testing.T) {
+		chk, req := fx.buildClosedCompletion(t, "chk_par_def_svc", "jti_cc_def_svc", "jti_cp_def_svc", 4400)
+		mem := transport.NewMemoryCheckoutSessionStore(0, 0, nil)
+		seedSessionRecordFromCheckout(t, mem, fx.merchantID, chk, fx.session, false)
+
+		deleteEntered := make(chan struct{})
+		receiptEntered := make(chan struct{})
+		store := &hookedSessionStore{
+			inner: mem,
+			onDelete: func(_ context.Context, _ transport.SessionKey) error {
+				close(deleteEntered)
+				select {
+				case <-receiptEntered:
+					return nil
+				case <-time.After(2 * time.Second):
+					return errors.New("timed out waiting for IssueReceipts to overlap with deleteSession in GetCheckout")
+				}
+			},
+		}
+
+		svc := &funcCheckoutService{
+			completeFn: func(_ context.Context, id string, _ *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+				return makeCompletedCheckout(id, 4400, "complete_in_progress"), nil
+			},
+			getFn: func(_ context.Context, id string) (*schema.Checkout, error) {
+				return makeCompletedCheckout(id, 4400, "completed"), nil
+			},
+		}
+
+		wrapped, err := ap2bridge.WrapCheckoutService(svc, ap2bridge.CheckoutMiddlewareConfig{
+			MerchantSigner:                fx.merchantPriv,
+			MerchantKeyID:                 "merch-1",
+			ExpectedMerchantID:            fx.merchantID,
+			ExpectedAudience:              fx.merchantID,
+			VerifyPaymentMandateInProcess: true,
+			CheckoutSessionStore:          store,
+			RedemptionStore:               ap2bridge.NewRedemptionGuard(),
+			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return fx.now.Add(time.Minute) }},
+			ResolveTrustAnchors: func(_ context.Context, _ transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+				return fx.userJWK, fx.agentJWK, nil
+			},
+			IssueReceipts: func(_ context.Context, _ []byte, _ *ap2bridge.VerifiedSummary) (string, string, error) {
+				close(receiptEntered)
+				select {
+				case <-deleteEntered:
+					return "", "", nil
+				case <-time.After(2 * time.Second):
+					return "", "", errors.New("timed out waiting for deleteSession to overlap with IssueReceipts in GetCheckout")
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("WrapCheckoutService: %v", err)
+		}
+
+		completeCtx := transport.ContextWithCall(t.Context(), &transport.CallContext{
+			Operation:  transport.OpCompleteCheckout,
+			ResourceID: chk.ID,
+			Session:    fx.session,
+		})
+		inProg, err := wrapped.CompleteCheckout(completeCtx, chk.ID, req)
+		if err != nil {
+			t.Fatalf("CompleteCheckout (in progress): %v", err)
+		}
+		if inProg.Status != "complete_in_progress" {
+			t.Fatalf("status = %q, want complete_in_progress", inProg.Status)
+		}
+
+		getCtx := transport.ContextWithCall(t.Context(), &transport.CallContext{
+			Operation:  transport.OpGetCheckout,
+			ResourceID: chk.ID,
+			Session:    fx.session,
+		})
+		doneChk, err := wrapped.GetCheckout(getCtx, chk.ID)
+		if err != nil {
+			t.Fatalf("GetCheckout (deferred completion): %v", err)
+		}
+		if doneChk.Status != "completed" {
+			t.Fatalf("status = %q, want completed", doneChk.Status)
+		}
+		if !store.deleteDone.Load() {
+			t.Fatal("expected deleteSession to complete before GetCheckout returned")
+		}
+	})
+
+	t.Run("WrapEnvelopeHandler_DeferredCompleteInProgress", func(t *testing.T) {
+		chk, req := fx.buildClosedCompletion(t, "chk_par_def_env", "jti_cc_def_env", "jti_cp_def_env", 4500)
+		reqBytes, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("Marshal req: %v", err)
+		}
+		inProgBytes, err := json.Marshal(makeCompletedCheckout(chk.ID, 4500, "complete_in_progress"))
+		if err != nil {
+			t.Fatalf("Marshal in_progress: %v", err)
+		}
+		completedBytes, err := json.Marshal(makeCompletedCheckout(chk.ID, 4500, "completed"))
+		if err != nil {
+			t.Fatalf("Marshal completed: %v", err)
+		}
+
+		mem := transport.NewMemoryCheckoutSessionStore(0, 0, nil)
+		seedSessionRecordFromCheckout(t, mem, fx.merchantID, chk, fx.session, false)
+
+		deleteEntered := make(chan struct{})
+		receiptEntered := make(chan struct{})
+		store := &hookedSessionStore{
+			inner: mem,
+			onDelete: func(_ context.Context, _ transport.SessionKey) error {
+				close(deleteEntered)
+				select {
+				case <-receiptEntered:
+					return nil
+				case <-time.After(2 * time.Second):
+					return errors.New("timed out waiting for IssueReceipts to overlap with deleteSession in OpGetCheckout")
+				}
+			},
+		}
+
+		next := &funcEnvelopeHandler{
+			fn: func(_ context.Context, env *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+				if env.Operation == transport.OpCompleteCheckout {
+					return &transport.RawCallResult{StatusCode: http.StatusOK, RawBody: inProgBytes}, nil
+				}
+				return &transport.RawCallResult{StatusCode: http.StatusOK, RawBody: completedBytes}, nil
+			},
+		}
+		wrapped, err := ap2bridge.WrapEnvelopeHandler(next, ap2bridge.CheckoutMiddlewareConfig{
+			MerchantSigner:                fx.merchantPriv,
+			MerchantKeyID:                 "merch-1",
+			ExpectedMerchantID:            fx.merchantID,
+			ExpectedAudience:              fx.merchantID,
+			VerifyPaymentMandateInProcess: true,
+			CheckoutSessionStore:          store,
+			RedemptionStore:               ap2bridge.NewRedemptionGuard(),
+			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return fx.now.Add(time.Minute) }},
+			ResolveTrustAnchors: func(_ context.Context, _ transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+				return fx.userJWK, fx.agentJWK, nil
+			},
+			IssueReceipts: func(_ context.Context, _ []byte, _ *ap2bridge.VerifiedSummary) (string, string, error) {
+				close(receiptEntered)
+				select {
+				case <-deleteEntered:
+					return "", "", nil
+				case <-time.After(2 * time.Second):
+					return "", "", errors.New("timed out waiting for deleteSession to overlap with IssueReceipts in OpGetCheckout")
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("WrapEnvelopeHandler: %v", err)
+		}
+
+		if _, err := wrapped.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+			Operation:  transport.OpCompleteCheckout,
+			ResourceID: chk.ID,
+			Session:    fx.session,
+			Meta:       transport.RequestMeta{Operation: transport.OpCompleteCheckout, ResourceID: chk.ID},
+			RawRequest: reqBytes,
+		}); err != nil {
+			t.Fatalf("HandleEnvelope OpCompleteCheckout: %v", err)
+		}
+
+		if _, err := wrapped.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+			Operation:  transport.OpGetCheckout,
+			ResourceID: chk.ID,
+			Session:    fx.session,
+			Meta:       transport.RequestMeta{Operation: transport.OpGetCheckout, ResourceID: chk.ID},
+		}); err != nil {
+			t.Fatalf("HandleEnvelope OpGetCheckout (deferred completion): %v", err)
+		}
+		if !store.deleteDone.Load() {
+			t.Fatal("expected deleteSession to complete before OpGetCheckout returned")
+		}
+	})
+
+	t.Run("NonAP2_SkipsResolveTrustAnchorsAndEnforcesSessionLock", func(t *testing.T) {
+		nonAP2Session := &negotiate.NegotiatedSession{
+			Version: schema.SpecVersion,
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {{Version: schema.SpecVersion}},
+			},
+			CapabilityMap: map[string]discovery.CapabilityEntry{
+				schema.CapabilityCheckoutID: {Version: schema.SpecVersion},
+			},
+		}
+
+		var anchorCalls atomic.Int32
+		mem := transport.NewMemoryCheckoutSessionStore(0, 0, nil)
+		lockedChk, _ := fx.buildClosedCompletion(t, "chk_locked_nonap2", "jti_cc_l", "jti_cp_l", 1000)
+		seedSessionRecordFromCheckout(t, mem, fx.merchantID, lockedChk, fx.session, false)
+
+		store := &hookedSessionStore{inner: mem}
+		cfg := ap2bridge.CheckoutMiddlewareConfig{
+			ExpectedMerchantID:   fx.merchantID,
+			CheckoutSessionStore: store,
+			ResolveTrustAnchors: func(_ context.Context, _ transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+				anchorCalls.Add(1)
+				return fx.userJWK, fx.agentJWK, nil
+			},
+		}
+
+		svc := &funcCheckoutService{
+			completeFn: func(_ context.Context, id string, _ *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+				return makeCompletedCheckout(id, 1000, "completed"), nil
+			},
+		}
+		wrappedSvc, err := ap2bridge.WrapCheckoutService(svc, cfg)
+		if err != nil {
+			t.Fatalf("WrapCheckoutService: %v", err)
+		}
+
+		// Unlocked non-AP2 checkout passes through without calling ResolveTrustAnchors.
+		unlockedCtx := transport.ContextWithCall(t.Context(), &transport.CallContext{
+			Operation:  transport.OpCompleteCheckout,
+			ResourceID: "chk_unlocked_nonap2",
+			Session:    nonAP2Session,
+		})
+		if _, err := wrappedSvc.CompleteCheckout(unlockedCtx, "chk_unlocked_nonap2", &schema.CompleteCheckoutRequest{}); err != nil {
+			t.Fatalf("non-AP2 unlocked CompleteCheckout: %v", err)
+		}
+		// Locked checkout fails with ErrAP2SessionLockViolation without calling ResolveTrustAnchors.
+		lockedCtx := transport.ContextWithCall(t.Context(), &transport.CallContext{
+			Operation:  transport.OpCompleteCheckout,
+			ResourceID: lockedChk.ID,
+			Session:    nonAP2Session,
+		})
+		if _, err := wrappedSvc.CompleteCheckout(lockedCtx, lockedChk.ID, &schema.CompleteCheckoutRequest{}); !errors.Is(err, negotiate.ErrAP2SessionLockViolation) {
+			t.Fatalf("non-AP2 locked CompleteCheckout err = %v, want ErrAP2SessionLockViolation", err)
+		}
+
+		// Same checks via WrapEnvelopeHandler.
+		next := &funcEnvelopeHandler{
+			fn: func(_ context.Context, _ *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+				return &transport.RawCallResult{StatusCode: http.StatusOK, RawBody: []byte(`{"id":"chk_unlocked_nonap2","status":"completed"}`)}, nil
+			},
+		}
+		wrappedEnv, err := ap2bridge.WrapEnvelopeHandler(next, cfg)
+		if err != nil {
+			t.Fatalf("WrapEnvelopeHandler: %v", err)
+		}
+		if _, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+			Operation:  transport.OpCompleteCheckout,
+			ResourceID: "chk_unlocked_nonap2",
+			Session:    nonAP2Session,
+			Meta:       transport.RequestMeta{Operation: transport.OpCompleteCheckout, ResourceID: "chk_unlocked_nonap2"},
+			RawRequest: []byte(`{}`),
+		}); err != nil {
+			t.Fatalf("non-AP2 unlocked HandleEnvelope: %v", err)
+		}
+		if _, err := wrappedEnv.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+			Operation:  transport.OpCompleteCheckout,
+			ResourceID: lockedChk.ID,
+			Session:    nonAP2Session,
+			Meta:       transport.RequestMeta{Operation: transport.OpCompleteCheckout, ResourceID: lockedChk.ID},
+			RawRequest: []byte(`{}`),
+		}); !errors.Is(err, negotiate.ErrAP2SessionLockViolation) {
+			t.Fatalf("non-AP2 locked HandleEnvelope err = %v, want ErrAP2SessionLockViolation", err)
+		}
+
+		if got := anchorCalls.Load(); got != 0 {
+			t.Fatalf("ResolveTrustAnchors calls for non-AP2 requests = %d, want 0", got)
+		}
+		if got := store.getCalls.Load(); got != 4 {
+			t.Fatalf("CheckoutSessionStore.Get calls = %d, want 4", got)
+		}
+	})
+
+	t.Run("ErrorPrecedence_LookupAndSessionChecksOverTrustAnchors", func(t *testing.T) {
+		lookupSentinel := errors.New("redis session store unavailable")
+		anchorSentinel := errors.New("jwk resolver failed")
+
+		runBoth := func(t *testing.T, name string, store *hookedSessionStore, checkoutID string, wantErr error) {
+			t.Helper()
+			t.Run(name, func(t *testing.T) {
+				for _, mode := range []string{"service", "envelope"} {
+					var anchorCanceled atomic.Bool
+					cfg := ap2bridge.CheckoutMiddlewareConfig{
+						MerchantSigner:       fx.merchantPriv,
+						ExpectedMerchantID:   fx.merchantID,
+						CheckoutSessionStore: store,
+						ResolveTrustAnchors: func(ctx context.Context, _ transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+							select {
+							case <-ctx.Done():
+								anchorCanceled.Store(true)
+							case <-time.After(2 * time.Second):
+							}
+							return nil, nil, anchorSentinel
+						},
+					}
+
+					var err error
+					if mode == "service" {
+						w, wErr := ap2bridge.WrapCheckoutService(&funcCheckoutService{}, cfg)
+						if wErr != nil {
+							t.Fatalf("WrapCheckoutService: %v", wErr)
+						}
+						ctx := transport.ContextWithCall(t.Context(), &transport.CallContext{
+							Operation:  transport.OpCompleteCheckout,
+							ResourceID: checkoutID,
+							Session:    fx.session,
+						})
+						_, err = w.CompleteCheckout(ctx, checkoutID, &schema.CompleteCheckoutRequest{})
+					} else {
+						w, wErr := ap2bridge.WrapEnvelopeHandler(&funcEnvelopeHandler{
+							fn: func(_ context.Context, _ *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+								return nil, errors.New("unexpected next call")
+							},
+						}, cfg)
+						if wErr != nil {
+							t.Fatalf("WrapEnvelopeHandler: %v", wErr)
+						}
+						_, err = w.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+							Operation:  transport.OpCompleteCheckout,
+							ResourceID: checkoutID,
+							Session:    fx.session,
+							Meta:       transport.RequestMeta{Operation: transport.OpCompleteCheckout, ResourceID: checkoutID},
+							RawRequest: []byte(`{}`),
+						})
+					}
+
+					if !errors.Is(err, wantErr) {
+						t.Fatalf("[%s] err = %v, want %v", mode, err, wantErr)
+					}
+					if errors.Is(err, anchorSentinel) {
+						t.Fatalf("[%s] unexpectedly returned trust anchor error instead of %v", mode, wantErr)
+					}
+					if !anchorCanceled.Load() {
+						t.Fatalf("[%s] expected ResolveTrustAnchors child context to be canceled", mode)
+					}
+				}
+			})
+		}
+
+		// 1. lookupSession error beats ResolveTrustAnchors error and cancels anchorCtx.
+		runBoth(t, "lookup_error", &hookedSessionStore{
+			onGet: func(_ context.Context, _ transport.SessionKey) error {
+				return lookupSentinel
+			},
+		}, "chk_err_lookup", lookupSentinel)
+
+		// 2. Missing checkout binding beats ResolveTrustAnchors error and cancels anchorCtx.
+		runBoth(t, "missing_binding", &hookedSessionStore{
+			inner: transport.NewMemoryCheckoutSessionStore(0, 0, nil),
+		}, "chk_err_missing", verify.ErrMissingCheckoutBinding)
+
+		// 3. complete_in_progress conflict beats ResolveTrustAnchors error and cancels anchorCtx.
+		inProgMem := transport.NewMemoryCheckoutSessionStore(0, 0, nil)
+		inProgChk, _ := fx.buildClosedCompletion(t, "chk_err_inprog", "jti_cc_ip", "jti_cp_ip", 1000)
+		seedSessionRecordFromCheckout(t, inProgMem, fx.merchantID, inProgChk, fx.session, true)
+		runBoth(t, "complete_in_progress", &hookedSessionStore{inner: inProgMem}, inProgChk.ID, transport.ErrConflict)
+	})
+}
