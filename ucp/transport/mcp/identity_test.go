@@ -125,18 +125,18 @@ func TestMCPIdentityLinkingVerificationAndScopes(t *testing.T) {
 		},
 	}
 
-	// 1. Missing token -> 401 / ErrUnauthorized.
+	// 1. Missing token -> 401 / identity.ErrInvalidToken.
 	noTokClient, err := mcp.NewClient("https://merchant.example/mcp", mcp.WithHTTPClient(srv.Client()))
 	if err != nil {
 		t.Fatalf("NewClient(noTok): %v", err)
 	}
 	t.Cleanup(func() { _ = noTokClient.Close() })
 	_, err = noTokClient.CreateCheckout(t.Context(), reqBody)
-	if !errors.Is(err, transport.ErrUnauthorized) {
-		t.Fatalf("missing token MCP err = %v, want transport.ErrUnauthorized", err)
+	if !errors.Is(err, identity.ErrInvalidToken) {
+		t.Fatalf("missing token MCP err = %v, want identity.ErrInvalidToken", err)
 	}
 
-	// 2. Expired token -> 401 / ErrUnauthorized.
+	// 2. Expired token -> 401 / identity.ErrInvalidToken.
 	expClient, err := mcp.NewClient(
 		"https://merchant.example/mcp",
 		mcp.WithHTTPClient(srv.Client()),
@@ -147,11 +147,11 @@ func TestMCPIdentityLinkingVerificationAndScopes(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = expClient.Close() })
 	_, err = expClient.CreateCheckout(t.Context(), reqBody)
-	if !errors.Is(err, transport.ErrUnauthorized) {
-		t.Fatalf("expired token MCP err = %v, want transport.ErrUnauthorized", err)
+	if !errors.Is(err, identity.ErrInvalidToken) {
+		t.Fatalf("expired token MCP err = %v, want identity.ErrInvalidToken", err)
 	}
 
-	// 3. Wrong scope -> 403 / ErrForbidden.
+	// 3. Wrong scope -> 403 / identity.ErrInsufficientScope.
 	wrongScopeClient, err := mcp.NewClient(
 		"https://merchant.example/mcp",
 		mcp.WithHTTPClient(srv.Client()),
@@ -162,8 +162,8 @@ func TestMCPIdentityLinkingVerificationAndScopes(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = wrongScopeClient.Close() })
 	_, err = wrongScopeClient.CreateCheckout(t.Context(), reqBody)
-	if !errors.Is(err, transport.ErrForbidden) {
-		t.Fatalf("wrong scope MCP err = %v, want transport.ErrForbidden", err)
+	if !errors.Is(err, identity.ErrInsufficientScope) {
+		t.Fatalf("wrong scope MCP err = %v, want identity.ErrInsufficientScope", err)
 	}
 	var stErr *transport.StatusError
 	if !errors.As(err, &stErr) || stErr.StatusCode != http.StatusForbidden {

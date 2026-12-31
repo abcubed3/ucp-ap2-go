@@ -4,6 +4,49 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/ap2/v0.x.y`, `otel/ucp/v0.x.y`, `connect/v0.x.y`).
 
+## [0.7.0] - 2026-12-30
+
+### Added
+
+- feat(transport): share server option config and verification helpers across transports (#104) (1e4bac9)
+- feat(ucp): gate draft vertical APIs behind ucpdraft build tag (#92) (bfd51f9)
+- feat(ucp/agent): add high-level autonomous agent client package, GoDoc examples, and guide (#90) (5eb2e60)
+- feat: add Connect CLI quickstart, tabbed site parity, and parallel PR sample CI (#87) (af4e968)
+- feat(check): add wall-clock and capacity options to store suites (#89) (e3cac13)
+- feat(transport): emit WireValidationWarnOnly telemetry, callbacks, and rollout docs (#86) (d1d6a00)
+- feat(demos): add full WAI-ARIA semantics to AP2 and UCP demos (#77) (952a125)
+- feat: extract shared demo accessibility stylesheet and sync script (#79) (5da57c2)
+
+### Changed
+
+- ci: gate static Firebase deploys on CI with change detection (#94) (c5a2ef8)
+- ci: run CI and conformance workflows on push to main instead of pull requests (78d5f32)
+- ci: unify verification, dynamic fuzzing, draft schema linting, and release sync (#91) (532711e)
+- docs,test,ci: sync v0.6.0 store/security docs and add CI drift checks (#84) (6c8ee29)
+- docs: fix KMS, merchant, and AP2 integration guide traps (#85) (f7b4dc2)
+- docs(otel/ucp): align README telemetry tables and rename plan15 tests (#83) (8b20391)
+- ci: discover and run all Go fuzz targets dynamically (#68) (d87d842)
+- docs: document UCP and Connect operational APIs and add GoDoc examples (#80) (2f4bab8)
+
+### Fixed
+
+- fix(connect): rewrite if-else chain to switch in effectiveA2AServerOptions (f891536)
+- fix(conformance): pass root go.work to module go test subprocesses (f73ab4a)
+- fix(tools): infer next version in gorelease check when active version is tagged (e73a7a4)
+- fix(discovery): mark unused ctx parameter in security_test.go (ccc1b62)
+- fix(docs,tools): fix proxy snippets, align AGENTS.md SSRF rule, and check third-party README deps (#82) (96b3eed)
+- fix(discovery): enforce pre-dial SSRF blocking across custom transports and dialers (#88) (40bf572)
+- fix(a11y): add semantic ARIA live roles and alert regions across demos (#74) (75c96b1)
+- fix(samples): restrict api query origin and escape DOM outputs (#69) (89fcbab)
+- fix(ap2-demo): use native buttons for AP2 timeline rows (#70) (a2a0fd8)
+- fix(demos): add WCAG AA interactive border tokens and focus-visible rings (#71) (01dd4c1)
+- fix(sites): prefix demo brand link accessible names with visible text (#73) (29c2d9d)
+- fix(tools): sync conformance, samples, sites, and SECURITY.md on release (#81) (3f0c107)
+- fix(ap2,ucp): fail closed when checkout JWT omits required financial fields (#78) (7433b27)
+- fix(ucp/payment): replace split combination backtracking with bounded max-flow (#76) (2e6827d)
+- fix(embedded): enforce HTTPS URL validation on ec.window.open_request (#75) (d9d5ffe)
+- fix(sites): enforce 24px minimum target size on capability footer links (#72) (983f8f2)
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

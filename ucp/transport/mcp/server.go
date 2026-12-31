@@ -20,21 +20,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"ucp.abcubed3.dev/identity"
-	"ucp.abcubed3.dev/negotiate"
 	"ucp.abcubed3.dev/schema"
 	"ucp.abcubed3.dev/signing"
 	"ucp.abcubed3.dev/telemetry"
 	"ucp.abcubed3.dev/transport"
 )
 
-const (
-	defaultMaxBodyBytes int64 = 1 << 20
-	defaultMaxSessions  int   = 1024
-)
+const defaultMaxSessions int = 1024
 
 // SessionRecord captures MCP Streamable HTTP session metadata persisted by a [SessionStore].
 type SessionRecord struct {
@@ -57,18 +52,25 @@ type SessionStore interface {
 type ServerOption func(*serverConfig)
 
 type serverConfig struct {
+	serverCfg                transport.HTTPServerConfig
 	wrapperOpts              []transport.WrapperOption
-	verifyOpts               *signing.VerifyOptions
-	requireSignatures        bool
 	requireSession           bool
 	requireSessionSet        bool
-	maxBodyBytes             int64
 	maxSessions              int
 	sessionTimeout           time.Duration
 	localhostProtection      bool
 	omitDuplicateTextContent bool
 	acceptLegacyMeta         bool
 	sessionStore             SessionStore
+}
+
+// WithBasePath mounts the MCP Streamable HTTP endpoint under prefix (for
+// example, "/mcp") without requiring http.StripPrefix so RFC 9421 request
+// signatures verify against the original wire path.
+func WithBasePath(prefix string) ServerOption {
+	return func(c *serverConfig) {
+		c.serverCfg.SetBasePath(prefix)
+	}
 }
 
 // WithWrapperOptions forwards [transport.WrapperOption] values to the underlying
@@ -81,16 +83,26 @@ func WithWrapperOptions(opts ...transport.WrapperOption) ServerOption {
 // inbound MCP HTTP requests.
 func WithVerifySignatures(opts signing.VerifyOptions) ServerOption {
 	return func(c *serverConfig) {
-		cp := opts
-		c.verifyOpts = &cp
-		c.requireSignatures = true
+		c.serverCfg.SetVerifySignatures(opts)
 	}
 }
 
 // WithRequireSignatures enables RFC 9421 verification against the resolved
-// UCP-Agent profile's keys when true.
+// UCP-Agent profile's keys when true, or disables signature enforcement when
+// false.
 func WithRequireSignatures(required bool) ServerOption {
-	return func(c *serverConfig) { c.requireSignatures = required }
+	return func(c *serverConfig) {
+		c.serverCfg.SetRequireSignatures(required)
+	}
+}
+
+// WithSignResponses signs outbound MCP JSON HTTP responses with RFC 9421
+// ecdsa-p256-sha256 headers and Content-Digest while passing text/event-stream
+// SSE responses through unsigned.
+func WithSignResponses(opts signing.SignOptions) ServerOption {
+	return func(c *serverConfig) {
+		c.serverCfg.SetSignResponses(opts)
+	}
 }
 
 // WithRequireSession enforces that tools/list and tools/call include a valid
@@ -105,9 +117,7 @@ func WithRequireSession(required bool) ServerOption {
 // WithMaxBodyBytes caps inbound MCP JSON-RPC request body sizes (default 1 MiB).
 func WithMaxBodyBytes(n int64) ServerOption {
 	return func(c *serverConfig) {
-		if n > 0 {
-			c.maxBodyBytes = n
-		}
+		c.serverCfg.SetMaxBodyBytes(n)
 	}
 }
 
@@ -235,17 +245,11 @@ func NewServerWithOptions(wrapper *transport.ServiceWrapper, opts ...ServerOptio
 			}
 			strippedArgs, meta, err := buildToolRequestMeta(req, cfg.acceptLegacyMeta)
 			if err != nil {
-				return nil, &jsonrpc.Error{
-					Code:    int64(mapTransportErrorToRPCCode(err)),
-					Message: transport.SanitizeMessage(err.Error()),
-				}
+				return nil, buildJSONRPCError(err)
 			}
 			rawResult, err := dispatchTool(ctx, wrapper, meta, toolName, strippedArgs)
 			if err != nil {
-				return nil, &jsonrpc.Error{
-					Code:    int64(mapTransportErrorToRPCCode(err)),
-					Message: transport.SanitizeMessage(err.Error()),
-				}
+				return nil, buildJSONRPCError(err)
 			}
 			if cfg.omitDuplicateTextContent {
 				return &sdkmcp.CallToolResult{
@@ -292,6 +296,11 @@ func NewHandlerFromHandlers(h transport.Handlers, opts ...ServerOption) http.Han
 
 // NewHandlerFromWrapper constructs a UCP MCP Streamable HTTP [http.Handler]
 // sharing an existing [*transport.ServiceWrapper].
+//
+// Supplying wrapper options (such as [WithWrapperOptions], [WithTokenVerifier],
+// [WithRequireLinkedIdentity], [WithServerLogger], or [WithServerDebugLogging])
+// fails closed because those options must be configured on the underlying
+// [*transport.ServiceWrapper].
 func NewHandlerFromWrapper(wrapper *transport.ServiceWrapper, opts ...ServerOption) http.Handler {
 	var cfg serverConfig
 	for _, opt := range opts {
@@ -299,25 +308,30 @@ func NewHandlerFromWrapper(wrapper *transport.ServiceWrapper, opts ...ServerOpti
 			opt(&cfg)
 		}
 	}
+	if len(cfg.wrapperOpts) > 0 {
+		return transport.RequestIDMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			writeRPCError(w, http.StatusInternalServerError, nil, CodeInternalError, "server misconfiguration")
+		}))
+	}
 	return newHandler(wrapper, cfg, opts)
 }
 
 type mcpServer struct {
-	wrapper           *transport.ServiceWrapper
-	sdkServer         *sdkmcp.Server
-	sdkHandler        http.Handler
-	verifyOpts        *signing.VerifyOptions
-	requireSignatures bool
-	requireSession    bool
-	maxBodyBytes      int64
-	sessionTimeout    time.Duration
-	sessionStore      SessionStore
+	wrapper        *transport.ServiceWrapper
+	sdkServer      *sdkmcp.Server
+	sdkHandler     http.Handler
+	serverCfg      transport.HTTPServerConfig
+	requireSession bool
+	maxBodyBytes   int64
+	sessionTimeout time.Duration
+	sessionStore   SessionStore
+	serveHandler   http.Handler
+	configErr      error
 }
 
 func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig, opts []ServerOption) http.Handler {
-	if cfg.maxBodyBytes <= 0 {
-		cfg.maxBodyBytes = defaultMaxBodyBytes
-	}
+	maxBodyBytes := cfg.serverCfg.EffectiveMaxBodyBytes()
+	cfg.serverCfg.MaxBodyBytes = maxBodyBytes
 	if cfg.maxSessions <= 0 {
 		cfg.maxSessions = defaultMaxSessions
 	}
@@ -336,20 +350,35 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig, opts []Serv
 			Stateless:                  true,
 			JSONResponse:               true,
 			DisableLocalhostProtection: !cfg.localhostProtection,
-			MaxRequestBodyBytes:        cfg.maxBodyBytes,
+			MaxRequestBodyBytes:        maxBodyBytes,
 		},
 	)
-	return &mcpServer{
-		wrapper:           wrapper,
-		sdkServer:         sdkServer,
-		sdkHandler:        sdkHandler,
-		verifyOpts:        cfg.verifyOpts,
-		requireSignatures: cfg.requireSignatures,
-		requireSession:    cfg.requireSession,
-		maxBodyBytes:      cfg.maxBodyBytes,
-		sessionTimeout:    cfg.sessionTimeout,
-		sessionStore:      store,
+	respSignMW, respSignInitErr := cfg.serverCfg.ResponseSigningMiddleware(wrapper.Clock())
+	s := &mcpServer{
+		wrapper:        wrapper,
+		sdkServer:      sdkServer,
+		sdkHandler:     sdkHandler,
+		serverCfg:      cfg.serverCfg,
+		requireSession: cfg.requireSession,
+		maxBodyBytes:   maxBodyBytes,
+		sessionTimeout: cfg.sessionTimeout,
+		sessionStore:   store,
+		configErr:      respSignInitErr,
 	}
+	core := http.HandlerFunc(s.serveCore)
+	if respSignMW != nil {
+		s.serveHandler = respSignMW(core)
+	} else {
+		s.serveHandler = core
+	}
+	return s
+}
+
+func (s *mcpServer) matchesBasePath(path string) bool {
+	if s.serverCfg.BasePath == "" {
+		return true
+	}
+	return path == s.serverCfg.BasePath || path == s.serverCfg.BasePath+"/"
 }
 
 func (s *mcpServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -362,6 +391,18 @@ func (s *mcpServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx = telemetry.ExtractHTTP(ctx, s.wrapper.TelemetryHook(), r.Header)
 	if ctx != r.Context() {
 		r = r.WithContext(ctx)
+	}
+	if s.configErr != nil {
+		writeRPCError(w, http.StatusInternalServerError, nil, CodeInternalError, "server misconfiguration")
+		return
+	}
+	s.serveHandler.ServeHTTP(w, r)
+}
+
+func (s *mcpServer) serveCore(w http.ResponseWriter, r *http.Request) {
+	if !s.matchesBasePath(r.URL.Path) {
+		http.NotFound(w, r)
+		return
 	}
 	switch r.Method {
 	case http.MethodDelete:
@@ -378,8 +419,8 @@ func (s *mcpServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *mcpServer) handleGet(w http.ResponseWriter, r *http.Request) {
 	var owner string
-	if s.requireSignatures || s.verifyOpts != nil {
-		verifyRes, nextCtx, err := s.verifyRequest(r, false)
+	if s.serverCfg.SignaturesRequired() {
+		verifyRes, nextCtx, err := s.verifyRequest(r)
 		if err != nil {
 			transport.WriteJSONError(w, err)
 			return
@@ -402,8 +443,8 @@ func (s *mcpServer) handleGet(w http.ResponseWriter, r *http.Request) {
 
 func (s *mcpServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 	var owner string
-	if s.requireSignatures || s.verifyOpts != nil {
-		verifyRes, nextCtx, err := s.verifyRequest(r, false)
+	if s.serverCfg.SignaturesRequired() {
+		verifyRes, nextCtx, err := s.verifyRequest(r)
 		if err != nil {
 			transport.WriteJSONError(w, err)
 			return
@@ -462,11 +503,11 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 		body      []byte
 		err       error
 	)
-	if s.requireSignatures || s.verifyOpts != nil {
+	if s.serverCfg.SignaturesRequired() {
 		var nextCtx context.Context
-		verifyRes, nextCtx, err = s.verifyRequest(r, true)
+		verifyRes, nextCtx, err = s.verifyRequest(r)
 		if err != nil {
-			writeRPCError(w, transport.HTTPStatusForError(err), nil, mapTransportErrorToRPCCode(err), err.Error())
+			writeRPCErrorFromErr(w, nil, err)
 			return
 		}
 		if nextCtx != r.Context() {
@@ -575,25 +616,9 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 	s.sdkHandler.ServeHTTP(w, cloned)
 }
 
-func (s *mcpServer) verifyRequest(r *http.Request, requireDigest bool) (*signing.VerifyResult, context.Context, error) {
+func (s *mcpServer) verifyRequest(r *http.Request) (*signing.VerifyResult, context.Context, error) {
 	ctx := r.Context()
-	opts := signing.VerifyOptions{
-		RequireContentDigest: requireDigest,
-		MaxBodyBytes:         s.maxBodyBytes,
-		Clock:                s.wrapper.Clock(),
-	}
-	if s.verifyOpts != nil {
-		opts = *s.verifyOpts
-		if opts.MaxBodyBytes <= 0 || opts.MaxBodyBytes > s.maxBodyBytes {
-			opts.MaxBodyBytes = s.maxBodyBytes
-		}
-		if opts.Clock == nil {
-			opts.Clock = s.wrapper.Clock()
-		}
-		if !requireDigest && r.ContentLength <= 0 && r.Header.Get("Content-Digest") == "" {
-			opts.RequireContentDigest = false
-		}
-	}
+	opts := s.serverCfg.ResolveVerifyOptions(r, s.wrapper.Clock())
 	verified, err := transport.VerifyInboundHTTPRequestLazy(r, &opts, s.wrapper, transport.TransportMCP, "", s.wrapper.TelemetryHook())
 	if err != nil {
 		return nil, ctx, err
@@ -792,6 +817,9 @@ func (w *sessionMintWriter) Write(p []byte) (int, error) {
 }
 
 func (w *sessionMintWriter) Flush() {
+	if w.failed {
+		return
+	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -1196,31 +1224,15 @@ func splitIDAndOrderBody(raw json.RawMessage) (string, []byte, error) {
 	return id, raw, nil
 }
 
-func mapTransportErrorToRPCCode(err error) int {
-	if errors.Is(err, transport.ErrSessionLocked) ||
-		errors.Is(err, negotiate.ErrAP2SessionLockViolation) ||
-		errors.Is(err, transport.ErrAP2SessionStateUnknown) {
-		return CodeAppSessionLock
-	}
-	switch transport.HTTPStatusForError(err) {
-	case http.StatusNotFound:
-		return CodeAppNotFound
-	case http.StatusServiceUnavailable:
-		return CodeAppCapacityExceeded
-	case http.StatusConflict:
-		return CodeAppConflict
-	case http.StatusUnauthorized:
-		return CodeAppUnauthorized
-	case http.StatusForbidden:
-		return CodeAppForbidden
-	case http.StatusBadRequest, http.StatusUnprocessableEntity:
-		return CodeInvalidParams
-	default:
-		return CodeInternalError
-	}
+func writeRPCErrorFromErr(w http.ResponseWriter, id json.RawMessage, err error) {
+	writeRPCErrorPayload(w, transport.HTTPStatusForError(err), id, BuildRPCError(err))
 }
 
 func writeRPCError(w http.ResponseWriter, statusCode int, id json.RawMessage, code int, message string) {
+	writeRPCErrorPayload(w, statusCode, id, NewRPCError(statusCode, code, message))
+}
+
+func writeRPCErrorPayload(w http.ResponseWriter, statusCode int, id json.RawMessage, rpcErr *RPCError) {
 	w.Header().Set(HeaderProtocolVersion, ProtocolVersion)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -1228,9 +1240,6 @@ func writeRPCError(w http.ResponseWriter, statusCode int, id json.RawMessage, co
 	_ = json.NewEncoder(w).Encode(RPCResponse{
 		JSONRPC: JSONRPCVersion,
 		ID:      sanitizeRPCID(id),
-		Error: &RPCError{
-			Code:    code,
-			Message: transport.SanitizeMessage(message),
-		},
+		Error:   rpcErr,
 	})
 }

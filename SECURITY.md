@@ -6,14 +6,14 @@
 
 | Module | Import Path | Supported Versions | Notes |
 | --- | --- | --- | --- |
-| `ap2` | `ap2.abcubed3.dev` | `v0.6.x` | Stdlib-only (`go 1.27+`) |
-| `otel/ap2` | `ap2.abcubed3.dev/otel` | `v0.6.x` | Lockstep with `ap2`; zero `ucp` / `otel/sdk` |
-| `ucp` | `ucp.abcubed3.dev` | `v0.6.x` | Includes `ucp/ap2bridge` and `ucp/transport/proxy` |
-| `otel/ucp` | `ucp.abcubed3.dev/otel` | `v0.6.x` | Lockstep with `ucp`; zero `otel/sdk` |
-| `connect` | `ucp.abcubed3.dev/connect` | `v0.6.x` | Lockstep with `ucp`; zero `otel/sdk` |
+| `ap2` | `ap2.abcubed3.dev` | `v0.7.x` | Stdlib-only (`go 1.27+`) |
+| `otel/ap2` | `ap2.abcubed3.dev/otel` | `v0.7.x` | Lockstep with `ap2`; zero `ucp` / `otel/sdk` |
+| `ucp` | `ucp.abcubed3.dev` | `v0.7.x` | Includes `ucp/ap2bridge` and `ucp/transport/proxy` |
+| `otel/ucp` | `ucp.abcubed3.dev/otel` | `v0.7.x` | Lockstep with `ucp`; zero `otel/sdk` |
+| `connect` | `ucp.abcubed3.dev/connect` | `v0.7.x` | Lockstep with `ucp`; zero `otel/sdk` |
 | `examples` | — | Not published | Demo binaries and integration tests only |
 
-Security advisories and patches are backported only to the active `v0.6.x` line until the next minor release supersedes it.
+Security advisories and patches are backported only to the active `v0.7.x` line until the next minor release supersedes it.
 
 ## Reporting a Vulnerability
 

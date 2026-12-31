@@ -1,6 +1,8 @@
 package verify_test
 
 import (
+	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -404,4 +406,311 @@ func BenchmarkExtractCheckoutContext(b *testing.B) {
 			b.Fatalf("ExtractCheckoutContext: %v", err)
 		}
 	}
+}
+
+func benchDelayedKeyProvider(pub crypto.PublicKey, delay time.Duration) vdc.KeyProvider {
+	return vdc.KeyProviderFunc(func(ctx context.Context, _ vdc.JWSHeader, _ time.Time) (crypto.PublicKey, error) {
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return pub, nil
+	})
+}
+
+func benchmarkAutonomousV2RPC(b *testing.B, rpcDelay time.Duration) {
+	fx := buildBenchFixture(b)
+	ctx := b.Context()
+
+	opts := fx.chainOpts
+	opts.RootKey = nil
+	opts.RootKeyProvider = benchDelayedKeyProvider(fx.chainOpts.RootKey, rpcDelay)
+	opts.MerchantPublicKey = nil
+	opts.MerchantKeyProvider = benchDelayedKeyProvider(fx.chainOpts.MerchantPublicKey, rpcDelay)
+
+	b.Run("SerialBaseline", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			chkRes, err := verify.VerifyCheckoutMandateChain(ctx, fx.autoIn.CheckoutMandateChain, opts)
+			if err != nil {
+				b.Fatalf("VerifyCheckoutMandateChain: %v", err)
+			}
+			payOpts := opts
+			payOpts.ExpectedTransactionID = chkRes.ClosedMandate.CheckoutHash
+			payOpts.ExpectedOpenCheckoutHash = chkRes.OpenCheckoutSDHash
+			if _, err := verify.VerifyPaymentMandateChain(ctx, fx.autoIn.PaymentMandateChain, payOpts); err != nil {
+				b.Fatalf("VerifyPaymentMandateChain: %v", err)
+			}
+		}
+	})
+
+	b.Run("Parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := verify.VerifyAutonomousV2Context(ctx, fx.autoIn, opts); err != nil {
+				b.Fatalf("VerifyAutonomousV2Context: %v", err)
+			}
+		}
+	})
+}
+
+func BenchmarkVerifyAutonomousV2_RPC0ms(b *testing.B) {
+	benchmarkAutonomousV2RPC(b, 0)
+}
+
+func BenchmarkVerifyAutonomousV2_RPC20ms(b *testing.B) {
+	benchmarkAutonomousV2RPC(b, 20*time.Millisecond)
+}
+
+func benchmarkDisputeRPC(b *testing.B, rpcDelay time.Duration) {
+	fx := buildBenchFixture(b)
+	ctx := b.Context()
+
+	rootProv := benchDelayedKeyProvider(fx.chainOpts.RootKey, rpcDelay)
+	merchProv := benchDelayedKeyProvider(fx.chainOpts.MerchantPublicKey, rpcDelay)
+	merchRecProv := benchDelayedKeyProvider(fx.chainOpts.MerchantPublicKey, rpcDelay)
+	procProv := benchDelayedKeyProvider(fx.dispOpts.ProcessorKey, rpcDelay)
+
+	dispOpts := fx.dispOpts
+	dispOpts.ChainOptions.RootKey = nil
+	dispOpts.ChainOptions.RootKeyProvider = rootProv
+	dispOpts.ChainOptions.MerchantPublicKey = nil
+	dispOpts.ChainOptions.MerchantKeyProvider = merchProv
+	dispOpts.MerchantReceiptKey = nil
+	dispOpts.MerchantReceiptKeyProvider = merchRecProv
+	dispOpts.ProcessorKey = nil
+	dispOpts.ProcessorKeyProvider = procProv
+
+	b.Run("SerialBaseline", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			// Emulate the pre-parallel 5 sequential RPCs (checkout root + checkout_jwt merchant +
+			// checkout receipt merchant + payment root + payment receipt processor).
+			chkOpts := dispOpts.ChainOptions
+			chkRes, err := verify.VerifyCheckoutMandateChain(ctx, fx.autonomous.CheckoutMandateToken, chkOpts)
+			if err != nil {
+				b.Fatalf("VerifyCheckoutMandateChain: %v", err)
+			}
+			mRecPub, err := merchRecProv.ResolveKey(ctx, vdc.JWSHeader{}, fx.now)
+			if err != nil {
+				b.Fatalf("ResolveKey(merchRec): %v", err)
+			}
+			if _, err := receipt.VerifyCheckoutReceipt(mRecPub, fx.autonomous.CheckoutReceiptJWT, chkRes.ClosedCheckoutReference); err != nil {
+				b.Fatalf("VerifyCheckoutReceipt: %v", err)
+			}
+			payOpts := dispOpts.ChainOptions
+			payOpts.ExpectedTransactionID = chkRes.ClosedMandate.CheckoutHash
+			payOpts.ExpectedOpenCheckoutHash = chkRes.OpenCheckoutSDHash
+			payRes, err := verify.VerifyPaymentMandateChain(ctx, fx.autonomous.PaymentMandateToken, payOpts)
+			if err != nil {
+				b.Fatalf("VerifyPaymentMandateChain: %v", err)
+			}
+			pRecPub, err := procProv.ResolveKey(ctx, vdc.JWSHeader{}, fx.now)
+			if err != nil {
+				b.Fatalf("ResolveKey(proc): %v", err)
+			}
+			if _, err := receipt.VerifyPaymentReceipt(pRecPub, fx.autonomous.PaymentReceiptJWT, payRes.ClosedPaymentReference); err != nil {
+				b.Fatalf("VerifyPaymentReceipt: %v", err)
+			}
+		}
+	})
+
+	b.Run("Parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := verify.VerifyDispute(ctx, fx.autonomous, dispOpts); err != nil {
+				b.Fatalf("VerifyDispute: %v", err)
+			}
+		}
+	})
+}
+
+func BenchmarkVerifyDispute_RPC0ms(b *testing.B) {
+	benchmarkDisputeRPC(b, 0)
+}
+
+func BenchmarkVerifyDispute_RPC20ms(b *testing.B) {
+	benchmarkDisputeRPC(b, 20*time.Millisecond)
+}
+
+func BenchmarkVerifyAutonomousV2_MultiHopCPU(b *testing.B) {
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	hop1Priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	hop2Priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	hop3Priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	merchPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+
+	hop1JWK, _ := vdc.JWKFromPublicKey(&hop1Priv.PublicKey)
+	hop2JWK, _ := vdc.JWKFromPublicKey(&hop2Priv.PublicKey)
+	hop3JWK, _ := vdc.JWKFromPublicKey(&hop3Priv.PublicKey)
+
+	checkoutPayload := []byte(`{"id":"chk_mh_1","currency":"USD","merchant":{"id":"merch_mh","name":"MultiHop Store","website":"https://merchant.example"},"totals":[{"type":"total","amount":5000}],"line_items":[{"item":{"id":"sku_a","title":"Widget","price":5000},"quantity":1}]}`)
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, checkoutPayload, vdc.CheckoutJWTConfig{KeyID: "merch-mh"})
+	if err != nil {
+		b.Fatalf("SignCheckoutJWT: %v", err)
+	}
+
+	buildOpenChk := func(cnfJWK *vdc.JWK) *mandate.OpenCheckoutMandate {
+		oc, err := mandate.NewOpenCheckoutMandateV2Builder().
+			CNF(map[string]any{"jwk": cnfJWK}).
+			AddConstraint(mandate.CheckoutAllowedMerchantsConstraint{
+				Allowed: []mandate.Merchant{{ID: "merch_mh", Name: "MultiHop Store", Website: "https://merchant.example"}},
+			}).
+			AddConstraint(mandate.CheckoutLineItemsConstraint{
+				Items: []mandate.LineItemRequirements{{
+					ID:              "req_mh_1",
+					AcceptableItems: []mandate.Item{{ID: "sku_a", Title: "Widget", Price: 5000}},
+					Quantity:        1,
+				}},
+			}).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(1 * time.Hour).Unix()).
+			Build()
+		if err != nil {
+			b.Fatalf("OpenCheckout Build: %v", err)
+		}
+		return oc
+	}
+
+	chkChain, err := vdc.IssueOpenCheckoutMandateV2(userPriv, buildOpenChk(hop1JWK), vdc.MandateIssueOptions{})
+	if err != nil {
+		b.Fatalf("IssueOpenCheckoutMandateV2: %v", err)
+	}
+	openChkSDHash, err := vdc.DigestTokenWithAlg(vdc.HashAlgSHA256, chkChain)
+	if err != nil {
+		b.Fatalf("DigestTokenWithAlg: %v", err)
+	}
+	chkChain, err = vdc.DelegateMandate(chkChain, hop1Priv, vdc.DelegateHopOptions{
+		Audience: "https://merchant.example",
+		Nonce:    "n_mh_1",
+		IssuedAt: now.Unix(),
+		HashMode: vdc.HashModeSDHash,
+	}, buildOpenChk(hop2JWK))
+	if err != nil {
+		b.Fatalf("DelegateMandate(chk hop1): %v", err)
+	}
+	chkChain, err = vdc.DelegateMandate(chkChain, hop2Priv, vdc.DelegateHopOptions{
+		Audience: "https://merchant.example",
+		Nonce:    "n_mh_1",
+		IssuedAt: now.Unix(),
+		HashMode: vdc.HashModeSDHash,
+	}, buildOpenChk(hop3JWK))
+	if err != nil {
+		b.Fatalf("DelegateMandate(chk hop2): %v", err)
+	}
+	closedChk, _ := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(chkJWT).
+		CheckoutHash(chkHash).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	chkChain, err = vdc.DelegateMandate(chkChain, hop3Priv, vdc.DelegateHopOptions{
+		Audience: "https://merchant.example",
+		Nonce:    "n_mh_1",
+		IssuedAt: now.Unix(),
+		HashMode: vdc.HashModeSDHash,
+	}, closedChk)
+	if err != nil {
+		b.Fatalf("DelegateMandate(chk hop3): %v", err)
+	}
+
+	buildOpenPay := func(cnfJWK *vdc.JWK, maxAmt int64) *mandate.OpenPaymentMandate {
+		op, err := mandate.NewOpenPaymentMandateV2Builder().
+			CNF(map[string]any{"jwk": cnfJWK}).
+			AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: openChkSDHash}).
+			AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: maxAmt}).
+			IssuedAt(now.Unix()).
+			ExpiresAt(now.Add(1 * time.Hour).Unix()).
+			Build()
+		if err != nil {
+			b.Fatalf("OpenPayment Build: %v", err)
+		}
+		return op
+	}
+
+	payChain, err := vdc.IssueOpenPaymentMandateV2(userPriv, buildOpenPay(hop1JWK, 10000), vdc.MandateIssueOptions{})
+	if err != nil {
+		b.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+	payChain, err = vdc.DelegateMandate(payChain, hop1Priv, vdc.DelegateHopOptions{
+		Audience: "https://merchant.example",
+		Nonce:    "n_mh_1",
+		IssuedAt: now.Unix(),
+		HashMode: vdc.HashModeSDHash,
+	}, buildOpenPay(hop2JWK, 8000))
+	if err != nil {
+		b.Fatalf("DelegateMandate(pay hop1): %v", err)
+	}
+	payChain, err = vdc.DelegateMandate(payChain, hop2Priv, vdc.DelegateHopOptions{
+		Audience: "https://merchant.example",
+		Nonce:    "n_mh_1",
+		IssuedAt: now.Unix(),
+		HashMode: vdc.HashModeSDHash,
+	}, buildOpenPay(hop3JWK, 6000))
+	if err != nil {
+		b.Fatalf("DelegateMandate(pay hop2): %v", err)
+	}
+	closedPay, _ := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: "merch_mh", Name: "MultiHop Store", Website: "https://merchant.example"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 5000}).
+		PaymentInstrument(mandate.PaymentInstrument{Type: "card", ID: "pm_mh"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	payChain, err = vdc.DelegateMandate(payChain, hop3Priv, vdc.DelegateHopOptions{
+		Audience: "https://merchant.example",
+		Nonce:    "n_mh_1",
+		IssuedAt: now.Unix(),
+		HashMode: vdc.HashModeSDHash,
+	}, closedPay)
+	if err != nil {
+		b.Fatalf("DelegateMandate(pay hop3): %v", err)
+	}
+
+	opts := verify.ChainVerifyOptions{
+		RootKey:           &userPriv.PublicKey,
+		MerchantPublicKey: &merchPriv.PublicKey,
+		CheckoutPayload:   checkoutPayload,
+		ExpectedTotal:     &mandate.Amount{Amount: 5000, Currency: "USD"},
+		ExpectedAudience:  "https://merchant.example",
+		ExpectedNonce:     "n_mh_1",
+		Clock:             fixedClock,
+	}
+	in := verify.AutonomousV2Input{
+		CheckoutMandateChain: chkChain,
+		PaymentMandateChain:  payChain,
+	}
+	ctx := b.Context()
+
+	b.Run("SerialBaseline", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			chkRes, err := verify.VerifyCheckoutMandateChain(ctx, in.CheckoutMandateChain, opts)
+			if err != nil {
+				b.Fatalf("VerifyCheckoutMandateChain: %v", err)
+			}
+			payOpts := opts
+			payOpts.ExpectedTransactionID = chkRes.ClosedMandate.CheckoutHash
+			payOpts.ExpectedOpenCheckoutHash = chkRes.OpenCheckoutSDHash
+			if _, err := verify.VerifyPaymentMandateChain(ctx, in.PaymentMandateChain, payOpts); err != nil {
+				b.Fatalf("VerifyPaymentMandateChain: %v", err)
+			}
+		}
+	})
+
+	b.Run("Parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := verify.VerifyAutonomousV2Context(ctx, in, opts); err != nil {
+				b.Fatalf("VerifyAutonomousV2Context: %v", err)
+			}
+		}
+	})
 }

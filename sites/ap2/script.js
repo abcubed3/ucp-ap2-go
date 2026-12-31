@@ -128,24 +128,121 @@ document.addEventListener("keydown", (event) => {
 const launchDemoBtn = document.querySelector("[data-launch-demo]");
 const demoFrameWrap = document.querySelector("#demo-frame-wrap");
 if (launchDemoBtn && demoFrameWrap) {
+  const DEMO_SAMPLE = "ap2-mission-control";
+  const BOOT_TIMEOUT_MS = 15000;
+  const statusPill = document.querySelector("#demo-status-pill");
+  const statusDot = document.querySelector("#demo-status-dot");
+  const statusLabel = document.querySelector("#demo-status-label");
+  const runtimeBadge = document.querySelector("#demo-runtime-badge");
+  const resetBtn = document.querySelector("#demo-reset-btn");
+  const retryBtn = document.querySelector("#demo-retry-btn");
+  const alertRegion = document.querySelector("#demo-alert-region");
+  let bootTimer = null;
+  let demoReady = false;
+
+  const setHostStatus = (state, message, llmMode) => {
+    if (statusLabel && message) statusLabel.textContent = message;
+    if (statusDot) {
+      statusDot.classList.toggle("is-loading", state === "loading");
+      statusDot.classList.toggle("is-live", state === "ready");
+      statusDot.classList.toggle("is-error", state === "error");
+    }
+    if (statusPill) {
+      statusPill.classList.toggle("is-error", state === "error");
+    }
+    if (runtimeBadge && llmMode) {
+      runtimeBadge.textContent = `LLM: ${llmMode}`;
+    }
+    if (resetBtn) {
+      resetBtn.disabled = state !== "ready";
+    }
+    if (retryBtn) {
+      retryBtn.hidden = state !== "error";
+    }
+    if (alertRegion) {
+      alertRegion.textContent = state === "error" ? (message || "WASM failed to initialize.") : "";
+    }
+  };
+
+  const clearBootTimer = () => {
+    if (bootTimer !== null) {
+      clearTimeout(bootTimer);
+      bootTimer = null;
+    }
+  };
+
+  const mountDemoIframe = () => {
+    clearBootTimer();
+    demoReady = false;
+    setHostStatus("loading", "Loading Go WASM…");
+    const existing = demoFrameWrap.querySelector("iframe");
+    if (existing) existing.remove();
+    const iframe = document.createElement("iframe");
+    iframe.src = launchDemoBtn.dataset.launchDemo;
+    iframe.title = "AP2 Mission Control Interactive Demo";
+    iframe.loading = "eager";
+    demoFrameWrap.appendChild(iframe);
+    bootTimer = setTimeout(() => {
+      bootTimer = null;
+      if (!demoReady) {
+        setHostStatus("error", "WASM startup timed out after 15s.");
+      }
+    }, BOOT_TIMEOUT_MS);
+  };
+
   launchDemoBtn.addEventListener("click", () => {
     if (!demoFrameWrap.querySelector("iframe")) {
-      const iframe = document.createElement("iframe");
-      iframe.src = launchDemoBtn.dataset.launchDemo;
-      iframe.title = "AP2 Mission Control Interactive Demo";
-      iframe.loading = "eager";
-      demoFrameWrap.appendChild(iframe);
+      mountDemoIframe();
     }
     demoFrameWrap.hidden = false;
     launchDemoBtn.closest(".demo-preview").hidden = true;
   });
 
+  if (retryBtn) {
+    retryBtn.addEventListener("click", () => {
+      mountDemoIframe();
+    });
+  }
+
+  if (resetBtn) {
+    resetBtn.addEventListener("click", () => {
+      if (!demoReady) return;
+      const iframe = demoFrameWrap.querySelector("iframe");
+      if (iframe && iframe.contentWindow) {
+        iframe.contentWindow.postMessage(
+          { type: "ucp-ap2-demo-reset", sample: DEMO_SAMPLE },
+          window.location.origin
+        );
+      }
+    });
+  }
+
   window.addEventListener("message", (event) => {
     if (event.origin !== window.location.origin) return;
-    if (event.data && event.data.type === "ucp-ap2-demo-resize" && event.data.sample === "ap2-mission-control") {
-      const iframe = demoFrameWrap.querySelector("iframe");
-      if (iframe && typeof event.data.height === "number" && event.data.height > 400) {
+    if (!event.data || event.data.sample !== DEMO_SAMPLE) return;
+    const iframe = demoFrameWrap.querySelector("iframe");
+    if (!iframe || event.source !== iframe.contentWindow) return;
+
+    if (event.data.type === "ucp-ap2-demo-resize") {
+      if (typeof event.data.height === "number" && event.data.height > 400) {
         iframe.style.height = `${Math.ceil(event.data.height)}px`;
+      }
+      return;
+    }
+
+    if (event.data.type === "ucp-ap2-demo-status") {
+      const status = event.data.status;
+      if (status === "loading") {
+        demoReady = false;
+        setHostStatus("loading", event.data.message || "Loading Go WASM…", event.data.llm_mode);
+      } else if (status === "ready") {
+        demoReady = true;
+        clearBootTimer();
+        setHostStatus("ready", event.data.message || "In-Browser Go WASM", event.data.llm_mode);
+      } else if (status === "error") {
+        demoReady = false;
+        clearBootTimer();
+        setHostStatus("error", event.data.message || "WASM failed to initialize", event.data.llm_mode);
       }
     }
   });

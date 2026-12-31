@@ -692,6 +692,10 @@ func ValidateFoodCheckoutRaw(raw []byte) error {
 	return ValidateFoodCheckoutEnvelope(env)
 }
 
+type foodEnvelopeGetter interface {
+	Get(key string) (json.RawMessage, bool)
+}
+
 // ValidateFoodCheckoutEnvelope is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
 // ValidateFoodCheckoutEnvelope validates tip total consistency on an already
 // parsed top-level checkout envelope without re-parsing raw JSON bytes or
@@ -700,14 +704,28 @@ func ValidateFoodCheckoutEnvelope(env *ParsedEnvelope) error {
 	if env == nil {
 		return nil
 	}
+	return validateFoodCheckoutEnvelopeGetter(env)
+}
 
+// ValidateFoodCheckoutTopLevelEnvelope is EXPERIMENTAL (UCP draft-verticals-2026-11; requires -tags ucpdraft; signatures may change without a major version bump).
+// ValidateFoodCheckoutTopLevelEnvelope validates tip total consistency on an
+// already parsed [TopLevelEnvelope] without re-parsing raw JSON bytes or
+// scanning the entire body.
+func ValidateFoodCheckoutTopLevelEnvelope(env *TopLevelEnvelope) error {
+	if env == nil {
+		return nil
+	}
+	return validateFoodCheckoutEnvelopeGetter(env)
+}
+
+func validateFoodCheckoutEnvelopeGetter(env foodEnvelopeGetter) error {
 	rawPrimary, hasPrimaryKey := env.Get(FoodTipExtensionID)
 	rawShort, hasShortKey := env.Get(foodTipShortKey)
 	rawTotals, hasTotalsKey := env.Get("totals")
 
-	// Fast path for non-food checkouts: top-level keys in ParsedEnvelope are
-	// already JSON-unescaped, so we only need to check totals for a tip total
-	// or a \u escape sequence inside totals.
+	// Fast path for non-food checkouts: top-level keys in ParsedEnvelope and
+	// TopLevelEnvelope are already JSON-unescaped, so we only need to check
+	// totals for a tip total or a \u escape sequence inside totals.
 	if !hasPrimaryKey && !hasShortKey {
 		if !hasTotalsKey || len(rawTotals) == 0 || bytes.Equal(rawTotals, []byte("null")) {
 			return nil

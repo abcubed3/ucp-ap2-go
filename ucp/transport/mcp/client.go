@@ -914,11 +914,28 @@ func mapRPCErrorToTransportError(rpcErr *RPCError) error {
 	case CodeAppConflict:
 		cause = transport.ErrConflict
 		status = http.StatusConflict
+	case CodeAppUnprocessable:
+		cause = transport.ErrUnprocessable
+		status = http.StatusUnprocessableEntity
 	case CodeInvalidParams, CodeInvalidRequest, CodeParseError, CodeMethodNotFound, CodeAppBadRequest:
 		cause = transport.ErrInvalidRequest
 		status = http.StatusBadRequest
 	}
-	return transport.NewStatusError(status, fmt.Sprintf("rpc_%d", rpcErr.Code), rpcErr.Message, cause)
+	code := fmt.Sprintf("rpc_%d", rpcErr.Code)
+
+	if data, ok := parseRPCErrorData(rpcErr.Data); ok {
+		if data.HTTPStatus >= http.StatusBadRequest && data.HTTPStatus <= 599 && data.HTTPStatus != status {
+			status = data.HTTPStatus
+			cause = transport.SentinelForErrorCode(status, "")
+		}
+		if data.Code != "" {
+			code = data.Code
+			if sentinel := transport.SentinelForErrorCode(status, data.Code); sentinel != nil {
+				cause = sentinel
+			}
+		}
+	}
+	return transport.NewStatusError(status, code, rpcErr.Message, cause)
 }
 
 func mergeIDArgs(id string, req any) (map[string]json.RawMessage, error) {

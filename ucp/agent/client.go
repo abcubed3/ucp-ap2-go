@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -42,6 +43,12 @@ var (
 	ErrNilCheckout = errors.New("agent: nil checkout")
 	// ErrNilProfile indicates a nil merchant profile was provided.
 	ErrNilProfile = errors.New("agent: nil merchant profile")
+	// ErrMissingCheckoutTotal indicates a checkout payload has no "total" entry
+	// in its totals list.
+	ErrMissingCheckoutTotal = errors.New("agent: checkout missing total entry")
+	// ErrCheckoutNotCompleted indicates CompleteCheckout (and any
+	// OnCompleteInProgress callback) did not reach the "completed" status.
+	ErrCheckoutNotCompleted = errors.New("agent: checkout did not reach completed status")
 )
 
 // Option configures a [Client].
@@ -819,6 +826,10 @@ func (s *MerchantSession) BindMandates(ctx context.Context, checkout *schema.Che
 	if strings.TrimSpace(in.OpenCheckoutVDC) == "" || strings.TrimSpace(in.OpenPaymentVDC) == "" {
 		return nil, errors.New("agent: OpenCheckoutVDC and OpenPaymentVDC are required")
 	}
+	totalAmount, hasTotal := findTotalEntry(checkout.Totals)
+	if !hasTotal {
+		return nil, ErrMissingCheckoutTotal
+	}
 
 	merchantAuth, err := s.VerifyMerchantAuthorization(checkout, in.VerifyAuthOptions...)
 	if err != nil {
@@ -875,7 +886,7 @@ func (s *MerchantSession) BindMandates(ctx context.Context, checkout *schema.Che
 	}
 
 	totalMoney, err := ap2bridge.ToAP2Money(schema.Money{
-		Amount:   findTotalAmount(checkout.Totals, "total"),
+		Amount:   totalAmount,
 		Currency: checkout.Currency,
 	})
 	if err != nil {
@@ -960,18 +971,26 @@ func (s *MerchantSession) VerifyReceipts(checkout *schema.Checkout, in ReceiptVe
 	if checkout == nil {
 		return nil, ErrNilCheckout
 	}
+	block, err := extractReceiptBlock(checkout)
+	if err != nil {
+		return nil, fmt.Errorf("agent: VerifyReceipts: %w", err)
+	}
+	if strings.TrimSpace(block.CheckoutReceipt) == "" {
+		return nil, fmt.Errorf("agent: VerifyReceipts: %w: checkout_receipt is empty", ap2bridge.ErrMissingReceipt)
+	}
+	if strings.TrimSpace(block.PaymentReceipt) == "" {
+		return nil, fmt.Errorf("agent: VerifyReceipts: %w: payment_receipt is empty", ap2bridge.ErrMissingReceipt)
+	}
 	merchPub := in.MerchantPublicKey
 	if merchPub == nil {
-		var err error
-		merchPub, err = resolveReceiptPublicKey(s.merchantProfile, checkout, false)
+		merchPub, err = resolveReceiptPublicKey(s.merchantProfile, block.CheckoutReceipt, false)
 		if err != nil {
 			return nil, fmt.Errorf("agent: resolving merchant public key: %w", err)
 		}
 	}
 	procPub := in.ProcessorPublicKey
 	if procPub == nil {
-		var err error
-		procPub, err = resolveReceiptPublicKey(s.merchantProfile, checkout, true)
+		procPub, err = resolveReceiptPublicKey(s.merchantProfile, block.PaymentReceipt, true)
 		if err != nil {
 			return nil, fmt.Errorf("agent: resolving processor public key: %w", err)
 		}
@@ -1013,6 +1032,35 @@ type CompletedCheckoutResult struct {
 	PaymentMandateRef  string
 }
 
+// IncompleteCheckoutError is returned by [MerchantSession.CompleteAutonomousCheckout]
+// when the merchant returns a checkout whose status is not "completed" (for
+// example, "complete_in_progress", "requires_escalation", "incomplete", or
+// "canceled"). It wraps [ErrCheckoutNotCompleted] and preserves the initial and
+// latest checkout payloads (including Status, ContinueURL, Actions, and
+// Messages) together with bound mandate metadata for caller recovery.
+type IncompleteCheckoutError struct {
+	Status             string
+	InitialCheckout    *schema.Checkout
+	CompletedCheckout  *schema.Checkout
+	MerchantAuth       *vdc.ParsedJWS
+	CompleteRequest    *schema.CompleteCheckoutRequest
+	CheckoutMandateRef string
+	PaymentMandateRef  string
+}
+
+// Error implements the error interface.
+func (e *IncompleteCheckoutError) Error() string {
+	if e == nil {
+		return ErrCheckoutNotCompleted.Error()
+	}
+	return fmt.Sprintf("%s: status=%q", ErrCheckoutNotCompleted.Error(), e.Status)
+}
+
+// Unwrap returns [ErrCheckoutNotCompleted] so callers can match via [errors.Is].
+func (e *IncompleteCheckoutError) Unwrap() error {
+	return ErrCheckoutNotCompleted
+}
+
 // CompleteAutonomousCheckout executes the full AP2 autonomous checkout
 // completion flow: verifies ap2.merchant_authorization, delegates Closed
 // Checkout and Payment mandates, submits CompleteCheckout, optionally handles
@@ -1034,11 +1082,28 @@ func (s *MerchantSession) CompleteAutonomousCheckout(
 	if err != nil {
 		return nil, fmt.Errorf("agent: CompleteCheckout: %w", err)
 	}
+	if completed == nil {
+		return nil, ErrNilCheckout
+	}
 	initial := completed
 	if completed.Status == "complete_in_progress" && in.OnCompleteInProgress != nil {
 		completed, err = in.OnCompleteInProgress(ctx, s.commerce, completed, bound.MerchantPublicKey)
 		if err != nil {
 			return nil, err
+		}
+		if completed == nil {
+			return nil, ErrNilCheckout
+		}
+	}
+	if completed.Status != "completed" {
+		return nil, &IncompleteCheckoutError{
+			Status:             completed.Status,
+			InitialCheckout:    initial,
+			CompletedCheckout:  completed,
+			MerchantAuth:       bound.MerchantAuth,
+			CompleteRequest:    bound.Request,
+			CheckoutMandateRef: bound.CheckoutMandateRef,
+			PaymentMandateRef:  bound.PaymentMandateRef,
 		}
 	}
 
@@ -1063,44 +1128,71 @@ func (s *MerchantSession) CompleteAutonomousCheckout(
 	}, nil
 }
 
-func findTotalAmount(totals []schema.Total, typ string) int64 {
+func findTotalEntry(totals []schema.Total) (int64, bool) {
 	for _, t := range totals {
-		if t.Type == typ {
-			return t.Amount
+		if t.Type == "total" {
+			return t.Amount, true
 		}
 	}
-	return 0
+	return 0, false
 }
 
-func resolveReceiptPublicKey(prof *discovery.Profile, chk *schema.Checkout, processor bool) (crypto.PublicKey, error) {
+func extractReceiptBlock(chk *schema.Checkout) (*ap2bridge.AP2CheckoutBlock, error) {
+	if chk == nil {
+		return nil, ErrNilCheckout
+	}
+	var blocks []*ap2bridge.AP2CheckoutBlock
+	if b, ok, err := ap2bridge.ExtractAP2Block(chk); err != nil {
+		return nil, err
+	} else if ok {
+		blocks = append(blocks, b)
+	}
+	if chk.Order != nil {
+		var ordBlock ap2bridge.AP2CheckoutBlock
+		ok, err := schema.DecodeExtension(chk.Order.Extensions, ap2bridge.AP2BlockKey, &ordBlock)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			blocks = append(blocks, &ordBlock)
+		}
+	}
+	if len(blocks) == 0 {
+		return nil, ap2bridge.ErrMissingAP2Block
+	}
+	merged := *blocks[0]
+	for _, b := range blocks[1:] {
+		if merged.CheckoutReceipt != "" && b.CheckoutReceipt != "" && merged.CheckoutReceipt != b.CheckoutReceipt {
+			return nil, fmt.Errorf("%w: checkout and order carry different checkout_receipt tokens", ap2bridge.ErrReceiptOrderMismatch)
+		}
+		if merged.PaymentReceipt != "" && b.PaymentReceipt != "" && merged.PaymentReceipt != b.PaymentReceipt {
+			return nil, fmt.Errorf("%w: checkout and order carry different payment_receipt tokens", ap2bridge.ErrReceiptOrderMismatch)
+		}
+		merged.CheckoutReceipt = cmp.Or(merged.CheckoutReceipt, b.CheckoutReceipt)
+		merged.PaymentReceipt = cmp.Or(merged.PaymentReceipt, b.PaymentReceipt)
+		merged.CheckoutMandate = cmp.Or(merged.CheckoutMandate, b.CheckoutMandate)
+		merged.PaymentMandate = cmp.Or(merged.PaymentMandate, b.PaymentMandate)
+	}
+	return &merged, nil
+}
+
+func resolveReceiptPublicKey(prof *discovery.Profile, tok string, processor bool) (crypto.PublicKey, error) {
 	if prof == nil {
 		return nil, ErrNilProfile
 	}
-	var wantKid string
-	if block, ok, err := ap2bridge.ExtractAP2Block(chk); err == nil && ok {
-		tok := block.CheckoutReceipt
-		if processor {
-			tok = block.PaymentReceipt
-		}
-		if tok != "" {
-			if hdrSeg, _, cutOK := strings.Cut(tok, "."); cutOK && hdrSeg != "" {
-				if rawHdr, dErr := base64.RawURLEncoding.Strict().DecodeString(hdrSeg); dErr == nil {
-					var hdr vdc.JWSHeader
-					if json.Unmarshal(rawHdr, &hdr) == nil {
-						wantKid = hdr.Kid
-					}
-				}
+	var wantKid, wantAlg string
+	if hdrSeg, _, cutOK := strings.Cut(tok, "."); cutOK && hdrSeg != "" {
+		if rawHdr, dErr := base64.RawURLEncoding.Strict().DecodeString(hdrSeg); dErr == nil {
+			var hdr vdc.JWSHeader
+			if json.Unmarshal(rawHdr, &hdr) == nil {
+				wantKid = hdr.Kid
+				wantAlg = hdr.Alg
 			}
 		}
 	}
+	var candidates []crypto.PublicKey
 	for _, k := range prof.Keys {
 		if k.Use != "" && k.Use != "sig" {
-			continue
-		}
-		if wantKid != "" && k.Kid != wantKid {
-			continue
-		}
-		if processor && wantKid == "" && k.Kty != "OKP" {
 			continue
 		}
 		jwk, err := ap2bridge.SigningKeyToJWK(k)
@@ -1111,7 +1203,34 @@ func resolveReceiptPublicKey(prof *discovery.Profile, chk *schema.Checkout, proc
 		if err != nil {
 			continue
 		}
-		return pub, nil
+		if wantKid != "" {
+			if k.Kid == wantKid {
+				return pub, nil
+			}
+			continue
+		}
+		if jwk.Kty != "EC" && jwk.Kty != "OKP" {
+			continue
+		}
+		keyAlg, err := jwk.Algorithm()
+		if err != nil {
+			continue
+		}
+		if wantAlg != "" && keyAlg != wantAlg {
+			continue
+		}
+		candidates = append(candidates, pub)
+	}
+	if len(candidates) == 1 {
+		return candidates[0], nil
+	}
+	if len(candidates) > 1 {
+		for _, pub := range candidates {
+			if _, err := vdc.VerifyJWS(pub, tok, vdc.JWSVerifyOptions{}); err == nil {
+				return pub, nil
+			}
+		}
+		return candidates[0], nil
 	}
 	role := "merchant"
 	if processor {

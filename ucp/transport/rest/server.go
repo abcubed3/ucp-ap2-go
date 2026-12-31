@@ -19,18 +19,12 @@ import (
 
 type verifiedBodyKey struct{}
 
-const defaultMaxBodyBytes int64 = 1 << 20
-
 // ServerOption configures the UCP REST [http.Handler].
 type ServerOption func(*serverConfig)
 
 type serverConfig struct {
-	basePath          string
-	wrapperOpts       []transport.WrapperOption
-	verifyOpts        *signing.VerifyOptions
-	signResponses     *signing.SignOptions
-	requireSignatures bool
-	maxBodyBytes      int64
+	serverCfg   transport.HTTPServerConfig
+	wrapperOpts []transport.WrapperOption
 }
 
 // WithBasePath strips prefix from inbound request paths before matching UCP
@@ -38,11 +32,7 @@ type serverConfig struct {
 // Request signature verification runs against the original path prior to stripping.
 func WithBasePath(prefix string) ServerOption {
 	return func(c *serverConfig) {
-		p := strings.TrimSpace(prefix)
-		if p != "" && !strings.HasPrefix(p, "/") {
-			p = "/" + p
-		}
-		c.basePath = strings.TrimSuffix(p, "/")
+		c.serverCfg.SetBasePath(prefix)
 	}
 }
 
@@ -56,16 +46,17 @@ func WithWrapperOptions(opts ...transport.WrapperOption) ServerOption {
 // inbound REST requests.
 func WithVerifySignatures(opts signing.VerifyOptions) ServerOption {
 	return func(c *serverConfig) {
-		cp := opts
-		c.verifyOpts = &cp
-		c.requireSignatures = true
+		c.serverCfg.SetVerifySignatures(opts)
 	}
 }
 
 // WithRequireSignatures enables RFC 9421 verification against the resolved
-// UCP-Agent profile's keys when true.
+// UCP-Agent profile's keys when true, or disables signature enforcement when
+// false.
 func WithRequireSignatures(required bool) ServerOption {
-	return func(c *serverConfig) { c.requireSignatures = required }
+	return func(c *serverConfig) {
+		c.serverCfg.SetRequireSignatures(required)
+	}
 }
 
 // WithSignResponses signs outbound REST HTTP responses with RFC 9421
@@ -73,17 +64,14 @@ func WithRequireSignatures(required bool) ServerOption {
 // [transport.EnvelopeEngine] completes body splicing.
 func WithSignResponses(opts signing.SignOptions) ServerOption {
 	return func(c *serverConfig) {
-		cp := opts
-		c.signResponses = &cp
+		c.serverCfg.SetSignResponses(opts)
 	}
 }
 
 // WithMaxBodyBytes caps inbound REST request body sizes (default 1 MiB).
 func WithMaxBodyBytes(n int64) ServerOption {
 	return func(c *serverConfig) {
-		if n > 0 {
-			c.maxBodyBytes = n
-		}
+		c.serverCfg.SetMaxBodyBytes(n)
 	}
 }
 
@@ -148,6 +136,11 @@ func NewHandlerFromHandlers(h transport.Handlers, opts ...ServerOption) http.Han
 // NewHandlerFromWrapper constructs a UCP 2026-08-25 REST [http.Handler] sharing
 // an existing [*transport.ServiceWrapper] (allowing REST and MCP handlers to
 // share AP2 session locks and idempotency state).
+//
+// Supplying wrapper options (such as [WithWrapperOptions], [WithTokenVerifier],
+// [WithRequireLinkedIdentity], [WithServerLogger], or [WithServerDebugLogging])
+// fails closed because those options must be configured on the underlying
+// [*transport.ServiceWrapper].
 func NewHandlerFromWrapper(wrapper *transport.ServiceWrapper, opts ...ServerOption) http.Handler {
 	var cfg serverConfig
 	for _, opt := range opts {
@@ -155,25 +148,34 @@ func NewHandlerFromWrapper(wrapper *transport.ServiceWrapper, opts ...ServerOpti
 			opt(&cfg)
 		}
 	}
+	if len(cfg.wrapperOpts) > 0 {
+		return failClosedRESTHandler()
+	}
 	return newHandler(wrapper, cfg)
 }
 
+func failClosedRESTHandler() http.Handler {
+	return transport.RequestIDMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":"internal_error","message":"internal server error"}`))
+	}))
+}
+
 type restServer struct {
-	wrapper           *transport.ServiceWrapper
-	verifyOpts        *signing.VerifyOptions
-	requireSignatures bool
-	maxBodyBytes      int64
+	wrapper      *transport.ServiceWrapper
+	serverCfg    transport.HTTPServerConfig
+	maxBodyBytes int64
 }
 
 func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handler {
-	if cfg.maxBodyBytes <= 0 {
-		cfg.maxBodyBytes = defaultMaxBodyBytes
-	}
+	maxBodyBytes := cfg.serverCfg.EffectiveMaxBodyBytes()
+	cfg.serverCfg.MaxBodyBytes = maxBodyBytes
 	s := &restServer{
-		wrapper:           wrapper,
-		verifyOpts:        cfg.verifyOpts,
-		requireSignatures: cfg.requireSignatures,
-		maxBodyBytes:      cfg.maxBodyBytes,
+		wrapper:      wrapper,
+		serverCfg:    cfg.serverCfg,
+		maxBodyBytes: maxBodyBytes,
 	}
 
 	supported := wrapper.SupportedOperations()
@@ -206,18 +208,10 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 	mount(transport.OpCancelOrder, "POST /orders/{id}/cancel", s.handleCancelOrder)
 
 	var handler http.Handler = mux
-	if cfg.basePath != "" {
-		handler = http.StripPrefix(cfg.basePath, mux)
+	if cfg.serverCfg.BasePath != "" {
+		handler = http.StripPrefix(cfg.serverCfg.BasePath, mux)
 	}
-	var respSignMW func(http.Handler) http.Handler
-	var respSignInitErr error
-	if cfg.signResponses != nil {
-		signOpts := *cfg.signResponses
-		if signOpts.Clock == nil {
-			signOpts.Clock = wrapper.Clock()
-		}
-		respSignMW, respSignInitErr = signing.NewResponseSigningMiddleware(signOpts)
-	}
+	respSignMW, respSignInitErr := cfg.serverCfg.ResponseSigningMiddleware(wrapper.Clock())
 	innerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if respSignInitErr != nil {
 			w.Header().Set("Content-Type", "application/json")
@@ -260,27 +254,10 @@ func newHandler(wrapper *transport.ServiceWrapper, cfg serverConfig) http.Handle
 
 func (s *restServer) verifyRequest(r *http.Request) ([]byte, bool, context.Context, error) {
 	ctx := r.Context()
-	if !s.requireSignatures && s.verifyOpts == nil {
+	if !s.serverCfg.SignaturesRequired() {
 		return nil, false, ctx, nil
 	}
-	requireDigest := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodDelete
-	opts := signing.VerifyOptions{
-		RequireContentDigest: requireDigest,
-		MaxBodyBytes:         s.maxBodyBytes,
-		Clock:                s.wrapper.Clock(),
-	}
-	if s.verifyOpts != nil {
-		opts = *s.verifyOpts
-		if opts.MaxBodyBytes <= 0 || opts.MaxBodyBytes > s.maxBodyBytes {
-			opts.MaxBodyBytes = s.maxBodyBytes
-		}
-		if opts.Clock == nil {
-			opts.Clock = s.wrapper.Clock()
-		}
-		if !requireDigest && r.ContentLength <= 0 && r.Header.Get("Content-Digest") == "" {
-			opts.RequireContentDigest = false
-		}
-	}
+	opts := s.serverCfg.ResolveVerifyOptions(r, s.wrapper.Clock())
 	verified, err := transport.VerifyInboundHTTPRequestLazy(r, &opts, s.wrapper, transport.TransportREST, "", s.wrapper.TelemetryHook())
 	if err != nil {
 		return nil, false, ctx, err

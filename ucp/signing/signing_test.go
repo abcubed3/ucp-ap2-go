@@ -346,6 +346,8 @@ func TestVerifyRequestPathMismatchDiagnosticAndErrorCode(t *testing.T) {
 		{ErrSignatureExpired, "signature_expired"},
 		{ErrMissingComponent, "missing_component"},
 		{ErrKeyNotFound, "key_not_found"},
+		{ErrKeyResolutionFailed, "key_resolution_failed"},
+		{ErrBodyTooLarge, "body_too_large"},
 		{ErrContentDigestMismatch, "content_digest_mismatch"},
 		{ErrMalformedUCPAgent, "malformed_ucp_agent"},
 		{ErrMalformedSFV, "malformed_sfv"},
@@ -771,6 +773,198 @@ func TestVerifyRequestRequiresUCPAgentByDefaultWhenPresent(t *testing.T) {
 	}
 	if !slices.Contains(res.CoveredComponents, "ucp-agent") {
 		t.Fatalf("CoveredComponents = %v, want ucp-agent included", res.CoveredComponents)
+	}
+}
+
+func TestBodyTooLargeSentinel(t *testing.T) {
+	priv := generateTestP256Key(t)
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	largeBody := bytes.Repeat([]byte("a"), 256)
+
+	reqSign := httptest.NewRequest(http.MethodPost, "https://merchant.example/wh", bytes.NewReader(largeBody))
+	reqSign.Host = "merchant.example"
+	if err := SignRequest(reqSign, SignOptions{
+		KeyID:        "k1",
+		PrivateKey:   priv,
+		Clock:        clock,
+		MaxBodyBytes: 64,
+	}); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("SignRequest(oversized) err = %v, want ErrBodyTooLarge", err)
+	}
+
+	reqVerify := httptest.NewRequest(http.MethodPost, "https://merchant.example/wh", bytes.NewReader(largeBody))
+	reqVerify.Host = "merchant.example"
+	if err := SignRequest(reqVerify, SignOptions{
+		KeyID:      "k1",
+		PrivateKey: priv,
+		Clock:      clock,
+	}); err != nil {
+		t.Fatalf("SignRequest: %v", err)
+	}
+	if _, err := VerifyRequest(reqVerify, VerifyOptions{
+		PublicKey:    &priv.PublicKey,
+		Clock:        clock,
+		MaxBodyBytes: 64,
+	}); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("VerifyRequest(oversized) err = %v, want ErrBodyTooLarge", err)
+	}
+
+	respSign := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(bytes.NewReader(largeBody)),
+	}
+	if err := SignResponse(respSign, nil, SignOptions{
+		KeyID:        "k1",
+		PrivateKey:   priv,
+		Clock:        clock,
+		MaxBodyBytes: 64,
+	}); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("SignResponse(oversized) err = %v, want ErrBodyTooLarge", err)
+	}
+
+	respVerify := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(bytes.NewReader(largeBody)),
+	}
+	if err := SignResponse(respVerify, nil, SignOptions{
+		KeyID:      "k1",
+		PrivateKey: priv,
+		Clock:      clock,
+	}); err != nil {
+		t.Fatalf("SignResponse: %v", err)
+	}
+	if _, err := VerifyResponse(respVerify, nil, VerifyOptions{
+		PublicKey:    &priv.PublicKey,
+		Clock:        clock,
+		MaxBodyBytes: 64,
+	}); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("VerifyResponse(oversized) err = %v, want ErrBodyTooLarge", err)
+	}
+}
+
+func TestKeyResolutionErrorAndMultiLabelPriority(t *testing.T) {
+	priv1 := generateTestP256Key(t)
+	priv2 := generateTestP256Key(t)
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	body := []byte(`{"ok":true}`)
+
+	makeSignedReq := func(label, keyID string, key *ecdsa.PrivateKey) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "https://merchant.example/wh", bytes.NewReader(body))
+		req.Host = "merchant.example"
+		if err := SignRequest(req, SignOptions{
+			Label:      label,
+			KeyID:      keyID,
+			PrivateKey: key,
+			Clock:      clock,
+		}); err != nil {
+			t.Fatalf("SignRequest(%s): %v", label, err)
+		}
+		return req
+	}
+
+	// Single-label: resolver returning (nil, nil) or ErrKeyNotFound yields ErrKeyNotFound.
+	for _, tc := range []struct {
+		name     string
+		resolver KeyResolver
+	}{
+		{"nil_key", func(context.Context, string) (*ecdsa.PublicKey, error) { return nil, nil }},
+		{"err_not_found", func(context.Context, string) (*ecdsa.PublicKey, error) { return nil, ErrKeyNotFound }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := makeSignedReq("sig1", "k1", priv1)
+			_, err := VerifyRequest(req, VerifyOptions{Resolver: tc.resolver, Clock: clock})
+			if !errors.Is(err, ErrKeyNotFound) {
+				t.Fatalf("err = %v, want ErrKeyNotFound", err)
+			}
+			if errors.Is(err, ErrKeyResolutionFailed) {
+				t.Fatalf("err = %v, should not wrap ErrKeyResolutionFailed", err)
+			}
+		})
+	}
+
+	// Single-label: transient resolver error yields ErrKeyResolutionFailed (not ErrKeyNotFound).
+	transientErr := errors.New("kms temporarily unavailable")
+	reqTransient := makeSignedReq("sig1", "k1", priv1)
+	_, err := VerifyRequest(reqTransient, VerifyOptions{
+		Resolver: func(context.Context, string) (*ecdsa.PublicKey, error) { return nil, transientErr },
+		Clock:    clock,
+	})
+	if !errors.Is(err, ErrKeyResolutionFailed) || !errors.Is(err, transientErr) {
+		t.Fatalf("err = %v, want ErrKeyResolutionFailed wrapping transientErr", err)
+	}
+	if errors.Is(err, ErrKeyNotFound) {
+		t.Fatalf("err = %v, should not wrap ErrKeyNotFound", err)
+	}
+
+	// Multi-label VerifyRequest: transient ErrKeyResolutionFailed must not be masked by ErrKeyNotFound or ErrInvalidSignature.
+	r1 := makeSignedReq("sig1", "k-missing", priv1)
+	r2 := makeSignedReq("sig2", "k-transient", priv2)
+	combinedReq := httptest.NewRequest(http.MethodPost, "https://merchant.example/wh", bytes.NewReader(body))
+	combinedReq.Host = "merchant.example"
+	combinedReq.Header.Set("Content-Digest", r1.Header.Get("Content-Digest"))
+	combinedReq.Header.Set("Signature-Input", r1.Header.Get("Signature-Input")+", "+r2.Header.Get("Signature-Input"))
+	combinedReq.Header.Set("Signature", r1.Header.Get("Signature")+", "+r2.Header.Get("Signature"))
+
+	_, err = VerifyRequest(combinedReq, VerifyOptions{
+		Clock: clock,
+		Resolver: func(_ context.Context, keyID string) (*ecdsa.PublicKey, error) {
+			if keyID == "k-missing" {
+				return nil, ErrKeyNotFound
+			}
+			return nil, transientErr
+		},
+	})
+	if !errors.Is(err, ErrKeyResolutionFailed) || !errors.Is(err, transientErr) {
+		t.Fatalf("multi-label (not_found + transient) err = %v, want ErrKeyResolutionFailed", err)
+	}
+
+	// Even when sig1 fails cryptographic verification (wrong key -> ErrInvalidSignature) and sig2 hits transient resolver failure.
+	_, err = VerifyRequest(combinedReq, VerifyOptions{
+		Clock: clock,
+		Resolver: func(_ context.Context, keyID string) (*ecdsa.PublicKey, error) {
+			if keyID == "k-missing" {
+				return &priv2.PublicKey, nil // wrong key for priv1 signature -> ErrInvalidSignature
+			}
+			return nil, transientErr
+		},
+	})
+	if !errors.Is(err, ErrKeyResolutionFailed) || !errors.Is(err, transientErr) {
+		t.Fatalf("multi-label (invalid_sig + transient) err = %v, want ErrKeyResolutionFailed", err)
+	}
+
+	// Multi-label VerifyResponse: same priority preservation.
+	resp1 := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}
+	resp2 := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}
+	if err := SignResponse(resp1, nil, SignOptions{Label: "sig1", KeyID: "k-missing", PrivateKey: priv1, Clock: clock}); err != nil {
+		t.Fatalf("SignResponse(sig1): %v", err)
+	}
+	if err := SignResponse(resp2, nil, SignOptions{Label: "sig2", KeyID: "k-transient", PrivateKey: priv2, Clock: clock}); err != nil {
+		t.Fatalf("SignResponse(sig2): %v", err)
+	}
+	combinedResp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Digest":  {resp1.Header.Get("Content-Digest")},
+			"Signature-Input": {resp1.Header.Get("Signature-Input") + ", " + resp2.Header.Get("Signature-Input")},
+			"Signature":       {resp1.Header.Get("Signature") + ", " + resp2.Header.Get("Signature")},
+		},
+		Body: io.NopCloser(bytes.NewReader(body)),
+	}
+	_, err = VerifyResponse(combinedResp, nil, VerifyOptions{
+		Clock: clock,
+		Resolver: func(_ context.Context, keyID string) (*ecdsa.PublicKey, error) {
+			if keyID == "k-missing" {
+				return nil, ErrKeyNotFound
+			}
+			return nil, transientErr
+		},
+	})
+	if !errors.Is(err, ErrKeyResolutionFailed) || !errors.Is(err, transientErr) {
+		t.Fatalf("VerifyResponse multi-label err = %v, want ErrKeyResolutionFailed", err)
 	}
 }
 

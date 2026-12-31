@@ -219,11 +219,45 @@ func signCheckoutRawWithDigest(signer crypto.Signer, rawCheckout []byte, existin
 	if err != nil {
 		return nil, "", "", err
 	}
-	env, err := schema.ParseEnvelope(rawCheckout)
+	env, err := schema.ParseOrderedTopLevelEnvelope(rawCheckout)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
 	}
-	if err := validateFoodCheckoutEnvelope(env); err != nil {
+	return signCheckoutEnvelopeWithCanon(cachedSigner, cfg, env, canon, existingAP2, hasExistingAP2)
+}
+
+func signCheckoutEnvelopeWithDigest(signer crypto.Signer, env *schema.TopLevelEnvelope, rawInput []byte, rawFresh bool, existingAP2 json.RawMessage, hasExistingAP2 bool, opts ...SignOption) (signedCheckout []byte, merchantAuthJWS string, digest string, err error) {
+	if env == nil {
+		return nil, "", "", fmt.Errorf("%w: expected JSON object", ErrInvalidCheckoutJSON)
+	}
+	cachedSigner, err := vdc.NewCachedPublicKeySigner(signer)
+	if err != nil {
+		return nil, "", "", err
+	}
+
+	var cfg signConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	rawToCanon := rawInput
+	if !rawFresh || len(rawToCanon) == 0 {
+		rawToCanon, err = env.Bytes()
+		if err != nil {
+			return nil, "", "", fmt.Errorf("encoding checkout JSON: %w", err)
+		}
+	}
+	canon, err := CanonicalCheckoutWithoutAP2(rawToCanon)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return signCheckoutEnvelopeWithCanon(cachedSigner, cfg, env, canon, existingAP2, hasExistingAP2)
+}
+
+func signCheckoutEnvelopeWithCanon(cachedSigner crypto.Signer, cfg signConfig, env *schema.TopLevelEnvelope, canon []byte, existingAP2 json.RawMessage, hasExistingAP2 bool) (signedCheckout []byte, merchantAuthJWS string, digest string, err error) {
+	if err := validateFoodCheckoutTopLevelEnvelope(env); err != nil {
 		return nil, "", "", fmt.Errorf("ap2bridge: food checkout integrity check failed: %w", err)
 	}
 
@@ -268,9 +302,8 @@ func signCheckoutRawWithDigest(signer crypto.Signer, rawCheckout []byte, existin
 		return nil, "", "", fmt.Errorf("encoding ap2 block: %w", err)
 	}
 
-	updated, err := env.Splice(map[string]json.RawMessage{
-		AP2BlockKey: blockBytes,
-	})
+	env.SetRaw(AP2BlockKey, blockBytes)
+	updated, err := env.Bytes()
 	if err != nil {
 		return nil, "", "", fmt.Errorf("encoding signed checkout JSON: %w", err)
 	}
@@ -598,19 +631,11 @@ func ExtractAP2BlockFromJSON(raw []byte) (*AP2CheckoutBlock, bool, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, false, nil
 	}
-	top, err := schema.ParseTopLevelEnvelope(raw)
+	top, err := schema.ParseOrderedTopLevelEnvelope(raw)
 	if err != nil {
 		return nil, false, fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
 	}
-	rawAP2, ok := top[AP2BlockKey]
-	if !ok || len(bytes.TrimSpace(rawAP2)) == 0 || bytes.Equal(bytes.TrimSpace(rawAP2), []byte("null")) {
-		return nil, false, nil
-	}
-	var block AP2CheckoutBlock
-	if err := json.Unmarshal(rawAP2, &block); err != nil {
-		return nil, true, fmt.Errorf("decoding ap2 block: %w", err)
-	}
-	return &block, true, nil
+	return decodeAP2BlockFromEnvelope(top)
 }
 
 func resolveAuthKey(token string, cfg verifyAuthConfig) (crypto.PublicKey, error) {
