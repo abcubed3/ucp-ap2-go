@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1378,4 +1380,338 @@ func TestEmbedded20260825FulfillmentChangeAuthWindowAndCartEvents(t *testing.T) 
 	if !gotAuth || !gotFulChange || !gotWindow || !gotCart {
 		t.Fatalf("expected all callbacks invoked: auth=%v ful=%v win=%v cart=%v", gotAuth, gotFulChange, gotWindow, gotCart)
 	}
+}
+
+type hookSessionStore struct {
+	transport.CheckoutSessionStore
+	getCalls atomic.Int64
+	onGet    func(ctx context.Context, key transport.SessionKey) (transport.CheckoutSessionRecord, bool, error)
+}
+
+func (s *hookSessionStore) Get(ctx context.Context, key transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+	s.getCalls.Add(1)
+	if s.onGet != nil {
+		return s.onGet(ctx, key)
+	}
+	return s.CheckoutSessionStore.Get(ctx, key)
+}
+
+type hookCheckoutFetcher struct {
+	calls atomic.Int64
+	onGet func(ctx context.Context, checkoutID string) (*schema.Checkout, error)
+}
+
+func (f *hookCheckoutFetcher) GetCheckout(ctx context.Context, checkoutID string) (*schema.Checkout, error) {
+	f.calls.Add(1)
+	return f.onGet(ctx, checkoutID)
+}
+
+func TestHostRouterVerifiedCompleteSingleParallelRPCs(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	merchantID := "https://merchant.example"
+	baseStore := transport.NewMemoryCheckoutSessionStore(16, time.Hour, time.Now)
+	if err := baseStore.UpsertAndLock(ctx, transport.SessionKey{
+		MerchantID: merchantID,
+		CheckoutID: "chk_parallel_1",
+	}, transport.CheckoutSessionRecord{
+		AP2Locked:   true,
+		TotalAmount: 2500,
+		Currency:    "USD",
+	}); err != nil {
+		t.Fatalf("UpsertAndLock: %v", err)
+	}
+
+	storeEntered := make(chan struct{})
+	fetchEntered := make(chan struct{})
+
+	store := &hookSessionStore{
+		CheckoutSessionStore: baseStore,
+		onGet: func(ctx context.Context, key transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+			close(storeEntered)
+			select {
+			case <-fetchEntered:
+			case <-ctx.Done():
+				return transport.CheckoutSessionRecord{}, false, ctx.Err()
+			case <-time.After(2 * time.Second):
+				return transport.CheckoutSessionRecord{}, false, errors.New("timed out waiting for parallel GetCheckout")
+			}
+			return baseStore.Get(ctx, key)
+		},
+	}
+
+	fetcher := &hookCheckoutFetcher{
+		onGet: func(ctx context.Context, checkoutID string) (*schema.Checkout, error) {
+			close(fetchEntered)
+			select {
+			case <-storeEntered:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(2 * time.Second):
+				return nil, errors.New("timed out waiting for parallel SessionStore.Get")
+			}
+			return &schema.Checkout{
+				ID:       checkoutID,
+				Status:   "completed",
+				OrderID:  "ord_parallel",
+				Currency: "USD",
+				Extensions: map[string]json.RawMessage{
+					"ap2": json.RawMessage(`{"checkout_receipt":"cr.jws.sig","payment_receipt":"pr.jws.sig"}`),
+				},
+			}, nil
+		},
+	}
+
+	router := embedded.NewHostRouter(
+		embedded.Handlers{},
+		embedded.WithAllowedOrigins(merchantID),
+		embedded.WithCheckoutSessionStore(store, merchantID),
+		embedded.WithCompletionVerifier(func(ctx context.Context, p embedded.CompleteParams) (*embedded.CompletionVerificationResult, error) {
+			return embedded.VerifyEmbeddedCompletion(ctx, embedded.CompletionVerificationInput{
+				Complete:        p,
+				CheckoutFetcher: fetcher,
+				SessionStore:    store,
+				MerchantID:      merchantID,
+			})
+		}),
+	)
+
+	readyRaw, _ := embedded.EncodeRequest(1, embedded.MethodReady, embedded.ReadyParams{
+		SessionID:  "chk_parallel_1",
+		CheckoutID: "chk_parallel_1",
+	})
+	if _, err := router.Dispatch(ctx, merchantID, readyRaw); err != nil {
+		t.Fatalf("ec.ready: %v", err)
+	}
+
+	compRaw, _ := embedded.EncodeRequest(2, embedded.MethodComplete, embedded.CompleteParams{
+		SessionID:  "chk_parallel_1",
+		CheckoutID: "chk_parallel_1",
+		Status:     "completed",
+		OrderID:    "ord_parallel",
+	})
+	resp, err := router.Dispatch(ctx, merchantID, compRaw)
+	if err != nil || resp == nil || resp.Error != nil {
+		t.Fatalf("verified ec.complete = (%+v, %v)", resp, err)
+	}
+
+	var compRes embedded.CompleteResult
+	if err := json.Unmarshal(resp.Result, &compRes); err != nil {
+		t.Fatalf("Unmarshal CompleteResult: %v", err)
+	}
+	if !compRes.Verified || compRes.OrderID != "ord_parallel" || compRes.Status != "completed" {
+		t.Fatalf("unexpected CompleteResult: %+v", compRes)
+	}
+	if got := store.getCalls.Load(); got != 1 {
+		t.Fatalf("SessionStore.Get calls = %d, want 1", got)
+	}
+	if got := fetcher.calls.Load(); got != 1 {
+		t.Fatalf("CheckoutFetcher.GetCheckout calls = %d, want 1", got)
+	}
+
+	// Unverified AP2-locked router (no CompletionVerifier) still checks SessionStore.Get once and rejects with CodeAP2LockViolation.
+	unverifiedStore := &hookSessionStore{CheckoutSessionStore: baseStore}
+	unverifiedRouter := embedded.NewHostRouter(
+		embedded.Handlers{},
+		embedded.WithAllowedOrigins(merchantID),
+		embedded.WithCheckoutSessionStore(unverifiedStore, merchantID),
+		embedded.WithAllowUnverifiedComplete(true),
+	)
+	if _, err := unverifiedRouter.Dispatch(ctx, merchantID, readyRaw); err != nil {
+		t.Fatalf("unverified ec.ready: %v", err)
+	}
+	unverifiedResp, err := unverifiedRouter.Dispatch(ctx, merchantID, compRaw)
+	if !errors.Is(err, negotiate.ErrAP2SessionLockViolation) || unverifiedResp == nil || unverifiedResp.Error == nil || unverifiedResp.Error.Code != embedded.CodeAP2LockViolation {
+		t.Fatalf("unverified AP2-locked ec.complete = (%+v, %v), want ErrAP2SessionLockViolation / CodeAP2LockViolation", unverifiedResp, err)
+	}
+	if got := unverifiedStore.getCalls.Load(); got != 1 {
+		t.Fatalf("unverified SessionStore.Get calls = %d, want 1", got)
+	}
+}
+
+func TestVerifyEmbeddedCompletionConcurrencyCancellationAndPrecedence(t *testing.T) {
+	t.Parallel()
+
+	complete := embedded.CompleteParams{
+		SessionID:  "sess_conc",
+		CheckoutID: "chk_conc",
+		Status:     "completed",
+		OrderID:    "ord_conc",
+	}
+
+	t.Run("get_checkout_failure_cancels_session_store", func(t *testing.T) {
+		t.Parallel()
+		errFetch := errors.New("upstream checkout unavailable")
+		storeEntered := make(chan struct{})
+		var storeCanceled atomic.Bool
+
+		store := &hookSessionStore{
+			onGet: func(ctx context.Context, _ transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+				close(storeEntered)
+				<-ctx.Done()
+				storeCanceled.Store(true)
+				return transport.CheckoutSessionRecord{}, false, ctx.Err()
+			},
+		}
+		fetcher := &hookCheckoutFetcher{
+			onGet: func(ctx context.Context, _ string) (*schema.Checkout, error) {
+				select {
+				case <-storeEntered:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return nil, errFetch
+			},
+		}
+
+		_, err := embedded.VerifyEmbeddedCompletion(t.Context(), embedded.CompletionVerificationInput{
+			Complete:        complete,
+			CheckoutFetcher: fetcher,
+			SessionStore:    store,
+			MerchantID:      "https://merchant.example",
+		})
+		if !errors.Is(err, errFetch) || !errors.Is(err, embedded.ErrCompletionNotVerified) {
+			t.Fatalf("VerifyEmbeddedCompletion err = %v, want wrapped errFetch and ErrCompletionNotVerified", err)
+		}
+		if errors.Is(err, context.Canceled) {
+			t.Fatalf("VerifyEmbeddedCompletion returned synthetic context.Canceled: %v", err)
+		}
+		if !storeCanceled.Load() {
+			t.Fatal("expected SessionStore.Get context to be canceled when GetCheckout fails")
+		}
+	})
+
+	t.Run("session_store_failure_cancels_get_checkout", func(t *testing.T) {
+		t.Parallel()
+		errStore := errors.New("session store outage")
+		fetchEntered := make(chan struct{})
+		var fetchCanceled atomic.Bool
+
+		store := &hookSessionStore{
+			onGet: func(ctx context.Context, _ transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+				select {
+				case <-fetchEntered:
+				case <-ctx.Done():
+					return transport.CheckoutSessionRecord{}, false, ctx.Err()
+				}
+				return transport.CheckoutSessionRecord{}, false, errStore
+			},
+		}
+		fetcher := &hookCheckoutFetcher{
+			onGet: func(ctx context.Context, _ string) (*schema.Checkout, error) {
+				close(fetchEntered)
+				<-ctx.Done()
+				fetchCanceled.Store(true)
+				return nil, ctx.Err()
+			},
+		}
+
+		_, err := embedded.VerifyEmbeddedCompletion(t.Context(), embedded.CompletionVerificationInput{
+			Complete:        complete,
+			CheckoutFetcher: fetcher,
+			SessionStore:    store,
+			MerchantID:      "https://merchant.example",
+		})
+		if !errors.Is(err, errStore) {
+			t.Fatalf("VerifyEmbeddedCompletion err = %v, want wrapped errStore", err)
+		}
+		if !fetchCanceled.Load() {
+			t.Fatal("expected GetCheckout context to be canceled when SessionStore.Get fails")
+		}
+	})
+
+	t.Run("both_fail_preserves_store_error_precedence", func(t *testing.T) {
+		t.Parallel()
+		errStore := errors.New("store failure")
+		errFetch := errors.New("fetch failure")
+		storeEntered := make(chan struct{})
+		fetchEntered := make(chan struct{})
+
+		store := &hookSessionStore{
+			onGet: func(_ context.Context, _ transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+				close(storeEntered)
+				<-fetchEntered
+				return transport.CheckoutSessionRecord{}, false, errStore
+			},
+		}
+		fetcher := &hookCheckoutFetcher{
+			onGet: func(_ context.Context, _ string) (*schema.Checkout, error) {
+				close(fetchEntered)
+				<-storeEntered
+				return nil, errFetch
+			},
+		}
+
+		_, err := embedded.VerifyEmbeddedCompletion(t.Context(), embedded.CompletionVerificationInput{
+			Complete:        complete,
+			CheckoutFetcher: fetcher,
+			SessionStore:    store,
+			MerchantID:      "https://merchant.example",
+		})
+		if !errors.Is(err, errStore) {
+			t.Fatalf("VerifyEmbeddedCompletion err = %v, want storeErr precedence (%v)", err, errStore)
+		}
+	})
+
+	t.Run("parent_context_canceled_preserves_store_error_precedence", func(t *testing.T) {
+		t.Parallel()
+		parentCtx, cancelParent := context.WithCancel(t.Context())
+		errFetch := errors.New("fetch failure after parent cancel")
+		storeEntered := make(chan struct{})
+		fetchEntered := make(chan struct{})
+
+		store := &hookSessionStore{
+			onGet: func(ctx context.Context, _ transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+				close(storeEntered)
+				<-ctx.Done()
+				return transport.CheckoutSessionRecord{}, false, fmt.Errorf("store aborted: %w", ctx.Err())
+			},
+		}
+		fetcher := &hookCheckoutFetcher{
+			onGet: func(_ context.Context, _ string) (*schema.Checkout, error) {
+				close(fetchEntered)
+				<-storeEntered
+				cancelParent()
+				return nil, errFetch
+			},
+		}
+
+		_, err := embedded.VerifyEmbeddedCompletion(parentCtx, embedded.CompletionVerificationInput{
+			Complete:        complete,
+			CheckoutFetcher: fetcher,
+			SessionStore:    store,
+			MerchantID:      "https://merchant.example",
+		})
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "reading checkout session store") {
+			t.Fatalf("VerifyEmbeddedCompletion err = %v, want storeErr when parent context is canceled", err)
+		}
+	})
+
+	t.Run("nil_session_store_fetches_directly", func(t *testing.T) {
+		t.Parallel()
+		fetcher := &hookCheckoutFetcher{
+			onGet: func(_ context.Context, checkoutID string) (*schema.Checkout, error) {
+				return &schema.Checkout{
+					ID:       checkoutID,
+					Status:   "completed",
+					OrderID:  "ord_conc",
+					Currency: "USD",
+				}, nil
+			},
+		}
+
+		res, err := embedded.VerifyEmbeddedCompletion(t.Context(), embedded.CompletionVerificationInput{
+			Complete:        complete,
+			CheckoutFetcher: fetcher,
+		})
+		if err != nil {
+			t.Fatalf("VerifyEmbeddedCompletion(nil store): %v", err)
+		}
+		if !res.Verified || res.OrderID != "ord_conc" || res.AP2Locked {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if got := fetcher.calls.Load(); got != 1 {
+			t.Fatalf("CheckoutFetcher.GetCheckout calls = %d, want 1", got)
+		}
+	})
 }
