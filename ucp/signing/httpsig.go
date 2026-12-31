@@ -260,16 +260,17 @@ type SignOptions struct {
 
 // VerifyOptions configures [VerifyRequest] and [VerifyResponse].
 type VerifyOptions struct {
-	Label                string
-	Resolver             KeyResolver
-	PublicKey            *ecdsa.PublicKey
-	Clock                func() time.Time
-	MaxAge               time.Duration
-	ClockSkew            time.Duration
-	DisableClockSkew     bool
-	RequiredComponents   []string
-	RequireContentDigest bool
-	MaxBodyBytes         int64
+	Label                     string
+	Resolver                  KeyResolver
+	PublicKey                 *ecdsa.PublicKey
+	Clock                     func() time.Time
+	MaxAge                    time.Duration
+	ClockSkew                 time.Duration
+	DisableClockSkew          bool
+	RequiredComponents        []string
+	RequireContentDigest      bool
+	AllowMissingContentDigest bool
+	MaxBodyBytes              int64
 }
 
 // VerifyResult summarizes a verified RFC 9421 request or response signature,
@@ -666,13 +667,13 @@ func VerifyRequest(req *http.Request, opts VerifyOptions) (*VerifyResult, error)
 		if req.URL != nil && req.URL.RawQuery != "" {
 			requiredComps = append(requiredComps, "@query")
 		}
-		if opts.RequireContentDigest || len(body) > 0 || cdHeader != "" {
+		if (!opts.AllowMissingContentDigest && (opts.RequireContentDigest || len(body) > 0)) || cdHeader != "" {
 			requiredComps = append(requiredComps, "content-digest")
 		}
 		if len(req.Header.Values("UCP-Agent")) > 0 {
 			requiredComps = append(requiredComps, "ucp-agent")
 		}
-	} else if opts.RequireContentDigest && len(body) > 0 && !slices.ContainsFunc(requiredComps, func(c string) bool { return strings.EqualFold(c, "content-digest") }) {
+	} else if !opts.AllowMissingContentDigest && opts.RequireContentDigest && len(body) > 0 && !slices.ContainsFunc(requiredComps, func(c string) bool { return strings.EqualFold(c, "content-digest") }) {
 		requiredComps = append(slices.Clone(requiredComps), "content-digest")
 	}
 
@@ -747,10 +748,10 @@ func VerifyResponse(resp *http.Response, req *http.Request, opts VerifyOptions) 
 	requiredComps := opts.RequiredComponents
 	if len(requiredComps) == 0 {
 		requiredComps = []string{"@status"}
-		if opts.RequireContentDigest || len(body) > 0 || cdHeader != "" {
+		if (!opts.AllowMissingContentDigest && (opts.RequireContentDigest || len(body) > 0)) || cdHeader != "" {
 			requiredComps = append(requiredComps, "content-digest")
 		}
-	} else if opts.RequireContentDigest && len(body) > 0 && !slices.ContainsFunc(requiredComps, func(c string) bool { return strings.EqualFold(c, "content-digest") }) {
+	} else if !opts.AllowMissingContentDigest && opts.RequireContentDigest && len(body) > 0 && !slices.ContainsFunc(requiredComps, func(c string) bool { return strings.EqualFold(c, "content-digest") }) {
 		requiredComps = append(slices.Clone(requiredComps), "content-digest")
 	}
 
@@ -888,7 +889,7 @@ func verifySignatureCandidate(
 	coversContentDigest := slices.ContainsFunc(components, func(c coveredComponent) bool {
 		return strings.EqualFold(c.name, "content-digest")
 	})
-	if cdHeader != "" || coversContentDigest || (opts.RequireContentDigest && len(body) > 0) {
+	if cdHeader != "" || coversContentDigest || (!opts.AllowMissingContentDigest && opts.RequireContentDigest && len(body) > 0) {
 		if err := digestCache.verify(cdHeader, body); err != nil {
 			return nil, params.keyID, err
 		}
@@ -982,7 +983,7 @@ func verifyResponseSignatureCandidate(
 	}
 
 	coversContentDigest := slices.ContainsFunc(components, isResponseContentDigestComponent)
-	if cdHeader != "" || coversContentDigest || (opts.RequireContentDigest && len(body) > 0) {
+	if cdHeader != "" || coversContentDigest || (!opts.AllowMissingContentDigest && opts.RequireContentDigest && len(body) > 0) {
 		if err := digestCache.verify(cdHeader, body); err != nil {
 			return nil, params.keyID, err
 		}

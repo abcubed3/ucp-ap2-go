@@ -58,11 +58,8 @@ type TaskStore interface {
 type ServerOption func(*serverConfig)
 
 type serverConfig struct {
-	basePath               string
+	serverCfg              transport.HTTPServerConfig
 	wrapperOpts            []transport.WrapperOption
-	verifyOpts             *signing.VerifyOptions
-	requireSignatures      bool
-	maxBodyBytes           int64
 	extensionURI           string
 	requireExtensionHeader bool
 	agentCard              *AgentCard
@@ -78,11 +75,7 @@ type serverConfig struct {
 // the original request path.
 func WithBasePath(prefix string) ServerOption {
 	return func(c *serverConfig) {
-		p := strings.TrimSpace(prefix)
-		if p != "" && !strings.HasPrefix(p, "/") {
-			p = "/" + p
-		}
-		c.basePath = strings.TrimSuffix(p, "/")
+		c.serverCfg.SetBasePath(prefix)
 	}
 }
 
@@ -96,24 +89,32 @@ func WithWrapperOptions(opts ...transport.WrapperOption) ServerOption {
 // A2A JSON-RPC requests.
 func WithVerifySignatures(opts signing.VerifyOptions) ServerOption {
 	return func(c *serverConfig) {
-		cp := opts
-		c.verifyOpts = &cp
-		c.requireSignatures = true
+		c.serverCfg.SetVerifySignatures(opts)
 	}
 }
 
 // WithRequireSignatures enables RFC 9421 verification against the resolved
-// UCP-Agent profile's keys when true.
+// UCP-Agent profile's keys when true, or disables signature enforcement when
+// false.
 func WithRequireSignatures(required bool) ServerOption {
-	return func(c *serverConfig) { c.requireSignatures = required }
+	return func(c *serverConfig) {
+		c.serverCfg.SetRequireSignatures(required)
+	}
+}
+
+// WithSignResponses signs outbound A2A JSON HTTP responses with RFC 9421
+// ecdsa-p256-sha256 headers and Content-Digest while passing text/event-stream
+// SSE responses through unsigned.
+func WithSignResponses(opts signing.SignOptions) ServerOption {
+	return func(c *serverConfig) {
+		c.serverCfg.SetSignResponses(opts)
+	}
 }
 
 // WithMaxBodyBytes caps inbound A2A JSON-RPC request body sizes (default 1 MiB).
 func WithMaxBodyBytes(n int64) ServerOption {
 	return func(c *serverConfig) {
-		if n > 0 {
-			c.maxBodyBytes = n
-		}
+		c.serverCfg.SetMaxBodyBytes(n)
 	}
 }
 
@@ -210,9 +211,7 @@ func WithServerDebugLogging(enabled bool) ServerOption {
 type Server struct {
 	engine                 *transport.EnvelopeEngine
 	supportedOps           map[string]bool
-	basePath               string
-	verifyOpts             *signing.VerifyOptions
-	requireSignatures      bool
+	serverCfg              transport.HTTPServerConfig
 	maxBodyBytes           int64
 	extensionURI           string
 	requireExtensionHeader bool
@@ -220,6 +219,7 @@ type Server struct {
 	agentCardHandler       http.Handler
 	taskStore              TaskStore
 	taskTTL                time.Duration
+	serveHandler           http.Handler
 	configErr              error
 }
 
@@ -299,9 +299,8 @@ func newHandlerFromWrapper(wrapper *transport.ServiceWrapper, cfg serverConfig) 
 }
 
 func newServer(engine *transport.EnvelopeEngine, cfg serverConfig) *Server {
-	if cfg.maxBodyBytes <= 0 {
-		cfg.maxBodyBytes = defaultMaxBodyBytes
-	}
+	maxBodyBytes := cfg.serverCfg.EffectiveMaxBodyBytes()
+	cfg.serverCfg.MaxBodyBytes = maxBodyBytes
 	if cfg.taskTTL <= 0 {
 		cfg.taskTTL = defaultTaskTTL
 	}
@@ -329,20 +328,32 @@ func newServer(engine *transport.EnvelopeEngine, cfg serverConfig) *Server {
 		cardHandler = AgentCardHandler(card)
 	}
 
-	return &Server{
+	clock := time.Now
+	if engine != nil {
+		clock = engine.Clock()
+	}
+	respSignMW, respSignInitErr := cfg.serverCfg.ResponseSigningMiddleware(clock)
+
+	s := &Server{
 		engine:                 engine,
 		supportedOps:           cfg.supportedOps,
-		basePath:               cfg.basePath,
-		verifyOpts:             cfg.verifyOpts,
-		requireSignatures:      cfg.requireSignatures,
-		maxBodyBytes:           cfg.maxBodyBytes,
+		serverCfg:              cfg.serverCfg,
+		maxBodyBytes:           maxBodyBytes,
 		extensionURI:           extURI,
 		requireExtensionHeader: cfg.requireExtensionHeader,
 		agentCard:              card,
 		agentCardHandler:       cardHandler,
 		taskStore:              cfg.taskStore,
 		taskTTL:                cfg.taskTTL,
+		configErr:              respSignInitErr,
 	}
+	core := http.HandlerFunc(s.serveHTTP)
+	if respSignMW != nil {
+		s.serveHandler = respSignMW(core)
+	} else {
+		s.serveHandler = core
+	}
+	return s
 }
 
 // AgentCard returns a copy of the configured [AgentCard], or nil if disabled.
@@ -376,7 +387,7 @@ func (s *Server) RequireSignatures() bool {
 	if s == nil {
 		return false
 	}
-	return s.requireSignatures || s.verifyOpts != nil
+	return s.serverCfg.SignaturesRequired()
 }
 
 // MaxBodyBytes returns the configured inbound request body limit in bytes.
@@ -419,14 +430,22 @@ func (s *Server) VerifyHTTPRequest(r *http.Request) (*signing.VerifyResult, cont
 
 // ServeHTTP implements [http.Handler].
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	transport.RequestIDMiddleware(http.HandlerFunc(s.serveHTTP)).ServeHTTP(w, r)
+	transport.RequestIDMiddleware(http.HandlerFunc(s.serveEntry)).ServeHTTP(w, r)
 }
 
-func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request) {
 	if s != nil && s.configErr != nil {
 		writeRPCError(w, http.StatusInternalServerError, nil, CodeInternalError, "server misconfiguration", s.extensionURI)
 		return
 	}
+	if s != nil && s.serveHandler != nil {
+		s.serveHandler.ServeHTTP(w, r)
+		return
+	}
+	s.serveHTTP(w, r)
+}
+
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	hook := s.telemetryHook()
 	ctx := telemetry.ExtractHTTP(r.Context(), hook, r.Header)
 	if ctx != r.Context() {
@@ -460,17 +479,17 @@ func (s *Server) isAgentCardPath(path string) bool {
 	if path == WellKnownAgentCardPath {
 		return true
 	}
-	if s.basePath != "" && path == s.basePath+WellKnownAgentCardPath {
+	if s.serverCfg.BasePath != "" && path == s.serverCfg.BasePath+WellKnownAgentCardPath {
 		return true
 	}
 	return false
 }
 
 func (s *Server) isRPCPath(path string) bool {
-	if s.basePath == "" {
+	if s.serverCfg.BasePath == "" {
 		return path == "/" || path == ""
 	}
-	return path == s.basePath || path == s.basePath+"/"
+	return path == s.serverCfg.BasePath || path == s.serverCfg.BasePath+"/"
 }
 
 func (s *Server) telemetryHook() telemetry.Hook {
@@ -493,7 +512,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		body      []byte
 		err       error
 	)
-	if s.requireSignatures || s.verifyOpts != nil {
+	if s.serverCfg.SignaturesRequired() {
 		var nextCtx context.Context
 		verifyRes, nextCtx, err = s.verifyRequest(r)
 		if err != nil {
@@ -1009,23 +1028,7 @@ func (s *Server) buildTaskFromResult(op, resourceID string, inMsg Message, res *
 
 func (s *Server) verifyRequest(r *http.Request) (*signing.VerifyResult, context.Context, error) {
 	ctx := r.Context()
-	opts := signing.VerifyOptions{
-		RequireContentDigest: true,
-		MaxBodyBytes:         s.maxBodyBytes,
-		Clock:                s.clock(),
-	}
-	if s.verifyOpts != nil {
-		opts = *s.verifyOpts
-		if opts.MaxBodyBytes <= 0 || opts.MaxBodyBytes > s.maxBodyBytes {
-			opts.MaxBodyBytes = s.maxBodyBytes
-		}
-		if opts.Clock == nil {
-			opts.Clock = s.clock()
-		}
-		if !opts.RequireContentDigest && s.verifyOpts.RequireContentDigest {
-			opts.RequireContentDigest = true
-		}
-	}
+	opts := s.serverCfg.ResolveVerifyOptions(r, s.clock())
 	var profileResolver transport.InboundProfileResolver
 	if s.engine != nil {
 		profileResolver = s.engine

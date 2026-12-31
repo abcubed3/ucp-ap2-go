@@ -71,20 +71,10 @@ func WrapServerHandler(next http.Handler, opts ServerMiddlewareOptions) http.Han
 		signedNext   http.Handler
 		respSignInit error
 	)
-	if opts.SignResponses != nil {
-		signOpts := *opts.SignResponses
-		if signOpts.Clock == nil {
-			signOpts.Clock = clock
-		}
-		if signOpts.MaxBodyBytes <= 0 {
-			signOpts.MaxBodyBytes = maxBodyBytes
-		}
-		mw, err := signing.NewResponseSigningMiddleware(signOpts)
-		if err != nil {
-			respSignInit = err
-		} else {
-			signedNext = mw(next)
-		}
+	if mw, err := transport.NewResponseSigningMiddleware(opts.SignResponses, clock, maxBodyBytes); err != nil {
+		respSignInit = err
+	} else if mw != nil {
+		signedNext = mw(next)
 	}
 
 	verifyRequired := opts.RequireSignatures || opts.VerifyOptions != nil
@@ -133,20 +123,7 @@ func verifyInboundConnectRequest(
 	hook telemetry.Hook,
 ) (context.Context, error) {
 	ctx := r.Context()
-	verifyOpts := signing.VerifyOptions{
-		RequireContentDigest: true,
-		MaxBodyBytes:         maxBodyBytes,
-		Clock:                clock,
-	}
-	if opts.VerifyOptions != nil {
-		verifyOpts = *opts.VerifyOptions
-		if verifyOpts.MaxBodyBytes <= 0 || verifyOpts.MaxBodyBytes > maxBodyBytes {
-			verifyOpts.MaxBodyBytes = maxBodyBytes
-		}
-		if verifyOpts.Clock == nil {
-			verifyOpts.Clock = clock
-		}
-	}
+	verifyOpts := transport.ResolveVerifyOptions(r, opts.VerifyOptions, maxBodyBytes, clock)
 
 	var profileResolver transport.InboundProfileResolver
 	if opts.Engine != nil {

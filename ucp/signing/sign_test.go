@@ -241,6 +241,55 @@ func TestResponseSigningMiddleware(t *testing.T) {
 	}
 }
 
+func TestVerifyAllowMissingContentDigest(t *testing.T) {
+	priv := generateTestP256Key(t)
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	makePostWithoutDigest := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "https://merchant.example/checkout-sessions", bytes.NewReader([]byte(`{"hello":"world"}`)))
+		req.Host = "merchant.example"
+		if err := SignRequest(req, SignOptions{
+			KeyID:             "k1",
+			PrivateKey:        priv,
+			Clock:             clock,
+			CoveredComponents: []string{"@method", "@authority", "@path"},
+		}); err != nil {
+			t.Fatalf("SignRequest: %v", err)
+		}
+		req.Header.Del("Content-Digest")
+		return req
+	}
+
+	// Fail closed by default.
+	if _, err := VerifyRequest(makePostWithoutDigest(), VerifyOptions{
+		Resolver: StaticKeyResolver("k1", &priv.PublicKey),
+		Clock:    clock,
+	}); !errors.Is(err, ErrMissingComponent) {
+		t.Fatalf("default VerifyRequest without Content-Digest err = %v, want ErrMissingComponent", err)
+	}
+
+	// Explicit opt-out allows missing Content-Digest on body-bearing request.
+	if _, err := VerifyRequest(makePostWithoutDigest(), VerifyOptions{
+		Resolver:                  StaticKeyResolver("k1", &priv.PublicKey),
+		Clock:                     clock,
+		AllowMissingContentDigest: true,
+	}); err != nil {
+		t.Fatalf("VerifyRequest(AllowMissingContentDigest=true): %v", err)
+	}
+
+	// Even with AllowMissingContentDigest=true, a present invalid Content-Digest is still rejected.
+	badDigestReq := makePostWithoutDigest()
+	badDigestReq.Header.Set("Content-Digest", "sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:")
+	if _, err := VerifyRequest(badDigestReq, VerifyOptions{
+		Resolver:                  StaticKeyResolver("k1", &priv.PublicKey),
+		Clock:                     clock,
+		AllowMissingContentDigest: true,
+	}); err == nil {
+		t.Fatal("expected VerifyRequest to reject tampered Content-Digest header even with AllowMissingContentDigest=true")
+	}
+}
+
 type testCA struct {
 	key  *ecdsa.PrivateKey
 	cert *x509.Certificate
