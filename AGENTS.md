@@ -141,6 +141,7 @@ go run ./tools/cmd/repo check fuzz --fuzztime 15s
 - **Upstream 6-target bidirectional Docker conformance**: `task check:conformance` (or `cd conformance && GOWORK=off go test -v -count=1 -timeout=20m ./...`, powered by `testcontainers-go`; set `SKIP_DOCKER_CONFORMANCE=1` locally only when Docker is intentionally unavailable; CI leaves it unset).
 - **Upstream drift check**: `task check:drift` (or `go run ./tools/cmd/repo check drift`) inspects all six targets in `conformance/upstream-lock.json` against upstream GitHub releases and branches (supports `--format json`, `--json-out`, `--markdown-out`, `--fail-on-drift`, and `GITHUB_TOKEN` to avoid unauthenticated API rate limits).
 - **Live integration tests** (`ucp/ucpcheck/live_integration_test.go`) are gated by `//go:build integration` and env vars (`UCP_SMOKE_URL`, `UCP_LIVE_PROXY_UPSTREAM`, `UCP_LIVE_ALLOW_LOOPBACK`).
+- **Static site & WASM demo deploys** (`.github/workflows/static.yml`): automatic deploys to Firebase Hosting (`abcubed3dev`) trigger via `workflow_run` only after `CI` succeeds on `main` pushes and `scripts/detect-static-deploy-changes.sh` detects site/WASM-relevant changes since the last deployed commit. For urgent site deploys while an unrelated `CI` check is failing (or to force a redeploy), run `.github/workflows/static.yml` manually via `workflow_dispatch`, which bypasses change detection and deploys `main`.
 
 ---
 
