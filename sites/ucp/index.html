@@ -191,7 +191,25 @@
                 <span><strong>Webhooks</strong> RFC 9421 verified</span>
               </div>
             </div>
-            <div class="demo-frame-wrap" id="demo-frame-wrap" hidden></div>
+            <div class="demo-frame-wrap" id="demo-frame-wrap" hidden>
+              <div class="demo-frame-bar" role="toolbar" aria-label="UCP Deal Hunter controls">
+                <div class="demo-frame-meta">
+                  <span class="demo-frame-title">UCP DEAL HUNTER</span>
+                  <span class="demo-frame-divider" aria-hidden="true"></span>
+                  <span class="demo-frame-status" id="demo-status-pill">
+                    <i class="demo-frame-dot is-loading" id="demo-status-dot" aria-hidden="true"></i>
+                    <span id="demo-status-label" role="status" aria-live="polite" aria-atomic="true">Loading Go WASM…</span>
+                  </span>
+                  <span class="demo-frame-badge" id="demo-runtime-badge">LLM: wasm</span>
+                </div>
+                <div class="demo-frame-actions">
+                  <button type="button" class="demo-frame-btn" id="demo-reset-btn" disabled>Reset Session</button>
+                  <button type="button" class="demo-frame-btn demo-frame-btn-retry" id="demo-retry-btn" hidden>Retry</button>
+                  <a class="demo-frame-btn demo-frame-link" href="./demo/">Open fullscreen demo <span aria-hidden="true">↗</span></a>
+                </div>
+                <span class="sr-only" id="demo-alert-region" role="alert" aria-live="assertive" aria-atomic="true"></span>
+              </div>
+            </div>
           </div>
         </div>
       </section>
