@@ -351,25 +351,10 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 		return nil, fmt.Errorf("%w: Authorizer callback is required", ErrInvalidProcessorConfig)
 	}
 	now := p.clock()
-
-	chainToken, tokenID, compTxnID, compRef, err := p.resolveChainToken(ctx, req, now)
-	if err != nil {
-		return nil, err
-	}
-
-	sdAlg := extractChainSDAlg(chainToken)
-	checkoutHash, checkoutCtx, err := p.resolveCheckoutBinding(ctx, req, sdAlg, now)
-	if err != nil {
-		return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), mapVerifyErrCode(err), err.Error(), now, err)
-	}
-	if compTxnID != "" && subtle.ConstantTimeCompare([]byte(compTxnID), []byte(checkoutHash)) != 1 {
-		bindErr := fmt.Errorf("%w: CP composite token transaction_id %q != checkout_hash %q", verify.ErrPaymentBindingMismatch, compTxnID, checkoutHash)
-		return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, bindErr.Error(), now, bindErr)
-	}
+	fixedNow := func() time.Time { return now }
 
 	opts := p.baseOpts
-	opts.Clock = func() time.Time { return now }
-	opts.ExpectedTransactionID = checkoutHash
+	opts.Clock = fixedNow
 	if req.OpenCheckoutSDHash != "" {
 		opts.ExpectedOpenCheckoutHash = req.OpenCheckoutSDHash
 	}
@@ -383,9 +368,104 @@ func (p *Processor) verifyAndSettlePayment(ctx context.Context, req SettleReques
 		opts.InstrumentRegistry = p.instRegistry
 	}
 
-	verifiedPay, err := verify.VerifyPaymentMandateChain(ctx, chainToken, opts)
-	if err != nil {
-		return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), mapVerifyErrCode(err), err.Error(), now, err)
+	isComposite := req.PaymentToken != "" && p.cpPub != nil && strings.Count(req.PaymentToken, ".") == 2 && !strings.Contains(req.PaymentToken, "~")
+	chainAlreadyPresent := req.PaymentMandateChain != "" && !isComposite
+
+	var (
+		chainToken   string
+		tokenID      string
+		compTxnID    string
+		compRef      string
+		checkoutHash string
+		checkoutCtx  *verify.CheckoutContext
+		verifiedPay  *verify.VerifiedPaymentChain
+	)
+
+	if chainAlreadyPresent {
+		chainToken = req.PaymentMandateChain
+		tokenID = req.PaymentToken
+		sdAlg := extractChainSDAlg(chainToken)
+
+		payCryptoOpts := opts
+		payCryptoOpts.Observer = nil
+
+		payCryptoCtx, cancelPayCrypto := context.WithCancel(ctx)
+		defer cancelPayCrypto()
+
+		var (
+			payCryptoErr error
+			wg           sync.WaitGroup
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			verifiedPay, payCryptoErr = verify.VerifyPaymentChainCrypto(payCryptoCtx, chainToken, payCryptoOpts)
+		}()
+
+		var chkErr error
+		checkoutHash, checkoutCtx, _, chkErr = p.resolveCheckoutBindingStage(ctx, req, sdAlg, false, now)
+		if chkErr != nil {
+			cancelPayCrypto()
+		}
+		wg.Wait()
+
+		if chkErr != nil {
+			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), mapVerifyErrCode(chkErr), chkErr.Error(), now, chkErr)
+		}
+
+		opts.ExpectedTransactionID = checkoutHash
+		if payErr := p.finalizePaymentVerification(ctx, verifiedPay, payCryptoErr, chainToken, opts, now); payErr != nil {
+			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), mapVerifyErrCode(payErr), payErr.Error(), now, payErr)
+		}
+	} else {
+		chkCtx, cancelChk := context.WithCancel(ctx)
+		defer cancelChk()
+
+		var (
+			tokenErr error
+			wg       sync.WaitGroup
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			chainToken, tokenID, compTxnID, compRef, tokenErr = p.resolveChainToken(ctx, req, now)
+			if tokenErr != nil {
+				cancelChk()
+			}
+		}()
+
+		var (
+			canonPayload []byte
+			chkErr       error
+		)
+		checkoutHash, checkoutCtx, canonPayload, chkErr = p.resolveCheckoutBindingStage(chkCtx, req, vdc.HashAlgSHA256, true, now)
+		wg.Wait()
+
+		// Enforce resolveChainToken error priority before failWithSignedRejection.
+		if tokenErr != nil {
+			return nil, tokenErr
+		}
+
+		// Recompute only the checkout digest if the resolved chain uses a non-SHA-256 _sd_alg,
+		// and perform deferred ExpectedCheckoutHash parity check.
+		if chkErr == nil {
+			actualSDAlg := extractChainSDAlg(chainToken)
+			checkoutHash, chkErr = finalizeCheckoutBindingDigest(req, checkoutHash, canonPayload, vdc.HashAlgSHA256, actualSDAlg)
+		}
+		if chkErr != nil {
+			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), mapVerifyErrCode(chkErr), chkErr.Error(), now, chkErr)
+		}
+		if compTxnID != "" && subtle.ConstantTimeCompare([]byte(compTxnID), []byte(checkoutHash)) != 1 {
+			bindErr := fmt.Errorf("%w: CP composite token transaction_id %q != checkout_hash %q", verify.ErrPaymentBindingMismatch, compTxnID, checkoutHash)
+			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), receipt.ErrCodeInvalidMandate, bindErr.Error(), now, bindErr)
+		}
+
+		opts.ExpectedTransactionID = checkoutHash
+		var payErr error
+		verifiedPay, payErr = verify.VerifyPaymentMandateChain(ctx, chainToken, opts)
+		if payErr != nil {
+			return p.failWithSignedRejection(ctx, chainToken, randomProcID("pay_err_", now), mapVerifyErrCode(payErr), payErr.Error(), now, payErr)
+		}
 	}
 	if compRef != "" && subtle.ConstantTimeCompare([]byte(compRef), []byte(verifiedPay.ClosedPaymentReference)) != 1 {
 		bindErr := fmt.Errorf("%w: CP composite reference mismatch", verify.ErrPaymentBindingMismatch)
@@ -584,7 +664,50 @@ func (p *Processor) resolveChainToken(ctx context.Context, req SettleRequest, no
 	return "", "", "", "", fmt.Errorf("%w: PaymentMandateChain or resolvable PaymentToken is required", verify.ErrInvalidMandate)
 }
 
-func (p *Processor) resolveCheckoutBinding(ctx context.Context, req SettleRequest, sdAlg string, now time.Time) (string, *verify.CheckoutContext, error) {
+func (p *Processor) finalizePaymentVerification(ctx context.Context, verifiedPay *verify.VerifiedPaymentChain, payCryptoErr error, chainToken string, opts verify.ChainVerifyOptions, now time.Time) (err error) {
+	var endSpan func(telemetry.VerifyEvent)
+	ev := telemetry.VerifyEvent{
+		Mode: telemetry.ModeAutonomous,
+		VCT:  mandate.VCTPaymentMandate,
+	}
+	if opts.Observer != nil {
+		_, endSpan = telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
+		defer func() {
+			ev.Outcome = telemetry.OutcomeSuccess
+			ev.Duration = p.clock().Sub(now)
+			if err != nil {
+				ev.Outcome = telemetry.OutcomeFailure
+				if ev.ErrCode == "" {
+					ev.ErrCode = verify.ErrorCode(err)
+				}
+				ev.Err = err
+			}
+			endSpan(ev)
+		}()
+	}
+	if payCryptoErr != nil {
+		return payCryptoErr
+	}
+	ev.ChainDepth = verifiedPay.ChainDepth
+	if verifiedPay.HashMode != "" {
+		ev.HashMode = verifiedPay.HashMode
+	} else {
+		ev.HashMode = telemetry.HashModeNone
+	}
+	ev.SDAlg = verifiedPay.SDAlg
+	if err := verify.EvaluatePaymentChainBindings(verifiedPay, chainToken, opts); err != nil {
+		return err
+	}
+	if len(verifiedPay.OpenMandates) > 0 {
+		ev.VCT = mandate.VCTOpenPaymentMandate
+	} else {
+		ev.VCT = mandate.VCTPaymentMandate
+	}
+	ev.Mode = verifiedPay.Mode
+	return nil
+}
+
+func (p *Processor) resolveCheckoutBindingStage(ctx context.Context, req SettleRequest, sdAlg string, deferExpectedHashCheck bool, now time.Time) (string, *verify.CheckoutContext, []byte, error) {
 	if req.CheckoutJWT != "" {
 		merchPub := req.MerchantPublicKey
 		if merchPub == nil {
@@ -597,22 +720,22 @@ func (p *Processor) resolveCheckoutBinding(ctx context.Context, req SettleReques
 		if merchPub == nil && keyProv != nil {
 			hdr, err := vdc.ParseUnverifiedJWSHeader(req.CheckoutJWT)
 			if err != nil {
-				return "", nil, fmt.Errorf("%w: %w", verify.ErrSignatureInvalid, err)
+				return "", nil, nil, fmt.Errorf("%w: %w", verify.ErrSignatureInvalid, err)
 			}
 			merchPub, err = keyProv.ResolveKey(ctx, hdr, now)
 			if err != nil {
-				return "", nil, fmt.Errorf("%w: %w", verify.ErrSignatureInvalid, err)
+				return "", nil, nil, fmt.Errorf("%w: %w", verify.ErrSignatureInvalid, err)
 			}
 		}
 		if merchPub == nil {
-			return "", nil, fmt.Errorf("%w: MerchantPublicKey required to verify checkout_jwt", verify.ErrSignatureInvalid)
+			return "", nil, nil, fmt.Errorf("%w: MerchantPublicKey required to verify checkout_jwt", verify.ErrSignatureInvalid)
 		}
 		if sdAlg == "" {
 			sdAlg = vdc.HashAlgSHA256
 		}
 		chkHash, err := vdc.DigestTokenWithAlg(sdAlg, req.CheckoutJWT)
 		if err != nil {
-			return "", nil, fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
+			return "", nil, nil, fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
 		}
 		jwtCfg := p.baseOpts.CheckoutJWTConfig
 		if len(req.AllowedCheckoutJWTAlgs) > 0 {
@@ -620,42 +743,78 @@ func (p *Processor) resolveCheckoutBinding(ctx context.Context, req SettleReques
 		}
 		parsedJWT, err := vdc.VerifyCheckoutJWT(merchPub, req.CheckoutJWT, chkHash, sdAlg, jwtCfg)
 		if err != nil {
-			return "", nil, fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
+			return "", nil, nil, fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
 		}
-		if req.ExpectedCheckoutHash != "" && subtle.ConstantTimeCompare([]byte(chkHash), []byte(req.ExpectedCheckoutHash)) != 1 {
-			return "", nil, fmt.Errorf("%w: checkout_jwt hash != ExpectedCheckoutHash", verify.ErrCheckoutDigestMismatch)
+		if !deferExpectedHashCheck && req.ExpectedCheckoutHash != "" && subtle.ConstantTimeCompare([]byte(chkHash), []byte(req.ExpectedCheckoutHash)) != 1 {
+			return "", nil, nil, fmt.Errorf("%w: checkout_jwt hash != ExpectedCheckoutHash", verify.ErrCheckoutDigestMismatch)
 		}
 		chkCtx, err := verify.ExtractCheckoutContext(parsedJWT.Payload)
 		if err != nil {
-			return "", nil, err
+			return "", nil, nil, err
 		}
-		return chkHash, chkCtx, nil
+		return chkHash, chkCtx, nil, nil
 	}
 	if req.ExpectedCheckoutHash != "" {
-		var chkCtx *verify.CheckoutContext
+		var (
+			chkCtx *verify.CheckoutContext
+			canon  []byte
+		)
 		if len(req.CheckoutPayload) > 0 {
-			canon, err := jcs.Canonicalize(req.CheckoutPayload)
+			var err error
+			canon, err = jcs.Canonicalize(req.CheckoutPayload)
 			if err != nil {
-				return "", nil, fmt.Errorf("%w: invalid checkout payload: %w", verify.ErrCheckoutDigestMismatch, err)
+				return "", nil, nil, fmt.Errorf("%w: invalid checkout payload: %w", verify.ErrCheckoutDigestMismatch, err)
 			}
-			if sdAlg == "" {
-				sdAlg = vdc.HashAlgSHA256
-			}
-			payloadHash, err := vdc.DigestTokenWithAlg(sdAlg, string(canon))
-			if err != nil {
-				return "", nil, fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
-			}
-			if subtle.ConstantTimeCompare([]byte(payloadHash), []byte(req.ExpectedCheckoutHash)) != 1 {
-				return "", nil, fmt.Errorf("%w: checkout_payload hash != ExpectedCheckoutHash", verify.ErrCheckoutDigestMismatch)
+			if !deferExpectedHashCheck {
+				if sdAlg == "" {
+					sdAlg = vdc.HashAlgSHA256
+				}
+				payloadHash, err := vdc.DigestTokenWithAlg(sdAlg, string(canon))
+				if err != nil {
+					return "", nil, nil, fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
+				}
+				if subtle.ConstantTimeCompare([]byte(payloadHash), []byte(req.ExpectedCheckoutHash)) != 1 {
+					return "", nil, nil, fmt.Errorf("%w: checkout_payload hash != ExpectedCheckoutHash", verify.ErrCheckoutDigestMismatch)
+				}
 			}
 			chkCtx, err = verify.ExtractCheckoutContext(req.CheckoutPayload)
 			if err != nil {
-				return "", nil, err
+				return "", nil, nil, err
 			}
 		}
-		return req.ExpectedCheckoutHash, chkCtx, nil
+		return req.ExpectedCheckoutHash, chkCtx, canon, nil
 	}
-	return "", nil, verify.ErrMissingCheckoutBinding
+	return "", nil, nil, verify.ErrMissingCheckoutBinding
+}
+
+func finalizeCheckoutBindingDigest(req SettleRequest, initialHash string, canonPayload []byte, initialSDAlg, actualSDAlg string) (string, error) {
+	if actualSDAlg == "" {
+		actualSDAlg = vdc.HashAlgSHA256
+	}
+	if req.CheckoutJWT != "" {
+		chkHash := initialHash
+		if actualSDAlg != initialSDAlg {
+			var err error
+			chkHash, err = vdc.DigestTokenWithAlg(actualSDAlg, req.CheckoutJWT)
+			if err != nil {
+				return "", fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
+			}
+		}
+		if req.ExpectedCheckoutHash != "" && subtle.ConstantTimeCompare([]byte(chkHash), []byte(req.ExpectedCheckoutHash)) != 1 {
+			return "", fmt.Errorf("%w: checkout_jwt hash != ExpectedCheckoutHash", verify.ErrCheckoutDigestMismatch)
+		}
+		return chkHash, nil
+	}
+	if req.ExpectedCheckoutHash != "" && len(canonPayload) > 0 {
+		payloadHash, err := vdc.DigestTokenWithAlg(actualSDAlg, string(canonPayload))
+		if err != nil {
+			return "", fmt.Errorf("%w: %w", verify.ErrCheckoutDigestMismatch, err)
+		}
+		if subtle.ConstantTimeCompare([]byte(payloadHash), []byte(req.ExpectedCheckoutHash)) != 1 {
+			return "", fmt.Errorf("%w: checkout_payload hash != ExpectedCheckoutHash", verify.ErrCheckoutDigestMismatch)
+		}
+	}
+	return initialHash, nil
 }
 
 func extractChainSDAlg(chainToken string) string {

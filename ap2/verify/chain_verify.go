@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"ap2.abcubed3.dev/jcs"
@@ -262,20 +263,77 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 	spanCtx, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
 	defer finishVerifyEvent(endSpan, &ev, clk, now, &err)
 
-	parsed, err := vdc.VerifyChain(spanCtx, chainToken, buildVDCVerifyOpts(opts, now))
+	payRes, err := verifyPaymentChainCrypto(spanCtx, chainToken, opts, now)
+	if err != nil {
+		return nil, err
+	}
+	ev.ChainDepth = payRes.ChainDepth
+	if payRes.HashMode != "" {
+		ev.HashMode = payRes.HashMode
+	} else {
+		ev.HashMode = telemetry.HashModeNone
+	}
+	ev.SDAlg = payRes.SDAlg
+
+	if err := evaluatePaymentChainBindings(payRes, chainToken, opts, now); err != nil {
+		return nil, err
+	}
+
+	if len(payRes.OpenMandates) > 0 {
+		ev.VCT = mandate.VCTOpenPaymentMandate
+	} else {
+		ev.VCT = mandate.VCTPaymentMandate
+	}
+	ev.Mode = payRes.Mode
+
+	return payRes, nil
+}
+
+// VerifyPaymentChainCrypto executes the independent cryptographic stage of
+// Payment Mandate chain verification (key resolution, dSD-JWT signature and
+// disclosure verification, mandate decoding, and ClosedPaymentReference
+// computation) without evaluating cross-mandate bindings, constraints,
+// InstrumentRegistry callbacks, or telemetry observers. Call
+// [EvaluatePaymentChainBindings] on the returned chain once cross-mandate
+// expectations are resolved.
+//
+//nolint:revive // Function name matches AP2 v0.2 verification API conventions.
+func VerifyPaymentChainCrypto(ctx context.Context, chainToken string, opts ChainVerifyOptions) (*VerifiedPaymentChain, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clk := opts.Clock
+	if clk == nil {
+		clk = time.Now
+	}
+	return verifyPaymentChainCrypto(ctx, chainToken, opts, clk())
+}
+
+// EvaluatePaymentChainBindings executes the post-crypto binding and constraint
+// stage of Payment Mandate verification (ExpectedTransactionID, OpenPaymentMandate
+// constraint evaluation with ExpectedOpenCheckoutHash, and InstrumentRegistry
+// validation) on a chain previously verified by [VerifyPaymentChainCrypto].
+//
+//nolint:revive // Function name matches AP2 v0.2 verification API conventions.
+func EvaluatePaymentChainBindings(res *VerifiedPaymentChain, chainToken string, opts ChainVerifyOptions) error {
+	if res == nil || res.ClosedMandate == nil {
+		return fmt.Errorf("%w: nil verified payment chain", ErrInvalidMandate)
+	}
+	clk := opts.Clock
+	if clk == nil {
+		clk = time.Now
+	}
+	return evaluatePaymentChainBindings(res, chainToken, opts, clk())
+}
+
+func verifyPaymentChainCrypto(ctx context.Context, chainToken string, opts ChainVerifyOptions, now time.Time) (*VerifiedPaymentChain, error) {
+	parsed, err := vdc.VerifyChain(ctx, chainToken, buildVDCVerifyOpts(opts, now))
 	if err != nil {
 		return nil, mapVDCError(err)
 	}
 	if len(parsed.Hops) == 0 {
 		return nil, fmt.Errorf("%w: empty chain", ErrInvalidMandate)
 	}
-	ev.ChainDepth = len(parsed.Hops)
-	if parsed.HashMode != "" {
-		ev.HashMode = parsed.HashMode
-	} else {
-		ev.HashMode = telemetry.HashModeNone
-	}
-	ev.SDAlg = parsed.TerminalHop.SDAlg
 
 	startIdx := 0
 	if opts.AllowDPCRoot && len(parsed.Hops) > 1 {
@@ -328,8 +386,37 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 		return nil, fmt.Errorf("%w: terminal: %w", ErrInvalidMandate, err)
 	}
 
+	canonTermJWT, err := vdc.CanonicalizeCompactJWS(termHop.IssuerJWT)
+	if err != nil {
+		return nil, fmt.Errorf("%w: canonicalizing ClosedPaymentReference: %w", ErrSignatureInvalid, err)
+	}
+	closedRef, err := vdc.DigestTokenWithAlg(termHop.SDAlg, canonTermJWT)
+	if err != nil {
+		return nil, fmt.Errorf("%w: computing ClosedPaymentReference: %w", ErrDisclosureTampered, err)
+	}
+
+	mode := telemetry.ModeDirect
+	if len(openMandates) > 0 {
+		mode = telemetry.ModeAutonomous
+	}
+
+	return &VerifiedPaymentChain{
+		Mode:                   mode,
+		ClosedMandate:          &closed,
+		OpenMandates:           openMandates,
+		ChainDepth:             len(parsed.Hops),
+		HashMode:               parsed.HashMode,
+		SDAlg:                  termHop.SDAlg,
+		OpenPaymentSDHash:      openSDHash,
+		ClosedPaymentReference: closedRef,
+		ParsedChain:            parsed,
+	}, nil
+}
+
+func evaluatePaymentChainBindings(res *VerifiedPaymentChain, chainToken string, opts ChainVerifyOptions, now time.Time) error {
+	closed := res.ClosedMandate
 	if opts.ExpectedTransactionID != "" && subtle.ConstantTimeCompare([]byte(closed.TransactionID), []byte(opts.ExpectedTransactionID)) != 1 {
-		return nil, fmt.Errorf("%w: payment.transaction_id %q != expected %q", ErrPaymentBindingMismatch, closed.TransactionID, opts.ExpectedTransactionID)
+		return fmt.Errorf("%w: payment.transaction_id %q != expected %q", ErrPaymentBindingMismatch, closed.TransactionID, opts.ExpectedTransactionID)
 	}
 
 	usage := opts.Usage
@@ -356,46 +443,17 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 	}
 
 	reg := effectiveConstraintRegistry(opts.Registry)
-	for i, opm := range openMandates {
-		if err := reg.EvaluatePayment(opm, &closed, opts.ExpectedOpenCheckoutHash, usage); err != nil {
-			return nil, fmt.Errorf("open payment hop %d: %w", i, err)
+	for i, opm := range res.OpenMandates {
+		if err := reg.EvaluatePayment(opm, closed, opts.ExpectedOpenCheckoutHash, usage); err != nil {
+			return fmt.Errorf("open payment hop %d: %w", i, err)
 		}
 	}
 	if opts.InstrumentRegistry != nil {
-		if err := opts.InstrumentRegistry.ValidateAndBind(closed.PaymentInstrument, &closed, chainToken); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrInstrumentDisallowed, err)
+		if err := opts.InstrumentRegistry.ValidateAndBind(closed.PaymentInstrument, closed, chainToken); err != nil {
+			return fmt.Errorf("%w: %w", ErrInstrumentDisallowed, err)
 		}
 	}
-
-	canonTermJWT, err := vdc.CanonicalizeCompactJWS(termHop.IssuerJWT)
-	if err != nil {
-		return nil, fmt.Errorf("%w: canonicalizing ClosedPaymentReference: %w", ErrSignatureInvalid, err)
-	}
-	closedRef, err := vdc.DigestTokenWithAlg(termHop.SDAlg, canonTermJWT)
-	if err != nil {
-		return nil, fmt.Errorf("%w: computing ClosedPaymentReference: %w", ErrDisclosureTampered, err)
-	}
-
-	mode := telemetry.ModeDirect
-	if len(openMandates) > 0 {
-		mode = telemetry.ModeAutonomous
-		ev.VCT = mandate.VCTOpenPaymentMandate
-	} else {
-		ev.VCT = mandate.VCTPaymentMandate
-	}
-	ev.Mode = mode
-
-	return &VerifiedPaymentChain{
-		Mode:                   mode,
-		ClosedMandate:          &closed,
-		OpenMandates:           openMandates,
-		ChainDepth:             len(parsed.Hops),
-		HashMode:               parsed.HashMode,
-		SDAlg:                  termHop.SDAlg,
-		OpenPaymentSDHash:      openSDHash,
-		ClosedPaymentReference: closedRef,
-		ParsedChain:            parsed,
-	}, nil
+	return nil
 }
 
 // VerifyDirectV2Context verifies a Direct-mode CheckoutMandate + PaymentMandate
@@ -423,9 +481,33 @@ func VerifyDirectV2Context(ctx context.Context, input DirectV2Input, opts ChainV
 	chkOpts := opts
 	chkOpts.Observer = nil
 	chkOpts.Clock = fixedNow
-	chkRes, err := VerifyCheckoutMandateChain(spanCtx, input.CheckoutMandateToken, chkOpts)
-	if err != nil {
-		return nil, err
+
+	payOpts := opts
+	payOpts.Observer = nil
+	payOpts.Clock = fixedNow
+
+	payCtx, cancelPay := context.WithCancel(spanCtx)
+	defer cancelPay()
+
+	var (
+		payRes *VerifiedPaymentChain
+		payErr error
+		wg     sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		payRes, payErr = verifyPaymentChainCrypto(payCtx, input.PaymentMandateToken, payOpts, now)
+	}()
+
+	chkRes, chkErr := VerifyCheckoutMandateChain(spanCtx, input.CheckoutMandateToken, chkOpts)
+	if chkErr != nil {
+		cancelPay()
+	}
+	wg.Wait()
+
+	if chkErr != nil {
+		return nil, chkErr
 	}
 	ev.ChainDepth = chkRes.ChainDepth
 	ev.HashMode = chkRes.HashMode
@@ -434,12 +516,11 @@ func VerifyDirectV2Context(ctx context.Context, input DirectV2Input, opts ChainV
 		return nil, fmt.Errorf("%w: Direct flow checkout mandate must not contain open delegation hops", ErrInvalidMandate)
 	}
 
-	payOpts := opts
-	payOpts.Observer = nil
-	payOpts.Clock = fixedNow
+	if payErr != nil {
+		return nil, payErr
+	}
 	payOpts.ExpectedTransactionID = chkRes.ClosedMandate.CheckoutHash
-	payRes, err := VerifyPaymentMandateChain(spanCtx, input.PaymentMandateToken, payOpts)
-	if err != nil {
+	if err := evaluatePaymentChainBindings(payRes, input.PaymentMandateToken, payOpts, now); err != nil {
 		return nil, err
 	}
 	if payRes.ChainDepth > ev.ChainDepth {
@@ -496,9 +577,33 @@ func VerifyAutonomousV2Context(ctx context.Context, input AutonomousV2Input, opt
 	chkOpts := opts
 	chkOpts.Observer = nil
 	chkOpts.Clock = fixedNow
-	chkRes, err := VerifyCheckoutMandateChain(spanCtx, input.CheckoutMandateChain, chkOpts)
-	if err != nil {
-		return nil, err
+
+	payOpts := opts
+	payOpts.Observer = nil
+	payOpts.Clock = fixedNow
+
+	payCtx, cancelPay := context.WithCancel(spanCtx)
+	defer cancelPay()
+
+	var (
+		payRes *VerifiedPaymentChain
+		payErr error
+		wg     sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		payRes, payErr = verifyPaymentChainCrypto(payCtx, input.PaymentMandateChain, payOpts, now)
+	}()
+
+	chkRes, chkErr := VerifyCheckoutMandateChain(spanCtx, input.CheckoutMandateChain, chkOpts)
+	if chkErr != nil {
+		cancelPay()
+	}
+	wg.Wait()
+
+	if chkErr != nil {
+		return nil, chkErr
 	}
 	ev.ChainDepth = chkRes.ChainDepth
 	ev.HashMode = chkRes.HashMode
@@ -507,13 +612,12 @@ func VerifyAutonomousV2Context(ctx context.Context, input AutonomousV2Input, opt
 		return nil, fmt.Errorf("%w: Autonomous checkout chain requires at least one OpenCheckoutMandate hop", ErrInvalidMandate)
 	}
 
-	payOpts := opts
-	payOpts.Observer = nil
-	payOpts.Clock = fixedNow
+	if payErr != nil {
+		return nil, payErr
+	}
 	payOpts.ExpectedTransactionID = chkRes.ClosedMandate.CheckoutHash
 	payOpts.ExpectedOpenCheckoutHash = chkRes.OpenCheckoutSDHash
-	payRes, err := VerifyPaymentMandateChain(spanCtx, input.PaymentMandateChain, payOpts)
-	if err != nil {
+	if err := evaluatePaymentChainBindings(payRes, input.PaymentMandateChain, payOpts, now); err != nil {
 		return nil, err
 	}
 	if payRes.ChainDepth > ev.ChainDepth {
