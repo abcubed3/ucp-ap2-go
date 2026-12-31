@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
+	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/verify"
 	"ucp.abcubed3.dev/ap2bridge"
 	"ucp.abcubed3.dev/schema"
 )
@@ -156,4 +159,59 @@ func BenchmarkCanonicalCheckoutWithoutAP2(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func BenchmarkVerifyCompletionRawPayload(b *testing.B) {
+	fx := newAutonomousBridgeFixture(b, 25000)
+	chk, req := fx.buildClosedCompletion(b, "chk_bench_raw", "jti_cc_bench", "jti_cp_bench", 14500)
+	digest, err := ap2bridge.CheckoutDigest(chk.WireJSON())
+	if err != nil {
+		b.Fatalf("CheckoutDigest: %v", err)
+	}
+	reqBytes, err := json.Marshal(req)
+	if err != nil {
+		b.Fatalf("Marshal CompleteCheckoutRequest: %v", err)
+	}
+
+	baseInput := ap2bridge.CompletionInput{
+		PreviousSession:               fx.session,
+		CurrentSession:                fx.session,
+		ExpectedCheckoutDigest:        digest,
+		ExpectedTotal:                 &mandate.Amount{Amount: 14500, Currency: "USD"},
+		ExpectedSKUs:                  []string{"SKU-1"},
+		UserPublicKey:                 fx.userJWK,
+		AgentPublicKey:                fx.agentJWK,
+		MerchantPublicKey:             &fx.merchantPriv.PublicKey,
+		ExpectedMerchantID:            fx.merchantID,
+		ExpectedAudience:              fx.merchantID,
+		ExpectedNonce:                 chk.ID,
+		VerifyPaymentMandateInProcess: true,
+		VerifyOptions: verify.ChainVerifyOptions{
+			Clock: func() time.Time { return fx.now.Add(1 * time.Minute) },
+		},
+	}
+
+	b.Run("RawPayload_NoStruct", func(b *testing.B) {
+		in := baseInput
+		in.CompleteRequestPayload = reqBytes
+		ctx := b.Context()
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := ap2bridge.VerifyCompletion(ctx, in); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("TypedStruct_NoRaw", func(b *testing.B) {
+		in := baseInput
+		in.CompleteRequest = req
+		ctx := b.Context()
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := ap2bridge.VerifyCompletion(ctx, in); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
