@@ -80,6 +80,51 @@ func BenchmarkProfileKeyResolver(b *testing.B) {
 	}
 }
 
+func BenchmarkProfileKeyResolverConstructAndLookup(b *testing.B) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		b.Fatal(err)
+	}
+	k, err := ECDSAPublicKeyToJWK("k1", &priv.PublicKey)
+	if err != nil {
+		b.Fatal(err)
+	}
+	prof := &discovery.Profile{
+		Keys: []discovery.SigningKey{k},
+	}
+	// Warm the JWK parse cache once.
+	if _, err := ProfileKeyResolver(prof)(b.Context(), "k1"); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		res := ProfileKeyResolver(prof)
+		if _, err := res(b.Context(), "k1"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkJWKToECDSAPublicKeyCached(b *testing.B) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		b.Fatal(err)
+	}
+	k, err := ECDSAPublicKeyToJWK("k1", &priv.PublicKey)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := JWKToECDSAPublicKey(k); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := JWKToECDSAPublicKey(k); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkParseDictionary(b *testing.B) {
 	const hdr = `sig1=("@method" "@authority" "@path" "content-digest" "ucp-agent");created=1700000000;keyid="k1";alg="ecdsa-p256-sha256"`
 	b.ReportAllocs()

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -740,6 +741,8 @@ type Fetcher struct {
 	refreshMu       sync.Mutex
 	lastRefresh     map[string]time.Time
 	refreshCooldown time.Duration
+
+	cloneCount atomic.Int64
 }
 
 // NewFetcher constructs an SSRF-hardened /.well-known/ucp discovery fetcher.
@@ -910,8 +913,31 @@ func (f *Fetcher) CacheLen() int {
 
 // FetchProfileURL fetches, verifies, and optionally caches a profile hosted at
 // the exact profileURL without rewriting its path to /.well-known/ucp.
+// The returned [*Profile] is a deep copy safe for independent mutation.
 func (f *Fetcher) FetchProfileURL(ctx context.Context, profileURL string) (*Profile, error) {
-	return f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false)
+	return f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false, false)
+}
+
+// FetchProfileURLReadOnly fetches, verifies, and optionally caches a profile
+// hosted at the exact profileURL without rewriting its path to /.well-known/ucp,
+// returning the shared immutable cached [*Profile] without deep cloning.
+//
+// Callers MUST treat the returned [*Profile] and all nested maps, slices, and
+// byte slices as strictly read-only. Callers that need to mutate the returned
+// profile must use [Fetcher.FetchProfileURL] or [CloneProfile].
+func (f *Fetcher) FetchProfileURLReadOnly(ctx context.Context, profileURL string) (*Profile, error) {
+	if f == nil {
+		return nil, fmt.Errorf("%w: nil discovery fetcher", ErrInvalidURL)
+	}
+	return f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false, true)
+}
+
+func (f *Fetcher) cloneForReturn(p *Profile) *Profile {
+	if p == nil {
+		return nil
+	}
+	f.cloneCount.Add(1)
+	return cloneProfile(p)
 }
 
 // RefreshProfileURL forces a cooldown-bounded singleflight refresh of
@@ -963,7 +989,7 @@ func (f *Fetcher) RefreshProfileURL(ctx context.Context, profileURL string) (*Pr
 					// Fail closed if the oldest entry is still inside the cooldown window.
 					if now.Before(oldestTime.Add(cooldown)) {
 						f.refreshMu.Unlock()
-						prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false)
+						prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false, false)
 						return prof, false, fetchErr
 					}
 					delete(f.lastRefresh, oldestKey)
@@ -976,17 +1002,18 @@ func (f *Fetcher) RefreshProfileURL(ctx context.Context, profileURL string) (*Pr
 	f.refreshMu.Unlock()
 
 	if !allowed {
-		prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false)
+		prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, false, false)
 		return prof, false, fetchErr
 	}
-	prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, true)
+	prof, fetchErr := f.fetchProfileResolved(ctx, profileURL, ValidateProfileURLWithOptions, true, false)
 	return prof, true, fetchErr
 }
 
 // FetchProfile fetches, verifies, and optionally caches the /.well-known/ucp profile
 // for baseURL, coalescing concurrent misses/revalidations for the same URL.
+// The returned [*Profile] is a deep copy safe for independent mutation.
 func (f *Fetcher) FetchProfile(ctx context.Context, baseURL string) (*Profile, error) {
-	return f.fetchProfileResolved(ctx, baseURL, EndpointURLWithOptions, false)
+	return f.fetchProfileResolved(ctx, baseURL, EndpointURLWithOptions, false, false)
 }
 
 func (f *Fetcher) fetchProfileResolved(
@@ -994,6 +1021,7 @@ func (f *Fetcher) fetchProfileResolved(
 	rawTarget string,
 	resolve func(string, URLValidationOptions) (*url.URL, error),
 	forceRefresh bool,
+	readOnly bool,
 ) (*Profile, error) {
 	start := f.clock()
 	scrubbedBase := ScrubURLForTelemetry(rawTarget)
@@ -1034,7 +1062,10 @@ func (f *Fetcher) fetchProfileResolved(
 				if ent.profile != nil {
 					ev.SpecVersion = ent.profile.UCP.Version
 				}
-				return ent.profile, nil
+				if readOnly {
+					return ent.profile, nil
+				}
+				return f.cloneForReturn(ent.profile), nil
 			}
 			staleETag = ent.etag
 			staleProfile = ent.profile
@@ -1068,7 +1099,10 @@ func (f *Fetcher) fetchProfileResolved(
 			if call.err != nil {
 				return nil, call.err
 			}
-			return cloneProfile(call.profile), nil
+			if readOnly {
+				return call.profile, nil
+			}
+			return f.cloneForReturn(call.profile), nil
 		}
 	}
 	call := &inflightFetch{done: make(chan struct{})}
@@ -1132,7 +1166,10 @@ func (f *Fetcher) fetchProfileResolved(
 		if call.err != nil {
 			return nil, call.err
 		}
-		return cloneProfile(call.profile), nil
+		if readOnly {
+			return call.profile, nil
+		}
+		return f.cloneForReturn(call.profile), nil
 	}
 }
 

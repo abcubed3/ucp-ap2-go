@@ -667,11 +667,7 @@ func resolveAuthKey(token string, cfg verifyAuthConfig) (crypto.PublicKey, error
 			if kid != "" && k.Kid != kid {
 				continue
 			}
-			jwk, err := SigningKeyToJWK(k)
-			if err != nil {
-				continue
-			}
-			pub, err := jwk.PublicKey()
+			_, pub, err := signingKeyToJWKAndPublicKey(k)
 			if err != nil {
 				continue
 			}

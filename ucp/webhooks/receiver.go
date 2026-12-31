@@ -354,7 +354,7 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			resolver = func(ctx context.Context, keyID string) (*ecdsa.PublicKey, error) {
 				if !profileFetched {
 					profileFetched = true
-					prof, fErr := r.fetcher.FetchProfileURL(ctx, agentProfileURL)
+					prof, fErr := r.fetcher.FetchProfileURLReadOnly(ctx, agentProfileURL)
 					if fErr != nil {
 						profileFetchErr = fmt.Errorf("%w: %w", errSenderProfileFetch, fErr)
 						return nil, profileFetchErr
@@ -425,7 +425,7 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// If fetcher is configured alongside an explicit resolver/publicKey, fetch
 	// the verified sender profile strictly POST-authentication.
 	if r.fetcher != nil && parsedAgent != nil && verifiedProf == nil {
-		if prof, fErr := r.fetcher.FetchProfileURL(req.Context(), parsedAgent.Profile); fErr == nil {
+		if prof, fErr := r.fetcher.FetchProfileURLReadOnly(req.Context(), parsedAgent.Profile); fErr == nil {
 			verifiedProf = prof
 		}
 	}

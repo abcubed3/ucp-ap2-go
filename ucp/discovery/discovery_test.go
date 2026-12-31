@@ -1640,3 +1640,171 @@ func TestFetchDocumentConditionalGuardrails(t *testing.T) {
 		t.Fatalf("SSRF err = %v, want ErrSSRFBlocked", err)
 	}
 }
+
+func TestFetchProfileMutationIsolationAndReadOnlyPointerReuse(t *testing.T) {
+	prof := sampleValidProfile(schema.SpecVersion)
+	prof.Keys = []SigningKey{{Kty: "EC", Crv: "P-256", Kid: "k1", Use: "sig", Alg: "ES256", X: "aaa", Y: "bbb"}}
+	payload, err := json.Marshal(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hits atomic.Int32
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Cache-Control", "max-age=60")
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = w.Write(payload)
+	}))
+
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	f := NewFetcher(WithHTTPClient(srv.Client()), WithClock(func() time.Time { return now }))
+
+	// 1. FetchProfileURL returns a clone; mutating it must not affect the cached entry.
+	p1, err := f.FetchProfileURL(t.Context(), "https://merchant.example/profile.json")
+	if err != nil {
+		t.Fatalf("FetchProfileURL: %v", err)
+	}
+	p1.UCP.Version = "mutated"
+	p1.Keys[0].Kid = "mutated-kid"
+	p1.UCP.Capabilities["injected.cap"] = []CapabilityEntry{{Version: "1"}}
+
+	p2, err := f.FetchProfileURL(t.Context(), "https://merchant.example/profile.json")
+	if err != nil {
+		t.Fatalf("FetchProfileURL(2): %v", err)
+	}
+	if p2 == p1 {
+		t.Fatal("FetchProfileURL returned same pointer across calls, want independent clones")
+	}
+	if p2.UCP.Version != schema.SpecVersion {
+		t.Fatalf("cached Version mutated to %q, want %q", p2.UCP.Version, schema.SpecVersion)
+	}
+	if p2.Keys[0].Kid != "k1" {
+		t.Fatalf("cached Keys[0].Kid mutated to %q, want k1", p2.Keys[0].Kid)
+	}
+	if _, injected := p2.UCP.Capabilities["injected.cap"]; injected {
+		t.Fatal("cached Capabilities map was mutated by caller")
+	}
+
+	// 2. FetchProfile also isolates the cache from caller mutations.
+	pm1, err := f.FetchProfile(t.Context(), "https://merchant.example")
+	if err != nil {
+		t.Fatalf("FetchProfile: %v", err)
+	}
+	pm1.Keys[0].Kid = "mutated-well-known"
+	pm2, err := f.FetchProfile(t.Context(), "https://merchant.example")
+	if err != nil {
+		t.Fatalf("FetchProfile(2): %v", err)
+	}
+	if pm2.Keys[0].Kid != "k1" {
+		t.Fatalf("FetchProfile cached Keys[0].Kid mutated to %q, want k1", pm2.Keys[0].Kid)
+	}
+
+	// 3. FetchProfileURLReadOnly returns the cached pointer directly with zero clones.
+	clonesBefore := f.cloneCount.Load()
+	ro1, err := f.FetchProfileURLReadOnly(t.Context(), "https://merchant.example/profile.json")
+	if err != nil {
+		t.Fatalf("FetchProfileURLReadOnly(1): %v", err)
+	}
+	ro2, err := f.FetchProfileURLReadOnly(t.Context(), "https://merchant.example/profile.json")
+	if err != nil {
+		t.Fatalf("FetchProfileURLReadOnly(2): %v", err)
+	}
+	if ro1 != ro2 {
+		t.Fatal("FetchProfileURLReadOnly returned different pointers on warm cache hits, want identical cached pointer")
+	}
+	if ro1 == p2 {
+		t.Fatal("public FetchProfileURL pointer aliases cached read-only pointer")
+	}
+	if delta := f.cloneCount.Load() - clonesBefore; delta != 0 {
+		t.Fatalf("FetchProfileURLReadOnly clone count = %d, want 0", delta)
+	}
+	if gotHits := hits.Load(); gotHits != 2 {
+		t.Fatalf("upstream HTTP hits = %d, want 2 (1 per distinct URL)", gotHits)
+	}
+
+	// Nil fetcher guard on FetchProfileURLReadOnly.
+	var nilFetcher *Fetcher
+	if _, err := nilFetcher.FetchProfileURLReadOnly(t.Context(), "https://merchant.example/profile.json"); !errors.Is(err, ErrInvalidURL) {
+		t.Fatalf("nil FetchProfileURLReadOnly err = %v, want ErrInvalidURL", err)
+	}
+}
+
+func TestHTTP304RevalidationCloneCounts(t *testing.T) {
+	prof := sampleValidProfile(schema.SpecVersion)
+	payload, err := json.Marshal(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var status304Count atomic.Int32
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"etag-304"` {
+			status304Count.Add(1)
+			w.Header().Set("Cache-Control", "max-age=10")
+			w.Header().Set("ETag", `"etag-304"`)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Cache-Control", "max-age=10")
+		w.Header().Set("ETag", `"etag-304"`)
+		_, _ = w.Write(payload)
+	}))
+
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	f := NewFetcher(WithHTTPClient(srv.Client()), WithClock(clock))
+	const targetURL = "https://merchant.example/profile.json"
+
+	// Populate cache via read-only fetch (0 clones).
+	cachedPtr, err := f.FetchProfileURLReadOnly(t.Context(), targetURL)
+	if err != nil {
+		t.Fatalf("initial FetchProfileURLReadOnly: %v", err)
+	}
+	if got := f.cloneCount.Load(); got != 0 {
+		t.Fatalf("initial read-only fetch cloneCount = %d, want 0", got)
+	}
+
+	// Expire entry and revalidate via FetchProfileURLReadOnly -> 0 clones, same pointer.
+	advance(30 * time.Second)
+	clonesBefore := f.cloneCount.Load()
+	roReval, err := f.FetchProfileURLReadOnly(t.Context(), targetURL)
+	if err != nil {
+		t.Fatalf("304 FetchProfileURLReadOnly: %v", err)
+	}
+	if roReval != cachedPtr {
+		t.Fatal("304 FetchProfileURLReadOnly returned different pointer than cached entry")
+	}
+	if delta := f.cloneCount.Load() - clonesBefore; delta != 0 {
+		t.Fatalf("304 FetchProfileURLReadOnly clone count = %d, want 0", delta)
+	}
+
+	// Expire entry and revalidate via public FetchProfileURL -> exactly 1 clone, distinct pointer.
+	advance(30 * time.Second)
+	clonesBefore = f.cloneCount.Load()
+	pubReval, err := f.FetchProfileURL(t.Context(), targetURL)
+	if err != nil {
+		t.Fatalf("304 FetchProfileURL: %v", err)
+	}
+	if pubReval == cachedPtr {
+		t.Fatal("304 FetchProfileURL returned cached pointer instead of a clone")
+	}
+	if delta := f.cloneCount.Load() - clonesBefore; delta != 1 {
+		t.Fatalf("304 FetchProfileURL clone count = %d, want 1", delta)
+	}
+
+	if got := status304Count.Load(); got != 2 {
+		t.Fatalf("304 responses observed = %d, want 2", got)
+	}
+}
