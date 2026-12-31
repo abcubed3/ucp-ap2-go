@@ -11,6 +11,8 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -37,6 +39,8 @@ var ErrDeduplicationInFlight = errors.New("webhooks: event processing in flight"
 // ErrUntrustedSender indicates an inbound webhook's UCP-Agent profile or claimed
 // merchant identity is not authorized for the receiver.
 var ErrUntrustedSender = errors.New("webhooks: untrusted webhook sender")
+
+var errSenderProfileFetch = errors.New("webhooks: sender profile fetch failed")
 
 // EventLease represents an exclusive processing lease for a single webhook event.
 type EventLease interface {
@@ -342,15 +346,24 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 					return
 				}
 			}
-			var cachedProfileResolver signing.KeyResolver
+			var (
+				profileFetched        bool
+				profileFetchErr       error
+				cachedProfileResolver signing.KeyResolver
+			)
 			resolver = func(ctx context.Context, keyID string) (*ecdsa.PublicKey, error) {
-				if cachedProfileResolver == nil {
+				if !profileFetched {
+					profileFetched = true
 					prof, fErr := r.fetcher.FetchProfileURL(ctx, agentProfileURL)
 					if fErr != nil {
-						return nil, fmt.Errorf("fetching sender profile: %w", fErr)
+						profileFetchErr = fmt.Errorf("%w: %w", errSenderProfileFetch, fErr)
+						return nil, profileFetchErr
 					}
 					verifiedProf = prof
 					cachedProfileResolver = signing.ProfileKeyResolver(prof)
+				}
+				if profileFetchErr != nil {
+					return nil, profileFetchErr
 				}
 				return cachedProfileResolver(ctx, keyID)
 			}
@@ -378,15 +391,34 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		MaxBodyBytes:         r.maxBodyBytes,
 	})
 	if err != nil {
-		status := http.StatusUnauthorized
-		code := "invalid_signature"
-		if errors.Is(err, signing.ErrContentDigestMismatch) || errors.Is(err, signing.ErrMissingComponent) {
-			status = http.StatusBadRequest
-			code = "invalid_digest"
+		switch {
+		case errors.Is(err, signing.ErrBodyTooLarge):
+			ev.StatusCode = http.StatusRequestEntityTooLarge
+			ev.Err = err
+			writeErrorJSON(w, http.StatusRequestEntityTooLarge, "payload_too_large", "webhooks: payload exceeds limit")
+		case errors.Is(err, errSenderProfileFetch):
+			if isTransientProfileFetchError(err) {
+				ev.StatusCode = http.StatusServiceUnavailable
+				ev.Err = err
+				writeErrorJSON(w, http.StatusServiceUnavailable, "profile_unavailable", "sender profile temporarily unavailable")
+			} else {
+				ev.StatusCode = http.StatusUnauthorized
+				ev.Err = fmt.Errorf("%w: %w", ErrInvalidWebhookSignature, err)
+				writeErrorJSON(w, http.StatusUnauthorized, "invalid_signature", ErrInvalidWebhookSignature.Error())
+			}
+		case errors.Is(err, signing.ErrKeyResolutionFailed):
+			ev.StatusCode = http.StatusServiceUnavailable
+			ev.Err = err
+			writeErrorJSON(w, http.StatusServiceUnavailable, "key_resolution_unavailable", "verification key resolution temporarily unavailable")
+		case errors.Is(err, signing.ErrContentDigestMismatch) || errors.Is(err, signing.ErrMissingComponent):
+			ev.StatusCode = http.StatusBadRequest
+			ev.Err = fmt.Errorf("%w: %w", ErrInvalidWebhookSignature, err)
+			writeErrorJSON(w, http.StatusBadRequest, "invalid_digest", ev.Err.Error())
+		default:
+			ev.StatusCode = http.StatusUnauthorized
+			ev.Err = fmt.Errorf("%w: %w", ErrInvalidWebhookSignature, err)
+			writeErrorJSON(w, http.StatusUnauthorized, "invalid_signature", ev.Err.Error())
 		}
-		ev.StatusCode = status
-		ev.Err = fmt.Errorf("%w: %w", ErrInvalidWebhookSignature, err)
-		writeErrorJSON(w, status, code, ev.Err.Error())
 		return
 	}
 
@@ -413,12 +445,6 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	body := verifyRes.Body
-	if int64(len(body)) > r.maxBodyBytes {
-		ev.StatusCode = http.StatusRequestEntityTooLarge
-		ev.Err = errors.New("webhooks: payload exceeds limit")
-		writeErrorJSON(w, http.StatusRequestEntityTooLarge, "payload_too_large", ev.Err.Error())
-		return
-	}
 
 	now := r.clock().UTC()
 	event, statusCode, errCode, parseErr := parseInboundWebhookPayload(body, idemKey, now, verifiedAgentURL)
@@ -501,9 +527,9 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	marked := false
+	releaseLease := true
 	defer func() {
-		if lease != nil && !marked {
+		if lease != nil && releaseLease {
 			_ = lease.Release(context.WithoutCancel(req.Context()))
 		}
 	}()
@@ -518,8 +544,15 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if lease != nil {
-		if mErr := lease.MarkProcessed(context.WithoutCancel(req.Context()), r.dedupRecordTTL); mErr == nil {
-			marked = true
+		// Once the handler succeeds, never release the lease even if MarkProcessed
+		// fails: keeping the lease active until leaseTTL expires prevents immediate
+		// concurrent duplicate processing while returning HTTP 503 for clean retry.
+		releaseLease = false
+		if mErr := lease.MarkProcessed(context.WithoutCancel(req.Context()), r.dedupRecordTTL); mErr != nil {
+			ev.StatusCode = http.StatusServiceUnavailable
+			ev.Err = mErr
+			writeErrorJSON(w, http.StatusServiceUnavailable, "deduplication_unavailable", "deduplication store unavailable")
+			return
 		}
 	}
 	ev.StatusCode = http.StatusOK
@@ -528,6 +561,47 @@ func (r *receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		EventID:    event.EventID,
 		ReceivedAt: now,
 	})
+}
+
+func isTransientProfileFetchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	// Permanent security, validation, and size errors always fail closed (401),
+	// even when wrapped in *url.Error or *net.OpError by http.Client.Do.
+	if errors.Is(err, discovery.ErrSSRFBlocked) ||
+		errors.Is(err, discovery.ErrRedirectBlocked) ||
+		errors.Is(err, discovery.ErrResponseTooLarge) ||
+		errors.Is(err, discovery.ErrInvalidURL) ||
+		errors.Is(err, discovery.ErrInsecureScheme) ||
+		errors.Is(err, discovery.ErrUserinfoDisallowed) ||
+		errors.Is(err, discovery.ErrTrailingSlashDisallowed) ||
+		errors.Is(err, discovery.ErrQueryOrFragmentDisallowed) ||
+		errors.Is(err, discovery.ErrInvalidHostname) {
+		return false
+	}
+	var statusErr *discovery.UnexpectedStatusError
+	if errors.As(err, &statusErr) {
+		return shouldRetryStatus(statusErr.StatusCode)
+	}
+	if errors.Is(err, discovery.ErrUnexpectedStatus) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	return false
 }
 
 type dedupKey struct {
