@@ -2,9 +2,12 @@ package check
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/abcubed3/ucp-ap2-go/tools/internal/repoctx"
 )
 
 func TestDriftHelpers(t *testing.T) {
@@ -499,4 +502,136 @@ func TestDiscoverFuzzTargets(t *testing.T) {
 			t.Fatalf("targets[%d] = %+v, want %+v", i, targets[i], want[i])
 		}
 	}
+}
+
+func TestResolveGoreleaseVersion(t *testing.T) {
+	t.Parallel()
+
+	runGit := func(t *testing.T, dir string, args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+
+	initRepo := func(t *testing.T, changelogVer string, tags ...string) (string, *repoctx.VCS) {
+		t.Helper()
+		root := t.TempDir()
+		runGit(t, root, "init", "-b", "main")
+		runGit(t, root, "config", "user.name", "Test User")
+		runGit(t, root, "config", "user.email", "test@example.com")
+
+		cl := "# Changelog\n\n## [" + strings.TrimPrefix(changelogVer, "v") + "] - 2026-12-30\n\n### Changed\n\n- initial\n"
+		if err := os.WriteFile(filepath.Join(root, "CHANGELOG.md"), []byte(cl), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, root, "add", "CHANGELOG.md")
+		runGit(t, root, "commit", "-m", "chore: initial release")
+		for _, tag := range tags {
+			runGit(t, root, "tag", tag)
+		}
+		return root, &repoctx.VCS{Root: root, UseJJ: false, DefaultBranch: "main"}
+	}
+
+	commitFile := func(t *testing.T, root, name, content, msg string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, root, "add", name)
+		runGit(t, root, "commit", "-m", msg)
+	}
+
+	allMods := []string{"ap2", "ucp", "otel/ap2", "otel/ucp", "connect"}
+
+	t.Run("tagged v0.6.0 with feat commit infers v0.7.0", func(t *testing.T) {
+		t.Parallel()
+		root, vcs := initRepo(t, "v0.6.0", "v0.6.0", "ap2/v0.6.0", "ucp/v0.6.0")
+		commitFile(t, root, "feature.txt", "x", "feat(ucp): add client")
+
+		ver, note, err := resolveGoreleaseVersion(t.Context(), root, vcs, allMods, "")
+		if err != nil {
+			t.Fatalf("resolveGoreleaseVersion() error: %v", err)
+		}
+		if ver != "v0.7.0" {
+			t.Fatalf("ver = %q, want v0.7.0", ver)
+		}
+		if note == "" {
+			t.Fatal("expected non-empty note when inferring next version")
+		}
+	})
+
+	t.Run("tagged v0.6.0 with only fix commit infers v0.6.1", func(t *testing.T) {
+		t.Parallel()
+		root, vcs := initRepo(t, "v0.6.0", "v0.6.0", "ap2/v0.6.0", "ucp/v0.6.0")
+		commitFile(t, root, "fix.txt", "x", "fix(ucp): handle empty total")
+
+		ver, note, err := resolveGoreleaseVersion(t.Context(), root, vcs, allMods, "")
+		if err != nil {
+			t.Fatalf("resolveGoreleaseVersion() error: %v", err)
+		}
+		if ver != "v0.6.1" {
+			t.Fatalf("ver = %q, want v0.6.1", ver)
+		}
+		if note == "" {
+			t.Fatal("expected non-empty note when inferring next version")
+		}
+	})
+
+	t.Run("prepared untagged CHANGELOG version is kept", func(t *testing.T) {
+		t.Parallel()
+		root, vcs := initRepo(t, "v0.6.0", "v0.6.0", "ap2/v0.6.0", "ucp/v0.6.0")
+		cl := "# Changelog\n\n## [0.7.0] - 2026-12-30\n\n### Added\n\n- prepared\n"
+		commitFile(t, root, "CHANGELOG.md", cl, "chore(release): prepare v0.7.0")
+
+		ver, note, err := resolveGoreleaseVersion(t.Context(), root, vcs, allMods, "")
+		if err != nil {
+			t.Fatalf("resolveGoreleaseVersion() error: %v", err)
+		}
+		if ver != "v0.7.0" {
+			t.Fatalf("ver = %q, want v0.7.0", ver)
+		}
+		if note != "" {
+			t.Fatalf("expected empty note for untagged prepared version, got %q", note)
+		}
+	})
+
+	t.Run("explicit tagged version is preserved verbatim", func(t *testing.T) {
+		t.Parallel()
+		root, vcs := initRepo(t, "v0.6.0", "v0.6.0", "ap2/v0.6.0", "ucp/v0.6.0")
+		commitFile(t, root, "feature.txt", "x", "feat(ucp): add client")
+
+		ver, note, err := resolveGoreleaseVersion(t.Context(), root, vcs, allMods, "v0.6.0")
+		if err != nil {
+			t.Fatalf("resolveGoreleaseVersion() error: %v", err)
+		}
+		if ver != "v0.6.0" {
+			t.Fatalf("ver = %q, want v0.6.0", ver)
+		}
+		if note != "" {
+			t.Fatalf("expected empty note for explicit version, got %q", note)
+		}
+	})
+
+	t.Run("targeted ucp modules keep v0.6.1 when only ap2/v0.6.1 is tagged", func(t *testing.T) {
+		t.Parallel()
+		root, vcs := initRepo(t, "v0.6.0", "ap2/v0.6.0", "ucp/v0.6.0")
+		commitFile(t, root, "ap2.txt", "x", "fix(ap2): patch")
+		runGit(t, root, "tag", "ap2/v0.6.1")
+
+		ucpMods := []string{"ucp", "otel/ucp", "connect"}
+		ver, note, err := resolveGoreleaseVersion(t.Context(), root, vcs, ucpMods, "")
+		if err != nil {
+			t.Fatalf("resolveGoreleaseVersion() error: %v", err)
+		}
+		if ver != "v0.6.1" {
+			t.Fatalf("ver = %q, want v0.6.1", ver)
+		}
+		if note != "" {
+			t.Fatalf("expected empty note when target modules are untagged at v0.6.1, got %q", note)
+		}
+	})
 }

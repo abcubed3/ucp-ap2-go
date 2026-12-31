@@ -35,6 +35,31 @@ func FindGorelease(ctx context.Context, goBin string) (string, error) {
 	return "", fmt.Errorf("gorelease not found; install with: go install golang.org/x/exp/cmd/gorelease@%s", repoctx.PinnedGoreleaseVersion)
 }
 
+func anyTargetModuleTagged(ctx context.Context, vcs *repoctx.VCS, targetMods []string, ver string) bool {
+	for _, mod := range targetMods {
+		if vcs.TagExistsLocal(ctx, mod+"/"+ver) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveGoreleaseVersion(ctx context.Context, root string, vcs *repoctx.VCS, targetMods []string, explicit string) (ver, note string, err error) {
+	ver, err = version.ResolveExisting(ctx, root, vcs, explicit)
+	if err != nil {
+		return "", "", err
+	}
+	if strings.TrimSpace(explicit) != "" || !anyTargetModuleTagged(ctx, vcs, targetMods, ver) {
+		return ver, "", nil
+	}
+	nextVer, bump, reason, err := version.Next(ctx, root, vcs, "auto", "")
+	if err != nil {
+		return "", "", err
+	}
+	note = fmt.Sprintf("Active version %s is already tagged; checking against auto-inferred next version %s (%s — %s)", ver, nextVer, bump, reason)
+	return nextVer, note, nil
+}
+
 // RunGorelease runs gorelease API compatibility checks across the selected module family.
 func RunGorelease(ctx context.Context, root string, opts GoreleaseOptions) error {
 	target := opts.Target
@@ -48,9 +73,16 @@ func RunGorelease(ctx context.Context, root string, opts GoreleaseOptions) error
 	if err != nil {
 		return err
 	}
-	ver, err := version.ResolveExisting(ctx, root, vcs, opts.Version)
+	targetMods, err := repoctx.TargetModules(target)
 	if err != nil {
 		return err
+	}
+	ver, verNote, err := resolveGoreleaseVersion(ctx, root, vcs, targetMods, opts.Version)
+	if err != nil {
+		return err
+	}
+	if verNote != "" {
+		fmt.Println(verNote)
 	}
 	goBin := repoctx.GoBin(ctx)
 	activeToolchainOut, err := repoctx.Output(ctx, root, nil, goBin, "env", "GOVERSION")
@@ -98,10 +130,6 @@ func RunGorelease(ctx context.Context, root string, opts GoreleaseOptions) error
 		publishedChain = proxyURL + "|file://" + dlDir + "|file://" + preProxyDir + ",direct"
 	}
 
-	targetMods, err := repoctx.TargetModules(target)
-	if err != nil {
-		return err
-	}
 	ap2DepVer := ver
 	if target == "ucp" {
 		ap2DepVer, err = repoctx.ReadGoModRequire(filepath.Join(root, "ucp", "go.mod"), repoctx.AP2Module)
@@ -229,6 +257,12 @@ func RunGorelease(ctx context.Context, root string, opts GoreleaseOptions) error
 		if isPublished && !publishedMigrated {
 			fmt.Printf("Checking %s against published tag %s/%s (target version unchanged)...\n", mod, mod, ver)
 			out, _ := runGR(publishedChain, "-base="+ver)
+			if strings.Contains(out, "## errors in release version") {
+				fmt.Print(out)
+				fmt.Fprintf(os.Stderr, "ERROR: gorelease reported build errors for %s against published %s/%s.\n", mod, mod, ver)
+				failed = true
+				continue
+			}
 			if strings.Contains(out, "## incompatible changes") {
 				fmt.Print(out)
 				fmt.Fprintf(os.Stderr, "ERROR: %s has incompatible API changes relative to published %s/%s, but target version is still %s.\n", mod, mod, ver, ver)
