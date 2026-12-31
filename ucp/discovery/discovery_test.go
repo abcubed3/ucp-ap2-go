@@ -1454,3 +1454,66 @@ func TestFetchProfileURLLegacy20260408And20260123MinifiedAndStandard(t *testing.
 		t.Fatal("unknown-version succeeded with WithLegacyCodecs, want error")
 	}
 }
+
+func TestUnexpectedStatusErrorStructuredStatusCode(t *testing.T) {
+	statuses := []int{
+		http.StatusNotFound,
+		http.StatusTooManyRequests,
+		http.StatusServiceUnavailable,
+		http.StatusNotModified,
+	}
+	for _, wantStatus := range statuses {
+		t.Run(http.StatusText(wantStatus), func(t *testing.T) {
+			srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(wantStatus)
+			}))
+			f := NewFetcher(WithHTTPClient(srv.Client()), WithDisableCache())
+
+			for _, call := range []struct {
+				name string
+				fn   func() error
+			}{
+				{
+					name: "FetchProfileURL",
+					fn: func() error {
+						_, err := f.FetchProfileURL(t.Context(), "https://agent.example/profile.json")
+						return err
+					},
+				},
+				{
+					name: "FetchProfile",
+					fn: func() error {
+						_, err := f.FetchProfile(t.Context(), "https://agent.example")
+						return err
+					},
+				},
+				{
+					name: "FetchDocument",
+					fn: func() error {
+						_, err := f.FetchDocument(t.Context(), "https://agent.example/doc.json")
+						return err
+					},
+				},
+			} {
+				err := call.fn()
+				if wantStatus == http.StatusNotModified && call.name == "FetchDocument" {
+					// FetchDocument treats 3xx (including 304) as ErrRedirectBlocked.
+					if !errors.Is(err, ErrRedirectBlocked) {
+						t.Fatalf("%s(%d) err = %v, want errors.Is(ErrRedirectBlocked)", call.name, wantStatus, err)
+					}
+					continue
+				}
+				if !errors.Is(err, ErrUnexpectedStatus) {
+					t.Fatalf("%s(%d) err = %v, want errors.Is(ErrUnexpectedStatus)", call.name, wantStatus, err)
+				}
+				var statusErr *UnexpectedStatusError
+				if !errors.As(err, &statusErr) {
+					t.Fatalf("%s(%d) err = %v (%T), want *UnexpectedStatusError", call.name, wantStatus, err, err)
+				}
+				if statusErr.StatusCode != wantStatus {
+					t.Fatalf("%s(%d) StatusCode = %d, want %d", call.name, wantStatus, statusErr.StatusCode, wantStatus)
+				}
+			}
+		})
+	}
+}

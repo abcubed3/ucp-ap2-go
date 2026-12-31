@@ -58,10 +58,7 @@ const (
 	ProcedureCancelOrder           = PathPrefix + "CancelOrder"
 )
 
-const (
-	defaultMaxBodyBytes   int64 = 1 << 20
-	defaultMaxStreamPages       = 1000
-)
+const defaultMaxStreamPages = 1000
 
 var allStandardOperations = []string{
 	transport.OpSearchCatalog,
@@ -98,15 +95,11 @@ var knownOperations = func() map[string]bool {
 type ServerOption func(*serverConfig)
 
 type serverConfig struct {
-	basePath          string
-	wrapperOpts       []transport.WrapperOption
-	verifyOpts        *signing.VerifyOptions
-	signResponses     *signing.SignOptions
-	requireSignatures bool
-	maxBodyBytes      int64
-	supportedOpsSet   bool
-	supportedOps      map[string]bool
-	maxStreamPages    int
+	serverCfg       transport.HTTPServerConfig
+	wrapperOpts     []transport.WrapperOption
+	supportedOpsSet bool
+	supportedOps    map[string]bool
+	maxStreamPages  int
 }
 
 // WithBasePath mounts the service under prefix and strips prefix before routing
@@ -114,11 +107,7 @@ type serverConfig struct {
 // against the original unstripped path.
 func WithBasePath(prefix string) ServerOption {
 	return func(c *serverConfig) {
-		p := strings.TrimSpace(prefix)
-		if p != "" && !strings.HasPrefix(p, "/") {
-			p = "/" + p
-		}
-		c.basePath = strings.TrimSuffix(p, "/")
+		c.serverCfg.SetBasePath(prefix)
 	}
 }
 
@@ -132,33 +121,31 @@ func WithWrapperOptions(opts ...transport.WrapperOption) ServerOption {
 // ConnectRPC/gRPC requests.
 func WithVerifySignatures(opts signing.VerifyOptions) ServerOption {
 	return func(c *serverConfig) {
-		cp := opts
-		c.verifyOpts = &cp
-		c.requireSignatures = true
+		c.serverCfg.SetVerifySignatures(opts)
 	}
 }
 
 // WithRequireSignatures enables RFC 9421 verification against the resolved
-// UCP-Agent profile keys when required is true.
+// UCP-Agent profile keys when required is true, or disables signature
+// enforcement when false.
 func WithRequireSignatures(required bool) ServerOption {
-	return func(c *serverConfig) { c.requireSignatures = required }
+	return func(c *serverConfig) {
+		c.serverCfg.SetRequireSignatures(required)
+	}
 }
 
 // WithSignResponses signs outbound Connect unary responses with RFC 9421
 // ecdsa-p256-sha256 headers and Content-Digest.
 func WithSignResponses(opts signing.SignOptions) ServerOption {
 	return func(c *serverConfig) {
-		cp := opts
-		c.signResponses = &cp
+		c.serverCfg.SetSignResponses(opts)
 	}
 }
 
 // WithMaxBodyBytes caps inbound request body and raw_json payload sizes (default 1 MiB).
 func WithMaxBodyBytes(n int64) ServerOption {
 	return func(c *serverConfig) {
-		if n > 0 {
-			c.maxBodyBytes = n
-		}
+		c.serverCfg.SetMaxBodyBytes(n)
 	}
 }
 
@@ -246,7 +233,7 @@ func NewHandlerFromHandlers(h transport.Handlers, opts ...ServerOption) (string,
 func NewHandlerFromWrapper(wrapper *transport.ServiceWrapper, opts ...ServerOption) (string, http.Handler) {
 	cfg := applyServerOptions(opts)
 	if len(cfg.wrapperOpts) > 0 {
-		return mountPathForBase(cfg.basePath), failClosedHandler(errors.New("ucprpc: wrapper options cannot be applied to an existing ServiceWrapper; configure them on transport.NewServiceWrapper"))
+		return mountPathForBase(cfg.serverCfg.BasePath), failClosedHandler(errors.New("ucprpc: wrapper options cannot be applied to an existing ServiceWrapper; configure them on transport.NewServiceWrapper"))
 	}
 	return newHandlerFromWrapper(wrapper, cfg)
 }
@@ -260,7 +247,7 @@ func NewHandlerFromWrapper(wrapper *transport.ServiceWrapper, opts ...ServerOpti
 func NewHandlerFromEngine(engine *transport.EnvelopeEngine, opts ...ServerOption) (string, http.Handler) {
 	cfg := applyServerOptions(opts)
 	if len(cfg.wrapperOpts) > 0 {
-		return mountPathForBase(cfg.basePath), failClosedHandler(errors.New("ucprpc: wrapper options cannot be applied to an existing EnvelopeEngine; configure them on transport.NewEnvelopeEngine"))
+		return mountPathForBase(cfg.serverCfg.BasePath), failClosedHandler(errors.New("ucprpc: wrapper options cannot be applied to an existing EnvelopeEngine; configure them on transport.NewEnvelopeEngine"))
 	}
 	supported := make(map[string]bool, len(allStandardOperations))
 	if cfg.supportedOpsSet {
@@ -332,10 +319,7 @@ type server struct {
 }
 
 func newServerHandler(engine *transport.EnvelopeEngine, supported map[string]bool, cfg serverConfig) (string, http.Handler) {
-	maxBodyBytes := cfg.maxBodyBytes
-	if maxBodyBytes <= 0 {
-		maxBodyBytes = defaultMaxBodyBytes
-	}
+	maxBodyBytes := cfg.serverCfg.EffectiveMaxBodyBytes()
 	maxStreamPages := cfg.maxStreamPages
 	if maxStreamPages <= 0 {
 		maxStreamPages = defaultMaxStreamPages
@@ -388,20 +372,20 @@ func newServerHandler(engine *transport.EnvelopeEngine, supported map[string]boo
 	}, hOpts...))
 
 	var inner http.Handler = mux
-	if cfg.basePath != "" {
-		inner = http.StripPrefix(cfg.basePath, mux)
+	if cfg.serverCfg.BasePath != "" {
+		inner = http.StripPrefix(cfg.serverCfg.BasePath, mux)
 	}
 
 	wrapped := connectucp.WrapServerHandler(inner, connectucp.ServerMiddlewareOptions{
 		Engine:            engine,
 		TransportKind:     TransportConnect,
-		VerifyOptions:     cfg.verifyOpts,
-		RequireSignatures: cfg.requireSignatures,
-		SignResponses:     cfg.signResponses,
+		VerifyOptions:     cfg.serverCfg.VerifyOptions,
+		RequireSignatures: cfg.serverCfg.RequireSignatures,
+		SignResponses:     cfg.serverCfg.SignResponses,
 		MaxBodyBytes:      connectucp.AddFrameOverheadInt64(maxBodyBytes),
 	})
 
-	return mountPathForBase(cfg.basePath), wrapped
+	return mountPathForBase(cfg.serverCfg.BasePath), wrapped
 }
 
 func (s *server) handleInvoke(ctx context.Context, req *connect.Request[ucprpcv1.OperationRequest]) (*connect.Response[ucprpcv1.OperationResponse], error) {

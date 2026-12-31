@@ -20,12 +20,29 @@
   const wasmURL = window.UCP_WASM_URL || "./ucp-deal-hunter.wasm";
   const sessionID = "dh-" + Math.random().toString(36).slice(2, 10);
 
+  const sampleName = "ucp-deal-hunter";
+  const parentOrigin = window.location.origin;
+
+  function postHostStatus(status, message, llmMode) {
+    if (!isEmbed || !window.parent || window.parent === window) return;
+    window.parent.postMessage(
+      {
+        type: "ucp-ap2-demo-status",
+        sample: sampleName,
+        status,
+        message,
+        llm_mode: llmMode,
+      },
+      parentOrigin
+    );
+  }
+
   if (isEmbed) {
     document.body.classList.add("is-embed");
     const postHeight = () => {
       window.parent.postMessage(
-        { type: "ucp-ap2-demo-resize", sample: "ucp-deal-hunter", height: document.documentElement.scrollHeight },
-        "*"
+        { type: "ucp-ap2-demo-resize", sample: sampleName, height: document.documentElement.scrollHeight },
+        parentOrigin
       );
     };
     window.addEventListener("load", postHeight);
@@ -355,9 +372,41 @@
     });
   });
 
+  const initialChatHTML = $("chat-log") ? $("chat-log").innerHTML : "";
+  let controlsDisabled = false;
+  let chatInFlight = false;
+
+  function setPromptChipsDisabled(disabled) {
+    document.querySelectorAll(".prompt-chip").forEach((chip) => {
+      chip.disabled = disabled;
+    });
+  }
+
+  function setControlsDisabled(disabled) {
+    controlsDisabled = disabled;
+    const selectors = [
+      "#chat-input",
+      "#chat-submit",
+      ".prompt-chip",
+      "#budget-slider",
+      "#toggle-promo",
+      "#toggle-loyalty",
+      "#btn-discover",
+      "#btn-reset",
+    ];
+    for (const selector of selectors) {
+      document.querySelectorAll(selector).forEach((el) => {
+        el.disabled = disabled;
+      });
+    }
+  }
+
   async function sendChat(text) {
+    if (controlsDisabled || chatInFlight) return;
+    chatInFlight = true;
     appendChat("user", text);
     $("chat-submit").disabled = true;
+    setPromptChipsDisabled(true);
     try {
       const resp = await api("/api/chat", {
         method: "POST",
@@ -373,7 +422,9 @@
     } catch (err) {
       appendChat("agent", `Error: ${err.message}`);
     } finally {
-      $("chat-submit").disabled = false;
+      chatInFlight = false;
+      $("chat-submit").disabled = controlsDisabled;
+      setPromptChipsDisabled(controlsDisabled);
     }
   }
 
@@ -388,15 +439,20 @@
   document.querySelectorAll(".prompt-chip").forEach((c) => c.addEventListener("click", () => sendChat(c.dataset.prompt)));
 
   const pushBudget = async () => {
-    const next = await api("/api/budget", {
-      method: "POST",
-      body: JSON.stringify({
-        limit_cents: Number($("budget-slider").value),
-        apply_promo: $("toggle-promo").checked,
-        apply_loyalty: $("toggle-loyalty").checked,
-      }),
-    });
-    renderState(next);
+    try {
+      const next = await api("/api/budget", {
+        method: "POST",
+        body: JSON.stringify({
+          limit_cents: Number($("budget-slider").value),
+          apply_promo: $("toggle-promo").checked,
+          apply_loyalty: $("toggle-loyalty").checked,
+        }),
+      });
+      renderState(next);
+    } catch (err) {
+      appendChat("agent", `Budget update error: ${err.message}`);
+      announceStatus(`Budget update error: ${err.message}`, "assertive");
+    }
   };
   $("budget-slider").addEventListener("input", (e) => {
     $("budget-limit").textContent = usd(e.target.value);
@@ -406,43 +462,90 @@
   $("toggle-loyalty").addEventListener("change", pushBudget);
 
   $("btn-discover").addEventListener("click", async () => {
-    const next = await api("/api/discover", { method: "POST" });
-    renderState(next);
-    const count = (next.merchants || []).filter((m) => m.discovered).length;
-    announceStatus(`Discovered ${count} UCP ${count === 1 ? "merchant" : "merchants"}.`);
-  });
-  $("btn-reset").addEventListener("click", async () => {
-    const next = await api("/api/reset", { method: "POST" });
-    $("timeline").innerHTML = "";
-    renderState(next);
-    announceStatus("Session reset.");
+    try {
+      const next = await api("/api/discover", { method: "POST" });
+      renderState(next);
+      const count = (next.merchants || []).filter((m) => m.discovered).length;
+      announceStatus(`Discovered ${count} UCP ${count === 1 ? "merchant" : "merchants"}.`);
+    } catch (err) {
+      appendChat("agent", `Discovery error: ${err.message}`);
+      announceStatus(`Discovery error: ${err.message}`, "assertive");
+    }
   });
 
+  async function resetSession() {
+    try {
+      const next = await api("/api/reset", { method: "POST" });
+      $("timeline").innerHTML = "";
+      if ($("chat-log")) $("chat-log").innerHTML = initialChatHTML;
+      renderState(next);
+      announceStatus("Session reset.");
+    } catch (err) {
+      appendChat("agent", `Reset error: ${err.message}`);
+      announceStatus(`Reset error: ${err.message}`, "assertive");
+    }
+  }
+
+  $("btn-reset").addEventListener("click", resetSession);
+
+  if (isEmbed) {
+    window.addEventListener("message", (event) => {
+      if (event.origin !== window.location.origin) return;
+      if (event.data && event.data.type === "ucp-ap2-demo-reset" && event.data.sample === sampleName) {
+        resetSession();
+      }
+    });
+  }
+
+  async function fetchWasmResponse(url) {
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`Failed to fetch WASM (HTTP ${res.status})`);
+    }
+    return res;
+  }
+
   async function bootWasm() {
+    setControlsDisabled(true);
     setConnectionStatus("Loading Go WASM…");
+    postHostStatus("loading", "Loading Go WASM…");
     if (typeof Go === "undefined") {
       throw new Error("wasm_exec.js not loaded");
     }
     const go = new Go();
-    const ready = new Promise((resolve) => {
-      window.addEventListener("ucp-wasm-ready", resolve, { once: true });
+    const ready = new Promise((resolve, reject) => {
+      const onReady = () => {
+        window.removeEventListener("ucp-wasm-error", onError);
+        resolve();
+      };
+      const onError = (ev) => {
+        window.removeEventListener("ucp-wasm-ready", onReady);
+        const msg = ev && ev.detail && ev.detail.message ? ev.detail.message : "WASM initialization failed";
+        reject(new Error(msg));
+      };
+      window.addEventListener("ucp-wasm-ready", onReady, { once: true });
+      window.addEventListener("ucp-wasm-error", onError, { once: true });
     });
     let result;
     if (WebAssembly.instantiateStreaming) {
+      const res = await fetchWasmResponse(wasmURL);
       try {
-        result = await WebAssembly.instantiateStreaming(fetch(wasmURL), go.importObject);
+        result = await WebAssembly.instantiateStreaming(res, go.importObject);
       } catch {
-        const buf = await (await fetch(wasmURL)).arrayBuffer();
+        const fallbackRes = await fetchWasmResponse(wasmURL);
+        const buf = await fallbackRes.arrayBuffer();
         result = await WebAssembly.instantiate(buf, go.importObject);
       }
     } else {
-      const buf = await (await fetch(wasmURL)).arrayBuffer();
+      const res = await fetchWasmResponse(wasmURL);
+      const buf = await res.arrayBuffer();
       result = await WebAssembly.instantiate(buf, go.importObject);
     }
-    go.run(result.instance);
+    const runPromise = go.run(result.instance);
+    if (runPromise && typeof runPromise.catch === "function") {
+      runPromise.catch(() => {});
+    }
     await ready;
-    $("conn-dot").classList.add("is-live");
-    setConnectionStatus("In-Browser Go WASM");
     window.ucpWasmBridge.onEvent((raw) => {
       try {
         appendEvent(JSON.parse(raw));
@@ -452,11 +555,19 @@
     });
     const s = await api("/api/state");
     renderState(s);
+    setControlsDisabled(false);
+    $("conn-dot").classList.add("is-live");
+    setConnectionStatus("In-Browser Go WASM");
+    postHostStatus("ready", "In-Browser Go WASM", s?.llm_mode || "wasm");
   }
 
   if (isWasmMode) {
     bootWasm().catch((err) => {
-      setConnectionStatus("WASM failed: " + err.message, { isError: true });
+      setControlsDisabled(true);
+      $("conn-dot").classList.remove("is-live");
+      const msg = "WASM failed: " + (err && err.message ? err.message : String(err));
+      setConnectionStatus(msg, { isError: true });
+      postHostStatus("error", msg);
     });
   } else {
     api("/api/state")

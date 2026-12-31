@@ -1,10 +1,13 @@
 package verify_test
 
 import (
+	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -384,5 +387,168 @@ func TestVerifyDispute_StepAttributionMutations(t *testing.T) {
 		opts.ProcessorKey = &fix.roguePriv.PublicKey
 		_, err := verify.VerifyDispute(t.Context(), fix.direct, opts)
 		assertStep(t, err, verify.DisputeStepPaymentReceipt, vdc.ErrSignatureInvalid)
+	})
+}
+
+func TestVerifyDispute_SimultaneousMultiStepErrorsReturnEarliestStep(t *testing.T) {
+	t.Parallel()
+	fix := buildDisputeFixture(t)
+
+	// Make Step 1 (root key) slower than Steps 2-5 so later steps fail faster,
+	// verifying the post-barrier evaluation strictly returns the lowest failing step.
+	delayedKeyProvider := func(delay time.Duration, pub crypto.PublicKey, retErr error) vdc.KeyProvider {
+		return vdc.KeyProviderFunc(func(ctx context.Context, _ vdc.JWSHeader, _ time.Time) (crypto.PublicKey, error) {
+			if delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return pub, retErr
+		})
+	}
+
+	assertStep := func(t *testing.T, err error, wantStep int) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected step %d error, got nil", wantStep)
+		}
+		var de *verify.DisputeError
+		if !errors.As(err, &de) {
+			t.Fatalf("expected *verify.DisputeError, got %T (%v)", err, err)
+		}
+		if de.Step != wantStep {
+			t.Fatalf("expected Step=%d, got Step=%d (%v)", wantStep, de.Step, err)
+		}
+	}
+
+	t.Run("steps_1_2_3_4_5_all_fail_returns_step_1", func(t *testing.T) {
+		var chkStoreCalled, payStoreCalled atomic.Bool
+		opts := fix.baseOpts
+		opts.ChainOptions.RootKey = nil
+		opts.ChainOptions.RootKeyProvider = delayedKeyProvider(10*time.Millisecond, &fix.roguePriv.PublicKey, nil)
+		opts.ChainOptions.MerchantPublicKey = nil
+		opts.ChainOptions.MerchantKeyProvider = delayedKeyProvider(0, &fix.roguePriv.PublicKey, nil)
+		opts.MerchantReceiptKeyProvider = delayedKeyProvider(0, &fix.roguePriv.PublicKey, nil)
+		opts.ProcessorKey = nil
+		opts.ProcessorKeyProvider = delayedKeyProvider(0, &fix.roguePriv.PublicKey, nil)
+		opts.HasCheckoutReferenceInStore = func(string) bool {
+			chkStoreCalled.Store(true)
+			return true
+		}
+		opts.HasPaymentReferenceInStore = func(string) bool {
+			payStoreCalled.Store(true)
+			return true
+		}
+
+		_, err := verify.VerifyDispute(t.Context(), fix.autonomous, opts)
+		assertStep(t, err, verify.DisputeStepCheckoutMandate)
+		if chkStoreCalled.Load() || payStoreCalled.Load() {
+			t.Fatalf("store callbacks must not run when step 1 fails (chk=%v, pay=%v)", chkStoreCalled.Load(), payStoreCalled.Load())
+		}
+	})
+
+	t.Run("steps_2_3_4_5_fail_returns_step_2", func(t *testing.T) {
+		var chkStoreCalled, payStoreCalled atomic.Bool
+		opts := fix.baseOpts
+		opts.ChainOptions.MerchantPublicKey = nil
+		opts.ChainOptions.MerchantKeyProvider = delayedKeyProvider(10*time.Millisecond, &fix.roguePriv.PublicKey, nil)
+		opts.MerchantReceiptKeyProvider = delayedKeyProvider(0, &fix.roguePriv.PublicKey, nil)
+		opts.ProcessorKey = nil
+		opts.ProcessorKeyProvider = delayedKeyProvider(0, &fix.roguePriv.PublicKey, nil)
+		opts.HasCheckoutReferenceInStore = func(string) bool {
+			chkStoreCalled.Store(true)
+			return true
+		}
+		opts.HasPaymentReferenceInStore = func(string) bool {
+			payStoreCalled.Store(true)
+			return true
+		}
+		bundle := fix.autonomous
+		bundle.PaymentMandateToken = "invalid.payment.token"
+
+		_, err := verify.VerifyDispute(t.Context(), bundle, opts)
+		assertStep(t, err, verify.DisputeStepCheckoutJWT)
+		if chkStoreCalled.Load() || payStoreCalled.Load() {
+			t.Fatalf("store callbacks must not run when step 2 fails (chk=%v, pay=%v)", chkStoreCalled.Load(), payStoreCalled.Load())
+		}
+	})
+
+	t.Run("steps_3_4_5_fail_returns_step_3", func(t *testing.T) {
+		var payStoreCalled atomic.Bool
+		opts := fix.baseOpts
+		opts.MerchantReceiptKeyProvider = delayedKeyProvider(10*time.Millisecond, &fix.roguePriv.PublicKey, nil)
+		opts.ProcessorKey = nil
+		opts.ProcessorKeyProvider = delayedKeyProvider(0, &fix.roguePriv.PublicKey, nil)
+		opts.HasPaymentReferenceInStore = func(string) bool {
+			payStoreCalled.Store(true)
+			return true
+		}
+		bundle := fix.autonomous
+		bundle.PaymentMandateToken = "invalid.payment.token"
+
+		_, err := verify.VerifyDispute(t.Context(), bundle, opts)
+		assertStep(t, err, verify.DisputeStepCheckoutReceipt)
+		if payStoreCalled.Load() {
+			t.Fatalf("payment store callback must not run when step 3 fails")
+		}
+	})
+
+	t.Run("steps_4_5_fail_returns_step_4", func(t *testing.T) {
+		var chkStoreCalled, payStoreCalled atomic.Bool
+		opts := fix.baseOpts
+		opts.ProcessorKey = nil
+		opts.ProcessorKeyProvider = delayedKeyProvider(0, &fix.roguePriv.PublicKey, nil)
+		opts.HasCheckoutReferenceInStore = func(string) bool {
+			chkStoreCalled.Store(true)
+			return true
+		}
+		opts.HasPaymentReferenceInStore = func(string) bool {
+			payStoreCalled.Store(true)
+			return true
+		}
+		bundle := fix.autonomous
+		bundle.PaymentMandateToken = fix.direct.PaymentMandateToken
+
+		_, err := verify.VerifyDispute(t.Context(), bundle, opts)
+		assertStep(t, err, verify.DisputeStepPaymentMandate)
+		if !chkStoreCalled.Load() {
+			t.Fatalf("expected checkout store callback to run during passing step 3")
+		}
+		if payStoreCalled.Load() {
+			t.Fatalf("payment store callback must not run when step 4 fails")
+		}
+	})
+
+	t.Run("explicit_merchant_receipt_key_provider_and_fallback_both_pass", func(t *testing.T) {
+		var merchRecCalls atomic.Int32
+		opts := fix.baseOpts
+		opts.MerchantReceiptKeyProvider = vdc.KeyProviderFunc(func(_ context.Context, _ vdc.JWSHeader, _ time.Time) (crypto.PublicKey, error) {
+			merchRecCalls.Add(1)
+			return &fix.merchPriv.PublicKey, nil
+		})
+		if _, err := verify.VerifyDispute(t.Context(), fix.autonomous, opts); err != nil {
+			t.Fatalf("VerifyDispute with explicit MerchantReceiptKeyProvider failed: %v", err)
+		}
+		if merchRecCalls.Load() != 1 {
+			t.Fatalf("expected MerchantReceiptKeyProvider to be called once, got %d", merchRecCalls.Load())
+		}
+
+		// Fallback: neither MerchantReceiptKey nor MerchantReceiptKeyProvider set,
+		// MerchantPublicKey nil, MerchantKeyProvider set -> Step 3 reuses merchPub from Step 2.
+		var merchKeyCalls atomic.Int32
+		fallbackOpts := fix.baseOpts
+		fallbackOpts.ChainOptions.MerchantPublicKey = nil
+		fallbackOpts.ChainOptions.MerchantKeyProvider = vdc.KeyProviderFunc(func(_ context.Context, _ vdc.JWSHeader, _ time.Time) (crypto.PublicKey, error) {
+			merchKeyCalls.Add(1)
+			return &fix.merchPriv.PublicKey, nil
+		})
+		if _, err := verify.VerifyDispute(t.Context(), fix.autonomous, fallbackOpts); err != nil {
+			t.Fatalf("VerifyDispute fallback MerchantReceiptKey failed: %v", err)
+		}
+		if merchKeyCalls.Load() != 1 {
+			t.Fatalf("expected MerchantKeyProvider to be called once (reused by step 3), got %d", merchKeyCalls.Load())
+		}
 	})
 }

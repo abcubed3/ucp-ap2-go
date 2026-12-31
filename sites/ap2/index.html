@@ -185,7 +185,25 @@
                 <span><strong>VerifyDispute</strong> 5-step audit</span>
               </div>
             </div>
-            <div class="demo-frame-wrap" id="demo-frame-wrap" hidden></div>
+            <div class="demo-frame-wrap" id="demo-frame-wrap" hidden>
+              <div class="demo-frame-bar" role="toolbar" aria-label="AP2 Mission Control controls">
+                <div class="demo-frame-meta">
+                  <span class="demo-frame-title">AP2 MISSION CONTROL</span>
+                  <span class="demo-frame-divider" aria-hidden="true"></span>
+                  <span class="demo-frame-status" id="demo-status-pill">
+                    <i class="demo-frame-dot is-loading" id="demo-status-dot" aria-hidden="true"></i>
+                    <span id="demo-status-label" role="status" aria-live="polite" aria-atomic="true">Loading Go WASM…</span>
+                  </span>
+                  <span class="demo-frame-badge" id="demo-runtime-badge">LLM: wasm</span>
+                </div>
+                <div class="demo-frame-actions">
+                  <button type="button" class="demo-frame-btn" id="demo-reset-btn" disabled>Reset Session</button>
+                  <button type="button" class="demo-frame-btn demo-frame-btn-retry" id="demo-retry-btn" hidden>Retry</button>
+                  <a class="demo-frame-btn demo-frame-link" href="./demo/">Open fullscreen demo <span aria-hidden="true">↗</span></a>
+                </div>
+                <span class="sr-only" id="demo-alert-region" role="alert" aria-live="assertive" aria-atomic="true"></span>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -205,7 +223,7 @@
             </div>
             <div class="install-content" id="module-panel" role="tabpanel" aria-labelledby="tab-ap2" tabindex="0">
               <div class="install-caption"><span class="terminal-dot"></span> INSTALL THE MODULE</div>
-              <div class="command-row"><code id="install-command" tabindex="0" role="region" aria-label="Go install command">go get ap2.abcubed3.dev@v0.6.0</code><button class="copy-button" type="button" aria-label="Copy install command" data-copy><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="7" y="7" width="9" height="10" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M12 7V4.5A1.5 1.5 0 0 0 10.5 3h-6A1.5 1.5 0 0 0 3 4.5v8A1.5 1.5 0 0 0 4.5 14H7" stroke="currentColor" stroke-width="1.4"/></svg><span class="copy-label">Copy</span></button><span class="sr-only" id="copy-status" role="status" aria-live="polite"></span></div>
+              <div class="command-row"><code id="install-command" tabindex="0" role="region" aria-label="Go install command">go get ap2.abcubed3.dev@v0.7.0</code><button class="copy-button" type="button" aria-label="Copy install command" data-copy><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="7" y="7" width="9" height="10" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M12 7V4.5A1.5 1.5 0 0 0 10.5 3h-6A1.5 1.5 0 0 0 3 4.5v8A1.5 1.5 0 0 0 4.5 14H7" stroke="currentColor" stroke-width="1.4"/></svg><span class="copy-label">Copy</span></button><span class="sr-only" id="copy-status" role="status" aria-live="polite"></span></div>
               <p class="module-description" id="module-description">Pure-Go AP2 v0.2 mandates, verification, signed receipts, and A2A envelopes.</p>
               <div class="install-footer"><span><i class="status-dot"></i> Go 1.27+</span><span id="module-detail">Standard library only · AP2 v0.2</span></div>
             </div>

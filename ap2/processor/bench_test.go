@@ -2,6 +2,7 @@ package processor_test
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -314,4 +315,186 @@ func BenchmarkVerifyAndSettlePaymentPreVerifiedRejection(b *testing.B) {
 	for range b.N {
 		_, _ = mpp.VerifyAndSettlePayment(ctx, req)
 	}
+}
+
+func benchmarkProcessorSettleRPC(b *testing.B, inlineChain bool, rpcDelay time.Duration) {
+	ctx := b.Context()
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	merchPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	mppPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentJWK, _ := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+
+	oc, _ := mandate.NewOpenCheckoutMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(24 * time.Hour).Unix()).
+		Build()
+	ocTok, _ := vdc.IssueOpenCheckoutMandateV2(userPriv, oc, vdc.MandateIssueOptions{})
+	ocSDHash, _ := vdc.DigestTokenWithAlg(vdc.HashAlgSHA256, ocTok)
+
+	op, _ := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: ocSDHash}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 3000}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(24 * time.Hour).Unix()).
+		Build()
+	opTok, _ := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, map[string]any{
+		"id":       "chk_rpc_bench",
+		"currency": "USD",
+		"merchant": map[string]any{"id": "merch_b", "name": "Bench Store", "website": "https://bench.example"},
+		"totals":   []map[string]any{{"type": "total", "amount": 2500}},
+	}, vdc.CheckoutJWTConfig{KeyID: "merch-1"})
+	if err != nil {
+		b.Fatalf("SignCheckoutJWT: %v", err)
+	}
+
+	pm, _ := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: "merch_b", Name: "Bench Store", Website: "https://bench.example"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 2500}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_card", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	payChain, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://cp.example",
+		Nonce:    "n_rpc_bench",
+		IssuedAt: now.Unix(),
+	}, pm)
+	if err != nil {
+		b.Fatalf("DelegateMandate: %v", err)
+	}
+
+	sleepCtx := func(ctx context.Context) error {
+		if rpcDelay <= 0 {
+			return nil
+		}
+		select {
+		case <-time.After(rpcDelay):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	rootProv := vdc.KeyProviderFunc(func(ctx context.Context, _ vdc.JWSHeader, _ time.Time) (crypto.PublicKey, error) {
+		if err := sleepCtx(ctx); err != nil {
+			return nil, err
+		}
+		return &userPriv.PublicKey, nil
+	})
+	merchProv := vdc.KeyProviderFunc(func(ctx context.Context, _ vdc.JWSHeader, _ time.Time) (crypto.PublicKey, error) {
+		if err := sleepCtx(ctx); err != nil {
+			return nil, err
+		}
+		return &merchPriv.PublicKey, nil
+	})
+	tokResolver := func(ctx context.Context, _ string) (string, error) {
+		if err := sleepCtx(ctx); err != nil {
+			return "", err
+		}
+		return payChain, nil
+	}
+
+	mpp, err := processor.New(processor.Config{
+		Issuer:        "https://mpp.example",
+		Signer:        mppPriv,
+		KeyID:         "mpp-1",
+		Clock:         fixedClock,
+		TokenResolver: tokResolver,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKeyProvider:              rootProv,
+			AllowMissingExpectedAudNonce: true,
+		},
+	})
+	if err != nil {
+		b.Fatalf("processor.New: %v", err)
+	}
+
+	declineAuth := func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+		return processor.AuthorizeDecision{
+			Approved:         false,
+			PaymentID:        "pay_rpc_bench",
+			ErrorCode:        "invalid_credential",
+			ErrorDescription: "bench decline",
+		}, nil
+	}
+
+	req := processor.SettleRequest{
+		CheckoutJWT:         chkJWT,
+		OpenCheckoutSDHash:  ocSDHash,
+		MerchantKeyProvider: merchProv,
+		Authorizer:          declineAuth,
+	}
+	if inlineChain {
+		req.PaymentMandateChain = payChain
+	} else {
+		req.PaymentToken = "opaque_rpc_tok"
+	}
+
+	b.Run("SerialBaseline", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			chain := payChain
+			if !inlineChain {
+				resolved, err := tokResolver(ctx, req.PaymentToken)
+				if err != nil {
+					b.Fatalf("tokenResolver: %v", err)
+				}
+				chain = resolved
+			}
+			mPub, err := merchProv.ResolveKey(ctx, vdc.JWSHeader{}, now)
+			if err != nil {
+				b.Fatalf("merchProv: %v", err)
+			}
+			parsedJWT, err := vdc.VerifyCheckoutJWT(mPub, chkJWT, chkHash, vdc.HashAlgSHA256, vdc.CheckoutJWTConfig{})
+			if err != nil {
+				b.Fatalf("VerifyCheckoutJWT: %v", err)
+			}
+			if _, err := verify.ExtractCheckoutContext(parsedJWT.Payload); err != nil {
+				b.Fatalf("ExtractCheckoutContext: %v", err)
+			}
+			if _, err := verify.VerifyPaymentMandateChain(ctx, chain, verify.ChainVerifyOptions{
+				RootKeyProvider:              rootProv,
+				Clock:                        fixedClock,
+				ExpectedTransactionID:        chkHash,
+				ExpectedOpenCheckoutHash:     ocSDHash,
+				AllowMissingExpectedAudNonce: true,
+			}); err != nil {
+				b.Fatalf("VerifyPaymentMandateChain: %v", err)
+			}
+		}
+	})
+
+	b.Run("Parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := mpp.VerifyAndSettlePayment(ctx, req); err != nil {
+				b.Fatalf("VerifyAndSettlePayment: %v", err)
+			}
+		}
+	})
+}
+
+func BenchmarkVerifyAndSettlePayment_OpaqueToken_RPC0ms(b *testing.B) {
+	benchmarkProcessorSettleRPC(b, false, 0)
+}
+
+func BenchmarkVerifyAndSettlePayment_OpaqueToken_RPC20ms(b *testing.B) {
+	benchmarkProcessorSettleRPC(b, false, 20*time.Millisecond)
+}
+
+func BenchmarkVerifyAndSettlePayment_InlineChain_RPC0ms(b *testing.B) {
+	benchmarkProcessorSettleRPC(b, true, 0)
+}
+
+func BenchmarkVerifyAndSettlePayment_InlineChain_RPC20ms(b *testing.B) {
+	benchmarkProcessorSettleRPC(b, true, 20*time.Millisecond)
 }

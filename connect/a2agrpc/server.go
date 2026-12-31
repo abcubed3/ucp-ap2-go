@@ -48,13 +48,9 @@ const (
 type ServerOption func(*serverConfig)
 
 type serverConfig struct {
-	basePath             string
+	serverCfg            transport.HTTPServerConfig
 	a2aOpts              []a2a.ServerOption
-	verifyOpts           *signing.VerifyOptions
-	requireSignatures    bool
 	requireSignaturesSet bool
-	signResponses        *signing.SignOptions
-	maxBodyBytes         int64
 	maxBodyBytesSet      bool
 }
 
@@ -63,11 +59,7 @@ type serverConfig struct {
 // verify against the original wire path.
 func WithBasePath(prefix string) ServerOption {
 	return func(c *serverConfig) {
-		p := strings.TrimSpace(prefix)
-		if p != "" && !strings.HasPrefix(p, "/") {
-			p = "/" + p
-		}
-		c.basePath = strings.TrimSuffix(p, "/")
+		c.serverCfg.SetBasePath(prefix)
 	}
 }
 
@@ -83,17 +75,16 @@ func WithWrapperOptions(opts ...transport.WrapperOption) ServerOption {
 // inbound A2A Connect/gRPC requests.
 func WithVerifySignatures(opts signing.VerifyOptions) ServerOption {
 	return func(c *serverConfig) {
-		cp := opts
-		c.verifyOpts = &cp
-		c.requireSignatures = true
+		c.serverCfg.SetVerifySignatures(opts)
 	}
 }
 
 // WithRequireSignatures enables RFC 9421 verification against the resolved
-// UCP-Agent profile keys when true.
+// UCP-Agent profile keys when true, or disables signature enforcement when
+// false.
 func WithRequireSignatures(required bool) ServerOption {
 	return func(c *serverConfig) {
-		c.requireSignatures = required
+		c.serverCfg.SetRequireSignatures(required)
 		c.requireSignaturesSet = true
 	}
 }
@@ -102,8 +93,7 @@ func WithRequireSignatures(required bool) ServerOption {
 // unary responses (skipping gRPC and streaming responses that use trailers).
 func WithSignResponses(opts signing.SignOptions) ServerOption {
 	return func(c *serverConfig) {
-		cp := opts
-		c.signResponses = &cp
+		c.serverCfg.SetSignResponses(opts)
 	}
 }
 
@@ -111,7 +101,7 @@ func WithSignResponses(opts signing.SignOptions) ServerOption {
 func WithMaxBodyBytes(n int64) ServerOption {
 	return func(c *serverConfig) {
 		if n > 0 {
-			c.maxBodyBytes = n
+			c.serverCfg.SetMaxBodyBytes(n)
 			c.maxBodyBytesSet = true
 		}
 	}
@@ -274,7 +264,7 @@ func NewHandlerFromWrapper(wrapper *transport.ServiceWrapper, opts ...ServerOpti
 // on srv itself.
 func NewHandlerFromA2AServer(srv *a2a.Server, opts ...ServerOption) (string, http.Handler) {
 	cfg := applyServerOptions(opts)
-	mountPath := mountPathForBase(cfg.basePath)
+	mountPath := mountPathForBase(cfg.serverCfg.BasePath)
 	if err := validateAttachServerConfig(srv, cfg); err != nil {
 		return mountPath, failClosedHandler(err)
 	}
@@ -300,19 +290,19 @@ func NewMuxHandler(srv *a2a.Server, opts ...ServerOption) http.Handler {
 		if card := srv.AgentCard(); card != nil {
 			cardHandler := a2a.AgentCardHandler(card)
 			mux.Handle(a2a.WellKnownAgentCardPath, cardHandler)
-			if cfg.basePath != "" {
-				mux.Handle(cfg.basePath+a2a.WellKnownAgentCardPath, cardHandler)
+			if cfg.serverCfg.BasePath != "" {
+				mux.Handle(cfg.serverCfg.BasePath+a2a.WellKnownAgentCardPath, cardHandler)
 			}
 		}
 		var jsonRPCHandler http.Handler = srv
-		if !srv.RequireSignatures() && (cfg.verifyOpts != nil || cfg.requireSignatures || cfg.signResponses != nil || cfg.maxBodyBytesSet) {
+		if !srv.RequireSignatures() && (cfg.serverCfg.SignaturesRequired() || cfg.serverCfg.SignResponses != nil || cfg.maxBodyBytesSet) {
 			maxBody := effectiveMaxBodyBytes(srv, cfg)
 			jsonRPCHandler = ucpconnect.WrapServerHandler(srv, ucpconnect.ServerMiddlewareOptions{
 				Engine:            srv.Engine(),
 				TransportKind:     transport.TransportA2A,
-				VerifyOptions:     cfg.verifyOpts,
-				RequireSignatures: cfg.requireSignatures,
-				SignResponses:     cfg.signResponses,
+				VerifyOptions:     cfg.serverCfg.VerifyOptions,
+				RequireSignatures: cfg.serverCfg.RequireSignatures,
+				SignResponses:     cfg.serverCfg.SignResponses,
 				MaxBodyBytes:      ucpconnect.AddFrameOverheadInt64(maxBody),
 			})
 		}
@@ -326,7 +316,7 @@ func validateAttachServerConfig(srv *a2a.Server, cfg serverConfig) error {
 	if len(cfg.a2aOpts) > 0 {
 		return errors.New("a2agrpc: A2A server options cannot be applied to an existing a2a.Server; configure them when creating the server")
 	}
-	if srv != nil && srv.RequireSignatures() && (cfg.verifyOpts != nil || (cfg.requireSignaturesSet && !cfg.requireSignatures)) {
+	if srv != nil && srv.RequireSignatures() && (cfg.serverCfg.VerifyOptions != nil || (cfg.requireSignaturesSet && !cfg.serverCfg.RequireSignatures)) {
 		return errors.New("a2agrpc: conflicting signature options for an a2a.Server that already enforces signatures")
 	}
 	return nil
@@ -348,7 +338,7 @@ func mountPathForBase(basePath string) string {
 }
 
 func effectiveMaxBodyBytes(srv *a2a.Server, cfg serverConfig) int64 {
-	maxBodyBytes := cfg.maxBodyBytes
+	maxBodyBytes := cfg.serverCfg.MaxBodyBytes
 	if maxBodyBytes <= 0 && srv != nil {
 		maxBodyBytes = srv.MaxBodyBytes()
 	} else if maxBodyBytes > 0 && srv != nil && srv.MaxBodyBytes() > 0 && srv.MaxBodyBytes() < maxBodyBytes {
@@ -374,13 +364,16 @@ func applyServerOptions(opts []ServerOption) serverConfig {
 func effectiveA2AServerOptions(cfg serverConfig) []a2a.ServerOption {
 	out := make([]a2a.ServerOption, 0, len(cfg.a2aOpts)+3)
 	out = append(out, cfg.a2aOpts...)
-	if cfg.maxBodyBytes > 0 {
-		out = append(out, a2a.WithMaxBodyBytes(cfg.maxBodyBytes))
+	if cfg.serverCfg.MaxBodyBytes > 0 {
+		out = append(out, a2a.WithMaxBodyBytes(cfg.serverCfg.MaxBodyBytes))
 	}
-	if cfg.verifyOpts != nil {
-		out = append(out, a2a.WithVerifySignatures(*cfg.verifyOpts))
-	} else if cfg.requireSignatures {
+	switch {
+	case cfg.serverCfg.VerifyOptions != nil:
+		out = append(out, a2a.WithVerifySignatures(*cfg.serverCfg.VerifyOptions))
+	case cfg.serverCfg.RequireSignatures:
 		out = append(out, a2a.WithRequireSignatures(true))
+	case cfg.requireSignaturesSet:
+		out = append(out, a2a.WithRequireSignatures(false))
 	}
 	return out
 }
@@ -558,8 +551,8 @@ func newHandlerFromA2AServerWithConfig(srv *a2a.Server, cfg serverConfig) (strin
 	// Strip basePath only after signature verification so RFC 9421 verifies
 	// against the original request path.
 	var dispatch http.Handler = rpcMux
-	if cfg.basePath != "" {
-		prefix := cfg.basePath
+	if cfg.serverCfg.BasePath != "" {
+		prefix := cfg.serverCfg.BasePath
 		dispatch = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, prefix+"/") {
 				r2 := r.Clone(r.Context())
@@ -576,7 +569,7 @@ func newHandlerFromA2AServerWithConfig(srv *a2a.Server, cfg serverConfig) (strin
 
 	mwOpts := ucpconnect.ServerMiddlewareOptions{
 		TransportKind: transport.TransportA2A,
-		SignResponses: cfg.signResponses,
+		SignResponses: cfg.serverCfg.SignResponses,
 		MaxBodyBytes:  ucpconnect.AddFrameOverheadInt64(maxBodyBytes),
 	}
 	if srv != nil {
@@ -606,10 +599,10 @@ func newHandlerFromA2AServerWithConfig(srv *a2a.Server, cfg serverConfig) (strin
 			}
 			inner.ServeHTTP(w, r)
 		})
-	} else if cfg.verifyOpts != nil || cfg.requireSignatures {
-		mwOpts.VerifyOptions = cfg.verifyOpts
-		mwOpts.RequireSignatures = cfg.requireSignatures
+	} else if cfg.serverCfg.SignaturesRequired() {
+		mwOpts.VerifyOptions = cfg.serverCfg.VerifyOptions
+		mwOpts.RequireSignatures = cfg.serverCfg.RequireSignatures
 	}
 
-	return mountPathForBase(cfg.basePath), ucpconnect.WrapServerHandler(dispatch, mwOpts)
+	return mountPathForBase(cfg.serverCfg.BasePath), ucpconnect.WrapServerHandler(dispatch, mwOpts)
 }

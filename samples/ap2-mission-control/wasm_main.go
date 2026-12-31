@@ -15,6 +15,10 @@ func main() {
 	studio, err := NewStudio(bus)
 	if err != nil {
 		js.Global().Get("console").Call("error", "ap2-mission-control wasm init failed:", err.Error())
+		opts := js.Global().Get("Object").New()
+		opts.Set("detail", map[string]any{"message": err.Error()})
+		ev := js.Global().Get("CustomEvent").New("ap2-wasm-error", opts)
+		js.Global().Call("dispatchEvent", ev)
 		return
 	}
 	studio.SetLLMMode("wasm")
@@ -123,9 +127,11 @@ func promiseFunc(fn func(args []js.Value) (any, error)) js.Func {
 	return js.FuncOf(func(_ js.Value, args []js.Value) any {
 		copied := make([]js.Value, len(args))
 		copy(copied, args)
-		handler := js.FuncOf(func(_ js.Value, pArgs []js.Value) any {
+		var handler js.Func
+		handler = js.FuncOf(func(_ js.Value, pArgs []js.Value) any {
 			resolve, reject := pArgs[0], pArgs[1]
 			go func() {
+				defer handler.Release()
 				val, err := fn(copied)
 				if err != nil {
 					reject.Invoke(js.Global().Get("Error").New(err.Error()))

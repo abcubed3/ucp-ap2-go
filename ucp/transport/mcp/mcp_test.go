@@ -1238,12 +1238,12 @@ func TestMCPPartialToolsListOmitDuplicateTextContentAndErrorParity(t *testing.T)
 		t.Fatalf("verify.ErrSignatureInvalid over MCP err = %v, want ErrUnauthorized (CodeAppUnauthorized)", err)
 	}
 	chkSvc.err = verify.ErrBudgetExceeded
-	if _, err := client.GetCheckout(t.Context(), "chk_1"); !errors.Is(err, transport.ErrInvalidRequest) {
-		t.Fatalf("verify.ErrBudgetExceeded over MCP err = %v, want ErrInvalidRequest (CodeInvalidParams)", err)
+	if _, err := client.GetCheckout(t.Context(), "chk_1"); !errors.Is(err, transport.ErrUnprocessable) {
+		t.Fatalf("verify.ErrBudgetExceeded over MCP err = %v, want ErrUnprocessable (CodeAppUnprocessable)", err)
 	}
 	chkSvc.err = transport.ErrAP2SessionStateUnknown
-	if _, err := client.GetCheckout(t.Context(), "chk_1"); !errors.Is(err, transport.ErrSessionLocked) {
-		t.Fatalf("ErrAP2SessionStateUnknown over MCP err = %v, want ErrSessionLocked (CodeAppSessionLock)", err)
+	if _, err := client.GetCheckout(t.Context(), "chk_1"); !errors.Is(err, transport.ErrAP2SessionStateUnknown) {
+		t.Fatalf("ErrAP2SessionStateUnknown over MCP err = %v, want ErrAP2SessionStateUnknown", err)
 	}
 	chkSvc.err = transport.ErrCapacityExceeded
 	if _, err := client.GetCheckout(t.Context(), "chk_1"); !errors.Is(err, transport.ErrCapacityExceeded) {

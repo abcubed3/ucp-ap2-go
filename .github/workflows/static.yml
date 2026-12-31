@@ -1,35 +1,232 @@
-# Simple workflow for deploying static content to Firebase Hosting
+# Workflow for deploying static content and WASM demos to Firebase Hosting.
+# Automatic deploys are gated on successful CI runs on main and filtered by
+# changed paths since the last successfully deployed commit.
 name: Deploy static content to Firebase Hosting
 
 on:
-  # Runs on pushes targeting the default branch
-  push:
+  # Runs after CI completes on pushes targeting the default branch
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: ["main"]
 
-  # Allows you to run this workflow manually from the Actions tab
+  # Allows manual overrides from the Actions tab (bypasses change detection)
   workflow_dispatch:
 
-# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
 permissions:
   contents: read
-  # pages: write
-  # id-token: write
-
-# Allow only one concurrent deployment, skipping runs queued between the run in-progress and latest queued.
-# However, do NOT cancel in-progress runs as we want to allow these production deployments to complete.
-concurrency:
-  group: "firebase"
-  cancel-in-progress: false
 
 jobs:
-  # Single deploy job since we're just deploying
-  firebase:
+  detect-changes:
+    name: Detect site and WASM changes
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
+    outputs:
+      deploy: ${{ steps.detect.outputs.deploy }}
+      target_sha: ${{ steps.detect.outputs.target_sha }}
+      base_sha: ${{ steps.detect.outputs.base_sha }}
+      reason: ${{ steps.detect.outputs.reason }}
+    steps:
+      - name: Checkout verified commit
+        if: github.event_name == 'workflow_run'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+
+      - name: Evaluate deploy necessity
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          write_output() {
+            local key="$1"
+            local val="$2"
+            echo "${key}=${val}" >> "$GITHUB_OUTPUT"
+          }
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            target_sha="${GITHUB_SHA}"
+            write_output "deploy" "true"
+            write_output "target_sha" "${target_sha}"
+            write_output "base_sha" ""
+            write_output "reason" "Manual workflow_dispatch override"
+            {
+              echo "## Static Deploy Change Detection"
+              echo ""
+              echo "- **Decision**: Deploy (manual \`workflow_dispatch\`)"
+              echo "- **Target commit**: \`${target_sha}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          target_sha="${WORKFLOW_RUN_HEAD_SHA}"
+          write_output "target_sha" "${target_sha}"
+
+          if [[ ! -x ./scripts/detect-static-deploy-changes.sh ]]; then
+            write_output "deploy" "true"
+            write_output "base_sha" ""
+            write_output "reason" "Change-detection script unavailable at target commit; deploying safely"
+            exit 0
+          fi
+
+          # Locate the most recent commit that actually succeeded in the Firebase deploy job.
+          base_sha=""
+          api_failed=0
+          runs_json=""
+          if runs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/static.yml/runs?branch=main&status=success&per_page=30" 2>/dev/null)"; then
+            while IFS=$'\t' read -r run_id run_head_sha; do
+              [[ -z "${run_id}" || "${run_id}" == "${GITHUB_RUN_ID}" ]] && continue
+              jobs_json=""
+              if ! jobs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=20" 2>/dev/null)"; then
+                api_failed=1
+                break
+              fi
+              candidate="$(jq -r --arg run_head_sha "${run_head_sha}" '
+                [
+                  .jobs[]
+                  | select(.conclusion == "success")
+                  | if (.name | test("^Deploy to Firebase \\([0-9a-f]{40}\\)$")) then
+                      (.name | capture("^Deploy to Firebase \\((?<sha>[0-9a-f]{40})\\)$").sha)
+                    elif .name == "firebase" then
+                      $run_head_sha
+                    else
+                      empty
+                    end
+                ] | .[0] // ""
+              ' <<< "${jobs_json}")"
+              [[ -z "${candidate}" ]] && continue
+
+              if ! git cat-file -e "${candidate}^{commit}" 2>/dev/null; then
+                continue
+              fi
+
+              if [[ "${candidate}" == "${target_sha}" ]]; then
+                write_output "deploy" "false"
+                write_output "base_sha" "${candidate}"
+                write_output "reason" "Commit ${target_sha} was already deployed"
+                {
+                  echo "## Static Deploy Change Detection"
+                  echo ""
+                  echo "- **Decision**: Skip (commit already deployed)"
+                  echo "- **Target commit**: \`${target_sha}\`"
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+
+              # Avoid rolling back production if an older CI run completes after a newer deploy.
+              if git merge-base --is-ancestor "${target_sha}" "${candidate}" 2>/dev/null; then
+                write_output "deploy" "false"
+                write_output "base_sha" "${candidate}"
+                write_output "reason" "Superseded by already-deployed newer commit ${candidate}"
+                {
+                  echo "## Static Deploy Change Detection"
+                  echo ""
+                  echo "- **Decision**: Skip (superseded by newer deployed commit \`${candidate}\`)"
+                  echo "- **Target commit**: \`${target_sha}\`"
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+
+              if git merge-base --is-ancestor "${candidate}" "${target_sha}" 2>/dev/null; then
+                base_sha="${candidate}"
+                break
+              fi
+            done < <(jq -r '.workflow_runs[]? | "\(.id)\t\(.head_sha)"' <<< "${runs_json}")
+          else
+            api_failed=1
+          fi
+
+          if [[ -z "${base_sha}" ]]; then
+            if [[ "${api_failed}" -ne 0 ]]; then
+              write_output "deploy" "true"
+              write_output "base_sha" ""
+              write_output "reason" "Failed to query previous deploy baseline; deploying safely"
+              {
+                echo "## Static Deploy Change Detection"
+                echo ""
+                echo "- **Decision**: Deploy (could not query prior deploy baseline)"
+                echo "- **Target commit**: \`${target_sha}\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            # No prior deploy baseline found; fall back to the push base commit (parent of target_sha).
+            base_sha="$(git rev-parse --verify "${target_sha}^" 2>/dev/null || true)"
+            if [[ -z "${base_sha}" ]]; then
+              write_output "deploy" "true"
+              write_output "base_sha" ""
+              write_output "reason" "No parent commit available for diff; deploying safely"
+              exit 0
+            fi
+          fi
+
+          write_output "base_sha" "${base_sha}"
+
+          rc=0
+          matched="$(./scripts/detect-static-deploy-changes.sh "${base_sha}" "${target_sha}")" || rc=$?
+
+          if [[ "${rc}" -eq 0 ]]; then
+            write_output "deploy" "true"
+            write_output "reason" "Site or WASM build inputs changed between ${base_sha} and ${target_sha}"
+            {
+              echo "## Static Deploy Change Detection"
+              echo ""
+              echo "- **Decision**: Deploy"
+              echo "- **Range**: \`${base_sha}..${target_sha}\`"
+              echo "- **Matched files**:"
+              while IFS= read -r f; do
+                [[ -n "$f" ]] && echo "  - \`${f}\`"
+              done <<< "${matched}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "${rc}" -eq 1 ]]; then
+            write_output "deploy" "false"
+            write_output "reason" "No site or WASM build inputs changed between ${base_sha} and ${target_sha}"
+            {
+              echo "## Static Deploy Change Detection"
+              echo ""
+              echo "- **Decision**: Skip (no site or WASM build inputs changed)"
+              echo "- **Range**: \`${base_sha}..${target_sha}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            write_output "deploy" "true"
+            write_output "reason" "Change-detection script exited with ${rc}; deploying safely"
+            {
+              echo "## Static Deploy Change Detection"
+              echo ""
+              echo "- **Decision**: Deploy (change-detection error rc=${rc})"
+              echo "- **Range**: \`${base_sha}..${target_sha}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  firebase:
+    name: Deploy to Firebase (${{ needs.detect-changes.outputs.target_sha }})
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # Allow only one concurrent deployment, skipping runs queued between the run in-progress and latest queued.
+    # However, do NOT cancel in-progress runs as we want to allow these production deployments to complete.
+    concurrency:
+      group: "firebase"
+      cancel-in-progress: false
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.detect-changes.outputs.target_sha }}
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:

@@ -23,18 +23,12 @@ import (
 	"ucp.abcubed3.dev/transport"
 )
 
-const defaultMaxBodyBytes int64 = 1 << 20
-
 // ServerOption configures [NewServer].
 type ServerOption func(*serverConfig)
 
 type serverConfig struct {
-	basePath               string
+	serverCfg              transport.HTTPServerConfig
 	wrapperOpts            []transport.WrapperOption
-	verifyOpts             *signing.VerifyOptions
-	signResponses          *signing.SignOptions
-	requireSignatures      bool
-	maxBodyBytes           int64
 	telemetryHook          telemetry.Hook
 	trustForwardedIdentity bool
 }
@@ -44,11 +38,7 @@ type serverConfig struct {
 // request path.
 func WithBasePath(prefix string) ServerOption {
 	return func(c *serverConfig) {
-		p := strings.TrimSpace(prefix)
-		if p != "" && !strings.HasPrefix(p, "/") {
-			p = "/" + p
-		}
-		c.basePath = strings.TrimSuffix(p, "/")
+		c.serverCfg.SetBasePath(prefix)
 	}
 }
 
@@ -65,33 +55,31 @@ func WithWrapperOptions(opts ...transport.WrapperOption) ServerOption {
 // inbound backend requests.
 func WithVerifySignatures(opts signing.VerifyOptions) ServerOption {
 	return func(c *serverConfig) {
-		cp := opts
-		c.verifyOpts = &cp
-		c.requireSignatures = true
+		c.serverCfg.SetVerifySignatures(opts)
 	}
 }
 
 // WithRequireSignatures enables RFC 9421 verification against the resolved
-// UCP-Agent profile keys when true.
+// UCP-Agent profile keys when true, or disables signature enforcement when
+// false.
 func WithRequireSignatures(required bool) ServerOption {
-	return func(c *serverConfig) { c.requireSignatures = required }
+	return func(c *serverConfig) {
+		c.serverCfg.SetRequireSignatures(required)
+	}
 }
 
 // WithSignResponses signs eligible outbound Connect unary responses using
 // RFC 9421 ecdsa-p256-sha256 headers and Content-Digest.
 func WithSignResponses(opts signing.SignOptions) ServerOption {
 	return func(c *serverConfig) {
-		cp := opts
-		c.signResponses = &cp
+		c.serverCfg.SetSignResponses(opts)
 	}
 }
 
 // WithMaxBodyBytes caps inbound request body sizes (default 1 MiB).
 func WithMaxBodyBytes(n int64) ServerOption {
 	return func(c *serverConfig) {
-		if n > 0 {
-			c.maxBodyBytes = n
-		}
+		c.serverCfg.SetMaxBodyBytes(n)
 	}
 }
 
@@ -153,9 +141,7 @@ func NewServer(h transport.Handlers, opts ...ServerOption) (string, http.Handler
 			opt(&cfg)
 		}
 	}
-	if cfg.maxBodyBytes <= 0 {
-		cfg.maxBodyBytes = defaultMaxBodyBytes
-	}
+	maxBodyBytes := cfg.serverCfg.EffectiveMaxBodyBytes()
 
 	wrappedHandlers := h
 	if cfg.trustForwardedIdentity {
@@ -176,12 +162,12 @@ func NewServer(h transport.Handlers, opts ...ServerOption) (string, http.Handler
 	srv := &backendServer{
 		wrapper:                wrapper,
 		supported:              wrapper.SupportedOperations(),
-		maxBodyBytes:           cfg.maxBodyBytes,
+		maxBodyBytes:           maxBodyBytes,
 		trustForwardedIdentity: cfg.trustForwardedIdentity,
 	}
 
 	handlerOpts := []connect.HandlerOption{
-		connect.WithReadMaxBytes(ucpconnect.ReadMaxBytesWithOverhead(cfg.maxBodyBytes)),
+		connect.WithReadMaxBytes(ucpconnect.ReadMaxBytesWithOverhead(maxBodyBytes)),
 	}
 
 	mux := http.NewServeMux()
@@ -213,9 +199,9 @@ func NewServer(h transport.Handlers, opts ...ServerOption) (string, http.Handler
 
 	var core http.Handler = mux
 	pattern := servicePrefix
-	if cfg.basePath != "" {
-		pattern = cfg.basePath + servicePrefix
-		core = http.StripPrefix(cfg.basePath, mux)
+	if cfg.serverCfg.BasePath != "" {
+		pattern = cfg.serverCfg.BasePath + servicePrefix
+		core = http.StripPrefix(cfg.serverCfg.BasePath, mux)
 	}
 
 	hook := cfg.telemetryHook
@@ -226,10 +212,10 @@ func NewServer(h transport.Handlers, opts ...ServerOption) (string, http.Handler
 	wrapped := ucpconnect.WrapServerHandler(core, ucpconnect.ServerMiddlewareOptions{
 		Engine:            wrapper.Engine(),
 		TransportKind:     transport.TransportConnect,
-		VerifyOptions:     cfg.verifyOpts,
-		RequireSignatures: cfg.requireSignatures,
-		SignResponses:     cfg.signResponses,
-		MaxBodyBytes:      ucpconnect.AddFrameOverheadInt64(cfg.maxBodyBytes),
+		VerifyOptions:     cfg.serverCfg.VerifyOptions,
+		RequireSignatures: cfg.serverCfg.RequireSignatures,
+		SignResponses:     cfg.serverCfg.SignResponses,
+		MaxBodyBytes:      ucpconnect.AddFrameOverheadInt64(maxBodyBytes),
 		Clock:             wrapper.Clock(),
 		TelemetryHook:     hook,
 	})

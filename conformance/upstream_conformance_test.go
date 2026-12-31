@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -37,12 +39,12 @@ func TestUpstreamConformance(t *testing.T) {
 	defer cancel()
 
 	// Offline Go golden conformance vectors always run first.
-	runGoTest(ctx, t, filepath.Join(rootDir, "ap2"), "-v", "-run", "^TestConformance", ".")
-	runGoTest(ctx, t, filepath.Join(rootDir, "ucp"), "-v", "-run", "^TestGolden", ".")
+	runGoTest(ctx, t, rootDir, filepath.Join(rootDir, "ap2"), "-v", "-run", "^TestConformance", ".")
+	runGoTest(ctx, t, rootDir, filepath.Join(rootDir, "ucp"), "-v", "-run", "^TestGolden", ".")
 
 	if os.Getenv("SKIP_DOCKER_CONFORMANCE") == "1" {
 		t.Log("NOTICE: SKIP_DOCKER_CONFORMANCE=1 set — running offline golden conformance vector and simulation checks.")
-		runGoTest(ctx, t, filepath.Join(rootDir, "ucp"), "-v", "-run", "^TestConformanceSimulation", "./ucpcheck")
+		runGoTest(ctx, t, rootDir, filepath.Join(rootDir, "ucp"), "-v", "-run", "^TestConformanceSimulation", "./ucpcheck")
 		if pyBin := os.Getenv("AP2_LOCAL_PYTHON"); pyBin != "" {
 			info, statErr := os.Stat(pyBin)
 			if statErr == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
@@ -233,11 +235,12 @@ func TestUpstreamConformance(t *testing.T) {
 	}
 }
 
-func runGoTest(ctx context.Context, t *testing.T, dir string, args ...string) {
+func runGoTest(ctx context.Context, t *testing.T, rootDir, dir string, args ...string) {
 	t.Helper()
 	cmdArgs := append([]string{"test"}, args...)
 	cmd := exec.CommandContext(ctx, "go", cmdArgs...) // #nosec G204 -- fixed repo go test invocation
 	cmd.Dir = dir
+	cmd.Env = envWithGoWork(os.Environ(), filepath.Join(rootDir, "go.work"))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go %v in %s failed: %v\n%s", cmdArgs, dir, err, out)
@@ -245,6 +248,50 @@ func runGoTest(ctx context.Context, t *testing.T, dir string, args ...string) {
 	if testing.Verbose() && len(out) > 0 {
 		t.Logf("[%s] %s", filepath.Base(dir), out)
 	}
+}
+
+func envWithGoWork(baseEnv []string, goWorkPath string) []string {
+	env := make([]string, 0, len(baseEnv)+1)
+	for _, entry := range baseEnv {
+		if strings.HasPrefix(entry, "GOWORK=") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env, "GOWORK="+goWorkPath)
+}
+
+func TestEnvWithGoWork(t *testing.T) {
+	t.Parallel()
+	const goWork = "/repo/go.work"
+
+	t.Run("replaces inherited GOWORK=off", func(t *testing.T) {
+		t.Parallel()
+		in := []string{"FOO=bar", "GOWORK=off", "BAZ=qux", "GOWORK=other"}
+		orig := slices.Clone(in)
+		got := envWithGoWork(in, goWork)
+		want := []string{"FOO=bar", "BAZ=qux", "GOWORK=" + goWork}
+		if !slices.Equal(got, want) {
+			t.Fatalf("envWithGoWork() = %v, want %v", got, want)
+		}
+		if !slices.Equal(in, orig) {
+			t.Fatalf("envWithGoWork() mutated input: got %v, want %v", in, orig)
+		}
+	})
+
+	t.Run("appends GOWORK when absent", func(t *testing.T) {
+		t.Parallel()
+		in := []string{"FOO=bar", "PATH=/bin"}
+		orig := slices.Clone(in)
+		got := envWithGoWork(in, goWork)
+		want := []string{"FOO=bar", "PATH=/bin", "GOWORK=" + goWork}
+		if !slices.Equal(got, want) {
+			t.Fatalf("envWithGoWork() = %v, want %v", got, want)
+		}
+		if !slices.Equal(in, orig) {
+			t.Fatalf("envWithGoWork() mutated input: got %v, want %v", in, orig)
+		}
+	})
 }
 
 func appendStepSummary(lines ...string) {

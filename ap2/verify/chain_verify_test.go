@@ -480,3 +480,68 @@ func TestVerifyCheckoutMandateChainRejectsWithheldAcceptableItemsDisclosures(t *
 		t.Fatalf("VerifyCheckoutMandateChain with stripped acceptable_items: got %v, want ErrUnresolvedConstraint", err)
 	}
 }
+
+func TestVerifyPairedV2_CheckoutErrorTakesPriorityOverPaymentError(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	merchPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	roguePriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+
+	opts := verify.ChainVerifyOptions{
+		RootKey:                      &userPriv.PublicKey,
+		MerchantPublicKey:            &merchPriv.PublicKey,
+		Clock:                        fixedClock,
+		AllowMissingExpectedAudNonce: true,
+	}
+
+	// Both checkout and payment are invalid, with checkout failing with a distinct sentinel
+	// (ErrSignatureInvalid via rogue signer) while payment is syntactically malformed.
+	userJWK, _ := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, map[string]any{
+		"id":       "chk_prio",
+		"currency": "USD",
+		"totals":   []map[string]any{{"type": "total", "amount": 1000}},
+	}, vdc.CheckoutJWTConfig{KeyID: "m1"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT: %v", err)
+	}
+	closedChk, err := mandate.NewCheckoutMandateBuilder().
+		CheckoutJWT(chkJWT).
+		CheckoutHash(chkHash).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("CheckoutMandate Build: %v", err)
+	}
+	badRootChkTok, err := vdc.IssueDirectCheckoutMandate(roguePriv, closedChk, vdc.MandateIssueOptions{
+		CNF: userJWK,
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "https://merchant.example",
+			Nonce:        "n_prio",
+			IssuedAt:     now.Unix(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("IssueDirectCheckoutMandate: %v", err)
+	}
+
+	if _, err := verify.VerifyDirectV2Context(t.Context(), verify.DirectV2Input{
+		CheckoutMandateToken: badRootChkTok,
+		PaymentMandateToken:  "not-a-valid-token",
+	}, opts); !errors.Is(err, verify.ErrSignatureInvalid) {
+		t.Fatalf("VerifyDirectV2Context: expected checkout ErrSignatureInvalid priority, got %v", err)
+	}
+
+	if _, err := verify.VerifyAutonomousV2Context(t.Context(), verify.AutonomousV2Input{
+		CheckoutMandateChain: badRootChkTok,
+		PaymentMandateChain:  "not-a-valid-token",
+	}, opts); !errors.Is(err, verify.ErrSignatureInvalid) {
+		t.Fatalf("VerifyAutonomousV2Context: expected checkout ErrSignatureInvalid priority, got %v", err)
+	}
+}

@@ -595,26 +595,33 @@ func DecodeHTTPErrorWithHeader(statusCode int, header http.Header, body []byte) 
 	if msg == "" {
 		msg = http.StatusText(statusCode)
 	}
-	cause := sentinelForHTTPStatus(statusCode)
-	switch code {
-	case "ap2_session_lock_violation":
-		cause = ErrSessionLocked
-	case "ap2_session_state_unknown":
-		cause = ErrAP2SessionStateUnknown
-	case "idempotency_mismatch":
-		cause = ErrIdempotencyMismatch
-	case "unsupported_capability":
-		cause = ErrUnsupportedCapability
-	case "insufficient_scope":
-		cause = identity.ErrInsufficientScope
-	case "invalid_token":
-		cause = identity.ErrInvalidToken
-	}
+	cause := SentinelForErrorCode(statusCode, code)
 	stErr := NewStatusError(statusCode, code, msg, cause)
 	if header != nil {
 		stErr.RequestID = SanitizeRequestID(header.Get(HeaderRequestID))
 	}
 	return stErr
+}
+
+// SentinelForErrorCode maps an HTTP status code and canonical UCP REST error
+// code to the corresponding fine-grained transport sentinel error.
+func SentinelForErrorCode(statusCode int, code string) error {
+	switch code {
+	case "ap2_session_lock_violation":
+		return ErrSessionLocked
+	case "ap2_session_state_unknown":
+		return ErrAP2SessionStateUnknown
+	case "idempotency_mismatch":
+		return ErrIdempotencyMismatch
+	case "unsupported_capability":
+		return ErrUnsupportedCapability
+	case "insufficient_scope":
+		return identity.ErrInsufficientScope
+	case "invalid_token":
+		return identity.ErrInvalidToken
+	default:
+		return sentinelForHTTPStatus(statusCode)
+	}
 }
 
 // DecodeCheckoutResponse unmarshals raw into *schema.Checkout, handling
@@ -791,51 +798,86 @@ func unmarshalProbeString(raw json.RawMessage, dst *string) bool {
 	return true
 }
 
+// ErrorCodeForError maps err to its canonical UCP REST error code.
+func ErrorCodeForError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var stErr *StatusError
+	if errors.As(err, &stErr) && stErr.Code != "" {
+		return stErr.Code
+	}
+	switch {
+	case errors.Is(err, ErrAP2SessionStateUnknown):
+		return "ap2_session_state_unknown"
+	case errors.Is(err, ErrSessionLocked):
+		return "ap2_session_lock_violation"
+	case errors.Is(err, ErrMissingUCPAgent), errors.Is(err, signing.ErrMalformedUCPAgent):
+		return "invalid_ucp_agent"
+	case errors.Is(err, ErrInvalidContinueURL):
+		return "invalid_continue_url"
+	case errors.Is(err, ErrUnsupportedCapability):
+		return "unsupported_capability"
+	case errors.Is(err, ErrCapacityExceeded):
+		return "capacity_exceeded"
+	case errors.Is(err, ErrNotFound):
+		return "not_found"
+	case errors.Is(err, ErrIdempotencyMismatch):
+		return "idempotency_mismatch"
+	case errors.Is(err, ErrConflict):
+		return "conflict"
+	case errors.Is(err, identity.ErrInsufficientScope):
+		return "insufficient_scope"
+	case errors.Is(err, ErrForbidden):
+		return "forbidden"
+	case errors.Is(err, identity.ErrInvalidToken):
+		return "invalid_token"
+	case errors.Is(err, ErrUnauthorized):
+		return "unauthorized"
+	case errors.Is(err, negotiate.ErrVersionMismatch):
+		return "version_unsupported"
+	case errors.Is(err, ErrUnprocessable):
+		return "unprocessable_entity"
+	case errors.Is(err, ErrInvalidRequest):
+		return "invalid_request"
+	}
+	return CanonicalCodeForHTTPStatus(HTTPStatusForError(err))
+}
+
+// CanonicalCodeForHTTPStatus returns the canonical UCP REST error code for a
+// given HTTP error status code.
+func CanonicalCodeForHTTPStatus(statusCode int) string {
+	switch statusCode {
+	case http.StatusServiceUnavailable:
+		return "capacity_exceeded"
+	case http.StatusNotFound:
+		return "not_found"
+	case http.StatusConflict:
+		return "conflict"
+	case http.StatusForbidden:
+		return "forbidden"
+	case http.StatusUnauthorized:
+		return "unauthorized"
+	case http.StatusUnprocessableEntity:
+		return "unprocessable_entity"
+	case http.StatusRequestEntityTooLarge:
+		return "request_too_large"
+	case http.StatusBadRequest:
+		return "invalid_request"
+	default:
+		return "internal_error"
+	}
+}
+
 // WriteJSONError writes a sanitized JSON error body matching err's mapped HTTP status.
 func WriteJSONError(w http.ResponseWriter, err error) {
 	status := HTTPStatusForError(err)
-	code := "internal_error"
-	switch {
-	case errors.Is(err, ErrAP2SessionStateUnknown):
-		code = "ap2_session_state_unknown"
-	case errors.Is(err, ErrSessionLocked):
-		code = "ap2_session_lock_violation"
-	case errors.Is(err, ErrMissingUCPAgent), errors.Is(err, signing.ErrMalformedUCPAgent):
-		code = "invalid_ucp_agent"
-	case errors.Is(err, ErrInvalidContinueURL):
-		code = "invalid_continue_url"
-	case errors.Is(err, ErrUnsupportedCapability):
-		code = "unsupported_capability"
-	case errors.Is(err, ErrCapacityExceeded):
-		code = "capacity_exceeded"
-	case errors.Is(err, ErrNotFound):
-		code = "not_found"
-	case errors.Is(err, ErrIdempotencyMismatch):
-		code = "idempotency_mismatch"
-	case errors.Is(err, ErrConflict):
-		code = "conflict"
-	case errors.Is(err, identity.ErrInsufficientScope):
-		code = "insufficient_scope"
+	if errors.Is(err, identity.ErrInsufficientScope) || errors.Is(err, identity.ErrInvalidToken) {
 		w.Header().Set("WWW-Authenticate", identity.FormatWWWAuthenticate(err))
-	case errors.Is(err, ErrForbidden):
-		code = "forbidden"
-	case errors.Is(err, identity.ErrInvalidToken):
-		code = "invalid_token"
-		w.Header().Set("WWW-Authenticate", identity.FormatWWWAuthenticate(err))
-	case errors.Is(err, ErrUnauthorized):
-		code = "unauthorized"
-	case errors.Is(err, negotiate.ErrVersionMismatch):
-		code = "version_unsupported"
-	case errors.Is(err, ErrUnprocessable):
-		code = "unprocessable_entity"
-	case errors.Is(err, ErrInvalidRequest):
-		code = "invalid_request"
 	}
+	code := ErrorCodeForError(err)
 	var stErr *StatusError
 	isStatusErr := errors.As(err, &stErr)
-	if isStatusErr && stErr.Code != "" {
-		code = stErr.Code
-	}
 	msg := SanitizeMessage(err.Error())
 	if status == http.StatusInternalServerError && !isStatusErr {
 		msg = "internal server error"

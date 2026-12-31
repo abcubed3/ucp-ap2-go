@@ -9,7 +9,7 @@ ConnectRPC, gRPC (HTTP/2 TLS and h2c), and gRPC-Web bindings for the **Universal
 `connect` is released in **lockstep semver** with `ucp` and `ap2`:
 
 ```sh
-go get ucp.abcubed3.dev/connect@v0.6.0
+go get ucp.abcubed3.dev/connect@v0.7.0
 ```
 
 ## Architecture & Dependencies
@@ -25,8 +25,8 @@ go get ucp.abcubed3.dev/connect@v0.6.0
 
 Direct dependencies in `connect/go.mod`:
 
-* `ap2.abcubed3.dev v0.6.0`
-* `ucp.abcubed3.dev v0.6.0`
+* `ap2.abcubed3.dev v0.7.0`
+* `ucp.abcubed3.dev v0.7.0`
 * `connectrpc.com/connect v1.21.1`
 * `google.golang.org/protobuf v1.36.12`
 

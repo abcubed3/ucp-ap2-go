@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"ucp.abcubed3.dev/ap2bridge"
@@ -169,26 +170,59 @@ func VerifyEmbeddedCompletion(ctx context.Context, in CompletionVerificationInpu
 	}
 
 	storeLocked := false
-	if in.SessionStore != nil {
-		rec, found, err := in.SessionStore.Get(spanCtx, transport.SessionKey{
-			MerchantID: strings.TrimSpace(in.MerchantID),
-			CheckoutID: complete.CheckoutID,
-		})
+	var (
+		chk *schema.Checkout
+		err error
+	)
+	if in.SessionStore == nil {
+		chk, err = in.CheckoutFetcher.GetCheckout(spanCtx, complete.CheckoutID)
 		if err != nil {
 			ev.StatusCode = transport.HTTPStatusForError(err)
 			ev.Err = err
-			return nil, fmt.Errorf("embedded: reading checkout session store: %w", err)
+			return nil, fmt.Errorf("%w: fetching authoritative checkout %q: %w", ErrCompletionNotVerified, complete.CheckoutID, err)
 		}
-		if found && rec.AP2Locked {
-			storeLocked = true
-		}
-	}
+	} else {
+		fetchCtx, cancel := context.WithCancel(spanCtx)
+		defer cancel()
 
-	chk, err := in.CheckoutFetcher.GetCheckout(spanCtx, complete.CheckoutID)
-	if err != nil {
-		ev.StatusCode = transport.HTTPStatusForError(err)
-		ev.Err = err
-		return nil, fmt.Errorf("%w: fetching authoritative checkout %q: %w", ErrCompletionNotVerified, complete.CheckoutID, err)
+		var (
+			storeErr error
+			fetchErr error
+			wg       sync.WaitGroup
+		)
+		sessionKey := transport.SessionKey{
+			MerchantID: strings.TrimSpace(in.MerchantID),
+			CheckoutID: complete.CheckoutID,
+		}
+
+		wg.Go(func() {
+			rec, found, sErr := in.SessionStore.Get(fetchCtx, sessionKey)
+			if sErr != nil {
+				storeErr = sErr
+				cancel()
+				return
+			}
+			if found && rec.AP2Locked {
+				storeLocked = true
+			}
+		})
+
+		chk, fetchErr = in.CheckoutFetcher.GetCheckout(fetchCtx, complete.CheckoutID)
+		if fetchErr != nil {
+			cancel()
+		}
+		wg.Wait()
+
+		if storeErr != nil && (fetchErr == nil || !errors.Is(storeErr, context.Canceled) || errors.Is(fetchErr, context.Canceled) || spanCtx.Err() != nil) {
+			ev.StatusCode = transport.HTTPStatusForError(storeErr)
+			ev.Err = storeErr
+			return nil, fmt.Errorf("embedded: reading checkout session store: %w", storeErr)
+		}
+		if fetchErr != nil {
+			ev.StatusCode = transport.HTTPStatusForError(fetchErr)
+			ev.Err = fetchErr
+			return nil, fmt.Errorf("%w: fetching authoritative checkout %q: %w", ErrCompletionNotVerified, complete.CheckoutID, fetchErr)
+		}
 	}
 	if chk == nil {
 		err = fmt.Errorf("%w: authoritative checkout %q not found", ErrCompletionNotVerified, complete.CheckoutID)
