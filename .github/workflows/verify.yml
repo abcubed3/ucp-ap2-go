@@ -104,6 +104,9 @@ jobs:
       - name: Validate CHANGELOG.md
         run: go run ./tools/cmd/repo check changelog
 
+      - name: Verify GitHub Actions SHA pinning
+        run: go run ./tools/cmd/repo check workflows
+
       - name: Check demo accessibility stylesheet sync
         run: ./scripts/check-demo-a11y-sync.sh
 
