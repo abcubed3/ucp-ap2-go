@@ -53,6 +53,8 @@ jobs:
        startsWith(github.event.pull_request.head.ref, 'release/') &&
        contains(github.event.pull_request.head.ref, '-wave'))
     uses: ./.github/workflows/verify.yml
+    with:
+      fuzztime: "15s"
 
   prepare-pr:
     name: Prepare Release PR

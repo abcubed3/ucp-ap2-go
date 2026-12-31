@@ -12,10 +12,13 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/abcubed3/ucp-ap2-go/tools/internal/doccheck"
 	"github.com/abcubed3/ucp-ap2-go/tools/internal/mkproxy"
@@ -150,56 +153,156 @@ func RunStandalone(ctx context.Context, root string, opts StandaloneOptions) err
 		"GOFLAGS":     "-modcacherw",
 	})
 
+	type standaloneTask struct {
+		header string
+		run    func(ctx context.Context) ([]byte, error)
+	}
+	type standaloneResult struct {
+		header string
+		output []byte
+		err    error
+	}
+
+	// Copy all module directories up front so examples' relative replace directives
+	// (e.g. ../ucp, ../connect) resolve immediately when tasks run in parallel.
 	for _, m := range repoctx.AllModules {
-		fmt.Printf("=== Verifying standalone %s (GOWORK=off) ===\n", m.Dir)
 		srcDir := filepath.Join(root, filepath.FromSlash(m.Dir))
 		dstDir := filepath.Join(scratchRoot, filepath.FromSlash(m.Dir))
 		if err := copyDir(srcDir, dstDir); err != nil {
 			return err
 		}
 		filterGoSum(filepath.Join(dstDir, "go.sum"))
-
-		if err := repoctx.Run(ctx, dstDir, isoEnv, goBin, "test", "-mod=mod", "./..."); err != nil {
-			return fmt.Errorf("standalone test failed for %s: %w", m.Dir, err)
-		}
-		if err := assertFilesIdentical(filepath.Join(srcDir, "go.mod"), filepath.Join(dstDir, "go.mod"), m.Dir+"/go.mod"); err != nil {
-			return err
-		}
-		if err := repoctx.Run(ctx, dstDir, isoEnv, goBin, "list", "-m", "all"); err != nil {
-			return err
-		}
 	}
 
-	fmt.Println("=== Verifying standalone examples (GOWORK=off) ===")
-	exSrc := filepath.Join(root, "examples")
-	exDst := filepath.Join(scratchRoot, "examples")
-	if err := copyDir(exSrc, exDst); err != nil {
-		return err
-	}
-	if err := repoctx.Run(ctx, exDst, isoEnv, goBin, "build", "-mod=readonly", "./..."); err != nil {
-		return fmt.Errorf("standalone examples build failed: %w", err)
-	}
-	if err := repoctx.Run(ctx, exDst, isoEnv, goBin, "test", "-mod=readonly", "./..."); err != nil {
-		return fmt.Errorf("standalone examples test failed: %w", err)
-	}
-	if err := assertFilesIdentical(filepath.Join(exSrc, "go.mod"), filepath.Join(exDst, "go.mod"), "examples/go.mod"); err != nil {
-		return err
+	var tasks []standaloneTask
+	for _, m := range repoctx.AllModules {
+		mod := m
+		tasks = append(tasks, standaloneTask{
+			header: fmt.Sprintf("=== Verifying standalone %s (GOWORK=off) ===", mod.Dir),
+			run: func(taskCtx context.Context) ([]byte, error) {
+				srcDir := filepath.Join(root, filepath.FromSlash(mod.Dir))
+				dstDir := filepath.Join(scratchRoot, filepath.FromSlash(mod.Dir))
+
+				var buf bytes.Buffer
+				out, err := runBuffered(taskCtx, dstDir, isoEnv, goBin, "test", "-mod=mod", "./...")
+				buf.Write(out)
+				if err != nil {
+					return buf.Bytes(), fmt.Errorf("standalone test failed for %s: %w", mod.Dir, err)
+				}
+				if err := assertFilesIdentical(filepath.Join(srcDir, "go.mod"), filepath.Join(dstDir, "go.mod"), mod.Dir+"/go.mod"); err != nil {
+					return buf.Bytes(), err
+				}
+				out, err = runBuffered(taskCtx, dstDir, isoEnv, goBin, "list", "-m", "all")
+				buf.Write(out)
+				return buf.Bytes(), err
+			},
+		})
 	}
 
+	tasks = append(tasks, standaloneTask{
+		header: "=== Verifying standalone examples (GOWORK=off) ===",
+		run: func(taskCtx context.Context) ([]byte, error) {
+			exSrc := filepath.Join(root, "examples")
+			exDst := filepath.Join(scratchRoot, "examples")
+			if err := copyDir(exSrc, exDst); err != nil {
+				return nil, err
+			}
+			var buf bytes.Buffer
+			out, err := runBuffered(taskCtx, exDst, isoEnv, goBin, "build", "-mod=readonly", "./...")
+			buf.Write(out)
+			if err != nil {
+				return buf.Bytes(), fmt.Errorf("standalone examples build failed: %w", err)
+			}
+			out, err = runBuffered(taskCtx, exDst, isoEnv, goBin, "test", "-mod=readonly", "./...")
+			buf.Write(out)
+			if err != nil {
+				return buf.Bytes(), fmt.Errorf("standalone examples test failed: %w", err)
+			}
+			if err := assertFilesIdentical(filepath.Join(exSrc, "go.mod"), filepath.Join(exDst, "go.mod"), "examples/go.mod"); err != nil {
+				return buf.Bytes(), err
+			}
+			return buf.Bytes(), nil
+		},
+	})
+
+	manifestEnv := repoctx.MergeEnv(map[string]string{"GOWORK": "off"})
 	for _, mod := range []string{"conformance", "samples"} {
 		modDir := filepath.Join(root, mod)
 		if _, err := os.Stat(filepath.Join(modDir, "go.mod")); os.IsNotExist(err) {
 			continue
 		}
-		fmt.Printf("=== Verifying standalone %s manifest (GOWORK=off) ===\n", mod)
-		env := repoctx.MergeEnv(map[string]string{"GOWORK": "off"})
-		if err := repoctx.Run(ctx, modDir, env, goBin, "list", "-test", "-mod=readonly", "./..."); err != nil {
-			return fmt.Errorf("standalone %s manifest check failed (run GOWORK=off go mod tidy in %s): %w", mod, mod, err)
+		modName := mod
+		tasks = append(tasks, standaloneTask{
+			header: fmt.Sprintf("=== Verifying standalone %s manifest (GOWORK=off) ===", modName),
+			run: func(taskCtx context.Context) ([]byte, error) {
+				out, err := runBuffered(taskCtx, modDir, manifestEnv, goBin, "list", "-test", "-mod=readonly", "./...")
+				if err != nil {
+					return out, fmt.Errorf("standalone %s manifest check failed (run GOWORK=off go mod tidy in %s): %w", modName, modName, err)
+				}
+				return out, nil
+			},
+		})
+	}
+
+	results := make([]standaloneResult, len(tasks))
+	maxWorkers := min(4, max(1, runtime.GOMAXPROCS(0)), len(tasks))
+	taskCtx, cancelTasks := context.WithCancel(ctx)
+	defer cancelTasks()
+
+	sem := make(chan struct{}, maxWorkers)
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+	)
+	for i, task := range tasks {
+		wg.Go(func() {
+			select {
+			case sem <- struct{}{}:
+			case <-taskCtx.Done():
+				results[i] = standaloneResult{header: task.header, err: taskCtx.Err()}
+				return
+			}
+			defer func() { <-sem }()
+
+			out, taskErr := task.run(taskCtx)
+			results[i] = standaloneResult{header: task.header, output: out, err: taskErr}
+			if taskErr != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = taskErr
+					cancelTasks()
+				}
+				errMu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+
+	for _, res := range results {
+		fmt.Println(res.header)
+		if len(res.output) > 0 {
+			_, _ = os.Stdout.Write(res.output)
+			if res.output[len(res.output)-1] != '\n' {
+				fmt.Println()
+			}
 		}
+	}
+	if firstErr != nil {
+		return firstErr
 	}
 
 	fmt.Println("=== All standalone module checks passed ===")
 	return nil
+}
+
+func runBuffered(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // repo standalone verification command
+	cmd.Dir = dir
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	return cmd.CombinedOutput()
 }
 
 // AssertModuleInvariants checks lightweight go.mod invariants across all five published modules.

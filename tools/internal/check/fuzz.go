@@ -9,9 +9,12 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/abcubed3/ucp-ap2-go/tools/internal/repoctx"
 )
@@ -19,7 +22,17 @@ import (
 // FuzzOptions configures RunFuzz.
 type FuzzOptions struct {
 	FuzzTime string
+	Jobs     int
 	ListOnly bool
+}
+
+func resolveFuzzParallelism(jobs, numTargets, maxProcs int) (effectiveJobs, perTargetParallel int) {
+	if jobs <= 1 || numTargets <= 1 {
+		return 1, 0
+	}
+	effectiveJobs = min(jobs, numTargets)
+	perTargetParallel = max(1, maxProcs/effectiveJobs)
+	return effectiveJobs, perTargetParallel
 }
 
 // FuzzTarget identifies a single Go fuzz test function within a workspace module.
@@ -131,19 +144,89 @@ func RunFuzz(ctx context.Context, root string, opts FuzzOptions) error {
 	}
 
 	goBin := repoctx.GoBin(ctx)
-	fmt.Printf("=== Running %d discovered fuzz target(s) (-fuzztime=%s) ===\n", len(targets), fuzzTime)
-	for _, t := range targets {
-		fmt.Printf("=== Fuzzing %s (%s): %s ===\n", t.ModuleDir, t.PkgPath, t.Name)
-		modDir := filepath.Join(root, filepath.FromSlash(t.ModuleDir))
-		if err := repoctx.Run(ctx, modDir, nil, goBin,
-			"test",
-			"-run=^$",
-			"-fuzz=^"+t.Name+"$",
-			"-fuzztime="+fuzzTime,
-			t.PkgPath,
-		); err != nil {
-			return fmt.Errorf("fuzz target %s (%s/%s) failed: %w", t.Name, t.ModuleDir, t.PkgPath, err)
+	effectiveJobs, perTargetParallel := resolveFuzzParallelism(opts.Jobs, len(targets), runtime.GOMAXPROCS(0))
+	if effectiveJobs == 1 {
+		fmt.Printf("=== Running %d discovered fuzz target(s) (-fuzztime=%s) ===\n", len(targets), fuzzTime)
+		for _, t := range targets {
+			fmt.Printf("=== Fuzzing %s (%s): %s ===\n", t.ModuleDir, t.PkgPath, t.Name)
+			modDir := filepath.Join(root, filepath.FromSlash(t.ModuleDir))
+			if err := repoctx.Run(ctx, modDir, nil, goBin,
+				"test",
+				"-run=^$",
+				"-fuzz=^"+t.Name+"$",
+				"-fuzztime="+fuzzTime,
+				t.PkgPath,
+			); err != nil {
+				return fmt.Errorf("fuzz target %s (%s/%s) failed: %w", t.Name, t.ModuleDir, t.PkgPath, err)
+			}
 		}
+		fmt.Printf("OK: all %d fuzz target(s) passed.\n", len(targets))
+		return nil
+	}
+
+	fmt.Printf("=== Running %d discovered fuzz target(s) (-fuzztime=%s, -jobs=%d, -parallel=%d) ===\n",
+		len(targets), fuzzTime, effectiveJobs, perTargetParallel)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	sem := make(chan struct{}, effectiveJobs)
+	var (
+		wg       sync.WaitGroup
+		outMu    sync.Mutex
+		errMu    sync.Mutex
+		firstErr error
+	)
+
+	for _, t := range targets {
+		wg.Go(func() {
+			select {
+			case sem <- struct{}{}:
+			case <-runCtx.Done():
+				return
+			}
+			defer func() { <-sem }()
+
+			modDir := filepath.Join(root, filepath.FromSlash(t.ModuleDir))
+			args := []string{
+				"test",
+				"-run=^$",
+				"-fuzz=^" + t.Name + "$",
+				"-fuzztime=" + fuzzTime,
+				fmt.Sprintf("-parallel=%d", perTargetParallel),
+				t.PkgPath,
+			}
+			cmd := exec.CommandContext(runCtx, goBin, args...) //nolint:gosec // repo-discovered fuzz invocation
+			cmd.Dir = modDir
+			out, err := cmd.CombinedOutput()
+
+			outMu.Lock()
+			fmt.Printf("=== Fuzzing %s (%s): %s ===\n", t.ModuleDir, t.PkgPath, t.Name)
+			if len(out) > 0 {
+				_, _ = os.Stdout.Write(out)
+				if out[len(out)-1] != '\n' {
+					fmt.Println()
+				}
+			}
+			outMu.Unlock()
+
+			if err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("fuzz target %s (%s/%s) failed: %w", t.Name, t.ModuleDir, t.PkgPath, err)
+					cancel()
+				} else if !errors.Is(err, context.Canceled) {
+					// Keep the first failure recorded while logging already handled above.
+					_ = err
+				}
+				errMu.Unlock()
+			}
+		})
+	}
+
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
 	}
 	fmt.Printf("OK: all %d fuzz target(s) passed.\n", len(targets))
 	return nil

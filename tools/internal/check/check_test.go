@@ -504,6 +504,35 @@ func TestDiscoverFuzzTargets(t *testing.T) {
 	}
 }
 
+func TestResolveFuzzParallelism(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name           string
+		jobs           int
+		numTargets     int
+		maxProcs       int
+		wantJobs       int
+		wantPerTarget  int
+	}{
+		{name: "jobs zero is sequential", jobs: 0, numTargets: 8, maxProcs: 4, wantJobs: 1, wantPerTarget: 0},
+		{name: "jobs one is sequential", jobs: 1, numTargets: 8, maxProcs: 4, wantJobs: 1, wantPerTarget: 0},
+		{name: "single target is sequential", jobs: 4, numTargets: 1, maxProcs: 4, wantJobs: 1, wantPerTarget: 0},
+		{name: "jobs clamped to target count", jobs: 8, numTargets: 3, maxProcs: 6, wantJobs: 3, wantPerTarget: 2},
+		{name: "jobs 2 on 4 cpus", jobs: 2, numTargets: 8, maxProcs: 4, wantJobs: 2, wantPerTarget: 2},
+		{name: "jobs 4 on 2 cpus floors parallel to 1", jobs: 4, numTargets: 8, maxProcs: 2, wantJobs: 4, wantPerTarget: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gotJobs, gotParallel := resolveFuzzParallelism(tc.jobs, tc.numTargets, tc.maxProcs)
+			if gotJobs != tc.wantJobs || gotParallel != tc.wantPerTarget {
+				t.Fatalf("resolveFuzzParallelism(%d, %d, %d) = (%d, %d), want (%d, %d)",
+					tc.jobs, tc.numTargets, tc.maxProcs, gotJobs, gotParallel, tc.wantJobs, tc.wantPerTarget)
+			}
+		})
+	}
+}
+
 func TestResolveGoreleaseVersion(t *testing.T) {
 	t.Parallel()
 
