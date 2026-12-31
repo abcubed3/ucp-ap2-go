@@ -47,6 +47,15 @@ func ExtractPaymentMandateFromRequest(
 	block *AP2CheckoutBlock,
 	now time.Time,
 ) (*PaymentMandateExtraction, error) {
+	return extractPaymentMandateFromRequest(in, block, now, nil)
+}
+
+func extractPaymentMandateFromRequest(
+	in CompletionInput,
+	block *AP2CheckoutBlock,
+	now time.Time,
+	parsed *parsedCompletionRequest,
+) (*PaymentMandateExtraction, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -54,7 +63,11 @@ func ExtractPaymentMandateFromRequest(
 
 	// 1. Inspect payment.instruments[*].credential / payment_data / instruments[*] from raw JSON first.
 	if len(bytes.TrimSpace(in.CompleteRequestPayload)) > 0 {
-		for _, tok := range extractRawCredentialTokens(in.CompleteRequestPayload) {
+		reqParsed := parsed
+		if reqParsed == nil {
+			reqParsed, _ = parseCompletionRequest(in.CompleteRequestPayload)
+		}
+		for _, tok := range extractRawCredentialTokensFromParsed(reqParsed) {
 			ext, matched, err := parseCandidatePaymentToken(tok, "credential.token", in.CredentialProviderPublicKey, now, allowedAlgs)
 			if err != nil {
 				return nil, err
@@ -107,36 +120,41 @@ func ExtractPaymentMandateFromRequest(
 	return nil, nil
 }
 
-func extractRawCredentialTokens(rawPayload []byte) []string {
-	top, err := schema.ParseTopLevelEnvelope(rawPayload)
-	if err != nil {
+func extractRawCredentialTokensFromParsed(parsed *parsedCompletionRequest) []string {
+	if parsed == nil || parsed.top == nil {
 		return nil
 	}
 	var tokens []string
-	collectFromInsts := func(rawInsts json.RawMessage) {
-		var arr []map[string]json.RawMessage
-		if json.Unmarshal(rawInsts, &arr) != nil {
-			return
-		}
-		for _, item := range arr {
-			if tok := tokenFromCredentialJSON(item["credential"]); tok != "" {
-				tokens = append(tokens, tok)
-			} else if tok := decodeJSONString(item["token"]); tok != "" {
-				tokens = append(tokens, tok)
+	collectFromEnvs := func(envs []*schema.TopLevelEnvelope) {
+		for _, item := range envs {
+			if rawCred, ok := item.Get("credential"); ok {
+				if tok := tokenFromCredentialJSON(rawCred); tok != "" {
+					tokens = append(tokens, tok)
+					continue
+				}
+			}
+			if rawTok, ok := item.Get("token"); ok {
+				if tok := decodeJSONString(rawTok); tok != "" {
+					tokens = append(tokens, tok)
+				}
 			}
 		}
 	}
-	if rawPay, ok := top["payment"]; ok && isObjectJSON(rawPay) {
-		if payTop, err := schema.ParseTopLevelEnvelope(rawPay); err == nil {
-			collectFromInsts(payTop["instruments"])
-		}
+	if payInstEnvs, err := parsed.paymentInstrumentsEnvelopes(); err == nil {
+		collectFromEnvs(payInstEnvs)
 	}
-	collectFromInsts(top["instruments"])
-	if rawPD, ok := top["payment_data"]; ok && isObjectJSON(rawPD) {
-		if pdTop, err := schema.ParseTopLevelEnvelope(rawPD); err == nil {
-			if tok := tokenFromCredentialJSON(pdTop["credential"]); tok != "" {
+	if instEnvs, err := parsed.topInstrumentsEnvelopes(); err == nil {
+		collectFromEnvs(instEnvs)
+	}
+	if pdEnv, err := parsed.paymentDataEnvelope(); err == nil && pdEnv != nil {
+		if rawCred, ok := pdEnv.Get("credential"); ok {
+			if tok := tokenFromCredentialJSON(rawCred); tok != "" {
 				tokens = append(tokens, tok)
-			} else if tok := decodeJSONString(pdTop["token"]); tok != "" {
+				return tokens
+			}
+		}
+		if rawTok, ok := pdEnv.Get("token"); ok {
+			if tok := decodeJSONString(rawTok); tok != "" {
 				tokens = append(tokens, tok)
 			}
 		}
@@ -157,18 +175,24 @@ func tokenFromCredentialJSON(rawCred json.RawMessage) string {
 		return ""
 	}
 	if trimmed[0] == '{' {
-		var obj map[string]json.RawMessage
-		if json.Unmarshal(trimmed, &obj) != nil {
+		env, err := schema.ParseOrderedTopLevelEnvelope(trimmed)
+		if err != nil {
 			return ""
 		}
-		if tok := decodeJSONString(obj["token"]); tok != "" {
-			return strings.TrimSpace(tok)
+		if rawTok, ok := env.Get("token"); ok {
+			if tok := decodeJSONString(rawTok); tok != "" {
+				return strings.TrimSpace(tok)
+			}
 		}
-		if chain := decodeJSONString(obj["payment_mandate_chain"]); chain != "" {
-			return strings.TrimSpace(string(trimmed))
+		if rawChain, ok := env.Get("payment_mandate_chain"); ok {
+			if chain := decodeJSONString(rawChain); chain != "" {
+				return strings.TrimSpace(string(trimmed))
+			}
 		}
-		if pm := decodeJSONString(obj["payment_mandate"]); pm != "" {
-			return strings.TrimSpace(string(trimmed))
+		if rawPM, ok := env.Get("payment_mandate"); ok {
+			if pm := decodeJSONString(rawPM); pm != "" {
+				return strings.TrimSpace(string(trimmed))
+			}
 		}
 	}
 	return ""

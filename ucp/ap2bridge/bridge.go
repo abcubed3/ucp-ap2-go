@@ -124,6 +124,11 @@ type CompletionInput struct {
 // when VerifyPaymentMandateInProcess is true, and invokes [RedemptionHook] on
 // success.
 func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *VerifiedSummary, err error) {
+	summary, _, _, err = verifyCompletionInternal(ctx, in)
+	return summary, err
+}
+
+func verifyCompletionInternal(ctx context.Context, in CompletionInput) (summary *VerifiedSummary, resolvedBlock *AP2CheckoutBlock, blockAttempted bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -151,22 +156,30 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 	}()
 
 	if err = negotiate.EnforceSessionLock(in.PreviousSession, in.CurrentSession); err != nil {
-		return nil, err
+		return nil, nil, false, err
 	}
 	if in.CurrentSession == nil {
 		if !in.AllowUnnegotiatedSession {
-			return nil, fmt.Errorf("%w: missing negotiated session", ErrAP2NotNegotiated)
+			return nil, nil, false, fmt.Errorf("%w: missing negotiated session", ErrAP2NotNegotiated)
 		}
 	} else if !in.CurrentSession.AP2Locked && !in.CurrentSession.HasCapability(ExtensionID) {
-		return nil, fmt.Errorf("%w: %s", ErrAP2NotNegotiated, ExtensionID)
+		return nil, nil, false, fmt.Errorf("%w: %s", ErrAP2NotNegotiated, ExtensionID)
 	}
 
-	block, err := resolveCompletionAP2Block(in)
-	if err != nil {
-		return nil, err
+	var parsedReq *parsedCompletionRequest
+	var parseReqErr error
+	if len(bytes.TrimSpace(in.CompleteRequestPayload)) > 0 {
+		parsedReq, parseReqErr = parseCompletionRequest(in.CompleteRequestPayload)
 	}
+
+	blockAttempted = true
+	block, err := resolveCompletionAP2BlockFromParsed(in, parsedReq, parseReqErr)
+	if err != nil {
+		return nil, nil, true, err
+	}
+	resolvedBlock = block
 	if strings.TrimSpace(block.CheckoutMandate) == "" {
-		return nil, ErrMandateRequired
+		return nil, resolvedBlock, true, ErrMandateRequired
 	}
 	if strings.Contains(block.CheckoutMandate, "~~") || block.OpenCheckoutMandate != "" || block.OpenPaymentMandate != "" {
 		mode = "autonomous"
@@ -176,44 +189,44 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 
 	canonPayload, _, err := resolveOptionalCompletionPayload(in)
 	if err != nil {
-		return nil, err
+		return nil, resolvedBlock, true, err
 	}
 
 	effectiveExpectedTotal, effectiveCommitment, effectiveTerms, err := resolveCompletionFinancials(in)
 	if err != nil {
-		return nil, err
+		return nil, resolvedBlock, true, err
 	}
 
 	chkOpts, err := buildCompletionChainOpts(ctx, in, canonPayload, effectiveCommitment)
 	if err != nil {
-		return nil, err
+		return nil, resolvedBlock, true, err
 	}
 
 	chkChain, err := verify.VerifyCheckoutMandateChain(spanCtx, block.CheckoutMandate, chkOpts)
 	if err != nil {
-		return nil, err
+		return nil, resolvedBlock, true, err
 	}
 	if in.ExpectedCheckoutDigest != "" {
 		if err := verifyCheckoutDigestMatch(in.ExpectedCheckoutDigest, chkChain); err != nil {
-			return nil, err
+			return nil, resolvedBlock, true, err
 		}
 	}
 	mode = chkChain.Mode
 
 	embeddedRaw, err := verifyEmbeddedCheckoutBinding(spanCtx, in, chkOpts, chkChain, canonPayload, effectiveCommitment)
 	if err != nil {
-		return nil, err
+		return nil, resolvedBlock, true, err
 	}
 
-	payExt, err := ExtractPaymentMandateFromRequest(in, block, now)
+	payExt, err := extractPaymentMandateFromRequest(in, block, now, parsedReq)
 	if err != nil {
-		return nil, err
+		return nil, resolvedBlock, true, err
 	}
 
 	var payChain *verify.VerifiedPaymentChain
 	if in.VerifyPaymentMandateInProcess {
 		if payExt == nil || payExt.Token == "" {
-			return nil, fmt.Errorf("%w: payment mandate required when VerifyPaymentMandateInProcess is enabled", ErrMandateRequired)
+			return nil, resolvedBlock, true, fmt.Errorf("%w: payment mandate required when VerifyPaymentMandateInProcess is enabled", ErrMandateRequired)
 		}
 		payOpts := chkOpts
 		payOpts.ExpectedTransactionID = chkChain.ClosedMandate.CheckoutHash
@@ -223,16 +236,16 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 		}
 		payChain, err = verify.VerifyPaymentMandateChain(spanCtx, payExt.Token, payOpts)
 		if err != nil {
-			return nil, err
+			return nil, resolvedBlock, true, err
 		}
 		if payExt.Composite != nil {
 			if payExt.Composite.TransactionID != "" &&
 				subtle.ConstantTimeCompare([]byte(payExt.Composite.TransactionID), []byte(payChain.ClosedMandate.TransactionID)) != 1 {
-				return nil, fmt.Errorf("%w: composite token transaction_id != payment mandate transaction_id", ErrMandateScopeMismatch)
+				return nil, resolvedBlock, true, fmt.Errorf("%w: composite token transaction_id != payment mandate transaction_id", ErrMandateScopeMismatch)
 			}
 			if payExt.Composite.ClosedPaymentReference != "" &&
 				subtle.ConstantTimeCompare([]byte(payExt.Composite.ClosedPaymentReference), []byte(payChain.ClosedPaymentReference)) != 1 {
-				return nil, fmt.Errorf("%w: composite token closed_payment_reference != payment mandate reference", ErrMandateScopeMismatch)
+				return nil, resolvedBlock, true, fmt.Errorf("%w: composite token closed_payment_reference != payment mandate reference", ErrMandateScopeMismatch)
 			}
 		}
 		boundAmount := effectiveExpectedTotal
@@ -241,10 +254,10 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 		}
 		if boundAmount == nil && chkChain.Checkout != nil {
 			if !chkChain.Checkout.HasTotal {
-				return nil, fmt.Errorf("%w: checkout payload missing total entry", ErrMandateScopeMismatch)
+				return nil, resolvedBlock, true, fmt.Errorf("%w: checkout payload missing total entry", ErrMandateScopeMismatch)
 			}
 			if chkChain.Checkout.Currency == "" {
-				return nil, fmt.Errorf("%w: checkout payload missing currency", ErrMandateScopeMismatch)
+				return nil, resolvedBlock, true, fmt.Errorf("%w: checkout payload missing currency", ErrMandateScopeMismatch)
 			}
 			boundAmount = &mandate.Amount{
 				Amount:   chkChain.Checkout.TotalAmount,
@@ -253,7 +266,7 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 		}
 		if boundAmount != nil && (payChain.ClosedMandate.PaymentAmount.Amount != boundAmount.Amount ||
 			payChain.ClosedMandate.PaymentAmount.Currency != boundAmount.Currency) {
-			return nil, fmt.Errorf("%w: payment mandate amount %d %s != expected %d %s",
+			return nil, resolvedBlock, true, fmt.Errorf("%w: payment mandate amount %d %s != expected %d %s",
 				ErrMandateScopeMismatch,
 				payChain.ClosedMandate.PaymentAmount.Amount, payChain.ClosedMandate.PaymentAmount.Currency,
 				boundAmount.Amount, boundAmount.Currency)
@@ -261,11 +274,11 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 		if chkChain.Checkout != nil {
 			if chkChain.Checkout.Merchant != nil {
 				if !verify.MerchantMatches(payChain.ClosedMandate.Payee, *chkChain.Checkout.Merchant) {
-					return nil, fmt.Errorf("%w: payment payee %q != checkout merchant %q",
+					return nil, resolvedBlock, true, fmt.Errorf("%w: payment payee %q != checkout merchant %q",
 						ErrMandateScopeMismatch, payChain.ClosedMandate.Payee.Name, chkChain.Checkout.Merchant.Name)
 				}
 			} else if chkOpts.RequireCheckoutMerchant {
-				return nil, fmt.Errorf("%w: checkout payload missing merchant", ErrMandateScopeMismatch)
+				return nil, resolvedBlock, true, fmt.Errorf("%w: checkout payload missing merchant", ErrMandateScopeMismatch)
 			}
 		}
 	}
@@ -274,7 +287,7 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 	if summary.Mode == "autonomous" && !summary.OpenPaymentMaxAmount.IsZero() && effectiveCommitment != nil {
 		if effectiveCommitment.Currency != summary.OpenPaymentMaxAmount.Currency ||
 			effectiveCommitment.Amount > summary.OpenPaymentMaxAmount.Amount {
-			return nil, fmt.Errorf(
+			return nil, resolvedBlock, true, fmt.Errorf(
 				"%w: full checkout commitment %d %s exceeds open payment max_amount %d %s",
 				verify.ErrBudgetExceeded,
 				effectiveCommitment.Amount, effectiveCommitment.Currency,
@@ -283,26 +296,166 @@ func VerifyCompletion(ctx context.Context, in CompletionInput) (summary *Verifie
 		}
 	}
 
-	if err = verifyCompletionInstruments(in, summary, effectiveTerms); err != nil {
-		return nil, err
+	if err = verifyCompletionInstruments(in, parsedReq, parseReqErr, summary, effectiveTerms); err != nil {
+		return nil, resolvedBlock, true, err
 	}
 
 	if in.RecordRedemption != nil {
 		if err = in.RecordRedemption(spanCtx, summary); err != nil {
-			return nil, err
+			return nil, resolvedBlock, true, err
 		}
 	}
-	return summary, nil
+	return summary, resolvedBlock, true, nil
+}
+
+// parsedCompletionRequest holds a single-pass, zero-copy top-level parse of
+// CompleteRequestPayload along with lazily cached nested envelopes for
+// payment_data, instruments, and payment.instruments. All RawValue slices alias
+// the source payload and MUST NOT be mutated.
+type parsedCompletionRequest struct {
+	top *schema.TopLevelEnvelope
+
+	paymentParsed      bool
+	paymentEnv         *schema.TopLevelEnvelope
+	paymentInstsParsed bool
+	paymentInstsEnvs   []*schema.TopLevelEnvelope
+	paymentInstsErr    error
+
+	instsParsed bool
+	instsEnvs   []*schema.TopLevelEnvelope
+	instsErr    error
+
+	paymentDataParsed bool
+	paymentDataEnv    *schema.TopLevelEnvelope
+	paymentDataErr    error
+}
+
+func parseCompletionRequest(raw []byte) (*parsedCompletionRequest, error) {
+	top, err := schema.ParseOrderedTopLevelEnvelope(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &parsedCompletionRequest{top: top}, nil
+}
+
+func (p *parsedCompletionRequest) paymentDataEnvelope() (*schema.TopLevelEnvelope, error) {
+	if p == nil || p.top == nil {
+		return nil, nil
+	}
+	if p.paymentDataParsed {
+		return p.paymentDataEnv, p.paymentDataErr
+	}
+	p.paymentDataParsed = true
+	rawPD, ok := p.top.Get("payment_data")
+	if !ok || !isObjectJSON(rawPD) {
+		return nil, nil
+	}
+	env, err := schema.ParseOrderedTopLevelEnvelope(rawPD)
+	if err != nil {
+		p.paymentDataErr = fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
+		return nil, p.paymentDataErr
+	}
+	p.paymentDataEnv = env
+	return env, nil
+}
+
+func (p *parsedCompletionRequest) topInstrumentsEnvelopes() ([]*schema.TopLevelEnvelope, error) {
+	if p == nil || p.top == nil {
+		return nil, nil
+	}
+	if p.instsParsed {
+		return p.instsEnvs, p.instsErr
+	}
+	p.instsParsed = true
+	rawInsts, ok := p.top.Get("instruments")
+	if !ok || !isNonNullJSON(rawInsts) {
+		return nil, nil
+	}
+	p.instsEnvs, p.instsErr = parseInstrumentArrayEnvelopes(rawInsts)
+	return p.instsEnvs, p.instsErr
+}
+
+func (p *parsedCompletionRequest) paymentInstrumentsEnvelopes() ([]*schema.TopLevelEnvelope, error) {
+	if p == nil || p.top == nil {
+		return nil, nil
+	}
+	if p.paymentInstsParsed {
+		return p.paymentInstsEnvs, p.paymentInstsErr
+	}
+	p.paymentInstsParsed = true
+	if !p.paymentParsed {
+		p.paymentParsed = true
+		if rawPay, ok := p.top.Get("payment"); ok && isObjectJSON(rawPay) {
+			if payEnv, err := schema.ParseOrderedTopLevelEnvelope(rawPay); err == nil {
+				p.paymentEnv = payEnv
+			}
+		}
+	}
+	if p.paymentEnv == nil {
+		return nil, nil
+	}
+	rawInsts, ok := p.paymentEnv.Get("instruments")
+	if !ok || !isNonNullJSON(rawInsts) {
+		return nil, nil
+	}
+	p.paymentInstsEnvs, p.paymentInstsErr = parseInstrumentArrayEnvelopes(rawInsts)
+	return p.paymentInstsEnvs, p.paymentInstsErr
+}
+
+func parseInstrumentArrayEnvelopes(raw json.RawMessage) ([]*schema.TopLevelEnvelope, error) {
+	elems, err := schema.SplitJSONArray(raw)
+	if err != nil || len(elems) == 0 {
+		return nil, nil
+	}
+	envs := make([]*schema.TopLevelEnvelope, 0, len(elems))
+	for _, elem := range elems {
+		if !isObjectJSON(elem) {
+			continue
+		}
+		env, err := schema.ParseOrderedTopLevelEnvelope(elem)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
+		}
+		envs = append(envs, env)
+	}
+	return envs, nil
+}
+
+func decodeAP2BlockFromEnvelope(env *schema.TopLevelEnvelope) (*AP2CheckoutBlock, bool, error) {
+	if env == nil {
+		return nil, false, nil
+	}
+	rawAP2, ok := env.Get(AP2BlockKey)
+	if !ok || !isNonNullJSON(rawAP2) {
+		return nil, false, nil
+	}
+	var block AP2CheckoutBlock
+	if err := json.Unmarshal(rawAP2, &block); err != nil {
+		return nil, true, fmt.Errorf("decoding ap2 block: %w", err)
+	}
+	return &block, true, nil
 }
 
 func resolveCompletionAP2Block(in CompletionInput) (*AP2CheckoutBlock, error) {
+	var parsedReq *parsedCompletionRequest
+	var parseReqErr error
+	if in.AP2 == nil && len(bytes.TrimSpace(in.CompleteRequestPayload)) > 0 {
+		parsedReq, parseReqErr = parseCompletionRequest(in.CompleteRequestPayload)
+	}
+	return resolveCompletionAP2BlockFromParsed(in, parsedReq, parseReqErr)
+}
+
+func resolveCompletionAP2BlockFromParsed(in CompletionInput, parsedReq *parsedCompletionRequest, parseReqErr error) (*AP2CheckoutBlock, error) {
 	if in.AP2 != nil {
 		return in.AP2, nil
 	}
 
 	var candidates []*AP2CheckoutBlock
 	if len(bytes.TrimSpace(in.CompleteRequestPayload)) > 0 {
-		rawCandidates, err := extractRequestAP2BlocksFromJSON(in.CompleteRequestPayload)
+		if parseReqErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, parseReqErr)
+		}
+		rawCandidates, err := extractRequestAP2BlocksFromParsed(parsedReq)
 		if err != nil {
 			return nil, err
 		}
@@ -359,56 +512,42 @@ func resolveCompletionAP2Block(in CompletionInput) (*AP2CheckoutBlock, error) {
 	return mergeAP2Blocks(candidates), nil
 }
 
-func extractRequestAP2BlocksFromJSON(raw []byte) ([]*AP2CheckoutBlock, error) {
-	top, err := schema.ParseTopLevelEnvelope(raw)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
+func extractRequestAP2BlocksFromParsed(parsed *parsedCompletionRequest) ([]*AP2CheckoutBlock, error) {
+	if parsed == nil || parsed.top == nil {
+		return nil, nil
 	}
 	var out []*AP2CheckoutBlock
-	if b, ok, err := ExtractAP2BlockFromJSON(raw); err != nil {
+	if b, ok, err := decodeAP2BlockFromEnvelope(parsed.top); err != nil {
 		return nil, err
 	} else if ok {
 		out = append(out, b)
 	}
-	if rawPD, ok := top["payment_data"]; ok && isObjectJSON(rawPD) {
-		if b, ok, err := ExtractAP2BlockFromJSON(rawPD); err != nil {
+	if pdEnv, err := parsed.paymentDataEnvelope(); err != nil {
+		return nil, err
+	} else if pdEnv != nil {
+		if b, ok, err := decodeAP2BlockFromEnvelope(pdEnv); err != nil {
 			return nil, err
 		} else if ok {
 			out = append(out, b)
 		}
 	}
-	if rawInsts, ok := top["instruments"]; ok && isNonNullJSON(rawInsts) {
-		instBlocks, err := extractAP2BlocksFromInstrumentArray(rawInsts)
-		if err != nil {
+	instEnvs, err := parsed.topInstrumentsEnvelopes()
+	if err != nil {
+		return nil, err
+	}
+	for _, env := range instEnvs {
+		if b, ok, err := decodeAP2BlockFromEnvelope(env); err != nil {
 			return nil, err
-		}
-		out = append(out, instBlocks...)
-	}
-	if rawPay, ok := top["payment"]; ok && isObjectJSON(rawPay) {
-		if payTop, err := schema.ParseTopLevelEnvelope(rawPay); err == nil {
-			if rawInsts, has := payTop["instruments"]; has && isNonNullJSON(rawInsts) {
-				instBlocks, err := extractAP2BlocksFromInstrumentArray(rawInsts)
-				if err != nil {
-					return nil, err
-				}
-				out = append(out, instBlocks...)
-			}
+		} else if ok {
+			out = append(out, b)
 		}
 	}
-	return out, nil
-}
-
-func extractAP2BlocksFromInstrumentArray(raw json.RawMessage) ([]*AP2CheckoutBlock, error) {
-	var arr []json.RawMessage
-	if err := json.Unmarshal(raw, &arr); err != nil {
-		return nil, nil
+	payInstEnvs, err := parsed.paymentInstrumentsEnvelopes()
+	if err != nil {
+		return nil, err
 	}
-	var out []*AP2CheckoutBlock
-	for _, elem := range arr {
-		if !isObjectJSON(elem) {
-			continue
-		}
-		if b, ok, err := ExtractAP2BlockFromJSON(elem); err != nil {
+	for _, env := range payInstEnvs {
+		if b, ok, err := decodeAP2BlockFromEnvelope(env); err != nil {
 			return nil, err
 		} else if ok {
 			out = append(out, b)
@@ -2321,11 +2460,15 @@ func (w *wrappedCheckoutService) CompleteCheckout(ctx context.Context, id string
 		VerifyOptions:                 w.state.cfg.VerifyOptions,
 		Telemetry:                     w.state.cfg.Telemetry,
 	}
-	summary, err := VerifyCompletion(ctx, in)
+	summary, resolvedBlock, blockAttempted, err := verifyCompletionInternal(ctx, in)
 	if err != nil {
 		mapped := MapVerificationError(err)
 		if w.state.cfg.EmitRejectionReceipts && w.state.cachedSigner != nil {
-			if blk, bErr := resolveCompletionAP2Block(in); bErr == nil && blk != nil && blk.CheckoutMandate != "" {
+			blk := resolvedBlock
+			if blk == nil && !blockAttempted {
+				blk, _ = resolveCompletionAP2Block(in)
+			}
+			if blk != nil && blk.CheckoutMandate != "" {
 				mapped = WrapRejectionError(mapped, w.state.cachedSigner, w.state.cfg.MerchantKeyID, w.state.tenantID(), blk.CheckoutMandate, err, w.state.now())
 			}
 		}
@@ -2818,11 +2961,15 @@ func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env
 		VerifyOptions:                 w.state.cfg.VerifyOptions,
 		Telemetry:                     w.state.cfg.Telemetry,
 	}
-	summary, err := VerifyCompletion(ctx, in)
+	summary, resolvedBlock, blockAttempted, err := verifyCompletionInternal(ctx, in)
 	if err != nil {
 		mapped := MapVerificationError(err)
 		if w.state.cfg.EmitRejectionReceipts && w.state.cachedSigner != nil {
-			if blk, bErr := resolveCompletionAP2Block(in); bErr == nil && blk != nil && blk.CheckoutMandate != "" {
+			blk := resolvedBlock
+			if blk == nil && !blockAttempted {
+				blk, _ = resolveCompletionAP2Block(in)
+			}
+			if blk != nil && blk.CheckoutMandate != "" {
 				mapped = WrapRejectionError(mapped, w.state.cachedSigner, w.state.cfg.MerchantKeyID, w.state.tenantID(), blk.CheckoutMandate, err, w.state.now())
 			}
 		}
@@ -3229,15 +3376,36 @@ func moneyPtrEqual(a, b *schema.Money) bool {
 	return *a == *b
 }
 
-func verifyCompletionInstruments(in CompletionInput, summary *VerifiedSummary, terms *schema.PaymentTerms) error {
+func verifyCompletionInstruments(in CompletionInput, parsedReq *parsedCompletionRequest, parseReqErr error, summary *VerifiedSummary, terms *schema.PaymentTerms) error {
 	var instruments []schema.PaymentInstrument
 	if in.CompleteRequest != nil {
 		instruments = payment.ExtractCompletionInstruments(in.CompleteRequest)
 	}
 	if len(instruments) == 0 && len(bytes.TrimSpace(in.CompleteRequestPayload)) > 0 {
+		if parseReqErr != nil {
+			return fmt.Errorf("%w: decoding completion request instruments: %w", verify.ErrPaymentBindingMismatch, parseReqErr)
+		}
 		var req schema.CompleteCheckoutRequest
-		if err := json.Unmarshal(in.CompleteRequestPayload, &req); err != nil {
-			return fmt.Errorf("%w: decoding completion request instruments: %w", verify.ErrPaymentBindingMismatch, err)
+		if parsedReq != nil && parsedReq.top != nil {
+			if rawInsts, ok := parsedReq.top.Get("instruments"); ok && isNonNullJSON(rawInsts) {
+				if err := json.Unmarshal(rawInsts, &req.Instruments); err != nil {
+					return fmt.Errorf("%w: decoding completion request instruments: %w", verify.ErrPaymentBindingMismatch, err)
+				}
+			}
+			if rawPay, ok := parsedReq.top.Get("payment"); ok && isNonNullJSON(rawPay) {
+				var pay schema.PaymentBlock
+				if err := json.Unmarshal(rawPay, &pay); err != nil {
+					return fmt.Errorf("%w: decoding completion request instruments: %w", verify.ErrPaymentBindingMismatch, err)
+				}
+				req.Payment = &pay
+			}
+			if rawPD, ok := parsedReq.top.Get("payment_data"); ok && isNonNullJSON(rawPD) {
+				var pd schema.PaymentInstrument
+				if err := json.Unmarshal(rawPD, &pd); err != nil {
+					return fmt.Errorf("%w: decoding completion request instruments: %w", verify.ErrPaymentBindingMismatch, err)
+				}
+				req.PaymentData = &pd
+			}
 		}
 		instruments = payment.ExtractCompletionInstruments(&req)
 	}

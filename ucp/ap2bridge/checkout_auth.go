@@ -598,19 +598,11 @@ func ExtractAP2BlockFromJSON(raw []byte) (*AP2CheckoutBlock, bool, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, false, nil
 	}
-	top, err := schema.ParseTopLevelEnvelope(raw)
+	top, err := schema.ParseOrderedTopLevelEnvelope(raw)
 	if err != nil {
 		return nil, false, fmt.Errorf("%w: %w", ErrInvalidCheckoutJSON, err)
 	}
-	rawAP2, ok := top[AP2BlockKey]
-	if !ok || len(bytes.TrimSpace(rawAP2)) == 0 || bytes.Equal(bytes.TrimSpace(rawAP2), []byte("null")) {
-		return nil, false, nil
-	}
-	var block AP2CheckoutBlock
-	if err := json.Unmarshal(rawAP2, &block); err != nil {
-		return nil, true, fmt.Errorf("decoding ap2 block: %w", err)
-	}
-	return &block, true, nil
+	return decodeAP2BlockFromEnvelope(top)
 }
 
 func resolveAuthKey(token string, cfg verifyAuthConfig) (crypto.PublicKey, error) {

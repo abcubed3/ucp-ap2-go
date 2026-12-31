@@ -463,7 +463,7 @@ type autonomousBridgeFixture struct {
 	session      *negotiate.NegotiatedSession
 }
 
-func cnfFromJWK(t *testing.T, jwk *vdc.JWK) map[string]any {
+func cnfFromJWK(t testing.TB, jwk *vdc.JWK) map[string]any {
 	t.Helper()
 	b, err := json.Marshal(jwk)
 	if err != nil {
@@ -476,7 +476,7 @@ func cnfFromJWK(t *testing.T, jwk *vdc.JWK) map[string]any {
 	return map[string]any{"jwk": m}
 }
 
-func newAutonomousBridgeFixture(t *testing.T, maxMinor int64) *autonomousBridgeFixture {
+func newAutonomousBridgeFixture(t testing.TB, maxMinor int64) *autonomousBridgeFixture {
 	t.Helper()
 	now := time.Unix(1750000000, 0)
 	merchantID := "shop.example.com"
@@ -584,7 +584,7 @@ func newAutonomousBridgeFixture(t *testing.T, maxMinor int64) *autonomousBridgeF
 	}
 }
 
-func (f *autonomousBridgeFixture) buildClosedCompletion(t *testing.T, checkoutID, ccJTI, cpJTI string, amountMinor int64) (*schema.Checkout, *schema.CompleteCheckoutRequest) {
+func (f *autonomousBridgeFixture) buildClosedCompletion(t testing.TB, checkoutID, ccJTI, cpJTI string, amountMinor int64) (*schema.Checkout, *schema.CompleteCheckoutRequest) {
 	t.Helper()
 	nbf := f.now.Unix()
 	exp := f.now.Add(1 * time.Hour).Unix()
@@ -622,12 +622,12 @@ func (f *autonomousBridgeFixture) buildClosedCompletion(t *testing.T, checkoutID
 	return chk, req
 }
 
-func (f *autonomousBridgeFixture) buildClosedCompletionForCheckout(t *testing.T, chk *schema.Checkout, ccJTI, cpJTI string, amountMinor, nbf, exp int64) *schema.CompleteCheckoutRequest {
+func (f *autonomousBridgeFixture) buildClosedCompletionForCheckout(t testing.TB, chk *schema.Checkout, ccJTI, cpJTI string, amountMinor, nbf, exp int64) *schema.CompleteCheckoutRequest {
 	t.Helper()
 	return f.buildClosedCompletionForRawCheckout(t, chk.WireJSON(), chk.ID, ccJTI, cpJTI, amountMinor, nbf, exp)
 }
 
-func (f *autonomousBridgeFixture) buildClosedCompletionForRawCheckout(t *testing.T, rawCheckout []byte, checkoutID, _, _ string, amountMinor, nbf, exp int64) *schema.CompleteCheckoutRequest {
+func (f *autonomousBridgeFixture) buildClosedCompletionForRawCheckout(t testing.TB, rawCheckout []byte, checkoutID, _, _ string, amountMinor, nbf, exp int64) *schema.CompleteCheckoutRequest {
 	t.Helper()
 	closedChk, err := ap2bridge.MintUCPCheckoutMandate(t.Context(), ap2bridge.MintCheckoutMandateInput{
 		RawCheckout:       rawCheckout,
