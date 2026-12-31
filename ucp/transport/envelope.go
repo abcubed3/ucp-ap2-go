@@ -347,6 +347,7 @@ func (e *EnvelopeEngine) HandleEnvelope(ctx context.Context, env *OperationEnvel
 		Operation:       op,
 		ResourceID:      resID,
 		RequestID:       reqID,
+		MerchantID:      merchantID,
 		AgentProfileURL: agentURL,
 		AgentProfile:    agentProf,
 		Session:         session,
@@ -761,12 +762,13 @@ func (e *EnvelopeEngine) resolveMerchantProfiles(ctx context.Context, meta Reque
 		if err != nil {
 			return nil, "", err
 		}
+		merchantID = NormalizeMerchantID(merchantID)
 		if merchantID == "" {
-			merchantID = normalizeMerchantID(e.cfg.merchantURL)
+			merchantID = NormalizeMerchantID(e.cfg.merchantURL)
 		}
 		return profiles, merchantID, nil
 	}
-	return e.cfg.serverProfiles, normalizeMerchantID(e.cfg.merchantURL), nil
+	return e.cfg.serverProfiles, NormalizeMerchantID(e.cfg.merchantURL), nil
 }
 
 func (e *EnvelopeEngine) resolveAgentProfile(ctx context.Context, meta RequestMeta) (string, *discovery.Profile, string, error) {
@@ -1286,7 +1288,11 @@ func extractAgentProfileURLWithOptions(meta RequestMeta, allowLoopback bool) (st
 	return cmp.Or(headerURL, metaURL), cmp.Or(reqVersion, meta.AgentVersion), nil
 }
 
-func normalizeMerchantID(merchantURL string) string {
+// NormalizeMerchantID trims whitespace, validates URL merchant identifiers
+// (lowercasing scheme and host), and strips trailing slashes so all layers
+// derive identical [SessionKey.MerchantID] values. Non-URL identifiers are
+// returned trimmed.
+func NormalizeMerchantID(merchantURL string) string {
 	trimmed := strings.TrimSpace(merchantURL)
 	if trimmed == "" {
 		return ""

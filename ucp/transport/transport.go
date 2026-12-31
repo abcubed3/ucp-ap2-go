@@ -1028,6 +1028,7 @@ type CallContext struct {
 	Operation       string
 	ResourceID      string
 	RequestID       string
+	MerchantID      string
 	AgentProfileURL string
 	AgentProfile    *discovery.Profile
 	Session         *negotiate.NegotiatedSession
