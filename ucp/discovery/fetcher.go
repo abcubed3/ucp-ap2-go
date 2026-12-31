@@ -71,6 +71,30 @@ var (
 	ErrUnexpectedStatus = errors.New("discovery: unexpected HTTP status")
 )
 
+// UnexpectedStatusError represents a non-200 HTTP response status returned
+// during discovery. It wraps [ErrUnexpectedStatus] for [errors.Is] compatibility
+// while exposing the HTTP StatusCode for retry classification.
+type UnexpectedStatusError struct {
+	StatusCode int
+	Detail     string
+}
+
+// Error implements error.
+func (e *UnexpectedStatusError) Error() string {
+	if e == nil {
+		return ErrUnexpectedStatus.Error()
+	}
+	if e.Detail != "" {
+		return fmt.Sprintf("%s: %s", ErrUnexpectedStatus.Error(), e.Detail)
+	}
+	return fmt.Sprintf("%s: HTTP %d", ErrUnexpectedStatus.Error(), e.StatusCode)
+}
+
+// Unwrap returns [ErrUnexpectedStatus] so errors.Is(err, ErrUnexpectedStatus) matches.
+func (e *UnexpectedStatusError) Unwrap() error {
+	return ErrUnexpectedStatus
+}
+
 var defaultTransportDialContextPtr = func() uintptr {
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt.DialContext != nil {
 		return reflect.ValueOf(dt.DialContext).Pointer()
@@ -817,7 +841,7 @@ func (f *Fetcher) FetchDocument(ctx context.Context, rawURL string) ([]byte, err
 		return nil, fmt.Errorf("%w: HTTP %d", ErrRedirectBlocked, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: HTTP %d", ErrUnexpectedStatus, resp.StatusCode)
+		return nil, &UnexpectedStatusError{StatusCode: resp.StatusCode}
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, f.maxBodyBytes+1))
@@ -1130,11 +1154,11 @@ func (f *Fetcher) fetchNetwork(ctx context.Context, cacheKey, staleETag string, 
 			f.cache.put(cacheKey, staleProfile, cmp.Or(newETag, staleETag), ttl)
 			return staleProfile, resp.StatusCode, true, nil
 		}
-		return nil, resp.StatusCode, false, fmt.Errorf("%w: HTTP 304 without cached entry", ErrUnexpectedStatus)
+		return nil, resp.StatusCode, false, &UnexpectedStatusError{StatusCode: resp.StatusCode, Detail: "HTTP 304 without cached entry"}
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, resp.StatusCode, false, fmt.Errorf("%w: HTTP %d", ErrUnexpectedStatus, resp.StatusCode)
+		return nil, resp.StatusCode, false, &UnexpectedStatusError{StatusCode: resp.StatusCode}
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, f.maxBodyBytes+1))

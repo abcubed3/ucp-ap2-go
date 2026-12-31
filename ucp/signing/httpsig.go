@@ -50,6 +50,10 @@ var (
 	ErrMissingComponent = errors.New("signing: missing covered message component")
 	// ErrKeyNotFound indicates no verification key was resolved for keyid.
 	ErrKeyNotFound = errors.New("signing: verification key not found")
+	// ErrKeyResolutionFailed indicates verification key resolution failed due to a lookup or backend error.
+	ErrKeyResolutionFailed = errors.New("signing: verification key resolution failed")
+	// ErrBodyTooLarge indicates a request or response body exceeded MaxBodyBytes.
+	ErrBodyTooLarge = errors.New("signing: message body exceeds maximum size")
 )
 
 // ErrorCode returns a stable, PII-free error code string for signature rejection telemetry.
@@ -62,6 +66,8 @@ func ErrorCode(err error) string {
 		return "malformed_ucp_agent"
 	case errors.Is(err, ErrContentDigestMismatch):
 		return "content_digest_mismatch"
+	case errors.Is(err, ErrBodyTooLarge):
+		return "body_too_large"
 	case errors.Is(err, ErrMissingSignature):
 		return "missing_signature"
 	case errors.Is(err, ErrUnsupportedAlgorithm):
@@ -72,6 +78,8 @@ func ErrorCode(err error) string {
 		return "missing_component"
 	case errors.Is(err, ErrKeyNotFound):
 		return "key_not_found"
+	case errors.Is(err, ErrKeyResolutionFailed):
+		return "key_resolution_failed"
 	case errors.Is(err, ErrInvalidSignature):
 		return "invalid_signature"
 	case errors.Is(err, ErrMalformedSFV):
@@ -679,7 +687,7 @@ func VerifyRequest(req *http.Request, opts VerifyOptions) (*VerifyResult, error)
 
 	var digestCache digestMemo
 	var bestErr error
-	bestIsKeyNotFound := true
+	bestPriority := -1
 	for _, cand := range candidates {
 		res, keyID, candErr := verifySignatureCandidate(req, cand.inMem, cand.sigMem, opts, body, cdHeader, requiredComps, &digestCache)
 		if candErr == nil {
@@ -693,10 +701,10 @@ func VerifyRequest(req *http.Request, opts VerifyOptions) (*VerifyResult, error)
 				err:   candErr,
 			}
 		}
-		isKeyNotFound := errors.Is(candErr, ErrKeyNotFound)
-		if bestErr == nil || (bestIsKeyNotFound && !isKeyNotFound) {
+		prio := verifyErrorPriority(candErr)
+		if bestErr == nil || prio > bestPriority {
 			bestErr = wrappedErr
-			bestIsKeyNotFound = isKeyNotFound
+			bestPriority = prio
 		}
 	}
 	return nil, bestErr
@@ -762,7 +770,7 @@ func VerifyResponse(resp *http.Response, req *http.Request, opts VerifyOptions) 
 
 	var digestCache digestMemo
 	var bestErr error
-	bestIsKeyNotFound := true
+	bestPriority := -1
 	for _, cand := range candidates {
 		res, keyID, candErr := verifyResponseSignatureCandidate(ctx, resp, req, cand.inMem, cand.sigMem, opts, body, cdHeader, requiredComps, &digestCache)
 		if candErr == nil {
@@ -776,13 +784,24 @@ func VerifyResponse(resp *http.Response, req *http.Request, opts VerifyOptions) 
 				err:   candErr,
 			}
 		}
-		isKeyNotFound := errors.Is(candErr, ErrKeyNotFound)
-		if bestErr == nil || (bestIsKeyNotFound && !isKeyNotFound) {
+		prio := verifyErrorPriority(candErr)
+		if bestErr == nil || prio > bestPriority {
 			bestErr = wrappedErr
-			bestIsKeyNotFound = isKeyNotFound
+			bestPriority = prio
 		}
 	}
 	return nil, bestErr
+}
+
+func verifyErrorPriority(err error) int {
+	switch {
+	case errors.Is(err, ErrKeyResolutionFailed):
+		return 2
+	case errors.Is(err, ErrKeyNotFound):
+		return 0
+	default:
+		return 1
+	}
 }
 
 type signatureCandidate struct {
@@ -1129,7 +1148,10 @@ func resolveVerifyKey(ctx context.Context, keyID string, opts VerifyOptions) (*e
 	if opts.Resolver != nil {
 		pub, err := opts.Resolver(ctx, keyID)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrKeyNotFound, err)
+			if errors.Is(err, ErrKeyNotFound) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %w", ErrKeyResolutionFailed, err)
 		}
 		if pub == nil {
 			return nil, fmt.Errorf("%w: %q", ErrKeyNotFound, keyID)
@@ -1718,7 +1740,7 @@ func readAndRestoreBody(req *http.Request, maxBytes int64) ([]byte, error) {
 		return nil, fmt.Errorf("signing: reading request body: %w", err)
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("signing: request body exceeds %d bytes", maxBytes)
+		return nil, fmt.Errorf("%w: request body exceeds %d bytes", ErrBodyTooLarge, maxBytes)
 	}
 	req.Body = io.NopCloser(bytes.NewReader(data))
 	req.GetBody = func() (io.ReadCloser, error) {
@@ -1737,7 +1759,7 @@ func readAndRestoreResponseBody(resp *http.Response, maxBytes int64) ([]byte, er
 		return nil, fmt.Errorf("signing: reading response body: %w", err)
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("signing: response body exceeds %d bytes", maxBytes)
+		return nil, fmt.Errorf("%w: response body exceeds %d bytes", ErrBodyTooLarge, maxBytes)
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(data))
 	return data, nil
