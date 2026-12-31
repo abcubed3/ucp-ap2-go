@@ -109,11 +109,7 @@ func WithRoundTripper(rt http.RoundTripper) Option {
 // against the original request path prior to stripping.
 func WithBasePath(prefix string) Option {
 	return func(c *Config) {
-		p := strings.TrimSpace(prefix)
-		if p != "" && !strings.HasPrefix(p, "/") {
-			p = "/" + p
-		}
-		c.BasePath = strings.TrimSuffix(p, "/")
+		c.BasePath = transport.NormalizeBasePath(prefix)
 	}
 }
 
@@ -168,13 +164,31 @@ func WithMCPSessionStore(store mcp.SessionStore) Option {
 	}
 }
 
+func (c *Config) serverConfig() transport.HTTPServerConfig {
+	return transport.HTTPServerConfig{
+		BasePath:          c.BasePath,
+		VerifyOptions:     c.VerifyOptions,
+		RequireSignatures: c.RequireSignatures,
+		SignResponses:     c.ResponseSignOptions,
+		MaxBodyBytes:      c.MaxBodyBytes,
+	}
+}
+
+func (c *Config) applyServerConfig(sc transport.HTTPServerConfig) {
+	c.BasePath = sc.BasePath
+	c.VerifyOptions = sc.VerifyOptions
+	c.RequireSignatures = sc.RequireSignatures
+	c.ResponseSignOptions = sc.SignResponses
+	c.MaxBodyBytes = sc.MaxBodyBytes
+}
+
 // WithVerifySignatures enforces RFC 9421 + Content-Digest verification on
 // inbound proxy requests using opts.
 func WithVerifySignatures(opts signing.VerifyOptions) Option {
 	return func(c *Config) {
-		cp := opts
-		c.VerifyOptions = &cp
-		c.RequireSignatures = true
+		sc := c.serverConfig()
+		sc.SetVerifySignatures(opts)
+		c.applyServerConfig(sc)
 	}
 }
 
@@ -183,10 +197,9 @@ func WithVerifySignatures(opts signing.VerifyOptions) Option {
 // when false.
 func WithRequireSignatures(required bool) Option {
 	return func(c *Config) {
-		c.RequireSignatures = required
-		if !required {
-			c.VerifyOptions = nil
-		}
+		sc := c.serverConfig()
+		sc.SetRequireSignatures(required)
+		c.applyServerConfig(sc)
 	}
 }
 
@@ -197,8 +210,9 @@ func WithRequireSignatures(required bool) Option {
 // Signature-Input) are stripped.
 func WithSignResponses(opts signing.SignOptions) Option {
 	return func(c *Config) {
-		cp := opts
-		c.ResponseSignOptions = &cp
+		sc := c.serverConfig()
+		sc.SetSignResponses(opts)
+		c.applyServerConfig(sc)
 	}
 }
 
@@ -239,9 +253,9 @@ func WithMaxSessions(n int) Option {
 // WithMaxBodyBytes caps inbound request body sizes (default 1 MiB).
 func WithMaxBodyBytes(n int64) Option {
 	return func(c *Config) {
-		if n > 0 {
-			c.MaxBodyBytes = n
-		}
+		sc := c.serverConfig()
+		sc.SetMaxBodyBytes(n)
+		c.applyServerConfig(sc)
 	}
 }
 
@@ -1592,35 +1606,19 @@ func (mp *mcpProxy) validateSession(ctx context.Context, sid, owner string) erro
 func verifyInboundRequest(
 	r *http.Request,
 	maxBodyBytes int64,
-	requireDigest bool,
+	_ bool,
 	verifyOpts *signing.VerifyOptions,
 	wrapper *transport.ServiceWrapper,
 	kind transport.TransportKind,
 ) (*signing.VerifyResult, *discovery.Profile, context.Context, []byte, error) {
 	ctx := r.Context()
-	opts := signing.VerifyOptions{
-		RequireContentDigest: requireDigest,
-		MaxBodyBytes:         maxBodyBytes,
-		Clock:                wrapper.Clock(),
-	}
-	if verifyOpts != nil {
-		opts = *verifyOpts
-		if opts.MaxBodyBytes <= 0 || opts.MaxBodyBytes > maxBodyBytes {
-			opts.MaxBodyBytes = maxBodyBytes
-		}
-		if opts.Clock == nil {
-			opts.Clock = wrapper.Clock()
-		}
-		if !requireDigest && r.ContentLength <= 0 && r.Header.Get("Content-Digest") == "" {
-			opts.RequireContentDigest = false
-		}
-	}
 	verifyReq := r
 	if origURL, ok := ctx.Value(origRequestURLKey{}).(*url.URL); ok && origURL != nil {
 		cloned := r.Clone(ctx)
 		cloned.URL = origURL
 		verifyReq = cloned
 	}
+	opts := transport.ResolveVerifyOptions(verifyReq, verifyOpts, maxBodyBytes, wrapper.Clock())
 	verified, err := transport.VerifyInboundHTTPRequestLazy(verifyReq, &opts, wrapper, kind, "", wrapper.TelemetryHook())
 	if verifyReq != r {
 		r.Body = verifyReq.Body
