@@ -1,5 +1,5 @@
-ap2.abcubed3.dev v0.6.0 h1:Jc0zxmTsRUc25zK/1x61cfLolfvra/7dzyy+IEyNVfc=
-ap2.abcubed3.dev v0.6.0/go.mod h1:20fs3bOqiIlsKg5CrmwxFCUprt+Q2h87aXA/dTi1xhI=
+ap2.abcubed3.dev v0.7.0 h1:ZzAnmgi9qbCvAmhJpLFWGHu6A2/090kAVYxzOtsLCoM=
+ap2.abcubed3.dev v0.7.0/go.mod h1:20fs3bOqiIlsKg5CrmwxFCUprt+Q2h87aXA/dTi1xhI=
 connectrpc.com/connect v1.21.1 h1:h2kacdlzXpZU2OQFSv98xkjYXNUSr/ptxmGVbS/+CRM=
 connectrpc.com/connect v1.21.1/go.mod h1:fhMcVJ5w6r/yTYhnkEbW6+sIF7OZ5Ay7KYgmfebh2ek=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
@@ -24,5 +24,5 @@ golang.org/x/time v0.15.0 h1:bbrp8t3bGUeFOx08pvsMYRTCVSMk89u4tKbNOZbp88U=
 golang.org/x/time v0.15.0/go.mod h1:Y4YMaQmXwGQZoFaVFk4YpCt4FLQMYKZe9oeV/f4MSno=
 google.golang.org/protobuf v1.36.12 h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fwxc=
 google.golang.org/protobuf v1.36.12/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=
-ucp.abcubed3.dev v0.6.0 h1:Hd0VUIf/OlNeKsSpMJ2vD6Z77RgtsqpN1pY3b79WYTg=
-ucp.abcubed3.dev v0.6.0/go.mod h1:Acvre8YU1V1XYN+/g45fGPPVIfAoyzd8sp14wXUgH34=
+ucp.abcubed3.dev v0.7.0 h1:Pt1wlveTRSPCfvh8iX7dxnKkUguzyS3nEBWbn4xtKUs=
+ucp.abcubed3.dev v0.7.0/go.mod h1:Fp79RTJ84X5l+jokIq1eBFjOakJnXtUufSOhOUeuLFM=
