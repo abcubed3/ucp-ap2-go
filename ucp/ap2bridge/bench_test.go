@@ -1,11 +1,13 @@
 package ap2bridge_test
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"ucp.abcubed3.dev/ap2bridge"
 	"ucp.abcubed3.dev/discovery"
 	"ucp.abcubed3.dev/schema"
+	"ucp.abcubed3.dev/transport"
 )
 
 func buildBenchRawCheckout(nItems int) []byte {
@@ -248,4 +251,167 @@ func BenchmarkVerifyMerchantAuthorizationWithProfile(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+type delayedStaticSessionStore struct {
+	rec         transport.CheckoutSessionRecord
+	getDelay    time.Duration
+	deleteDelay time.Duration
+}
+
+func (s *delayedStaticSessionStore) Get(ctx context.Context, _ transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+	if err := sleepWithContext(ctx, s.getDelay); err != nil {
+		return transport.CheckoutSessionRecord{}, false, err
+	}
+	return s.rec, true, nil
+}
+
+func (s *delayedStaticSessionStore) UpsertAndLock(_ context.Context, _ transport.SessionKey, _ transport.CheckoutSessionRecord) error {
+	return nil
+}
+
+func (s *delayedStaticSessionStore) Delete(ctx context.Context, _ transport.SessionKey) error {
+	return sleepWithContext(ctx, s.deleteDelay)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func BenchmarkCompletionWithSimulatedRPCDelays(b *testing.B) {
+	const rpcDelay = 2 * time.Millisecond
+
+	fx := newAutonomousBridgeFixture(b, 50000)
+	chk, req := fx.buildClosedCompletion(b, "chk_bench_rpc", "jti_cc_rpc", "jti_cp_rpc", 14500)
+	digest, err := ap2bridge.CheckoutDigest(chk.WireJSON())
+	if err != nil {
+		b.Fatalf("CheckoutDigest: %v", err)
+	}
+	reqBytes, err := json.Marshal(req)
+	if err != nil {
+		b.Fatalf("Marshal CompleteCheckoutRequest: %v", err)
+	}
+
+	completedChk := &schema.Checkout{
+		UCP:      &schema.UCPMeta{Version: schema.SpecVersion, SessionID: "sess_chk_bench_rpc"},
+		ID:       chk.ID,
+		Status:   "completed",
+		Currency: "USD",
+		LineItems: []schema.LineItem{{
+			ID:       "li_1",
+			Item:     schema.ItemRef{ID: "SKU-1", Title: "Espresso", Price: 14500},
+			Quantity: 1,
+			Totals:   []schema.Total{{Type: "total", Amount: 14500}},
+		}},
+		Totals: []schema.Total{{Type: "total", Amount: 14500}},
+	}
+	completedBytes, err := json.Marshal(completedChk)
+	if err != nil {
+		b.Fatalf("Marshal completed checkout: %v", err)
+	}
+
+	store := &delayedStaticSessionStore{
+		rec: transport.CheckoutSessionRecord{
+			Session:          fx.session,
+			AP2Locked:        true,
+			Status:           "ready_for_complete",
+			CheckoutHash:     digest,
+			TotalAmount:      14500,
+			AuthorizedAmount: 14500,
+			Currency:         "USD",
+			LineItemSKUs:     []string{"SKU-1"},
+			ExpiresAt:        fx.now.Add(time.Hour),
+		},
+		getDelay:    rpcDelay,
+		deleteDelay: rpcDelay,
+	}
+
+	cfg := ap2bridge.CheckoutMiddlewareConfig{
+		MerchantSigner:                fx.merchantPriv,
+		MerchantKeyID:                 "merch-1",
+		ExpectedMerchantID:            fx.merchantID,
+		ExpectedAudience:              fx.merchantID,
+		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
+		CheckoutSessionStore:          store,
+		RedemptionStore:               benchNopRedemptionStore{},
+		VerifyOptions: verify.ChainVerifyOptions{
+			Clock: func() time.Time { return fx.now.Add(time.Minute) },
+		},
+		ResolveTrustAnchors: func(ctx context.Context, _ transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
+			if err := sleepWithContext(ctx, rpcDelay); err != nil {
+				return nil, nil, err
+			}
+			return fx.userJWK, fx.agentJWK, nil
+		},
+		IssueReceipts: func(ctx context.Context, _ []byte, _ *ap2bridge.VerifiedSummary) (string, string, error) {
+			if err := sleepWithContext(ctx, rpcDelay); err != nil {
+				return "", "", err
+			}
+			return "", "", nil
+		},
+	}
+
+	b.Run("WrapCheckoutService_CompleteCheckout", func(b *testing.B) {
+		svc := &funcCheckoutService{
+			completeFn: func(_ context.Context, _ string, _ *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
+				cp := *completedChk
+				return &cp, nil
+			},
+		}
+		wrapped, err := ap2bridge.WrapCheckoutService(svc, cfg)
+		if err != nil {
+			b.Fatalf("WrapCheckoutService: %v", err)
+		}
+		ctx := transport.ContextWithCall(b.Context(), &transport.CallContext{
+			Operation:  transport.OpCompleteCheckout,
+			ResourceID: chk.ID,
+			Session:    fx.session,
+		})
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := wrapped.CompleteCheckout(ctx, chk.ID, req); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("WrapEnvelopeHandler_OpCompleteCheckout", func(b *testing.B) {
+		next := &funcEnvelopeHandler{
+			fn: func(_ context.Context, _ *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+				return &transport.RawCallResult{
+					StatusCode: http.StatusOK,
+					RawBody:    completedBytes,
+				}, nil
+			},
+		}
+		wrapped, err := ap2bridge.WrapEnvelopeHandler(next, cfg)
+		if err != nil {
+			b.Fatalf("WrapEnvelopeHandler: %v", err)
+		}
+		ctx := b.Context()
+		env := &transport.OperationEnvelope{
+			Operation:  transport.OpCompleteCheckout,
+			ResourceID: chk.ID,
+			Session:    fx.session,
+			Meta:       transport.RequestMeta{Operation: transport.OpCompleteCheckout, ResourceID: chk.ID},
+			RawRequest: reqBytes,
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := wrapped.HandleEnvelope(ctx, env); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
