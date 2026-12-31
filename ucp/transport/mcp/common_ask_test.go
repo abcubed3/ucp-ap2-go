@@ -134,11 +134,11 @@ func TestMCPBatchLocationLookupAskAndToolsFiltering(t *testing.T) {
 		t.Fatalf("Ask(personalized) = (%+v, %v), want Personalized=true", persAsk, err)
 	}
 
-	// 6. MCP ask WITHOUT dev.ucp.common.ask:read -> ErrForbidden.
+	// 6. MCP ask WITHOUT dev.ucp.common.ask:read -> 403 / identity.ErrInsufficientScope.
 	if _, err := client.Ask(identity.WithBearerToken(ctx, "tok_mcp_no_ask"), &schema.AskRequest{
 		Query: "Check my loyalty points balance",
-	}); !errors.Is(err, transport.ErrForbidden) {
-		t.Fatalf("Ask(insufficient scope) err = %v, want ErrForbidden", err)
+	}); !errors.Is(err, identity.ErrInsufficientScope) {
+		t.Fatalf("Ask(insufficient scope) err = %v, want identity.ErrInsufficientScope", err)
 	}
 
 	// 7. Server with Location only omits ask from tools/list.

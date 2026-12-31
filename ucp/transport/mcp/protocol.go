@@ -8,13 +8,16 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"ucp.abcubed3.dev/discovery"
+	"ucp.abcubed3.dev/negotiate"
 	"ucp.abcubed3.dev/schema"
 	"ucp.abcubed3.dev/spec"
 	"ucp.abcubed3.dev/transport"
@@ -66,6 +69,7 @@ const (
 	CodeAppSessionLock      = -31004
 	CodeAppCapacityExceeded = -31005
 	CodeAppForbidden        = -31006
+	CodeAppUnprocessable    = -31007
 )
 
 // UCP MCP shopping tool names matching services/shopping/mcp.openrpc.json.
@@ -115,12 +119,139 @@ type RPCError struct {
 	Data    json.RawMessage `json:"data,omitzero"`
 }
 
+// RPCErrorData carries sanitized UCP HTTP/REST error metadata inside
+// JSON-RPC 2.0 error.data so MCP clients recover exact HTTP status codes,
+// canonical REST error codes, and fine-grained transport sentinels.
+type RPCErrorData struct {
+	HTTPStatus int    `json:"http_status"`
+	Code       string `json:"code,omitzero"`
+}
+
 // Error implements error without exposing buyer PII.
 func (e *RPCError) Error() string {
 	if e == nil {
 		return "<nil>"
 	}
 	return fmt.Sprintf("mcp rpc error (%d): %s", e.Code, transport.SanitizeMessage(e.Message))
+}
+
+// MapTransportErrorToRPCCode maps a transport or protocol error to its
+// JSON-RPC 2.0 or UCP MCP application error code.
+func MapTransportErrorToRPCCode(err error) int {
+	if errors.Is(err, transport.ErrSessionLocked) ||
+		errors.Is(err, negotiate.ErrAP2SessionLockViolation) ||
+		errors.Is(err, transport.ErrAP2SessionStateUnknown) {
+		return CodeAppSessionLock
+	}
+	switch transport.HTTPStatusForError(err) {
+	case http.StatusNotFound:
+		return CodeAppNotFound
+	case http.StatusServiceUnavailable:
+		return CodeAppCapacityExceeded
+	case http.StatusConflict:
+		return CodeAppConflict
+	case http.StatusUnauthorized:
+		return CodeAppUnauthorized
+	case http.StatusForbidden:
+		return CodeAppForbidden
+	case http.StatusUnprocessableEntity:
+		return CodeAppUnprocessable
+	case http.StatusBadRequest:
+		return CodeInvalidParams
+	default:
+		return CodeInternalError
+	}
+}
+
+// BuildRPCError builds a sanitized [*RPCError] from err, populating
+// JSON-RPC error.data with validated HTTP status and canonical REST code.
+func BuildRPCError(err error) *RPCError {
+	if err == nil {
+		return nil
+	}
+	status := transport.HTTPStatusForError(err)
+	canonicalCode := sanitizeRPCErrorCode(transport.ErrorCodeForError(err))
+	if canonicalCode == "" {
+		canonicalCode = transport.CanonicalCodeForHTTPStatus(status)
+	}
+	return newRPCErrorWithCode(status, MapTransportErrorToRPCCode(err), canonicalCode, err.Error())
+}
+
+// NewRPCError builds a sanitized [*RPCError] for an explicit HTTP status code,
+// JSON-RPC error code, and message, populating error.data with sanitized metadata.
+func NewRPCError(statusCode, rpcCode int, message string) *RPCError {
+	return newRPCErrorWithCode(statusCode, rpcCode, transport.CanonicalCodeForHTTPStatus(statusCode), message)
+}
+
+func newRPCErrorWithCode(statusCode, rpcCode int, canonicalCode, message string) *RPCError {
+	rpcErr := &RPCError{
+		Code:    rpcCode,
+		Message: transport.SanitizeMessage(message),
+	}
+	if statusCode >= http.StatusBadRequest && statusCode <= 599 {
+		safeCode := sanitizeRPCErrorCode(canonicalCode)
+		if safeCode == "" {
+			safeCode = transport.CanonicalCodeForHTTPStatus(statusCode)
+		}
+		if raw, err := json.Marshal(RPCErrorData{
+			HTTPStatus: statusCode,
+			Code:       safeCode,
+		}); err == nil {
+			rpcErr.Data = raw
+		}
+	}
+	return rpcErr
+}
+
+func buildJSONRPCError(err error) *jsonrpc.Error {
+	rpcErr := BuildRPCError(err)
+	if rpcErr == nil {
+		return nil
+	}
+	return &jsonrpc.Error{
+		Code:    int64(rpcErr.Code),
+		Message: rpcErr.Message,
+		Data:    rpcErr.Data,
+	}
+}
+
+// sanitizeRPCErrorCode ensures error.data.code is a bounded, canonical ASCII
+// identifier without buyer PII, raw tokens, or stack traces.
+func sanitizeRPCErrorCode(code string) string {
+	code = strings.TrimSpace(code)
+	if code == "" || len(code) > 64 {
+		return ""
+	}
+	for i := range len(code) {
+		c := code[i]
+		isLower := c >= 'a' && c <= 'z'
+		isUpper := c >= 'A' && c <= 'Z'
+		isDigit := c >= '0' && c <= '9'
+		isAllowedPunct := c == '_' || c == '-' || c == '.' || c == ':'
+		if !isLower && !isUpper && !isDigit && !isAllowedPunct {
+			return ""
+		}
+	}
+	return code
+}
+
+func parseRPCErrorData(raw json.RawMessage) (RPCErrorData, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return RPCErrorData{}, false
+	}
+	var data RPCErrorData
+	if err := json.Unmarshal(trimmed, &data); err != nil {
+		return RPCErrorData{}, false
+	}
+	if data.HTTPStatus != 0 && (data.HTTPStatus < http.StatusBadRequest || data.HTTPStatus > 599) {
+		return RPCErrorData{}, false
+	}
+	data.Code = sanitizeRPCErrorCode(data.Code)
+	if data.HTTPStatus == 0 && data.Code == "" {
+		return RPCErrorData{}, false
+	}
+	return data, true
 }
 
 // ImplementationInfo describes an MCP client or server implementation.

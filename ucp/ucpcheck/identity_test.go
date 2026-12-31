@@ -121,7 +121,7 @@ func TestUCPCheckServerIdentityLinkingConformanceMode(t *testing.T) {
 	}
 
 	srv.RevokeAccessToken("tok_custom_mcp")
-	if _, err := mcpAuth.CreateCheckout(t.Context(), req); !errors.Is(err, transport.ErrUnauthorized) {
-		t.Fatalf("revoked MCP token err = %v, want transport.ErrUnauthorized", err)
+	if _, err := mcpAuth.CreateCheckout(t.Context(), req); !errors.Is(err, identity.ErrInvalidToken) {
+		t.Fatalf("revoked MCP token err = %v, want identity.ErrInvalidToken", err)
 	}
 }
