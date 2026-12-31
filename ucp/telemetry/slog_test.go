@@ -393,3 +393,51 @@ func TestSlogHookAndMultiHookWireValidationWarning(t *testing.T) {
 		t.Fatalf("slog error attr leaked PII: %q", errStr)
 	}
 }
+
+type taskStoreWarnCountHook struct {
+	telemetry.NopHook
+	mu     sync.Mutex
+	events []telemetry.TaskStoreWarningEvent
+}
+
+func (h *taskStoreWarnCountHook) OnTaskStoreWarning(_ context.Context, ev telemetry.TaskStoreWarningEvent) {
+	h.mu.Lock()
+	h.events = append(h.events, ev)
+	h.mu.Unlock()
+}
+
+func TestSlogHookAndMultiHookTaskStoreWarning(t *testing.T) {
+	ch := newCaptureHandler(slog.LevelWarn)
+	slogHook := telemetry.NewSlogHook(slog.New(ch))
+	spy := &taskStoreWarnCountHook{}
+	composed := telemetry.NewMultiHook(spy, slogHook)
+
+	ev := telemetry.TaskStoreWarningEvent{
+		Transport:  "a2a",
+		Operation:  "create_checkout",
+		TaskID:     "ucp-checkout-chk_1",
+		ResourceID: "chk_1",
+		Err:        errors.New("redis failed for buyer@example.com"),
+	}
+	telemetry.RecordTaskStoreWarning(t.Context(), composed, ev)
+
+	if len(spy.events) != 1 || spy.events[0].TaskID != "ucp-checkout-chk_1" || spy.events[0].Operation != "create_checkout" {
+		t.Fatalf("spy events = %+v, want 1 task store warning", spy.events)
+	}
+	recs := ch.all()
+	if len(recs) != 1 {
+		t.Fatalf("slog records = %d, want 1", len(recs))
+	}
+	if recs[0].Level != slog.LevelWarn || recs[0].Message != "ucp.task_store_warning" {
+		t.Fatalf("slog record = (%v, %q), want (WARN, ucp.task_store_warning)", recs[0].Level, recs[0].Message)
+	}
+	if recs[0].Attrs["transport"] != "a2a" ||
+		recs[0].Attrs["operation"] != "create_checkout" ||
+		recs[0].Attrs["task_id"] != "ucp-checkout-chk_1" ||
+		recs[0].Attrs["resource_id"] != "chk_1" {
+		t.Fatalf("unexpected slog attrs: %+v", recs[0].Attrs)
+	}
+	if errStr, _ := recs[0].Attrs["error"].(string); strings.Contains(errStr, "buyer@example.com") {
+		t.Fatalf("slog error attr leaked PII: %q", errStr)
+	}
+}
