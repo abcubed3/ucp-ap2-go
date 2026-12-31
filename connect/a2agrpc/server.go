@@ -367,11 +367,12 @@ func effectiveA2AServerOptions(cfg serverConfig) []a2a.ServerOption {
 	if cfg.serverCfg.MaxBodyBytes > 0 {
 		out = append(out, a2a.WithMaxBodyBytes(cfg.serverCfg.MaxBodyBytes))
 	}
-	if cfg.serverCfg.VerifyOptions != nil {
+	switch {
+	case cfg.serverCfg.VerifyOptions != nil:
 		out = append(out, a2a.WithVerifySignatures(*cfg.serverCfg.VerifyOptions))
-	} else if cfg.serverCfg.RequireSignatures {
+	case cfg.serverCfg.RequireSignatures:
 		out = append(out, a2a.WithRequireSignatures(true))
-	} else if cfg.requireSignaturesSet {
+	case cfg.requireSignaturesSet:
 		out = append(out, a2a.WithRequireSignatures(false))
 	}
 	return out
