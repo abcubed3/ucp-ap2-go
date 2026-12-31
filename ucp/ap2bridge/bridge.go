@@ -2233,6 +2233,62 @@ func detachedCommitContext(ctx context.Context) (context.Context, context.Cancel
 	return context.WithTimeout(context.WithoutCancel(ctx), defaultPostSettlementTimeout)
 }
 
+type completionPrecheck struct {
+	rec       transport.CheckoutSessionRecord
+	found     bool
+	userKey   *vdc.JWK
+	agentKey  *vdc.JWK
+	lookupErr error
+	anchorErr error
+}
+
+func (m *middlewareState) lookupSessionAndTrustAnchors(
+	ctx context.Context,
+	checkoutID string,
+	session *negotiate.NegotiatedSession,
+	meta transport.RequestMeta,
+) completionPrecheck {
+	if !isAP2Session(session) || m.cfg.ResolveTrustAnchors == nil {
+		rec, found, err := m.lookupSession(ctx, checkoutID)
+		return completionPrecheck{
+			rec:       rec,
+			found:     found,
+			lookupErr: err,
+		}
+	}
+
+	anchorCtx, cancelAnchor := context.WithCancel(ctx)
+	defer cancelAnchor()
+
+	var (
+		wg        sync.WaitGroup
+		userKey   *vdc.JWK
+		agentKey  *vdc.JWK
+		anchorErr error
+	)
+	wg.Go(func() {
+		userKey, agentKey, anchorErr = m.cfg.ResolveTrustAnchors(anchorCtx, meta)
+	})
+
+	rec, found, lookupErr := m.lookupSession(ctx, checkoutID)
+	if lookupErr != nil ||
+		(found && isSessionCompleteInProgress(rec)) ||
+		((m.cfg.CheckoutSessionStore != nil || m.cfg.CheckoutStateResolver != nil) &&
+			(!found || strings.TrimSpace(rec.CheckoutHash) == "" || strings.TrimSpace(rec.Currency) == "")) {
+		cancelAnchor()
+	}
+	wg.Wait()
+
+	return completionPrecheck{
+		rec:       rec,
+		found:     found,
+		userKey:   userKey,
+		agentKey:  agentKey,
+		lookupErr: lookupErr,
+		anchorErr: anchorErr,
+	}
+}
+
 func (m *middlewareState) deleteSession(ctx context.Context, checkoutID string) {
 	if checkoutID == "" || m.cfg.CheckoutSessionStore == nil {
 		return
@@ -2240,6 +2296,18 @@ func (m *middlewareState) deleteSession(ctx context.Context, checkoutID string) 
 	for _, key := range m.sessionKeys(ctx, checkoutID) {
 		_ = m.cfg.CheckoutSessionStore.Delete(ctx, key)
 	}
+}
+
+func (m *middlewareState) deleteSessionWhile(commitCtx context.Context, checkoutID string, fn func() error) error {
+	if checkoutID == "" || m.cfg.CheckoutSessionStore == nil {
+		return fn()
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		m.deleteSession(commitCtx, checkoutID)
+	})
+	defer wg.Wait()
+	return fn()
 }
 
 func (m *middlewareState) sessionKeys(ctx context.Context, checkoutID string) []transport.SessionKey {
@@ -2383,8 +2451,9 @@ func (w *wrappedCheckoutService) GetCheckout(ctx context.Context, id string) (*s
 				if err := popped.lease.Commit(commitCtx); err != nil {
 					return nil, MapVerificationError(err)
 				}
-				w.state.deleteSession(commitCtx, resolvedID)
-				if err := w.finalizeCompletedCheckout(ctx, chk, session, popped.summary); err != nil {
+				if err := w.state.deleteSessionWhile(commitCtx, resolvedID, func() error {
+					return w.finalizeCompletedCheckout(ctx, chk, session, popped.summary)
+				}); err != nil {
 					return nil, err
 				}
 				return chk, nil
@@ -2436,15 +2505,17 @@ func (w *wrappedCheckoutService) UpdateCheckout(ctx context.Context, id string, 
 }
 
 func (w *wrappedCheckoutService) CompleteCheckout(ctx context.Context, id string, req *schema.CompleteCheckoutRequest) (*schema.Checkout, error) {
-	rec, found, err := w.state.lookupSession(ctx, id)
-	if err != nil {
-		return nil, MapVerificationError(err)
+	session := sessionFromCtx(ctx)
+	meta := requestMetaFromCtx(ctx, transport.OpCompleteCheckout, id)
+	pre := w.state.lookupSessionAndTrustAnchors(ctx, id, session, meta)
+	if pre.lookupErr != nil {
+		return nil, MapVerificationError(pre.lookupErr)
 	}
+	rec, found := pre.rec, pre.found
 	if found && isSessionCompleteInProgress(rec) {
 		return nil, fmt.Errorf("%w: checkout %q is complete_in_progress and cannot be re-completed", transport.ErrConflict, id)
 	}
 
-	session := sessionFromCtx(ctx)
 	if err := negotiate.EnforceSessionLock(previousSessionFromRecord(rec, found), session); err != nil {
 		return nil, MapVerificationError(err)
 	}
@@ -2462,14 +2533,10 @@ func (w *wrappedCheckoutService) CompleteCheckout(ctx context.Context, id string
 
 	expectedTotal, expectedCommitment := expectedMoneyFromSessionRecord(rec, found)
 
-	meta := requestMetaFromCtx(ctx, transport.OpCompleteCheckout, id)
-	var userKey, agentKey *vdc.JWK
-	if w.state.cfg.ResolveTrustAnchors != nil {
-		userKey, agentKey, err = w.state.cfg.ResolveTrustAnchors(ctx, meta)
-		if err != nil {
-			return nil, MapVerificationError(err)
-		}
+	if pre.anchorErr != nil {
+		return nil, MapVerificationError(pre.anchorErr)
 	}
+	userKey, agentKey := pre.userKey, pre.agentKey
 
 	var merchPub crypto.PublicKey
 	if w.state.cachedSigner != nil {
@@ -2558,9 +2625,9 @@ func (w *wrappedCheckoutService) CompleteCheckout(ctx context.Context, id string
 	if err := lease.Commit(commitCtx); err != nil {
 		return nil, MapVerificationError(err)
 	}
-	w.state.deleteSession(commitCtx, resolvedID)
-
-	if err := w.finalizeCompletedCheckout(ctx, chk, session, summary); err != nil {
+	if err := w.state.deleteSessionWhile(commitCtx, resolvedID, func() error {
+		return w.finalizeCompletedCheckout(ctx, chk, session, summary)
+	}); err != nil {
 		return nil, err
 	}
 	return chk, nil
@@ -2781,7 +2848,17 @@ func (w *wrappedEnvelopeHandler) HandleEnvelope(ctx context.Context, env *transp
 	}
 
 	checkoutID := cmp.Or(env.ResourceID, env.Meta.ResourceID)
-	if op == transport.OpGetCheckout || op == transport.OpUpdateCheckout || op == transport.OpCompleteCheckout {
+	var pre completionPrecheck
+	switch op {
+	case transport.OpCompleteCheckout:
+		pre = w.state.lookupSessionAndTrustAnchors(ctx, checkoutID, session, env.Meta)
+		if pre.lookupErr != nil {
+			return nil, MapVerificationError(pre.lookupErr)
+		}
+		if err := negotiate.EnforceSessionLock(previousSessionFromRecord(pre.rec, pre.found), session); err != nil {
+			return nil, MapVerificationError(err)
+		}
+	case transport.OpGetCheckout, transport.OpUpdateCheckout:
 		rec, found, lErr := w.state.lookupSession(ctx, checkoutID)
 		if lErr != nil {
 			return nil, MapVerificationError(lErr)
@@ -2842,8 +2919,9 @@ func (w *wrappedEnvelopeHandler) HandleEnvelope(ctx context.Context, env *transp
 					if err := popped.lease.Commit(commitCtx); err != nil {
 						return nil, MapVerificationError(err)
 					}
-					w.state.deleteSession(commitCtx, resolvedID)
-					if err := w.finalizeCompletedRaw(ctx, resolvedID, res, topEnv, session, popped.summary); err != nil {
+					if err := w.state.deleteSessionWhile(commitCtx, resolvedID, func() error {
+						return w.finalizeCompletedRaw(ctx, resolvedID, res, topEnv, session, popped.summary)
+					}); err != nil {
 						return nil, err
 					}
 					return res, nil
@@ -2861,7 +2939,7 @@ func (w *wrappedEnvelopeHandler) HandleEnvelope(ctx context.Context, env *transp
 		return res, nil
 
 	case transport.OpCompleteCheckout:
-		return w.handleCompleteEnvelope(ctx, env, session)
+		return w.handleCompleteEnvelope(ctx, env, session, pre)
 
 	case transport.OpCancelCheckout:
 		res, err := w.next.HandleEnvelope(ctx, env)
@@ -2963,12 +3041,9 @@ func (w *wrappedEnvelopeHandler) spliceUCPAndSignRaw(ctx context.Context, resour
 	return w.state.saveSession(ctx, checkoutID, rawBody, status, currency, expiresAt, session, meta)
 }
 
-func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env *transport.OperationEnvelope, session *negotiate.NegotiatedSession) (*transport.RawCallResult, error) {
+func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env *transport.OperationEnvelope, session *negotiate.NegotiatedSession, pre completionPrecheck) (*transport.RawCallResult, error) {
 	checkoutID := cmp.Or(env.ResourceID, env.Meta.ResourceID)
-	rec, found, err := w.state.lookupSession(ctx, checkoutID)
-	if err != nil {
-		return nil, MapVerificationError(err)
-	}
+	rec, found := pre.rec, pre.found
 	if found && isSessionCompleteInProgress(rec) {
 		return nil, fmt.Errorf("%w: checkout %q is complete_in_progress and cannot be re-completed", transport.ErrConflict, checkoutID)
 	}
@@ -2979,13 +3054,10 @@ func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env
 
 	expectedTotal, expectedCommitment := expectedMoneyFromSessionRecord(rec, found)
 
-	var userKey, agentKey *vdc.JWK
-	if w.state.cfg.ResolveTrustAnchors != nil {
-		userKey, agentKey, err = w.state.cfg.ResolveTrustAnchors(ctx, env.Meta)
-		if err != nil {
-			return nil, MapVerificationError(err)
-		}
+	if pre.anchorErr != nil {
+		return nil, MapVerificationError(pre.anchorErr)
 	}
+	userKey, agentKey := pre.userKey, pre.agentKey
 
 	var merchPub crypto.PublicKey
 	if w.state.cachedSigner != nil {
@@ -3087,9 +3159,9 @@ func (w *wrappedEnvelopeHandler) handleCompleteEnvelope(ctx context.Context, env
 	if err := lease.Commit(commitCtx); err != nil {
 		return nil, MapVerificationError(err)
 	}
-	w.state.deleteSession(commitCtx, resolvedID)
-
-	if err := w.finalizeCompletedRaw(ctx, resolvedID, res, topEnv, session, summary); err != nil {
+	if err := w.state.deleteSessionWhile(commitCtx, resolvedID, func() error {
+		return w.finalizeCompletedRaw(ctx, resolvedID, res, topEnv, session, summary)
+	}); err != nil {
 		return nil, err
 	}
 	return res, nil
