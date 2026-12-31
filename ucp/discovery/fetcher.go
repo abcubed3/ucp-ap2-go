@@ -794,10 +794,37 @@ func (f *Fetcher) URLValidationOptions() URLValidationOptions {
 	return f.urlValidationOpts()
 }
 
+// DocumentResponse contains the raw response body and caching metadata returned
+// by [Fetcher.FetchDocumentConditional].
+type DocumentResponse struct {
+	StatusCode   int
+	Body         []byte
+	ETag         string
+	CacheControl string
+}
+
 // FetchDocument performs an SSRF-hardened, redirect-blocked, size-bounded
 // HTTP GET for rawURL using f's configured HTTP client, URL validation policy,
-// concurrency semaphore, and request timeout.
+// concurrency semaphore, and request timeout without consulting or populating
+// any cache.
 func (f *Fetcher) FetchDocument(ctx context.Context, rawURL string) ([]byte, error) {
+	resp, err := f.fetchDocumentRaw(ctx, rawURL, "", false)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// FetchDocumentConditional performs an SSRF-hardened, redirect-blocked,
+// size-bounded HTTP GET for rawURL with an optional If-None-Match ETag and
+// returns the HTTP status code, response body, ETag, and Cache-Control headers.
+// When the server responds with HTTP 304 Not Modified, Body is nil and
+// StatusCode is [http.StatusNotModified].
+func (f *Fetcher) FetchDocumentConditional(ctx context.Context, rawURL, ifNoneMatch string) (*DocumentResponse, error) {
+	return f.fetchDocumentRaw(ctx, rawURL, ifNoneMatch, true)
+}
+
+func (f *Fetcher) fetchDocumentRaw(ctx context.Context, rawURL, ifNoneMatch string, allowNotModified bool) (*DocumentResponse, error) {
 	if f == nil {
 		return nil, fmt.Errorf("%w: nil discovery fetcher", ErrInvalidURL)
 	}
@@ -826,6 +853,9 @@ func (f *Fetcher) FetchDocument(ctx context.Context, rawURL string) ([]byte, err
 		return nil, fmt.Errorf("discovery: building request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	if tag := strings.TrimSpace(ifNoneMatch); tag != "" {
+		req.Header.Set("If-None-Match", tag)
+	}
 	telemetry.InjectHTTP(reqCtx, f.hook, req.Header)
 
 	resp, err := f.client.Do(req) // #nosec G107,G704 -- URL validated by ValidateProfileURLWithOptions and dialer hardened by SSRFDialControl
@@ -837,6 +867,13 @@ func (f *Fetcher) FetchDocument(ctx context.Context, rawURL string) ([]byte, err
 		_ = resp.Body.Close()
 	}()
 
+	if allowNotModified && resp.StatusCode == http.StatusNotModified {
+		return &DocumentResponse{
+			StatusCode:   resp.StatusCode,
+			ETag:         resp.Header.Get("ETag"),
+			CacheControl: strings.Join(resp.Header.Values("Cache-Control"), ", "),
+		}, nil
+	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return nil, fmt.Errorf("%w: HTTP %d", ErrRedirectBlocked, resp.StatusCode)
 	}
@@ -851,7 +888,12 @@ func (f *Fetcher) FetchDocument(ctx context.Context, rawURL string) ([]byte, err
 	if int64(len(body)) > f.maxBodyBytes {
 		return nil, fmt.Errorf("%w: exceeded %d bytes", ErrResponseTooLarge, f.maxBodyBytes)
 	}
-	return body, nil
+	return &DocumentResponse{
+		StatusCode:   resp.StatusCode,
+		Body:         body,
+		ETag:         resp.Header.Get("ETag"),
+		CacheControl: strings.Join(resp.Header.Values("Cache-Control"), ", "),
+	}, nil
 }
 
 func (f *Fetcher) buildHTTPClient() *http.Client {
