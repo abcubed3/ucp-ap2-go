@@ -326,21 +326,42 @@ func (c *Client) doInitialize(ctx context.Context, force bool) (*InitializeResul
 			return call.res, call.err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		c.initMu.Unlock()
+		return nil, err
+	}
 	call := &initCall{done: make(chan struct{})}
 	c.inflightInit = call
 	c.initMu.Unlock()
 
-	res, err := c.performInitialize(ctx)
-	call.res = res
-	call.err = err
-	close(call.done)
-
-	c.initMu.Lock()
-	if c.inflightInit == call {
-		c.inflightInit = nil
+	// Run the shared initialize handshake detached from the leader's cancellation
+	// so a single caller aborting/timing out never poisons coalesced waiters.
+	initCtx := context.WithoutCancel(ctx)
+	var cancel context.CancelFunc
+	if c.cfg.RequestTimeout > 0 {
+		initCtx, cancel = context.WithTimeout(initCtx, c.cfg.RequestTimeout)
 	}
-	c.initMu.Unlock()
-	return res, err
+	go func() {
+		if cancel != nil {
+			defer cancel()
+		}
+		defer func() {
+			c.initMu.Lock()
+			if c.inflightInit == call {
+				c.inflightInit = nil
+			}
+			c.initMu.Unlock()
+			close(call.done)
+		}()
+		call.res, call.err = c.performInitialize(initCtx)
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-call.done:
+		return call.res, call.err
+	}
 }
 
 func (c *Client) performInitialize(ctx context.Context) (*InitializeResult, error) {

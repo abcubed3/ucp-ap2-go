@@ -2125,3 +2125,152 @@ func TestMCPServerRejectsConflictingAgentHeadersAndLegacyMetaOption(t *testing.T
 		t.Fatalf("WithAcceptLegacyMeta(true) did not propagate legacy idempotency key: %+v", svc.lastCallMeta)
 	}
 }
+
+func TestClientInitializeLeaderCancelDoesNotPoisonWaiter(t *testing.T) {
+	t.Parallel()
+
+	prof := &discovery.Profile{
+		UCP: discovery.ProfileUCPMeta{
+			Version: schema.SpecVersion,
+			Capabilities: map[string][]discovery.CapabilityEntry{
+				schema.CapabilityCatalogID: {{Version: schema.SpecVersion, Spec: "https://ucp.dev/spec/catalog"}},
+			},
+		},
+	}
+	svc := &stubMCPMerchant{
+		items: []schema.CatalogItem{{ID: "sku_1", Title: "Beans", Price: schema.Money{Amount: 1500, Currency: "USD"}}},
+		carts: make(map[string]schema.Cart),
+		chks:  make(map[string]schema.Checkout),
+	}
+	inner := mcp.NewHandler(
+		svc,
+		mcp.WithRequireSession(false),
+		mcp.WithWrapperOptions(
+			transport.WithMerchantProfile(prof),
+			transport.WithAgentProfileResolver(func(context.Context, string) (*discovery.Profile, error) {
+				return prof, nil
+			}),
+		),
+	)
+
+	var initCount atomic.Int32
+	initStarted := make(chan struct{})
+	releaseInit := make(chan struct{})
+	var startOnce sync.Once
+
+	spyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var rpc mcp.RPCRequest
+		if json.Unmarshal(body, &rpc) == nil && rpc.Method == mcp.MethodInitialize {
+			initCount.Add(1)
+			startOnce.Do(func() { close(initStarted) })
+			select {
+			case <-releaseInit:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		r.Body = io.NopCloser(strings.NewReader(string(body)))
+		inner.ServeHTTP(w, r)
+	})
+	srv := httptest.NewTestServer(t, spyHandler)
+
+	client, err := mcp.NewClient(
+		"https://merchant.example/mcp",
+		mcp.WithHTTPClient(srv.Client()),
+		mcp.WithAgentProfileURL("https://agent.example/.well-known/ucp"),
+		mcp.WithNegotiatedVersion(schema.SpecVersion),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	leaderCtx, cancelLeader := context.WithCancel(t.Context())
+	defer cancelLeader()
+
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, callErr := client.ListTools(leaderCtx)
+		leaderErrCh <- callErr
+	}()
+
+	select {
+	case <-initStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for leader initialize handshake to start")
+	}
+
+	type waiterResult struct {
+		tools []mcp.ToolDefinition
+		err   error
+	}
+	waiterResCh := make(chan waiterResult, 1)
+	go func() {
+		tools, callErr := client.ListTools(t.Context())
+		waiterResCh <- waiterResult{tools: tools, err: callErr}
+	}()
+
+	cancelLeader()
+
+	select {
+	case leaderErr := <-leaderErrCh:
+		if !errors.Is(leaderErr, context.Canceled) {
+			t.Fatalf("leader ListTools err = %v, want context.Canceled", leaderErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled leader to return")
+	}
+
+	close(releaseInit)
+
+	select {
+	case res := <-waiterResCh:
+		if res.err != nil {
+			t.Fatalf("waiter ListTools err = %v, want nil", res.err)
+		}
+		if len(res.tools) == 0 {
+			t.Fatal("waiter ListTools returned no tools")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for coalesced waiter to succeed")
+	}
+
+	if got := initCount.Load(); got != 1 {
+		t.Fatalf("upstream initialize count = %d, want 1", got)
+	}
+}
+
+func TestClientInitializePreCanceledContextSkipsHandshake(t *testing.T) {
+	t.Parallel()
+
+	var reqCount atomic.Int32
+	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reqCount.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	client, err := mcp.NewClient(
+		"https://merchant.example/mcp",
+		mcp.WithHTTPClient(srv.Client()),
+		mcp.WithAgentProfileURL("https://agent.example/.well-known/ucp"),
+		mcp.WithNegotiatedVersion(schema.SpecVersion),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := client.ListTools(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ListTools(canceledCtx) err = %v, want context.Canceled", err)
+	}
+	if _, err := client.Initialize(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Initialize(canceledCtx) err = %v, want context.Canceled", err)
+	}
+	if got := reqCount.Load(); got != 0 {
+		t.Fatalf("upstream request count = %d, want 0", got)
+	}
+}
