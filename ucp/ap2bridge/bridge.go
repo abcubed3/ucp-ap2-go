@@ -1909,9 +1909,17 @@ type CheckoutMiddlewareConfig struct {
 	ResolveTrustAnchors           func(ctx context.Context, meta transport.RequestMeta) (userKey, agentKey *vdc.JWK, err error)
 	IssueReceipts                 func(ctx context.Context, rawCompletedCheckout []byte, summary *VerifiedSummary) (checkoutReceiptJWS, paymentReceiptJWS string, err error)
 	RedemptionStore               RedemptionStore
-	CheckoutSessionStore          transport.CheckoutSessionStore
-	CheckoutStateResolver         transport.CheckoutStateResolver
-	LeaseTTL                      time.Duration
+	CheckoutSessionStore            transport.CheckoutSessionStore
+	CheckoutStateResolver           transport.CheckoutStateResolver
+	// DeferEnvelopeSessionPersistence skips CheckoutSessionStore.UpsertAndLock
+	// in WrapEnvelopeHandler after signing and attaches precomputed checkout
+	// metadata (digest, amounts, payment terms, and line item SKUs) onto
+	// transport.RawCallResult.CheckoutMeta so an outer transport.EnvelopeEngine
+	// sharing the same CheckoutSessionStore can perform a single validated
+	// session write. Defaults to false so standalone WrapEnvelopeHandler callers
+	// retain direct session persistence.
+	DeferEnvelopeSessionPersistence bool
+	LeaseTTL                        time.Duration
 	VerifyOptions                 verify.ChainVerifyOptions
 	Telemetry                     ucptelemetry.Hook
 }
@@ -2940,6 +2948,18 @@ func (w *wrappedEnvelopeHandler) spliceUCPAndSignRaw(ctx context.Context, resour
 	}
 
 	res.RawBody = rawBody
+	res.CheckoutMeta = &transport.PrecomputedCheckoutMeta{
+		CheckoutHash:     meta.digest,
+		TotalAmount:      meta.totalAmount,
+		AuthorizedAmount: meta.authorizedAmount,
+		PaymentTerms:     meta.paymentTerms,
+		HasAmounts:       meta.hasTotalAmount && meta.hasPaymentTerms,
+		LineItemSKUs:     meta.lineItemSKUs,
+		HasLineItemSKUs:  meta.hasLineItemSKUs,
+	}
+	if w.state.cfg.DeferEnvelopeSessionPersistence {
+		return nil
+	}
 	return w.state.saveSession(ctx, checkoutID, rawBody, status, currency, expiresAt, session, meta)
 }
 

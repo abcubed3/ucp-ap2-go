@@ -49,13 +49,29 @@ type OperationEnvelope struct {
 	RawRequest  json.RawMessage
 }
 
+// PrecomputedCheckoutMeta carries optional checkout digest and extracted
+// session metadata produced by an inner [EnvelopeHandler] (such as
+// ap2bridge.WrapEnvelopeHandler) so [EnvelopeEngine] can skip recomputing the
+// JCS SHA-256 digest and re-parsing totals/line items when res.RawBody is not
+// mutated during post-processing.
+type PrecomputedCheckoutMeta struct {
+	CheckoutHash     string
+	TotalAmount      int64
+	AuthorizedAmount int64
+	PaymentTerms     *schema.PaymentTerms
+	HasAmounts       bool
+	LineItemSKUs     []string
+	HasLineItemSKUs  bool
+}
+
 // RawCallResult captures the raw JSON response, HTTP status, headers, and any
 // scrubbed recoverable decline produced by an [EnvelopeHandler].
 type RawCallResult struct {
-	StatusCode  int
-	Headers     http.Header
-	RawBody     json.RawMessage
-	Recoverable *schema.RecoverableError
+	StatusCode   int
+	Headers      http.Header
+	RawBody      json.RawMessage
+	Recoverable  *schema.RecoverableError
+	CheckoutMeta *PrecomputedCheckoutMeta
 }
 
 // EnvelopeHandler executes a validated and negotiated [OperationEnvelope] and
@@ -1001,12 +1017,14 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		existingUCP = ucpMeta
 	}
 
-	if len(spliceUpdates) > 0 || len(spliceRemovals) > 0 {
+	bodyMutated := len(spliceUpdates) > 0 || len(spliceRemovals) > 0
+	if bodyMutated {
 		spliced, sErr := env.Splice(spliceUpdates, spliceRemovals...)
 		if sErr != nil {
 			return fmt.Errorf("transport: splicing checkout fields: %w", sErr)
 		}
 		res.RawBody = spliced
+		res.CheckoutMeta = nil
 		if canonCarrier != nil {
 			canonCarrier.respWireMutated = true
 		}
@@ -1027,21 +1045,45 @@ func (e *EnvelopeEngine) processCheckoutResponse(
 		return nil
 	}
 
-	rawTotals, _ := env.Get("totals")
-	rawPayment, _ := env.Get("payment")
-	totalAmount, authorizedAmount, paymentTerms, termsErr := extractCheckoutAmounts(rawTotals, rawPayment, currency)
-	if termsErr != nil {
-		return fmt.Errorf("%w: invalid checkout payment terms: %w", ErrInvalidResponse, termsErr)
+	var (
+		totalAmount      int64
+		authorizedAmount int64
+		paymentTerms     *schema.PaymentTerms
+		lineItemSKUs     []string
+		checkoutHash     string
+	)
+	precomputed := res.CheckoutMeta
+	if !bodyMutated && precomputed != nil && precomputed.HasAmounts {
+		totalAmount = precomputed.TotalAmount
+		authorizedAmount = precomputed.AuthorizedAmount
+		paymentTerms = precomputed.PaymentTerms
+	} else {
+		rawTotals, _ := env.Get("totals")
+		rawPayment, _ := env.Get("payment")
+		var termsErr error
+		totalAmount, authorizedAmount, paymentTerms, termsErr = extractCheckoutAmounts(rawTotals, rawPayment, currency)
+		if termsErr != nil {
+			return fmt.Errorf("%w: invalid checkout payment terms: %w", ErrInvalidResponse, termsErr)
+		}
 	}
 	paymentMode := ""
 	if paymentTerms != nil {
 		paymentMode = paymentTerms.Mode
 	}
-	rawLineItems, _ := env.Get("line_items")
-	lineItemSKUs := extractLineItemSKUs(rawLineItems)
-	checkoutHash, err := jcs.DigestSHA256Base64URLExcluding(res.RawBody, "ap2")
-	if err != nil {
-		return fmt.Errorf("%w: computing checkout JCS digest: %w", ErrInvalidRequest, err)
+	if !bodyMutated && precomputed != nil && precomputed.HasLineItemSKUs {
+		lineItemSKUs = precomputed.LineItemSKUs
+	} else {
+		rawLineItems, _ := env.Get("line_items")
+		lineItemSKUs = extractLineItemSKUs(rawLineItems)
+	}
+	if !bodyMutated && precomputed != nil && precomputed.CheckoutHash != "" {
+		checkoutHash = precomputed.CheckoutHash
+	} else {
+		var hErr error
+		checkoutHash, hErr = jcs.DigestSHA256Base64URLExcluding(res.RawBody, "ap2")
+		if hErr != nil {
+			return fmt.Errorf("%w: computing checkout JCS digest: %w", ErrInvalidRequest, hErr)
+		}
 	}
 
 	now := e.cfg.clock()
