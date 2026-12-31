@@ -3,7 +3,7 @@ module ap2.abcubed3.dev/otel
 go 1.27
 
 require (
-	ap2.abcubed3.dev v0.7.0
+	ap2.abcubed3.dev v0.8.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
