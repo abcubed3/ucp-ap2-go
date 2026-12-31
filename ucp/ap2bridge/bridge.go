@@ -2049,11 +2049,23 @@ func (m *middlewareState) tenantID() string {
 	return cmp.Or(m.cfg.TenantID, m.cfg.ExpectedMerchantID)
 }
 
+func (m *middlewareState) sessionMerchantID(ctx context.Context) string {
+	if call, ok := transport.CallFromContext(ctx); ok {
+		if mid := transport.NormalizeMerchantID(call.MerchantID); mid != "" {
+			return mid
+		}
+	}
+	return cmp.Or(
+		transport.NormalizeMerchantID(m.cfg.TenantID),
+		transport.NormalizeMerchantID(m.cfg.ExpectedMerchantID),
+	)
+}
+
 func (m *middlewareState) lookupSession(ctx context.Context, checkoutID string) (transport.CheckoutSessionRecord, bool, error) {
 	if checkoutID == "" {
 		return transport.CheckoutSessionRecord{}, false, nil
 	}
-	candidates := m.sessionKeys(checkoutID)
+	candidates := m.sessionKeys(ctx, checkoutID)
 	if m.cfg.CheckoutSessionStore != nil {
 		for _, key := range candidates {
 			rec, found, err := m.cfg.CheckoutSessionStore.Get(ctx, key)
@@ -2185,7 +2197,7 @@ func (m *middlewareState) saveSession(ctx context.Context, checkoutID string, ra
 		}
 	}
 	key := transport.SessionKey{
-		MerchantID: m.tenantID(),
+		MerchantID: m.sessionMerchantID(ctx),
 		CheckoutID: checkoutID,
 	}
 	return m.cfg.CheckoutSessionStore.UpsertAndLock(ctx, key, transport.CheckoutSessionRecord{
@@ -2217,12 +2229,17 @@ func (m *middlewareState) deleteSession(ctx context.Context, checkoutID string) 
 	if checkoutID == "" || m.cfg.CheckoutSessionStore == nil {
 		return
 	}
-	for _, key := range m.sessionKeys(checkoutID) {
+	for _, key := range m.sessionKeys(ctx, checkoutID) {
 		_ = m.cfg.CheckoutSessionStore.Delete(ctx, key)
 	}
 }
 
-func (m *middlewareState) sessionKeys(checkoutID string) []transport.SessionKey {
+func (m *middlewareState) sessionKeys(ctx context.Context, checkoutID string) []transport.SessionKey {
+	if call, ok := transport.CallFromContext(ctx); ok {
+		if mid := transport.NormalizeMerchantID(call.MerchantID); mid != "" {
+			return []transport.SessionKey{{MerchantID: mid, CheckoutID: checkoutID}}
+		}
+	}
 	var keys []transport.SessionKey
 	seen := make(map[string]struct{}, 3)
 	add := func(mid string) {
@@ -2232,13 +2249,13 @@ func (m *middlewareState) sessionKeys(checkoutID string) []transport.SessionKey 
 		seen[mid] = struct{}{}
 		keys = append(keys, transport.SessionKey{MerchantID: mid, CheckoutID: checkoutID})
 	}
-	if m.cfg.TenantID != "" {
-		add(m.cfg.TenantID)
+	if tid := transport.NormalizeMerchantID(m.cfg.TenantID); tid != "" {
+		add(tid)
 	}
-	if m.cfg.ExpectedMerchantID != "" {
-		add(m.cfg.ExpectedMerchantID)
+	if mid := transport.NormalizeMerchantID(m.cfg.ExpectedMerchantID); mid != "" {
+		add(mid)
 	}
-	if m.cfg.TenantID == "" && m.cfg.ExpectedMerchantID == "" {
+	if len(keys) == 0 {
 		add("")
 	}
 	return keys

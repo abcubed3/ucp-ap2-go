@@ -47,14 +47,13 @@ wrapperOpts := []transport.WrapperOption{
 }
 
 ap2Cfg := ap2bridge.CheckoutMiddlewareConfig{
-	MerchantSigner:       ap2Signer,
-	MerchantKeyID:        "merch-k1",
-	ExpectedMerchantID:   "https://merchant.example",
-	ExpectedAudience:     "https://merchant.example",
-	CheckoutSessionStore: sessionStore,
-	RedemptionStore:      redemptionStore,
-	ResolveTrustAnchors:  resolveBuyerJWK,
-	IssueReceipts:        issueReceipts,
+	MerchantSigner:      ap2Signer,
+	MerchantKeyID:       "merch-k1",
+	ExpectedMerchantID:  "https://merchant.example",
+	ExpectedAudience:    "https://merchant.example",
+	RedemptionStore:     redemptionStore,
+	ResolveTrustAnchors: resolveBuyerJWK,
+	IssueReceipts:       issueReceipts,
 }
 
 restProxy, err := proxy.NewRESTProxyHandler(
@@ -124,8 +123,8 @@ Because the gateway terminates UCP signatures at the edge and adds `"ucp"` / `"a
 
 * **Mount under a path prefix with `proxy.WithBasePath`:** Use `proxy.WithBasePath("/ucp")` instead of `http.StripPrefix` so inbound signatures are verified against the original URL path.
 * **Private RFC 1918 upstreams & local pod sidecars:** By default, the gateway requires `https://` and blocks private/loopback IPs (`SSRFDialControl`). For a trusted static HTTPS backend on a private RFC 1918 / VPC network (such as `https://backend.internal.example`), pass `proxy.WithAllowPrivateNetworks(true)`—this applies only to the proxy's upstream client, while caller `UCP-Agent` profile discovery remains protected by `SSRFDialControl`. For a plain HTTP sidecar on the same host (such as `http://127.0.0.1:9000`), pass `proxy.WithAllowInsecureLoopback(true)` only when `UCP-Agent` URLs are trusted or controlled (see [SECURITY.md](../SECURITY.md)).
-* **Multi-tenant gateways:** Pass `transport.WithMerchantProfileResolver(...)` inside `proxy.WithWrapperOptions(...)` to select profiles and merchant IDs dynamically per request.
-* **Running multiple replicas:** Share `CheckoutSessionStore` between `WithWrapperOptions` and `WithAP2Config`, and plug in shared atomic backends for all five stores—see [Scaling & State Stores](state-stores.md).
+* **Multi-tenant gateways:** Pass `transport.WithMerchantProfileResolver(...)` inside `proxy.WithWrapperOptions(...)` to select profiles and merchant IDs dynamically per request. `EnvelopeEngine` normalizes the resolved `merchantID` and propagates it via `transport.CallContext.MerchantID`, so AP2 middleware (`ap2bridge`) automatically inherits the per-request merchant key for isolated `CheckoutSessionStore` reads, writes, and deletes without duplicating `ExpectedMerchantID` or `TenantID` per tenant.
+* **Running multiple replicas:** Configure `transport.WithCheckoutSessionStore(...)` once in `proxy.WithWrapperOptions(...)` (the proxy automatically shares it with `ap2bridge`), and plug in shared atomic backends for all five stores—see [Scaling & State Stores](state-stores.md).
 
 ---
 
