@@ -931,7 +931,7 @@ func (mp *mcpProxy) handlePost(w http.ResponseWriter, r *http.Request) {
 			transport.TransportMCP,
 		)
 		if err != nil {
-			writeMCPRPCError(w, transport.HTTPStatusForError(err), nil, mapTransportErrorToRPCCode(err), err.Error())
+			writeMCPRPCErrorFromErr(w, nil, err)
 			return
 		}
 		r = r.WithContext(context.WithValue(nextCtx, sigVerifiedKey{}, true))
@@ -1034,7 +1034,7 @@ func (mp *mcpProxy) handleUCPToolCall(
 	stripSpoofableMetaHeaders(hdrs)
 	strippedArgs, meta, err := mcp.ResolveCallRequestMeta(rawArgs, paramsMeta, hdrs, mp.p.cfg.AcceptLegacyMeta)
 	if err != nil {
-		writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
+		writeMCPRPCErrorFromErr(w, rpcReq.ID, err)
 		return
 	}
 
@@ -1052,7 +1052,7 @@ func (mp *mcpProxy) handleUCPToolCall(
 	case transport.OpGetProduct:
 		id, _, err := splitMCPIDAndBody(strippedArgs)
 		if err != nil {
-			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
+			writeMCPRPCErrorFromErr(w, rpcReq.ID, err)
 			return
 		}
 		resID = id
@@ -1067,7 +1067,7 @@ func (mp *mcpProxy) handleUCPToolCall(
 		transport.OpCancelOrder:
 		id, _, err := splitMCPIDAndBody(strippedArgs)
 		if err != nil {
-			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
+			writeMCPRPCErrorFromErr(w, rpcReq.ID, err)
 			return
 		}
 		resID = id
@@ -1076,7 +1076,7 @@ func (mp *mcpProxy) handleUCPToolCall(
 		transport.OpCompleteCheckout:
 		id, reqBody, err := splitMCPIDAndBody(strippedArgs)
 		if err != nil {
-			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
+			writeMCPRPCErrorFromErr(w, rpcReq.ID, err)
 			return
 		}
 		resID = id
@@ -1084,7 +1084,7 @@ func (mp *mcpProxy) handleUCPToolCall(
 	case transport.OpUpdateOrder:
 		id, reqBody, err := splitMCPIDAndOrderBody(strippedArgs)
 		if err != nil {
-			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
+			writeMCPRPCErrorFromErr(w, rpcReq.ID, err)
 			return
 		}
 		resID = id
@@ -1093,7 +1093,7 @@ func (mp *mcpProxy) handleUCPToolCall(
 
 	if resID != "" {
 		if err := transport.ValidateResourceID(resID); err != nil {
-			writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
+			writeMCPRPCErrorFromErr(w, rpcReq.ID, err)
 			return
 		}
 	}
@@ -1141,13 +1141,13 @@ func (mp *mcpProxy) handleUCPToolCall(
 		}
 		if sseState.headersWritten {
 			// HTTP 200 text/event-stream headers were already flushed for earlier frames.
-			writeMCPSSEErrorFrame(w, flusher, rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
+			writeMCPSSEErrorFrameFromErr(w, flusher, rpcReq.ID, err)
 			return
 		}
 		if errors.Is(err, identity.ErrInvalidToken) || errors.Is(err, identity.ErrInsufficientScope) {
 			w.Header().Set("WWW-Authenticate", identity.FormatWWWAuthenticate(err))
 		}
-		writeMCPRPCError(w, transport.HTTPStatusForError(err), rpcReq.ID, mapTransportErrorToRPCCode(err), err.Error())
+		writeMCPRPCErrorFromErr(w, rpcReq.ID, err)
 		return
 	}
 
@@ -2329,19 +2329,36 @@ func writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, metaLines []stri
 	}
 }
 
+func writeMCPSSEErrorFrameFromErr(w http.ResponseWriter, flusher http.Flusher, id json.RawMessage, err error) {
+	writeMCPSSEErrorFramePayload(w, flusher, id, mcp.BuildRPCError(err))
+}
+
 func writeMCPSSEErrorFrame(w http.ResponseWriter, flusher http.Flusher, id json.RawMessage, code int, message string) {
+	statusCode := http.StatusInternalServerError
+	if code == mcp.CodeInvalidParams || code == mcp.CodeInvalidRequest || code == mcp.CodeParseError || code == mcp.CodeAppBadRequest {
+		statusCode = http.StatusBadRequest
+	}
+	writeMCPSSEErrorFramePayload(w, flusher, id, mcp.NewRPCError(statusCode, code, message))
+}
+
+func writeMCPSSEErrorFramePayload(w http.ResponseWriter, flusher http.Flusher, id json.RawMessage, rpcErr *mcp.RPCError) {
 	payload, _ := json.Marshal(mcp.RPCResponse{
 		JSONRPC: mcp.JSONRPCVersion,
 		ID:      id,
-		Error: &mcp.RPCError{
-			Code:    code,
-			Message: transport.SanitizeMessage(message),
-		},
+		Error:   rpcErr,
 	})
 	writeSSEEvent(w, flusher, nil, payload)
 }
 
+func writeMCPRPCErrorFromErr(w http.ResponseWriter, id json.RawMessage, err error) {
+	writeMCPRPCErrorPayload(w, transport.HTTPStatusForError(err), id, mcp.BuildRPCError(err))
+}
+
 func writeMCPRPCError(w http.ResponseWriter, statusCode int, id json.RawMessage, code int, message string) {
+	writeMCPRPCErrorPayload(w, statusCode, id, mcp.NewRPCError(statusCode, code, message))
+}
+
+func writeMCPRPCErrorPayload(w http.ResponseWriter, statusCode int, id json.RawMessage, rpcErr *mcp.RPCError) {
 	w.Header().Set(mcp.HeaderProtocolVersion, mcp.ProtocolVersion)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -2349,10 +2366,7 @@ func writeMCPRPCError(w http.ResponseWriter, statusCode int, id json.RawMessage,
 	_ = json.NewEncoder(w).Encode(mcp.RPCResponse{
 		JSONRPC: mcp.JSONRPCVersion,
 		ID:      sanitizeRPCID(id),
-		Error: &mcp.RPCError{
-			Code:    code,
-			Message: transport.SanitizeMessage(message),
-		},
+		Error:   rpcErr,
 	})
 }
 
@@ -2619,30 +2633,6 @@ func splitMCPIDAndOrderBody(raw json.RawMessage) (string, []byte, error) {
 	return id, raw, nil
 }
 
-func mapTransportErrorToRPCCode(err error) int {
-	if errors.Is(err, transport.ErrSessionLocked) ||
-		errors.Is(err, negotiate.ErrAP2SessionLockViolation) ||
-		errors.Is(err, transport.ErrAP2SessionStateUnknown) {
-		return mcp.CodeAppSessionLock
-	}
-	switch transport.HTTPStatusForError(err) {
-	case http.StatusNotFound:
-		return mcp.CodeAppNotFound
-	case http.StatusServiceUnavailable:
-		return mcp.CodeAppCapacityExceeded
-	case http.StatusConflict:
-		return mcp.CodeAppConflict
-	case http.StatusUnauthorized:
-		return mcp.CodeAppUnauthorized
-	case http.StatusForbidden:
-		return mcp.CodeAppForbidden
-	case http.StatusBadRequest, http.StatusUnprocessableEntity:
-		return mcp.CodeInvalidParams
-	default:
-		return mcp.CodeInternalError
-	}
-}
-
 func sessionOwner(r *http.Request, verifyRes *signing.VerifyResult) string {
 	if verifyRes == nil {
 		return ""
@@ -2697,6 +2687,7 @@ type mcpSessionMintWriter struct {
 	http.ResponseWriter
 	mint       func() (string, error)
 	minted     bool
+	failed     bool
 	statusCode int
 }
 
@@ -2706,15 +2697,29 @@ func (w *mcpSessionMintWriter) ensureMinted(statusCode int) {
 	}
 	w.minted = true
 	if statusCode >= 200 && statusCode < 300 && w.mint != nil {
-		if sid, err := w.mint(); err == nil && sid != "" {
-			w.Header().Set(mcp.HeaderSessionID, sid)
+		sid, err := w.mint()
+		if err != nil || sid == "" {
+			w.failed = true
+			hdr := w.Header()
+			hdr.Del(mcp.HeaderSessionID)
+			hdr.Del("Content-Length")
+			hdr.Del("Content-Encoding")
+			hdr.Del("Content-Digest")
+			hdr.Del("Signature")
+			hdr.Del("Signature-Input")
+			writeMCPRPCError(w.ResponseWriter, http.StatusServiceUnavailable, nil, mcp.CodeAppCapacityExceeded, "session creation failed")
+			return
 		}
+		w.Header().Set(mcp.HeaderSessionID, sid)
 	}
 }
 
 func (w *mcpSessionMintWriter) WriteHeader(statusCode int) {
 	w.statusCode = statusCode
 	w.ensureMinted(statusCode)
+	if w.failed {
+		return
+	}
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
@@ -2723,10 +2728,16 @@ func (w *mcpSessionMintWriter) Write(p []byte) (int, error) {
 		w.statusCode = http.StatusOK
 	}
 	w.ensureMinted(w.statusCode)
+	if w.failed {
+		return len(p), nil
+	}
 	return w.ResponseWriter.Write(p)
 }
 
 func (w *mcpSessionMintWriter) Flush() {
+	if w.failed {
+		return
+	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}

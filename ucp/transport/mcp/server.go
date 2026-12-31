@@ -20,11 +20,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"ucp.abcubed3.dev/identity"
-	"ucp.abcubed3.dev/negotiate"
 	"ucp.abcubed3.dev/schema"
 	"ucp.abcubed3.dev/signing"
 	"ucp.abcubed3.dev/telemetry"
@@ -235,17 +233,11 @@ func NewServerWithOptions(wrapper *transport.ServiceWrapper, opts ...ServerOptio
 			}
 			strippedArgs, meta, err := buildToolRequestMeta(req, cfg.acceptLegacyMeta)
 			if err != nil {
-				return nil, &jsonrpc.Error{
-					Code:    int64(mapTransportErrorToRPCCode(err)),
-					Message: transport.SanitizeMessage(err.Error()),
-				}
+				return nil, buildJSONRPCError(err)
 			}
 			rawResult, err := dispatchTool(ctx, wrapper, meta, toolName, strippedArgs)
 			if err != nil {
-				return nil, &jsonrpc.Error{
-					Code:    int64(mapTransportErrorToRPCCode(err)),
-					Message: transport.SanitizeMessage(err.Error()),
-				}
+				return nil, buildJSONRPCError(err)
 			}
 			if cfg.omitDuplicateTextContent {
 				return &sdkmcp.CallToolResult{
@@ -466,7 +458,7 @@ func (s *mcpServer) handlePost(w http.ResponseWriter, r *http.Request) {
 		var nextCtx context.Context
 		verifyRes, nextCtx, err = s.verifyRequest(r, true)
 		if err != nil {
-			writeRPCError(w, transport.HTTPStatusForError(err), nil, mapTransportErrorToRPCCode(err), err.Error())
+			writeRPCErrorFromErr(w, nil, err)
 			return
 		}
 		if nextCtx != r.Context() {
@@ -792,6 +784,9 @@ func (w *sessionMintWriter) Write(p []byte) (int, error) {
 }
 
 func (w *sessionMintWriter) Flush() {
+	if w.failed {
+		return
+	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -1196,31 +1191,15 @@ func splitIDAndOrderBody(raw json.RawMessage) (string, []byte, error) {
 	return id, raw, nil
 }
 
-func mapTransportErrorToRPCCode(err error) int {
-	if errors.Is(err, transport.ErrSessionLocked) ||
-		errors.Is(err, negotiate.ErrAP2SessionLockViolation) ||
-		errors.Is(err, transport.ErrAP2SessionStateUnknown) {
-		return CodeAppSessionLock
-	}
-	switch transport.HTTPStatusForError(err) {
-	case http.StatusNotFound:
-		return CodeAppNotFound
-	case http.StatusServiceUnavailable:
-		return CodeAppCapacityExceeded
-	case http.StatusConflict:
-		return CodeAppConflict
-	case http.StatusUnauthorized:
-		return CodeAppUnauthorized
-	case http.StatusForbidden:
-		return CodeAppForbidden
-	case http.StatusBadRequest, http.StatusUnprocessableEntity:
-		return CodeInvalidParams
-	default:
-		return CodeInternalError
-	}
+func writeRPCErrorFromErr(w http.ResponseWriter, id json.RawMessage, err error) {
+	writeRPCErrorPayload(w, transport.HTTPStatusForError(err), id, BuildRPCError(err))
 }
 
 func writeRPCError(w http.ResponseWriter, statusCode int, id json.RawMessage, code int, message string) {
+	writeRPCErrorPayload(w, statusCode, id, NewRPCError(statusCode, code, message))
+}
+
+func writeRPCErrorPayload(w http.ResponseWriter, statusCode int, id json.RawMessage, rpcErr *RPCError) {
 	w.Header().Set(HeaderProtocolVersion, ProtocolVersion)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -1228,9 +1207,6 @@ func writeRPCError(w http.ResponseWriter, statusCode int, id json.RawMessage, co
 	_ = json.NewEncoder(w).Encode(RPCResponse{
 		JSONRPC: JSONRPCVersion,
 		ID:      sanitizeRPCID(id),
-		Error: &RPCError{
-			Code:    code,
-			Message: transport.SanitizeMessage(message),
-		},
+		Error:   rpcErr,
 	})
 }
