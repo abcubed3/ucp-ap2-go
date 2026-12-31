@@ -51,6 +51,11 @@ tasks:
     cmds:
       - go run ./tools/cmd/repo check changelog {{.VERSION}}
 
+  check:workflows:
+    desc: Verify all GitHub Actions workflow uses references are pinned to 40-char commit SHAs
+    cmds:
+      - go run ./tools/cmd/repo check workflows
+
   check:docs:
     desc: 'Check README/examples alignment and GoDoc links (TARGET=all|ap2|ucp)'
     cmds:

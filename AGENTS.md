@@ -108,6 +108,7 @@ go test -race ./ap2/... ./ucp/... ./otel/ap2/... ./otel/ucp/... ./connect/... ./
 go run ./tools/cmd/repo check standalone
 go run ./tools/cmd/repo check standalone --check-docs
 go run ./tools/cmd/repo check changelog
+go run ./tools/cmd/repo check workflows
 go run ./tools/cmd/repo check gorelease
 
 # 2. Per-module lint (.golangci.yml v2: standard + errorlint, gocritic, revive, gosec) & vuln scan
@@ -119,7 +120,7 @@ done
 task check:samples
 ```
 
-Active `Taskfile.yml` verification gates: `task check:standalone`, `task check:docs`, `task check:changelog`, `task check:gorelease`, `task check:ucp-schema`, `task check:drift`, `task check:conformance`, `task check:samples`, and `task check:fuzz`.
+Active `Taskfile.yml` verification gates: `task check:standalone`, `task check:docs`, `task check:changelog`, `task check:workflows`, `task check:gorelease`, `task check:ucp-schema`, `task check:drift`, `task check:conformance`, `task check:samples`, and `task check:fuzz`.
 
 ### Fuzz Testing (must target ONE package per invocation)
 Run all 8 workspace fuzz targets (`FuzzCanonicalize`, `FuzzParseVDC`, `FuzzVerifyChain`, `FuzzVerifyHTTPSignature`, `FuzzVerifyHTTPResponseSignature`, `FuzzErrorRoundTrip`, `FuzzProtoToPart`, `FuzzRecoverableAndStreamPage`) dynamically via `tools/cmd/repo`:

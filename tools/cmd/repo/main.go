@@ -72,7 +72,7 @@ Groups:
   version    show | next | sync
   changelog  add
   tag        list | add
-  check      changelog | standalone | gorelease | ucp-schema | drift | fuzz
+  check      changelog | standalone | gorelease | ucp-schema | drift | fuzz | workflows
   release    prepare | preflight | prepare-pr | wave1 | wave2 | wave3 | publish | smoke | notes | github-release
 
 Run "<group> --help" for group commands and flags.`)
@@ -179,7 +179,7 @@ func runTag(ctx context.Context, root string, args []string) (int, error) {
 
 func runCheck(ctx context.Context, root string, args []string) (int, error) {
 	if len(args) == 0 || isHelp(args[0]) {
-		fmt.Println("Usage: repo check <changelog|standalone|gorelease|ucp-schema|drift|fuzz> [flags]")
+		fmt.Println("Usage: repo check <changelog|standalone|gorelease|ucp-schema|drift|fuzz|workflows> [flags]")
 		return 0, nil
 	}
 	switch args[0] {
@@ -269,6 +269,12 @@ func runCheck(ctx context.Context, root string, args []string) (int, error) {
 			FuzzTime: *fuzzTime,
 			ListOnly: *listOnly,
 		})
+	case "workflows":
+		fs := flag.NewFlagSet("check workflows", flag.ContinueOnError)
+		if err := fs.Parse(reorderFlags(args[1:])); err != nil {
+			return 2, err
+		}
+		return 0, check.RunWorkflows(root)
 	default:
 		return 2, fmt.Errorf("unknown check subcommand %q", args[0])
 	}
