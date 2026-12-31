@@ -3549,17 +3549,28 @@ func extractSingleLineItemSKUFromSchema(item schema.LineItem) (string, bool) {
 	return sku, true
 }
 
+type lineItemRefSKUFields struct {
+	ID  *string `json:"id"`
+	SKU *string `json:"sku"`
+}
+
+type lineItemSKUFields struct {
+	Item   *lineItemRefSKUFields `json:"item"`
+	SKU    *string               `json:"sku"`
+	ItemID *string               `json:"item_id"`
+}
+
 func extractLineItemSKUsFromRaw(rawLineItems json.RawMessage) []string {
 	if !isNonNullJSON(rawLineItems) {
 		return nil
 	}
-	var items []json.RawMessage
+	var items []lineItemSKUFields
 	if err := json.Unmarshal(rawLineItems, &items); err != nil || len(items) == 0 {
 		return nil
 	}
 	skus := make([]string, 0, len(items))
-	for _, rawItem := range items {
-		sku, ok := extractSingleLineItemSKU(rawItem)
+	for i := range items {
+		sku, ok := extractLineItemSKUFromFields(&items[i])
 		if !ok {
 			return nil
 		}
@@ -3569,51 +3580,49 @@ func extractLineItemSKUsFromRaw(rawLineItems json.RawMessage) []string {
 }
 
 func extractSingleLineItemSKU(rawItem json.RawMessage) (string, bool) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(rawItem, &fields); err != nil || fields == nil {
+	var fields lineItemSKUFields
+	if err := json.Unmarshal(rawItem, &fields); err != nil {
 		return "", false
 	}
-	var candidates []string
-	addCandidate := func(raw json.RawMessage) bool {
-		if !isNonNullJSON(raw) {
+	return extractLineItemSKUFromFields(&fields)
+}
+
+func extractLineItemSKUFromFields(fields *lineItemSKUFields) (string, bool) {
+	var sku string
+	hasSKU := false
+	addCandidate := func(s *string) bool {
+		if s == nil {
 			return true
 		}
-		var s string
-		if err := json.Unmarshal(raw, &s); err != nil || strings.TrimSpace(s) == "" {
+		if strings.TrimSpace(*s) == "" {
 			return false
 		}
-		candidates = append(candidates, s)
-		return true
-	}
-	if raw, ok := fields["item"]; ok && isNonNullJSON(raw) {
-		var itemObj map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &itemObj); err != nil || itemObj == nil {
-			return "", false
+		if !hasSKU {
+			sku = *s
+			hasSKU = true
+			return true
 		}
-		if rawID, hasID := itemObj["id"]; hasID && isNonNullJSON(rawID) {
-			if !addCandidate(rawID) {
+		return *s == sku
+	}
+	if fields.Item != nil {
+		if fields.Item.ID != nil {
+			if !addCandidate(fields.Item.ID) {
 				return "", false
 			}
-		} else if rawSKU, hasSKU := itemObj["sku"]; hasSKU && isNonNullJSON(rawSKU) {
-			if !addCandidate(rawSKU) {
+		} else if fields.Item.SKU != nil {
+			if !addCandidate(fields.Item.SKU) {
 				return "", false
 			}
 		}
 	}
-	if raw, ok := fields["sku"]; ok && !addCandidate(raw) {
+	if !addCandidate(fields.SKU) {
 		return "", false
 	}
-	if raw, ok := fields["item_id"]; ok && !addCandidate(raw) {
+	if !addCandidate(fields.ItemID) {
 		return "", false
 	}
-	if len(candidates) == 0 {
+	if !hasSKU {
 		return "", false
-	}
-	sku := candidates[0]
-	for _, other := range candidates[1:] {
-		if other != sku {
-			return "", false
-		}
 	}
 	return sku, true
 }
