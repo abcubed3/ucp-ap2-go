@@ -114,8 +114,10 @@ func TestSyncTargetScoping(t *testing.T) {
 	write("conformance/go.mod", "require (\n\tap2.abcubed3.dev v0.4.0\n\tucp.abcubed3.dev v0.0.0\n)\nreplace (\n\tap2.abcubed3.dev => ../ap2\n\tucp.abcubed3.dev => ../ucp\n)\n")
 	write("samples/go.mod", "require (\n\tap2.abcubed3.dev v0.4.0\n\tucp.abcubed3.dev v0.0.0-00010101000000-000000000000\n)\nreplace (\n\tap2.abcubed3.dev => ../ap2\n\tucp.abcubed3.dev => ../ucp\n)\n")
 	write("sites/ap2/index.html", `<code id="install-command">go get ap2.abcubed3.dev@v0.4.0</code><span>AP2 v0.2</span>`)
+	write("sites/ap2/script.js", "const moduleOptions = {\n  ap2: { command: \"go get ap2.abcubed3.dev@v0.4.0\" },\n  otel: { command: \"go get ap2.abcubed3.dev/otel@v0.4.0\" },\n};\n")
 	write("sites/ucp/index.html", `<code id="install-command">go get ucp.abcubed3.dev@v0.4.0</code>`)
 	write("sites/ucp/script.js", "const opts = {\n  ucp: { command: \"go get ucp.abcubed3.dev@v0.4.0\" },\n  otel: { command: \"go get ucp.abcubed3.dev/otel@v0.4.0\" },\n};\n")
+	write("ucp/transport/mcp/protocol.go", "package mcp\n\nconst (\n\tSDKImplementationVersion = \"0.4.0\"\n)\n")
 	write("SECURITY.md", strings.Join([]string{
 		"# Security Policy",
 		"`ucp-ap2-go` is pre-1.0 (`v0.x`).",
@@ -161,8 +163,15 @@ func TestSyncTargetScoping(t *testing.T) {
 	if !strings.Contains(read("sites/ap2/index.html"), "go get ap2.abcubed3.dev@v0.5.1") || !strings.Contains(read("sites/ap2/index.html"), "AP2 v0.2") {
 		t.Fatalf("unexpected sites/ap2/index.html:\n%s", read("sites/ap2/index.html"))
 	}
+	ap2JS := read("sites/ap2/script.js")
+	if !strings.Contains(ap2JS, "go get ap2.abcubed3.dev@v0.5.1") || !strings.Contains(ap2JS, "go get ap2.abcubed3.dev/otel@v0.5.1") {
+		t.Fatalf("unexpected sites/ap2/script.js:\n%s", ap2JS)
+	}
 	if !strings.Contains(read("sites/ucp/index.html"), "go get ucp.abcubed3.dev@v0.4.0") || !strings.Contains(read("sites/ucp/script.js"), "go get ucp.abcubed3.dev@v0.4.0") {
 		t.Fatal("UCP site files should not change during ap2-only sync")
+	}
+	if !strings.Contains(read("ucp/transport/mcp/protocol.go"), `SDKImplementationVersion = "0.4.0"`) {
+		t.Fatalf("ucp/transport/mcp/protocol.go should not change during ap2-only sync:\n%s", read("ucp/transport/mcp/protocol.go"))
 	}
 	sec := read("SECURITY.md")
 	if !strings.Contains(sec, "| `ap2` | `ap2.abcubed3.dev` | `v0.5.x` |") ||
@@ -189,6 +198,12 @@ func TestSyncTargetScoping(t *testing.T) {
 	if !strings.Contains(ucpJS, "go get ucp.abcubed3.dev@v0.5.2") || !strings.Contains(ucpJS, "go get ucp.abcubed3.dev/otel@v0.5.2") {
 		t.Fatalf("unexpected sites/ucp/script.js:\n%s", ucpJS)
 	}
+	if !strings.Contains(read("ucp/transport/mcp/protocol.go"), `SDKImplementationVersion = "0.5.2"`) {
+		t.Fatalf("unexpected ucp/transport/mcp/protocol.go after ucp sync:\n%s", read("ucp/transport/mcp/protocol.go"))
+	}
+	if !strings.Contains(read("sites/ap2/script.js"), "go get ap2.abcubed3.dev@v0.5.1") || !strings.Contains(read("sites/ap2/script.js"), "go get ap2.abcubed3.dev/otel@v0.5.1") {
+		t.Fatalf("sites/ap2/script.js should not change during ucp-only sync:\n%s", read("sites/ap2/script.js"))
+	}
 	sec = read("SECURITY.md")
 	if !strings.Contains(sec, "| `ucp` | `ucp.abcubed3.dev` | `v0.5.x` |") ||
 		!strings.Contains(sec, "| `otel/ucp` | `ucp.abcubed3.dev/otel` | `v0.5.x` |") ||
@@ -208,10 +223,13 @@ func TestSyncTargetScoping(t *testing.T) {
 		}
 	}
 	if !strings.Contains(read("sites/ap2/index.html"), "go get ap2.abcubed3.dev@v0.6.0") ||
+		!strings.Contains(read("sites/ap2/script.js"), "go get ap2.abcubed3.dev@v0.6.0") ||
+		!strings.Contains(read("sites/ap2/script.js"), "go get ap2.abcubed3.dev/otel@v0.6.0") ||
 		!strings.Contains(read("sites/ucp/index.html"), "go get ucp.abcubed3.dev@v0.6.0") ||
 		!strings.Contains(read("sites/ucp/script.js"), "go get ucp.abcubed3.dev@v0.6.0") ||
-		!strings.Contains(read("sites/ucp/script.js"), "go get ucp.abcubed3.dev/otel@v0.6.0") {
-		t.Fatal("site files were not synced to v0.6.0")
+		!strings.Contains(read("sites/ucp/script.js"), "go get ucp.abcubed3.dev/otel@v0.6.0") ||
+		!strings.Contains(read("ucp/transport/mcp/protocol.go"), `SDKImplementationVersion = "0.6.0"`) {
+		t.Fatal("site files or MCP SDKImplementationVersion were not synced to v0.6.0")
 	}
 	sec = read("SECURITY.md")
 	for _, want := range []string{

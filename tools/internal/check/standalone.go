@@ -507,6 +507,8 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		checkContains("otel/ap2/README.md", "go get ap2.abcubed3.dev/otel@"+ap2Ver, ap2Ver)
 		checkContains("otel/ap2/README.md", fmt.Sprintf(`ap2otel.WithInstrumentationVersion(%q)`, ap2NoV), ap2Ver)
 		checkContains("sites/ap2/index.html", "go get ap2.abcubed3.dev@"+ap2Ver, ap2Ver)
+		checkContains("sites/ap2/script.js", "go get ap2.abcubed3.dev@"+ap2Ver, ap2Ver)
+		checkContains("sites/ap2/script.js", "go get ap2.abcubed3.dev/otel@"+ap2Ver, ap2Ver)
 		checkConsumerReq("examples", repoctx.AP2Module, ap2Ver)
 		checkConsumerReq("examples", repoctx.AP2OtelModule, ap2Ver)
 		checkConsumerReq("conformance", repoctx.AP2Module, ap2Ver)
@@ -514,7 +516,7 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		checkSecurityRow("ap2", repoctx.AP2Module, ap2Series)
 		checkSecurityRow("otel/ap2", repoctx.AP2OtelModule, ap2Series)
 
-		for _, file := range []string{"README.md", "ap2/README.md", "otel/ap2/README.md", "sites/ap2/index.html"} {
+		for _, file := range []string{"README.md", "ap2/README.md", "otel/ap2/README.md", "sites/ap2/index.html", "sites/ap2/script.js"} {
 			if bad := findMismatchedTags(filepath.Join(root, filepath.FromSlash(file)), reAP2TagAt, "@"+ap2Ver); len(bad) > 0 {
 				errs = append(errs, fmt.Sprintf("%s contains mismatched AP2 module version tag(s) (expected %s): %s", file, ap2Ver, strings.Join(bad, ", ")))
 			}
@@ -538,6 +540,7 @@ func assertReadmeAndExamplesVersions(root, target, ver, ap2Ver, ucpVer, ucpAP2Ve
 		checkContains("sites/ucp/index.html", "go get ucp.abcubed3.dev@"+ucpVer, ucpVer)
 		checkContains("sites/ucp/script.js", "go get ucp.abcubed3.dev@"+ucpVer, ucpVer)
 		checkContains("sites/ucp/script.js", "go get ucp.abcubed3.dev/otel@"+ucpVer, ucpVer)
+		checkContains("ucp/transport/mcp/protocol.go", fmt.Sprintf(`SDKImplementationVersion = %q`, ucpNoV), ucpVer)
 		checkConsumerReq("examples", repoctx.UCPModule, ucpVer)
 		checkConsumerReq("examples", repoctx.UCPOtelModule, ucpVer)
 		checkConsumerReq("examples", repoctx.ConnectModule, ucpVer)

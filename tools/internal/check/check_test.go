@@ -178,8 +178,10 @@ func writeSyncedRepoFixture(t *testing.T, ap2Ver, ucpVer string) string {
 	write("conformance/go.mod", "module example.com/conformance\n\ngo 1.27\n\nrequire (\n\tap2.abcubed3.dev "+ap2Ver+"\n\tucp.abcubed3.dev "+ucpVer+"\n)\n")
 	write("samples/go.mod", "module example.com/samples\n\ngo 1.27\n\nrequire (\n\tap2.abcubed3.dev "+ap2Ver+"\n\tucp.abcubed3.dev "+ucpVer+"\n)\n")
 	write("sites/ap2/index.html", `<code>go get ap2.abcubed3.dev@`+ap2Ver+`</code>`)
+	write("sites/ap2/script.js", "const moduleOptions = {\n  ap2: { command: \"go get ap2.abcubed3.dev@"+ap2Ver+"\" },\n  otel: { command: \"go get ap2.abcubed3.dev/otel@"+ap2Ver+"\" },\n};\n")
 	write("sites/ucp/index.html", `<code>go get ucp.abcubed3.dev@`+ucpVer+`</code>`)
 	write("sites/ucp/script.js", "const m = {\n  ucp: \"go get ucp.abcubed3.dev@"+ucpVer+"\",\n  otel: \"go get ucp.abcubed3.dev/otel@"+ucpVer+"\",\n};\n")
+	write("ucp/transport/mcp/protocol.go", "package mcp\n\nconst (\n\tSDKImplementationVersion = \""+ucpNoV+"\"\n)\n")
 	write("SECURITY.md", strings.Join([]string{
 		"| `ap2` | `ap2.abcubed3.dev` | `" + ap2Series + "` |",
 		"| `otel/ap2` | `ap2.abcubed3.dev/otel` | `" + ap2Series + "` |",
@@ -375,6 +377,22 @@ func TestAssertVersionAlignmentTargetsAndDrift(t *testing.T) {
 			wantErrPart: "sites/ap2/index.html",
 		},
 		{
+			name:        "sites ap2 script ap2 pin drift",
+			target:      "ap2",
+			file:        "sites/ap2/script.js",
+			oldSubstr:   "ap2.abcubed3.dev@v0.6.0",
+			newSubstr:   "ap2.abcubed3.dev@v0.5.0",
+			wantErrPart: "sites/ap2/script.js",
+		},
+		{
+			name:        "sites ap2 script otel pin drift",
+			target:      "all",
+			file:        "sites/ap2/script.js",
+			oldSubstr:   "ap2.abcubed3.dev/otel@v0.6.0",
+			newSubstr:   "ap2.abcubed3.dev/otel@v0.5.0",
+			wantErrPart: "sites/ap2/script.js",
+		},
+		{
 			name:        "sites ucp index drift",
 			target:      "ucp",
 			file:        "sites/ucp/index.html",
@@ -389,6 +407,22 @@ func TestAssertVersionAlignmentTargetsAndDrift(t *testing.T) {
 			oldSubstr:   "ucp.abcubed3.dev/otel@v0.6.0",
 			newSubstr:   "ucp.abcubed3.dev/otel@v0.5.0",
 			wantErrPart: "sites/ucp/script.js",
+		},
+		{
+			name:        "ucp mcp sdk implementation version drift on ucp target",
+			target:      "ucp",
+			file:        "ucp/transport/mcp/protocol.go",
+			oldSubstr:   `SDKImplementationVersion = "0.6.0"`,
+			newSubstr:   `SDKImplementationVersion = "0.1.0"`,
+			wantErrPart: "ucp/transport/mcp/protocol.go",
+		},
+		{
+			name:        "ucp mcp sdk implementation version drift on all target",
+			target:      "all",
+			file:        "ucp/transport/mcp/protocol.go",
+			oldSubstr:   `SDKImplementationVersion = "0.6.0"`,
+			newSubstr:   `SDKImplementationVersion = "0.1.0"`,
+			wantErrPart: "ucp/transport/mcp/protocol.go",
 		},
 		{
 			name:        "security policy ap2 row drift",

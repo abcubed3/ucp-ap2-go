@@ -1,6 +1,6 @@
 const moduleOptions = {
   ap2: {
-    command: "go get ap2.abcubed3.dev@v0.6.0",
+    command: "go get ap2.abcubed3.dev@v0.7.0",
     description: "Pure-Go AP2 v0.2 mandates, verification, signed receipts, and A2A envelopes.",
     detail: "Standard library only · AP2 v0.2",
     packageURL: "https://pkg.go.dev/ap2.abcubed3.dev",
@@ -8,7 +8,7 @@ const moduleOptions = {
     sourceLabel: "AP2 source",
   },
   otel: {
-    command: "go get ap2.abcubed3.dev/otel@v0.6.0",
+    command: "go get ap2.abcubed3.dev/otel@v0.7.0",
     description: "Optional OpenTelemetry API adapter for AP2 verification spans, role operations, and metrics.",
     detail: "Lockstep with AP2 · API packages only",
     packageURL: "https://pkg.go.dev/ap2.abcubed3.dev/otel",
