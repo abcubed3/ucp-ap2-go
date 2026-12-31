@@ -22,19 +22,19 @@ Requires **Go 1.27+**. Install only the module(s) you need:
 
 ```sh
 # Standalone AP2 v0.2 mandates, verification, receipts, and A2A envelopes (stdlib-only)
-go get ap2.abcubed3.dev@v0.7.0
+go get ap2.abcubed3.dev@v0.8.0
 
 # Optional AP2 OpenTelemetry API adapter (zero ucp / mcp / otel/sdk dependency)
-go get ap2.abcubed3.dev/otel@v0.7.0
+go get ap2.abcubed3.dev/otel@v0.8.0
 
 # Full UCP 2026-08-25 client, merchant server, REST/MCP/SSE reverse proxy, and AP2 bridge
-go get ucp.abcubed3.dev@v0.7.0
+go get ucp.abcubed3.dev@v0.8.0
 
 # Optional UCP OpenTelemetry API adapter (lockstep version with ucp; zero otel/sdk dependency)
-go get ucp.abcubed3.dev/otel@v0.7.0
+go get ucp.abcubed3.dev/otel@v0.8.0
 
 # Optional ConnectRPC, gRPC, and gRPC-Web bindings (A2A v1.0 gRPC, UCP RPC, split microservice backends)
-go get ucp.abcubed3.dev/connect@v0.7.0
+go get ucp.abcubed3.dev/connect@v0.8.0
 
 # Optional Google UCP merchant integration CLI (keygen, init, serve, validate, webhook, feed, mtls)
 go install ucp.abcubed3.dev/cmd/ucp@latest

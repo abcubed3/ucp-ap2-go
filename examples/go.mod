@@ -3,16 +3,16 @@ module github.com/abcubed3/ucp-ap2-go/examples
 go 1.27
 
 require (
-	ap2.abcubed3.dev v0.7.0
-	ap2.abcubed3.dev/otel v0.7.0
+	ap2.abcubed3.dev v0.8.0
+	ap2.abcubed3.dev/otel v0.8.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/stdout/stdouttrace v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
 	go.opentelemetry.io/otel/sdk/metric v1.48.0
 	google.golang.org/protobuf v1.36.12
-	ucp.abcubed3.dev v0.7.0
-	ucp.abcubed3.dev/connect v0.7.0
-	ucp.abcubed3.dev/otel v0.7.0
+	ucp.abcubed3.dev v0.8.0
+	ucp.abcubed3.dev/connect v0.8.0
+	ucp.abcubed3.dev/otel v0.8.0
 )
 
 require (

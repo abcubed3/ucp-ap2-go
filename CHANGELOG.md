@@ -4,6 +4,43 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across its published Go submodules (`ap2/v0.x.y`, `ucp/v0.x.y`, `otel/ap2/v0.x.y`, `otel/ucp/v0.x.y`, `connect/v0.x.y`).
 
+## [0.8.0] - 2026-12-31
+
+### Added
+
+- feat(ap2): add ReclaimableTokenStore/ReclaimableMandateStore SPI and opt-in background sweepers (#112) (25e1224)
+- feat(ucp): add read-only profile fetch and bounded JWK parse cache (#110) (98bad02)
+- feat(a2a): add typed AgentCardCache and adapter-scoped fetchers (#106) (0131b8a)
+- feat(a2a): add fallible constructors and task-store persistence policy (#113) (1d07a41)
+- feat(ucp): add structured MCP JSON-RPC error data and fail-closed proxy session minting (#103) (5397903)
+- feat(sites,samples): surface WASM status in host frame with boot guards (#101) (76609b9)
+
+### Changed
+
+- perf(ap2bridge): deduplicate session lookups and parallelize independent completion RPCs (#108) (52901ee)
+- perf(ucp): make EnvelopeEngine the single session writer with digest handoff (#116) (485df8d)
+- perf(ap2bridge): use single-pass typed SKU decoding for raw line items (#111) (d6aaae8)
+- perf(ap2): introduce staged PaymentVerificationSession pipeline (#109) (8edf6a8)
+- ci: parallelize verification, cache tools, and eliminate redundant workflow jobs (a75c156)
+- ci(release): use GitHub App token and event-driven PR waves (#99) (75b96f4)
+- perf(ap2bridge): thread a single TopLevelEnvelope across AP2 proxy response handling and signing (#98) (8109728)
+- ci: pin remaining actions and add workflow SHA pinning check (#97) (66e4942)
+- perf(ap2bridge): share zero-copy parsed envelope across completion verification (#95) (9abc429)
+- perf(ap2): split cryptographic verification into parallel stages (#96) (a3b3640)
+- perf(embedded): skip unused HostRouter lock check and parallelize completion verification (#93) (0df9be2)
+- ci: cancel superseded in-flight CI runs per ref (9ba886a)
+
+### Fixed
+
+- fix(ucp): propagate normalized merchant ID through CallContext (#118) (86316fd)
+- fix(ap2,ucp): enforce AllowLegacyAP2PaymentMandate and mark declines as failure (#117) (016ceac)
+- fix(mcp): stream all 2xx SSE responses and disarm header timeouts (#107) (9cddfe6)
+- fix(mcp): detach leader context in Client.doInitialize (#105) (65ba840)
+- fix(ap2,ucp): classify token, chain, and mandate verification errors accurately (#115) (1fc512f)
+- fix(tools,ucp): sync MCP SDKImplementationVersion and AP2 site script (#114) (f40dd56)
+- fix(webhooks): classify signing/discovery errors and fail closed on dedup writes (#102) (ff9d69e)
+- fix(ucp/agent): harden autonomous checkout error paths and key resolution (#100) (63412b3)
+
 ## [0.7.0] - 2026-12-30
 
 ### Added

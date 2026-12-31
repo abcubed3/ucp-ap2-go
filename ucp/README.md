@@ -9,11 +9,11 @@ Pure-Go SDK for the **Universal Commerce Protocol (UCP `2026-08-25`)**, includin
 Requires **Go 1.27+**:
 
 ```sh
-go get ucp.abcubed3.dev@v0.7.0
+go get ucp.abcubed3.dev@v0.8.0
 ```
 
 Direct dependencies of `ucp.abcubed3.dev`:
-* `ap2.abcubed3.dev v0.7.0` (stdlib-only)
+* `ap2.abcubed3.dev v0.8.0` (stdlib-only)
 * `github.com/modelcontextprotocol/go-sdk v1.9.1`
 
 ## Draft Verticals (`-tags ucpdraft`) & Stability Policy
