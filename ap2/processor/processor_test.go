@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"ap2.abcubed3.dev/agent"
+	"ap2.abcubed3.dev/jcs"
 	"ap2.abcubed3.dev/mandate"
 	"ap2.abcubed3.dev/processor"
 	"ap2.abcubed3.dev/provider"
@@ -437,5 +438,93 @@ func TestProcessor_OpaqueTokenNonSHA256SDAlgRecomputesDigestOnly(t *testing.T) {
 	}
 	if merchKeyCalls.Load() != 1 {
 		t.Fatalf("expected MerchantKeyProvider to be called once, got %d", merchKeyCalls.Load())
+	}
+}
+
+func TestProcessor_InlineChainNonSHA256AndCheckoutPayloadSinglePass(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	mppPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	userJWK, _ := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+
+	checkoutPayload := []byte(`{"totals":[{"amount":4200,"type":"total"}],"currency":"USD","merchant":{"id":"merch_384","name":"SHA384 Store","website":"https://sha384.example"},"id":"chk_inline_384"}`)
+	canonPayload, err := jcs.Canonicalize(checkoutPayload)
+	if err != nil {
+		t.Fatalf("jcs.Canonicalize: %v", err)
+	}
+	chkHash384, err := vdc.DigestTokenWithAlg(vdc.HashAlgSHA384, string(canonPayload))
+	if err != nil {
+		t.Fatalf("DigestTokenWithAlg(sha-384): %v", err)
+	}
+
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash384).
+		Payee(mandate.Merchant{ID: "merch_384", Name: "SHA384 Store", Website: "https://sha384.example"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 4200}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_384", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build: %v", err)
+	}
+	payChain384, err := vdc.IssueDirectPaymentMandate(userPriv, pm, vdc.MandateIssueOptions{
+		CNF:                 userJWK,
+		SDAlg:               vdc.HashAlgSHA384,
+		SelectivelyDisclose: []string{"payment_amount"},
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "https://mpp.example",
+			Nonce:        "n_inline_384",
+			IssuedAt:     now.Unix(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("IssueDirectPaymentMandate(sha-384): %v", err)
+	}
+
+	mpp, err := processor.New(processor.Config{
+		Issuer: "https://mpp.example",
+		Signer: mppPriv,
+		KeyID:  "mpp-1",
+		Clock:  fixedClock,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("processor.New: %v", err)
+	}
+
+	res, err := mpp.VerifyAndSettlePayment(t.Context(), processor.SettleRequest{
+		PaymentMandateChain:  payChain384,
+		ExpectedCheckoutHash: chkHash384,
+		CheckoutPayload:      checkoutPayload,
+		Authorizer: func(_ context.Context, in processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			if in.TransactionID != chkHash384 {
+				t.Fatalf("unexpected transaction_id: got %q, want %q", in.TransactionID, chkHash384)
+			}
+			return processor.AuthorizeDecision{
+				Approved:              true,
+				PaymentID:             "pay_inline_384",
+				PSPConfirmationID:     "psp_inline_384",
+				NetworkConfirmationID: "net_inline_384",
+			}, nil
+		},
+	})
+	if err != nil || !res.Approved {
+		t.Fatalf("VerifyAndSettlePayment(inline sha-384): approved=%v err=%v", res != nil && res.Approved, err)
+	}
+	parsedRec, err := receipt.VerifyPaymentReceipt(&mppPriv.PublicKey, res.PaymentReceipt, res.ClosedReference)
+	if err != nil {
+		t.Fatalf("VerifyPaymentReceipt: %v", err)
+	}
+	if parsedRec.PaymentID != "pay_inline_384" || parsedRec.Reference != res.VerifiedPayment.ClosedPaymentReference {
+		t.Fatalf("unexpected receipt: %+v", parsedRec)
 	}
 }

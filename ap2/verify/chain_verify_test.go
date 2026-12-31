@@ -1,16 +1,21 @@
 package verify_test
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"ap2.abcubed3.dev/jcs"
 	"ap2.abcubed3.dev/mandate"
+	"ap2.abcubed3.dev/telemetry"
 	"ap2.abcubed3.dev/vdc"
 	"ap2.abcubed3.dev/verify"
 )
@@ -543,5 +548,409 @@ func TestVerifyPairedV2_CheckoutErrorTakesPriorityOverPaymentError(t *testing.T)
 		PaymentMandateChain:  "not-a-valid-token",
 	}, opts); !errors.Is(err, verify.ErrSignatureInvalid) {
 		t.Fatalf("VerifyAutonomousV2Context: expected checkout ErrSignatureInvalid priority, got %v", err)
+	}
+}
+
+type recordingVerifyObserver struct {
+	mu     sync.Mutex
+	events []telemetry.VerifyEvent
+}
+
+func (o *recordingVerifyObserver) OnVerify(_ context.Context, ev telemetry.VerifyEvent) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.events = append(o.events, ev)
+}
+
+func (o *recordingVerifyObserver) snapshot() []telemetry.VerifyEvent {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([]telemetry.VerifyEvent, len(o.events))
+	copy(out, o.events)
+	return out
+}
+
+func TestPaymentVerificationSessionStagedLifecycleAndSecurity(t *testing.T) {
+	t.Parallel()
+
+	// 1. Verify PaymentVerificationSession does not expose ClosedMandate or OpenMandates
+	// fields or methods prior to Finalize succeeding.
+	sessType := reflect.TypeFor[verify.PaymentVerificationSession]()
+	for i := range sessType.NumField() {
+		f := sessType.Field(i)
+		if f.IsExported() {
+			t.Fatalf("PaymentVerificationSession must not export field %q", f.Name)
+		}
+	}
+	sessPtrType := reflect.TypeFor[*verify.PaymentVerificationSession]()
+	for _, forbidden := range []string{"ClosedMandate", "OpenMandates", "VerifiedChain"} {
+		if _, ok := sessPtrType.MethodByName(forbidden); ok {
+			t.Fatalf("PaymentVerificationSession must not expose method %q before Finalize", forbidden)
+		}
+	}
+
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	agentPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(agent): %v", err)
+	}
+	agentJWK, err := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+	if err != nil {
+		t.Fatalf("JWKFromPublicKey: %v", err)
+	}
+
+	// Build an autonomous chain with pre-set payee, budget, amount_range, recurrence, and custom constraint.
+	const customConstraintType = "payment.custom_stage_check"
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		Payee(mandate.Merchant{ID: "merch_locked", Name: "Locked Store"}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "open_chk_stage"}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 2000}).
+		AddConstraint(mandate.PaymentBudgetConstraint{Currency: "USD", Max: 2500}).
+		AddConstraint(mandate.PaymentAgentRecurrenceConstraint{Frequency: mandate.FrequencyDaily}).
+		AddConstraint(mandate.RawConstraint{Type: customConstraintType, Raw: []byte(`{"type":"payment.custom_stage_check"}`)}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(24 * time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPayment Build: %v", err)
+	}
+	opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID("txn_stage_1").
+		Payee(mandate.Merchant{ID: "merch_locked", Name: "Locked Store"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 1500}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_1", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build: %v", err)
+	}
+	chainTok, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://cp.example",
+		Nonce:    "n_stage",
+		IssuedAt: now.Unix(),
+	}, pm)
+	if err != nil {
+		t.Fatalf("DelegateMandate: %v", err)
+	}
+
+	baseOpts := verify.ChainVerifyOptions{
+		RootKey:                      &userPriv.PublicKey,
+		Clock:                        fixedClock,
+		AllowMissingExpectedAudNonce: true,
+	}
+
+	// Stage 1 succeeds without evaluating unknown custom constraint yet.
+	sess, err := verify.ParseAndVerifyPaymentChain(t.Context(), chainTok, baseOpts)
+	if err != nil {
+		t.Fatalf("ParseAndVerifyPaymentChain: %v", err)
+	}
+	if sess.SDAlg() != vdc.HashAlgSHA256 || sess.OpenPaymentSDHash() == "" || sess.ClosedPaymentReference() == "" {
+		t.Fatalf("unexpected session metadata: sdAlg=%q openHash=%q closedRef=%q", sess.SDAlg(), sess.OpenPaymentSDHash(), sess.ClosedPaymentReference())
+	}
+	if sess.BudgetKey() != sess.OpenPaymentSDHash() {
+		t.Fatalf("BudgetKey = %q, want OpenPaymentSDHash %q", sess.BudgetKey(), sess.OpenPaymentSDHash())
+	}
+
+	// Finalize with default registry fails closed on unknown custom constraint and returns nil VerifiedPaymentChain.
+	if got, err := sess.Finalize(verify.PaymentFinalizeOptions{
+		ExpectedTransactionID:    "txn_stage_1",
+		ExpectedOpenCheckoutHash: "open_chk_stage",
+	}); !errors.Is(err, verify.ErrUnresolvedConstraint) || got != nil {
+		t.Fatalf("Finalize with unknown constraint: got (%v, %v), want (nil, ErrUnresolvedConstraint)", got, err)
+	}
+
+	// Finalize with custom registry enforces ExpectedTransactionID, budget usage, and custom constraint.
+	reg := verify.DefaultConstraintRegistry()
+	customCalls := 0
+	reg.RegisterPaymentEvaluator(customConstraintType, func(_ mandate.Constraint, _ *mandate.PaymentMandate, _ string, _ *verify.MandateUsageContext) error {
+		customCalls++
+		return nil
+	})
+
+	sess2, err := verify.ParseAndVerifyPaymentChain(t.Context(), chainTok, baseOpts)
+	if err != nil {
+		t.Fatalf("ParseAndVerifyPaymentChain 2: %v", err)
+	}
+	if got, err := sess2.Finalize(verify.PaymentFinalizeOptions{
+		ExpectedTransactionID:    "wrong_txn",
+		ExpectedOpenCheckoutHash: "open_chk_stage",
+		Registry:                 reg,
+	}); !errors.Is(err, verify.ErrPaymentBindingMismatch) || got != nil {
+		t.Fatalf("Finalize wrong transaction_id: got (%v, %v), want (nil, ErrPaymentBindingMismatch)", got, err)
+	}
+
+	// Exceeded past spend fails closed with nil VerifiedPaymentChain.
+	sess3, err := verify.ParseAndVerifyPaymentChain(t.Context(), chainTok, baseOpts)
+	if err != nil {
+		t.Fatalf("ParseAndVerifyPaymentChain 3: %v", err)
+	}
+	if got, err := sess3.Finalize(verify.PaymentFinalizeOptions{
+		ExpectedTransactionID:    "txn_stage_1",
+		ExpectedOpenCheckoutHash: "open_chk_stage",
+		Registry:                 reg,
+		Usage: &verify.MandateUsageContext{
+			PastSpend: 2000, // 2000 + 1500 > 2500 budget
+			Now:       now,
+		},
+	}); !errors.Is(err, verify.ErrUnresolvedConstraint) || got != nil {
+		t.Fatalf("Finalize exceeded budget: got (%v, %v), want (nil, ErrUnresolvedConstraint)", got, err)
+	}
+
+	// Valid Finalize succeeds and returns VerifiedPaymentChain.
+	customCalls = 0
+	sess4, err := verify.ParseAndVerifyPaymentChain(t.Context(), chainTok, baseOpts)
+	if err != nil {
+		t.Fatalf("ParseAndVerifyPaymentChain 4: %v", err)
+	}
+	verified, err := sess4.Finalize(verify.PaymentFinalizeOptions{
+		ExpectedTransactionID:    "txn_stage_1",
+		ExpectedOpenCheckoutHash: "open_chk_stage",
+		Registry:                 reg,
+		Usage: &verify.MandateUsageContext{
+			PastSpend: 500, // 500 + 1500 <= 2500
+			Now:       now,
+		},
+	})
+	if err != nil || verified == nil || verified.ClosedMandate == nil {
+		t.Fatalf("Finalize valid: got (%v, %v)", verified, err)
+	}
+	if customCalls != 1 {
+		t.Fatalf("expected custom constraint evaluator called once, got %d", customCalls)
+	}
+
+	// Aborted session refuses Finalize.
+	sess5, err := verify.ParseAndVerifyPaymentChain(t.Context(), chainTok, baseOpts)
+	if err != nil {
+		t.Fatalf("ParseAndVerifyPaymentChain 5: %v", err)
+	}
+	sess5.Abort(errors.New("aborted"))
+	if got, err := sess5.Finalize(verify.PaymentFinalizeOptions{Registry: reg}); !errors.Is(err, verify.ErrInvalidMandate) || got != nil {
+		t.Fatalf("Finalize after Abort: got (%v, %v), want (nil, ErrInvalidMandate)", got, err)
+	}
+
+	// Pre-set claim mutation (payee mismatch) fails in Finalize.
+	pmMutated, err := mandate.NewPaymentMandateBuilder().
+		TransactionID("txn_stage_bad_payee").
+		Payee(mandate.Merchant{ID: "merch_evil", Name: "Evil Store"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 1500}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_1", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate mutated Build: %v", err)
+	}
+	chainMutated, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://cp.example",
+		Nonce:    "n_mut",
+		IssuedAt: now.Unix(),
+	}, pmMutated)
+	if err != nil {
+		t.Fatalf("DelegateMandate mutated: %v", err)
+	}
+	sessMut, err := verify.ParseAndVerifyPaymentChain(t.Context(), chainMutated, baseOpts)
+	if err != nil {
+		t.Fatalf("ParseAndVerifyPaymentChain mutated: %v", err)
+	}
+	if got, err := sessMut.Finalize(verify.PaymentFinalizeOptions{
+		ExpectedTransactionID:    "txn_stage_bad_payee",
+		ExpectedOpenCheckoutHash: "open_chk_stage",
+		Registry:                 reg,
+	}); !errors.Is(err, verify.ErrPresetClaimMismatch) || got != nil {
+		t.Fatalf("Finalize mutated preset claim: got (%v, %v), want (nil, ErrPresetClaimMismatch)", got, err)
+	}
+
+	// Recurrence co-presence invariant (recurrence without budget) fails in Finalize.
+	opBadRec, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "open_chk_bad_rec"}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 2000}).
+		AddConstraint(mandate.PaymentAgentRecurrenceConstraint{Frequency: mandate.FrequencyDaily}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(24 * time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPayment bad recurrence Build: %v", err)
+	}
+	opBadRecTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, opBadRec, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2 bad rec: %v", err)
+	}
+	chainBadRec, err := vdc.DelegateMandate(opBadRecTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://cp.example",
+		Nonce:    "n_bad_rec",
+		IssuedAt: now.Unix(),
+	}, pm)
+	if err != nil {
+		t.Fatalf("DelegateMandate bad rec: %v", err)
+	}
+	sessBadRec, err := verify.ParseAndVerifyPaymentChain(t.Context(), chainBadRec, baseOpts)
+	if err != nil {
+		t.Fatalf("ParseAndVerifyPaymentChain bad rec: %v", err)
+	}
+	if got, err := sessBadRec.Finalize(verify.PaymentFinalizeOptions{}); !errors.Is(err, verify.ErrUnresolvedConstraint) || got != nil {
+		t.Fatalf("Finalize recurrence co-presence violation: got (%v, %v), want (nil, ErrUnresolvedConstraint)", got, err)
+	}
+}
+
+func TestPaymentVerificationSessionTelemetrySingleEvent(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	cur := t0
+	clk := func() time.Time { return cur }
+
+	userPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	agentJWK, _ := vdc.JWKFromPublicKey(&agentPriv.PublicKey)
+
+	op, err := mandate.NewOpenPaymentMandateV2Builder().
+		CNF(map[string]any{"jwk": agentJWK}).
+		AddConstraint(mandate.PaymentReferenceConstraint{ConditionalTransactionID: "open_chk_tel"}).
+		AddConstraint(mandate.PaymentAmountRangeConstraint{Currency: "USD", Max: 2000}).
+		IssuedAt(t0.Unix()).
+		ExpiresAt(t0.Add(24 * time.Hour).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("OpenPayment Build: %v", err)
+	}
+	opTok, err := vdc.IssueOpenPaymentMandateV2(userPriv, op, vdc.MandateIssueOptions{})
+	if err != nil {
+		t.Fatalf("IssueOpenPaymentMandateV2: %v", err)
+	}
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID("txn_tel").
+		Payee(mandate.Merchant{ID: "merch_1", Name: "Store"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 1000}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_1", Type: "card"}).
+		IssuedAt(t0.Unix()).
+		ExpiresAt(t0.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build: %v", err)
+	}
+	chainTok, err := vdc.DelegateMandate(opTok, agentPriv, vdc.DelegateHopOptions{
+		Audience: "https://cp.example",
+		Nonce:    "n_tel",
+		IssuedAt: t0.Unix(),
+	}, pm)
+	if err != nil {
+		t.Fatalf("DelegateMandate: %v", err)
+	}
+
+	// 1. Staged success: single event spanning both stages.
+	obs := &recordingVerifyObserver{}
+	sess, err := verify.ParseAndVerifyPaymentChain(t.Context(), chainTok, verify.ChainVerifyOptions{
+		RootKey:                      &userPriv.PublicKey,
+		Clock:                        clk,
+		AllowMissingExpectedAudNonce: true,
+		Observer:                     obs,
+	})
+	if err != nil {
+		t.Fatalf("ParseAndVerifyPaymentChain: %v", err)
+	}
+	if len(obs.snapshot()) != 0 {
+		t.Fatalf("expected 0 events before Finalize, got %d", len(obs.snapshot()))
+	}
+	cur = t0.Add(15 * time.Millisecond)
+	if _, err := sess.Finalize(verify.PaymentFinalizeOptions{
+		ExpectedTransactionID:    "txn_tel",
+		ExpectedOpenCheckoutHash: "open_chk_tel",
+	}); err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	evs := obs.snapshot()
+	if len(evs) != 1 || evs[0].Outcome != telemetry.OutcomeSuccess || evs[0].Duration != 15*time.Millisecond || evs[0].VCT != mandate.VCTOpenPaymentMandate {
+		t.Fatalf("unexpected staged success telemetry event: %+v", evs)
+	}
+
+	// 2. Staged failure on Finalize: single failure event with accurate duration and ErrCode.
+	cur = t0
+	obsFail := &recordingVerifyObserver{}
+	sessFail, err := verify.ParseAndVerifyPaymentChain(t.Context(), chainTok, verify.ChainVerifyOptions{
+		RootKey:                      &userPriv.PublicKey,
+		Clock:                        clk,
+		AllowMissingExpectedAudNonce: true,
+		Observer:                     obsFail,
+	})
+	if err != nil {
+		t.Fatalf("ParseAndVerifyPaymentChain(fail): %v", err)
+	}
+	cur = t0.Add(7 * time.Millisecond)
+	if _, err := sessFail.Finalize(verify.PaymentFinalizeOptions{ExpectedTransactionID: "wrong"}); !errors.Is(err, verify.ErrPaymentBindingMismatch) {
+		t.Fatalf("Finalize(fail): got %v, want ErrPaymentBindingMismatch", err)
+	}
+	evsFail := obsFail.snapshot()
+	if len(evsFail) != 1 || evsFail[0].Outcome != telemetry.OutcomeFailure || evsFail[0].Duration != 7*time.Millisecond || evsFail[0].ErrCode != verify.ErrorCode(verify.ErrPaymentBindingMismatch) {
+		t.Fatalf("unexpected staged failure telemetry event: %+v", evsFail)
+	}
+
+	// 3. Staged Abort: single failure event, idempotent on second Abort.
+	cur = t0
+	obsAbort := &recordingVerifyObserver{}
+	sessAbort, err := verify.ParseAndVerifyPaymentChain(t.Context(), chainTok, verify.ChainVerifyOptions{
+		RootKey:                      &userPriv.PublicKey,
+		Clock:                        clk,
+		AllowMissingExpectedAudNonce: true,
+		Observer:                     obsAbort,
+	})
+	if err != nil {
+		t.Fatalf("ParseAndVerifyPaymentChain(abort): %v", err)
+	}
+	cur = t0.Add(5 * time.Millisecond)
+	sessAbort.Abort(verify.ErrCheckoutDigestMismatch)
+	sessAbort.Abort(verify.ErrCheckoutDigestMismatch)
+	evsAbort := obsAbort.snapshot()
+	if len(evsAbort) != 1 || evsAbort[0].Outcome != telemetry.OutcomeFailure || evsAbort[0].Duration != 5*time.Millisecond {
+		t.Fatalf("unexpected staged abort telemetry event: %+v", evsAbort)
+	}
+
+	// 4. VerifyPaymentMandateChain wrapper emits exactly 1 event.
+	cur = t0
+	obsWrap := &recordingVerifyObserver{}
+	if _, err := verify.VerifyPaymentMandateChain(t.Context(), chainTok, verify.ChainVerifyOptions{
+		RootKey:                      &userPriv.PublicKey,
+		Clock:                        clk,
+		AllowMissingExpectedAudNonce: true,
+		ExpectedTransactionID:        "txn_tel",
+		ExpectedOpenCheckoutHash:     "open_chk_tel",
+		Observer:                     obsWrap,
+	}); err != nil {
+		t.Fatalf("VerifyPaymentMandateChain: %v", err)
+	}
+	if len(obsWrap.snapshot()) != 1 {
+		t.Fatalf("expected 1 event from VerifyPaymentMandateChain, got %d", len(obsWrap.snapshot()))
+	}
+}
+
+func TestExtractCheckoutContextFromCanonical(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte(`{"totals":[{"amount":2500,"type":"total"}],"currency":"USD","id":"chk_1","merchant":{"name":"Store","id":"m1"}}`)
+	canon, err := jcs.Canonicalize(raw)
+	if err != nil {
+		t.Fatalf("jcs.Canonicalize: %v", err)
+	}
+	ctx, err := verify.ExtractCheckoutContextFromCanonical(canon)
+	if err != nil {
+		t.Fatalf("ExtractCheckoutContextFromCanonical: %v", err)
+	}
+	if !ctx.HasTotal || ctx.TotalAmount != 2500 || ctx.Currency != "USD" || ctx.ID != "chk_1" {
+		t.Fatalf("unexpected CheckoutContext: %+v", ctx)
+	}
+	if _, err := verify.ExtractCheckoutContextFromCanonical(nil); !errors.Is(err, verify.ErrCheckoutDigestMismatch) {
+		t.Fatalf("expected ErrCheckoutDigestMismatch on empty canonical payload, got %v", err)
 	}
 }

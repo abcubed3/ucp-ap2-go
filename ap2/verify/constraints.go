@@ -217,10 +217,20 @@ func ExtractCheckoutContext(checkoutPayload []byte) (*CheckoutContext, error) {
 	if len(bytes.TrimSpace(checkoutPayload)) == 0 {
 		return nil, fmt.Errorf("%w: empty checkout payload", ErrCheckoutDigestMismatch)
 	}
-	if _, err := jcs.Canonicalize(checkoutPayload); err != nil {
+	if err := jcs.Validate(checkoutPayload); err != nil {
 		return nil, fmt.Errorf("%w: checkout payload JSON: %w", ErrCheckoutDigestMismatch, err)
 	}
 	return extractCheckoutContextTrusted(checkoutPayload)
+}
+
+// ExtractCheckoutContextFromCanonical parses an already RFC 8785 canonicalized
+// (or [jcs.Validate]-checked) AP2 / UCP checkout JSON payload into a normalized
+// [CheckoutContext] without repeating JCS validation.
+func ExtractCheckoutContextFromCanonical(canonicalPayload []byte) (*CheckoutContext, error) {
+	if len(bytes.TrimSpace(canonicalPayload)) == 0 {
+		return nil, fmt.Errorf("%w: empty checkout payload", ErrCheckoutDigestMismatch)
+	}
+	return extractCheckoutContextTrusted(canonicalPayload)
 }
 
 func extractCheckoutContextTrusted(checkoutPayload []byte) (*CheckoutContext, error) {

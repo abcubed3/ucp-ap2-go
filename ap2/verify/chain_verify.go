@@ -241,13 +241,44 @@ func VerifyCheckoutMandateChain(ctx context.Context, chainToken string, opts Cha
 	}, nil
 }
 
-// VerifyPaymentMandateChain cryptographically verifies a 1-hop Direct or
-// multi-hop Autonomous `dSD-JWT` Payment Mandate chain, enforces `vct` versions,
-// `transaction_id`, pre-set claim immutability, and evaluates every intermediate
-// OpenPaymentMandate's constraints monotonically against the terminal PaymentMandate.
-//
-//nolint:revive // Function name matches AP2 v0.2 verification API conventions.
-func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts ChainVerifyOptions) (res *VerifiedPaymentChain, err error) {
+// PaymentFinalizeOptions configures the constraint and binding evaluation stage
+// of a [PaymentVerificationSession]. Zero-valued fields inherit from the
+// [ChainVerifyOptions] supplied to [ParseAndVerifyPaymentChain].
+type PaymentFinalizeOptions struct {
+	ExpectedTransactionID    string
+	ExpectedOpenCheckoutHash string
+	Usage                    *MandateUsageContext
+	Registry                 *ConstraintRegistry
+	Location                 *time.Location
+	ClockSkew                time.Duration
+	InstrumentRegistry       *mandate.InstrumentBinderRegistry
+}
+
+// PaymentVerificationSession holds the cryptographically verified artifacts of
+// a Payment Mandate chain prior to constraint and cross-mandate binding
+// evaluation. It intentionally does not expose ClosedMandate or OpenMandates
+// until [PaymentVerificationSession.Finalize] succeeds.
+type PaymentVerificationSession struct {
+	chainToken       string
+	verified         *VerifiedPaymentChain
+	finalizeDefaults PaymentFinalizeOptions
+
+	clk       func() time.Time
+	startedAt time.Time
+	endSpan   func(telemetry.VerifyEvent)
+	ev        telemetry.VerifyEvent
+	finished  bool
+	aborted   bool
+}
+
+// ParseAndVerifyPaymentChain executes stage 1 of Payment Mandate chain
+// verification: cryptographic chain verification, mandate decoding, `_sd_alg`
+// extraction, `OpenPaymentSDHash` computation, and `ClosedPaymentReference`
+// computation. Callers must invoke [PaymentVerificationSession.Finalize] to
+// evaluate constraints and obtain a [*VerifiedPaymentChain], or
+// [PaymentVerificationSession.Abort] if verification is abandoned before
+// finalization.
+func ParseAndVerifyPaymentChain(ctx context.Context, chainToken string, opts ChainVerifyOptions) (session *PaymentVerificationSession, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -261,10 +292,10 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 		VCT:  mandate.VCTPaymentMandate,
 	}
 	spanCtx, endSpan := telemetry.StartVerify(ctx, opts.Observer, telemetry.ModeAutonomous)
-	defer finishVerifyEvent(endSpan, &ev, clk, now, &err)
 
 	payRes, err := verifyPaymentChainCrypto(spanCtx, chainToken, opts, now)
 	if err != nil {
+		finishVerifyEvent(endSpan, &ev, clk, now, &err)
 		return nil, err
 	}
 	ev.ChainDepth = payRes.ChainDepth
@@ -275,18 +306,185 @@ func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts Chai
 	}
 	ev.SDAlg = payRes.SDAlg
 
-	if err := evaluatePaymentChainBindings(payRes, chainToken, opts, now); err != nil {
+	return &PaymentVerificationSession{
+		chainToken: chainToken,
+		verified:   payRes,
+		finalizeDefaults: PaymentFinalizeOptions{
+			ExpectedTransactionID:    opts.ExpectedTransactionID,
+			ExpectedOpenCheckoutHash: opts.ExpectedOpenCheckoutHash,
+			Usage:                    opts.Usage,
+			Registry:                 opts.Registry,
+			Location:                 opts.Location,
+			ClockSkew:                opts.ClockSkew,
+			InstrumentRegistry:       opts.InstrumentRegistry,
+		},
+		clk:       clk,
+		startedAt: now,
+		endSpan:   endSpan,
+		ev:        ev,
+	}, nil
+}
+
+// SDAlg returns the leaf hop's verified `_sd_alg` hash algorithm identifier.
+func (s *PaymentVerificationSession) SDAlg() string {
+	if s == nil || s.verified == nil {
+		return ""
+	}
+	return s.verified.SDAlg
+}
+
+// OpenPaymentSDHash returns the root OpenPaymentMandate's immutable issuer JWT
+// digest, or "" for Direct-mode payment mandates.
+func (s *PaymentVerificationSession) OpenPaymentSDHash() string {
+	if s == nil || s.verified == nil {
+		return ""
+	}
+	return s.verified.OpenPaymentSDHash
+}
+
+// ClosedPaymentReference returns the canonical leaf PaymentMandate digest used
+// for receipt binding and replay protection.
+func (s *PaymentVerificationSession) ClosedPaymentReference() string {
+	if s == nil || s.verified == nil {
+		return ""
+	}
+	return s.verified.ClosedPaymentReference
+}
+
+// BudgetKey returns the ledger budget key for the chain: OpenPaymentSDHash for
+// Autonomous chains, or ClosedPaymentReference for Direct chains.
+func (s *PaymentVerificationSession) BudgetKey() string {
+	if s == nil || s.verified == nil {
+		return ""
+	}
+	if s.verified.OpenPaymentSDHash != "" {
+		return s.verified.OpenPaymentSDHash
+	}
+	return s.verified.ClosedPaymentReference
+}
+
+// ChainDepth returns the number of verified hops in the payment chain.
+func (s *PaymentVerificationSession) ChainDepth() int {
+	if s == nil || s.verified == nil {
+		return 0
+	}
+	return s.verified.ChainDepth
+}
+
+// HashMode returns the chain's verified hash mode.
+func (s *PaymentVerificationSession) HashMode() string {
+	if s == nil || s.verified == nil {
+		return ""
+	}
+	return s.verified.HashMode
+}
+
+// Mode returns telemetry.ModeDirect or telemetry.ModeAutonomous.
+func (s *PaymentVerificationSession) Mode() string {
+	if s == nil || s.verified == nil {
+		return ""
+	}
+	return s.verified.Mode
+}
+
+// Abort closes the session's telemetry span with a failure outcome if
+// [PaymentVerificationSession.Finalize] will not be called. Subsequent calls to
+// Abort are no-ops, and subsequent calls to Finalize fail closed.
+func (s *PaymentVerificationSession) Abort(err error) {
+	if s == nil {
+		return
+	}
+	s.aborted = true
+	if s.finished {
+		return
+	}
+	s.finished = true
+	if s.endSpan == nil {
+		return
+	}
+	if err == nil {
+		err = ErrInvalidMandate
+	}
+	finishVerifyEvent(s.endSpan, &s.ev, s.clk, s.startedAt, &err)
+}
+
+// Finalize executes stage 2 of Payment Mandate verification: ExpectedTransactionID
+// parity, pre-set claim immutability, recurrence co-presence invariants,
+// OpenPaymentMandate constraint evaluation against opts, and InstrumentRegistry
+// validation. It returns [*VerifiedPaymentChain] only when all checks pass.
+func (s *PaymentVerificationSession) Finalize(opts PaymentFinalizeOptions) (res *VerifiedPaymentChain, err error) {
+	if s == nil || s.verified == nil || s.verified.ClosedMandate == nil {
+		return nil, fmt.Errorf("%w: nil payment verification session", ErrInvalidMandate)
+	}
+	if s.aborted {
+		return nil, fmt.Errorf("%w: payment verification session aborted", ErrInvalidMandate)
+	}
+
+	evalOpts := ChainVerifyOptions{
+		ExpectedTransactionID:    s.finalizeDefaults.ExpectedTransactionID,
+		ExpectedOpenCheckoutHash: s.finalizeDefaults.ExpectedOpenCheckoutHash,
+		Usage:                    s.finalizeDefaults.Usage,
+		Registry:                 s.finalizeDefaults.Registry,
+		Location:                 s.finalizeDefaults.Location,
+		ClockSkew:                s.finalizeDefaults.ClockSkew,
+		InstrumentRegistry:       s.finalizeDefaults.InstrumentRegistry,
+	}
+	if opts.ExpectedTransactionID != "" {
+		evalOpts.ExpectedTransactionID = opts.ExpectedTransactionID
+	}
+	if opts.ExpectedOpenCheckoutHash != "" {
+		evalOpts.ExpectedOpenCheckoutHash = opts.ExpectedOpenCheckoutHash
+	}
+	if opts.Usage != nil {
+		evalOpts.Usage = opts.Usage
+	}
+	if opts.Registry != nil {
+		evalOpts.Registry = opts.Registry
+	}
+	if opts.Location != nil {
+		evalOpts.Location = opts.Location
+	}
+	if opts.ClockSkew > 0 {
+		evalOpts.ClockSkew = opts.ClockSkew
+	}
+	if opts.InstrumentRegistry != nil {
+		evalOpts.InstrumentRegistry = opts.InstrumentRegistry
+	}
+
+	if err = evaluatePaymentChainBindings(s.verified, s.chainToken, evalOpts, s.startedAt); err != nil {
+		if !s.finished && s.endSpan != nil {
+			s.finished = true
+			finishVerifyEvent(s.endSpan, &s.ev, s.clk, s.startedAt, &err)
+		}
 		return nil, err
 	}
 
-	if len(payRes.OpenMandates) > 0 {
-		ev.VCT = mandate.VCTOpenPaymentMandate
+	if len(s.verified.OpenMandates) > 0 {
+		s.ev.VCT = mandate.VCTOpenPaymentMandate
 	} else {
-		ev.VCT = mandate.VCTPaymentMandate
+		s.ev.VCT = mandate.VCTPaymentMandate
 	}
-	ev.Mode = payRes.Mode
+	s.ev.Mode = s.verified.Mode
+	if !s.finished && s.endSpan != nil {
+		s.finished = true
+		var nilErr error
+		finishVerifyEvent(s.endSpan, &s.ev, s.clk, s.startedAt, &nilErr)
+	}
+	return s.verified, nil
+}
 
-	return payRes, nil
+// VerifyPaymentMandateChain cryptographically verifies a 1-hop Direct or
+// multi-hop Autonomous `dSD-JWT` Payment Mandate chain, enforces `vct` versions,
+// `transaction_id`, pre-set claim immutability, and evaluates every intermediate
+// OpenPaymentMandate's constraints monotonically against the terminal PaymentMandate.
+//
+//nolint:revive // Function name matches AP2 v0.2 verification API conventions.
+func VerifyPaymentMandateChain(ctx context.Context, chainToken string, opts ChainVerifyOptions) (*VerifiedPaymentChain, error) {
+	session, err := ParseAndVerifyPaymentChain(ctx, chainToken, opts)
+	if err != nil {
+		return nil, err
+	}
+	return session.Finalize(PaymentFinalizeOptions{})
 }
 
 // VerifyPaymentChainCrypto executes the independent cryptographic stage of
