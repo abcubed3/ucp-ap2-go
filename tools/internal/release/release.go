@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ type Options struct {
 	Commit        bool
 	DryRun        bool
 	PRMode        bool
+	NoWaitPR      bool
 	PinOnly       bool
 	TagOnly       bool
 	Branch        string
@@ -58,6 +60,136 @@ type engine struct {
 	prPollMax  int
 	prPollWait time.Duration
 	httpClient *http.Client
+	runCmd     func(ctx context.Context, dir string, env []string, name string, args ...string) error
+	outputCmd  func(ctx context.Context, dir string, env []string, name string, args ...string) (string, error)
+	checkGH    func(ctx context.Context) error
+}
+
+// errPRWavePending signals that a wave pin PR was opened in --no-wait-pr mode
+// and the pipeline should exit cleanly until the PR merges and triggers --resume.
+var errPRWavePending = errors.New("wave pull request opened; awaiting merge")
+
+const wavePRMetaPrefix = "<!-- ucp-ap2-release-meta: "
+const wavePRMetaSuffix = " -->"
+
+var (
+	waveBranchRe = regexp.MustCompile(`^release/(v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-(wave[1-9][0-9]*)(?:-(ap2|ucp))?$`)
+	waveNameRe   = regexp.MustCompile(`^wave[1-9][0-9]*$`)
+)
+
+// WavePRMetadata holds structured release continuation metadata encoded in a
+// wave pull request body and/or branch name.
+type WavePRMetadata struct {
+	Target  string `json:"target"`
+	Version string `json:"version"`
+	Wave    string `json:"wave"`
+}
+
+// FormatWavePRBody appends a structured HTML metadata comment to a wave PR body
+// so merge-triggered workflows can resume the exact release target and version.
+func FormatWavePRBody(baseBody, target, ver, wave string) string {
+	meta := WavePRMetadata{
+		Target:  target,
+		Version: ver,
+		Wave:    wave,
+	}
+	encoded, err := json.Marshal(meta)
+	if err != nil {
+		return baseBody
+	}
+	return fmt.Sprintf("%s\n\n%s%s%s", strings.TrimSpace(baseBody), wavePRMetaPrefix, string(encoded), wavePRMetaSuffix)
+}
+
+// ParseWavePRMetadata extracts and validates release continuation metadata from
+// a merged wave pull request's structured body comment and/or head branch name.
+func ParseWavePRMetadata(branch, body string) (WavePRMetadata, error) {
+	var bodyMeta, branchMeta WavePRMetadata
+	var hasBody, hasBranch bool
+
+	if start := strings.Index(body, wavePRMetaPrefix); start >= 0 {
+		rest := body[start+len(wavePRMetaPrefix):]
+		end := strings.Index(rest, wavePRMetaSuffix)
+		if end < 0 {
+			return WavePRMetadata{}, errors.New("malformed release metadata comment in PR body: missing closing marker")
+		}
+		rawJSON := strings.TrimSpace(rest[:end])
+		if err := json.Unmarshal([]byte(rawJSON), &bodyMeta); err != nil {
+			return WavePRMetadata{}, fmt.Errorf("invalid release metadata JSON in PR body: %w", err)
+		}
+		if err := validateWavePRMetadata(bodyMeta); err != nil {
+			return WavePRMetadata{}, fmt.Errorf("invalid release metadata in PR body: %w", err)
+		}
+		hasBody = true
+	}
+
+	if trimmedBranch := strings.TrimSpace(branch); trimmedBranch != "" {
+		m := waveBranchRe.FindStringSubmatch(trimmedBranch)
+		if m != nil {
+			target := m[3]
+			if target == "" {
+				target = "all"
+			}
+			branchMeta = WavePRMetadata{
+				Target:  target,
+				Version: m[1],
+				Wave:    m[2],
+			}
+			if err := validateWavePRMetadata(branchMeta); err != nil {
+				return WavePRMetadata{}, fmt.Errorf("invalid release metadata in branch %q: %w", trimmedBranch, err)
+			}
+			hasBranch = true
+		} else if !hasBody {
+			return WavePRMetadata{}, fmt.Errorf("branch %q does not match release/<version>-wave<N>[-<target>] pattern", trimmedBranch)
+		}
+	}
+
+	switch {
+	case hasBody && hasBranch:
+		if bodyMeta != branchMeta {
+			return WavePRMetadata{}, fmt.Errorf("PR body metadata (%+v) does not match branch metadata (%+v)", bodyMeta, branchMeta)
+		}
+		return bodyMeta, nil
+	case hasBody:
+		return bodyMeta, nil
+	case hasBranch:
+		return branchMeta, nil
+	default:
+		return WavePRMetadata{}, errors.New("could not extract release metadata from PR branch or body")
+	}
+}
+
+func validateWavePRMetadata(meta WavePRMetadata) error {
+	if err := repoctx.ValidateTarget(meta.Target); err != nil {
+		return err
+	}
+	if !repoctx.IsValidSemver(meta.Version) {
+		return fmt.Errorf("invalid semver version %q", meta.Version)
+	}
+	if !waveNameRe.MatchString(meta.Wave) {
+		return fmt.Errorf("invalid wave %q (expected wave<N>)", meta.Wave)
+	}
+	return nil
+}
+
+func (e *engine) run(ctx context.Context, dir string, env []string, name string, args ...string) error {
+	if e.runCmd != nil {
+		return e.runCmd(ctx, dir, env, name, args...)
+	}
+	return repoctx.Run(ctx, dir, env, name, args...)
+}
+
+func (e *engine) output(ctx context.Context, dir string, env []string, name string, args ...string) (string, error) {
+	if e.outputCmd != nil {
+		return e.outputCmd(ctx, dir, env, name, args...)
+	}
+	return repoctx.Output(ctx, dir, env, name, args...)
+}
+
+func (e *engine) requireGH(ctx context.Context) error {
+	if e.checkGH != nil {
+		return e.checkGH(ctx)
+	}
+	return requireGH(ctx)
 }
 
 func newEngine(ctx context.Context, root string, opts Options, mode version.ResolveMode) (*engine, error) {
@@ -69,6 +201,9 @@ func newEngine(ctx context.Context, root string, opts Options, mode version.Reso
 	}
 	if opts.PinOnly && opts.TagOnly {
 		return nil, errors.New("--pin-only and --tag-only cannot be used together")
+	}
+	if opts.NoWaitPR && !opts.PRMode {
+		return nil, errors.New("--no-wait-pr requires --pr-mode")
 	}
 	vcs, err := repoctx.DetectVCS(root)
 	if err != nil {
@@ -293,7 +428,10 @@ func Wave2(ctx context.Context, root string, opts Options) error {
 	if err != nil {
 		return err
 	}
-	return e.wave2(ctx)
+	if err := e.wave2(ctx); err != nil && !errors.Is(err, errPRWavePending) {
+		return err
+	}
+	return nil
 }
 
 // Wave3 executes Wave 3 (otel/ucp + connect + umbrella root tag for all).
@@ -302,7 +440,10 @@ func Wave3(ctx context.Context, root string, opts Options) error {
 	if err != nil {
 		return err
 	}
-	return e.wave3(ctx)
+	if err := e.wave3(ctx); err != nil && !errors.Is(err, errPRWavePending) {
+		return err
+	}
+	return nil
 }
 
 // Smoke runs an external GOWORK=off go get smoke test against proxy.golang.org.
@@ -366,9 +507,15 @@ func Publish(ctx context.Context, root string, opts Options) error {
 		return err
 	}
 	if err := e.wave2(ctx); err != nil {
+		if errors.Is(err, errPRWavePending) {
+			return nil
+		}
 		return err
 	}
 	if err := e.wave3(ctx); err != nil {
+		if errors.Is(err, errPRWavePending) {
+			return nil
+		}
 		return err
 	}
 	if !e.opts.SkipSmoke {
@@ -560,7 +707,10 @@ func (e *engine) wave2(ctx context.Context) error {
 		commitMsg = fmt.Sprintf("chore(release): pin wave2 modules to ap2@%s", e.ver)
 		defaultBranch = fmt.Sprintf("release/%s-wave2", e.ver)
 		prTitle = commitMsg
-		prBody = fmt.Sprintf("Wave 2 dependency pin: updates `ucp/go.mod`, `otel/ap2/go.mod`, and local modules (`examples/`, `conformance/`, `samples/`) to require published `ap2@%s`.", e.ver)
+		prBody = FormatWavePRBody(
+			fmt.Sprintf("Wave 2 dependency pin: updates `ucp/go.mod`, `otel/ap2/go.mod`, and local modules (`examples/`, `conformance/`, `samples/`) to require published `ap2@%s`.", e.ver),
+			e.opts.Target, e.ver, "wave2",
+		)
 	case "ap2":
 		waveTags = []string{"otel/ap2/" + e.ver}
 		waveMods = []string{"otel/ap2"}
@@ -568,7 +718,10 @@ func (e *engine) wave2(ctx context.Context) error {
 		commitMsg = fmt.Sprintf("chore(ap2-otel): pin ap2@%s", e.ver)
 		defaultBranch = fmt.Sprintf("release/%s-wave2-ap2", e.ver)
 		prTitle = commitMsg
-		prBody = fmt.Sprintf("Wave 2 dependency pin: updates `otel/ap2/go.mod` and local modules (`examples/`, `conformance/`, `samples/`) to require published `ap2@%s`.", e.ver)
+		prBody = FormatWavePRBody(
+			fmt.Sprintf("Wave 2 dependency pin: updates `otel/ap2/go.mod` and local modules (`examples/`, `conformance/`, `samples/`) to require published `ap2@%s`.", e.ver),
+			e.opts.Target, e.ver, "wave2",
+		)
 	case "ucp":
 		waveTags = []string{"ucp/" + e.ver}
 		waveMods = []string{"ucp"}
@@ -636,7 +789,13 @@ func (e *engine) wave3(ctx context.Context) error {
 	pinPaths := wavePinPaths("wave3", e.opts.Target)
 	commitMsg := fmt.Sprintf("chore(release): pin wave3 modules to ucp@%s", e.ver)
 	defaultBranch := fmt.Sprintf("release/%s-wave3", e.ver)
-	prBody := fmt.Sprintf("Wave 3 dependency pin: updates `otel/ucp/go.mod`, `connect/go.mod`, and local modules (`examples/`, `conformance/`, `samples/`) to require published `ap2@%s` and `ucp@%s`.", e.ap2DepVer, e.ver)
+	if e.opts.Target == "ucp" {
+		defaultBranch = fmt.Sprintf("release/%s-wave3-ucp", e.ver)
+	}
+	prBody := FormatWavePRBody(
+		fmt.Sprintf("Wave 3 dependency pin: updates `otel/ucp/go.mod`, `connect/go.mod`, and local modules (`examples/`, `conformance/`, `samples/`) to require published `ap2@%s` and `ucp@%s`.", e.ap2DepVer, e.ver),
+		e.opts.Target, e.ver, "wave3",
+	)
 
 	if !e.opts.TagOnly {
 		shouldRun, err := e.checkWaveTags(ctx, "Wave 3", waveTags)
@@ -841,28 +1000,35 @@ func (e *engine) pollProxy(ctx context.Context, mod, ver string) error {
 }
 
 func (e *engine) openPRAndWaitMerge(ctx context.Context, branch, title, body string) error {
-	if err := requireGH(ctx); err != nil {
+	if err := e.requireGH(ctx); err != nil {
 		return err
 	}
-	prNumOut, _ := repoctx.Output(ctx, e.root, nil, "gh", "pr", "list", "--state", "open", "--base", e.vcs.DefaultBranch, "--head", branch, "--json", "number", "--jq", ".[0].number")
+	prNumOut, _ := e.output(ctx, e.root, nil, "gh", "pr", "list", "--state", "open", "--base", e.vcs.DefaultBranch, "--head", branch, "--json", "number", "--jq", ".[0].number")
 	prNumber := strings.TrimSpace(prNumOut)
 	if prNumber == "" {
-		urlOut, err := repoctx.Output(ctx, e.root, nil, "gh", "pr", "create", "--base", e.vcs.DefaultBranch, "--head", branch, "--title", title, "--body", body)
+		urlOut, err := e.output(ctx, e.root, nil, "gh", "pr", "create", "--base", e.vcs.DefaultBranch, "--head", branch, "--title", title, "--body", body)
 		if err != nil {
 			return err
 		}
-		numOut, err := repoctx.Output(ctx, e.root, nil, "gh", "pr", "view", strings.TrimSpace(urlOut), "--json", "number", "--jq", ".number")
+		numOut, err := e.output(ctx, e.root, nil, "gh", "pr", "view", strings.TrimSpace(urlOut), "--json", "number", "--jq", ".number")
 		if err != nil {
 			return err
 		}
 		prNumber = strings.TrimSpace(numOut)
 	}
 
+	if e.opts.NoWaitPR {
+		fmt.Printf("Opened PR #%s for %s into %s; exiting cleanly without waiting for merge (--no-wait-pr).\n", prNumber, branch, e.vcs.DefaultBranch)
+		return errPRWavePending
+	}
+
 	fmt.Printf("Waiting for required checks and merge of PR #%s into %s...\n", prNumber, e.vcs.DefaultBranch)
-	_ = repoctx.Run(ctx, e.root, nil, "gh", "pr", "checks", prNumber, "--watch")
+	if err := e.run(ctx, e.root, nil, "gh", "pr", "checks", prNumber, "--watch"); err != nil {
+		return fmt.Errorf("required checks failed for PR #%s: %w", prNumber, err)
+	}
 
 	for attempt := 1; attempt <= e.prPollMax; attempt++ {
-		out, err := repoctx.Output(ctx, e.root, nil, "gh", "pr", "view", prNumber, "--json", "state,mergeCommit")
+		out, err := e.output(ctx, e.root, nil, "gh", "pr", "view", prNumber, "--json", "state,mergeCommit")
 		if err != nil {
 			return err
 		}

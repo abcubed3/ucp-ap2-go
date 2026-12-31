@@ -30,6 +30,10 @@ on:
         required: false
         type: boolean
         default: false
+  pull_request:
+    types: [closed]
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -41,21 +45,37 @@ concurrency:
 jobs:
   verify:
     name: Shared CI Verification Gate
-    if: ${{ inputs.mode != 'prepare-pr' }}
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.mode != 'prepare-pr') ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.merged == true &&
+       github.event.pull_request.base.ref == 'main' &&
+       startsWith(github.event.pull_request.head.ref, 'release/') &&
+       contains(github.event.pull_request.head.ref, '-wave'))
     uses: ./.github/workflows/verify.yml
 
   prepare-pr:
     name: Prepare Release PR
-    if: ${{ inputs.mode == 'prepare-pr' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'prepare-pr' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
+      - name: Mint GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -87,7 +107,7 @@ jobs:
 
       - name: Prepare release branch and open PR
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           TARGET: ${{ inputs.target }}
         run: |
           set -euo pipefail
@@ -109,16 +129,47 @@ jobs:
   release:
     name: Publish 3-Wave Release & Umbrella GitHub Release
     needs: [verify]
-    if: ${{ inputs.mode != 'prepare-pr' }}
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.mode != 'prepare-pr') ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.merged == true &&
+       github.event.pull_request.base.ref == 'main' &&
+       startsWith(github.event.pull_request.head.ref, 'release/') &&
+       contains(github.event.pull_request.head.ref, '-wave'))
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
       pull-requests: write
     steps:
+      - name: Check GitHub App credentials
+        id: app-creds
+        env:
+          APP_CLIENT_ID: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_CLIENT_ID" ] && [ -n "$APP_PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint GitHub App token
+        id: app-token
+        if: ${{ github.event_name == 'pull_request' || inputs.mode == 'pr-gated' || steps.app-creds.outputs.configured == 'true' }}
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref || '' }}
+          token: ${{ steps.app-token.outputs.token || github.token }}
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -135,21 +186,37 @@ jobs:
 
       - name: Run 3-wave release pipeline
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          EVENT_NAME: ${{ github.event_name }}
           INPUT_VERSION: ${{ inputs.version }}
           TARGET: ${{ inputs.target }}
           MODE: ${{ inputs.mode }}
           RESUME: ${{ inputs.resume }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
-          flags=(--auto --skip-preflight --github-release --target "$TARGET")
-          if [ "$MODE" = "pr-gated" ]; then
-            flags+=(--pr-mode)
+          target="${TARGET:-all}"
+          mode="${MODE:-direct}"
+          resume="${RESUME:-false}"
+          version="${INPUT_VERSION:-}"
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            meta="$(go run ./tools/cmd/repo release parse-pr-metadata --branch "$PR_HEAD_REF" --body "$PR_BODY")"
+            target="$(printf '%s\n' "$meta" | awk -F= '$1=="target"{print $2}')"
+            version="$(printf '%s\n' "$meta" | awk -F= '$1=="version"{print $2}')"
+            mode="pr-gated"
+            resume="true"
           fi
-          if [ "$RESUME" = "true" ]; then
+
+          flags=(--auto --skip-preflight --github-release --target "$target")
+          if [ "$mode" = "pr-gated" ]; then
+            flags+=(--pr-mode --no-wait-pr)
+          fi
+          if [ "$resume" = "true" ]; then
             flags+=(--resume)
           fi
-          if [ -n "${INPUT_VERSION:-}" ]; then
-            flags+=("$INPUT_VERSION")
+          if [ -n "$version" ]; then
+            flags+=("$version")
           fi
           go run ./tools/cmd/repo release publish "${flags[@]}"
