@@ -3356,3 +3356,579 @@ func TestMCPProxyArgumentsMetaLegacyOptionAndPassthroughTrace(t *testing.T) {
 		t.Fatalf("expected stale Content-Digest stripped when passthrough body modified, got %q", forwardedHdr.Get("Content-Digest"))
 	}
 }
+
+type countingCheckoutSessionStore struct {
+	inner       transport.CheckoutSessionStore
+	getCount    atomic.Int64
+	upsertCount atomic.Int64
+	deleteCount atomic.Int64
+
+	mu         sync.Mutex
+	lastKey    transport.SessionKey
+	lastRecord transport.CheckoutSessionRecord
+}
+
+func newCountingCheckoutSessionStore(inner transport.CheckoutSessionStore) *countingCheckoutSessionStore {
+	return &countingCheckoutSessionStore{inner: inner}
+}
+
+func (c *countingCheckoutSessionStore) Get(ctx context.Context, key transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+	c.getCount.Add(1)
+	return c.inner.Get(ctx, key)
+}
+
+func (c *countingCheckoutSessionStore) UpsertAndLock(ctx context.Context, key transport.SessionKey, rec transport.CheckoutSessionRecord) error {
+	c.upsertCount.Add(1)
+	c.mu.Lock()
+	c.lastKey = key
+	c.lastRecord = rec
+	c.mu.Unlock()
+	return c.inner.UpsertAndLock(ctx, key, rec)
+}
+
+func (c *countingCheckoutSessionStore) Delete(ctx context.Context, key transport.SessionKey) error {
+	c.deleteCount.Add(1)
+	return c.inner.Delete(ctx, key)
+}
+
+func (c *countingCheckoutSessionStore) resetUpserts() {
+	c.upsertCount.Store(0)
+}
+
+func (c *countingCheckoutSessionStore) lastSaved() (transport.SessionKey, transport.CheckoutSessionRecord) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastKey, c.lastRecord
+}
+
+func extractMCPToolCheckoutBody(t *testing.T, respBody []byte) []byte {
+	t.Helper()
+	var rpcResp struct {
+		Result struct {
+			StructuredContent json.RawMessage `json:"structuredContent"`
+			Content           []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(respBody, &rpcResp); err != nil {
+		t.Fatalf("unmarshal MCP RPC response: %v (body=%s)", err, respBody)
+	}
+	if rpcResp.Error != nil {
+		t.Fatalf("unexpected MCP RPC error: %+v", rpcResp.Error)
+	}
+	if len(bytes.TrimSpace(rpcResp.Result.StructuredContent)) > 0 {
+		return rpcResp.Result.StructuredContent
+	}
+	if len(rpcResp.Result.Content) > 0 && rpcResp.Result.Content[0].Text != "" {
+		return []byte(rpcResp.Result.Content[0].Text)
+	}
+	t.Fatalf("MCP RPC response missing checkout body: %s", respBody)
+	return nil
+}
+
+func TestProxyEnvelopeSingleWriterAndDigestHandoff(t *testing.T) {
+	t.Parallel()
+
+	fx := newAP2ProxyFixture(t)
+	clock := func() time.Time { return fx.now }
+	expTime := fx.now.Add(45 * time.Minute).UTC()
+	expStr := expTime.Format(time.RFC3339)
+
+	createRespJSON := `{"id":"chk_sw_1","status":"ready_for_complete","currency":"USD","expires_at":"` + expStr + `","line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"Espresso","price":3500},"quantity":1,"totals":[{"type":"total","amount":3500}]}],"totals":[{"type":"total","amount":3500}]}`
+	updateRespJSON := `{"id":"chk_sw_1","status":"ready_for_complete","currency":"USD","expires_at":"` + expStr + `","line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"Espresso","price":3500},"quantity":2,"totals":[{"type":"total","amount":7000}]}],"totals":[{"type":"total","amount":7000}]}`
+	completeRespJSON := `{"id":"chk_sw_1","status":"completed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}],"order_id":"ord_sw_1","order":{"id":"ord_sw_1","checkout_id":"chk_sw_1","status":"confirmed","currency":"USD","line_items":[],"totals":[{"type":"total","amount":3500}]}}`
+
+	t.Run("AP2RESTSingleUpsertPerTurn", func(t *testing.T) {
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/checkout-sessions":
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, createRespJSON)
+			case r.Method == http.MethodGet && r.URL.Path == "/checkout-sessions/chk_sw_1":
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, createRespJSON)
+			case r.Method == http.MethodPut && r.URL.Path == "/checkout-sessions/chk_sw_1":
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, updateRespJSON)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer backend.Close()
+
+		store := newCountingCheckoutSessionStore(transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, clock))
+		ap2Cfg := fx.ap2Config(store, ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(clock)), nil)
+		h, err := proxy.NewRESTProxyHandler(
+			backend.URL,
+			proxy.WithHTTPClient(backend.Client()),
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithAP2Config(ap2Cfg),
+			proxy.WithWrapperOptions(
+				transport.WithServerProfiles(fx.merchProfNew, fx.merchProfOld),
+				transport.WithMerchantURL(fx.merchantID),
+				transport.WithCheckoutSessionStore(store),
+				transport.WithClock(clock),
+				transport.WithAgentProfileResolver(func(_ context.Context, _ string) (*discovery.Profile, error) {
+					return fx.agentProfA, nil
+				}),
+				transport.WithWireValidationMode(transport.WireValidationDisabled),
+			),
+		)
+		if err != nil {
+			t.Fatalf("NewRESTProxyHandler: %v", err)
+		}
+
+		// 1. CreateCheckout -> exactly 1 UpsertAndLock
+		store.resetUpserts()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/checkout-sessions", strings.NewReader(`{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("CreateCheckout status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		if got := store.upsertCount.Load(); got != 1 {
+			t.Fatalf("CreateCheckout UpsertAndLock count = %d, want 1", got)
+		}
+		wantDigest, err := ap2bridge.CheckoutDigest(rec.Body.Bytes())
+		if err != nil {
+			t.Fatalf("CheckoutDigest: %v", err)
+		}
+		_, saved := store.lastSaved()
+		if !saved.AP2Locked || saved.CheckoutHash != wantDigest || saved.TotalAmount != 3500 || saved.Currency != "USD" || !slices.Equal(saved.LineItemSKUs, []string{"SKU-1"}) || !saved.ExpiresAt.Equal(expTime) {
+			t.Fatalf("unexpected CreateCheckout record: %+v (want digest=%q exp=%v)", saved, wantDigest, expTime)
+		}
+
+		// 2. GetCheckout -> exactly 1 UpsertAndLock
+		store.resetUpserts()
+		getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://gateway.example/checkout-sessions/chk_sw_1", nil)
+		getReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+		getRec := httptest.NewRecorder()
+		h.ServeHTTP(getRec, getReq)
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("GetCheckout status = %d, body = %s", getRec.Code, getRec.Body.String())
+		}
+		if got := store.upsertCount.Load(); got != 1 {
+			t.Fatalf("GetCheckout UpsertAndLock count = %d, want 1", got)
+		}
+
+		// 3. UpdateCheckout -> exactly 1 UpsertAndLock with updated total & digest
+		store.resetUpserts()
+		updReq := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "https://gateway.example/checkout-sessions/chk_sw_1", strings.NewReader(`{"id":"chk_sw_1","currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":2}]}`))
+		updReq.Header.Set("Content-Type", "application/json")
+		updReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+		updRec := httptest.NewRecorder()
+		h.ServeHTTP(updRec, updReq)
+		if updRec.Code != http.StatusOK {
+			t.Fatalf("UpdateCheckout status = %d, body = %s", updRec.Code, updRec.Body.String())
+		}
+		if got := store.upsertCount.Load(); got != 1 {
+			t.Fatalf("UpdateCheckout UpsertAndLock count = %d, want 1", got)
+		}
+		wantUpdDigest, err := ap2bridge.CheckoutDigest(updRec.Body.Bytes())
+		if err != nil {
+			t.Fatalf("CheckoutDigest(update): %v", err)
+		}
+		_, savedUpd := store.lastSaved()
+		if !savedUpd.AP2Locked || savedUpd.CheckoutHash != wantUpdDigest || savedUpd.TotalAmount != 7000 || savedUpd.Currency != "USD" || !slices.Equal(savedUpd.LineItemSKUs, []string{"SKU-1"}) {
+			t.Fatalf("unexpected UpdateCheckout record: %+v (want digest=%q)", savedUpd, wantUpdDigest)
+		}
+	})
+
+	t.Run("AP2MCPSingleUpsertPerTurn", func(t *testing.T) {
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var rpcReq mcp.RPCRequest
+			_ = json.Unmarshal(body, &rpcReq)
+			w.Header().Set("Content-Type", "application/json")
+			if rpcReq.Method == "initialize" {
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(rpcReq.ID)+`,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`)
+				return
+			}
+			var params struct {
+				Name string `json:"name"`
+			}
+			_ = json.Unmarshal(rpcReq.Params, &params)
+			var payload string
+			switch params.Name {
+			case transport.OpCreateCheckout, transport.OpGetCheckout:
+				payload = createRespJSON
+			case transport.OpUpdateCheckout:
+				payload = updateRespJSON
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			textJSON, _ := json.Marshal(payload)
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(rpcReq.ID)+`,"result":{"structuredContent":`+payload+`,"content":[{"type":"text","text":`+string(textJSON)+`}]}}`)
+		}))
+		defer backend.Close()
+
+		store := newCountingCheckoutSessionStore(transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, clock))
+		ap2Cfg := fx.ap2Config(store, ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(clock)), nil)
+		h, err := proxy.NewMCPProxyHandler(
+			backend.URL,
+			proxy.WithHTTPClient(backend.Client()),
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithRequireMCPSession(false),
+			proxy.WithAP2Config(ap2Cfg),
+			proxy.WithWrapperOptions(
+				transport.WithServerProfiles(fx.merchProfNew, fx.merchProfOld),
+				transport.WithMerchantURL(fx.merchantID),
+				transport.WithCheckoutSessionStore(store),
+				transport.WithClock(clock),
+				transport.WithAgentProfileResolver(func(_ context.Context, _ string) (*discovery.Profile, error) {
+					return fx.agentProfA, nil
+				}),
+				transport.WithWireValidationMode(transport.WireValidationDisabled),
+			),
+		)
+		if err != nil {
+			t.Fatalf("NewMCPProxyHandler: %v", err)
+		}
+
+		callTool := func(id int, name, argsJSON string) []byte {
+			t.Helper()
+			rpcBody := `{"jsonrpc":"2.0","id":` + string(rune('0'+id)) + `,"method":"tools/call","params":{"name":"` + name + `","arguments":` + argsJSON + `}}`
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/mcp", strings.NewReader(rpcBody))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("MCP %s status = %d, body = %s", name, rec.Code, rec.Body.String())
+			}
+			return extractMCPToolCheckoutBody(t, rec.Body.Bytes())
+		}
+
+		// 1. create_checkout
+		store.resetUpserts()
+		createBody := callTool(1, transport.OpCreateCheckout, `{"checkout":{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}}`)
+		if got := store.upsertCount.Load(); got != 1 {
+			t.Fatalf("MCP create_checkout UpsertAndLock count = %d, want 1", got)
+		}
+		wantDigest, err := ap2bridge.CheckoutDigest(createBody)
+		if err != nil {
+			t.Fatalf("CheckoutDigest(MCP create): %v", err)
+		}
+		_, saved := store.lastSaved()
+		if !saved.AP2Locked || saved.CheckoutHash != wantDigest || saved.TotalAmount != 3500 || saved.Currency != "USD" || !slices.Equal(saved.LineItemSKUs, []string{"SKU-1"}) || !saved.ExpiresAt.Equal(expTime) {
+			t.Fatalf("unexpected MCP create_checkout record: %+v", saved)
+		}
+
+		// 2. get_checkout
+		store.resetUpserts()
+		_ = callTool(2, transport.OpGetCheckout, `{"id":"chk_sw_1"}`)
+		if got := store.upsertCount.Load(); got != 1 {
+			t.Fatalf("MCP get_checkout UpsertAndLock count = %d, want 1", got)
+		}
+
+		// 3. update_checkout
+		store.resetUpserts()
+		updBody := callTool(3, transport.OpUpdateCheckout, `{"id":"chk_sw_1","checkout":{"id":"chk_sw_1","currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":2}]}}`)
+		if got := store.upsertCount.Load(); got != 1 {
+			t.Fatalf("MCP update_checkout UpsertAndLock count = %d, want 1", got)
+		}
+		wantUpdDigest, err := ap2bridge.CheckoutDigest(updBody)
+		if err != nil {
+			t.Fatalf("CheckoutDigest(MCP update): %v", err)
+		}
+		_, savedUpd := store.lastSaved()
+		if !savedUpd.AP2Locked || savedUpd.CheckoutHash != wantUpdDigest || savedUpd.TotalAmount != 7000 {
+			t.Fatalf("unexpected MCP update_checkout record: %+v", savedUpd)
+		}
+	})
+
+	t.Run("SanitizeMessageRecomputesDigest", func(t *testing.T) {
+		rawWithPII := `{"id":"chk_pii_1","status":"ready_for_complete","currency":"USD","expires_at":"` + expStr + `","messages":[{"type":"info","code":"note","message":"Reach out to buyer@example.com for pickup"}],"line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"Espresso","price":3500},"quantity":1,"totals":[{"type":"total","amount":3500}]}],"totals":[{"type":"total","amount":3500}]}`
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, rawWithPII)
+		}))
+		defer backend.Close()
+
+		store := newCountingCheckoutSessionStore(transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, clock))
+		ap2Cfg := fx.ap2Config(store, ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(clock)), nil)
+		h, err := proxy.NewRESTProxyHandler(
+			backend.URL,
+			proxy.WithHTTPClient(backend.Client()),
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithAP2Config(ap2Cfg),
+			proxy.WithWrapperOptions(
+				transport.WithServerProfiles(fx.merchProfNew, fx.merchProfOld),
+				transport.WithMerchantURL(fx.merchantID),
+				transport.WithCheckoutSessionStore(store),
+				transport.WithClock(clock),
+				transport.WithAgentProfileResolver(func(_ context.Context, _ string) (*discovery.Profile, error) {
+					return fx.agentProfA, nil
+				}),
+				transport.WithWireValidationMode(transport.WireValidationDisabled),
+			),
+		)
+		if err != nil {
+			t.Fatalf("NewRESTProxyHandler: %v", err)
+		}
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/checkout-sessions", strings.NewReader(`{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("CreateCheckout status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		if got := store.upsertCount.Load(); got != 1 {
+			t.Fatalf("UpsertAndLock count = %d, want 1", got)
+		}
+		if bytes.Contains(rec.Body.Bytes(), []byte("buyer@example.com")) {
+			t.Fatalf("expected SanitizeMessage to scrub email from response body: %s", rec.Body.String())
+		}
+		wantSanitizedDigest, err := ap2bridge.CheckoutDigest(rec.Body.Bytes())
+		if err != nil {
+			t.Fatalf("CheckoutDigest(sanitized): %v", err)
+		}
+		unsanitizedBody := bytes.ReplaceAll(rec.Body.Bytes(), []byte("[REDACTED]"), []byte("buyer@example.com"))
+		staleDigest, _ := ap2bridge.CheckoutDigest(unsanitizedBody)
+		_, saved := store.lastSaved()
+		if saved.CheckoutHash != wantSanitizedDigest {
+			t.Fatalf("stored CheckoutHash = %q, want recomputed sanitized digest %q (stale=%q)", saved.CheckoutHash, wantSanitizedDigest, staleDigest)
+		}
+		if saved.CheckoutHash == staleDigest {
+			t.Fatalf("stored CheckoutHash matched stale pre-sanitization digest %q", staleDigest)
+		}
+	})
+
+	t.Run("MultiReplicaRESTAndMCPWithDistinctTenantID", func(t *testing.T) {
+		restBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/checkout-sessions":
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, createRespJSON)
+			case r.Method == http.MethodPost && r.URL.Path == "/checkout-sessions/chk_sw_1/complete":
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, completeRespJSON)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer restBackend.Close()
+
+		sharedStore := newCountingCheckoutSessionStore(transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, clock))
+		sharedRedemption := ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(clock))
+		ap2Cfg := fx.ap2Config(nil, sharedRedemption, nil)
+		// Deliberately diverge TenantID from MerchantURL to verify CallContext.CheckoutSession handoff on Pod B.
+		ap2Cfg.TenantID = "distinct-tenant-id"
+
+		restOpts := []proxy.Option{
+			proxy.WithHTTPClient(restBackend.Client()),
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithAP2Config(ap2Cfg),
+			proxy.WithWrapperOptions(
+				transport.WithServerProfiles(fx.merchProfNew, fx.merchProfOld),
+				transport.WithMerchantURL(fx.merchantID),
+				transport.WithCheckoutSessionStore(sharedStore),
+				transport.WithClock(clock),
+				transport.WithAgentProfileResolver(func(_ context.Context, _ string) (*discovery.Profile, error) {
+					return fx.agentProfA, nil
+				}),
+				transport.WithWireValidationMode(transport.WireValidationDisabled),
+			),
+		}
+		podA, err := proxy.NewRESTProxyHandler(restBackend.URL, restOpts...)
+		if err != nil {
+			t.Fatalf("NewRESTProxyHandler(podA): %v", err)
+		}
+		podB, err := proxy.NewRESTProxyHandler(restBackend.URL, restOpts...)
+		if err != nil {
+			t.Fatalf("NewRESTProxyHandler(podB): %v", err)
+		}
+
+		createReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/checkout-sessions", strings.NewReader(`{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}`))
+		createReq.Header.Set("Content-Type", "application/json")
+		createReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+		createRec := httptest.NewRecorder()
+		podA.ServeHTTP(createRec, createReq)
+		if createRec.Code != http.StatusCreated {
+			t.Fatalf("REST Pod A create status = %d, body = %s", createRec.Code, createRec.Body.String())
+		}
+		if got := sharedStore.upsertCount.Load(); got != 1 {
+			t.Fatalf("REST Pod A UpsertAndLock count = %d, want 1", got)
+		}
+
+		completeObj := fx.buildCompleteReq(t, "chk_sw_1", createRec.Body.Bytes(), "jti_sw_cc_rest", "jti_sw_cp_rest", 3500)
+		completeBody, _ := json.Marshal(completeObj)
+		compReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/checkout-sessions/chk_sw_1/complete", bytes.NewReader(completeBody))
+		compReq.Header.Set("Content-Type", "application/json")
+		compReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+		compRec := httptest.NewRecorder()
+		podB.ServeHTTP(compRec, compReq)
+		if compRec.Code != http.StatusOK {
+			t.Fatalf("REST Pod B complete status = %d, body = %s", compRec.Code, compRec.Body.String())
+		}
+
+		// Now verify the same multi-replica flow over MCP proxy.
+		mcpBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var rpcReq mcp.RPCRequest
+			_ = json.Unmarshal(body, &rpcReq)
+			var params struct {
+				Name string `json:"name"`
+			}
+			_ = json.Unmarshal(rpcReq.Params, &params)
+			w.Header().Set("Content-Type", "application/json")
+			var payload string
+			switch params.Name {
+			case transport.OpCreateCheckout:
+				payload = createRespJSON
+			case transport.OpCompleteCheckout:
+				payload = completeRespJSON
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			textJSON, _ := json.Marshal(payload)
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(rpcReq.ID)+`,"result":{"structuredContent":`+payload+`,"content":[{"type":"text","text":`+string(textJSON)+`}]}}`)
+		}))
+		defer mcpBackend.Close()
+
+		mcpStore := newCountingCheckoutSessionStore(transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, clock))
+		mcpOpts := []proxy.Option{
+			proxy.WithHTTPClient(mcpBackend.Client()),
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithRequireMCPSession(false),
+			proxy.WithAP2Config(ap2Cfg),
+			proxy.WithWrapperOptions(
+				transport.WithServerProfiles(fx.merchProfNew, fx.merchProfOld),
+				transport.WithMerchantURL(fx.merchantID),
+				transport.WithCheckoutSessionStore(mcpStore),
+				transport.WithClock(clock),
+				transport.WithAgentProfileResolver(func(_ context.Context, _ string) (*discovery.Profile, error) {
+					return fx.agentProfA, nil
+				}),
+				transport.WithWireValidationMode(transport.WireValidationDisabled),
+			),
+		}
+		mcpPodA, err := proxy.NewMCPProxyHandler(mcpBackend.URL, mcpOpts...)
+		if err != nil {
+			t.Fatalf("NewMCPProxyHandler(podA): %v", err)
+		}
+		mcpPodB, err := proxy.NewMCPProxyHandler(mcpBackend.URL, mcpOpts...)
+		if err != nil {
+			t.Fatalf("NewMCPProxyHandler(podB): %v", err)
+		}
+
+		mcpCreateReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_checkout","arguments":{"checkout":{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}}}}`))
+		mcpCreateReq.Header.Set("Content-Type", "application/json")
+		mcpCreateReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+		mcpCreateRec := httptest.NewRecorder()
+		mcpPodA.ServeHTTP(mcpCreateRec, mcpCreateReq)
+		if mcpCreateRec.Code != http.StatusOK {
+			t.Fatalf("MCP Pod A create status = %d, body = %s", mcpCreateRec.Code, mcpCreateRec.Body.String())
+		}
+		if got := mcpStore.upsertCount.Load(); got != 1 {
+			t.Fatalf("MCP Pod A UpsertAndLock count = %d, want 1", got)
+		}
+		mcpCheckoutBytes := extractMCPToolCheckoutBody(t, mcpCreateRec.Body.Bytes())
+
+		mcpCompleteObj := fx.buildCompleteReq(t, "chk_sw_1", mcpCheckoutBytes, "jti_sw_cc_mcp", "jti_sw_cp_mcp", 3500)
+		mcpCompleteArgs, _ := json.Marshal(map[string]any{
+			"id":       "chk_sw_1",
+			"checkout": mcpCompleteObj,
+		})
+		mcpCompReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"complete_checkout","arguments":`+string(mcpCompleteArgs)+`}}`))
+		mcpCompReq.Header.Set("Content-Type", "application/json")
+		mcpCompReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+		mcpCompRec := httptest.NewRecorder()
+		mcpPodB.ServeHTTP(mcpCompRec, mcpCompReq)
+		if mcpCompRec.Code != http.StatusOK {
+			t.Fatalf("MCP Pod B complete status = %d, body = %s", mcpCompRec.Code, mcpCompRec.Body.String())
+		}
+		_ = extractMCPToolCheckoutBody(t, mcpCompRec.Body.Bytes())
+	})
+
+	t.Run("NonAP2ProxySingleUpsertAndValidationFailureSkipsWrite", func(t *testing.T) {
+		var respBody string
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, respBody)
+		}))
+		defer backend.Close()
+
+		store := newCountingCheckoutSessionStore(transport.NewMemoryCheckoutSessionStore(64, 10*time.Minute, clock))
+		ap2Cfg := fx.ap2Config(store, ap2bridge.NewRedemptionGuard(ap2bridge.WithClock(clock)), nil)
+		h, err := proxy.NewRESTProxyHandler(
+			backend.URL,
+			proxy.WithHTTPClient(backend.Client()),
+			proxy.WithAllowInsecureLoopback(true),
+			proxy.WithAllowPrivateNetworks(true),
+			proxy.WithAP2Config(ap2Cfg),
+			proxy.WithWrapperOptions(
+				transport.WithServerProfiles(fx.merchProfNew, fx.merchProfOld),
+				transport.WithMerchantURL(fx.merchantID),
+				transport.WithCheckoutSessionStore(store),
+				transport.WithClock(clock),
+				transport.WithAgentProfileResolver(func(_ context.Context, agentURL string) (*discovery.Profile, error) {
+					if strings.Contains(agentURL, "agent-b") {
+						return fx.agentProfB, nil
+					}
+					return fx.agentProfA, nil
+				}),
+				transport.WithWireValidationMode(transport.WireValidationDisabled),
+			),
+		)
+		if err != nil {
+			t.Fatalf("NewRESTProxyHandler: %v", err)
+		}
+
+		// Non-AP2 agent -> 1 UpsertAndLock with AP2Locked: false
+		respBody = createRespJSON
+		store.resetUpserts()
+		nonAP2Req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/checkout-sessions", strings.NewReader(`{"currency":"USD","line_items":[{"item":{"id":"SKU-1"},"quantity":1}]}`))
+		nonAP2Req.Header.Set("Content-Type", "application/json")
+		nonAP2Req.Header.Set("UCP-Agent", `profile="https://agent-b.example/.well-known/ucp"`)
+		nonAP2Rec := httptest.NewRecorder()
+		h.ServeHTTP(nonAP2Rec, nonAP2Req)
+		if nonAP2Rec.Code != http.StatusCreated {
+			t.Fatalf("non-AP2 CreateCheckout status = %d, body = %s", nonAP2Rec.Code, nonAP2Rec.Body.String())
+		}
+		if got := store.upsertCount.Load(); got != 1 {
+			t.Fatalf("non-AP2 UpsertAndLock count = %d, want 1", got)
+		}
+		_, saved := store.lastSaved()
+		if saved.AP2Locked {
+			t.Fatalf("non-AP2 record AP2Locked = true, want false")
+		}
+
+		// AP2 checkout with invalid continue_url -> EnvelopeEngine rejects before writing any session
+		respBody = `{"id":"chk_bad_url","status":"requires_escalation","continue_url":"javascript:alert(1)","currency":"USD","totals":[{"type":"total","amount":3500}]}`
+		store.resetUpserts()
+		badReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://gateway.example/checkout-sessions", strings.NewReader(`{"currency":"USD"}`))
+		badReq.Header.Set("Content-Type", "application/json")
+		badReq.Header.Set("UCP-Agent", `profile="https://agent-a.example/.well-known/ucp"`)
+		badRec := httptest.NewRecorder()
+		h.ServeHTTP(badRec, badReq)
+		if badRec.Code < http.StatusBadRequest {
+			t.Fatalf("invalid continue_url status = %d, want >= 400", badRec.Code)
+		}
+		if got := store.upsertCount.Load(); got != 0 {
+			t.Fatalf("invalid continue_url UpsertAndLock count = %d, want 0", got)
+		}
+	})
+}
+

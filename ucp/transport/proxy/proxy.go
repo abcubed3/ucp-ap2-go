@@ -444,6 +444,7 @@ func buildResolvedProxy(upstreamURL string, upstreamHandler transport.EnvelopeHa
 		resolvedStore = transport.NewMemoryCheckoutSessionStore(0, 0, ap2Cfg.VerifyOptions.Clock)
 	}
 	ap2Cfg.CheckoutSessionStore = resolvedStore
+	ap2Cfg.DeferEnvelopeSessionPersistence = true
 
 	wrapperOpts := make([]transport.WrapperOption, 0, len(cfg.WrapperOptions)+2)
 	if cfg.AllowInsecureLoopback {

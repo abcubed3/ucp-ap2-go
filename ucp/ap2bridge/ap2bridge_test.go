@@ -4946,3 +4946,94 @@ type benchNopRedemptionLease struct{}
 
 func (benchNopRedemptionLease) Commit(_ context.Context) error  { return nil }
 func (benchNopRedemptionLease) Release(_ context.Context) error { return nil }
+
+type countingSessionStore struct {
+	inner       transport.CheckoutSessionStore
+	upsertCount atomic.Int64
+}
+
+func (c *countingSessionStore) Get(ctx context.Context, key transport.SessionKey) (transport.CheckoutSessionRecord, bool, error) {
+	return c.inner.Get(ctx, key)
+}
+
+func (c *countingSessionStore) UpsertAndLock(ctx context.Context, key transport.SessionKey, rec transport.CheckoutSessionRecord) error {
+	c.upsertCount.Add(1)
+	return c.inner.UpsertAndLock(ctx, key, rec)
+}
+
+func (c *countingSessionStore) Delete(ctx context.Context, key transport.SessionKey) error {
+	return c.inner.Delete(ctx, key)
+}
+
+func TestWrapEnvelopeHandlerDeferEnvelopeSessionPersistence(t *testing.T) {
+	t.Parallel()
+
+	_, merchantPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(Ed25519): %v", err)
+	}
+	fixedNow := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	session := newTestAP2Session(t)
+	rawBody := json.RawMessage(`{"id":"chk_defer_1","status":"ready_for_complete","currency":"USD","line_items":[{"id":"li_1","item":{"id":"SKU-1","title":"Espresso","price":3500},"quantity":1,"totals":[{"type":"total","amount":3500}]}],"totals":[{"type":"total","amount":3500}]}`)
+
+	backend := envelopeFunc(func(_ context.Context, _ *transport.OperationEnvelope) (*transport.RawCallResult, error) {
+		return &transport.RawCallResult{
+			StatusCode: http.StatusCreated,
+			RawBody:    append(json.RawMessage(nil), rawBody...),
+		}, nil
+	})
+
+	for _, deferPersist := range []bool{false, true} {
+		name := "StandaloneDefaultWritesOnce"
+		if deferPersist {
+			name = "DeferredSkipsWriteAndPopulatesMeta"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := &countingSessionStore{
+				inner: transport.NewMemoryCheckoutSessionStore(16, 10*time.Minute, func() time.Time { return fixedNow }),
+			}
+			wrapped, err := ap2bridge.WrapEnvelopeHandler(backend, ap2bridge.CheckoutMiddlewareConfig{
+				MerchantSigner:                  merchantPriv,
+				MerchantKeyID:                   "merch-k1",
+				ExpectedMerchantID:              "https://merchant.example",
+				TenantID:                        "https://merchant.example",
+				CheckoutSessionStore:            store,
+				DeferEnvelopeSessionPersistence: deferPersist,
+				VerifyOptions:                   verify.ChainVerifyOptions{Clock: func() time.Time { return fixedNow }},
+			})
+			if err != nil {
+				t.Fatalf("WrapEnvelopeHandler: %v", err)
+			}
+			res, err := wrapped.HandleEnvelope(t.Context(), &transport.OperationEnvelope{
+				Operation: transport.OpCreateCheckout,
+				Session:   session,
+			})
+			if err != nil {
+				t.Fatalf("HandleEnvelope: %v", err)
+			}
+			wantUpserts := int64(1)
+			if deferPersist {
+				wantUpserts = 0
+			}
+			if got := store.upsertCount.Load(); got != wantUpserts {
+				t.Fatalf("UpsertAndLock count = %d, want %d", got, wantUpserts)
+			}
+			if res.CheckoutMeta == nil {
+				t.Fatal("expected res.CheckoutMeta to be populated")
+			}
+			wantDigest, err := ap2bridge.CheckoutDigest(res.RawBody)
+			if err != nil {
+				t.Fatalf("CheckoutDigest: %v", err)
+			}
+			if res.CheckoutMeta.CheckoutHash != wantDigest {
+				t.Fatalf("CheckoutMeta.CheckoutHash = %q, want %q", res.CheckoutMeta.CheckoutHash, wantDigest)
+			}
+			if !res.CheckoutMeta.HasAmounts || res.CheckoutMeta.TotalAmount != 3500 {
+				t.Fatalf("CheckoutMeta amounts = (%v, %d), want (true, 3500)", res.CheckoutMeta.HasAmounts, res.CheckoutMeta.TotalAmount)
+			}
+			if !res.CheckoutMeta.HasLineItemSKUs || len(res.CheckoutMeta.LineItemSKUs) != 1 || res.CheckoutMeta.LineItemSKUs[0] != "SKU-1" {
+				t.Fatalf("CheckoutMeta SKUs = (%v, %v), want (true, [SKU-1])", res.CheckoutMeta.HasLineItemSKUs, res.CheckoutMeta.LineItemSKUs)
+			}
+		})
+	}
+}
