@@ -116,6 +116,6 @@ func PreserveLodgingExtensionsOnOrderRaw(rawCheckout []byte) ([]byte, error) {
 	return updatedCheckout, nil
 }
 
-func validateFoodCheckoutEnvelope(env *schema.ParsedEnvelope) error {
-	return schema.ValidateFoodCheckoutEnvelope(env)
+func validateFoodCheckoutTopLevelEnvelope(env *schema.TopLevelEnvelope) error {
+	return schema.ValidateFoodCheckoutTopLevelEnvelope(env)
 }
