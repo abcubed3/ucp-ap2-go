@@ -80,9 +80,13 @@ func NewCredentialProvider(cfg CredentialProviderConfig) (*CredentialProvider, e
 	if err != nil {
 		return nil, err
 	}
+	clk := cfg.Clock
+	if clk == nil {
+		clk = func() time.Time { return time.Now().UTC() }
+	}
 	store := cfg.Store
 	if store == nil {
-		store = NewMemoryPaymentTokenStore()
+		store = NewMemoryPaymentTokenStoreWithOptions(WithClock(clk))
 	}
 	tokenFmt := cfg.DefaultTokenFormat
 	if tokenFmt == "" {
@@ -91,10 +95,6 @@ func NewCredentialProvider(cfg CredentialProviderConfig) (*CredentialProvider, e
 	ttl := cfg.TokenTTL
 	if ttl <= 0 {
 		ttl = 10 * time.Minute
-	}
-	clk := cfg.Clock
-	if clk == nil {
-		clk = func() time.Time { return time.Now().UTC() }
 	}
 	return &CredentialProvider{
 		issuer:   cfg.Issuer,
