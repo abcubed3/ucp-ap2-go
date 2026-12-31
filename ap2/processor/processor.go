@@ -319,6 +319,7 @@ func (p *Processor) VerifyAndSettlePayment(ctx context.Context, req SettleReques
 		if res.Approved {
 			ev.ReceiptStatus = receipt.StatusSuccess
 		} else {
+			ev.Outcome = telemetry.OutcomeFailure
 			ev.ReceiptStatus = receipt.StatusError
 			if res.ErrorCode != "" {
 				ev.ErrCode = res.ErrorCode

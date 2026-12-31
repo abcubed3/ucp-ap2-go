@@ -1309,6 +1309,142 @@ func TestOTelSDKV02MultiRoleAndEmbeddedActions(t *testing.T) {
 	}
 }
 
+func TestProcessorDeclineOTelSDKSpansAndMetrics(t *testing.T) {
+	t.Parallel()
+
+	spanExporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExporter))
+	t.Cleanup(func() { _ = tp.Shutdown(t.Context()) })
+
+	metricReader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
+	t.Cleanup(func() { _ = mp.Shutdown(t.Context()) })
+
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+	obs := ap2otel.NewObserver(
+		ap2otel.WithTracerProvider(tp),
+		ap2otel.WithMeterProvider(mp),
+		ap2otel.WithClock(fixedClock),
+	)
+
+	userPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(user): %v", err)
+	}
+	merchPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(merch): %v", err)
+	}
+	mppPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(mpp): %v", err)
+	}
+
+	checkoutJSON := map[string]any{
+		"id":       "chk_decl_otel",
+		"currency": "USD",
+		"merchant": map[string]any{"id": "merch_otel", "name": "OTel Store"},
+		"totals":   []map[string]any{{"type": "total", "amount": 1500}},
+	}
+	chkJWT, chkHash, err := vdc.SignCheckoutJWT(merchPriv, checkoutJSON, vdc.CheckoutJWTConfig{KeyID: "merch-1"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT: %v", err)
+	}
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash).
+		Payee(mandate.Merchant{ID: "merch_otel", Name: "OTel Store"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 1500}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "card_1", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("Build(PaymentMandate): %v", err)
+	}
+	payChain, err := vdc.IssueDirectPaymentMandate(userPriv, pm, vdc.MandateIssueOptions{
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "https://mpp.example",
+			Nonce:        "n_decl_otel",
+			IssuedAt:     now.Unix(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("IssueDirectPaymentMandate: %v", err)
+	}
+
+	mpp, err := processor.New(processor.Config{
+		Issuer:   "https://mpp.example",
+		Signer:   mppPriv,
+		KeyID:    "mpp-1",
+		Clock:    fixedClock,
+		Observer: obs,
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("processor.New: %v", err)
+	}
+
+	res, err := mpp.VerifyAndSettlePayment(t.Context(), processor.SettleRequest{
+		PaymentMandateChain: payChain,
+		CheckoutJWT:         chkJWT,
+		MerchantPublicKey:   &merchPriv.PublicKey,
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			return processor.AuthorizeDecision{
+				Approved:         false,
+				PaymentID:        "pay_decl_otel",
+				ErrorCode:        receipt.ErrCodeInvalidCredential,
+				ErrorDescription: "gateway decline",
+			}, nil
+		},
+	})
+	if err != nil || res == nil || res.Approved {
+		t.Fatalf("VerifyAndSettlePayment decline = (%+v, %v), want Approved=false and err=nil", res, err)
+	}
+
+	var foundRoleSpan bool
+	for _, sp := range spanExporter.GetSpans() {
+		if sp.Name != ap2otel.SpanRoleOperation {
+			continue
+		}
+		foundRoleSpan = true
+		if sp.Status.Code != codes.Error {
+			t.Fatalf("role span status = %v, want %v", sp.Status.Code, codes.Error)
+		}
+		if got, ok := findAttrString(sp.Attributes, "ap2.outcome"); !ok || got != ap2telemetry.OutcomeFailure {
+			t.Fatalf("role span ap2.outcome = %q (ok=%v), want %q", got, ok, ap2telemetry.OutcomeFailure)
+		}
+		if got, ok := findAttrString(sp.Attributes, "ap2.receipt.status"); !ok || got != receipt.StatusError {
+			t.Fatalf("role span ap2.receipt.status = %q (ok=%v), want %q", got, ok, receipt.StatusError)
+		}
+		if got, ok := findAttrString(sp.Attributes, "ap2.error_code"); !ok || got != receipt.ErrCodeInvalidCredential {
+			t.Fatalf("role span ap2.error_code = %q (ok=%v), want %q", got, ok, receipt.ErrCodeInvalidCredential)
+		}
+	}
+	if !foundRoleSpan {
+		t.Fatalf("missing %s span", ap2otel.SpanRoleOperation)
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := metricReader.Collect(t.Context(), &rm); err != nil {
+		t.Fatalf("metricReader.Collect: %v", err)
+	}
+	roleMetric, ok := findMetric(rm, ap2otel.MetricRoleOperations)
+	if !ok {
+		t.Fatalf("missing %s metric", ap2otel.MetricRoleOperations)
+	}
+	if !metricHasAttr(roleMetric, attribute.String("ap2.outcome", ap2telemetry.OutcomeFailure)) {
+		t.Fatalf("expected ap2.outcome=%q in %s", ap2telemetry.OutcomeFailure, ap2otel.MetricRoleOperations)
+	}
+	if !metricHasAttr(roleMetric, attribute.String("ap2.receipt.status", receipt.StatusError)) {
+		t.Fatalf("expected ap2.receipt.status=%q in %s", receipt.StatusError, ap2otel.MetricRoleOperations)
+	}
+}
+
 func findAttrString(attrs []attribute.KeyValue, key string) (string, bool) {
 	for _, kv := range attrs {
 		if string(kv.Key) == key {

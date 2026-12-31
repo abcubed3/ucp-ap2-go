@@ -32,7 +32,8 @@ func TestVerifyCompletionRawPayloadParity(t *testing.T) {
 		t.Fatalf("ExtractAP2BlockFromJSON(baseReq): ok=%v err=%v", ok, err)
 	}
 	baseExt, err := ap2bridge.ExtractPaymentMandateFromRequest(ap2bridge.CompletionInput{
-		CompleteRequest: baseReq,
+		CompleteRequest:              baseReq,
+		AllowLegacyAP2PaymentMandate: true,
 	}, baseAP2, fx.now.Add(1*time.Minute))
 	if err != nil || baseExt == nil || baseExt.Token == "" {
 		t.Fatalf("ExtractPaymentMandateFromRequest(baseReq): ext=%+v err=%v", baseExt, err)
@@ -378,6 +379,7 @@ func TestHandleCompleteEnvelopeRejectionReceiptsReuseResolvedBlock(t *testing.T)
 		ExpectedAudience:              fx.merchantID,
 		CheckoutSessionStore:          sessionStore,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		EmitRejectionReceipts:         true,
 		VerifyOptions: verify.ChainVerifyOptions{
 			Clock: func() time.Time { return fx.now.Add(2 * time.Hour) },

@@ -110,7 +110,7 @@ func extractPaymentMandateFromRequest(
 	// 3. Opt-in / fallback legacy ap2.payment_mandate field.
 	// When a CredentialProviderPublicKey is configured, payment mandates must come
 	// from a CP-verified composite token rather than an unverified legacy field.
-	if block != nil && strings.TrimSpace(block.PaymentMandate) != "" && in.CredentialProviderPublicKey == nil {
+	if in.AllowLegacyAP2PaymentMandate && block != nil && strings.TrimSpace(block.PaymentMandate) != "" && in.CredentialProviderPublicKey == nil {
 		return &PaymentMandateExtraction{
 			Token:  strings.TrimSpace(block.PaymentMandate),
 			Source: "ap2.payment_mandate",

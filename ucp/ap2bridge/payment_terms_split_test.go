@@ -107,6 +107,7 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 			ExpectedAudience:              f.merchantID,
 			ExpectedNonce:                 chk.ID,
 			VerifyPaymentMandateInProcess: true,
+			AllowLegacyAP2PaymentMandate:  true,
 			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		})
 		if err != nil {
@@ -128,6 +129,7 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 			ExpectedAudience:              f.merchantID,
 			ExpectedNonce:                 chk.ID,
 			VerifyPaymentMandateInProcess: true,
+			AllowLegacyAP2PaymentMandate:  true,
 			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		}); !errors.Is(err, verify.ErrPaymentBindingMismatch) {
 			t.Fatalf("VerifyCompletion(split mismatch) err = %v, want ErrPaymentBindingMismatch", err)
@@ -146,6 +148,7 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 			ExpectedAudience:              f.merchantID,
 			ExpectedNonce:                 chk.ID,
 			VerifyPaymentMandateInProcess: true,
+			AllowLegacyAP2PaymentMandate:  true,
 			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		}); !errors.Is(err, payment.ErrRawPANDetected) {
 			t.Fatalf("VerifyCompletion(split raw PAN) err = %v, want ErrRawPANDetected", err)
@@ -201,6 +204,7 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 			ExpectedAudience:              f.merchantID,
 			ExpectedNonce:                 chk.ID,
 			VerifyPaymentMandateInProcess: true,
+			AllowLegacyAP2PaymentMandate:  true,
 			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		})
 		if err != nil {
@@ -233,6 +237,7 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 			ExpectedAudience:              f.merchantID,
 			ExpectedNonce:                 chk.ID,
 			VerifyPaymentMandateInProcess: true,
+			AllowLegacyAP2PaymentMandate:  true,
 			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		}); !errors.Is(err, verify.ErrCheckoutDigestMismatch) {
 			t.Fatalf("VerifyCompletion(mutated commitment) err = %v, want ErrCheckoutDigestMismatch", err)
@@ -276,6 +281,7 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 			ExpectedAudience:              f.merchantID,
 			ExpectedNonce:                 chk.ID,
 			VerifyPaymentMandateInProcess: true,
+			AllowLegacyAP2PaymentMandate:  true,
 			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		})
 		if !errors.Is(err, verify.ErrBudgetExceeded) {
@@ -329,6 +335,7 @@ func TestVerifyCompletionSplitPaymentAndDepositSchedules(t *testing.T) {
 			ExpectedAudience:              f.merchantID,
 			ExpectedNonce:                 chk.ID,
 			VerifyPaymentMandateInProcess: true,
+			AllowLegacyAP2PaymentMandate:  true,
 			VerifyOptions:                 verify.ChainVerifyOptions{Clock: func() time.Time { return now }},
 		})
 		if err != nil {
@@ -424,6 +431,7 @@ func TestWrapCheckoutServiceDepositAndNonCompletedLeaseRelease(t *testing.T) {
 		ExpectedAudience:              f.merchantID,
 		CheckoutSessionStore:          store,
 		VerifyPaymentMandateInProcess: true,
+		AllowLegacyAP2PaymentMandate:  true,
 		ResolveTrustAnchors: func(context.Context, transport.RequestMeta) (*vdc.JWK, *vdc.JWK, error) {
 			return f.userJWK, f.agentJWK, nil
 		},
