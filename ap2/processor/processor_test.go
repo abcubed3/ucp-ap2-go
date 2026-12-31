@@ -2,6 +2,7 @@ package processor_test
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -289,5 +290,152 @@ func TestFourRoleEndToEndAndDeclineRetry(t *testing.T) {
 	}
 	if fanOutCount.Load() != 3 {
 		t.Fatalf("expected 3 fan-out notifications (bad + decline + success), got %d", fanOutCount.Load())
+	}
+}
+
+func TestProcessor_ResolveChainTokenErrorPriorityBeforeSignedRejection(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+	mppPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	sentinelTokenErr := errors.New("vault token lookup failed")
+
+	var receiptIssued atomic.Bool
+	mpp, err := processor.New(processor.Config{
+		Issuer: "https://mpp.example",
+		Signer: mppPriv,
+		KeyID:  "mpp-1",
+		Clock:  fixedClock,
+		TokenResolver: func(_ context.Context, _ string) (string, error) {
+			// Delay token resolution so checkout binding fails much faster,
+			// confirming resolveChainToken error still takes priority without issuing a rejection receipt.
+			time.Sleep(10 * time.Millisecond)
+			return "", sentinelTokenErr
+		},
+		OnReceiptIssued: func(_ context.Context, _ *processor.SettleResult) {
+			receiptIssued.Store(true)
+		},
+	})
+	if err != nil {
+		t.Fatalf("processor.New: %v", err)
+	}
+
+	res, err := mpp.VerifyAndSettlePayment(t.Context(), processor.SettleRequest{
+		PaymentToken: "opaque_tok_err",
+		// Missing both CheckoutJWT and ExpectedCheckoutHash -> immediate ErrMissingCheckoutBinding.
+		Authorizer: func(_ context.Context, _ processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			t.Fatalf("authorizer must not be called")
+			return processor.AuthorizeDecision{}, nil
+		},
+	})
+	if !errors.Is(err, sentinelTokenErr) {
+		t.Fatalf("expected sentinelTokenErr priority, got %v", err)
+	}
+	if res != nil {
+		t.Fatalf("expected nil SettleResult on resolveChainToken error, got %+v", res)
+	}
+	if receiptIssued.Load() {
+		t.Fatalf("OnReceiptIssued must not fire when resolveChainToken fails")
+	}
+}
+
+func TestProcessor_OpaqueTokenNonSHA256SDAlgRecomputesDigestOnly(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fixedClock := func() time.Time { return now }
+
+	userPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	merchPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	mppPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	userJWK, _ := vdc.JWKFromPublicKey(&userPriv.PublicKey)
+
+	chkJWT, _, err := vdc.SignCheckoutJWT(merchPriv, map[string]any{
+		"id":       "chk_sha384",
+		"currency": "USD",
+		"merchant": map[string]any{"id": "merch_384", "name": "SHA384 Store", "website": "https://sha384.example"},
+		"totals":   []map[string]any{{"type": "total", "amount": 4200}},
+	}, vdc.CheckoutJWTConfig{KeyID: "merch-384"})
+	if err != nil {
+		t.Fatalf("SignCheckoutJWT: %v", err)
+	}
+	chkHash384, err := vdc.DigestTokenWithAlg(vdc.HashAlgSHA384, chkJWT)
+	if err != nil {
+		t.Fatalf("DigestTokenWithAlg(sha-384): %v", err)
+	}
+
+	pm, err := mandate.NewPaymentMandateBuilder().
+		TransactionID(chkHash384).
+		Payee(mandate.Merchant{ID: "merch_384", Name: "SHA384 Store", Website: "https://sha384.example"}).
+		PaymentAmount(mandate.Amount{Currency: "USD", Amount: 4200}).
+		PaymentInstrument(mandate.PaymentInstrument{ID: "pm_384", Type: "card"}).
+		IssuedAt(now.Unix()).
+		ExpiresAt(now.Add(15 * time.Minute).Unix()).
+		Build()
+	if err != nil {
+		t.Fatalf("PaymentMandate Build: %v", err)
+	}
+	payChain384, err := vdc.IssueDirectPaymentMandate(userPriv, pm, vdc.MandateIssueOptions{
+		CNF:                 userJWK,
+		SDAlg:               vdc.HashAlgSHA384,
+		SelectivelyDisclose: []string{"payment_amount"},
+		KeyBinding: &vdc.KeyBindingOptions{
+			HolderSigner: userPriv,
+			Audience:     "https://mpp.example",
+			Nonce:        "n_sha384",
+			IssuedAt:     now.Unix(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("IssueDirectPaymentMandate(sha-384): %v", err)
+	}
+
+	var merchKeyCalls atomic.Int32
+	mpp, err := processor.New(processor.Config{
+		Issuer: "https://mpp.example",
+		Signer: mppPriv,
+		KeyID:  "mpp-1",
+		Clock:  fixedClock,
+		TokenResolver: func(_ context.Context, tok string) (string, error) {
+			if tok != "opaque_sha384" {
+				return "", errors.New("unknown token")
+			}
+			return payChain384, nil
+		},
+		ChainVerifyBase: verify.ChainVerifyOptions{
+			RootKey:                      &userPriv.PublicKey,
+			AllowMissingExpectedAudNonce: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("processor.New: %v", err)
+	}
+
+	res, err := mpp.VerifyAndSettlePayment(t.Context(), processor.SettleRequest{
+		PaymentToken:         "opaque_sha384",
+		CheckoutJWT:          chkJWT,
+		ExpectedCheckoutHash: chkHash384,
+		MerchantKeyProvider: vdc.KeyProviderFunc(func(_ context.Context, _ vdc.JWSHeader, _ time.Time) (crypto.PublicKey, error) {
+			merchKeyCalls.Add(1)
+			return &merchPriv.PublicKey, nil
+		}),
+		Authorizer: func(_ context.Context, in processor.AuthorizeInput) (processor.AuthorizeDecision, error) {
+			if in.TransactionID != chkHash384 {
+				t.Fatalf("unexpected transaction_id: got %q, want %q", in.TransactionID, chkHash384)
+			}
+			return processor.AuthorizeDecision{
+				Approved:              true,
+				PaymentID:             "pay_sha384_ok",
+				PSPConfirmationID:     "psp_384",
+				NetworkConfirmationID: "net_384",
+			}, nil
+		},
+	})
+	if err != nil || !res.Approved {
+		t.Fatalf("VerifyAndSettlePayment(sha-384 opaque): approved=%v err=%v", res != nil && res.Approved, err)
+	}
+	if merchKeyCalls.Load() != 1 {
+		t.Fatalf("expected MerchantKeyProvider to be called once, got %d", merchKeyCalls.Load())
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"ap2.abcubed3.dev/jcs"
@@ -129,22 +130,145 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 		finishVerifyEvent(endSpan, &ev, clk, now, &err)
 	}()
 
-	// Step 1: Verify CheckoutMandateToken chain & constraints (isolating merchant
-	// checkout_jwt signature verification to Step 2 for unambiguous step attribution).
+	fixedNow := func() time.Time { return now }
+	allowedRecAlgs := opts.AllowedReceiptAlgs
+	if len(allowedRecAlgs) == 0 {
+		allowedRecAlgs = opts.ChainOptions.AllowedAlgs
+	}
+
+	hasExplicitMerchRecKey := opts.MerchantReceiptKey != nil || opts.MerchantReceiptKeyProvider != nil
+
+	workerCtx, cancelWorkers := context.WithCancel(roleCtx)
+	defer cancelWorkers()
+
+	var (
+		wg sync.WaitGroup
+
+		// Step 3 parallel crypto state (populated when explicit receipt key/provider is set).
+		chkRecKeyErr error
+		chkRec       *receipt.CheckoutReceipt
+		chkRecErr    error
+
+		// Step 4 parallel crypto state.
+		payRes       *VerifiedPaymentChain
+		payCryptoErr error
+
+		// Step 5 parallel crypto state.
+		payRecKeyErr error
+		payRec       *receipt.PaymentReceipt
+		payRecErr    error
+	)
+
+	if hasExplicitMerchRecKey {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var pub crypto.PublicKey
+			pub, chkRecKeyErr = resolveVerificationKey(workerCtx, opts.MerchantReceiptKey, opts.MerchantReceiptKeyProvider, bundle.CheckoutReceiptJWT, now)
+			if chkRecKeyErr != nil {
+				return
+			}
+			chkRec, chkRecErr = receipt.VerifyCheckoutReceiptWithOptions(pub, bundle.CheckoutReceiptJWT, receipt.VerifyOptions{
+				ExpectedTyp:     opts.ExpectedCheckoutReceiptTyp,
+				AllowedAlgs:     allowedRecAlgs,
+				AllowHighSECDSA: opts.ChainOptions.AllowHighSECDSA,
+			})
+		}()
+	}
+
+	payOpts := opts.ChainOptions
+	payOpts.Observer = nil
+	payOpts.Clock = fixedNow
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		payRes, payCryptoErr = verifyPaymentChainCrypto(workerCtx, bundle.PaymentMandateToken, payOpts, now)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var pub crypto.PublicKey
+		pub, payRecKeyErr = resolveVerificationKey(workerCtx, opts.ProcessorKey, opts.ProcessorKeyProvider, bundle.PaymentReceiptJWT, now)
+		if payRecKeyErr != nil {
+			return
+		}
+		payRec, payRecErr = receipt.VerifyPaymentReceiptWithOptions(pub, bundle.PaymentReceiptJWT, receipt.VerifyOptions{
+			ExpectedTyp:     opts.ExpectedPaymentReceiptTyp,
+			AllowedAlgs:     allowedRecAlgs,
+			AllowHighSECDSA: opts.ChainOptions.AllowHighSECDSA,
+		})
+	}()
+
+	// Steps 1 & 2 on the main goroutine (concurrent with Steps 3, 4, and 5 crypto).
 	step1Opts := opts.ChainOptions
 	step1Opts.Observer = nil
-	step1Opts.Clock = func() time.Time { return now }
+	step1Opts.Clock = fixedNow
 	step1Opts.MerchantPublicKey = nil
 	step1Opts.MerchantKeyProvider = nil
 	step1Opts.CheckoutPayload = nil
 	step1Opts.AllowMissingCheckoutPayload = true
 
-	chkRes, err := VerifyCheckoutMandateChain(roleCtx, bundle.CheckoutMandateToken, step1Opts)
-	if err != nil {
-		if errors.Is(err, ErrCheckoutDigestMismatch) {
-			return nil, &DisputeError{Step: DisputeStepCheckoutJWT, StepName: "checkout_jwt", Err: err}
+	var (
+		step1Err error
+		step2Err error
+		merchPub crypto.PublicKey
+	)
+	chkRes, chkErr := VerifyCheckoutMandateChain(roleCtx, bundle.CheckoutMandateToken, step1Opts)
+	if chkErr != nil {
+		if errors.Is(chkErr, ErrCheckoutDigestMismatch) {
+			step1Err = &DisputeError{Step: DisputeStepCheckoutJWT, StepName: "checkout_jwt", Err: chkErr}
+		} else {
+			step1Err = &DisputeError{Step: DisputeStepCheckoutMandate, StepName: "checkout_mandate", Err: chkErr}
 		}
-		return nil, &DisputeError{Step: DisputeStepCheckoutMandate, StepName: "checkout_mandate", Err: err}
+		cancelWorkers()
+	} else {
+		var keyErr error
+		merchPub, keyErr = resolveVerificationKey(roleCtx, opts.ChainOptions.MerchantPublicKey, opts.ChainOptions.MerchantKeyProvider, chkRes.ClosedMandate.CheckoutJWT, now)
+		if keyErr != nil {
+			step2Err = &DisputeError{Step: DisputeStepCheckoutJWT, StepName: "checkout_jwt", Err: keyErr}
+		} else {
+			parsedChkJWT, jwtErr := vdc.VerifyCheckoutJWT(merchPub, chkRes.ClosedMandate.CheckoutJWT, chkRes.ClosedMandate.CheckoutHash, chkRes.SDAlg, opts.ChainOptions.CheckoutJWTConfig)
+			if jwtErr != nil {
+				step2Err = &DisputeError{Step: DisputeStepCheckoutJWT, StepName: "checkout_jwt", Err: mapVDCError(jwtErr)}
+			} else if len(opts.ChainOptions.CheckoutPayload) > 0 {
+				canonSupplied, canonErr := jcs.Canonicalize(opts.ChainOptions.CheckoutPayload)
+				if canonErr != nil {
+					step2Err = &DisputeError{
+						Step:     DisputeStepCheckoutJWT,
+						StepName: "checkout_jwt",
+						Err:      fmt.Errorf("%w: supplied CheckoutPayload: %w", ErrCheckoutDigestMismatch, canonErr),
+					}
+				} else {
+					canonJWT, jwtCanonErr := jcs.Canonicalize(parsedChkJWT.Payload)
+					if jwtCanonErr != nil {
+						step2Err = &DisputeError{
+							Step:     DisputeStepCheckoutJWT,
+							StepName: "checkout_jwt",
+							Err:      fmt.Errorf("%w: checkout_jwt payload: %w", ErrCheckoutDigestMismatch, jwtCanonErr),
+						}
+					} else if subtle.ConstantTimeCompare(canonSupplied, canonJWT) != 1 {
+						step2Err = &DisputeError{
+							Step:     DisputeStepCheckoutJWT,
+							StepName: "checkout_jwt",
+							Err:      fmt.Errorf("%w: supplied CheckoutPayload differs from checkout_jwt payload", ErrCheckoutDigestMismatch),
+						}
+					}
+				}
+			}
+		}
+		if step2Err != nil {
+			cancelWorkers()
+		}
+	}
+
+	wg.Wait()
+
+	// Post-barrier sequential evaluation strictly in Step 1 -> 5 order.
+
+	// Step 1: CheckoutMandateToken chain & constraints.
+	if step1Err != nil {
+		return nil, step1Err
 	}
 	ev.Mode = chkRes.Mode
 	ev.ChainDepth = chkRes.ChainDepth
@@ -156,51 +280,25 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 		ev.VCT = "mandate.checkout.1"
 	}
 
-	// Step 2: Independently verify Merchant signature on checkout_jwt (digest parity
-	// was verified in Step 1 and is re-checked by vdc.VerifyCheckoutJWT).
-	merchPub, err := resolveVerificationKey(roleCtx, opts.ChainOptions.MerchantPublicKey, opts.ChainOptions.MerchantKeyProvider, chkRes.ClosedMandate.CheckoutJWT, now)
-	if err != nil {
-		return nil, &DisputeError{Step: DisputeStepCheckoutJWT, StepName: "checkout_jwt", Err: err}
-	}
-	parsedChkJWT, err := vdc.VerifyCheckoutJWT(merchPub, chkRes.ClosedMandate.CheckoutJWT, chkRes.ClosedMandate.CheckoutHash, chkRes.SDAlg, opts.ChainOptions.CheckoutJWTConfig)
-	if err != nil {
-		return nil, &DisputeError{Step: DisputeStepCheckoutJWT, StepName: "checkout_jwt", Err: mapVDCError(err)}
-	}
-	if len(opts.ChainOptions.CheckoutPayload) > 0 {
-		canonSupplied, err := jcs.Canonicalize(opts.ChainOptions.CheckoutPayload)
-		if err != nil {
-			return nil, &DisputeError{
-				Step:     DisputeStepCheckoutJWT,
-				StepName: "checkout_jwt",
-				Err:      fmt.Errorf("%w: supplied CheckoutPayload: %w", ErrCheckoutDigestMismatch, err),
-			}
-		}
-		canonJWT, err := jcs.Canonicalize(parsedChkJWT.Payload)
-		if err != nil {
-			return nil, &DisputeError{
-				Step:     DisputeStepCheckoutJWT,
-				StepName: "checkout_jwt",
-				Err:      fmt.Errorf("%w: checkout_jwt payload: %w", ErrCheckoutDigestMismatch, err),
-			}
-		}
-		if subtle.ConstantTimeCompare(canonSupplied, canonJWT) != 1 {
-			return nil, &DisputeError{
-				Step:     DisputeStepCheckoutJWT,
-				StepName: "checkout_jwt",
-				Err:      fmt.Errorf("%w: supplied CheckoutPayload differs from checkout_jwt payload", ErrCheckoutDigestMismatch),
-			}
-		}
+	// Step 2: checkout_jwt merchant signature and payload parity.
+	if step2Err != nil {
+		return nil, step2Err
 	}
 
-	// Step 3: Verify CheckoutReceiptJWT Merchant signature, Status == "Success", and Reference binding.
-	merchRecKey := opts.MerchantReceiptKey
-	merchRecProvider := opts.MerchantReceiptKeyProvider
-	if merchRecKey == nil && merchRecProvider == nil {
-		merchRecKey = merchPub
+	// Step 3: CheckoutReceiptJWT Merchant signature, Status == "Success", and Reference binding.
+	if !hasExplicitMerchRecKey {
+		var pub crypto.PublicKey
+		pub, chkRecKeyErr = resolveVerificationKey(roleCtx, merchPub, nil, bundle.CheckoutReceiptJWT, now)
+		if chkRecKeyErr == nil {
+			chkRec, chkRecErr = receipt.VerifyCheckoutReceiptWithOptions(pub, bundle.CheckoutReceiptJWT, receipt.VerifyOptions{
+				ExpectedTyp:     opts.ExpectedCheckoutReceiptTyp,
+				AllowedAlgs:     allowedRecAlgs,
+				AllowHighSECDSA: opts.ChainOptions.AllowHighSECDSA,
+			})
+		}
 	}
-	merchRecPub, err := resolveVerificationKey(roleCtx, merchRecKey, merchRecProvider, bundle.CheckoutReceiptJWT, now)
-	if err != nil {
-		return nil, &DisputeError{Step: DisputeStepCheckoutReceipt, StepName: "checkout_receipt", Err: err}
+	if chkRecKeyErr != nil {
+		return nil, &DisputeError{Step: DisputeStepCheckoutReceipt, StepName: "checkout_receipt", Err: chkRecKeyErr}
 	}
 	expectedChkRef, err := receipt.MandateReference(bundle.CheckoutMandateToken)
 	if err != nil {
@@ -213,30 +311,28 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 			Err:      fmt.Errorf("%w: closed checkout reference mismatch", receipt.ErrMandateHashMismatch),
 		}
 	}
-	allowedRecAlgs := opts.AllowedReceiptAlgs
-	if len(allowedRecAlgs) == 0 {
-		allowedRecAlgs = opts.ChainOptions.AllowedAlgs
+	if chkRecErr != nil {
+		return nil, &DisputeError{Step: DisputeStepCheckoutReceipt, StepName: "checkout_receipt", Err: chkRecErr}
 	}
-	chkRec, err := receipt.VerifyCheckoutReceiptWithOptions(merchRecPub, bundle.CheckoutReceiptJWT, receipt.VerifyOptions{
-		ExpectedReference:   expectedChkRef,
-		ExpectedTyp:         opts.ExpectedCheckoutReceiptTyp,
-		AllowedAlgs:         allowedRecAlgs,
-		HasReferenceInStore: opts.HasCheckoutReferenceInStore,
-		AllowHighSECDSA:     opts.ChainOptions.AllowHighSECDSA,
-	})
-	if err != nil && opts.ChainOptions.AllowHighSECDSA && errors.Is(err, receipt.ErrMandateHashMismatch) && chkRes.ParsedChain != nil {
+	chkRefMatched := subtle.ConstantTimeCompare([]byte(chkRec.Reference), []byte(expectedChkRef)) == 1
+	if !chkRefMatched && opts.ChainOptions.AllowHighSECDSA && chkRes.ParsedChain != nil {
 		if rawRef, rawErr := vdc.DigestTokenWithAlg(chkRes.ParsedChain.TerminalHop.SDAlg, chkRes.ParsedChain.TerminalHop.IssuerJWT); rawErr == nil && rawRef != expectedChkRef {
-			chkRec, err = receipt.VerifyCheckoutReceiptWithOptions(merchRecPub, bundle.CheckoutReceiptJWT, receipt.VerifyOptions{
-				ExpectedReference:   rawRef,
-				ExpectedTyp:         opts.ExpectedCheckoutReceiptTyp,
-				AllowedAlgs:         allowedRecAlgs,
-				HasReferenceInStore: opts.HasCheckoutReferenceInStore,
-				AllowHighSECDSA:     true,
-			})
+			chkRefMatched = subtle.ConstantTimeCompare([]byte(chkRec.Reference), []byte(rawRef)) == 1
 		}
 	}
-	if err != nil {
-		return nil, &DisputeError{Step: DisputeStepCheckoutReceipt, StepName: "checkout_receipt", Err: err}
+	if !chkRefMatched {
+		return nil, &DisputeError{
+			Step:     DisputeStepCheckoutReceipt,
+			StepName: "checkout_receipt",
+			Err:      fmt.Errorf("%w: got %q, want %q", receipt.ErrMandateHashMismatch, chkRec.Reference, expectedChkRef),
+		}
+	}
+	if opts.HasCheckoutReferenceInStore != nil && !opts.HasCheckoutReferenceInStore(chkRec.Reference) {
+		return nil, &DisputeError{
+			Step:     DisputeStepCheckoutReceipt,
+			StepName: "checkout_receipt",
+			Err:      fmt.Errorf("%w: %q", receipt.ErrUnknownReference, chkRec.Reference),
+		}
 	}
 	if chkRec.Status != receipt.StatusSuccess {
 		ev.ReceiptStatus = chkRec.Status
@@ -248,16 +344,15 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 	}
 	ev.ReceiptStatus = chkRec.Status
 
-	// Step 4: Verify PaymentMandateToken chain bound to checkout_hash and (if autonomous) open_checkout_sd_hash.
-	payOpts := opts.ChainOptions
-	payOpts.Observer = nil
-	payOpts.Clock = func() time.Time { return now }
+	// Step 4: PaymentMandateToken chain bound to checkout_hash and (if autonomous) open_checkout_sd_hash.
+	if payCryptoErr != nil {
+		return nil, &DisputeError{Step: DisputeStepPaymentMandate, StepName: "payment_mandate", Err: payCryptoErr}
+	}
 	payOpts.ExpectedTransactionID = chkRes.ClosedMandate.CheckoutHash
 	if len(chkRes.OpenMandates) > 0 {
 		payOpts.ExpectedOpenCheckoutHash = chkRes.OpenCheckoutSDHash
 	}
-	payRes, err := VerifyPaymentMandateChain(roleCtx, bundle.PaymentMandateToken, payOpts)
-	if err != nil {
+	if err := evaluatePaymentChainBindings(payRes, bundle.PaymentMandateToken, payOpts, now); err != nil {
 		return nil, &DisputeError{Step: DisputeStepPaymentMandate, StepName: "payment_mandate", Err: err}
 	}
 	if payRes.ChainDepth > ev.ChainDepth {
@@ -279,10 +374,9 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 		return nil, &DisputeError{Step: DisputeStepPaymentMandate, StepName: "payment_mandate", Err: err}
 	}
 
-	// Step 5: Verify PaymentReceiptJWT processor signature, Status == "Success", and Reference binding.
-	procPub, err := resolveVerificationKey(roleCtx, opts.ProcessorKey, opts.ProcessorKeyProvider, bundle.PaymentReceiptJWT, now)
-	if err != nil {
-		return nil, &DisputeError{Step: DisputeStepPaymentReceipt, StepName: "payment_receipt", Err: err}
+	// Step 5: PaymentReceiptJWT processor signature, Status == "Success", and Reference binding.
+	if payRecKeyErr != nil {
+		return nil, &DisputeError{Step: DisputeStepPaymentReceipt, StepName: "payment_receipt", Err: payRecKeyErr}
 	}
 	expectedPayRef, err := receipt.MandateReference(bundle.PaymentMandateToken)
 	if err != nil {
@@ -295,26 +389,28 @@ func VerifyDispute(ctx context.Context, bundle DisputeBundle, opts DisputeVerify
 			Err:      fmt.Errorf("%w: closed payment reference mismatch", receipt.ErrMandateHashMismatch),
 		}
 	}
-	payRec, err := receipt.VerifyPaymentReceiptWithOptions(procPub, bundle.PaymentReceiptJWT, receipt.VerifyOptions{
-		ExpectedReference:   expectedPayRef,
-		ExpectedTyp:         opts.ExpectedPaymentReceiptTyp,
-		AllowedAlgs:         allowedRecAlgs,
-		HasReferenceInStore: opts.HasPaymentReferenceInStore,
-		AllowHighSECDSA:     opts.ChainOptions.AllowHighSECDSA,
-	})
-	if err != nil && opts.ChainOptions.AllowHighSECDSA && errors.Is(err, receipt.ErrMandateHashMismatch) && payRes.ParsedChain != nil {
+	if payRecErr != nil {
+		return nil, &DisputeError{Step: DisputeStepPaymentReceipt, StepName: "payment_receipt", Err: payRecErr}
+	}
+	payRefMatched := subtle.ConstantTimeCompare([]byte(payRec.Reference), []byte(expectedPayRef)) == 1
+	if !payRefMatched && opts.ChainOptions.AllowHighSECDSA && payRes.ParsedChain != nil {
 		if rawRef, rawErr := vdc.DigestTokenWithAlg(payRes.ParsedChain.TerminalHop.SDAlg, payRes.ParsedChain.TerminalHop.IssuerJWT); rawErr == nil && rawRef != expectedPayRef {
-			payRec, err = receipt.VerifyPaymentReceiptWithOptions(procPub, bundle.PaymentReceiptJWT, receipt.VerifyOptions{
-				ExpectedReference:   rawRef,
-				ExpectedTyp:         opts.ExpectedPaymentReceiptTyp,
-				AllowedAlgs:         allowedRecAlgs,
-				HasReferenceInStore: opts.HasPaymentReferenceInStore,
-				AllowHighSECDSA:     true,
-			})
+			payRefMatched = subtle.ConstantTimeCompare([]byte(payRec.Reference), []byte(rawRef)) == 1
 		}
 	}
-	if err != nil {
-		return nil, &DisputeError{Step: DisputeStepPaymentReceipt, StepName: "payment_receipt", Err: err}
+	if !payRefMatched {
+		return nil, &DisputeError{
+			Step:     DisputeStepPaymentReceipt,
+			StepName: "payment_receipt",
+			Err:      fmt.Errorf("%w: got %q, want %q", receipt.ErrMandateHashMismatch, payRec.Reference, expectedPayRef),
+		}
+	}
+	if opts.HasPaymentReferenceInStore != nil && !opts.HasPaymentReferenceInStore(payRec.Reference) {
+		return nil, &DisputeError{
+			Step:     DisputeStepPaymentReceipt,
+			StepName: "payment_receipt",
+			Err:      fmt.Errorf("%w: %q", receipt.ErrUnknownReference, payRec.Reference),
+		}
 	}
 	if payRec.Status != receipt.StatusSuccess {
 		ev.ReceiptStatus = payRec.Status
