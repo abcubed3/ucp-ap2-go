@@ -603,14 +603,9 @@ func (r *HostRouter) executeMethod(ctx context.Context, req *Request) (any, erro
 		if err := r.checkLifecycle(key, MethodComplete); err != nil {
 			return nil, err
 		}
-		ap2Locked, err := r.isAP2Locked(ctx, params.CheckoutID, false)
-		if err != nil {
-			return nil, err
-		}
-
 		var verified *CompletionVerificationResult
-		switch {
-		case r.cfg.completionVerifier != nil:
+		if r.cfg.completionVerifier != nil {
+			var err error
 			verified, err = r.cfg.completionVerifier(ctx, params)
 			if err != nil {
 				return nil, err
@@ -618,18 +613,25 @@ func (r *HostRouter) executeMethod(ctx context.Context, req *Request) (any, erro
 			if verified == nil || !verified.Verified {
 				return nil, NewRPCError(CodeInvalidState, "checkout completion verification returned unverified outcome", ErrCompletionNotVerified)
 			}
-		case ap2Locked:
-			return nil, NewRPCError(
-				CodeAP2LockViolation,
-				"AP2-locked checkout cannot complete without authoritative server verification",
-				negotiate.ErrAP2SessionLockViolation,
-			)
-		case !r.cfg.allowUnverifiedComplete:
-			return nil, NewRPCError(
-				CodeInvalidState,
-				"checkout completion requires authoritative verification unless unverified completion is explicitly allowed",
-				ErrCompletionNotVerified,
-			)
+		} else {
+			ap2Locked, err := r.isAP2Locked(ctx, params.CheckoutID, false)
+			if err != nil {
+				return nil, err
+			}
+			if ap2Locked {
+				return nil, NewRPCError(
+					CodeAP2LockViolation,
+					"AP2-locked checkout cannot complete without authoritative server verification",
+					negotiate.ErrAP2SessionLockViolation,
+				)
+			}
+			if !r.cfg.allowUnverifiedComplete {
+				return nil, NewRPCError(
+					CodeInvalidState,
+					"checkout completion requires authoritative verification unless unverified completion is explicitly allowed",
+					ErrCompletionNotVerified,
+				)
+			}
 		}
 
 		var res *CompleteResult
@@ -641,6 +643,7 @@ func (r *HostRouter) executeMethod(ctx context.Context, req *Request) (any, erro
 				handlerParams.OrderID = verified.OrderID
 				handlerParams.Order = verified.Checkout.Order
 			}
+			var err error
 			res, err = r.handlers.OnComplete(ctx, handlerParams)
 			if err != nil {
 				return nil, err
