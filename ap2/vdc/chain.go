@@ -461,7 +461,7 @@ func VerifyChain(ctx context.Context, chainToken string, opts VerifyChainOptions
 		}
 
 		if _, hasIAT := hopParsed.Claims["iat"]; !hasIAT {
-			return nil, fmt.Errorf("%w: hop %d KB-SD-JWT missing required iat claim", ErrSignatureInvalid, i)
+			return nil, fmt.Errorf("%w: hop %d KB-SD-JWT missing required iat claim", ErrMalformedToken, i)
 		}
 		if isLast && !opts.AllowPendingDelegation {
 			if err := validateKBTimes(hopParsed.Claims, now, skew, opts.MaxKeyBindingAge); err != nil {
@@ -595,7 +595,7 @@ func splitSDJWTSegments(token string) (rawSDJWTSegments, error) {
 	}
 	kbJWT := parts[len(parts)-1]
 	if kbJWT != "" && len(strings.Split(kbJWT, ".")) != 3 {
-		return rawSDJWTSegments{}, fmt.Errorf("%w: malformed trailing kb+jwt", ErrSignatureInvalid)
+		return rawSDJWTSegments{}, fmt.Errorf("%w: malformed trailing kb+jwt", ErrMalformedToken)
 	}
 	return rawSDJWTSegments{
 		issuerJWT:   parts[0],
@@ -666,13 +666,13 @@ func verifyTerminalAudAndNonce(claims map[string]any, opts VerifyChainOptions, h
 	if opts.ExpectedAudience != "" {
 		rawAud, ok := claims["aud"]
 		if !ok || !audienceMatches(rawAud, opts.ExpectedAudience) {
-			return fmt.Errorf("%w: terminal hop %d aud mismatch", ErrSignatureInvalid, hopIdx)
+			return fmt.Errorf("%w: terminal hop %d aud mismatch", ErrAudienceMismatch, hopIdx)
 		}
 	}
 	if opts.ExpectedNonce != "" {
 		nonce, ok := claims["nonce"].(string)
 		if !ok || !hmac.Equal([]byte(nonce), []byte(opts.ExpectedNonce)) {
-			return fmt.Errorf("%w: terminal hop %d nonce mismatch", ErrSignatureInvalid, hopIdx)
+			return fmt.Errorf("%w: terminal hop %d nonce mismatch", ErrNonceMismatch, hopIdx)
 		}
 	}
 	return nil

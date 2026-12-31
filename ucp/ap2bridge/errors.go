@@ -117,6 +117,9 @@ func MapVerificationError(err error) error {
 		errors.Is(err, verify.ErrCritUnsupported),
 		errors.Is(err, verify.ErrCNFKeyMismatch),
 		errors.Is(err, verify.ErrDisclosureTampered),
+		errors.Is(err, verify.ErrMissingKeyBinding),
+		errors.Is(err, verify.ErrAudienceMismatch),
+		errors.Is(err, verify.ErrNonceMismatch),
 		errors.Is(err, vdc.ErrSignatureInvalid),
 		errors.Is(err, vdc.ErrExpired),
 		errors.Is(err, vdc.ErrNotYetValid),
@@ -125,6 +128,8 @@ func MapVerificationError(err error) error {
 		errors.Is(err, vdc.ErrCNFKeyMismatch),
 		errors.Is(err, vdc.ErrDisclosureTampered),
 		errors.Is(err, vdc.ErrMissingKeyBinding),
+		errors.Is(err, vdc.ErrAudienceMismatch),
+		errors.Is(err, vdc.ErrNonceMismatch),
 		errors.Is(err, vdc.ErrInvalidJWK):
 		return transport.NewStatusError(http.StatusUnauthorized, code, msg, err)
 	case errors.Is(err, ErrMandateRequired),
@@ -136,6 +141,11 @@ func MapVerificationError(err error) error {
 		errors.Is(err, ErrMissingReceipt),
 		errors.Is(err, ErrReceiptOrderMismatch),
 		errors.Is(err, mandate.ErrInvalidMandate),
+		errors.Is(err, verify.ErrInvalidMandate),
+		errors.Is(err, vdc.ErrInvalidChain),
+		errors.Is(err, vdc.ErrMalformedToken),
+		errors.Is(err, vdc.ErrMissingAudienceOrNonce),
+		errors.Is(err, vdc.ErrLowEntropyCheckoutJWT),
 		errors.Is(err, payment.ErrRawPANDetected),
 		errors.Is(err, payment.ErrInvalidCredential),
 		errors.Is(err, payment.ErrInvalidAuthAction):
@@ -187,9 +197,23 @@ func ap2BridgeReasonCode(err error) string {
 		errors.Is(err, vdc.ErrCritUnsupported),
 		errors.Is(err, vdc.ErrCNFKeyMismatch),
 		errors.Is(err, vdc.ErrDisclosureTampered),
-		errors.Is(err, vdc.ErrMissingKeyBinding),
 		errors.Is(err, vdc.ErrInvalidJWK):
 		return CodeMandateInvalidSignature
+	case errors.Is(err, verify.ErrMissingKeyBinding),
+		errors.Is(err, vdc.ErrMissingKeyBinding):
+		return "missing_key_binding"
+	case errors.Is(err, verify.ErrAudienceMismatch),
+		errors.Is(err, vdc.ErrAudienceMismatch):
+		return "audience_mismatch"
+	case errors.Is(err, verify.ErrNonceMismatch),
+		errors.Is(err, vdc.ErrNonceMismatch):
+		return "nonce_mismatch"
+	case errors.Is(err, verify.ErrInvalidMandate),
+		errors.Is(err, vdc.ErrInvalidChain),
+		errors.Is(err, vdc.ErrMalformedToken),
+		errors.Is(err, vdc.ErrMissingAudienceOrNonce),
+		errors.Is(err, vdc.ErrLowEntropyCheckoutJWT):
+		return "invalid_mandate"
 	case errors.Is(err, ErrReplayDetected):
 		return "replay_detected"
 	case errors.Is(err, ErrCumulativeBudgetExceeded):
@@ -280,11 +304,16 @@ func receiptActionErrorCode(cause error) string {
 		errors.Is(cause, verify.ErrNotYetValid),
 		errors.Is(cause, verify.ErrCNFKeyMismatch),
 		errors.Is(cause, verify.ErrDisclosureTampered),
+		errors.Is(cause, verify.ErrMissingKeyBinding),
+		errors.Is(cause, verify.ErrAudienceMismatch),
+		errors.Is(cause, verify.ErrNonceMismatch),
 		errors.Is(cause, vdc.ErrSignatureInvalid),
 		errors.Is(cause, vdc.ErrExpired),
 		errors.Is(cause, vdc.ErrNotYetValid),
 		errors.Is(cause, vdc.ErrCNFKeyMismatch),
-		errors.Is(cause, vdc.ErrMissingKeyBinding):
+		errors.Is(cause, vdc.ErrMissingKeyBinding),
+		errors.Is(cause, vdc.ErrAudienceMismatch),
+		errors.Is(cause, vdc.ErrNonceMismatch):
 		return receipt.ErrCodeInvalidCredential
 	default:
 		return receipt.ErrCodeInvalidMandate

@@ -467,12 +467,12 @@ func ParseAndVerifySDJWT(token string, opts VerifySDJWTOptions) (*ParsedSDJWT, e
 
 func parseAndVerifySDJWT(token string, opts VerifySDJWTOptions, rootState *jwsVerifyState) (*ParsedSDJWT, error) {
 	if token == "" || strings.ContainsAny(token, " \t\r\n") {
-		return nil, fmt.Errorf("%w: empty or whitespace-containing SD-JWT", ErrSignatureInvalid)
+		return nil, fmt.Errorf("%w: empty or whitespace-containing SD-JWT", ErrMalformedToken)
 	}
 
 	parts := strings.Split(token, "~")
 	if len(parts) < 2 || parts[0] == "" {
-		return nil, fmt.Errorf("%w: SD-JWT must contain at least one '~' separator", ErrSignatureInvalid)
+		return nil, fmt.Errorf("%w: SD-JWT must contain at least one '~' separator", ErrMalformedToken)
 	}
 	for _, d := range parts[1 : len(parts)-1] {
 		if d == "" {
@@ -492,7 +492,7 @@ func parseAndVerifySDJWT(token string, opts VerifySDJWTOptions, rootState *jwsVe
 
 	claims, err := jcs.DecodeObject(issuerJWS.Payload)
 	if err != nil {
-		return nil, fmt.Errorf("%w: malformed JWT payload JSON: %w", ErrSignatureInvalid, err)
+		return nil, fmt.Errorf("%w: malformed JWT payload JSON: %w", ErrMalformedToken, err)
 	}
 
 	sdAlg := HashAlgSHA256
@@ -550,7 +550,7 @@ func parseAndVerifySDJWT(token string, opts VerifySDJWTOptions, rootState *jwsVe
 	if opts.ExpectedAudience != "" {
 		if rawAud, hasAud := claims["aud"]; hasAud {
 			if !audienceMatches(rawAud, opts.ExpectedAudience) {
-				return nil, fmt.Errorf("%w: issuer jwt aud mismatch", ErrSignatureInvalid)
+				return nil, fmt.Errorf("%w: issuer jwt aud mismatch", ErrAudienceMismatch)
 			}
 		}
 	}
@@ -561,13 +561,13 @@ func parseAndVerifySDJWT(token string, opts VerifySDJWTOptions, rootState *jwsVe
 		}
 		if opts.ExpectedAudience != "" {
 			if _, hasAud := claims["aud"]; !hasAud {
-				return nil, fmt.Errorf("%w: missing aud claim for expected audience", ErrSignatureInvalid)
+				return nil, fmt.Errorf("%w: missing aud claim for expected audience", ErrAudienceMismatch)
 			}
 		}
 		if opts.ExpectedNonce != "" {
 			nonce, ok := claims["nonce"].(string)
 			if !ok || !hmac.Equal([]byte(nonce), []byte(opts.ExpectedNonce)) {
-				return nil, fmt.Errorf("%w: missing or mismatched nonce without kb+jwt", ErrSignatureInvalid)
+				return nil, fmt.Errorf("%w: missing or mismatched nonce without kb+jwt", ErrNonceMismatch)
 			}
 		}
 		return parsed, nil
@@ -596,7 +596,7 @@ func parseAndVerifySDJWT(token string, opts VerifySDJWTOptions, rootState *jwsVe
 
 	kbClaims, err := jcs.DecodeObject(kbJWS.Payload)
 	if err != nil {
-		return nil, fmt.Errorf("%w: malformed kb+jwt payload: %w", ErrSignatureInvalid, err)
+		return nil, fmt.Errorf("%w: malformed kb+jwt payload: %w", ErrMalformedToken, err)
 	}
 
 	sdHash, ok := kbClaims["sd_hash"].(string)
@@ -616,12 +616,12 @@ func parseAndVerifySDJWT(token string, opts VerifySDJWTOptions, rootState *jwsVe
 	}
 	if opts.ExpectedAudience != "" {
 		if aud, _ := kbClaims["aud"].(string); aud != opts.ExpectedAudience {
-			return nil, fmt.Errorf("%w: kb+jwt aud %q mismatch", ErrSignatureInvalid, aud)
+			return nil, fmt.Errorf("%w: kb+jwt aud %q mismatch", ErrAudienceMismatch, aud)
 		}
 	}
 	if opts.ExpectedNonce != "" {
 		if nonce, ok := kbClaims["nonce"].(string); !ok || !hmac.Equal([]byte(nonce), []byte(opts.ExpectedNonce)) {
-			return nil, fmt.Errorf("%w: kb+jwt nonce mismatch", ErrSignatureInvalid)
+			return nil, fmt.Errorf("%w: kb+jwt nonce mismatch", ErrNonceMismatch)
 		}
 	}
 
@@ -910,11 +910,11 @@ func validateJWTTimes(claims map[string]any, now time.Time, skew time.Duration, 
 func validateKBTimes(kbClaims map[string]any, now time.Time, skew, maxAge time.Duration) error {
 	rawIAT, ok := kbClaims["iat"]
 	if !ok {
-		return fmt.Errorf("%w: kb+jwt missing required iat claim", ErrSignatureInvalid)
+		return fmt.Errorf("%w: kb+jwt missing required iat claim", ErrMalformedToken)
 	}
 	iat, err := parseClaimInt64(rawIAT)
 	if err != nil {
-		return fmt.Errorf("%w: invalid kb+jwt iat: %w", ErrSignatureInvalid, err)
+		return fmt.Errorf("%w: invalid kb+jwt iat: %w", ErrMalformedToken, err)
 	}
 	nowUnix := now.Unix()
 	skewSec := durationSecondsUint64(skew)
